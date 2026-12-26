@@ -1311,6 +1311,11 @@ pub(crate) fn with_clicked_tool<R>(app: &mut SolveApp, f: impl FnOnce(&mut Solve
     out
 }
 
+/// Whether a tool's click is running ([`with_clicked_tool`]).
+pub(crate) fn clicking() -> bool {
+    TOOL.with(|c| c.borrow().is_some())
+}
+
 /// Snap a cursor point on the sketch plane to what is inferred while drawing: a crossing of
 /// two curves, a line's midpoint, or alignment (horizontal/vertical) with the previous point
 /// of the tool. None: nothing near, use the grid.
@@ -1339,7 +1344,12 @@ pub fn refine_snap(
     let arc_snap = arc_tool && app.preferences.sketch_arc_tangent_snap;
     let line_tool = line_tool && !arc_snap;
     let prev = own.last().copied();
-    let mid_only = crate::tool_modifiers::target_midpoint();
+    // A snap held with `]` or `[` stands instead of what the cursor is on: a fixed place is a
+    // locked snap, and on a curve the point goes on as if the cursor were on that curve.
+    let held = crate::snap_cycle::held(app, sk, lp);
+    let lp = held.as_ref().map_or(lp, crate::snap_cycle::Snap::at);
+    let free = held.is_none();
+    let mid_only = free && crate::tool_modifiers::target_midpoint();
     // Shift midpoint mode: widen the midpoint capture a little and skip other inferences.
     let mid_tol = if mid_only { tol * 1.5 } else { tol };
     let align_points = app.preferences.sketch_align_points;
@@ -1367,7 +1377,7 @@ pub fn refine_snap(
     // crossings, off-circle tangent points, and circle centers/rims.
     let mut reference_point = false;
     let mut locked: Option<(Vec2, &'static str, Option<String>, Vec<SnapTarget>, Option<crate::inference::Inference>)> = None;
-    let hits = pick(app, proj, a);
+    let hits = if free { pick(app, proj, a) } else { Vec::new() };
     for h in hits.iter().cloned() {
         if let Hit::Vertex { point, body } = h {
             use solidcraft_engine::snap::SnapKind;
@@ -1387,7 +1397,12 @@ pub fn refine_snap(
             break;
         }
     }
+    if let Some(crate::snap_cycle::Snap::At { at, label, arg, curves }) = &held {
+        locked =
+            Some((*at, *label, Some(arg.clone()), curves.iter().cloned().map(SnapTarget::Curve).chain([SnapTarget::Point(*at)]).collect(), None));
+    }
     if locked.is_none()
+        && free
         && !mid_only
         && let Some((q, i, j)) = solidcraft_engine::sketch::nearest_curve_intersection(sk, lp, tol)
         && let (Some(ca), Some(cb)) = (sk.curves.get(i), sk.curves.get(j))
@@ -1395,7 +1410,7 @@ pub fn refine_snap(
         let arg = Some(format!("x:{}+{}:{},{}", ca.id, cb.id, q.x, q.y));
         locked = Some((q, "X", arg, vec![SnapTarget::Curve(ca.id.clone()), SnapTarget::Curve(cb.id.clone())], None));
     }
-    if locked.is_none() {
+    if locked.is_none() && free {
         let mut best_mid: Option<(f64, String, Vec2)> = None;
         for (i, c) in sk.curves.iter().enumerate() {
             if let solidcraft_engine::sketch::CurveKind::Line { .. } = c.kind
@@ -1420,6 +1435,7 @@ pub fn refine_snap(
     // never tied to the cloud, so moving, reloading or deleting the cloud leaves it in place.
     // The snap is for drawing: the Dimension tool and paste don't take it.
     if locked.is_none()
+        && free
         && !mid_only
         && app.preferences.sketch_snap_to_point_clouds
         && !NO_CLOUD_SNAP.with(Cell::get)
@@ -1438,6 +1454,7 @@ pub fn refine_snap(
     // without this snap (#20859); otherwise it is a free coordinate and adds no constraint.
     let mut crossing = None;
     if locked.is_none()
+        && free
         && !mid_only
         && app.preferences.sketch_recent_snap
         && let Some(meeting) = app.viewport.tracking.meeting_of(sk, plane, proj, a)
@@ -1446,6 +1463,7 @@ pub fn refine_snap(
         crossing = Some(meeting);
     }
     if locked.is_none()
+        && free
         && !mid_only
         && line_tool
         && let Some(pr) = prev
@@ -1473,7 +1491,8 @@ pub fn refine_snap(
     // on (#20719), exact: the point of that tangent circle nearest the cursor. It and the centre
     // snap below win over an earlier snap when their point is nearer the cursor.
     let mut arc_locked = false;
-    if !mid_only
+    if free
+        && !mid_only
         && arc_snap
         && let [start, end] = own[..]
         && let Some(i) = crate::inference::arc_tangent(sk, start, end, lp, tol)
@@ -1483,7 +1502,8 @@ pub fn refine_snap(
         arc_locked = true;
     }
     // 3-Point Arc: the centre lands on a sketch point (#20719); the click keeps it there.
-    if !mid_only
+    if free
+        && !mid_only
         && arc_snap
         && !(arc_locked && locked.as_ref().is_some_and(|l| l.1 == "T"))
         && let [start, end] = own[..]
@@ -1557,7 +1577,9 @@ pub fn refine_snap(
     };
 
     let mut best_on: Option<(f64, usize, String, Vec2)> = None;
-    if !mid_only {
+    if let Some(crate::snap_cycle::Snap::On { at, index, id }) = &held {
+        best_on = Some((0.0, *index, id.clone(), *at));
+    } else if !mid_only {
         for (i, c) in sk.curves.iter().enumerate() {
             let (d, q) = match sk.shape(i) {
                 Some(sh) => (sh.dist(lp), sh.project(lp)),
