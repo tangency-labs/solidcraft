@@ -133,6 +133,12 @@ diagnostics.profile               timing: where a command's time goes
 diagnostics.report_issue          problem reports: tested in issue_report.rs
 diagnostics.report_issue_status   problem reports: tested in issue_report.rs
 diagnostics.validation            a setting: when the body check runs
+display.apply                     display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
+display.delete                    display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
+display.list                      display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
+display.rename                    display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
+display.save                      display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
+display.scope                     display states: no geometry, tested in crates/engine/tests/unit/display_state_tests.rs
 doc.info                          the open design's file: crates/engine/src/schema/inspect_tests.rs, plugin/tests.rs
 doc.open                          opening and recovering documents
 doc.recover                       opening and recovering documents

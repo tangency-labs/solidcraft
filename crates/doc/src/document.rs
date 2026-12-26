@@ -8670,6 +8670,20 @@ pub struct Document {
     /// orbit follow them instead of the up axis preference. None: the preference's.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "solidcraft_viewport::frame_or_none")]
     pub view_frame: Option<solidcraft_viewport::ViewFrame>,
+    /// Display states: named snapshots of what is shown and how the bodies look (no camera).
+    /// Saving, updating, renaming and deleting them are undo steps, and so is applying one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub display_states: Vec<crate::display_state::NamedDisplayState>,
+    /// Display states that belong to one configuration (#5309), by the configuration row's id.
+    /// They are offered and applied while that configuration is active, next to `display_states`
+    /// (those of every configuration). Kept apart from `configs`, so saving one is never a change
+    /// to the model. A state of a deleted configuration is dropped with it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub config_display_states: std::collections::BTreeMap<u64, Vec<crate::display_state::NamedDisplayState>>,
+    /// The display state each configuration shows, by the row's id: the last one applied or saved
+    /// while it was active. Switching to the configuration brings that state back.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub config_display_state_choice: std::collections::BTreeMap<u64, String>,
     /// Notes: text anchored to points in model space, drawn as screen-facing callouts (#1631).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::notes::Note>,
@@ -8859,6 +8873,12 @@ impl Visibility {
 }
 
 impl Visibility {
+    /// A body was renamed: its hidden entry follows.
+    pub fn rename_body(&mut self, old: &str, new: &str) {
+        for b in self.hidden_bodies.iter_mut().filter(|b| *b == old) {
+            *b = new.to_string();
+        }
+    }
     /// Nothing hidden or shown one by one (the default view).
     pub fn is_empty(&self) -> bool {
         self.hidden_bodies.is_empty()
@@ -9364,6 +9384,9 @@ impl Document {
             saved_sections: Vec::new(),
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
+            display_states: Vec::new(),
+            config_display_states: std::collections::BTreeMap::new(),
+            config_display_state_choice: std::collections::BTreeMap::new(),
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
@@ -9468,6 +9491,9 @@ impl Document {
             for (new, face) in moved {
                 self.print_faces.insert(new, face);
             }
+        }
+        for state in self.display_states.iter_mut().chain(self.config_display_states.values_mut().flatten()) {
+            state.rename_bodies(pairs);
         }
         remap_body_map(&mut self.plastic.assigned, pairs);
         remap_body_map(&mut self.appearances.bodies, pairs);
@@ -9875,6 +9901,9 @@ impl Document {
             plugin_data,
             plugin_data_omissions,
             markup_images,
+            display_states,
+            config_display_states,
+            config_display_state_choice,
         } = self;
         let leave = |part: DesignPart| apart.contains(&part);
         // A model edit keeps every drawing's and the render settings' `Arc`: the same pointer is the
@@ -9947,6 +9976,9 @@ impl Document {
             && *plugin_data == other.plugin_data
             && *plugin_data_omissions == other.plugin_data_omissions
             && *markup_images == other.markup_images
+            && *display_states == other.display_states
+            && *config_display_states == other.config_display_states
+            && *config_display_state_choice == other.config_display_state_choice
             && *params == other.params
             && *user_parameter_groups == other.user_parameter_groups
             && *text_params == other.text_params

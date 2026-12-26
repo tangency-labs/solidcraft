@@ -77,6 +77,7 @@ pub mod control_net;
 pub mod delete;
 pub mod design_notes;
 pub mod diagnostics;
+pub mod display;
 pub mod documents;
 pub mod dogbone;
 pub mod drag_scope;

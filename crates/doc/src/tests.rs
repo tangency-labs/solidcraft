@@ -10823,6 +10823,82 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
     }
 }
 
+/// A saved display state follows a batch rename as one step: a swap (A <-> B) or a rotation
+/// (A -> B -> C -> A) keeps each hide, opacity and look with its own body.
+#[test]
+fn display_states_follow_a_batch_rename_of_a_cycle() {
+    use crate::appearance::{Appearances, FaceLook, Look};
+    use crate::display_state::NamedDisplayState;
+
+    let red = Look::custom([255, 0, 0], 1.0);
+    let green = Look::custom([0, 255, 0], 1.0);
+    let blue = Look::custom([0, 0, 255], 1.0);
+    let face = |body: &str, look: &Look| FaceLook {
+        body: body.into(),
+        point: Vec3::ZERO,
+        look: look.clone(),
+        name: Some(format!("{body}:face")),
+        strict_name: false,
+        certificate: None,
+    };
+    let state = |hidden: &[&str]| {
+        let mut state = NamedDisplayState { name: "S".into(), ..Default::default() };
+        state.snapshot.visibility.hidden_bodies = hidden.iter().map(|b| b.to_string()).collect();
+        let mut opacity = (*state.snapshot.visibility.opacity).clone();
+        opacity.set_body("A", 30);
+        opacity.set_body("B", 60);
+        state.snapshot.visibility.opacity = opacity.into();
+        let mut looks = Appearances::default();
+        looks.bodies.insert("A".into(), red.clone());
+        looks.bodies.insert("B".into(), blue.clone());
+        looks.bodies.insert("C".into(), green.clone());
+        looks.faces.push(face("A", &red));
+        looks.faces.push(face("B", &blue));
+        state.appearances = Some(looks);
+        state
+    };
+    let pairs = |p: &[(&str, &str)]| p.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+
+    // A <-> B: what A had goes to B and what B had goes to A.
+    let mut doc = Document::new("swap");
+    doc.display_states.push(state(&["A"]));
+    doc.rename_body_keys_batch(&pairs(&[("A", "B"), ("B", "A")]));
+    let s = &doc.display_states[0];
+    assert_eq!(s.snapshot.visibility.hidden_bodies, vec!["B".to_string()]);
+    let looks = s.appearances.as_ref().unwrap();
+    assert_eq!(looks.bodies.get("B"), Some(&red));
+    assert_eq!(looks.bodies.get("A"), Some(&blue));
+    assert_eq!(looks.bodies.get("C"), Some(&green));
+    assert_eq!(looks.faces.iter().map(|f| (f.body.as_str(), f.look.clone())).collect::<Vec<_>>(), vec![("B", red.clone()), ("A", blue.clone())]);
+    let opacity = &s.snapshot.visibility.opacity;
+    assert_eq!((opacity.body("B"), opacity.body("A")), (30, 60));
+
+    // A -> B -> C -> A: each entry moves once, to the next name.
+    let mut doc = Document::new("rotate");
+    doc.display_states.push(state(&["A", "B"]));
+    doc.rename_body_keys_batch(&pairs(&[("A", "B"), ("B", "C"), ("C", "A")]));
+    let s = &doc.display_states[0];
+    let mut hidden = s.snapshot.visibility.hidden_bodies.clone();
+    hidden.sort();
+    assert_eq!(hidden, vec!["B".to_string(), "C".to_string()]);
+    let looks = s.appearances.as_ref().unwrap();
+    assert_eq!((looks.bodies.get("B"), looks.bodies.get("C"), looks.bodies.get("A")), (Some(&red), Some(&blue), Some(&green)));
+
+    // One rename still drops a deleted body's stale entry under the new name.
+    let mut doc = Document::new("single");
+    doc.display_states.push(state(&["A", "Z"]));
+    doc.rename_body_keys("A", "Z");
+    assert_eq!(doc.display_states[0].snapshot.visibility.hidden_bodies, vec!["Z".to_string()]);
+
+    // Its stale looks go too: Z had none of its own when the state was saved.
+    let mut doc = Document::new("stale look");
+    doc.display_states.push(state(&[]));
+    doc.rename_body_keys("Z", "A");
+    let looks = doc.display_states[0].appearances.as_ref().unwrap();
+    assert_eq!(looks.bodies.keys().collect::<Vec<_>>(), ["B", "C"]);
+    assert_eq!(looks.faces.iter().map(|f| f.body.as_str()).collect::<Vec<_>>(), ["B"]);
+}
+
 /// Point At Center on a flat face (#36683): a face whose whole outer edge is one circle gives the
 /// circle's centre, with a hole off its middle, with the circle drawn as two arcs and with the rim
 /// split into several edges as well. A square face with a round hole, a half-disc and a cylinder's

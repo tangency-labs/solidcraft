@@ -1404,6 +1404,10 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         notes: _,
         // Annotations read the model after its timeline; no feature reads them.
         annotations: _,
+        // Display states change no geometry.
+        display_states: _,
+        config_display_states: _,
+        config_display_state_choice: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
         plugin_data_omissions: _,

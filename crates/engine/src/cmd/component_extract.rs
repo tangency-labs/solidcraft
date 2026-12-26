@@ -1140,6 +1140,11 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.home_view = None;
     part.saved_sections.clear();
     part.configs = Default::default();
+    // States belong to the design they were saved in: the new design has no configurations to offer
+    // a configuration's own under, and its own states start empty, as its named views do.
+    part.display_states.clear();
+    part.config_display_states.clear();
+    part.config_display_state_choice.clear();
     part.assembly = Default::default();
     // Routes belong to the host root, even when all their anchors are inside the extracted component.
     part.cable_routes.clear();

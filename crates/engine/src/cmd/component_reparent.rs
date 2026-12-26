@@ -345,21 +345,43 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
 /// Hidden and disabled placements and folders under `old_path` follow it to `new_path`: in the computed copy
 /// before its refresh, and in the session after accepting it, for what was hidden meanwhile.
 pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u64]) {
-    for hidden in s.visibility.hidden_occurrences.iter_mut().chain(s.visibility.disabled_occurrences.iter_mut()) {
+    follow_in(&mut s.visibility, old_path, new_path);
+    // The saved display states follow too, or applying one shows the placement again. The doc is
+    // only touched when a state holds the placement.
+    let follows = |v: &crate::Visibility| {
+        let mut moved = v.clone();
+        follow_in(&mut moved, old_path, new_path);
+        (moved != *v).then_some(moved)
+    };
+    let changed =
+        s.doc.display_states.iter().chain(s.doc.config_display_states.values().flatten()).any(|d| follows(&d.snapshot.visibility).is_some());
+    if changed {
+        let doc = s.doc_mut();
+        for state in doc.display_states.iter_mut().chain(doc.config_display_states.values_mut().flatten()) {
+            if let Some(moved) = follows(&state.snapshot.visibility) {
+                state.snapshot.visibility = moved;
+            }
+        }
+    }
+}
+
+/// [`follow_visibility`] for one list of what is hidden: the view's own or a saved state's.
+fn follow_in(v: &mut crate::Visibility, old_path: &[u64], new_path: &[u64]) {
+    for hidden in v.hidden_occurrences.iter_mut().chain(v.disabled_occurrences.iter_mut()) {
         if let Some(moved) = rebased(hidden, old_path, new_path) {
             *hidden = moved;
         }
     }
-    for paths in s.visibility.hidden_sketch_copies.values_mut() {
+    for paths in v.hidden_sketch_copies.values_mut() {
         *paths = std::mem::take(paths).into_iter().map(|path| rebased(&path, old_path, new_path).unwrap_or(path)).collect();
     }
-    let mut opacity = (*s.visibility.opacity).clone();
+    let mut opacity = (*v.opacity).clone();
     opacity.move_placements(|path| rebased(path, old_path, new_path));
-    if opacity != *s.visibility.opacity {
-        s.visibility.opacity = opacity.into();
+    if opacity != *v.opacity {
+        v.opacity = opacity.into();
     }
     let (old_scope, new_scope) = (Session::folder_scope(old_path), Session::folder_scope(new_path));
-    for key in &mut s.visibility.hidden_folders {
+    for key in &mut v.hidden_folders {
         if let Some(rest) = key.strip_prefix(&old_scope).filter(|rest| rest.starts_with('/')) {
             *key = format!("{new_scope}{rest}");
         }

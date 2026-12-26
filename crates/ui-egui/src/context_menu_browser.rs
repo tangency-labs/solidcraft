@@ -157,6 +157,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 RenameWhat::Canvas(c)
             } else if let Some(v) = p.get("view").and_then(Value::as_str) {
                 RenameWhat::View(v.to_string())
+            } else if let Some(v) = p.get("display_state").and_then(Value::as_str) {
+                RenameWhat::DisplayState(v.to_string())
             } else if let Some(v) = p.get("selection").and_then(Value::as_str) {
                 RenameWhat::Selection(v.to_string())
             } else if let Some(j) = id_of(p, "joint") {

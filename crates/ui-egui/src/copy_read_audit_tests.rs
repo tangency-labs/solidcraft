@@ -79,6 +79,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("component.list", "lists records"),
     ("contact.list", "lists records"),
     ("design_notes.list", "lists records"),
+    ("display.list", "lists records"),
     ("document.list", "lists the open designs, which a copy has not"),
     ("document.revision", "reads a counter"),
     ("engine.commands", "lists the commands"),

@@ -655,7 +655,7 @@ script_fields! {
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials,
+        bend_notes, plugin_screens, file_materials, display_states, config_display_states, config_display_state_choice,
     ],
     other: [
         // File, load, naming and allocation state.
@@ -716,6 +716,7 @@ fn timeline_steps(
         (doc.named_views.is_empty(), "named views"),
         (doc.home_view.is_none(), "the Home view"),
         (doc.saved_sections.is_empty(), "saved section analyses"),
+        (doc.display_states.is_empty() && doc.config_display_states.is_empty() && doc.config_display_state_choice.is_empty(), "display states"),
         (doc.cable_routes.is_empty(), "cable routes (route.create)"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),

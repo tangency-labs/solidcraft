@@ -228,6 +228,9 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.param_comments.clear();
     flat.favorites.clear();
     flat.configs = Default::default();
+    // A configuration's own display states and the state it showed go with the configurations.
+    flat.config_display_states.clear();
+    flat.config_display_state_choice.clear();
     flat.parts.clear();
     flat.links.clear();
     flat.linked_bodies_left_out = false;

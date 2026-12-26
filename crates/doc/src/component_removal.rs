@@ -92,6 +92,11 @@ impl Document {
         self.appearances.bodies.retain(|name, _| !gone.contains(name));
         self.identification.bodies.retain(|name, _| !gone.contains(name));
         self.appearances.faces.retain(|face| !gone.contains(&face.body));
+        // The looks the saved display states keep go too, or applying one paints the later body.
+        for looks in self.display_states.iter_mut().chain(self.config_display_states.values_mut().flatten()).filter_map(|s| s.appearances.as_mut()) {
+            looks.bodies.retain(|name, _| !gone.contains(name));
+            looks.faces.retain(|face| !gone.contains(&face.body));
+        }
         self.collision_shapes.retain(|name, _| !gone.contains(name));
         self.edgeless_bodies.retain(|name| !gone.contains(name));
         self.triangle_edge_bodies.retain(|name| !gone.contains(name));

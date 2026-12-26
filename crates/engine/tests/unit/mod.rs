@@ -11,6 +11,7 @@ pub(crate) mod construct_tests;
 pub(crate) mod delete_face_tests;
 pub(crate) mod derived_units_tests;
 pub(crate) mod display_mesh_tests;
+pub(crate) mod display_state_tests;
 pub(crate) mod drawing_dimension_tests;
 pub(crate) mod exact_tool_tests;
 pub(crate) mod face_name_tests;

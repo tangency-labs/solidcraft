@@ -155,6 +155,11 @@ pub enum Target {
     NamedView {
         name: String,
     },
+    /// The Display States folder, and one state in it.
+    DisplayStates,
+    DisplayState {
+        name: String,
+    },
     /// One named selection in the Named Selections folder (#18716).
     NamedSelection {
         name: String,
@@ -309,6 +314,29 @@ fn choice(app: &SolveApp, id: &str, label: &str, params: Value, current: &Value)
     item
 }
 
+/// The viewport menu's Display States submenu: save what is shown now, and switch to a saved state.
+fn display_states_item(app: &SolveApp) -> Item {
+    let mut item = act("ui.displayStates", tr!("ui.displayStates"), "folder");
+    item.children.extend(display_save_items(app));
+    let states: Vec<_> = app.session.doc.visible_display_states().take(50).collect();
+    if !states.is_empty() {
+        item.children.push(Item::sep());
+    }
+    for (_, s) in states {
+        item.children.push(act("ui.displayApply", &s.name, "list").with(json!({ "state": s.name })));
+    }
+    item
+}
+
+/// The ways to save what is shown now: for every configuration, and (with one active) for the
+/// active configuration only (#5309).
+fn display_save_items(app: &SolveApp) -> Vec<Item> {
+    vec![
+        act("ui.displaySave", tr!("cmd.display_save"), "list"),
+        act("ui.displaySaveConfiguration", tr!("ui.displaySaveForConfiguration"), "list").on(app.session.doc.active_configuration_id().is_some()),
+    ]
+}
+
 /// A view action (`ui.*`).
 pub(crate) fn act(id: &str, label: &str, icon: &str) -> Item {
     Item::action(id, label, icon)
@@ -437,6 +465,7 @@ pub enum RenameWhat {
     TimelineGroup(solidcraft_engine::doc::ids::ObjectId),
     Canvas(solidcraft_engine::doc::ids::ObjectId),
     View(String),
+    DisplayState(String),
     /// A named selection, by name (#18716).
     Selection(String),
     Joint(u64),
@@ -893,6 +922,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::SketchGroup { sketch, group } => sketch_group_row_items(app, *sketch, group),
         Target::Origin => crate::browser::origin_items(app),
         Target::NamedViews => vec![act("ui.newView", "New Named View", "perspective")],
+        Target::DisplayStates => display_save_items(app),
+        Target::DisplayState { name } => crate::browser::display_state_items(app, name),
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
@@ -1821,6 +1852,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             || !vis.hidden_routes.is_empty();
         let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
         v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
+        v.push(display_states_item(app));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
         v.push(cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
         // The same Unisolate as the toggled Isolate entry on the item menus (#8120).
@@ -3838,7 +3870,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::Group(g) => crate::browser::group_name(app, *g).unwrap_or_default(),
         RenameWhat::TimelineGroup(g) => doc.timeline_groups.iter().find(|group| group.id == *g).map(|group| group.name.clone()).unwrap_or_default(),
         RenameWhat::Canvas(c) => doc.canvases.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
-        RenameWhat::View(v) => v.clone(),
+        RenameWhat::View(v) | RenameWhat::DisplayState(v) => v.clone(),
         RenameWhat::Selection(v) => v.clone(),
         RenameWhat::SavedSection(s) => s.clone(),
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
@@ -3886,6 +3918,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
             }
             renamed
         }
+        RenameWhat::DisplayState(v) => app.run("display.rename", json!({ "state": v, "name": name })).map(|_| ()),
         RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
         RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
@@ -4324,6 +4357,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::NamedView { name } => {
             doc.named_views.iter().any(|v| v.name == *name) || crate::browser::STANDARD_VIEWS.iter().any(|(label, _)| label == name)
         }
+        Target::DisplayStates => true,
+        Target::DisplayState { name } => doc.find_display_state(name).is_some(),
         Target::NamedSelection { name } => doc.named_selections.iter().any(|x| x.name == *name),
         Target::ExplodedViews => crate::browser::has_exploded_views_folder(app),
         Target::ExplodedView { id } => doc.assembly.exploded.iter().any(|v| v.id == *id),
@@ -4806,6 +4841,10 @@ mod tests {
             "ui.navPreset",
             "ui.findJoint",
             "ui.newView",
+            "ui.displaySave",
+            "ui.displaySaveConfiguration",
+            "ui.displayUpdate",
+            "ui.displayApply",
             "ui.saveSection",
             "ui.editSavedSection",
             "ui.savedSectionVisible",

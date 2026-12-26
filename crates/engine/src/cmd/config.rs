@@ -530,6 +530,9 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
         }
+        // Its own display states go with it (#5309).
+        s.doc_mut().config_display_states.remove(&removed.id);
+        s.doc_mut().config_display_state_choice.remove(&removed.id);
         return row_reply(s, p, removed.id, removed.name.clone(), None, true);
     }
     if p.get("index").is_some() {
@@ -1164,6 +1167,8 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
     let settled = s.settle_value_edit_as(&solved, failures.unsolvable()).map(|_| ());
     s.model.unprime_after(offered);
     settled?;
+    // The display state the row showed last comes back with it, in this same undo step.
+    super::display::show_remembered_state(s);
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
     // The row now active is built in the model itself; the one left is kept, with the one before.
     s.row_models.retain(|(id, _)| Some(*id) != target && left.as_ref().is_none_or(|(l, _)| l != id));

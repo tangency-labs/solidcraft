@@ -87,6 +87,7 @@ mod control_net;
 pub(crate) mod delete;
 mod design_notes;
 pub(crate) mod diagnostics;
+mod display;
 mod dogbone;
 mod drag_scope;
 mod drawing;
@@ -1081,6 +1082,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(mass_properties::COMMANDS.iter());
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
+    v.extend(display::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
     v.extend(bend_notes::COMMANDS.iter());
     v.extend(design_notes::COMMANDS.iter());

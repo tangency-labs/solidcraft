@@ -588,6 +588,22 @@ impl Session {
                 *set = std::sync::Arc::new(opacity);
             }
         }
+        // The saved display states forget them too, or applying one hides a later body given one
+        // of their names. The delete's undo step keeps what they held. Their looks go where the
+        // design's own do (`Document::forget_bodies`).
+        let holds = |v: &crate::Visibility| v.hidden_bodies.iter().chain(v.opacity.bodies().keys()).any(|n| gone.contains(n));
+        if self.doc.display_states.iter().chain(self.doc.config_display_states.values().flatten()).any(|d| holds(&d.snapshot.visibility)) {
+            let doc = self.doc_mut();
+            for state in doc.display_states.iter_mut().chain(doc.config_display_states.values_mut().flatten()) {
+                let v = &mut state.snapshot.visibility;
+                if holds(v) {
+                    v.hidden_bodies.retain(|n| !gone.contains(n));
+                    let mut opacity = (*v.opacity).clone();
+                    opacity.rename_bodies(&Default::default(), gone);
+                    v.opacity = opacity.into();
+                }
+            }
+        }
         self.refresh_display();
     }
 
@@ -729,6 +745,20 @@ impl Session {
             .map(String::as_str)
             .collect();
         wanted.extend(selected);
+        // A plain body name the rename names is the document's to follow
+        // (`Document::rename_body_keys`), saved display states included; the names of the other
+        // placements' copies (`Lid (K:2)`) are followed here.
+        let followed_by_doc = |n: &str| renames.contains_key(n) || renames.values().any(|v| v == n);
+        let in_states: Vec<String> = self
+            .doc
+            .display_states
+            .iter()
+            .chain(self.doc.config_display_states.values().flatten())
+            .flat_map(|d| d.snapshot.visibility.hidden_bodies.iter().chain(d.snapshot.visibility.opacity.bodies().keys()))
+            .filter(|n| !followed_by_doc(n))
+            .cloned()
+            .collect();
+        wanted.extend(in_states.iter().map(String::as_str));
         if wanted.is_empty() {
             return;
         }
@@ -761,6 +791,7 @@ impl Session {
                 *set = opacity.into();
             }
         }
+        self.remap_display_states(&names, &destinations, &followed_by_doc);
         for sel in &mut self.selection {
             let name = match sel {
                 Sel::Body { name } => name,
@@ -772,6 +803,53 @@ impl Session {
             }
         }
         self.rename_control_nets(&names);
+    }
+
+    /// [`Self::remap_hidden_bodies_map`] for the saved display states: what they hide or fade
+    /// follows the placed names `names`, and a stale entry on one of the `destinations` is dropped
+    /// (#10163). Names `followed_by_doc` are left to the document's own rename.
+    fn remap_display_states(
+        &mut self,
+        names: &std::collections::BTreeMap<String, String>,
+        destinations: &std::collections::BTreeSet<String>,
+        followed_by_doc: &impl Fn(&str) -> bool,
+    ) {
+        let names: std::collections::BTreeMap<String, String> =
+            names.iter().filter(|(old, _)| !followed_by_doc(old)).map(|(o, n)| (o.clone(), n.clone())).collect();
+        let destinations: std::collections::BTreeSet<String> = destinations.iter().filter(|n| !followed_by_doc(n)).cloned().collect();
+        if names.is_empty() && destinations.is_empty() {
+            return;
+        }
+        let remapped = |v: &crate::Visibility| {
+            let mut next = v.clone();
+            next.hidden_bodies = v
+                .hidden_bodies
+                .iter()
+                .filter_map(|n| match names.get(n) {
+                    Some(new) => Some(new.clone()),
+                    None => (!destinations.contains(n)).then(|| n.clone()),
+                })
+                .collect();
+            let mut opacity = (*v.opacity).clone();
+            opacity.rename_bodies(&names, &destinations);
+            next.opacity = opacity.into();
+            (next != *v).then_some(next)
+        };
+        if !self
+            .doc
+            .display_states
+            .iter()
+            .chain(self.doc.config_display_states.values().flatten())
+            .any(|d| remapped(&d.snapshot.visibility).is_some())
+        {
+            return;
+        }
+        let doc = self.doc_mut();
+        for state in doc.display_states.iter_mut().chain(doc.config_display_states.values_mut().flatten()) {
+            if let Some(next) = remapped(&state.snapshot.visibility) {
+                state.snapshot.visibility = next;
+            }
+        }
     }
 
     /// Every body's name in the placed design, by the body and the placement that shows it.

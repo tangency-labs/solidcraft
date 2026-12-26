@@ -421,6 +421,21 @@ own opacity is part of how the body looks everywhere.
 - **Elsewhere:** opacity.
 - **For translators:** in the menus the word is only *Opacity*.
 
+### display state
+
+A named setting of what is shown and how the bodies look, saved with the design.
+
+A display state holds which bodies, sketches and placements are hidden and the appearance of each
+body. It never changes the model, and it doesn't hold the camera: a named view does that. Applying
+one is a single undo step, like hiding or showing. Compare *configuration*, which changes
+parameters.
+
+- **In SolidCraft:** `display.save`, `display.apply`, `display.rename`, `display.delete`,
+  `display.list`; the `display_states` design-file key; the Display States folder in the browser.
+- **Don't use:** view state, scene, visibility set.
+- **Elsewhere:** display state, representation, view configuration.
+- **For translators:** not a named view (a camera) and not a configuration.
+
 ### dogbone
 
 A round relief, of a router bit's diameter, cut into an inside corner so that a square part seats
@@ -439,7 +454,6 @@ corner it bites that wall only; at a sharper corner it also bites the other wall
 - **Elsewhere:** dog-bone fillet, T-bone, mortise relief.
 - **For translators:** not a fillet or a round (those add material or round an edge off); the
   relief removes material beyond the corner.
-
 ### end cap
 
 A plate that closes the open end of a frame member, shaped like the member profile's outer outline
