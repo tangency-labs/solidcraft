@@ -191,6 +191,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.holes",
     "inspect.interference",
     "inspect.socket_reach",
+    "inspect.terminals",
     // Rebuilds the design once per value, 200 at most.
     "inspect.parameter_sweep",
     "inspect.parameter_variants",
@@ -225,6 +226,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.minimum_radius",
     // Every triangle of the shown bodies, projected.
     "inspect.silhouette",
+    // The exact section of every shown body, by default.
+    "inspect.section.measure",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
@@ -338,6 +341,13 @@ fn names_a_file(params: &Value) -> bool {
 /// Can `command` be evaluated ahead on a copy of the session with no effect outside it?
 pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     let Some(id) = spec_id(command) else { return false };
+    // Break Link reads linked `.sc` files relative to `session.path` and replaces the import with
+    // their full history via `accept_computed`. Running it through `Work::Ahead` only warmed
+    // `KeptResults` on a pathless scratch copy and re-ran `bring_history` synchronously on the
+    // window thread (#35347); it uses its own off-thread transaction worker (`Work::BreakLink`).
+    if id == "component.break_link" {
+        return false;
+    }
     // A checkpoint restored is evaluated ahead too (the copy takes it, `Session::ahead_for`); one
     // only forgotten evaluates nothing.
     if matches!(id, "edit.undo" | "edit.redo") || (id == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true)) {
@@ -347,6 +357,20 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     AHEAD_AREAS.contains(&area)
         && !["export", "import", "save", "library"].iter().any(|w| id.contains(w))
         && (!names_a_file(params) || only_reads_a_design(id, params))
+}
+
+/// An `engine.execute` / `command` request for `component.break_link`: returns its validated
+/// parameters object so it executes whole on a worker with the design's `path` and lands via
+/// `accept_commands` without re-running `bring_history` on the window thread (#35347).
+fn break_link_request(req: &ControlRequest) -> Option<Value> {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return None;
+    }
+    let (command, _) = executed(&req.params)?;
+    if spec_id(command) != Some("component.break_link") {
+        return None;
+    }
+    crate::control_params::parse::<crate::control_params::Execute>(&req.params).ok().map(crate::control_params::Execute::params)
 }
 
 /// The command an `engine.execute` request (its `params`) runs and its parameters.
@@ -419,6 +443,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
             | "inspect.silhouette"
+            | "inspect.section.measure"
     ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
@@ -443,10 +468,14 @@ pub(crate) fn answer_cancelled_fronts(held: &mut std::collections::VecDeque<Cont
 /// ([`computes_ahead`]) other than a history step (a copy has none), a sketch step (the window
 /// picks its view) or playback, or a reading answered on a copy when sent alone
 /// ([`READ_ON_A_COPY`]) other than those that read the history, a drawing's live sheet or a
-/// plugin package. Nothing that writes a file, names one or follows the design's links: a copy
-/// has no file of its own, so it would resolve them elsewhere.
+/// plugin package. Break Link, which only reads files, from the design's folder as the copy knows
+/// it. Nothing else that writes a file, names one or follows the design's links: a copy has no file
+/// of its own, so it would resolve them elsewhere.
 fn runs_on_a_copy(command: &str, params: &Value) -> bool {
     let Some(id) = spec_id(command) else { return false };
+    if id == "component.break_link" {
+        return true;
+    }
     if names_a_file(params) || matches!(id, "component.update_links" | "component.relink" | "component.insert_design") {
         return false;
     }
@@ -597,6 +626,15 @@ pub(crate) fn changes_the_design(method: &str) -> bool {
     )
 }
 
+/// Whether `req` is a standalone `edit.restore_checkpoint` that restores state (not `forget: true`),
+/// which can change a tab's document links or `document_id`.
+fn is_restore_checkpoint_restore(req: &ControlRequest) -> bool {
+    matches!(req.method.as_str(), "engine.execute" | "command")
+        && executed(&req.params).is_some_and(|(command, params)| {
+            spec_id(command) == Some("edit.restore_checkpoint") && params.get("forget").and_then(Value::as_bool) != Some(true)
+        })
+}
+
 /// Whether `doc` is the design `session` shows, as it is or edited since (an undo step away).
 fn shows_design(session: &solidcraft_engine::Session, doc: &Arc<solidcraft_engine::doc::Document>) -> bool {
     Arc::ptr_eq(&session.doc, doc) || session.undo.iter().chain(&session.redo).any(|snap| Arc::ptr_eq(&snap.doc, doc))
@@ -621,6 +659,7 @@ enum Work {
         revision: u64,
         tries: u8,
         kept: Arc<KeptResults>,
+        evaluated: ComputedModel,
         answers: Option<Arc<ReadAnswers>>,
     },
     /// Run on a copy; the reply comes from there.
@@ -628,6 +667,19 @@ enum Work {
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
+    /// `component.break_link` executes whole on a worker with the design's `path` and folder scope,
+    /// then lands via `accept_commands` once checked against the live session (#35347).
+    BreakLink {
+        prepared: Receiver<solidcraft_engine::Result<solidcraft_engine::ComputedCommands>>,
+        params: Value,
+        level: Option<solidcraft_engine::schema::ParamCheck>,
+        doc: Arc<solidcraft_engine::doc::Document>,
+        revision: u64,
+        undo_len: usize,
+        path: Option<String>,
+        tries: u8,
+        progress: Arc<Progress>,
+    },
     /// External code executes once on its worker. Stale/cancelled results are discarded.
     Plugin {
         prepared: Receiver<Result<solidcraft_engine::ComputedCommands, PluginRunError>>,
@@ -724,6 +776,7 @@ impl ControlJob {
                 revision: ahead.revision,
                 tries: ahead.tries,
                 kept: ahead.kept,
+                evaluated: ahead.evaluated,
                 answers: ahead.answers,
             },
             done: ahead.done,
@@ -738,7 +791,7 @@ impl ControlJob {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
-        if let Work::Plugin { progress, .. } = &self.work {
+        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } = &self.work {
             progress.cancel();
         }
         if self.req.ticket.wait_again() {
@@ -761,7 +814,7 @@ impl ControlJob {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
-        if let Work::Plugin { progress, .. } = &self.work {
+        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } = &self.work {
             progress.cancel();
         }
         let reply = if self.req.chat_turn.is_some() {
@@ -773,15 +826,19 @@ impl ControlJob {
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
-    /// tab switch: keep an in-flight `Ahead` job aligned with the new view revision.
+    /// tab switch: keep an in-flight `Ahead` or `BreakLink` job aligned with the new view revision.
     pub(crate) fn view_changed(&mut self, before: u64, after: u64) {
-        if let Work::Ahead { revision, answers, .. } = &mut self.work
-            && *revision == before
-        {
-            *revision = after;
-            if let Some(answers) = answers {
-                let _ = answers.revision.compare_exchange(before, after, Ordering::Relaxed, Ordering::Relaxed);
+        match &mut self.work {
+            Work::Ahead { revision, answers, .. } if *revision == before => {
+                *revision = after;
+                if let Some(answers) = answers {
+                    let _ = answers.revision.compare_exchange(before, after, Ordering::Relaxed, Ordering::Relaxed);
+                }
             }
+            Work::BreakLink { revision, .. } if *revision == before => {
+                *revision = after;
+            }
+            _ => {}
         }
     }
 }
@@ -916,7 +973,8 @@ impl Steps {
 
 /// An evaluation ahead: its worker's channel, what it keeps, how far it has got, and the answers
 /// of the readings it computed ([`reads_ahead`]).
-type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option<Arc<ReadAnswers>>);
+type ComputedModel = Arc<std::sync::Mutex<Option<solidcraft_engine::Evaluated>>>;
+type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option<Arc<ReadAnswers>>, ComputedModel);
 
 /// Evaluate `commands` ahead on a copy of the session, on a worker (with the folder scope
 /// `request` names, stopping early once `ticket` is cancelled). What it computes is kept for the
@@ -952,6 +1010,8 @@ fn evaluate_ahead_for(
         }
         (answers, copy, reads)
     });
+    let evaluated = ComputedModel::default();
+    let computed = evaluated.clone();
     let rx = spawn(scope, progress_of(ticket), move || {
         let mut ok = true;
         if let Some((answers, mut copy, reads)) = reading {
@@ -960,11 +1020,14 @@ fn evaluate_ahead_for(
             counting.now.store(0, Ordering::Relaxed);
         }
         if ok && !commands.is_empty() {
-            let _ = ahead.evaluate_counting(&commands, &counting.now);
+            let result = ahead.evaluate_counting(&commands, &counting.now).ok();
+            if let Ok(mut model) = computed.lock() {
+                *model = result;
+            }
         }
         None
     })?;
-    Some((rx, kept, steps, answers))
+    Some((rx, kept, steps, answers, evaluated))
 }
 
 /// Start computing a design change ahead, for the design as it is now: on the window's own
@@ -987,9 +1050,63 @@ fn begin_ahead_for(
     reads: Vec<(String, Value)>,
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
-    let (rx, kept, steps, answers) =
+    let (rx, kept, steps, answers, evaluated) =
         evaluate_ahead_for(session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone(), reads)?;
-    Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, answers }, rx, steps))
+    Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, evaluated, answers }, rx, steps))
+}
+
+/// Start computing `component.break_link` whole on a worker thread, preserving `session.path` so
+/// relative linked `.sc` files resolve against the owning design's folder (#35347).
+#[allow(clippy::too_many_arguments)]
+fn start_break_link_worker(
+    session: &solidcraft_engine::Session,
+    req: &ControlRequest,
+    params: Value,
+    level: Option<solidcraft_engine::schema::ParamCheck>,
+    quality: solidcraft_engine::doc::display_quality::DisplayQuality,
+    tries: u8,
+    #[cfg(test)] gate: Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<(Work, Receiver<Option<Value>>)> {
+    let scope = crate::control::request_scope_for_control(session, req).ok()?;
+    let mut copy = session.scratch();
+    // Resolve relative linked design files against the owning design's path.
+    copy.path.clone_from(&session.path);
+    if let Some(level) = level {
+        copy.param_check = level;
+    }
+    let (tx, prepared) = std::sync::mpsc::channel();
+    let progress = progress_of(&req.ticket);
+    let warm_progress = progress.clone();
+    let reported = progress.clone();
+    let work_params = params.clone();
+    let done = spawn(scope, progress, move || {
+        #[cfg(test)]
+        if let Some(gate) = gate
+            && let Ok(guard) = gate.lock()
+        {
+            let _ = guard.recv();
+        }
+        let result = copy.compute_commands(&[("component.break_link".into(), work_params)], None);
+        if let Ok(computed) = &result {
+            let _ = warm_plugin_display(computed, quality, &warm_progress);
+        }
+        let _ = tx.send(result);
+        None
+    })?;
+    Some((
+        Work::BreakLink {
+            prepared,
+            params,
+            level,
+            doc: session.doc.clone(),
+            revision: session.revision,
+            undo_len: session.undo.len(),
+            path: session.path.clone(),
+            tries,
+            progress: reported,
+        },
+        done,
+    ))
 }
 
 impl SolveApp {
@@ -1203,9 +1320,23 @@ impl SolveApp {
 
     /// [`SolveApp::run_with_kept`], with the answers of the readings computed ahead at hand too
     /// ([`ReadAnswers`]).
-    pub(crate) fn run_with_ahead<R>(&mut self, kept: Arc<KeptResults>, answers: Option<Arc<ReadAnswers>>, run: impl FnOnce(&mut SolveApp) -> R) -> R {
+    pub(crate) fn run_with_ahead<R>(
+        &mut self,
+        kept: Arc<KeptResults>,
+        evaluated: ComputedModel,
+        answers: Option<Arc<ReadAnswers>>,
+        run: impl FnOnce(&mut SolveApp) -> R,
+    ) -> R {
+        // Offer every worker result even if the bounded cache has evicted it.
+        // Adoption visits the timeline but reuses its geometry instead of rebuilding it.
+        if let Ok(mut model) = evaluated.lock()
+            && let Some(model) = model.take()
+        {
+            self.session.prime(&model);
+        }
         let before = std::mem::replace(&mut self.read_answers, answers);
         let r = self.run_with_kept(Some(kept), run);
+        self.session.unprime();
         self.read_answers = before;
         r
     }
@@ -1222,6 +1353,7 @@ pub struct Ahead {
     done: Receiver<Option<Value>>,
     /// What it computes, for the run once the pointer is there.
     pub(crate) kept: Arc<KeptResults>,
+    pub(crate) evaluated: ComputedModel,
     /// When it started (ms).
     pub(crate) started: f64,
     /// The command, as the toolbar names it.
@@ -1263,10 +1395,10 @@ impl Ahead {
         tries: u8,
     ) -> Option<Ahead> {
         let label = label(app, &reads.first().or(commands.first())?.0);
-        let (done, kept, steps, answers) =
+        let (done, kept, steps, answers, evaluated) =
             evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands.clone(), reads)?;
         let (doc, revision) = (app.session.doc.clone(), app.session.revision);
-        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers })
+        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers, evaluated })
     }
 
     /// A person's edit went first (as for [`Work::Ahead`]): this was computed for another design.
@@ -1618,6 +1750,11 @@ impl SolveApp {
             .or_else(|| self.agent.computing())
     }
 
+    /// Whether what [`SolveApp::agent_computing`] tells is a panel's run too recent to show.
+    pub(crate) fn agent_quiet(&self) -> bool {
+        self.control_job.as_ref().or(self.chat_jobs.job.as_ref()).is_some_and(|j| crate::plugin_menu::quiet_panel_run(self, j.req.serial))
+    }
+
     /// How far the plugin running as the agent's command says it is, in per cent, once it says.
     pub(crate) fn agent_plugin_percent(&self) -> Option<usize> {
         match self.control_job.as_ref().or(self.chat_jobs.job.as_ref()).map(|j| &j.work) {
@@ -1918,14 +2055,67 @@ impl SolveApp {
         if is_read_only_request(&req) {
             return Some(req);
         }
+        // `component.break_link`: runs whole on a worker with `session.path` preserved so relative
+        // linked `.sc` files resolve properly and `bring_history` never freezes the window (#35347).
+        if cfg!(not(target_arch = "wasm32"))
+            && self.saving.is_none()
+            && !crate::edit_in_place::saving_finish_host(self)
+            && !self.session.provisional
+            && let Some(params) = break_link_request(&req)
+        {
+            if job_busy {
+                let held = match target {
+                    JobTarget::App => &mut self.control_held,
+                    JobTarget::Chat => &mut self.chat_jobs.held,
+                };
+                requeue_held(held, req);
+                return None;
+            }
+            let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+            if crate::control::request_scope_for_control(&self.session, &req).is_err() {
+                return Some(req);
+            }
+            self.session.set_validation(self.preferences.validation);
+            if crate::workspace::command_receiver(self, "component.break_link", &params).is_err() {
+                return Some(req);
+            }
+            crate::print_face_ui::sync(&mut self.session, &self.preferences);
+            crate::dialogs_library::sync(&mut self.session, &self.preferences);
+            let quality = crate::prefs::drawn_quality(self);
+            #[cfg(test)]
+            let gate = self.apply_gate.clone();
+            let Some((work, done)) = start_break_link_worker(
+                &self.session,
+                &req,
+                params,
+                level,
+                quality,
+                0,
+                #[cfg(test)]
+                gate,
+            ) else {
+                return Some(req);
+            };
+            let job = ControlJob { label: label(self, "component.break_link"), req, work, done, started: crate::now_ms(), steps: None };
+            if within_wait(self, &job.done).is_some() {
+                self.finish_break_link_job(ctx, job, target, false);
+                return None;
+            }
+            job.req.ticket.computing(false);
+            match target {
+                JobTarget::App => self.control_job = Some(job),
+                JobTarget::Chat => self.chat_jobs.job = Some(job),
+            }
+            return None;
+        }
         let (reads, commands) = ahead_here(&req.method, &req.params);
         let Some(first) = reads.first().or(commands.first()).map(|(c, _)| c.clone()) else { return Some(req) };
         let Some((work, rx, steps)) = begin_ahead(self, &req, commands, 0) else { return Some(req) };
         let job = ControlJob { label: label(self, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
         if within_wait(self, &job.done).is_some() {
             // Computed within the wait: it runs now, as before, finding what was computed.
-            let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
-            self.run_with_ahead(kept, answers, |app| app.run_control(ctx, job.req));
+            let Work::Ahead { kept, evaluated, answers, .. } = job.work else { return Some(job.req) };
+            self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, job.req));
             return None;
         }
         job.req.ticket.computing(false);
@@ -2131,13 +2321,16 @@ impl SolveApp {
         // The design it computes for has left the window (closed, another tab, a file opened):
         // refused now, however long its computation has left, so the requests behind it, which
         // are for the design shown, don't wait for it.
-        let left = matches!(&job.work, Work::Ahead { doc, .. } if !shows_design(&self.session, doc));
+        let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&self.session, doc));
         if left {
             let taken = match target {
                 JobTarget::App => self.control_job.take(),
                 JobTarget::Chat => self.chat_jobs.job.take(),
             };
             if let Some(job) = taken {
+                if let Work::BreakLink { progress, .. } = &job.work {
+                    progress.cancel();
+                }
                 let _ = job.req.reply.send(design_replaced(&job.label));
             }
             return;
@@ -2152,11 +2345,16 @@ impl SolveApp {
         };
         let Some(job) = taken else { return };
         ctx.request_repaint();
+        if matches!(job.work, Work::BreakLink { .. }) {
+            self.finish_break_link_job(ctx, job, target, true);
+            return;
+        }
         if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
             if !job.req.ticket.back() {
                 let _ = job.req.reply.send(stopped_reply(&job.label, true));
                 return;
             }
+            let revision_before = self.session.design_revision();
             let mut stale_revision = None;
             let mut plugin_refusal = None;
             let result = if self.file_load_holds()
@@ -2184,11 +2382,13 @@ impl SolveApp {
                         let chat_turn = job.req.chat_turn.as_ref();
                         let replies = crate::agent_chat::with_tool_request(self, chat_turn, |app| app.session.accept_commands(prepared));
                         // A read or a failed run leaves this design's document as it was, so the
-                        // Start page stays up. An edit that landed shows this design, as clicking
-                        // its tab does (`documents::switch`). The dialog only runs on the session
-                        // it was opened on, so the cover that closes is that design's.
+                        // Start page stays up. A dialog edit shows this design, as clicking
+                        // its tab does (`documents::switch`). A queued panel action preserves
+                        // the view chosen while it was waiting or computing.
                         if replies.is_ok() && !Arc::ptr_eq(&before, &self.session.doc) {
-                            self.home.open = false;
+                            if !crate::plugin_menu::is_panel_run(self, job.req.serial) {
+                                self.home.open = false;
+                            }
                         } else {
                             self.session.redo = redo;
                         }
@@ -2251,6 +2451,9 @@ impl SolveApp {
                 reply["param_check"] = json!(level.name());
             }
             crate::plugin_run_failures::note(&mut self.session, &job.req.params, &reply);
+            if reply["ok"] == true {
+                crate::plugin_menu::run_landed(self, job.req.serial, revision_before);
+            }
             let _ = job.req.reply.send(reply);
             ctx.request_repaint();
             return;
@@ -2268,7 +2471,7 @@ impl SolveApp {
             let _ = job.req.reply.send(stopped_reply(&job.label, false));
             return;
         }
-        let Work::Ahead { commands, doc, revision, tries, kept, answers } = job.work else { return };
+        let Work::Ahead { commands, doc, revision, tries, kept, evaluated, answers } = job.work else { return };
         let s = &self.session;
         let same = Arc::ptr_eq(&s.doc, &doc);
         if !shows_design(s, &doc) {
@@ -2292,9 +2495,124 @@ impl SolveApp {
         let mut req = job.req;
         let (tap, tapped) = std::sync::mpsc::channel();
         let reply_to = std::mem::replace(&mut req.reply, tap);
-        self.run_with_ahead(kept, answers, |app| app.run_control(ctx, req));
+        self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, req));
         self.agent_replies.push((tapped, reply_to));
         self.forward_agent_replies();
+    }
+
+    /// Apply a completed foreground `Work::BreakLink` job via `accept_commands`, or retry / fall
+    /// back cleanly when the design moved concurrently while the worker ran (#35347).
+    fn finish_break_link_job(&mut self, ctx: &egui::Context, job: ControlJob, target: JobTarget, notify_operations: bool) {
+        if (self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self))
+            && job.req.ticket.wait_again()
+        {
+            match target {
+                JobTarget::App => self.control_held.push_front(job.req),
+                JobTarget::Chat => self.chat_jobs.held.push_front(job.req),
+            }
+            return;
+        }
+        if !job.req.ticket.back() {
+            let _ = job.req.reply.send(stopped_reply(&job.label, false));
+            return;
+        }
+        let ControlJob { req, work, started, label, .. } = job;
+        let Work::BreakLink { prepared, params, level, doc, revision, undo_len, path, tries, .. } = work else { return };
+        if !shows_design(&self.session, &doc) {
+            let _ = req.reply.send(design_replaced(&label));
+            return;
+        }
+        let worker = prepared.try_recv();
+        let path_same = self.session.path == path;
+        let undo_same = self.session.undo.len() == undo_len;
+        let same = Arc::ptr_eq(&self.session.doc, &doc) && self.session.revision == revision && path_same && undo_same;
+        let stale = match &worker {
+            Ok(Ok(computed)) => !(path_same && undo_same && computed.is_current(&self.session)),
+            Ok(Err(_)) | Err(_) => !same,
+        };
+        if stale {
+            if tries < MAX_TRIES && !self.session.provisional {
+                self.session.set_validation(self.preferences.validation);
+                crate::print_face_ui::sync(&mut self.session, &self.preferences);
+                crate::dialogs_library::sync(&mut self.session, &self.preferences);
+                let quality = crate::prefs::drawn_quality(self);
+                #[cfg(test)]
+                let gate = self.apply_gate.clone();
+                if let Some((work, done)) = start_break_link_worker(
+                    &self.session,
+                    &req,
+                    params,
+                    level,
+                    quality,
+                    tries + 1,
+                    #[cfg(test)]
+                    gate,
+                ) {
+                    req.ticket.computing(false);
+                    let next = ControlJob { req, work, done, started, label, steps: None };
+                    match target {
+                        JobTarget::App => self.control_job = Some(next),
+                        JobTarget::Chat => self.chat_jobs.job = Some(next),
+                    }
+                    return;
+                }
+            }
+            self.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
+            if notify_operations {
+                let mut req = req;
+                let (tap, tapped) = std::sync::mpsc::channel();
+                let reply_to = std::mem::replace(&mut req.reply, tap);
+                self.run_control(ctx, req);
+                self.agent_replies.push((tapped, reply_to));
+                self.forward_agent_replies();
+            } else {
+                self.run_control(ctx, req);
+            }
+            return;
+        }
+        #[cfg(feature = "usage-stats")]
+        let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
+        let revision_before = self.session.revision;
+        let selected_before = self.session.selection.clone();
+        let was_empty = self.session.undo.len() <= 2 && self.session.world_state().is_ok_and(|world| world.bodies.is_empty());
+        self.docs.camera_recalled = false;
+        let result = match worker {
+            Ok(Ok(computed)) => crate::agent_chat::with_tool_request(self, req.chat_turn.as_ref(), |app| app.session.accept_commands(computed))
+                .map_err(|e| e.to_string())
+                .and_then(|replies| {
+                    replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| "component.break_link returned no result".to_string())
+                }),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err(format!("`{label}` ended without a result")),
+        };
+        self.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
+        let result = self.after_command("component.break_link", &params, revision_before, selected_before, result);
+        if result.is_ok()
+            && was_empty
+            && self.session.forms_prototype.is_none()
+            && !self.docs.camera_recalled
+            && self.session.active_sketch.is_none()
+            && self.session.undo.len() <= 2
+            && crate::open_meshing::session_world(&self.session).bodies.len() == 1
+        {
+            self.fit_view();
+        }
+        if notify_operations {
+            let outcome = match &result {
+                Ok(_) => crate::operations::Outcome::Done,
+                Err(why) => crate::operations::Outcome::Failed(why.clone()),
+            };
+            crate::operations::ended(self, "agent", outcome);
+        }
+        let mut reply = match result {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        };
+        if let Some(level) = level {
+            reply["param_check"] = json!(level.name());
+        }
+        let _ = req.reply.send(reply);
+        ctx.request_repaint();
     }
 
     /// Each frame: exports that are done reply; a design change whose evaluation is in runs.
@@ -2370,6 +2688,9 @@ impl SolveApp {
         let custom_titlebar = self.custom_titlebar;
         let persist_design_present = self.services.persist_design.is_some();
         let start_page = self.home.open;
+        let quality = crate::prefs::drawn_quality(self);
+        #[cfg(test)]
+        let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
         let mut check_idle_release = false;
@@ -2427,9 +2748,12 @@ impl SolveApp {
                     check_idle_release = true;
                     continue;
                 }
-                let left = matches!(&job.work, Work::Ahead { doc, .. } if !shows_design(&slot.session, doc));
+                let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&slot.session, doc));
                 if left {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
+                        if let Work::BreakLink { progress, .. } = &job.work {
+                            progress.cancel();
+                        }
                         let _ = job.req.reply.send(design_replaced(&job.label));
                         check_idle_release = true;
                     }
@@ -2442,6 +2766,20 @@ impl SolveApp {
                 let Some(job) = slot.jobs.chat_jobs.job.take() else { continue };
                 need_repaint = true;
                 check_idle_release = true;
+                if matches!(job.work, Work::BreakLink { .. }) {
+                    let has_chat_turn = job.req.chat_turn.is_some();
+                    need_poll_repaint |= finish_background_break_link_job(
+                        slot,
+                        &mut bg,
+                        shared_chat.as_deref_mut().filter(|_| has_chat_turn),
+                        Some(frame_watch),
+                        job,
+                        quality,
+                        #[cfg(test)]
+                        &apply_gate,
+                    );
+                    continue;
+                }
                 if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
                     if !job.req.ticket.back() {
                         let _ = job.req.reply.send(stopped_reply(&job.label, true));
@@ -2529,7 +2867,7 @@ impl SolveApp {
                     let _ = job.req.reply.send(stopped_reply(&job.label, false));
                     continue;
                 }
-                let Work::Ahead { commands, doc, revision, tries, kept, answers } = job.work else { continue };
+                let Work::Ahead { commands, doc, revision, tries, kept, evaluated, answers } = job.work else { continue };
                 let same = Arc::ptr_eq(&slot.session.doc, &doc);
                 if !shows_design(&slot.session, &doc) {
                     let _ = job.req.reply.send(design_replaced(&job.label));
@@ -2551,6 +2889,11 @@ impl SolveApp {
                 // The change computed beside the window is applied on it: a frame stuck in that
                 // names it (#29140), as `run_control` names the shown tab's.
                 let _named = crate::frame_watch::background_request(frame_watch, &job.req);
+                if let Ok(mut model) = evaluated.lock()
+                    && let Some(model) = model.take()
+                {
+                    slot.session.prime(&model);
+                }
                 slot.session.model.keep(Some(kept));
                 let reply = crate::control::handle_background_slot(
                     slot,
@@ -2559,6 +2902,7 @@ impl SolveApp {
                     &job.req,
                 );
                 slot.session.model.keep(None);
+                slot.session.unprime();
                 bg.read_answers = None;
                 let _ = job.req.reply.send(reply);
             }
@@ -2583,10 +2927,10 @@ impl SolveApp {
         if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
             return;
         }
-        // Snapshot which background tabs are held by `file_load` or linked-hierarchy reservations
-        // before mutably borrowing `self.docs`.
+        // Snapshot which background tabs are held by `file_load` and which queued mutating
+        // requests are blocked by linked-hierarchy reservations before mutably borrowing `self.docs`.
         let mut held_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-        let mut reserved_reasons: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        let mut reserved_reasons: std::collections::BTreeMap<(u64, u64), String> = std::collections::BTreeMap::new();
         for idx in 0..self.docs.count() {
             if idx == self.docs.active {
                 continue;
@@ -2599,11 +2943,14 @@ impl SolveApp {
             }
             if self.file_load.holds_tab(slot.tab, slot.session.path.as_deref()) {
                 held_tabs.insert(slot.tab);
-            } else if let Some(front) = slot.jobs.chat_jobs.held.front()
-                && !is_read_only_request(front)
-                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, front.chat_turn.as_ref())
-            {
-                reserved_reasons.insert(slot.tab, reason);
+            } else {
+                for req in &slot.jobs.chat_jobs.held {
+                    if crate::SolveApp::is_mutating_existing_tab(req)
+                        && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, req.chat_turn.as_ref())
+                    {
+                        reserved_reasons.insert((slot.tab, req.serial), reason);
+                    }
+                }
             }
         }
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
@@ -2646,7 +2993,7 @@ impl SolveApp {
                 revoked_plugins: Vec::new(),
                 read_answers: None,
             };
-            for slot in docs.background_mut() {
+            'slots: for slot in docs.background_mut() {
                 if held_tabs.contains(&slot.tab) {
                     continue;
                 }
@@ -2670,8 +3017,8 @@ impl SolveApp {
                         break;
                     }
                     if let Some(front) = slot.jobs.chat_jobs.held.front()
-                        && !is_read_only_request(front)
-                        && let Some(reason) = reserved_reasons.get(&slot.tab)
+                        && crate::SolveApp::is_mutating_existing_tab(front)
+                        && let Some(reason) = reserved_reasons.get(&(slot.tab, front.serial))
                     {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
                             let _ = req.reply.send(json!({"ok": false, "error": reason}));
@@ -2711,6 +3058,7 @@ impl SolveApp {
                     need_repaint = true;
                     // A frame stuck in it names it (#29140), until the end of this request's turn.
                     let _named = crate::frame_watch::background_request(frame_watch, &req);
+                    let is_restore = is_restore_checkpoint_restore(&req);
                     let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let Some(req) = offload_background_chat_control(
                         slot,
@@ -2722,11 +3070,19 @@ impl SolveApp {
                         #[cfg(test)]
                         &apply_gate,
                     ) else {
+                        if is_restore {
+                            // A restore can change links/`document_id`; recompute `reserved_reasons` next frame.
+                            break 'slots;
+                        }
                         continue;
                     };
                     let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let reply = crate::control::handle_background_slot(slot, &mut bg, req_shared, &req);
                     let _ = req.reply.send(reply);
+                    if is_restore {
+                        // A restore can change links/`document_id`; recompute `reserved_reasons` next frame.
+                        break 'slots;
+                    }
                 }
             }
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
@@ -3252,6 +3608,41 @@ fn offload_background_chat_control(
     if is_read_only_request(&req) {
         return Some(req);
     }
+    if cfg!(not(target_arch = "wasm32"))
+        && !slot.session.provisional
+        && let Some(params) = break_link_request(&req)
+    {
+        if slot.jobs.chat_jobs.job.is_some() {
+            requeue_held(&mut slot.jobs.chat_jobs.held, req);
+            return None;
+        }
+        let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        if crate::control::request_scope_for_control(&slot.session, &req).is_err() {
+            return Some(req);
+        }
+        slot.session.set_validation(bg.preferences.validation);
+        crate::print_face_ui::sync(&mut slot.session, bg.preferences);
+        crate::dialogs_library::sync(&mut slot.session, bg.preferences);
+        let Some((work, done)) = start_break_link_worker(
+            &slot.session,
+            &req,
+            params,
+            level,
+            quality,
+            0,
+            #[cfg(test)]
+            apply_gate.clone(),
+        ) else {
+            return Some(req);
+        };
+        let job =
+            ControlJob { label: label_for(&bg.preferences.language, "component.break_link"), req, work, done, started: crate::now_ms(), steps: None };
+        // Never block the active viewport for `APPLY_AT_ONCE` on a background tab; `poll_background_chat_jobs`
+        // picks up the result once the worker finishes.
+        job.req.ticket.computing(false);
+        slot.jobs.chat_jobs.job = Some(job);
+        return None;
+    }
     // As on the window's own design (`ahead_here`): the readings a batch starts with are answered
     // on a copy too, and the design changes after them computed ahead.
     let (reads, commands) = ahead_here(&req.method, &req.params);
@@ -3259,11 +3650,17 @@ fn offload_background_chat_control(
     let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, reads, 0) else { return Some(req) };
     let job = ControlJob { label: label_for(&bg.preferences.language, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
     if within_wait_duration(apply_off_thread, &job.done).is_some() {
-        let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
+        let Work::Ahead { kept, evaluated, answers, .. } = job.work else { return Some(job.req) };
         bg.read_answers = answers;
+        if let Ok(mut model) = evaluated.lock()
+            && let Some(model) = model.take()
+        {
+            slot.session.prime(&model);
+        }
         slot.session.model.keep(Some(kept));
         let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &job.req);
         slot.session.model.keep(None);
+        slot.session.unprime();
         bg.read_answers = None;
         let _ = job.req.reply.send(reply);
         return None;
@@ -3271,6 +3668,124 @@ fn offload_background_chat_control(
     job.req.ticket.computing(false);
     slot.jobs.chat_jobs.job = Some(job);
     None
+}
+
+/// Apply a completed background-tab `Work::BreakLink` job via `accept_commands`, or retry / fall
+/// back cleanly when the background design moved concurrently (#35347). Returns `true` if a retry
+/// worker was queued onto `slot.jobs.chat_jobs.job`.
+#[allow(clippy::too_many_arguments)]
+fn finish_background_break_link_job(
+    slot: &mut crate::documents::DocSlot,
+    bg: &mut crate::control::BackgroundContext<'_>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    frame_watch: Option<&crate::frame_watch::Watch>,
+    job: ControlJob,
+    quality: solidcraft_engine::doc::display_quality::DisplayQuality,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> bool {
+    if !job.req.ticket.back() {
+        let _ = job.req.reply.send(stopped_reply(&job.label, false));
+        return false;
+    }
+    let ControlJob { req, work, started, label, .. } = job;
+    let Work::BreakLink { prepared, params, level, doc, revision, undo_len, path, tries, .. } = work else { return false };
+    if !shows_design(&slot.session, &doc) {
+        let _ = req.reply.send(design_replaced(&label));
+        return false;
+    }
+    let worker = prepared.try_recv();
+    let path_same = slot.session.path == path;
+    let undo_same = slot.session.undo.len() == undo_len;
+    let same = Arc::ptr_eq(&slot.session.doc, &doc) && slot.session.revision == revision && path_same && undo_same;
+    let stale = match &worker {
+        Ok(Ok(computed)) => !(path_same && undo_same && computed.is_current(&slot.session)),
+        Ok(Err(_)) | Err(_) => !same,
+    };
+    if stale {
+        if tries < MAX_TRIES && !slot.session.provisional {
+            crate::plugins::apply_policy(&mut slot.session, bg.preferences);
+            slot.session.set_validation(bg.preferences.validation);
+            crate::print_face_ui::sync(&mut slot.session, bg.preferences);
+            crate::dialogs_library::sync(&mut slot.session, bg.preferences);
+            if let Some((work, done)) = start_break_link_worker(
+                &slot.session,
+                &req,
+                params,
+                level,
+                quality,
+                tries + 1,
+                #[cfg(test)]
+                apply_gate.clone(),
+            ) {
+                req.ticket.computing(false);
+                slot.jobs.chat_jobs.job = Some(ControlJob { req, work, done, started, label, steps: None });
+                return true;
+            }
+        }
+        slot.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
+        let _named = frame_watch.map(|fw| crate::frame_watch::background_request(fw, &req));
+        let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &req);
+        let _ = req.reply.send(reply);
+        return false;
+    }
+    #[cfg(feature = "usage-stats")]
+    let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
+    let was_empty = slot.session.undo.len() <= 2 && slot.session.world_state().is_ok_and(|world| world.bodies.is_empty());
+    let result = match worker {
+        Ok(Ok(computed)) => {
+            let accepted = if req.chat_turn.is_some() {
+                let chat = shared_chat.unwrap_or(&mut slot.agent_chat);
+                let res = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, req.chat_turn.as_ref(), |session| {
+                    session.accept_commands(computed)
+                });
+                chat.clear_model_changes();
+                res
+            } else {
+                slot.session.accept_commands(computed)
+            };
+            accepted.map_err(|e| e.to_string()).and_then(|replies| {
+                replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| "component.break_link returned no result".to_string())
+            })
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!("`{label}` ended without a result")),
+    };
+    slot.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
+    crate::issue_report::ticket::log_command("component.break_link", &result, " on a background tab");
+    let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
+    match &result {
+        Ok(v) => {
+            if v.get("continuous").and_then(Value::as_bool) != Some(true) {
+                let cmd_label = crate::agent_label::name_in(language, "component.break_link");
+                slot.session.echo(tr!(language, "ui.command_done", command = cmd_label.as_str()));
+            }
+            if was_empty
+                && slot.session.active_sketch.is_none()
+                && slot.session.undo.len() <= 2
+                && crate::open_meshing::session_world(&slot.session).bodies.len() == 1
+            {
+                crate::control::fit_background_camera(&slot.session, &mut slot.cam, bg.view_fov);
+            }
+            if let Some(mut to) = slot.session.camera.take()
+                && to.is_valid()
+            {
+                to.up = slot.cam.up;
+                slot.cam = to;
+            }
+        }
+        Err(error) => {
+            slot.session.echo(crate::friendly_error("component.break_link", error));
+        }
+    }
+    let mut reply = match result {
+        Ok(result) => json!({"ok": true, "result": result}),
+        Err(error) => json!({"ok": false, "error": error}),
+    };
+    if let Some(level) = level {
+        reply["param_check"] = json!(level.name());
+    }
+    let _ = req.reply.send(reply);
+    false
 }
 
 #[cfg(test)]
@@ -4702,5 +5217,239 @@ mod tests {
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*h.app.session.doc == *twin.app.session.doc);
         assert_eq!(undo_len, twin.app.session.undo.len());
+    }
+
+    /// Build a saved assembly under `dir/asm/main.sc` that links `dir/parts/block.sc` via a
+    /// relative path, returning `(asm_path, linked_component_id)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_relative_linked_assembly(dir: &std::path::Path) -> (std::path::PathBuf, u64) {
+        let parts_dir = dir.join("parts");
+        let asm_dir = dir.join("asm");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::create_dir_all(&asm_dir).unwrap();
+        let part_path = parts_dir.join("block.sc");
+        let asm_path = asm_dir.join("main.sc");
+
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"body_name": "Block", "length": 20, "width": 14, "height": 8})).unwrap();
+        part.execute("solid.cylinder", &json!({"base": [10, 7, -1], "axis": [0, 0, 1], "radius": 3, "height": 10, "operation": "cut"})).unwrap();
+        part.execute("file.save", &json!({"path": part_path})).unwrap();
+
+        let mut asm = solidcraft_engine_app::session();
+        asm.execute("solid.box", &json!({"body_name": "Base", "length": 40, "width": 40, "height": 4})).unwrap();
+        asm.execute("file.save_as", &json!({"path": asm_path})).unwrap();
+        let inserted = asm.execute("component.insert_design", &json!({"path": part_path, "name": "LinkedPart", "translate": [5, 5, 4]})).unwrap();
+        let comp = inserted["component"].as_u64().expect("inserted component id");
+        asm.execute("file.save", &json!({})).unwrap();
+        let saved_doc = solidcraft_engine::io::read_design(&std::fs::read(&asm_path).unwrap()).unwrap();
+        let stored_link = &saved_doc.links.get(&comp).expect("link recorded").path;
+        assert!(!std::path::Path::new(stored_link).is_absolute(), "link path must be relative: {stored_link}");
+        (asm_path, comp)
+    }
+
+    #[test]
+    fn break_link_is_not_computed_ahead_and_runs_on_a_copy_in_a_dry_run() {
+        let params = json!({"component": 2});
+        assert!(!computes_ahead("component.break_link", &params));
+        assert!(runs_on_a_copy("component.break_link", &params));
+    }
+
+    /// #35347: `component.break_link` with a relative linked `.sc` file executes whole on a worker
+    /// with `session.path` preserved, lands via `accept_commands` with zero feature recomputation on
+    /// the window thread, preserves geometry, imported history, dirty state and undo, and matches a
+    /// synchronous window run.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn break_link_runs_off_thread_with_relative_link_and_matches_window_run() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let (asm_path, comp) = save_relative_linked_assembly(&h.dir);
+        h.app.run("doc.open", json!({"path": asm_path})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        assert!(!h.app.session.provisional);
+        assert!(!h.app.session.is_dirty());
+        assert_eq!(h.app.session.doc.links.len(), 1);
+        let original_doc = h.app.session.doc.clone();
+        let original_bodies = h.app.session.world_state().unwrap().bodies.len();
+        let original_gen = h.app.session.doc_revision();
+        let original_undo = h.app.session.undo.len();
+
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = json!({"command": "component.break_link", "params": {"component": comp}});
+        let (req, reply) = ControlRequest::new("engine.execute", request.clone());
+        assert!(req.ticket.take());
+        let left = h.app.offload_control_into(&h.ctx, req, JobTarget::App);
+        assert!(left.is_none(), "component.break_link leaves the window thread");
+        assert!(
+            matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::BreakLink { .. })),
+            "uses dedicated Work::BreakLink worker, not Work::Ahead"
+        );
+        assert!(Arc::ptr_eq(&original_doc, &h.app.session.doc), "window doc stays untouched while worker runs");
+        assert!(reply.try_recv().is_err());
+
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let accepted_recomputed = h.app.session.model.recomputed;
+
+        let beside = reply.try_recv().expect("answered once worker completed");
+        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["result"]["history"], true, "relative linked history brought in: {beside}");
+        assert!(beside["result"]["features"].as_array().is_some_and(|f| f.len() >= 2), "imported box + cylinder history: {beside}");
+        assert!(h.app.session.doc.links.is_empty(), "link removed");
+        assert!(h.app.session.is_dirty(), "session marked dirty");
+        assert!(h.app.session.doc_revision() > original_gen, "doc_generation incremented");
+        assert_eq!(h.app.session.undo.len(), original_undo + 1, "one undo step recorded");
+        assert_eq!(h.app.session.world_state().unwrap().bodies.len(), original_bodies, "geometry body count preserved");
+        assert_eq!(h.app.session.model.recomputed, accepted_recomputed, "world_state reuses the worker's evaluated model");
+        let off_thread_doc = h.app.session.doc.clone();
+        let off_thread_undo_len = h.app.session.undo.len();
+
+        // Undo restores the link and original document cleanly.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.links.len(), 1, "undo restores the link");
+        assert!(*h.app.session.doc == *original_doc, "undo restores original document");
+
+        // Synchronous twin on the window thread produces the identical reply, document, and undo depth.
+        let mut twin = crate::scenario::Harness::new();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        twin.app.run("doc.open", json!({"path": asm_path})).unwrap();
+        twin.app.session.settle_feature_checks(true);
+        let twin_recomputed_before = twin.app.session.model.recomputed;
+        let (req, at_once) = ControlRequest::new("engine.execute", request);
+        assert!(req.ticket.take());
+        let req = twin.app.offload_control_into(&twin.ctx, req, JobTarget::App).expect("runs synchronously");
+        twin.app.run_control(&twin.ctx, req);
+        assert_eq!(
+            accepted_recomputed,
+            twin.app.session.model.recomputed - twin_recomputed_before,
+            "features evaluated once on the worker, never re-evaluated on the window thread"
+        );
+        let here = at_once.try_recv().expect("answered synchronously");
+        assert_eq!(untimed(&beside), untimed(&here));
+        assert!(*off_thread_doc == *twin.app.session.doc, "off-thread doc matches synchronous run");
+        assert_eq!(off_thread_undo_len, twin.app.session.undo.len(), "off-thread undo depth matches synchronous run");
+    }
+
+    /// #35347: `component.break_link` targeting a background tab runs on a worker without switching
+    /// tabs or blocking the foreground window, resolves its relative link against that tab's path,
+    /// and preserves undo and history on the background tab.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn break_link_runs_off_thread_on_background_tab_with_relative_link() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let (asm_path, comp) = save_relative_linked_assembly(&h.dir);
+        h.app.run("doc.open", json!({"path": asm_path})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        let doc_a = h.app.session.document_id.clone();
+
+        // Open Tab B and leave Tab A in the background.
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.sphere", json!({"diameter": 8})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        let doc_b = h.app.session.document_id.clone();
+        let doc_b_before = h.app.session.doc.clone();
+        assert_ne!(doc_a, doc_b);
+
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req, reply) =
+            ControlRequest::new("engine.execute", json!({"document": doc_a, "command": "component.break_link", "params": {"component": comp}}));
+        tx.send(req).unwrap();
+        h.frames(2);
+
+        assert_eq!(h.app.session.document_id, doc_b, "foreground tab stayed on Tab B");
+        assert!(reply.try_recv().is_err(), "worker is gated off-thread");
+        let bg_job_is_break_link =
+            h.app.docs.slot(0).and_then(|slot| slot.jobs.chat_jobs.job.as_ref()).is_some_and(|job| matches!(job.work, Work::BreakLink { .. }));
+        assert!(bg_job_is_break_link, "background tab queued Work::BreakLink off-thread");
+
+        h.app.apply_gate = None;
+        let _ = gate_tx.send(());
+        let got = frames_until(&mut h, &reply);
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["result"]["history"], true, "background relative linked history brought in: {got}");
+        assert!(got["result"]["features"].as_array().is_some_and(|f| f.len() >= 2), "{got}");
+        assert_eq!(h.app.session.document_id, doc_b, "foreground tab remained Tab B");
+        assert!(Arc::ptr_eq(&doc_b_before, &h.app.session.doc), "foreground Tab B untouched");
+
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+        assert!(h.app.session.doc.links.is_empty(), "background tab link broken");
+        assert!(h.app.session.is_dirty(), "background tab marked dirty");
+        assert_eq!(h.app.session.undo.len(), 1, "background tab undo recorded");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.links.len(), 1, "background tab undo restores link");
+    }
+
+    /// #35347: a concurrent user edit while `Work::BreakLink` computes on the worker must never be
+    /// overwritten; the stale worker result is discarded and retried against the updated session so
+    /// both edits and their undo steps remain intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn break_link_concurrent_edit_retries_without_corrupting_session() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let (asm_path, comp) = save_relative_linked_assembly(&h.dir);
+        h.app.run("doc.open", json!({"path": asm_path})).unwrap();
+        h.app.session.settle_feature_checks(true);
+
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "component.break_link", "params": {"component": comp}}));
+        assert!(req.ticket.take());
+        let left = h.app.offload_control_into(&h.ctx, req, JobTarget::App);
+        assert!(left.is_none());
+
+        // User edits the design while the worker is still computing against the previous snapshot.
+        h.app
+            .run(
+                "solid.box",
+                json!({"body_name": "ConcurrentBox", "corner": [60, 0, 0], "length": 6, "width": 6, "height": 6, "operation": "new_body"}),
+            )
+            .unwrap();
+        h.app.session.settle_feature_checks(true);
+        assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b.name == "ConcurrentBox"));
+
+        // Release the first (now stale) worker; remove gate so the retry completes freely.
+        h.app.apply_gate = None;
+        let _ = gate_tx.send(());
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+
+        // Stale result must not be applied; a retry job (`tries == 1`) is queued instead.
+        assert!(reply.try_recv().is_err(), "stale worker result must not reply");
+        assert!(
+            matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::BreakLink { tries: 1, .. })),
+            "retried BreakLink on the updated session"
+        );
+        assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b.name == "ConcurrentBox"));
+        assert_eq!(h.app.session.doc.links.len(), 1, "link not broken until retry lands");
+
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let got = reply.try_recv().expect("retry answered");
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["result"]["history"], true, "{got}");
+        assert!(h.app.session.doc.links.is_empty(), "link broken after retry");
+        let bodies: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert!(bodies.iter().any(|b| b == "ConcurrentBox"), "concurrent edit preserved: {bodies:?}");
+        assert!(bodies.iter().any(|b| b == "Base"), "base body preserved: {bodies:?}");
+        assert_eq!(h.app.session.undo.len(), 2, "both concurrent edit and Break Link are separate undo steps");
+
+        // Undoing Break Link restores the link while keeping the concurrent edit.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.links.len(), 1);
+        assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b.name == "ConcurrentBox"));
     }
 }
