@@ -2626,8 +2626,11 @@ pub fn draft_with_rounds(
 /// [`draft_with_rounds`], saying which full rounds followed the walls: the faces of the rounds,
 /// by their record indices through `order` as `faces` gives the walls, where the run with them
 /// following built the body; none where no round followed, the rounds were kept (`rounds`
-/// false), or the second run built it with them kept. A caller that expected a round to follow
-/// reads here whether it did.
+/// false), the second run built it with them kept, or the draft was made by running a picked
+/// round's cone out past its apex (solidcraft#37939), which drafts again apart from this and
+/// says nothing of its rounds. So none can mean a round followed there; a caller that expected
+/// a round to follow and reads none takes it as not followed, which errs on the side of a
+/// refusal. A caller that expected a round to follow reads here whether it did.
 ///
 /// # Errors
 /// Those of [`draft_with_rounds`].

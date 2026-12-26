@@ -24676,6 +24676,45 @@ mod full_round_follow {
         assert_eq!(b.counts().unwrap()[0], 6);
     }
 
+    /// `walls_end_on_their_rounds` at the edges of its margin along a wall (bherbruck's lug and
+    /// dent, #34515's review of 12-25): the half pad as it stands, its round (r 6 about x = 9,
+    /// y = 0, along z) read as a follower at its own size with a tolerance of 1e-4 (its span
+    /// taken past both ends, so the vertices where the walls meet it, at z 0 and 8, are judged).
+    /// On its own lines every face passes. With the axis moved back along the pull by `d` (the
+    /// line down the wall by `d`), the walls' top vertices stand past their lines toward the tip,
+    /// a lug; moved forward, the round's ends stand past them down the walls, a dent. Either
+    /// passes within `sqrt(2 r' tol)` = sqrt(2 x 6 x 1e-4) = 0.0346 and fails past it.
+    #[test]
+    fn a_wall_past_its_round_s_line_fails_only_past_the_margin_along_the_wall() {
+        use solidcore::offset::draft::{walls_end_on_their_rounds, FollowedRound};
+        all_fixes();
+        let b = half_pad();
+        let round = |d: f64| FollowedRound {
+            origin: solidcore::geom::vector3d::Point3::new(9.0 - d, 0.0, 0.0),
+            axis: Vec3::Z,
+            radius: 6.0,
+            walls: [(Vec3::Y, Vec3::X * -1.0), (Vec3::Y * -1.0, Vec3::X * -1.0)],
+            along: (-1.0, 9.0),
+            tol: 1e-4,
+        };
+        for (d, ends) in [
+            (0.0, true),
+            (0.01, true),
+            (-0.01, true),
+            (0.1, false),
+            (-0.1, false),
+        ] {
+            let mut got = None;
+            with_body("LocalOperation", &b, |_, brep| {
+                let faces = brep.face_list().to_vec();
+                got = Some(walls_end_on_their_rounds(brep, &faces, &[round(d)])?);
+                Ok(false)
+            })
+            .unwrap();
+            assert_eq!(got, Some(ends), "the line moved {d} along the pull");
+        }
+    }
+
     /// 3 degrees, radians.
     const THREE: f64 = 0.052_359_877_559_829_89;
     /// 25 degrees, radians.

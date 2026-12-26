@@ -1258,9 +1258,12 @@ pub struct FollowedRound {
 /// walls ([`FollowedRound`]), within the round's length along its axis: no vertex of a plane
 /// among them on a wall's drafted plane lies past the line where the wall touches the new
 /// cylinder, toward the round's tip, and no vertex of any other face among them on the new
-/// cylinder lies past that line of the wall nearer it, down the wall. A vertex counts as on the
-/// plane or the cylinder, and as past a line, by more than ten times the larger of its own
-/// tolerance and the round's: a vertex on the line within its tolerance passes. A face the
+/// cylinder lies past that line of the wall nearer it, down the wall. With `tol` the larger of
+/// the vertex's own tolerance and the round's, a vertex counts as on the plane or the cylinder
+/// within ten times `tol`, and as past a line by more than the larger of that and
+/// `sqrt(2 r' tol)`: where the wall meets the cylinder they touch, so a vertex on both within
+/// `tol` (a corner the local operation solves there) can lie that far along the wall from the
+/// line, and passes; a wall run on by more (a lug, a dent) fails. A face the
 /// draft moved that still stands beside the old line instead (a wall running on, across a
 /// pocket whose floor lay on the line where the round began, to that old line: a flat lug out
 /// of a round whose walls lean out, a flat dent in one whose walls lean in, bherbruck's
@@ -1283,9 +1286,12 @@ pub fn walls_end_on_their_rounds(
         );
         for v in vertices(b, f, None, false, None)? {
             let p = b.vertex(v)?.point;
-            let margin = 10.0 * crate::topology::vertex::tolerance(b, v)?;
+            let own = crate::topology::vertex::tolerance(b, v)?;
             for round in rounds {
-                let margin = margin.max(10.0 * round.tol);
+                let tol = own.max(round.tol);
+                let margin = 10.0 * tol;
+                // along a wall, from the line where it touches the cylinder
+                let along_wall = margin.max((2.0 * round.radius.abs() * tol).sqrt());
                 let to = p - round.origin;
                 let t = to.dot(round.axis);
                 if !(t > round.along.0 + margin && t < round.along.1 - margin) {
@@ -1296,7 +1302,9 @@ pub fn walls_end_on_their_rounds(
                 let past = |(m, w): (Vec3, Vec3)| (q - m * round.radius).dot(w);
                 if on_plane {
                     for wall in round.walls {
-                        if (q.dot(wall.0) - round.radius).abs() <= margin && past(wall) < -margin {
+                        if (q.dot(wall.0) - round.radius).abs() <= margin
+                            && past(wall) < -along_wall
+                        {
                             return Ok(false);
                         }
                     }
@@ -1304,7 +1312,7 @@ pub fn walls_end_on_their_rounds(
                     let [a, c] = round.walls;
                     let near = |(m, _): (Vec3, Vec3)| (q - m * round.radius).length();
                     let wall = if near(a) <= near(c) { a } else { c };
-                    if past(wall) > margin {
+                    if past(wall) > along_wall {
                         return Ok(false);
                     }
                 }
