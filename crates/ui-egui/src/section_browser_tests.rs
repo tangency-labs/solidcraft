@@ -2309,7 +2309,10 @@ fn a_section_box_is_set_saved_and_opened_again_in_the_window() {
     assert!(h.app.session.section.is_empty(), "nothing changes before Save");
     ok(&mut h);
     let b = h.app.session.section_box().expect("the section is a box");
-    assert!((b.min - Vec3::new(20.0, 15.0, 10.0)).len() < 1e-9 && (b.max - Vec3::new(40.0, 25.0, 20.0)).len() < 1e-9, "{b:?}");
+    assert!(
+        (b.min - cad_values::Vec3::new(20.0, 15.0, 10.0)).len() < 1e-9 && (b.max - cad_values::Vec3::new(40.0, 25.0, 20.0)).len() < 1e-9,
+        "{b:?}"
+    );
     assert_eq!(h.app.session.doc.saved_sections.len(), 1);
 
     h.app.run("edit.undo", json!({})).unwrap();
@@ -2389,6 +2392,8 @@ fn a_section_box_says_what_is_wrong_with_it() {
     assert_eq!(box_corners(&mut h), [[-5.0, 110.0], [-5.0, 45.0], [-5.0, 35.0]]);
     type_into(&mut h, "X from", "200 mm");
     assert!(said(&mut h, "Each side must stay at least 0.01 mm before the opposite one."));
+    type_into(&mut h, "Space", "-1 mm");
+    assert!(said(&mut h, "Space must be a length of 0 or more."));
     crate::dialogs::cancel(&mut h.app);
 
     // A plane on show leaves no room for a box beside it.

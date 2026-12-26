@@ -293,6 +293,9 @@ pub(super) fn params(s: &Session, d: &Dialog, preview: bool) -> Result<Value, St
     if !preview && let Some(why) = &to_box.problem {
         return Err(why.clone());
     }
+    if !preview && space_of(s, &to_box.space).is_none() {
+        return Err(tr!("section.box_space_wrong").into());
+    }
     let b = to_box.bounds(s)?;
     let (min, max): ([f64; 3], [f64; 3]) = (b.min.into(), b.max.into());
     let mut p = json!({"box": {"min": min, "max": max}, "hatch": hatch});
@@ -307,7 +310,16 @@ pub(super) fn params(s: &Session, d: &Dialog, preview: bool) -> Result<Value, St
 pub(super) fn mode_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     let Kind::Section { to_box, .. } = &d.kind else { return };
     let mut by = usize::from(to_box.on);
-    render(host, [Field::segments("section_by", "ui.split_body.cut_with", &mut by, &["ui.plane", "ui.box"], &[])]);
+    render(
+        host,
+        [Field::segments(
+            "section_by",
+            "ui.split_body.cut_with",
+            &mut by,
+            &["ui.plane", "ui.box"],
+            &["dialog:section_by:plane", "dialog:section_by:box"],
+        )],
+    );
     choose(&app.session, d, by == 1);
 }
 
@@ -333,6 +345,8 @@ pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
         render(host, [Field::hint("section_box_problem", why)]);
     } else if form.fit.is_some() {
         render(host, [Field::hint("section_box_measuring", tr!("section.box_measuring"))]);
+    } else if space_of(s, &form.space).is_none() {
+        render(host, [Field::hint("section_box_space", tr!("section.box_space_wrong"))]);
     } else if let Err(why) = form.bounds(s) {
         render(host, [Field::hint("section_box_sides", &why)]);
     } else if form.empty(s) {
@@ -421,7 +435,7 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         let (i, far) = arrows.iter().map(|a| off(a, p)).enumerate().min_by(|a, b| a.1.total_cmp(&b.1))?;
         (far <= REACH).then_some((i, p))
     });
-    let mut moved = None;
+    let (mut moved, mut held) = (None, false);
     for (i, a) in arrows.iter().enumerate() {
         let area = match nearest {
             Some((n, p)) if n == i => egui::Rect::from_center_size(p, egui::Vec2::splat(2.0 * REACH)),
@@ -430,6 +444,7 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         };
         let id = egui::Id::unique(("sc_section_box", a.axis, a.end));
         let r = crate::motion::handle(ui, area, id, egui::Sense::DRAG);
+        held |= r.dragged() || r.drag_stopped();
         let axis = AXES[a.axis].1;
         let (from, to) = (lowest[a.axis], highest[a.axis]);
         let now = if a.end == 0 { from } else { to };
@@ -480,5 +495,10 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     if let Some((axis, end, text, p)) = moved {
         crate::canvas::note_at(painter, p, &format!("{} {text}", AXES[axis].0));
         form.sides[axis][end] = text;
+    }
+    if held {
+        // A click in the view gives the form's first value the keyboard. That is the space here,
+        // and the next number typed is not meant for it.
+        d.restore_value_focus = false;
     }
 }

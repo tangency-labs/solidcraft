@@ -10,6 +10,7 @@
     "section.box_sides": "Each side must stay at least {least} before the opposite one.",
     "section.box_space": "Space",
     "section.box_space_help": "How far the box stands off the parts.",
+    "section.box_space_wrong": "Space must be a length of 0 or more.",
     "section.box_to": "{axis} to",
     "section.box_until": "to"
   },
@@ -24,6 +25,7 @@
     "section.box_sides": "يجب أن يبقى كل جانب قبل الجانب المقابل بمقدار {least} على الأقل.",
     "section.box_space": "المسافة",
     "section.box_space_help": "المسافة بين الصندوق والأجزاء.",
+    "section.box_space_wrong": "يجب أن تكون المسافة طولًا يساوي 0 أو أكثر.",
     "section.box_to": "{axis} إلى",
     "section.box_until": "إلى"
   },
@@ -38,6 +40,7 @@
     "section.box_sides": "Jede Seite muss mindestens {least} vor der gegenüberliegenden bleiben.",
     "section.box_space": "Abstand",
     "section.box_space_help": "So weit steht der Quader von den Teilen ab.",
+    "section.box_space_wrong": "Der Abstand muss eine Länge von 0 oder mehr sein.",
     "section.box_to": "{axis} bis",
     "section.box_until": "bis"
   },
@@ -52,6 +55,7 @@
     "section.box_sides": "כל צד חייב להישאר לפחות {least} לפני הצד הנגדי.",
     "section.box_space": "מרווח",
     "section.box_space_help": "המרחק בין התיבה לחלקים.",
+    "section.box_space_wrong": "המרווח חייב להיות אורך של 0 או יותר.",
     "section.box_to": "{axis} עד",
     "section.box_until": "עד"
   },
@@ -66,6 +70,7 @@
     "section.box_sides": "各面は反対側の面より {least} 以上手前にある必要があります。",
     "section.box_space": "余白",
     "section.box_space_help": "ボックスとパーツの間隔です。",
+    "section.box_space_wrong": "余白には 0 以上の長さを指定してください。",
     "section.box_to": "{axis} の終了",
     "section.box_until": "～"
   },
@@ -80,6 +85,7 @@
     "section.box_sides": "각 면은 반대쪽 면보다 {least} 이상 앞에 있어야 합니다.",
     "section.box_space": "여유",
     "section.box_space_help": "상자와 부품 사이의 거리입니다.",
+    "section.box_space_wrong": "여유는 0 이상의 길이여야 합니다.",
     "section.box_to": "{axis} 끝",
     "section.box_until": "~"
   },
@@ -94,6 +100,7 @@
     "section.box_sides": "Mỗi mặt phải cách mặt đối diện ít nhất {least}.",
     "section.box_space": "Khoảng cách",
     "section.box_space_help": "Khoảng cách từ hộp đến các chi tiết.",
+    "section.box_space_wrong": "Khoảng cách phải là độ dài từ 0 trở lên.",
     "section.box_to": "{axis} đến",
     "section.box_until": "đến"
   },
@@ -108,6 +115,7 @@
     "section.box_sides": "每一侧与对侧之间必须至少相距 {least}。",
     "section.box_space": "间距",
     "section.box_space_help": "长方体与零件之间的距离。",
+    "section.box_space_wrong": "间距必须是大于或等于 0 的长度。",
     "section.box_to": "{axis} 终点",
     "section.box_until": "至"
   }
