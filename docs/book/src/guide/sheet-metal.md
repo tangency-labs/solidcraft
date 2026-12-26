@@ -327,7 +327,12 @@ to the sheet, on a line in the flat chosen so that the edges nearest each other 
 faces) run parallel, the rule's **gap** apart, either side of the plane halfway between the
 flanges. Flanges at 72° get slanted
 ends in the flat; corners that aren't square close the same way, and at 90° it is the corner
-the rule always gave. A corner that can't be closed (a gap under 0.01 mm, flanges bending
+the rule always gave. Where one flange would end square to its own bend and the other slanted
+by more than about 40°, cutting both back would leave a slot as deep as the sheet is thick, so
+the slanted one covers the other instead: beside a 45° flange, a 90° wall runs on over the
+flange's end, and the flange stops the gap short of the wall's inside face, whichever was made
+first. A 90° wall beside a 60°, 75° or 120° flange is cut back like the flange. A corner that
+can't be closed (a gap under 0.01 mm, flanges bending
 opposite ways, ends that would overlap in the flat pattern) stays open, and the flange feature
 reports a warning saying where. A flange added by a later feature closes the corner with the
 flange already there in the same way: the earlier flange runs on to meet it. To keep a flange
