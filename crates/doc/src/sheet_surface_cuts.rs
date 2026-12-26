@@ -2057,15 +2057,42 @@ pub(crate) fn cut(
     }
     let built = out.build().map_err(|e| e.to_string())?;
     kept_bends(&read.stretches, now, &built, &out.regions)?;
+    let moved = bends_off(sk, &out, read.bend_gone);
     if weigh {
-        weighed(sk, &out, &built, now, read.shadowed)?;
+        weighed(sk, &out, &built, now, read.shadowed, 0.0)?;
+    } else if moved > 0.0 {
+        weighed(sk, &out, &built, now, read.shadowed, moved)?;
     }
     Ok((out, built))
 }
 
+/// How far (mm³) the sheet `out` that a cut of `sk` was read into may weigh off the cut itself for
+/// what its bends' ends make of the panels: 0 where no bend's end moved and none went whole (`gone`).
+/// Where a bend ends is read off its panels' outlines again after a cut, and each panel's band stops
+/// within a few thousandths of a millimetre of what bounds it there, so each end may be off by that
+/// much of the bend's section. A bend's end that takes more than that, or leaves it behind, was read
+/// wrong (a wedge lost beside a tear relief's slit, a relief's slot filled again once its bend is gone,
+/// #36777), so such a cut is weighed whatever the checking asked for.
+fn bends_off(sk: &SurfaceSheet, out: &SurfaceSheet, gone: bool) -> f64 {
+    const OFF: f64 = 4e-3;
+    let t = sk.sheet.thickness;
+    sk.sheet
+        .joints
+        .iter()
+        .zip(&out.sheet.joints)
+        .filter_map(|(was, now)| match (&was.kind, &now.kind) {
+            (JointKind::Bend(a), JointKind::Bend(b)) if gone || a.ends != b.ends || a.relief != b.relief => {
+                Some(OFF * t * (b.allowance(t, sk.sheet.k_factor).abs() + 2.0 * (b.setback(t).abs() + t)))
+            }
+            _ => None,
+        })
+        .sum()
+}
+
 /// Whether `built`, the sheet `out` that the cut of `sk` to `now` was read into, weighs what `now`
-/// does. A shadow takes more than the cut did, and all the cut made lies in panels read.
-fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shadowed: bool) -> std::result::Result<(), String> {
+/// does, to a rounding and `slack` (mm³). A shadow takes more than the cut did, and all the cut made
+/// lies in panels read.
+fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shadowed: bool, slack: f64) -> std::result::Result<(), String> {
     let weigh = |b: &Body| solidcraft_kernel::measure_mass(b).map(|m| m.volume).map_err(|e| e.to_string());
     let (v, w) = (weigh(built)?, weigh(now)?);
     // What the cut's new tabs weigh more flat than they did bent. Unfolded, a tab lay flat
@@ -2082,11 +2109,12 @@ fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shad
             .sum()
     };
     let v = v - flat_more;
+    let slack = slack + 1e-6 * w.abs().max(1.0);
     if shadowed {
-        if v > w + 1e-6 * w.abs().max(1.0) {
+        if v > w + slack {
             return Err(format!("can't be kept in the sheet yet: its shadow keeps {:.4} mm³ the cut took", v - w));
         }
-    } else if (v - w).abs() > 1e-6 * w.abs().max(1.0) {
+    } else if (v - w).abs() > slack {
         return Err(format!("can't be kept in the sheet yet: it reaches a bend or a seam ({:.4} mm³ the sheet's panels don't show)", (v - w).abs()));
     }
     Ok(())
@@ -2183,6 +2211,8 @@ struct Read {
     claimed: BTreeSet<usize>,
     /// The stretches of bends its cuts across joints reach.
     stretches: Vec<Stretch>,
+    /// Whether the cut took a stretch of a bend whole, with no wall of its own there.
+    bend_gone: bool,
 }
 
 /// A piece of a panel a cut parted from it, holding none of its joints: it stays where it was, in
@@ -2597,7 +2627,10 @@ fn onto_panels(
         let flat = if sk.unfolded { flat_gone(sk, (was, &qa), (now, &qb), walls, tol)? } else { None };
         if let Some(gone) = &flat {
             for g in gone {
-                if !spans_joint(&pieces, g, tol)? {
+                // A region within one flat panel is that panel's own, read below. One that lies
+                // on a roll alone is kept here too: laid flat, the roll's surface has no slab
+                // for a reading of its own.
+                if !spans_joint(&pieces, g, tol)? && !holder(&pieces, g).is_some_and(|p| rolled(sk, p)) {
                     continue;
                 }
                 let anchor = holder(&pieces, g).ok_or("leaves no panel of the sheet any material: not supported yet")?;
@@ -3024,6 +3057,7 @@ fn onto_panels(
             let anchor = holder(pieces, region).ok_or("leaves no panel of the sheet any material: not supported yet")?;
             let back = dev.placements.get(anchor).copied().flatten().ok_or("a panel of the sheet has no place in the flat")?.inverse();
             out.sheet.cuts.push(Cut { panel: anchor, region: back.region(region) });
+            taken.bend_gone = true;
         }
     }
     if strict {
@@ -3203,6 +3237,11 @@ fn spans_joint(pieces: &[(Piece, Region2)], g: &Region2, tol: f64) -> std::resul
         }
     }
     Ok(panels.len() > 1)
+}
+
+/// Whether panel `p` of `sk` is a roll: a panel of a curved surface.
+fn rolled(sk: &SurfaceSheet, p: usize) -> bool {
+    sk.sheet.panels.get(p).is_some_and(|panel| !matches!(panel.surface, Surface::Plane))
 }
 
 /// Unfolded, what went through the sheet, read over the whole flat at once in its chart (see

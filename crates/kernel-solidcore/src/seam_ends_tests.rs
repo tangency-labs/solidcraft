@@ -144,13 +144,34 @@ fn a_tied_chamfer_has_its_first_distance_along_the_surface_sewn_first_however_it
                 let seam = [Vec3::new(10.0, 0.0, 0.0)];
                 for (flip, off) in [false, true].into_iter().flat_map(|flip| [0.0, 3e-16, -3e-16].map(|off| (flip, off))) {
                     let what = format!("drawn at {drawn}, {past} past, floor first {floor_first}, flip {flip}, {off:e} off");
-                    let first = FirstFace { along: Some(at(0.0, -half + off, half)), flip };
+                    let first = FirstFace { along: Some(at(0.0, -half + off, half)), flip, sewn_from: None };
                     let b =
                         chamfer_sides_carrying_face(body, &seam, 3.0, ChamferSide::Distance(1.5), first).unwrap_or_else(|e| panic!("{what}: {e}"));
                     let (on_floor, on_wall) = if floor_first == flip { (1.5, 3.0) } else { (3.0, 1.5) };
                     assert!(corner_at(&b, at(0.0, on_floor, 0.0)) && corner_at(&b, at(0.0, 0.0, -on_wall)), "{what}");
                 }
             }
+        }
+    }
+}
+
+/// #32436: a chamfer of 3 and 1.5 along the surface it names, on a floor (y 0..30) that runs on past
+/// the ends of the wall under its edge (z -10..0), so that the seam's ends are set apart: the kept
+/// faces still say which surface each is from.
+#[test]
+fn a_chamfer_along_the_surface_it_names_finds_it_with_the_seams_ends_set_apart() {
+    let plane = |y: Vec3| Plane::new(Vec3::ZERO, Vec3::X, y).unwrap();
+    let (floor, wall) = (rect(&plane(Vec3::Y), -5.0, 0.0, 25.0, 30.0), rect(&plane(Vec3::Z), 0.0, -10.0, 20.0, 0.0));
+    for floor_first in [true, false] {
+        let sewn = stitch(&if floor_first { [&floor, &wall] } else { [&wall, &floor] }, 0.0).unwrap();
+        let apart = seam_ends_set_apart(&sewn).unwrap().expect("the floor runs on past the wall's ends");
+        for (surface, flip) in [(0, false), (0, true), (1, false), (1, true)] {
+            let what = format!("floor first {floor_first}, along surface {surface}, flip {flip}");
+            let first = FirstFace { along: None, flip, sewn_from: Some(surface) };
+            let b = chamfer_sides_carrying_face(&apart.kept, &[Vec3::new(10.0, 0.0, 0.0)], 3.0, ChamferSide::Distance(1.5), first)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (on_floor, on_wall) = if ((surface == 0) == floor_first) != flip { (3.0, 1.5) } else { (1.5, 3.0) };
+            assert!(corner_at(&b, Vec3::new(0.0, on_floor, 0.0)) && corner_at(&b, Vec3::new(0.0, 0.0, -on_wall)), "{what}");
         }
     }
 }
@@ -173,7 +194,7 @@ fn a_tie_goes_with_the_rest_of_its_seam() {
         for (along, floors) in [(Vec3::new(0.0, 1.0, 1.0), false), (Vec3::new(0.0, -1.0, -1.0), true), (Vec3::new(-1.0, 1.0, 1.0), floor_first)] {
             for flip in [false, true] {
                 let what = format!("floor first {floor_first}, along {along:?}, flip {flip}");
-                let first = FirstFace { along: Some(along), flip };
+                let first = FirstFace { along: Some(along), flip, sewn_from: None };
                 assert_eq!(sewn_seam_changing_chamfer_side(&sewn, std::slice::from_ref(&seam), first).unwrap(), None, "{what}");
                 let b = chamfer_sides_carrying_face(&sewn, &seam, 3.0, ChamferSide::Distance(1.5), first).unwrap_or_else(|e| panic!("{what}: {e}"));
                 let (on_floor, on_wall) = if floors == flip { (1.5, 3.0) } else { (3.0, 1.5) };

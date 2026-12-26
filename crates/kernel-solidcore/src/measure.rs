@@ -101,7 +101,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     };
     if let Some(cell) = &b.volume
         && let Ok(mut vslot) = cell.lock()
-        && vslot.is_none()
+        && !matches!(*vslot, Some((0, _)))
     {
         *vslot = Some((0, volume));
     }
@@ -254,18 +254,19 @@ pub fn levels_along_direction(b: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]>
 /// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own
 /// reach ([`levels_along`]), and only the box's corners to read.
 pub fn box_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
+    Ok(corner_levels(b, plane)?.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], &level| [low.min(level), high.max(level)]))
+}
+
+/// The heights of the eight corners of `b`'s exact box over `plane`, along its normal.
+pub(crate) fn corner_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 8]> {
     let bb = b.exact_bounds()?;
-    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
-    for k in 0..8 {
-        let c = Vec3::new(
+    Ok(std::array::from_fn(|k| {
+        plane.height(Vec3::new(
             if k & 1 == 0 { bb.min.x } else { bb.max.x },
             if k & 2 == 0 { bb.min.y } else { bb.max.y },
             if k & 4 == 0 { bb.min.z } else { bb.max.z },
-        );
-        let level = plane.height(c);
-        span = [span[0].min(level), span[1].max(level)];
-    }
-    Ok(span)
+        ))
+    }))
 }
 
 /// Whether some of `b` lies more than `tol` past `plane` (along its normal), when its box or its vertices tell:
@@ -354,6 +355,22 @@ mod tests {
         assert!(super::line_meets_box(&b, Vec3::new(20.00001, 10.0, 0.0), Vec3::Z), "just past a side");
         assert!(!super::line_meets_box(&b, Vec3::new(20.002, 10.0, 0.0), Vec3::Z), "clear of a side");
         assert!(!super::line_meets_box(&b, Vec3::new(10.0, 10.0, 0.0), Vec3::ZERO) && !super::line_meets_box(&Aabb3::EMPTY, Vec3::ZERO, Vec3::Z));
+    }
+
+    /// A rough volume is kept for the next rough question only: the exact one is still measured, is
+    /// what every later question gets, its copies' too.
+    #[test]
+    fn a_rough_volume_never_stands_in_for_the_exact_one() {
+        let exact = torus(Vec3::ZERO, 10.0, 3.0).unwrap().measured_volume().unwrap();
+        let ring = torus(Vec3::ZERO, 10.0, 3.0).unwrap();
+        let kept = |b: &Body| b.volume.as_ref().and_then(|c| *c.lock().unwrap());
+        let rough = ring.rough_volume().unwrap();
+        assert!((rough - exact).abs() <= 10.0 * crate::body::ROUGH * exact, "{rough} vs {exact}");
+        assert_eq!(kept(&ring), Some((crate::body::ROUGH.to_bits(), rough)));
+        let copy = ring.clone();
+        assert_eq!(copy.measured_volume().unwrap().to_bits(), exact.to_bits());
+        assert_eq!(kept(&ring), Some((0, exact)));
+        assert_eq!(ring.rough_volume(), Some(exact));
     }
 
     #[test]
