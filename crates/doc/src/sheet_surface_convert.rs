@@ -13,7 +13,8 @@
 //! engrave is no panel: its recess is kept on the panel round it, as deep as its floor lies
 //! behind that panel's face. Recognize reads a body that is sheet metal already
 //! (`SheetFaces::Sheet`): its larger side, every face of which has its other side one thickness
-//! behind it, the shell's or the plate's own recesses kept. The sheet
+//! behind it, the shell's or the plate's own recesses and countersinks kept, from whichever side
+//! they open. The sheet
 //! is the rule's, as the tooling makes it: the rule's thickness, taken into the material from
 //! that side whatever the body's, and its bends at the rule's radius. A cylinder modelled between
 //! two planes, its inside radius short of `ROLL_FROM` (10^0.7, about 5) thicknesses, is a bend at
@@ -1268,11 +1269,12 @@ fn charted_on(f: &Shape, g: &Shape) -> Option<(Shape, Vec2)> {
 /// the boss's faces: its walls and the faces level with the face in front of it; walls of the
 /// sheet bent up from the face, whose faces in front are only their ends, are none); a floor facing
 /// the way the face does behind it (a recess: its walls and floors, a hole through its floor or
-/// not); the face's other side, or a floor facing away (a hole through); or none of these.
+/// not); the face's other side, or a floor facing away (a hole through: its walls); or none of
+/// these.
 enum Opening {
     Raised(usize, BTreeSet<usize>),
     Recess(BTreeSet<usize>),
-    Through,
+    Through(BTreeSet<usize>),
     Open,
 }
 
@@ -1381,7 +1383,8 @@ pub fn measure_sheet_to_recognize(mb: &ModelBody, face: Option<Vec3>, skip: &[Ve
 
 fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat, require_all: bool) -> Result<SheetMeasure> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
-    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, require_all)? {
+    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, require_all, false)?
+    {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1394,7 +1397,7 @@ fn measure_sheet(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &c
 pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: ConvertRule, to_world: &crate::Mat) -> Option<f64> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
     let source = plain.as_ref().map_or(mb, |(p, _)| p);
-    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, true) {
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, true, false) {
         Ok(Reading::Converted(c)) => c.own_gap,
         _ => None,
     }
@@ -1433,14 +1436,31 @@ pub(crate) fn convert_surfaces_checked(
     to_world: &crate::Mat,
     require_all: bool,
 ) -> Result<SurfaceConversion> {
-    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, require_all)? {
+    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, require_all, true)? {
+        Reading::Converted(c) => Ok(*c),
+        Reading::Measured(_) => err("the body was measured, not converted"),
+    }
+}
+
+/// [`convert_surfaces`] recognizing, each countersink on the sheet's surface left a hole as wide as
+/// it opens and named in the notes: for a sheet that can't be made with them (#38751).
+pub(crate) fn recognize_without_countersinks(
+    mb: &ModelBody,
+    rule: &dyn Fn(Option<f64>) -> Result<ConvertRule>,
+    bends: &[Vec3],
+    faces: SheetFaces,
+    to_world: &crate::Mat,
+    require_all: bool,
+) -> Result<SurfaceConversion> {
+    match read_surfaces(mb, Some(rule), bends, faces, &[], false, to_world, require_all, false)? {
         Reading::Converted(c) => Ok(*c),
         Reading::Measured(_) => err("the body was measured, not converted"),
     }
 }
 
 /// [`convert_surfaces`]; with no rule, the body measured (see [`measure_sheet_body`]) once its
-/// sheet's faces and modelled bends are read.
+/// sheet's faces and modelled bends are read. Recognizing, the panels keep the material behind the
+/// `countersinks` that open from the sheet's surface, or don't.
 #[allow(clippy::too_many_arguments)]
 fn read_surfaces(
     mb: &ModelBody,
@@ -1451,6 +1471,7 @@ fn read_surfaces(
     outward: bool,
     to_world: &crate::Mat,
     require_all: bool,
+    countersinks: bool,
 ) -> Result<Reading> {
     let at = |p: Vec3| at(crate::apply_point(to_world, p));
     let b = &mb.body;
@@ -1983,7 +2004,7 @@ fn read_surfaces(
         if !floors.is_empty() {
             return Opening::Recess(walls.into_iter().chain(floors).collect());
         }
-        if levels.iter().any(|(_, depth, same)| !*same && *depth > near) { Opening::Through } else { Opening::Open }
+        if levels.iter().any(|(_, depth, same)| !*same && *depth > near) { Opening::Through(walls) } else { Opening::Open }
     };
     // Each face's inner loops (their edges: its holes, and the openings of recesses and bosses)
     // and what they open onto, for a shell's or a plate's faces. Its outer loop is the panel's
@@ -2117,7 +2138,7 @@ fn read_surfaces(
             .flatten()
             .filter_map(|(_, what)| match what {
                 Opening::Recess(faces) | Opening::Raised(_, faces) => Some(faces),
-                Opening::Through | Opening::Open => None,
+                Opening::Through(_) | Opening::Open => None,
             })
             .flatten()
             .copied()
@@ -2730,6 +2751,8 @@ fn read_surfaces(
     let mut places = Vec::with_capacity(order.len());
     let mut uses_of: BTreeMap<usize, Vec<UseChart>> = BTreeMap::new();
     let mut recesses: Vec<crate::Recess> = Vec::new();
+    // Each opening with slanted or rounded walls the sheet does not keep (see `CountersunkFace`).
+    let mut unkept: Vec<(Vec3, Vec3)> = Vec::new();
     for &f in &order {
         let Some(shape) = shaped.get(&f) else { continue };
         let point = face_point(&q, f).unwrap_or_default();
@@ -2788,8 +2811,33 @@ fn read_surfaces(
                         });
                         origins.holes = origins.holes.into_iter().zip(kept).filter_map(|(tags, keep)| keep.then_some(tags)).collect();
                     }
-                    Opening::Through | Opening::Open => {}
+                    Opening::Through(_) | Opening::Open => {}
                 }
+            }
+        }
+        // Recognizing, the panel keeps the material behind a countersink that opens from the face:
+        // the hole is as wide as it is on the far side, and the cone is read once the sheet is
+        // built, as a recess is (see `sheet_surface_cuts`).
+        if let (Some(d), Shape::Plane { .. }, Some(frame)) = (sheet, *shape, shape.frame()) {
+            let (mut sunk, mut through) = (BTreeSet::new(), Vec::new());
+            for (_, what) in openings.get(f).into_iter().flatten() {
+                match what {
+                    Opening::Raised(_, faces) | Opening::Recess(faces) => sunk.extend(faces.iter().copied()),
+                    Opening::Through(walls) => through.push(walls),
+                    Opening::Open => {}
+                }
+            }
+            let own = (&region, &origins);
+            let read = crate::sheet_surface_cuts::countersunk_face(b, &q, f, &frame, d, own, &through, &sunk, &around, &side, countersinks)
+                .map_err(DocError::Invalid)?;
+            // One that parts the sheet's surface opens from the faces on both its sides.
+            for (p, about) in read.unkept {
+                if !unkept.iter().any(|(_, c)| c.dist(about) <= tol * 10.0) {
+                    unkept.push((p, about));
+                }
+            }
+            if let Some((grown, sources)) = read.grown {
+                (region, origins) = (grown, sources);
             }
         }
         // Along a modelled bend, the panel runs on to the bend's sharp.
@@ -3181,6 +3229,14 @@ fn read_surfaces(
             "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {volume:.3} mm³ {less}",
             at(p)
         ));
+    }
+    // Where an opening's walls are not kept as modelled, say so.
+    if let Some((p, _)) = unkept.first() {
+        let (openings, them) = match unkept.len() {
+            1 => (format!("the opening at {}", at(*p)), "it"),
+            n => (format!("{n} openings (one at {})", at(*p)), "them"),
+        };
+        notes.push(format!("some slanted or rounded walls of {openings} are not kept: check {them}"));
     }
     // Where the rule's tooling changes the body, say so.
     if let Some(own) = own.filter(|own| (own - t).abs() > tol) {

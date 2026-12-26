@@ -5,7 +5,7 @@
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::FeatureKind;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use super::*;
 
@@ -58,6 +58,300 @@ fn the_surface_point_is_inside_its_face_and_reads_the_same_face_again() {
         assert!(back.len() == 3 && back.iter().zip(&at).all(|(a, b)| (a - b).abs() < 1e-9), "{name}: {m} then {again}");
         assert!((again["thickness_mm"].as_f64().unwrap_or(f64::NAN) - t).abs() < 1e-9, "{name}: {again}");
     }
+}
+
+/// A cone's frustum of radii `a` and `b`, `h` high.
+fn frustum(a: f64, b: f64, h: f64) -> f64 {
+    PI * h / 3.0 * (a * a + a * b + b * b)
+}
+
+/// A bore of radius `r`, `h` long.
+fn bored(r: f64, h: f64) -> f64 {
+    PI * r * r * h
+}
+
+/// A 60 x 40 x 2 plate, its lower face at z = 0, less `cuts`, each a cone or (its radii alike) a
+/// cylinder along z: its centre, its foot's z, the radii at its foot and its top, and its height.
+/// With the rule `S2` (T 2, R 2, K 0.44).
+fn cut_plate(s: &mut Session, cuts: &[([f64; 2], f64, [f64; 2], f64)]) {
+    rule(s, "S2", 2.0, 0.44, 2.0, 0.5);
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 2}));
+    cut_round(s, cuts);
+}
+
+fn cut_round(s: &mut Session, cuts: &[([f64; 2], f64, [f64; 2], f64)]) {
+    for ([x, y], z, [r0, r1], h) in cuts {
+        if r0 == r1 {
+            run(s, "solid.cylinder", json!({"radius": r0, "height": h, "base": [x, y, z], "operation": "cut"}));
+        } else {
+            let cone = json!({"radius": r0, "top_radius": r1, "height": h, "base": [x, y, z], "axis": "Z", "operation": "cut"});
+            run(s, "solid.cone", cone);
+        }
+    }
+}
+
+/// The radii of the flat's round holes, smallest first; every hole must be a whole circle.
+fn hole_radii(s: &mut Session) -> Vec<f64> {
+    let mut radii: Vec<f64> = flat_circles(s).into_iter().map(|c| c.0).collect();
+    radii.sort_by(f64::total_cmp);
+    assert_eq!(flat(s)["cutout_shapes"].as_array().map(Vec::len), Some(radii.len()), "round holes only");
+    radii
+}
+
+fn same_radii(got: &[f64], want: &[f64]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// #38751: a hole's countersink stays, and the flat shows the hole as wide as it is where it is
+/// narrowest, whichever face Recognize reads. Each plate, less its cuts' volumes by hand (frustum
+/// π h (R² + R r + r²) / 3, bore π r² h), weighs the same recognized from its upper and from its
+/// lower face. The issue's: 4800 - 6.355 - 23.130 = 4770.515, where the upper face gave 4743.451
+/// with a hole of radius 3. A counterbore and a plain hole were right and stay so.
+#[test]
+fn a_countersunk_hole_is_recognized_alike_from_either_face() {
+    let c = [30.0, 20.0];
+    let bore = |at: [f64; 2], r: f64| (at, 0.0, [r, r], 2.0);
+    // A cone opening upward at the upper face, and one opening downward at the lower.
+    let down = |at: [f64; 2], r: f64, wide: f64, h: f64| (at, 2.0 - h, [r, wide], h);
+    let up = |at: [f64; 2], r: f64, wide: f64, h: f64| (at, 0.0, [wide, r], h);
+    let one = bored(1.7, 0.7) + frustum(1.7, 3.0, 1.3);
+    let (left, right) = ([20.0, 20.0], [40.0, 20.0]);
+    let cases = [
+        ("countersunk", vec![bore(c, 1.7), down(c, 1.7, 3.0, 1.3)], one, vec![1.7]),
+        ("a cone all through", vec![(c, 0.0, [1.7, 3.0], 2.0)], frustum(1.7, 3.0, 2.0), vec![1.7]),
+        ("a chamfered rim", vec![bore(c, 5.0), down(c, 5.0, 5.3, 0.3)], bored(5.0, 1.7) + frustum(5.0, 5.3, 0.3), vec![5.0]),
+        (
+            "on both faces",
+            vec![bore(c, 1.7), down(c, 1.7, 2.7, 1.0), up(c, 1.7, 2.0, 0.3)],
+            bored(1.7, 0.7) + frustum(1.7, 2.7, 1.0) + frustum(1.7, 2.0, 0.3),
+            vec![1.7],
+        ),
+        (
+            "below a pocket for the head",
+            vec![bore(c, 1.7), (c, 0.5, [1.7, 2.7], 1.0), (c, 1.5, [2.7, 2.7], 0.5)],
+            bored(1.7, 0.5) + frustum(1.7, 2.7, 1.0) + bored(2.7, 0.5),
+            vec![1.7],
+        ),
+        (
+            "with a counterbore behind",
+            vec![bore(c, 1.7), down(c, 1.7, 2.7, 1.0), (c, 0.0, [4.0, 4.0], 0.6)],
+            bored(4.0, 0.6) + bored(1.7, 0.4) + frustum(1.7, 2.7, 1.0),
+            vec![1.7],
+        ),
+        (
+            "one from each face",
+            vec![bore(left, 1.7), down(left, 1.7, 3.0, 1.3), bore(right, 1.7), up(right, 1.7, 3.0, 1.3)],
+            2.0 * one,
+            vec![1.7, 1.7],
+        ),
+        (
+            "beside a counterbore and a plain hole",
+            vec![bore(left, 1.7), down(left, 1.7, 3.0, 1.3), bore(right, 2.0), (right, 1.0, [4.0, 4.0], 1.0), bore([10.0, 30.0], 2.5)],
+            one + bored(2.0, 1.0) + bored(4.0, 1.0) + bored(2.5, 2.0),
+            vec![1.7, 2.0, 2.5],
+        ),
+        ("a counterbore", vec![bore(c, 1.7), (c, 1.0, [3.0, 3.0], 1.0)], bored(1.7, 1.0) + bored(3.0, 1.0), vec![1.7]),
+        ("a plain hole", vec![bore(c, 3.0)], bored(3.0, 2.0), vec![3.0]),
+    ];
+    for (what, cuts, lost, radii) in cases {
+        for z in [2.0, 0.0] {
+            let mut s = Session::default();
+            cut_plate(&mut s, &cuts);
+            let r = run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [5, 5, z]}));
+            let (v, want) = (volume(&mut s), 4800.0 - lost);
+            assert!((v - want).abs() < 1e-6 * want, "{what}, read at z = {z}: {v}, not {want}");
+            let got = hole_radii(&mut s);
+            assert!(same_radii(&got, &radii), "{what}, read at z = {z}: {got:?}, not {radii:?}");
+            assert!(r["warning"].is_null(), "{what}, read at z = {z}: {r}");
+        }
+    }
+}
+
+/// #38751 near the plate's edge: 2.5 mm in, the R 3 countersink runs off the plate and notches the
+/// face's outline. At depth z its circle has radius 3 - z, so it loses the circle's part past the
+/// edge, r² acos(2.5 / r) - 2.5 √(r² - 2.5²), over the first 0.5 mm. The hole itself is whole.
+#[test]
+fn a_countersink_off_the_sheets_edge_is_recognized_from_either_face() {
+    let past = |z: f64| {
+        let r = 3.0 - z;
+        r * r * (2.5 / r).min(1.0).det_acos() - 2.5 * (r * r - 6.25).max(0.0).sqrt()
+    };
+    let n = 20000;
+    let step = 0.5 / f64::from(n);
+    let off: f64 = (0..n).map(|k| past((f64::from(k) + 0.5) * step) * step).sum();
+    let want = 4800.0 - (bored(1.7, 0.7) + frustum(1.7, 3.0, 1.3) - off);
+    for z in [2.0, 0.0] {
+        let mut s = Session::default();
+        cut_plate(&mut s, &[([2.5, 20.0], 0.0, [1.7, 1.7], 2.0), ([2.5, 20.0], 0.7, [1.7, 3.0], 1.3)]);
+        run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [30, 5, z]}));
+        let v = volume(&mut s);
+        assert!((v - want).abs() < 1e-6 * want, "read at z = {z}: {v}, not {want}");
+        let got = hole_radii(&mut s);
+        assert!(same_radii(&got, &[1.7]), "read at z = {z}: {got:?}");
+    }
+}
+
+/// #38751 with a rule of another thickness: the sheet is 3 mm of the rule's from either face, the
+/// countersink as deep as it is and the bore running through the rest.
+#[test]
+fn a_countersunk_hole_is_recognized_from_either_face_with_another_thickness() {
+    let want = 60.0 * 40.0 * 3.0 - frustum(1.7, 3.0, 1.3) - bored(1.7, 1.7);
+    for z in [2.0, 0.0] {
+        let mut s = Session::default();
+        cut_plate(&mut s, &[([30.0, 20.0], 0.0, [1.7, 1.7], 2.0), ([30.0, 20.0], 0.7, [1.7, 3.0], 1.3)]);
+        rule(&mut s, "S3", 3.0, 0.44, 3.0, 0.5);
+        run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S3", "face": [5, 5, z]}));
+        let v = volume(&mut s);
+        assert!((v - want).abs() < 1e-6 * want, "read at z = {z}: {v}, not {want}");
+        let got = hole_radii(&mut s);
+        assert!(same_radii(&got, &[1.7]), "read at z = {z}: {got:?}");
+    }
+}
+
+/// #38751 on a bent sheet: an L of a 60 mm base and a 30 mm wall, 40 wide, countersunk on its
+/// inside and read from there, bends R 2. Folded, its section is 56 of base, 26 of wall and the
+/// bend's quarter ring π (4² - 2²) / 4 = 3π: (164 + 3π) 40 less the hole. Unfolded, the bend is
+/// π/2 (2 + 0.44 · 2) long: (164 + 2.88π) 40 less the hole. Refolded, and recognized again, it is
+/// as it was.
+#[test]
+fn a_countersink_read_on_a_bent_sheet_stays_unfolded_refolded_and_recognized_again() {
+    let mut s = Session::default();
+    cut_plate(&mut s, &[]);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 2, "width": 40, "height": 30, "operation": "join"}));
+    cut_round(&mut s, &[([30.0, 20.0], 0.0, [1.7, 1.7], 2.0), ([30.0, 20.0], 0.7, [1.7, 3.0], 1.3)]);
+    let hole = bored(1.7, 0.7) + frustum(1.7, 3.0, 1.3);
+    let (folded, laid) = ((164.0 + 3.0 * PI) * 40.0 - hole, (164.0 + 2.88 * PI) * 40.0 - hole);
+    let steps = [
+        ("sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [50, 5, 2], "bends": [[2, 20, 2]]}), folded),
+        ("sheet.unfold", json!({"body": "Body1"}), laid),
+        ("sheet.refold", json!({"body": "Body1"}), folded),
+        ("sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [50, 5, 2]}), folded),
+    ];
+    for (command, params, want) in steps {
+        run(&mut s, command, params);
+        let v = volume(&mut s);
+        assert!((v - want).abs() < 1e-6 * want, "{command}: {v}, not {want}");
+        let got = hole_radii(&mut s);
+        assert!(same_radii(&got, &[1.7]), "{command}: {got:?}");
+    }
+}
+
+/// #38751: a countersink that merges with a slot on the face read. The slot 6 wide from the hole's
+/// middle takes half of the hole with it: 4800 - 12 · 6 · 2 less the other half. The one 3 wide
+/// from 2 mm off the middle cuts the countersink but not the bore: at depth z they share, for
+/// each y within 1.5 of the middle, √((3 - z)² - y²) - 2 where that is more than nothing.
+#[test]
+fn a_countersink_merged_with_a_slot_is_recognized_from_its_face() {
+    let hole = bored(1.7, 0.7) + frustum(1.7, 3.0, 1.3);
+    let n = 400;
+    let middle = |k: i32, len: f64| (f64::from(k) + 0.5) * len / f64::from(n);
+    let across = |z: f64, y: f64| (((3.0 - z) * (3.0 - z) - y * y).max(0.0).sqrt() - 2.0).max(0.0);
+    let sum: f64 = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| across(middle(i, 1.0), middle(j, 1.5))).sum();
+    // Over 1 mm of depth, and over 1.5 mm to either side.
+    let shared = 2.0 * 1.5 * sum / f64::from(n * n);
+    let slots = [([30.0, 17.0], [12.0, 6.0], 144.0 + hole / 2.0), ([32.0, 18.5], [10.0, 3.0], 60.0 + hole - shared)];
+    for ([x, y], [l, w], lost) in slots {
+        let mut s = Session::default();
+        cut_plate(&mut s, &[([30.0, 20.0], 0.0, [1.7, 1.7], 2.0), ([30.0, 20.0], 0.7, [1.7, 3.0], 1.3)]);
+        run(&mut s, "solid.box", json!({"corner": [x, y, 0], "length": l, "width": w, "height": 2, "operation": "cut"}));
+        let r = run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [55, 5, 2]}));
+        let (v, want) = (volume(&mut s), 4800.0 - lost);
+        assert!((v - want).abs() < 1e-6 * want, "slot at {x}: {v}, not {want}");
+        assert!(r["warning"].is_null(), "slot at {x}: {r}");
+    }
+}
+
+/// Checks that Recognize's warning in `r` names `openings` ("the opening", "2 openings (one") with
+/// walls not kept, at a point `radius` from the axis at `c` and at height `z`.
+fn names_opening(r: &Value, openings: &str, c: [f64; 2], radius: f64, z: f64) {
+    let note = r["warning"].as_str().unwrap_or_default();
+    let said = format!("some slanted or rounded walls of {openings} at (");
+    let point = note.split_once(&said).and_then(|(_, rest)| rest.split_once(')'));
+    let p: Vec<f64> = point.map(|(p, _)| p.split(", ").filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+    assert!(p.len() == 3 && note.contains("not kept: check"), "{r}");
+    let off = (p[0] - c[0]).det_hypot(p[1] - c[1]);
+    assert!((off - radius).abs() < 2e-3 && (p[2] - z).abs() < 2e-3, "{off} from the axis: {note}");
+}
+
+/// #38751: an opening whose slanted or rounded walls the sheet can't keep is cut as wide as the
+/// face shows it, as before, and Recognize says so. A rounded rim: a bore of radius 5 with its
+/// edge rounded 0.3 opens 5.3 wide, so the plate loses π 5.3² · 2.
+#[test]
+fn a_hole_whose_rounded_rim_is_not_kept_is_said() {
+    let mut s = Session::default();
+    cut_plate(&mut s, &[([30.0, 20.0], 0.0, [5.0, 5.0], 2.0)]);
+    run(&mut s, "solid.fillet", json!({"edges": [[35, 20, 2]], "radius": 0.3}));
+    let r = run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [5, 5, 2]}));
+    let (v, want) = (volume(&mut s), 4800.0 - bored(5.3, 2.0));
+    assert!((v - want).abs() < 1e-6 * want, "{v}, not {want}");
+    names_opening(&r, "the opening", [30.0, 20.0], 5.3, 2.0);
+}
+
+/// A bore of radius 1 that widens to 1.5 and then to 3 at the upper face, about `c`.
+fn two_cones(c: [f64; 2]) -> [([f64; 2], f64, [f64; 2], f64); 3] {
+    [(c, 0.0, [1.0, 1.0], 2.0), (c, 0.5, [1.0, 1.5], 1.0), (c, 1.5, [1.5, 3.0], 0.5)]
+}
+
+/// #38751: two cones one after the other, which a sheet does not keep. Read from the face they open
+/// on, each hole is cut 3 wide through the sheet, as before; read from the other face the outer
+/// cone is kept and the inner one is not. Each way the warning names the inner cone, at its edge
+/// nearest the face read.
+#[test]
+fn a_hole_of_two_cones_is_said_from_either_face() {
+    let (one, two) = ([20.0, 20.0], [40.0, 20.0]);
+    for (holes, openings) in [(vec![one], "the opening"), (vec![one, two], "2 openings (one")] {
+        let cuts: Vec<_> = holes.iter().flat_map(|c| two_cones(*c)).collect();
+        for z in [2.0, 0.0] {
+            let mut s = Session::default();
+            cut_plate(&mut s, &cuts);
+            let r = run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [5, 5, z]}));
+            let radius = if z > 0.0 { 3.0 } else { 1.0 };
+            let got = hole_radii(&mut s);
+            assert!(same_radii(&got, &vec![radius; holes.len()]), "read at z = {z}: {got:?}");
+            if z > 0.0 {
+                let (v, want) = (volume(&mut s), 4800.0 - 2.0 * PI * 9.0 * holes.len() as f64);
+                assert!((v - want).abs() < 1e-6 * want, "{v}, not {want}");
+            }
+            // Whichever of the holes the warning gives a point of.
+            let first = r["warning"].as_str().unwrap_or_default().split_once(" at (").map_or("", |x| x.1);
+            let x: f64 = first.split(',').next().and_then(|x| x.parse().ok()).unwrap_or(f64::NAN);
+            let c = if x > 30.0 { two } else { one };
+            let (off, height) = if z > 0.0 { (1.5, 1.5) } else { (1.0, 0.5) };
+            names_opening(&r, openings, c, off, height);
+        }
+    }
+}
+
+/// The same two cones 2.5 mm from the plate's edge: they open through the face's outline, not a
+/// hole in it. The plate loses the R 3 circle through its thickness as before, less its part past
+/// the edge, 9 acos(2.5 / 3) - 2.5 √(9 - 6.25), and the warning names the countersink, at its rim.
+#[test]
+fn a_countersink_off_the_sheets_edge_that_is_not_kept_is_said() {
+    let mut s = Session::default();
+    cut_plate(&mut s, &two_cones([2.5, 20.0]));
+    let r = run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [30, 5, 2]}));
+    let past = 9.0 * (2.5_f64 / 3.0).det_acos() - 2.5 * 2.75_f64.sqrt();
+    let (v, want) = (volume(&mut s), 4800.0 - 2.0 * (9.0 * PI - past));
+    assert!((v - want).abs() < 1e-6 * want, "{v}, not {want}");
+    names_opening(&r, "the opening", [2.5, 20.0], 3.0, 2.0);
+}
+
+/// `sheet-recognize-countersink-0.70.0.sc` was saved by the released SolidCraft 0.70.0
+/// (`solidcraft-cli run --save`): the plate of #38751 recognized from its upper face, its hole a
+/// straight one of radius 3 (4800 - π 3² · 2). It opens as saved, says that it came out
+/// differently, and Undo shows it with its countersink.
+#[test]
+fn a_countersink_recognized_by_0_70_0_as_a_wide_hole_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-recognize-countersink-0.70.0.sc");
+    let (saved, rebuilt) = (4800.0 - bored(3.0, 2.0), 4800.0 - bored(1.7, 0.7) - frustum(1.7, 3.0, 1.3));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "opened as 0.70.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - rebuilt).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
 }
 
 /// `new_rule` makes a rule of the body's 2 mm and R 2, its K-factor the active rule's (0.44),
