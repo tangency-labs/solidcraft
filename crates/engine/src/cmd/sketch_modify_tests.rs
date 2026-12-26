@@ -13558,7 +13558,7 @@ fn cutting_a_curve_of_a_pattern_names_the_pattern_it_releases() {
             let sk = s.doc.sketch(sketch).unwrap();
             let curve = match y {
                 0.0 => "source".to_string(),
-                20.0 => sk.patterns[0].instances.iter().find(|i| i.index == 1).unwrap().curves[0].clone(),
+                20.0 => sk.patterns[0].instances.iter().find(|i| i.index == [1, 0]).unwrap().curves[0].clone(),
                 _ => "apart".to_string(),
             };
             let params = match command {
