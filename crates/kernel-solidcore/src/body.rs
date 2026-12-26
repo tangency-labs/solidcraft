@@ -2853,6 +2853,12 @@ impl Body {
         if points.is_empty() {
             return Ok(found);
         }
+        // A body another kernel holds answers a point at a time, without a record made of it, and
+        // its error is the answer, as `face_within`'s is. Solidcore's own form of a body the
+        // loopback kernel holds is asked below, all points together.
+        if self.own().is_none() && matches!(self.record, RecordCell::Held(_)) {
+            return points.iter().map(|p| Ok(self.face_within(*p, reach)?.is_some())).collect();
+        }
         let Some(form) = self.ops_body() else { return Ok(found) };
         let (ops, order) = &*form;
         // The underlying result is dense, one Option<f64> per face per point.
@@ -2892,24 +2898,55 @@ impl Body {
         Ok(dists.into_iter().enumerate().filter_map(|(f, row)| Some((f, row.first().copied().flatten()?))).collect())
     }
 
-    /// [`Body::face_distances_near`] for a pick that has another way to answer: `Ok(None)` where
-    /// the body has no solidcore form for good or the measure fails, and an error only for a call
-    /// stopped part way (cancelled, reentered or out of fuel).
-    pub(crate) fn measured_face_distances(&self, p: Vec3, reach: f64) -> Result<Option<Vec<(usize, f64)>>> {
-        if let Some(given) = self.held_face_distances(p, reach) {
-            return Ok(given.ok());
+    /// For each of `points`, the nearest of the faces the kernel measures within `reach` and its
+    /// distance (the first face of equals), in one pass, for picks that have another way to
+    /// answer: `Ok(None)` where the body has no solidcore form for good or the measure fails, and
+    /// an error only for a call stopped part way (cancelled, reentered or out of fuel).
+    pub(crate) fn measured_nearest_faces(&self, points: &[Vec3], reach: f64) -> Result<Option<Vec<Option<(f64, usize)>>>> {
+        let nearer = |best: &mut Option<(f64, usize)>, d: f64, face: usize| {
+            if best.is_none_or(|(b, _)| d.total_cmp(&b).is_lt()) {
+                *best = Some((d, face));
+            }
+        };
+        let mut out: Vec<Option<(f64, usize)>> = vec![None; points.len()];
+        // A body another kernel holds answers a point at a time.
+        let mut held = 0;
+        for (best, p) in out.iter_mut().zip(points) {
+            let Some(given) = self.held_face_distances(*p, reach) else { break };
+            let Ok(given) = given else { return Ok(None) };
+            #[cfg(test)]
+            PICK_SOLVES.with(|n| n.set(n.get() + given.len()));
+            for (face, d) in given {
+                nearer(best, d, face);
+            }
+            held += 1;
         }
+        if held == points.len() {
+            return Ok(Some(out));
+        }
+        out.fill(None);
         let form = match self.ops_body_result("nearest face", || KernelError::Invalid("nearest face: a mesh body".into())) {
             Ok(form) => form,
             Err(_) if self.ops_settled() => return Ok(None),
             Err(e) => return Err(e),
         };
         let (ops, order) = &*form;
-        match ops.face_distances_within(order, &[[p.x, p.y, p.z]], reach) {
-            Ok(dists) => Ok(Some(dists.into_iter().enumerate().filter_map(|(f, row)| Some((f, row.first().copied().flatten()?))).collect())),
-            Err(e) if crate::surface_trim::stopped_part_way(&e) => Err(ops_failure("nearest face", e)),
-            Err(_) => Ok(None),
+        let xyz: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let rows = match ops.face_distances_within(order, &xyz, reach) {
+            Ok(rows) => rows,
+            Err(e) if crate::surface_trim::stopped_part_way(&e) => return Err(ops_failure("nearest face", e)),
+            Err(_) => return Ok(None),
+        };
+        for (face, row) in rows.into_iter().enumerate() {
+            for (best, d) in out.iter_mut().zip(row) {
+                if let Some(d) = d {
+                    #[cfg(test)]
+                    PICK_SOLVES.with(|n| n.set(n.get() + 1));
+                    nearer(best, d, face);
+                }
+            }
         }
+        Ok(Some(out))
     }
 
     /// [`Body::face_distances_near`] as the kernel holding the body answers
@@ -4831,7 +4868,7 @@ impl Body {
                 .triangles
                 .iter()
                 .filter_map(|t| mesh.tri(t))
-                .any(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(p, a, b, c).dist(p) <= self.record.tolerance);
+                .any(|[a, b, c]| cad_geom::simplify::closest_on_triangle(p, a, b, c).dist(p) <= self.record.tolerance);
             return Ok(if near {
                 PointClass::OnBoundary
             } else if mesh.contains(p) {
@@ -6621,10 +6658,16 @@ impl Body {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many exact face distances [`Body::measured_nearest_faces`] was given on this thread.
+    pub(crate) static PICK_SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The reaches [`Body::nearest_face`] asks at, in turn, for a body of span `size`: from 1 mm,
 /// eight times farther each time, to the full reach of 100 times its span (never less than 100
 /// mm), which is always the last. Never empty.
-fn nearest_reaches(size: f64) -> Vec<f64> {
+pub(crate) fn nearest_reaches(size: f64) -> Vec<f64> {
     let full = size.max(1.0) * 100.0;
     let mut reaches = Vec::new();
     let mut r = 1.0;
@@ -6710,6 +6753,27 @@ impl EdgeCurve {
             EdgeCurveForm::Record { curve, .. } => curve.jet(t).map(|j| j.tangent),
             EdgeCurveForm::Held(c) => Self::held("edge tangent", || c.tangent(t)),
         }
+    }
+
+    /// Points of the edge that its exact box touches, and its least and greatest reach along `way`:
+    /// its two ends, and where it turns back along x, y, z or `way`
+    /// ([`solidcore_ops::eval_curve::ExactCurve::turns_along`]). `None` where they are not known.
+    pub(crate) fn extremes(&self, way: Vec3) -> Option<Vec<Vec3>> {
+        let interval = self.interval();
+        let [a, b] = [interval[0].min(interval[1]), interval[0].max(interval[1])];
+        let read;
+        let curve = match &self.0 {
+            EdgeCurveForm::Record { curve, .. } => curve,
+            EdgeCurveForm::Held(_) => {
+                read = solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(self.exact()?).parameters()).ok()?;
+                &read
+            }
+        };
+        let mut at = vec![a, b];
+        for d in [Vec3::X, Vec3::Y, Vec3::Z, way] {
+            at.extend(curve.turns_along([a, b], d)?);
+        }
+        at.into_iter().map(|t| curve.point(t).filter(|p| p.is_finite())).collect()
     }
 
     /// What kind of curve it is ([`EdgeCurveKind`]): the record's label for the edge's curve, or
