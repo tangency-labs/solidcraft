@@ -615,8 +615,9 @@ pub struct LeaningRim {
 }
 
 /// How far aside of the hole's own rim, at most, that of an opening straight over its mouth may lie
-/// and still stand for it ([`moved_aside`]), in mm.
-pub const STRAIGHT_ENOUGH: f64 = 0.01;
+/// and still stand for it ([`moved_aside`]), in mm: a hundredth, and a hundredth of that for what the
+/// measure itself, taken at points of the rim, is out by.
+pub const STRAIGHT_ENOUGH: f64 = 0.0101;
 
 /// A hole's outline square to the way it runs.
 #[derive(Debug, Clone, PartialEq)]
