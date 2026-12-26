@@ -828,11 +828,28 @@ delete one. They are saved with the design. Scripts use `inspect.section.save` (
 
 ## Comparing two bodies
 
-**Compare Bodies** (`inspect.compare`) lays two versions of one part over each other, such as a
-part and the same part exported by another program, and finds the places where only one of them
-has material. It works from the two surfaces, not from a boolean of the bodies, so it also
-compares bodies that share almost every face, the case a boolean (Combine, Interference) handles
-worst.
+Choose **Inspect → Check → Compare Bodies** to review two revisions in the same design.
+Pick the original and revised bodies and set a tolerance in millimetres. Swap them to
+reverse what counts as added and removed. The bodies should already be aligned.
+
+Use **Overlay** to see all changes together or **Side by side** to see the original on the
+left and the revision on the right. Orbit or zoom in either pane to move both. Lower
+**Body opacity** to see changes inside the part, or set it to zero to see just the changes.
+Select a row to fit that region in the view. **Show all** restores the whole comparison.
+
+The table gives each region's volume, maximum deviation and location in millimetres
+(the centre when available, otherwise the point of greatest deviation). A Boolean cut
+gives a measured volume. The table marks estimates and unavailable volumes separately.
+If the preview can only highlight affected faces, a note explains that the highlight
+may extend beyond the change.
+
+Saving the report writes an HTML file and a PNG beside it. Keep both files together
+when moving or sharing the report. The PNG keeps the current view and filters, while
+the table includes every listed region. Closing the review leaves face colours and
+undo history alone.
+
+For a programmatic comparison, run `inspect.compare`. Set `color` only if you want to
+change the design's face colours.
 
 ```json
 {"command": "inspect.compare", "params": {"a": "Bracket", "b": "Bracket (2)", "tolerance": 0.01, "color": true}}
@@ -846,12 +863,11 @@ gives the largest and the mean distance each way. Samples further than `toleranc
 the **regions**: `only_in_a` where `a` has material and `b` has none, `only_in_b` the other way
 round. Each region gives its volume, the deviating surface area, the largest deviation and where
 it is, its centre and box, and the faces of each body it lies on (`faces_a`, `faces_b`, numbered
-as `model.faces` lists them), largest volume first. The volume, centre and box are exact
-(`measured_by: "boolean"`): the pieces of the cut a − b (or b − a) that lie in the region,
-measured as `inspect.measure` measures a body. When the cut cannot be made, the region's volume
-and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
-cut's error), and never estimated; its deviation, area, faces and box are still given, and the
-side's total is null. `identical` is true when no region is found, and `verdict` says it in one
+as `model.faces` lists them), largest volume first. For `measured_by: "boolean"`, the volume, centre and box come from
+the pieces of the cut a − b (or b − a) in that region, measured as `inspect.measure`
+measures a body. If the cut fails or exceeds its budget, a line-sampled estimate may
+be available (`measured_by: "sampled"`). When no volume can be given, `measured_by`
+is `"not measured"` and `not_measured` explains why. `identical` is true when no region is found, and `verdict` says it in one
 line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
 (the comparison reads its surface without them), and a cut that could not be made. With
 `color`, the faces that hold a region turn

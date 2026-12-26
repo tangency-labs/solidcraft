@@ -54,6 +54,7 @@ mod colour_tokens_tests;
 mod colour_vision_tests;
 pub mod command_help;
 pub mod command_sketch;
+mod compare_review;
 pub mod context_menu;
 mod context_menu_browser;
 mod context_menu_history;
@@ -1188,6 +1189,8 @@ pub struct SolveApp {
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
+    /// A read-only comparison of two bodies in the current design.
+    compare_review: Option<compare_review::Review>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
@@ -1772,6 +1775,7 @@ impl SolveApp {
             pending_drawing_file: None,
             sketch_report: None,
             design_report: None,
+            compare_review: None,
             bom: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
@@ -4397,6 +4401,10 @@ impl SolveApp {
         }
         if id == "document.inspect" {
             design_report::open(self);
+            return;
+        }
+        if id == "inspect.compare" {
+            compare_review::open(self);
             return;
         }
         if id == "assembly.bom" {
@@ -7357,6 +7365,7 @@ impl SolveApp {
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
+        compare_review::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());

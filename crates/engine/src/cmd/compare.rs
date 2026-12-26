@@ -8,9 +8,9 @@
 use std::time::Duration;
 
 use serde_json::Value;
-use solidcraft_geom::Aabb3;
 use solidcraft_geom::compare::{self, CompareOptions, Side};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
@@ -20,11 +20,11 @@ use crate::schema::compare::{
     Sampling, SideTotal,
 };
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{Result, Sel, Session};
+use crate::{CompareRegion, CompareReview, Result, Sel, Session};
 
 const CONTRACT: TypedContract<CompareParams> = TypedContract::new();
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Compare Bodies", crate::checked!("inspect.compare", compare_bodies))
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Compare Bodies", crate::checked!("inspect.compare", compare_command))
     .icon("compare")
     .contract(&CONTRACT)
     .output(output_schema_for::<Comparison>)
@@ -353,28 +353,37 @@ pub(crate) fn within_time<R>(_: Duration, f: impl FnOnce() -> R) -> (R, bool) {
     (f(), false)
 }
 
+/// Only a temporary review keeps the lumps alongside their measures, for display after
+/// the same region assignment as the command. No tessellation counts against the cut budget.
+#[derive(Debug, Default)]
+struct Cut {
+    measures: Vec<Measured>,
+    bodies: Vec<solidcraft_kernel::Body>,
+}
+
 /// The pieces of `from` − `tool`, the material only `from` has, each measured as
 /// `inspect.measure` measures a body (none when `tool` takes all of it), the cut and its measures
 /// stopped at `limits`. A cut stopped builds on copies: the bodies are as they were, and the
 /// kernel it ran on is replaced.
-fn cut_pieces(from: &solidcraft_kernel::Body, tool: &solidcraft_kernel::Body, limits: CutLimits) -> std::result::Result<Vec<Measured>, CutFailure> {
+fn cut_pieces(from: &solidcraft_kernel::Body, tool: &solidcraft_kernel::Body, limits: CutLimits, keep: bool) -> std::result::Result<Cut, CutFailure> {
     let ((made, spent), late) = within_time(limits.time, || {
-        solidcraft_kernel::within_polls(limits.checks, || -> std::result::Result<Vec<Measured>, String> {
+        solidcraft_kernel::within_polls(limits.checks, || -> std::result::Result<Cut, String> {
             // SMLib's check of the difference runs here: one it refuses is not measured.
             let rest = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
                 solidcraft_kernel::boolean(from, tool, solidcraft_kernel::BoolOp::Cut)
             })
             .0
             .map_err(|e| e.to_string())?;
-            let Some(rest) = rest else { return Ok(Vec::new()) };
-            rest.lumps()
-                .map_err(|e| e.to_string())?
+            let Some(rest) = rest else { return Ok(Cut::default()) };
+            let bodies = rest.lumps().map_err(|e| e.to_string())?;
+            let measures = bodies
                 .iter()
                 .map(|piece| {
                     let m = solidcraft_kernel::measure_mass(piece).map_err(|e| e.to_string())?;
                     Ok(Measured { volume: m.volume, center: m.centroid, bbox: m.bbox })
                 })
-                .collect()
+                .collect::<std::result::Result<_, String>>()?;
+            Ok(Cut { measures, bodies: if keep { bodies } else { Vec::new() } })
         })
     });
     match made {
@@ -405,7 +414,13 @@ fn overlap(piece: &Aabb3, region: &Aabb3, pad: f64) -> f64 {
 /// (`MeasureKind::Sampled`) when finite and positive; cancelled cuts and regions without a cut
 /// piece stay `Unmeasured`. Each side's cut runs on its own, so one failing leaves the other's
 /// exact measures intact.
-fn exact_regions(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, c: &compare::Comparison, pad: f64) -> (Vec<RegionMeasure>, Vec<String>) {
+fn exact_regions(
+    a: &solidcraft_kernel::Body,
+    b: &solidcraft_kernel::Body,
+    c: &compare::Comparison,
+    pad: f64,
+    mut display: Option<&mut [Vec<solidcraft_kernel::Body>]>,
+) -> (Vec<RegionMeasure>, Vec<String>) {
     let sides = [Side::OnlyInA, Side::OnlyInB];
     let wanted: Vec<Side> = sides.into_iter().filter(|side| c.regions.iter().any(|r| r.side == *side)).collect();
     // Each cut's limits, taken here: the cuts run on other threads.
@@ -419,13 +434,14 @@ fn exact_regions(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, c: &c
     let (given, time, forced_failure) = (|_: Side| -> Option<u64> { None }, CUT_TIME_LIMIT, |_: Side| -> Option<&'static str> { None });
     let limits = |side: Side| CutLimits { checks: given(side).unwrap_or_else(|| cut_budget(a, b)), time };
     let jobs: Vec<(Side, CutLimits, Option<&'static str>)> = wanted.iter().map(|side| (*side, limits(*side), forced_failure(*side))).collect();
+    let keep = display.is_some();
     let cuts = solidcraft_kernel::map_on_threads(&jobs, 2, |(side, limits, failure)| {
         if let Some(msg) = failure {
             return Err(CutFailure::Failed((*msg).to_string()));
         }
         match side {
-            Side::OnlyInA => cut_pieces(a, b, *limits),
-            Side::OnlyInB => cut_pieces(b, a, *limits),
+            Side::OnlyInA => cut_pieces(a, b, *limits, keep),
+            Side::OnlyInB => cut_pieces(b, a, *limits, keep),
         }
     });
     // (volume, volume × centre, box) of the pieces each region holds.
@@ -443,7 +459,7 @@ fn exact_regions(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, c: &c
                 continue;
             }
         };
-        for p in pieces.iter().filter(|p| p.volume.is_finite() && p.center.is_finite() && p.volume > 0.0) {
+        for (index, p) in pieces.measures.iter().enumerate().filter(|(_, p)| p.volume.is_finite() && p.center.is_finite() && p.volume > 0.0) {
             let best = c
                 .regions
                 .iter()
@@ -453,6 +469,11 @@ fn exact_regions(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, c: &c
                 .filter(|(_, o)| *o > 0.0)
                 .max_by(|x, y| x.1.total_cmp(&y.1));
             let Some((i, _)) = best else { continue };
+            if let Some(region) = display.as_deref_mut().and_then(|d| d.get_mut(i))
+                && let Some(body) = pieces.bodies.get(index)
+            {
+                region.push(body.clone());
+            }
             if let Some(slot) = sums.get_mut(i) {
                 let (v, m, bb) = slot.get_or_insert((0.0, Vec3::ZERO, Aabb3::EMPTY));
                 *v += p.volume;
@@ -534,7 +555,23 @@ fn deviation(d: &compare::Deviation) -> Deviation {
     Deviation { max_mm: d.max, mean_mm: d.mean, at: d.at.into(), area_beyond_mm2: d.beyond_area, area_mm2: d.area, points: d.points }
 }
 
-fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
+fn compare_command(s: &mut Session, p: &Value) -> Result<Value> {
+    let (report, ..) = compare_bodies(s, p, false)?;
+    serde_json::to_value(report).map_err(|e| bad("inspect.compare", e.to_string()))
+}
+
+impl Session {
+    /// Run `inspect.compare` without changing appearances and keep its display geometry for
+    /// a temporary review. The report and the displayed pieces come from the same cuts.
+    pub fn compare_review(&mut self, a: &str, b: &str, tolerance: f64) -> Result<CompareReview> {
+        let tolerance = serde_json::Number::from_f64(tolerance).ok_or_else(|| bad("inspect.compare", "`tolerance` must be a finite number"))?;
+        let params = serde_json::json!({"a": a, "b": b, "tolerance": tolerance});
+        let (report, a, b, regions) = solidcraft_kernel::guard("inspect.compare", || Ok(compare_bodies(self, &params, true)))??;
+        Ok(CompareReview { report, a: a.into(), b: b.into(), regions })
+    }
+}
+
+fn compare_bodies(s: &mut Session, p: &Value, review: bool) -> Result<(Comparison, Mesh, Mesh, Vec<CompareRegion>)> {
     let cmd = "inspect.compare";
     let tolerance = number(cmd, p, "tolerance", 0.01, 0.001..=10.0)?;
     let spacing = number(cmd, p, "spacing", 0.5, 0.01..=1000.0)?;
@@ -583,6 +620,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The regions' exact volumes, from the cuts of two bodies that enclose volumes, with a
     // sampled fallback when a cut fails, hits its work budget, or times out.
+    let mut pieces = review.then(|| vec![Vec::new(); c.regions.len()]);
     let (measures, exact_notes) = if c.regions.is_empty() {
         (Vec::new(), Vec::new())
     } else if !measure_regions {
@@ -591,7 +629,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             vec!["not asked (measure_regions: false): the regions' volumes are not measured".to_string()],
         )
     } else if ba.is_closed() && bb.is_closed() {
-        let out = exact_regions(&ba.body, &bb.body, &c, c.spacing.max(tolerance));
+        let out = exact_regions(&ba.body, &bb.body, &c, c.spacing.max(tolerance), pieces.as_deref_mut());
         if caller_cancelled() {
             return Err(crate::EngineError::Cancelled(cmd.into()));
         }
@@ -725,7 +763,24 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         colored_faces,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+    let mut display = Vec::new();
+    if let Some(pieces) = pieces {
+        // The report sorts regions by measured volume. Keep the display in that order too.
+        for k in order {
+            let Some(r) = c.regions.get(k) else { continue };
+            display.push(CompareRegion::for_display(
+                pieces.get(k).map(Vec::as_slice).unwrap_or_default(),
+                chord,
+                [&mesh_a, &mesh_b],
+                || faces_to_color(&c, r),
+                caller_cancelled,
+            ));
+            if caller_cancelled() {
+                return Err(crate::EngineError::Cancelled(cmd.into()));
+            }
+        }
+    }
+    Ok((out, mesh_a, mesh_b, display))
 }
 
 /// A face is coloured for a region when at least this share of it deviates there.

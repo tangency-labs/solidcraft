@@ -895,13 +895,14 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
     input
 }
 
-/// Run `navigate` with `cam` as the camera it moves (a 2D page's: the drawing sheet, the
-/// Endplate Connector's sketch), flat and with the design camera's animation, pending fit,
-/// requested camera, free orbit and spin set aside, then give the design camera back. `cam`
-/// takes what the navigation did.
+/// Navigate an orthographic camera for a drawing sheet, the Endplate Connector's sketch or
+/// a Compare Bodies preview. Keep the motion in `cam` and restore the design camera, projection,
+/// animation, pending fit, requested camera, free orbit and spin afterwards.
 pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Camera, navigate: impl FnOnce(&mut SolveApp)) {
     let design = std::mem::replace(&mut app.cam, *cam);
     let perspective = std::mem::replace(&mut app.ui.perspective, false);
+    // Automatic projection would still use perspective for an oblique preview.
+    let auto_ortho_faces = std::mem::take(&mut app.ui.auto_ortho_faces);
     let up = app.ui.up_axis;
     let animation = app.cam_anim.take();
     let pending = app.pending_fit.take();
@@ -911,6 +912,7 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
     navigate(app);
     *cam = std::mem::replace(&mut app.cam, design);
     app.ui.perspective = perspective;
+    app.ui.auto_ortho_faces = auto_ortho_faces;
     app.ui.up_axis = up;
     app.cam_anim = animation;
     app.pending_fit = pending;
@@ -5899,6 +5901,28 @@ mod tests {
                 assert!(app.viewport.spin_pivot.is_none(), "a stopped spin forgets its point");
             }
         }
+    }
+
+    #[test]
+    fn oblique_preview_pans_and_zooms_orthographically_and_restores_the_design_view() {
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.ui.auto_ortho_faces = true;
+        app.ui.perspective = false;
+        let design = app.cam;
+        // Compare Bodies draws an orthographic preview even when looking at it from an angle.
+        let mut preview = super::Camera::default();
+        let anchor = super::Vec3::new(12.0, 3.0, 8.0);
+        let mut expected = preview;
+        expected.pan(30.0, -15.0, 600.0);
+        expected.zoom_at(0.5, Some(anchor));
+        super::with_camera(&mut app, &mut preview, |app| {
+            super::pan_in_view(app, 30.0, -15.0, 600.0);
+            super::zoom_in_view(app, 0.5, Some(anchor));
+        });
+        assert_eq!(preview, expected);
+        assert_eq!(app.cam, design);
+        assert!(app.ui.auto_ortho_faces);
+        assert!(!app.ui.perspective);
     }
 
     /// A flat page (orbit off) pans and zooms with the same bindings and never turns the view.

@@ -199,11 +199,17 @@ impl<R: Send + 'static> Worker<R> {
     fn spawn_with_wake(name: &str, wake: impl FnOnce() + Send + 'static, work: impl FnOnce() -> R + Send + 'static) -> std::io::Result<Self> {
         let (send, done) = std::sync::mpsc::channel();
         std::thread::Builder::new().name(name.to_owned()).spawn(move || {
-            let _ = send.send(work());
+            // An idle window needs a frame to observe Poll::Failed too.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = send.send(work());
+            }));
             // Work is complete, even if requesting repaint has to wait for the UI thread.
             // Release the sender before entering that callback.
             drop(send);
             wake();
+            if let Err(payload) = outcome {
+                std::panic::resume_unwind(payload);
+            }
         })?;
         Ok(Self { done })
     }
@@ -515,8 +521,10 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_worker_whose_thread_panics_fails_instead_of_running_forever() {
-        let worker: Worker<u32> = Worker::spawn("test worker", egui::Context::default(), || panic!("the driver gave up")).unwrap();
-        assert!(worker.wait(std::time::Duration::from_secs(10)), "a panicked worker counts as ended");
+        let (wake, repaint) = std::sync::mpsc::channel();
+        let worker: Worker<u32> = Worker::spawn_with_wake("test worker", move || wake.send(()).unwrap(), || panic!("the driver gave up")).unwrap();
+        repaint.recv_timeout(std::time::Duration::from_secs(10)).expect("the failed worker must wake the window");
+        assert!(worker.wait(std::time::Duration::ZERO), "the failed worker must release its sender before waking the window");
         assert_eq!(worker.poll(), Poll::Failed);
     }
 
