@@ -5353,6 +5353,34 @@ mod tests {
         }
     }
 
+    /// #40418: Repair Part with `patch_holes` on a 40 × 20 × 10 mm block whose missing top rises
+    /// slightly in the middle (`0.000015`, `0.001`, `0.01 mm`) closes smoothly at G0 near the rim
+    /// instead of building a 17 mm G1 dome (+46% volume).
+    #[test]
+    fn repair_part_closes_slightly_arched_top_on_planar_walls_without_dome() {
+        // Expected volumes derived from 8000 + 20 * (r^2 * asin(20 / r) - 20 * (r - rise)),
+        // r = (20^2 + rise^2) / (2 * rise).
+        let cases: [(f64, f64); 3] = [(0.000_015, 8_000.008_000_731_468), (0.001, 8_000.533_333_327_621), (0.01, 8_005.333_333_599_847)];
+        for (rise, want) in cases {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0], [40, 0], [40, 10]], "infer": false}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [0, 10], "end": [40, 10], "through": [20, 10.0 + rise]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": -20, "operation": "new", "body_name": "B"}));
+            run(&mut s, "surface.unstitch", json!({"body": "B", "faces": [[20, 10, 10.0 + rise]]}));
+            run(&mut s, "solid.remove", json!({"bodies": ["Body1"]}));
+            let v = run(&mut s, "body.repair", json!({"body": "B", "patch_holes": true}));
+            let done = &v["repair"];
+            assert_eq!(done["closed"], json!(true), "rise={rise}: {v}");
+            assert_eq!(done["modelling"], json!(true), "rise={rise}: {v}");
+            assert_eq!(done["holes"][0]["continuity"], json!("g0"), "rise={rise}: {v}");
+            assert_eq!(done["holes"][0]["patched"], json!(true), "rise={rise}: {v}");
+            let got = done["volume"].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-3 * want, "rise={rise}: got {got:.6}, want {want:.6}");
+        }
+    }
+
     #[test]
     fn body_rename_preserves_plastic_rules_and_current_visibility_through_history() {
         let mut s = Session::default();

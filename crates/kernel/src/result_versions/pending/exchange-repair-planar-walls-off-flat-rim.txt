@@ -1,0 +1,1 @@
+exchange: Repair Part closes a hole bounded by planar faces with a G0 patch even when the rim is slightly off flat, avoiding a G1 dome (#40418)
