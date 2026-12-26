@@ -370,7 +370,7 @@ fn on_an_outline(e: &brep::Edge) -> bool {
 /// outline edge both end (where a full cylinder's seam meets its rim, [r, 0, h]), and
 /// [`picked_edges`] would take the first of the two or a rim that closes on itself there: to the
 /// middle of that outline edge, so that every later pick from the point finds it.
-fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
+pub(crate) fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     let on = size * 1e-9 + 1e-9;
     let curves = edge_curves(record)?;
     let mut out = at.to_vec();
@@ -399,7 +399,7 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
 /// The boundary edges the points pick, each with its face: for each point, the record edge
 /// nearest it ([`nearest_record_edge`]), within a twentieth of the body's size. An edge two
 /// faces share, or one of a hole, is refused.
-fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
+pub(crate) fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
     let reach = size * 0.05 + 1e-6;
     let mut picked = Vec::with_capacity(at.len());
     for p in at {
@@ -1610,7 +1610,7 @@ fn ends(r: &brep::Brep, u: &brep::OrientedEdge) -> Result<[u32; 2]> {
 
 /// The sides of face `f` next to its edge `e` round its outer loop, each with the vertex it
 /// shares with `e`: the edges an extension past `e` lengthens.
-fn next_to(r: &brep::Brep, f: usize, e: usize) -> Result<Vec<(usize, u32)>> {
+pub(crate) fn next_to(r: &brep::Brep, f: usize, e: usize) -> Result<Vec<(usize, u32)>> {
     let (edges, i) = in_outer_loop(r, f, e)?;
     let n = edges.len();
     let (Some(prev), Some(this), Some(next)) = (edges.get((i + n - 1) % n), edges.get(i), edges.get((i + 1) % n)) else { return Ok(Vec::new()) };
@@ -2006,7 +2006,7 @@ fn stopped() -> bool {
 /// Whether the work on this thread was stopped (cancelled, or its allowance spent), whatever
 /// failure `e` it met: [`halts`] without the kernel's own failures ([`stopped`]). Taken where a
 /// failed check means only "not verified" (the several-face self-crossing check, #35119).
-fn was_stopped(_e: &KernelError) -> bool {
+pub(crate) fn was_stopped(_e: &KernelError) -> bool {
     stopped()
 }
 
@@ -2532,7 +2532,7 @@ fn far_end_points(out: &Body, body: &Body, tol: f64) -> Result<Vec<Vec3>> {
 /// it, square across from `p`, before one whose nearest point is an end (within a billionth of
 /// its interval). Moved out that far along its surface, an edge square across from `p` reaches
 /// it; one through the corner nearest `p` brings `p` at least onto its side.
-fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
+pub(crate) fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
     let form = b.ops_body().ok_or_else(|| failed("grow", "the body has no solidcore form"))?;
     let (ops, order) = &*form;
     let mut best: Option<(usize, f64, bool)> = None;
@@ -3194,7 +3194,7 @@ fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, cut: &Body,
     Ok(false)
 }
 
-fn failed(what: &str, e: impl crate::Cause) -> KernelError {
+pub(crate) fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
 

@@ -3681,6 +3681,49 @@ fn looking_bodies_up_once_keeps_every_placement_digest() {
     }
 }
 
+/// #37159: with a body moved on its own, an extension's digest reads the sheets beside the extended
+/// one, and the timeline is searched for none of the model's bodies: as often for 12 solids as for 2.
+/// It reads the sheet beside it: with that one moved away the digest is another.
+#[test]
+fn an_extension_finds_the_sheets_beside_it_without_searching_the_timeline() {
+    let searches = |blocks: usize| {
+        let mut doc = Document::new("sheets beside");
+        blocks_with_cuts(&mut doc, 0, blocks, 0);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let mut st = (*model.state()).clone();
+        let made_by = doc.features.last().unwrap().id;
+        let line = |to: Vec2| vec![vec![cad_values::Seg2::Line { a: Vec2::new(0.0, 0.0), b: to }]];
+        for (name, to) in [("Wall", Vec2::new(30.0, 0.0)), ("Floor", Vec2::new(0.0, 30.0))] {
+            let sheet = kernel::extrude_sheet(&Plane::XY, &line(to), 0.0, 10.0).unwrap();
+            st.bodies.push(ModelBody::new(name.into(), sheet, made_by));
+        }
+        let solid = st.bodies.first().unwrap().name.clone();
+        let away = rigid(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0);
+        doc.body_offsets.insert(solid, away);
+        let kind = FeatureKind::SurfaceExtend {
+            body: BodyName("Wall".into()),
+            edges: Vec::new(),
+            distance: "10".into(),
+            mode: ExtendMode::default(),
+            angle: None,
+            up_to: None,
+            neighbours: true,
+            stays_surface: true,
+            extend_target: false,
+            picks_on_bodies: true,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let digest = |doc: &Document| placement_digest(doc, doc.feature(id).unwrap(), Some(&st), &super::FeatureComponents::new(doc));
+        let mut beside = 0;
+        let work = counted(|| beside = digest(&doc));
+        doc.body_offsets.insert("Floor".into(), away);
+        assert_ne!(digest(&doc), beside, "the floor is read");
+        work.feature_searches
+    };
+    assert_eq!(searches(2), searches(12));
+}
+
 /// #19451: a mirror of a cut that names a further placement's body (`Plate (Part:2)`, not in the
 /// model) reads every placement, as the cut does (#20040): moving that placement evaluates both
 /// again.

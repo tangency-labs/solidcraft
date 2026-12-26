@@ -714,6 +714,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             for said in notes.iter().filter_map(tangent_bends) {
                 append_warning(warning, said);
             }
+            // Nor a sheet that a side of this one lay on and no longer does (#37159).
+            for beside in sheets_beside(doc, st, &mb, &FeatureComponents::new(doc)) {
+                if let Some(part) = kernel::side_parted(sheet, &edges, &out, &beside.body)? {
+                    append_warning(warning, side_comes_away(&part, body, &beside.name));
+                }
+            }
             // Never silent: an extension that runs through another face of the sheet is built, as
             // it may be trimmed afterwards, and says where (#39926).
             if let Some(said) = runs_through_the_sheet(&kernel::extension_crossings(sheet, &out)?) {
@@ -3698,6 +3704,39 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .into_iter()
         .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
         .collect())
+}
+
+/// The other sheets kept in the frame of the sheet `of` (in its component, moved as it is), which
+/// a side of it may lie on: they are read as they are. The feature's placement key reads the same
+/// ones ([`crate::eval`], `placement_digest`), for each extension of a walk that evaluates none, so
+/// a body's component comes from the walk's `components`, never from a search of the timeline.
+pub(super) fn sheets_beside<'a>(doc: &Document, st: &'a ModelState, of: &ModelBody, components: &FeatureComponents) -> Vec<&'a ModelBody> {
+    let component_of = |b: &ModelBody| doc.model_body_component_with(b, |id| components.component(doc, id));
+    // In one component, two bodies are shown apart only by moves of their own.
+    let moved = |b: &ModelBody| doc.model_body_offset(b).copied().unwrap_or(crate::IDENTITY);
+    let Some(back) = crate::mat_inverse(&moved(of)) else { return Vec::new() };
+    let component = component_of(of);
+    st.bodies
+        .iter()
+        .filter(|b| b.name != of.name && component_of(b) == component)
+        .filter(|b| crate::is_identity(&crate::mat_mul(&back, &moved(b))) && b.body.is_surface())
+        .collect()
+}
+
+/// What Surface Extend says where the extended sheet `sheet` has come away from the sheet
+/// `beside` that a side of it lay on ([`kernel::side_parted`], #37159): where, to a thousandth of a mm, and
+/// what to do if the two should stay together. The extension is built as asked.
+fn side_comes_away(part: &kernel::SidePart, sheet: &str, beside: &str) -> String {
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    let gap = if part.gap < 0.001 { "less than 0.001".to_string() } else { mm(part.gap) };
+    let at = part.at;
+    format!(
+        "`{sheet}` no longer meets `{beside}` along its extended side: at [{}, {}, {}] it is {gap} mm away. \
+         To keep them together, extend `{sheet}` before it is trimmed to `{beside}`",
+        mm(at.x),
+        mm(at.y),
+        mm(at.z)
+    )
 }
 
 /// What a Surface Extend says of a tangent extension that could not run off flat and follows

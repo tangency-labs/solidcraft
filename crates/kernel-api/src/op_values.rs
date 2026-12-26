@@ -284,6 +284,15 @@ pub enum ExtendNote {
     TangentFollowsSurface,
 }
 
+/// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidePart {
+    /// The point of the side's new stretch farthest from that sheet.
+    pub at: Vec3,
+    /// How far it is from it, the shortest way (mm).
+    pub gap: f64,
+}
+
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
 impl<B> Clone for ExtendLimit<'_, B> {
     fn clone(&self) -> Self {

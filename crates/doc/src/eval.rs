@@ -11113,6 +11113,18 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, body);
                 reads.placed_body(st, target);
             }
+            // The sheets beside it are read too, for the note that a side has left one (#37159):
+            // those kept where it is. Only a move of its own can take a sheet of its component
+            // there or away, so a design without one keys as it did.
+            if !doc.body_offsets.is_empty()
+                && let Some(st) = st
+                && let Some(sheet) = st.body(body)
+            {
+                reads.placed_body(Some(st), body);
+                for b in surface::sheets_beside(doc, st, sheet, components) {
+                    reads.placed_body(Some(st), &b.name);
+                }
+            }
         }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
         // shown from the first.
