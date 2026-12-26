@@ -10,10 +10,12 @@
 //! drawings and timeline folders go. Components, their placements and names, the bodies' names,
 //! looks, materials and the assembly tree stay; joints stay with their face references moved to
 //! the base features' faces, unless they hold a mesh body. Everything left out is named in the
-//! reply, never dropped silently. The design passed in is not changed.
+//! reply, never dropped silently, but for the names of deleted features and earlier names of bodies:
+//! those are not in the copy, and the reply does not repeat them. The design passed in is not changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcraft_doc::motion::ContactSide;
 use solidcraft_doc::{Document, FeatureKind, ModelBody};
 
 use super::remove_history::{FrozenPayload, freeze_exact, moved, unchanged};
@@ -216,7 +218,7 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
 }
 
 /// `doc` without its history: no features, sketches, parameters, configurations, links,
-/// standard-part recipes, drawings or timeline folders. What else it held that only the history
+/// standard-part or gear recipes, drawings or timeline folders. What else it held that only the history
 /// meant is named in `left_out`. `bodies`: the bodies the copy keeps.
 fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<String>) -> Document {
     let mut flat = doc.clone();
@@ -229,15 +231,29 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.favorites.clear();
     flat.configs = Default::default();
     flat.parts.clear();
+    flat.gears.clear();
     flat.links.clear();
     flat.linked_bodies_left_out = false;
     flat.timeline_groups.clear();
     flat.plane_extents.clear();
     flat.browser_groups.clear();
+    // Names only the history knew: of deleted steps, and of bodies as they were called before. Nothing
+    // in the copy refers to them, and sent along they tell what the design was made from (#39588).
+    flat.deleted_feature_names.clear();
+    flat.reserved_body_names.clear();
+    flat.first_box_picks.clear();
+    flat.joins_saved_as_one.clear();
+    flat.kept_faces.clear();
     let keep = |b: &String| bodies.contains(b.as_str());
+    // A numbered name (`Body3`) of a body that is gone is free again, for the next body made in the
+    // copy: nothing kept may wait for it by that name.
+    let gone = |b: &str| solidcraft_doc::is_counted_body_name(b) && !bodies.contains(b);
     flat.body_components.retain(|b, _| keep(b));
     flat.body_offsets.retain(|b, _| keep(b));
     flat.materials.retain(|b, _| keep(b));
+    flat.file_materials.retain(|b, _| keep(b));
+    flat.plastic.assigned.retain(|b, _| keep(b));
+    flat.plugin_screens.retain(|_, face| keep(&face.body));
     flat.print_faces.retain(|b, _| keep(b));
     flat.collision_shapes.retain(|b, _| keep(b));
     flat.edgeless_bodies.retain(keep);
@@ -250,6 +266,31 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     let colored = std::mem::take(&mut flat.identification.features).len();
     if colored > 0 {
         left_out.push(format!("the identification colours of {colored} feature{}", if colored == 1 { "" } else { "s" }));
+    }
+    flat.browser_order.retain(|key, _| key.ends_with("/bodies") || key.ends_with("/components"));
+    for (_, order) in flat.browser_order.iter_mut().filter(|(key, _)| key.ends_with("/bodies")) {
+        order.retain(|e| e.as_item().is_some_and(|b| bodies.contains(b)));
+    }
+    flat.browser_order.retain(|_, order| !order.is_empty());
+    for selection in &mut flat.named_selections {
+        selection.items.retain(|item| {
+            let key = match item.get("type").and_then(serde_json::Value::as_str) {
+                Some("body") => "name",
+                Some("face" | "edge") => "body",
+                _ => return true,
+            };
+            !item.get(key).and_then(serde_json::Value::as_str).is_some_and(gone)
+        });
+    }
+    let side_gone = |side: &ContactSide| match side {
+        ContactSide::Body(b) => gone(b),
+        ContactSide::GoneBody(_) => true,
+        ContactSide::Occurrence(_) => false,
+    };
+    flat.assembly.intended_contacts.retain(|c| !side_gone(&c.a) && !side_gone(&c.b));
+    // The file a scan was read from is a path on the sender's computer.
+    for cloud in &mut flat.point_clouds {
+        cloud.source.clear();
     }
     let v = &mut flat.visibility;
     v.hidden_sketches.clear();
@@ -281,6 +322,19 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
         let plugins: BTreeSet<&str> = doc.plugin_data.keys().filter_map(|k| k.split('/').next()).collect();
         left_out.push(format!("plugin data ({})", plugins.into_iter().collect::<Vec<_>>().join(", ")));
         flat.plugin_data.clear();
+    }
+    if !doc.markup_images.is_empty() {
+        left_out.push(format!("{} review markup pictures", doc.markup_images.len()));
+        flat.markup_images.clear();
+    }
+    // What a newer SolidCraft saved and this one can't read may be anything, history too. Without it
+    // the copy is a design of this version's format.
+    if let Some(file) = flat.newer_file.take() {
+        if !file.not_understood.is_empty() || !file.parts.is_empty() {
+            left_out.push("what a newer SolidCraft saved in the design and this version can't read".into());
+        }
+        flat.format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT);
+        flat.format_pending = solidcraft_doc::format::pending_names();
     }
     flat
 }

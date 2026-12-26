@@ -6402,6 +6402,109 @@ fn package_without_history_clears_the_weld_sequence_with_the_welds() {
     assert!(out.session.doc.weld_sequence.is_empty(), "no sequence left pointing at welds that are gone");
 }
 
+/// Packaging without history leaves out the names only the history knew (#39588): of a step that was
+/// deleted, and of a body before it was renamed.
+#[test]
+fn package_without_history_leaves_out_the_names_of_deleted_steps_and_earlier_names_of_bodies() {
+    use crate::cmd::package_flatten::{FlattenOptions, flattened};
+
+    let mut s = flatten_assembly();
+    let spare =
+        json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Spare", "name": "CustomerStep"});
+    run(&mut s, "solid.box", spare);
+    run(&mut s, "timeline.delete", json!({"feature": "CustomerStep"}));
+    run(&mut s, "body.rename", json!({"body": "OtherBody", "name": "Body41"}));
+    run(&mut s, "body.rename", json!({"body": "Body41", "name": "Lid"}));
+    let text = |s: &Session| serde_json::to_string(&*s.doc).unwrap();
+    let design = text(&s);
+    assert!(design.contains("CustomerStep") && design.contains("Body41"), "the design itself keeps both names");
+
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    assert!(out.session.model.state().body("Lid").is_some(), "the body is there under the name it has now");
+    let copy = text(&out.session);
+    for name in ["CustomerStep", "Body41"] {
+        assert!(!copy.contains(name), "{name} is in the copy: {copy}");
+        assert!(!out.left_out.iter().any(|l| l.contains(name)), "{:?}", out.left_out);
+    }
+    assert_eq!(text(&s), design, "the design it came from is not changed");
+}
+
+/// Packaging without history leaves out what else tells how the design was made or where (#39588):
+/// a gear's recipe, the path a scan was read from, review pictures and settings of bodies that are
+/// gone. A body made in the copy may take such a body's number, and none of its settings with it.
+#[test]
+fn package_without_history_keeps_no_recipe_path_picture_or_setting_of_a_body_that_is_gone() {
+    use crate::cmd::package_flatten::{FlattenOptions, flattened};
+    use solidcraft_doc::BrowserEntry;
+    use solidcraft_doc::motion::{ContactSide, IntendedContact};
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-flatten-private-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scan = dir.join("scan.xyz");
+    std::fs::write(&scan, "0 0 0\n10 0 0\n0 10 0\n").unwrap();
+    let mut s = flatten_assembly();
+    run(&mut s, "pointcloud.insert", json!({"path": scan}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let component = s.doc.components[0].id;
+    let gear = json!({"module": 2.0, "teeth": 20, "pressure_angle": 20.0, "face_width": 10.0, "flank_points": 8});
+    let contact = |b: &str| IntendedContact { a: ContactSide::Body("PlateBody".into()), b: ContactSide::Body(b.into()), reason: "press fit".into() };
+    let d = s.doc_mut();
+    d.gears.insert(component, serde_json::from_value(gear).unwrap());
+    d.markup_images.insert("0123456789abcdef0123456789abcdef.png".into(), vec![1_u8, 2, 3].into());
+    for body in ["OtherBody", "Body77"] {
+        d.plastic.assigned.insert(body.into(), "Housing".into());
+        d.file_materials.insert(body.into(), "Brass".into());
+        d.assembly.intended_contacts.push(contact(body));
+    }
+    d.browser_order.insert("0/bodies".into(), vec![BrowserEntry::item("Body77"), BrowserEntry::item("OtherBody")]);
+    let items = vec![json!({"type": "body", "name": "Body77"}), json!({"type": "body", "name": "OtherBody"})];
+    d.named_selections.push(solidcraft_doc::NamedSelection { name: "Both".into(), items, generated: false });
+    assert!(!s.doc.point_clouds[0].source.is_empty(), "the design itself keeps the path");
+
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    let copy = &out.session.doc;
+    assert!(copy.gears.is_empty() && copy.markup_images.is_empty());
+    assert!(out.left_out.iter().any(|l| l.contains("markup")), "{:?}", out.left_out);
+    assert_eq!((copy.point_clouds.len(), copy.point_clouds[0].source.as_str()), (1, ""));
+    assert_eq!(copy.plastic.assigned.keys().collect::<Vec<_>>(), ["OtherBody"]);
+    assert_eq!(copy.file_materials.keys().collect::<Vec<_>>(), ["OtherBody"]);
+    assert_eq!(copy.assembly.intended_contacts, [contact("OtherBody")]);
+    assert_eq!(copy.browser_order["0/bodies"], [BrowserEntry::item("OtherBody")]);
+    assert_eq!(copy.named_selections[0].items, [json!({"type": "body", "name": "OtherBody"})]);
+    assert!(!serde_json::to_string(&**copy).unwrap().contains("Body77"));
+}
+
+/// Packaging without history leaves out what a newer SolidCraft saved and this one can't read
+/// (#39588): nobody can tell whether it is history. The reply says so.
+#[test]
+fn package_without_history_leaves_out_what_a_newer_version_saved() {
+    use crate::cmd::package_flatten::{FlattenOptions, flattened};
+    use solidcraft_doc::Document;
+    use solidcraft_doc::format::{FORMAT, format_string};
+
+    let mut file: Value = serde_json::from_str(&flatten_assembly().doc.to_json()).unwrap();
+    file["format"] = json!(format_string(FORMAT + 1));
+    file["future_history"] = json!({"made_from": "CustomerBracket"});
+    let s = Session::new(Document::from_json(&file.to_string()).unwrap());
+    assert!(s.doc.to_json().contains("CustomerBracket"), "the design itself keeps it");
+
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    assert!(!out.session.doc.to_json().contains("CustomerBracket"));
+    assert_eq!(out.session.doc.format, format_string(FORMAT));
+    assert!(out.left_out.iter().any(|l| l.contains("newer SolidCraft")), "{:?}", out.left_out);
+
+    // A part of the file this version has no use for is left out too, also when it is all there is.
+    file.as_object_mut().unwrap().remove("future_history");
+    let mut s = Session::new(Document::from_json(&file.to_string()).unwrap());
+    let newer = std::sync::Arc::make_mut(s.doc_mut().newer_file.as_mut().unwrap());
+    assert!(newer.not_understood.is_empty(), "{:?}", newer.not_understood);
+    newer.parts.push(("future/history.bin".into(), vec![1_u8, 2, 3].into()));
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    assert!(out.session.doc.newer_file.is_none());
+    assert!(out.left_out.iter().any(|l| l.contains("newer SolidCraft")), "{:?}", out.left_out);
+}
+
 /// `direction: null` on a hole (#24113) clears an explicit direction: the hole drills along its
 /// face's normal again, in one undoable step.
 #[test]
