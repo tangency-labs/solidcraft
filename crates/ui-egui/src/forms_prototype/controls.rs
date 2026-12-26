@@ -645,11 +645,18 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     });
-    let r = crate::ui_kit::button(ui, tr!(app, "forms.pull.pull_button"), crate::ui_kit::Button::Normal);
-    crate::scenario::publish_handle("forms_pull", r.rect.center());
-    if r.clicked() {
-        action = Some(tool_panel::Mode::Pull);
-    }
+    ui.horizontal(|ui| {
+        for (label, handle, mode) in [
+            (tr!(app, "forms.pull.pull_button"), "forms_pull", tool_panel::Mode::Pull),
+            (tr!(app, "forms.interpolate.interpolate"), "forms_interpolate", tool_panel::Mode::Interpolate),
+        ] {
+            let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+            crate::scenario::publish_handle(handle, r.rect.center());
+            if r.clicked() {
+                action = Some(mode);
+            }
+        }
+    });
     if let Some(mode) = action {
         tool_panel::start(app, mode);
     }
@@ -977,6 +984,98 @@ mod tests {
         leans(&app, 2.0);
         app.run("parameters.change", json!({"name": "lean", "expression": "5 mm"})).unwrap();
         leans(&app, 5.0);
+    }
+
+    /// Soft selection and a kept expression together: the points round a cylinder's top (radius 10,
+    /// height 20) are pushed over by `lean`, those round its base, 20 mm of a 40 mm radius away, by
+    /// half of it. Every section stays the circle, so the volume stays pi r^2 h and the centroid is
+    /// over by three quarters of `lean`, also after `lean` changes.
+    #[test]
+    fn an_expression_with_soft_selection_keeps_each_points_share() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("parameters.add", json!({"name": "lean", "expression": "2 mm"})).unwrap();
+        app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        app.forms_prototype.selected = (0..points.len()).filter(|&id| (points[id].z - 20.0).abs() < 1e-9).collect();
+        app.forms_prototype.elements = app.forms_prototype.selected.iter().copied().map(Element::Vertex).collect();
+        app.forms_prototype.soft.enabled = true;
+        app.forms_prototype.soft.radius = "40 mm".into();
+        app.forms_prototype.soft.falloff = 1;
+        app.forms_prototype.controls.translation[0] = "lean".into();
+        transform(&mut app, &egui::Context::default());
+        assert!(app.status.is_none(), "{:?}", app.status);
+        let shares = app.session.forms_prototype.as_ref().unwrap().driven[0].shares.clone();
+        assert_eq!(shares.len(), points.len());
+        for (id, share) in shares {
+            let want = if points[id].z > 10.0 { 1.0 } else { 0.5 };
+            assert!((share - want).abs() < 1e-9, "point {id}: {share}, want {want}");
+        }
+        app.run("form.prototype.commit", json!({})).unwrap();
+        for lean in [2.0, 6.0] {
+            app.run("parameters.change", json!({"name": "lean", "expression": format!("{lean} mm")})).unwrap();
+            let state = app.session.model.state();
+            let mass = solidcraft_kernel::measure(&state.body("Can").unwrap().body).unwrap();
+            let cylinder = std::f64::consts::PI * 100.0 * 20.0;
+            assert!((mass.volume - cylinder).abs() <= 1e-6 * cylinder, "lean {lean}: {}", mass.volume);
+            assert!((mass.centroid.x - 0.75 * lean).abs() < 1e-5, "lean {lean}: {}", mass.centroid.x);
+        }
+    }
+
+    /// Edit Face on a cylinder's side: from one point of its top, growing to one of Row and Column
+    /// picks the 8 points round the top, to the other the 2 points of the line down the side. Region
+    /// needs two points, and picks the block between them.
+    #[test]
+    fn edit_face_points_grow_to_a_row_a_column_and_a_region() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "en".into();
+        app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        // The points of each end in order round the axis, and the point below another.
+        let ring = |z: f64| {
+            let mut ids: Vec<usize> = (0..points.len()).filter(|&id| (points[id].z - z).abs() < 1e-9).collect();
+            ids.sort_by(|&a, &b| points[a].y.det_atan2(points[a].x).total_cmp(&points[b].y.det_atan2(points[b].x)));
+            ids
+        };
+        let (top, base) = (ring(20.0), ring(0.0));
+        assert_eq!((top.len(), base.len()), (8, 8));
+        let ctx = egui::Context::default();
+        let grown = |app: &mut SolveApp, from: &[usize], button: &str| {
+            app.forms_prototype.elements = from.iter().copied().map(Element::Vertex).collect();
+            app.forms_prototype.selected = from.iter().copied().collect();
+            let mut draw = |events| {
+                let _ = crate::test_support::frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(260.0, 700.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| super::super::panel::net_lines(app, ui),
+                );
+            };
+            draw(Vec::new());
+            let pos = crate::scenario::handle_at(button).unwrap();
+            draw(crate::test_support::pointer(pos, true));
+            draw(crate::test_support::pointer(pos, false));
+            app.forms_prototype.selected.clone()
+        };
+        let set = |ids: &[usize]| ids.iter().copied().collect::<BTreeSet<usize>>();
+        for k in 0..8 {
+            let one = [top[k]];
+            let (row, column) = (grown(&mut app, &one, "forms_select_row"), grown(&mut app, &one, "forms_select_column"));
+            let side = set(&[top[k], base[k]]);
+            assert!((row == set(&top) && column == side) || (row == side && column == set(&top)), "{k}: {row:?} {column:?}");
+            assert_eq!(grown(&mut app, &one, "forms_select_region"), set(&one), "one point has no region");
+            // A point of the top and one of the base two places on: the three lines from one to the
+            // other, on both ends, never the long way round.
+            let (next, last) = ((k + 1) % 8, (k + 2) % 8);
+            let block = grown(&mut app, &[top[k], base[last]], "forms_select_region");
+            assert_eq!(block, set(&[top[k], top[next], top[last], base[k], base[next], base[last]]), "{k}");
+        }
     }
 
     fn click_topology(app: &mut SolveApp, ctx: &egui::Context, tool: &str) {

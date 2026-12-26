@@ -84,6 +84,9 @@ struct Drag {
     axis: Axis,
     constraint_axes: [Vec3; 3],
     moved: bool,
+    /// A gizmo drag's pointer has left where it pressed, though a snap may still hold its
+    /// change at none (`moved` is false until a change is applied).
+    pulled: bool,
     authored: bool,
     source: TransformSource,
     job_source: Option<FormTransformStamp>,
@@ -96,6 +99,7 @@ struct Drag {
     extrude: bool,
     toggle: Option<Element>,
     snap: Option<translation_snap::Gesture>,
+    scale_step: Option<f64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TransformSource {
@@ -157,6 +161,8 @@ pub struct State {
     gizmo_drag: Option<Drag>,
     /// Whether the last frame edited the control cage ([`cage::on`]).
     cage_shown: bool,
+    /// The cage as drawn and its index ([`cage::drawn`]), by the shape it was made for.
+    cage_mesh: std::sync::Mutex<Option<(u64, Arc<cage::Drawn>)>>,
     points: bool,
     primitive: usize,
     wire: bool,
@@ -219,6 +225,7 @@ impl Default for State {
             drag: None,
             gizmo_drag: None,
             cage_shown: false,
+            cage_mesh: Default::default(),
             points: true,
             primitive: 0,
             wire: false,
@@ -416,7 +423,7 @@ pub fn inspect(app: &SolveApp) -> serde_json::Value {
             Element::Surface => json!({"kind":"surface"}),
         })
         .collect();
-    json!({"active":app.session.forms_prototype.is_some(),"edits":if cage::on(app) { "cage" } else { "surface" },"repair_offer":app.forms_prototype.repair_offer,"repair_pending":app.forms_prototype.repair_entry.is_some(),"selected":app.forms_prototype.selected,"elements":elements,
+    json!({"active":app.session.forms_prototype.is_some(),"edits":if cage::on(app) { "cage" } else { "surface" },"cage_only":cage::draws_cage(app),"repair_offer":app.forms_prototype.repair_offer,"repair_pending":app.forms_prototype.repair_entry.is_some(),"selected":app.forms_prototype.selected,"elements":elements,
         "edges":edges,"extrusion":extrusion::inspect(app),"transform_job":transform_job::inspect(app),"region_selection":selection::inspect_region(app),"transform_feedback":transform_feedback::inspect(app),
         "display":live_cad::inspect(app),"diagnostics":diagnostics::inspect(app),"source_curves":curves::inspect(app),"context":context::inspect(app),"tool":tool_panel::inspect(app),
         "combination":{"ready":combine_preview::ready(app).is_some(),"busy":combine_preview::busy(app),
@@ -1175,6 +1182,7 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         axis: app.forms_prototype.axis,
         constraint_axes,
         moved: false,
+        pulled: false,
         authored: false,
         source,
         job_source: transform_job::source(app),
@@ -1187,6 +1195,7 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         extrude,
         toggle,
         snap,
+        scale_step: None,
     });
     selection::pressed(app, hit, mods.shift);
 }
@@ -1309,6 +1318,13 @@ fn triad_dragged(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, t: crate::gizmo
                 return true;
             }
         };
+        let scale_step = match translation_snap::scale_gizmo(app, scale) {
+            Ok(step) => step,
+            Err(error) => {
+                end_failed_snap_gizmo(app, ui.ctx(), id, error);
+                return true;
+            }
+        };
         app.forms_prototype.drag = None;
         let (right, _, _) = app.cam.basis();
         let pixels = proj
@@ -1324,6 +1340,7 @@ fn triad_dragged(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, t: crate::gizmo
             axis: Axis::View,
             constraint_axes: WORLD_AXES,
             moved: false,
+            pulled: false,
             authored: false,
             source,
             job_source: transform_job::source(app),
@@ -1336,9 +1353,10 @@ fn triad_dragged(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, t: crate::gizmo
             extrude: shift_extrude,
             toggle: None,
             snap,
+            scale_step,
         });
     }
-    if shift_extrude && app.forms_prototype.gizmo_drag.as_ref().is_some_and(|d| !d.moved && !d.extrude) {
+    if shift_extrude && app.forms_prototype.gizmo_drag.as_ref().is_some_and(|d| !d.moved && !d.pulled && !d.extrude) {
         let snap = match translation_snap::gizmo(app, proj, t.center, dirs, event.handle, matches!(event.change, crate::gizmo::Change::Translate(_)))
         {
             Ok(snap) => snap,
@@ -1353,20 +1371,31 @@ fn triad_dragged(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, t: crate::gizmo
             d.snap = snap;
         }
     }
+    if let Some(d) = app.forms_prototype.gizmo_drag.as_mut() {
+        d.pulled |= match event.change {
+            crate::gizmo::Change::Translate(delta) => delta != Vec3::ZERO,
+            crate::gizmo::Change::Rotate { angle, .. } => angle != 0.0,
+        };
+    }
     if let Some(d) = &app.forms_prototype.gizmo_drag {
+        let free = crate::prefs::manipulator_free_held(app, ui.input(|i| i.modifiers));
         let change = match event.change {
-            crate::gizmo::Change::Translate(delta) if !d.scale => {
-                match translation_snap::apply(d.snap.as_ref(), delta, crate::prefs::manipulator_free_held(app, ui.input(|i| i.modifiers))) {
-                    Ok(delta) => crate::gizmo::Change::Translate(delta),
-                    Err(error) => {
-                        end_failed_snap_gizmo(app, ui.ctx(), id, error);
-                        return true;
-                    }
+            crate::gizmo::Change::Translate(delta) if !d.scale => match translation_snap::apply(d.snap.as_ref(), delta, free) {
+                Ok(delta) => crate::gizmo::Change::Translate(delta),
+                Err(error) => {
+                    end_failed_snap_gizmo(app, ui.ctx(), id, error);
+                    return true;
                 }
-            }
+            },
             other => other,
         };
-        let readout = transform_feedback::gizmo_value(change, d, event.handle, &app.cam);
+        let readout = match translation_snap::apply_scale(d.scale_step, transform_feedback::gizmo_value(change, d, event.handle, &app.cam), free) {
+            Ok(readout) => readout,
+            Err(error) => {
+                end_failed_snap_gizmo(app, ui.ctx(), id, error);
+                return true;
+            }
+        };
         if !d.extrude && transform_job::repeats(app, transform_job::Owner::Gizmo, readout) {
             if event.done
                 && let Some(drag) = app.forms_prototype.gizmo_drag.take()
@@ -1596,7 +1625,9 @@ fn render_cpu(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             fallback(ui, proj, &entry.mesh, entry.display_color(&tokens));
         }
     } else {
-        fallback(ui, proj, ghost.map(|p| &p.mesh).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh), tokens.body);
+        let cage = cage::drawn(app);
+        let cage = cage.as_deref().map(|(mesh, _)| mesh);
+        fallback(ui, proj, cage.or(ghost.map(|p| &p.mesh)).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh), tokens.body);
         extrusion::scene_submitted(app, proj);
     }
 }
@@ -1650,6 +1681,8 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
     app.forms_prototype.elements.hash(&mut hash);
     app.forms_prototype.hover.hash(&mut hash);
     app.forms_prototype.wire.hash(&mut hash);
+    let draws_cage = cage::draws_cage(app);
+    draws_cage.hash(&mut hash);
     replaced.hash(&mut hash);
     for p in &form.cage.points {
         p.x.to_bits().hash(&mut hash);
@@ -1726,7 +1759,9 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                 let selected = scene.color(tokens.sel_face.to_array());
                 let hovered = scene.color(tokens.body_selected.to_array());
                 let faces = surface::selected_faces(app);
-                let mesh = ghost.map(|p| &p.mesh).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh);
+                let cage = cage::drawn(app);
+                let cage = cage.as_deref().map(|(mesh, _)| mesh);
+                let mesh = cage.or(ghost.map(|p| &p.mesh)).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh);
                 for (ti, triangle) in mesh.triangle_indices().iter().enumerate() {
                     let root = mesh.tri_face.get(ti).copied().unwrap_or(u32::MAX) as usize;
                     let c = if faces.contains(&root) {
@@ -1745,7 +1780,9 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                         }
                     }
                 }
-                if ghost.is_none() && live_cad::mesh(app).is_some() {
+                // The cage editor draws the cage's own lines.
+                if draws_cage {
+                } else if ghost.is_none() && live_cad::mesh(app).is_some() {
                     for (i, curve) in mesh.edges.iter().enumerate() {
                         if !mesh.seams.get(i).copied().unwrap_or(false) {
                             for pair in curve.windows(2) {
@@ -1760,7 +1797,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                         }
                     }
                 }
-                if app.forms_prototype.wire {
+                if app.forms_prototype.wire && !draws_cage {
                     let wire_mesh = ghost.map_or(&form.surface.mesh, |p| &p.mesh);
                     for t in wire_mesh.triangle_indices() {
                         for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
@@ -2438,6 +2475,114 @@ mod tests {
         app.session.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source);
     }
+    /// The vertices of the Form's main-view scene (position, normal, in the picked faces' colour)
+    /// and how many lines it has.
+    fn drawn(app: &mut SolveApp) -> (Vec<([f32; 3], [f32; 3], bool)>, usize) {
+        use crate::gpu::TRI_SIZE;
+        let proj = crate::viewport::projection(app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        app.preview.active = false;
+        view_scene(app, &proj);
+        let mut scene = app.preview.slot.lock().unwrap().take().unwrap();
+        let picked = scene.color(Tokens::get().sel_face.to_array()).0;
+        let word = |v: &[u8], k: usize| u32::from_le_bytes(v[4 * k..4 * k + 4].try_into().unwrap());
+        let float = |v: &[u8], k: usize| f32::from_bits(word(v, k));
+        let vertices = scene
+            .tris
+            .as_chunks::<TRI_SIZE>()
+            .0
+            .iter()
+            .map(|v| ([0, 1, 2].map(|k| float(v, k)), [3, 4, 5].map(|k| float(v, k)), word(v, 6) == picked))
+            .collect();
+        (vertices, scene.lines.as_chunks::<32>().0.len())
+    }
+    /// Cage only, with Edit: Cage, draws the 40 mm box's six cage faces where the rounded surface
+    /// was: four triangles each, round the face's middle (one coordinate ±20, the others 0) to two
+    /// corners (±20 on every axis), lit flat facing out, and no lines. A picked face is tinted.
+    /// With Surface chosen, or while an insertion tool is on, the surface is drawn.
+    #[test]
+    fn cage_only_draws_the_cage_faces_flat_in_place_of_the_surface() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1],"levels":2})).unwrap();
+        app.forms_prototype.wire = true;
+        let (surface, surface_lines) = drawn(&mut app);
+        assert!(surface.iter().any(|(p, ..)| p.iter().all(|c| c.abs() < 19.0)), "the rounded surface is drawn");
+        assert!(surface_lines > 0);
+
+        let ctx = egui::Context::default();
+        let click = |app: &mut SolveApp| {
+            let mut draw = |events| {
+                let _ = crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| panel::display(app, ui));
+            };
+            draw(Vec::new());
+            let pos = crate::scenario::handle_at("forms_cage_only").unwrap();
+            draw(crate::test_support::pointer(pos, true));
+            draw(crate::test_support::pointer(pos, false));
+            app.ui.forms_cage_only
+        };
+        assert!(!click(&mut app), "the check box waits for Edit: Cage");
+        app.ui.forms_cage = true;
+        assert!(click(&mut app));
+        app.ui.forms_cage = false;
+        assert_eq!(drawn(&mut app).0.len(), surface.len(), "with Surface chosen, the surface");
+        app.ui.forms_cage = true;
+        assert!(cage::draws_cage(&app) && inspect(&app)["cage_only"] == true);
+        let (cage, lines) = drawn(&mut app);
+        assert_eq!(cage.len(), 6 * 4 * 3, "six faces of four triangles");
+        assert_eq!(lines, 0, "neither the surface's lines nor its preview edges");
+        for triangle in cage.as_chunks::<3>().0 {
+            let normal = triangle[0].1;
+            let axis = (0..3).find(|&k| normal[k].abs() > 0.5).unwrap();
+            assert!((normal[axis].abs() - 1.0).abs() < 1e-6 && (0..3).all(|k| k == axis || normal[k] == 0.0), "{normal:?}");
+            assert!(triangle.iter().all(|(p, n, picked)| *n == normal && p[axis] * normal[axis] > 0.0 && !picked), "faces out: {triangle:?}");
+            let middle = triangle[0].0;
+            assert!((0..3).all(|k| if k == axis { (middle[k].abs() - 20.0).abs() < 1e-4 } else { middle[k] == 0.0 }), "{middle:?}");
+            assert!(triangle[1..].iter().all(|(p, ..)| p.iter().all(|c| (c.abs() - 20.0).abs() < 1e-4)), "{triangle:?}");
+        }
+        app.forms_prototype.elements = BTreeSet::from([Element::Face(0)]);
+        let tinted: Vec<_> = drawn(&mut app).0.into_iter().filter(|(.., picked)| *picked).collect();
+        assert_eq!(tinted.len(), 12, "one face's four triangles");
+        assert!(tinted.iter().all(|(_, n, _)| *n == tinted[0].1));
+        app.forms_prototype.elements.clear();
+
+        tools::toggle_insert(&mut app, false);
+        assert!(tools::active(&app) && !cage::draws_cage(&app));
+        assert_eq!(drawn(&mut app).0.len(), surface.len(), "an insertion tool works on the surface, so the surface is drawn");
+        tools::toggle_insert(&mut app, false);
+        assert_eq!(drawn(&mut app).0.len(), cage.len());
+    }
+    /// What is behind the drawn cage is behind for picking: on a 40 mm box with one face a side,
+    /// turned 10 degrees, the far corner lies inside the outline, behind the near faces but clear of
+    /// the much smaller rounded surface. Under the Points filter it is no point in front there.
+    #[test]
+    fn a_cage_corner_behind_the_drawn_cage_is_behind() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1],"levels":2})).unwrap();
+        (app.ui.forms_cage, app.ui.forms_cage_only) = (true, true);
+        app.forms_prototype.cage_shown = true;
+        app.forms_prototype.pick = Pick::Vertex;
+        fit(&mut app);
+        app.cam.fov = 0.0;
+        (app.cam.yaw, app.cam.pitch) = (10f64.to_radians(), 10f64.to_radians());
+        let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let points = form.control_positions();
+        let eye = proj.cam.eye();
+        let far = (0..points.len()).max_by(|&a, &b| points[a].dist(eye).total_cmp(&points[b].dist(eye))).unwrap();
+        let at = proj.to_screen(points[far]).unwrap();
+        let outline = points.iter().filter_map(|p| proj.to_screen(*p)).fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(p, p)));
+        assert!(outline.shrink(5.0).contains(at), "inside the outline");
+        assert!(!cage::before_triad(&app, &proj, at), "the far corner is behind the near faces");
+        app.ui.forms_cage_only = false;
+        assert!(cage::before_triad(&app, &proj, at), "the rounded surface hides nothing there");
+    }
     #[test]
     fn cage_lines_and_faces_are_picked_nearest_first_as_the_filter_allows() {
         let (mut app, proj) = caged_box();
@@ -2825,13 +2970,13 @@ mod tests {
     #[test]
     fn a_form_surface_and_a_capped_form_stay_on_the_surface() {
         let mut app = SolveApp::new(Default::default(), Default::default());
-        app.ui.forms_cage = true;
+        (app.ui.forms_cage, app.ui.forms_cage_only) = (true, true);
         app.session.execute("solid.box", &json!({"length":20,"width":20,"height":5,"body_name":"Support"})).unwrap();
         let body = app.session.model.state().bodies[0].body.clone();
         let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
         app.session.execute("form.surface", &json!({"body":"Support","face":top,"segments":[3,3],"continuity":0,"partition":false})).unwrap();
         let form = app.session.forms_prototype.as_ref().unwrap();
-        assert!(cage::unavailable(form).is_some() && !cage::on(&app));
+        assert!(cage::unavailable(form).is_some() && !cage::on(&app) && !cage::draws_cage(&app));
         assert_eq!(&*cage::positions(&app), &form.surface.vertices[..]);
 
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -3247,6 +3392,149 @@ mod tests {
         assert!(moved.dot(normal).abs() < 1e-9);
         assert!(translation_snap::apply(Some(&snap), Vec3::new(f64::INFINITY, 0.0, 0.0), false).is_err());
         assert!(translation_snap::gizmo(&app, &proj, center, [Vec3::X, Vec3::Y, Vec3::Z], crate::gizmo::Handle::Axis(usize::MAX), true).is_err());
+    }
+    #[test]
+    fn scale_snap_steps_gizmo_factors_from_one_and_the_bypass_keeps_them_free() {
+        assert!(!translation_snap::State::default().scale_enabled, "Snap scale is off until it is turned on");
+        let factors = |value| match value {
+            transform_feedback::Value::Scale(factors) => factors,
+            other => panic!("{other:?}"),
+        };
+        let asked = transform_feedback::Value::Scale([1.3, 1.0, 1.0]);
+        // 1.3 is 1.2 quarter steps above one: one step, 1.25. The other axes stay exactly one.
+        assert_eq!(factors(translation_snap::apply_scale(Some(0.25), asked, false).unwrap()), [1.25, 1.0, 1.0]);
+        assert_eq!(translation_snap::apply_scale(Some(0.25), asked, true).unwrap(), asked);
+        assert_eq!(translation_snap::apply_scale(None, asked, false).unwrap(), asked);
+        let moved = transform_feedback::Value::Move(Vec3::X * 1.3);
+        assert_eq!(translation_snap::apply_scale(Some(0.25), moved, false).unwrap(), moved);
+        // A factor that is not finite is the numeric fields' error, not the increment's: the
+        // increment was fine when the gesture began.
+        let broken = transform_feedback::Value::Scale([f64::NAN, 1.0, 1.0]);
+        assert_eq!(translation_snap::apply_scale(Some(0.25), broken, false), Err(tr!("forms.prototype.invalid_number").to_owned()));
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        for value in ["0", "-0.5", "1000", "not a number"] {
+            h.app.forms_prototype.translation_snap.scale_enabled = true;
+            h.app.forms_prototype.translation_snap.scale_increment = value.into();
+            assert!(translation_snap::scale_gizmo(&h.app, true).is_err(), "{value}");
+        }
+        h.app.forms_prototype.translation_snap.scale_increment = "0.25".into();
+        assert_eq!(translation_snap::scale_gizmo(&h.app, true), Ok(Some(0.25)));
+        assert_eq!(translation_snap::scale_gizmo(&h.app, false), Ok(None));
+        // The corner face of the sheet (its outer cage point is not at (-10, -10) itself): the
+        // gizmo's pivot is the middle of its four points.
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        let corner = |&v: &usize| form.logical.points[v].x <= -5.0 + 1e-9 && form.logical.points[v].y <= -5.0 + 1e-9;
+        let face = form.logical.faces.iter().position(|f| f.len() == 4 && f.iter().all(corner)).unwrap();
+        let undo = form.inspect()["undo"].as_u64().unwrap();
+        h.app.forms_prototype.elements.insert(Element::Face(face));
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.pick = Pick::Face;
+        h.app.forms_prototype.scale = true;
+        settle(&mut h);
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        let before: Vec<(usize, Vec3)> = h.app.forms_prototype.selected.iter().map(|&v| (v, form.surface.vertices[v])).collect();
+        assert_eq!(before.len(), 4, "{before:?}");
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let centre = triad(&h.app).unwrap().center;
+        let ball = crate::gizmo::handle_point("ball", Vec3::ZERO, 0.0).unwrap();
+        let x = crate::gizmo::handle_point("x", Vec3::ZERO, 0.0).unwrap();
+        let middle = before.iter().fold(Vec3::ZERO, |sum, (_, p)| sum + *p) / 4.0;
+        assert!(centre.dist(middle) < 1e-9, "pivot {centre:?} of {before:?}");
+        assert!(ball.dist(centre) < 1e-9, "drawn gizmo {ball:?}, pivot {centre:?}");
+        // The X handle dragged 0.3 arrow lengths (its point sits at 0.75 of one) asks for 1.3.
+        let to = x + Vec3::X * ((x.x - ball.x) / 0.75 * 0.3);
+        let (start, end) = (proj.to_screen(x).unwrap(), proj.to_screen(to).unwrap());
+        h.call("ui.drag", json!({"x0":start.x,"y0":start.y,"x1":end.x,"y1":end.y,"steps":8}));
+        crate::test_support::play(&mut h);
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        for (v, p) in before {
+            // Scaled by 1.25 along X about the pivot (not the 1.3 asked for); Y and Z unchanged.
+            let want = Vec3::new(middle.x + (p.x - middle.x) * 1.25, p.y, p.z);
+            assert!(form.surface.vertices[v].dist(want) < 1e-9, "{:?} from {p:?}, want {want:?}: {:?}", form.surface.vertices[v], h.app.status);
+        }
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+    }
+    /// A flat sheet with a corner face selected and the gizmo drawn to scale or to move, `snap`
+    /// set from the arrow's length, and a drag of the gizmo's X handle that goes 0.08, 0.15 and 0.2
+    /// arrow lengths, then takes Shift and ends at 0.6. Returns the harness after the release, the
+    /// face's points before, the arrow's length, and the Form's face and Undo counts before.
+    fn late_shift_on_the_gizmo_x_handle(
+        scale: bool,
+        snap: impl Fn(&mut SolveApp, f64),
+    ) -> (crate::scenario::Harness, Vec<(usize, Vec3)>, f64, usize, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        let corner = |&v: &usize| form.logical.points[v].x <= -5.0 + 1e-9 && form.logical.points[v].y <= -5.0 + 1e-9;
+        let face = form.logical.faces.iter().position(|f| f.len() == 4 && f.iter().all(corner)).unwrap();
+        let (faces, undo) = (form.cage.faces.len(), form.inspect()["undo"].as_u64().unwrap());
+        h.app.forms_prototype.elements.insert(Element::Face(face));
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.pick = Pick::Face;
+        h.app.forms_prototype.scale = scale;
+        settle(&mut h);
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        let before: Vec<(usize, Vec3)> = h.app.forms_prototype.selected.iter().map(|&v| (v, form.surface.vertices[v])).collect();
+        assert_eq!(before.len(), 4, "{before:?}");
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let ball = crate::gizmo::handle_point("ball", Vec3::ZERO, 0.0).unwrap();
+        let x = crate::gizmo::handle_point("x", Vec3::ZERO, 0.0).unwrap();
+        // The X handle's point sits at 0.75 of an arrow length.
+        let length = (x.x - ball.x) / 0.75;
+        snap(&mut h.app, length);
+        let at = |lengths: f64| proj.to_screen(x + Vec3::X * (length * lengths)).unwrap();
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let primary = egui::PointerButton::Primary;
+        h.app.synthetic.extend([
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::PointerMoved(at(0.0)),
+            egui::Event::PointerButton { pos: at(0.0), button: primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerMoved(at(0.08)),
+            egui::Event::PointerMoved(at(0.15)),
+            egui::Event::PointerMoved(at(0.2)),
+            egui::Event::ModifiersChanged(shift),
+            egui::Event::PointerMoved(at(0.6)),
+            egui::Event::PointerButton { pos: at(0.6), button: primary, pressed: false, modifiers: shift },
+        ]);
+        crate::test_support::play(&mut h);
+        (h, before, length, faces, undo)
+    }
+    #[test]
+    fn shift_keeps_a_snapped_gizmo_scale_a_scale_once_the_pointer_has_left_its_press() {
+        let (h, before, _, faces, undo) = late_shift_on_the_gizmo_x_handle(true, |app, _| {
+            app.forms_prototype.translation_snap.scale_enabled = true;
+            app.forms_prototype.translation_snap.scale_increment = "0.5".into();
+        });
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.cage.faces.len(), faces, "no extrusion: {:?}", h.app.status);
+        let middle = before.iter().fold(Vec3::ZERO, |sum, (_, p)| sum + *p) / 4.0;
+        for (v, p) in before {
+            // Up to 0.2 arrow lengths asks for at most 1.2, nearer 1 than 1.5: nothing has changed
+            // when Shift comes. 0.6 then asks for 1.6, 1.2 steps of 0.5 above one: one step, 1.5.
+            let want = Vec3::new(middle.x + (p.x - middle.x) * 1.5, p.y, p.z);
+            assert!(form.surface.vertices[v].dist(want) < 1e-9, "{:?} from {p:?}, want {want:?}: {:?}", form.surface.vertices[v], h.app.status);
+        }
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+    }
+    #[test]
+    fn shift_keeps_a_snapped_gizmo_move_a_move_once_the_pointer_has_left_its_press() {
+        let (h, before, length, faces, undo) = late_shift_on_the_gizmo_x_handle(false, |app, length| {
+            app.forms_prototype.translation_snap.enabled = true;
+            app.forms_prototype.translation_snap.increment = format!("{} mm", length * 0.5);
+        });
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.cage.faces.len(), faces, "no extrusion: {:?}", h.app.status);
+        for (v, p) in before {
+            // The step is half an arrow length. Up to 0.2 arrow lengths is under half a step: nothing
+            // has moved when Shift comes. 0.6 is then 1.2 steps: one step.
+            let want = p + Vec3::X * (length * 0.5);
+            assert!(form.surface.vertices[v].dist(want) < 1e-9, "{:?} from {p:?}, want {want:?}: {:?}", form.surface.vertices[v], h.app.status);
+        }
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
     }
     #[test]
     fn translation_snap_failed_gizmo_releases_pointer_and_preserves_last_undoable_edit() {
