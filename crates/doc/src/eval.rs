@@ -26617,23 +26617,26 @@ fn feature_tools_with_constructor(
                 // Keep circle start points: off, each circle starts where the one before does. On,
                 // between whole circles with no connector given, a connector through each circle's
                 // start pairs them start to start, so circles drawn from other angles twist the walls.
-                let kept_starts = (*keep_circle_starts
-                    && connectors.is_empty()
+                // Guide rails, an end above g0 and holes pair the sections their own way: such a loft
+                // is built as without the choice.
+                let keep_starts = *keep_circle_starts
+                    && rails.is_empty()
                     && *continuity == [kernel::Continuity::G0; 2]
-                    && secs.iter().all(|(_, r)| r.holes.is_empty()))
-                .then(|| loft_shape::circle_start_connector(&shaped))
-                .flatten();
+                    && secs.iter().all(|(_, r)| r.holes.is_empty());
+                let kept_starts = (keep_starts && connectors.is_empty()).then(|| loft_shape::circle_start_connector(&shaped)).flatten();
                 let connectors = kept_starts.as_ref().map_or(connectors.as_slice(), std::slice::from_ref);
                 let shape = kernel::LoftShape {
                     continuity: *continuity,
                     draft,
-                    align_circle_seams: !*keep_circle_starts,
+                    align_circle_seams: !keep_starts,
                     homogeneous_spacing: !*measured_spacing,
                     control_point_ends: !*measured_ends,
                     ..loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
                 if rails.is_empty() {
-                    kernel::loft_regions_shaped(&secs, &joins, &shape)?
+                    // The connector is the choice's, not one the user can find and take out.
+                    let said = if kept_starts.is_some() { "; or switch off Keep circle start points" } else { "" };
+                    kernel::loft_regions_shaped(&secs, &joins, &shape).map_err(|e| kernel::failure::and_said(e, said))?
                 } else {
                     if crate::LoftEndLeave::any_set(leave) {
                         return Err(DocError::Invalid(

@@ -188,9 +188,15 @@ pub(crate) fn circle_start_connector(sections: &[ShapeSection]) -> Option<LoftCo
                 if c.construction || !((std::f64::consts::TAU * r - length).abs() <= tol) {
                     return None;
                 }
-                let start = on_curve(&curve_pieces(sec.ss, ci), 0.0)?;
-                let (_, distance) = kernel::loft_section_point(&sec.ss.plane, sec.segs, sec.ss.plane.to_world(start)).ok()??;
-                (distance <= tol).then(|| LoftConnectorPoint { curve: c.id.clone(), at: 0.0 })
+                // Three points of it on the section: another circle of its size only crosses it, in
+                // no more than two.
+                let pieces = curve_pieces(sec.ss, ci);
+                let on_section = |at: f64| {
+                    let point = sec.ss.plane.to_world(on_curve(&pieces, at)?);
+                    let (_, distance) = kernel::loft_section_point(&sec.ss.plane, sec.segs, point).ok()??;
+                    Some(distance <= tol)
+                };
+                [0.0, 0.25, 0.5].into_iter().all(|at| on_section(at) == Some(true)).then(|| LoftConnectorPoint { curve: c.id.clone(), at: 0.0 })
             })
         })
         .collect::<Option<Vec<_>>>()?;

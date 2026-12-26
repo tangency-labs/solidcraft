@@ -12726,9 +12726,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // Each end's continuity, as the dialog shows it (#20545).
             p["continuity"] = json!(continuity.map(solidcraft_engine::kernel::Continuity::as_str));
-            // Keep circle start points, saved only when ticked.
-            if d.extra.get("keep_circle_starts").and_then(Value::as_bool) == Some(true) {
-                p["keep_circle_starts"] = json!(true);
+            // Keep circle start points, once ticked or unticked.
+            if let Some(keep) = d.extra.get("keep_circle_starts").and_then(Value::as_bool) {
+                p["keep_circle_starts"] = json!(keep);
             }
             ("solid.loft", p)
         }

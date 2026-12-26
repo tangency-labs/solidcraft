@@ -2840,11 +2840,8 @@ fn keep_circle_starts_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<
     let before = keep;
     render(host, [Field::toggle("lf_keep_circle_starts", "ui.loft_keep_circle_starts", &mut keep).with_help(tr!("ui.loft_keep_circle_starts_tip"))]);
     if keep != before {
-        if keep {
-            extra.insert("keep_circle_starts".into(), json!(true));
-        } else {
-            extra.remove("keep_circle_starts");
-        }
+        // Unticked is said as such: an edit that does not name the choice keeps the saved one.
+        extra.insert("keep_circle_starts".into(), json!(keep));
     }
 }
 

@@ -473,6 +473,34 @@ fn the_loft_dialogs_tip_row_makes_a_tangent_tip_and_keeps_it_through_an_edit() {
     assert_eq!(tips(&h), [LoftTip::Pointed, LoftTip::Pointed]);
 }
 
+/// Keep circle start points, saved ticked, is ticked when the loft is edited; unticked there, the
+/// loft is saved without it and the box is empty the next time.
+#[test]
+fn keep_circle_start_points_can_be_unticked_in_an_edit() {
+    let mut h = Harness::new();
+    setup(&mut h);
+    let sections = json!([{"sketch": "Base"}, {"sketch": "Top"}]);
+    h.app.run("solid.loft", json!({"sections": sections, "keep_circle_starts": true})).unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let kept = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { keep_circle_starts, .. } => *keep_circle_starts,
+        k => panic!("{k:?}"),
+    };
+    let edit = |h: &mut Harness| {
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+        h.frames(8);
+        h.app.dialog.as_ref().unwrap().extra.get("keep_circle_starts").and_then(serde_json::Value::as_bool)
+    };
+    assert_eq!(edit(&mut h), Some(true));
+    ok(&mut h);
+    assert!(kept(&h), "an edit that leaves the box alone keeps it");
+    edit(&mut h);
+    h.step(&json!({"widget": "Keep circle start points"})).unwrap();
+    ok(&mut h);
+    assert!(!kept(&h));
+    assert_ne!(edit(&mut h), Some(true));
+}
+
 /// The rail rows of a Loft or Surface Loft dialog, by label, in order.
 fn rail_labels(h: &Harness) -> Vec<&'static str> {
     h.app.dialog.as_ref().unwrap().inputs.iter().skip(1).map(|i| i.label).collect()
