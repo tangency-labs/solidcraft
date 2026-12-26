@@ -438,6 +438,28 @@ fn a_line_section_drawn_in_a_rails_plane_still_takes_the_rail() {
     }
 }
 
+/// A rail that misses a section names it by its number as the sections are given, and names the
+/// rail, whichever way the sections run (#36713): four circles going down are lofted last first,
+/// and the refusal named the third one given as section 2.
+#[test]
+fn a_rail_that_misses_a_section_names_it_as_given() {
+    for dz in [-20.0, 20.0] {
+        let sections: Vec<(Plane, Loop2)> = (0..4).map(|k| (at(dz * f64::from(k)), circle(10.0))).collect();
+        let miss = |k: i32| if k == 2 { 12.0 } else { 10.0 };
+        let crossing: Vec<Vec3> = (0..4).map(|k| Vec3::new(miss(k), 0.0, dz * f64::from(k))).collect();
+        // On the far side of every circle, so the two rails never meet a section at one point.
+        let on: Vec<Vec3> = (0..=120).map(|i| Vec3::new(-10.0, 0.0, dz.signum() * f64::from(i) * 0.5)).collect();
+        for (rails, which) in [(vec![crossing.clone()], 1), (vec![on.clone(), crossing.clone()], 2)] {
+            match loft_with_rails(&sections, &rails, RailFit::Scale) {
+                Err(KernelError::Invalid(m)) => {
+                    assert!(m.contains(&format!("guide rail {which} crosses section 3's plane 2.000 mm")), "{dz} rail {which}: {m}");
+                }
+                other => panic!("{dz} rail {which}: {other:?}"),
+            }
+        }
+    }
+}
+
 /// Rails the loft cannot follow are refused, saying why: one that starts off the first section,
 /// one that stops short of the last, two of three rails on one point, seventeen rails, a third
 /// rail off a section, and one up the middle of a sheet loft's lines.

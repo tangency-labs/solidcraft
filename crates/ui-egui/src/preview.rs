@@ -2899,7 +2899,11 @@ fn mark_grown(
             [y.x as f32, y.y as f32, y.z as f32]
         }
     };
-    crate::viewport::mesh_faces(&body.mesh(), |f| grown.faces.contains(&(f as usize)), |p, n| sc.xray_tri(place(p, true), place(n, false), colour));
+    crate::viewport::mesh_faces(
+        &body.mesh(),
+        |f| grown.faces.contains(&(f as usize)),
+        |_, p, n| sc.xray_tri(place(p, true), place(n, false), colour),
+    );
 }
 
 /// Combine `id`'s target and first tool, the body its placement moves.
