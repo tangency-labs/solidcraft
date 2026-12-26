@@ -1,0 +1,1 @@
+offset: a deleted face's later round that runs out onto a free-form face is made again where it was refused as not closed (#40184)

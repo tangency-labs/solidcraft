@@ -99,6 +99,7 @@ use solidcore::blend::touching_faces::{plan as touching_plan, round_face, Touchi
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::intersect::surface_intersector::p3::{noting_knot_stops, without_knot_stops};
+use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
 use solidcore::query::edge::edge_faces;
@@ -2163,6 +2164,46 @@ fn seam_crossing(e: &Error) -> bool {
     }
 }
 
+/// How closely [`pass_on`] measures the volumes it compares, relative to them.
+const VOLUME_SIDE_ACCURACY: f64 = 1e-8;
+
+/// The volume of `b` and whether blends of `edges` add to it (all concave) or take from it (all
+/// convex); `None` for a body that is no closed solid, or edges of both kinds.
+///
+/// # Errors
+/// Those of the solid test, the copy, the convexity tests and the volume.
+fn volume_and_side(
+    k: &mut Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+) -> solidcore::Result<Option<(f64, bool)>> {
+    if !is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    // on a copy: the measures build trims the pass would otherwise not find
+    // (a copy's ids are its own: the edges are mapped through the copy)
+    let (mut copy, map) = brep_copy_mapped(k, b)?;
+    let Some(copied) = crate::split::copies_of(&map, edges, EntityRef::Edge, |e| match e {
+        EntityRef::Edge(x) => Some(x),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let mut adds: Option<bool> = None;
+    for e in copied {
+        let concave = is_concave_edge(k, &mut copy, e)?;
+        if adds.is_some_and(|a| a != concave) {
+            return Ok(None);
+        }
+        adds = Some(concave);
+    }
+    let Some(adds) = adds else {
+        return Ok(None);
+    };
+    let volume = brep_volume_default(k, &mut copy, VOLUME_SIDE_ACCURACY)?;
+    Ok(Some((volume, adds)))
+}
+
 /// [`pass`] on `b` as it is, with the seams `turned` (none, or [`turn_seams`]'s) put back once
 /// the pass is stitched, and a refusal's entities named by their places in `names` (the body
 /// as [`pass`] was given it), or with none, in the session's body.
@@ -2176,6 +2217,17 @@ fn pass_on(
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     p.trim.unmapped_edge.set(false);
     let before = face_set(b);
+    // (#40184) the volume the last try's blends must change, and to which side: a pass without
+    // one cannot be judged, and the blend's first refusal stands
+    let short_ends = end_faces() == EndFaces::Short;
+    let volume_before = if short_ends {
+        let Some(known) = volume_and_side(k, b, p.edges)? else {
+            return Ok(Err(Refused::Error(Error::NotSolid)));
+        };
+        Some(known)
+    } else {
+        None
+    };
     let mut fit_edge = None;
     let done = {
         let mut s = FilletSession::new(k, b)?;
@@ -2191,6 +2243,8 @@ fn pass_on(
         if in_looser_try() {
             s.set_tolerance_factor(LOOSER);
         }
+        // read as the corners are made
+        s.set_short_end_faces(short_ends);
         // read as the corners are made
         if wall_rolls() == WallRolls::Withheld {
             s.withhold_rolls_past_walls();
@@ -2344,6 +2398,9 @@ fn pass_on(
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
         }
+        if s.continued_a_free_form_end() {
+            note_free_form_end();
+        }
         if s.left_an_edge_ride() {
             RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
         }
@@ -2392,6 +2449,19 @@ fn pass_on(
         .collect();
     if faces.is_empty() {
         return Ok(Err(Refused::Error(Error::NoEffect)));
+    }
+    // (#40184) a try that refused blends alone come to: its blends must have added material
+    // along concave edges and taken it off along convex ones, and left the body closed
+    if let Some((was, adds)) = volume_before {
+        if !is_manifold_solid(b)? {
+            return Ok(Err(Refused::Error(Error::NotSolid)));
+        }
+        let mut copy = brep_copy(k, b)?;
+        let now = brep_volume_default(k, &mut copy, VOLUME_SIDE_ACCURACY)?;
+        let right = if adds { now > was } else { now < was };
+        if !right {
+            return Ok(Err(Refused::Error(Error::NotSolid)));
+        }
     }
     // proved, the rounds' faces and their neighbours are checked: none may cross its own
     // boundary. Closed, a result is tested as topology only ([`Contract::Closed`])
@@ -3982,11 +4052,13 @@ fn blend_impl(
     };
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
-    let made = or_with_trace_ends_closed(|| {
-        kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-        blend_impl_tried(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-        )
+    let made = or_with_short_end_faces(body, || {
+        or_with_trace_ends_closed(|| {
+            kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+            blend_impl_tried(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+            )
+        })
     });
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
@@ -5253,6 +5325,104 @@ fn or_refused_at_the_wall<T>(run: impl Fn() -> Result<T>) -> Result<T> {
             .0
         }
         (made, _) => made,
+    }
+}
+
+/// Which try at a blend this thread is in as to its free-form end faces
+/// ([`or_with_short_end_faces`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndFaces {
+    /// None: outside the blend.
+    Outside,
+    /// Continued by the fixed multiple of the blend's size, and whether a session continued a
+    /// free-form one ([`FilletSession::continued_a_free_form_end`]).
+    Watching(bool),
+    /// Continued no further than the blends need ([`FilletSession::set_short_end_faces`]).
+    Short,
+}
+
+thread_local! {
+    static END_FACES: std::cell::Cell<EndFaces> =
+        const { std::cell::Cell::new(EndFaces::Outside) };
+}
+
+fn end_faces() -> EndFaces {
+    END_FACES
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(EndFaces::Outside)
+}
+
+/// Notes that a session of this try continued a free-form end face.
+fn note_free_form_end() {
+    if end_faces() == EndFaces::Watching(false) {
+        let _ = END_FACES.try_with(|c| c.set(EndFaces::Watching(true)));
+    }
+}
+
+/// `run` with the state `state`, put back as it was afterwards; the state `run` left.
+fn with_end_faces<T>(state: EndFaces, run: impl FnOnce() -> T) -> (T, EndFaces) {
+    let was = END_FACES
+        .try_with(|c| c.replace(state))
+        .unwrap_or(EndFaces::Outside);
+    let made = run();
+    let left = END_FACES
+        .try_with(|c| c.replace(was))
+        .unwrap_or(EndFaces::Outside);
+    (made, left)
+}
+
+/// Whether `e` refuses a blend's result as open or as not passing the validity check.
+fn left_open_or_not_valid(e: &Error) -> bool {
+    matches!(e, Error::NotSolid)
+        || matches!(
+            e.not_solid_test(),
+            Some(crate::SolidTest::NotManifold | crate::SolidTest::Invalid)
+        )
+}
+
+/// (not upstream, tangency-labs/solidcraft#40184) `run`, a whole blend of `body` with every way
+/// it has to build it; where all of that is refused as not a valid closed solid after a session
+/// continued a free-form end face (a round running out onto a loft's side), `run` a last time with
+/// such faces continued no further than the blends need. Continued by the fixed multiple of the
+/// size, a loft's side face 3.8 mm past its sides got a crease where the continuation starts, and
+/// the validity check refused the closed result of a round of 0.505 mm that needed 1.
+///
+/// It goes round the whole blend, after the routes that build what an earlier one leaves open
+/// (one offset for a chamfer, a seam taken off the chain, no roll past a wall, a trace closed
+/// onto its end: [`or_with_trace_ends_closed`]), so whatever one of them builds stays as it is. The last try is made at the first's tolerance only. Its result
+/// passes the checks every blend's does, and each pass must have changed the volume to the right
+/// side ([`volume_and_side`]); where it does not build, the first refusal stands. A blend inside
+/// a blend is part of its try.
+fn or_with_short_end_faces<T>(body: &Body, run: impl Fn() -> Result<T>) -> Result<T> {
+    if end_faces() != EndFaces::Outside {
+        return run();
+    }
+    // the body as the first try leaves it: refused, it has changed nothing of it but its count, which
+    // the plans it read there raise. The last try keeps nothing where another call changed the body
+    // since the first began: the picks are indices into its lists
+    let (first, edits) =
+        crate::body::following(body, || with_end_faces(EndFaces::Watching(false), &run));
+    let refused = match first {
+        (Err(e), EndFaces::Watching(true)) if left_open_or_not_valid(&e) => e,
+        (made, _) => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let short = || {
+        with_end_faces(EndFaces::Short, || {
+            in_tolerance_try(ToleranceTry::First, || {
+                crate::attempts::run("ops.blend.short_end_faces", &run)
+            })
+        })
+        .0
+    };
+    match crate::body::expecting_unchanged(body, edits, short) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
     }
 }
 
@@ -12639,28 +12809,31 @@ pub fn fillet_two_distances(
     let [a, b] = distances;
     let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
     let contract = Contract::Closed;
-    or_with_trace_ends_closed(|| {
-        ConcaveTrim::run_or_retry(|trim| {
-            with_body("fillet_two_distances", body, |k, b| {
-                let picked = match each_once(b.edge_list(), edges) {
-                    Ok(picked) => picked,
-                    Err(e) => return Ok(Err(e)),
-                };
-                let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))?
-                else {
-                    return Ok(Err(Error::Argument));
-                };
-                let expect = blend_expect(k, b, contract)?;
-                let section = Section::Conic {
-                    sizes: &sizes,
-                    along: &along,
-                };
-                let pass = together(&picked, section, Turn::Mitre, &[], &[], contract, trim);
-                if let Err(e) = pass_or_refuse(k, b, pass)? {
-                    return Ok(Err(e));
-                }
-                done(k, b, expect, contract)
-            })?
+    or_with_short_end_faces(body, || {
+        or_with_trace_ends_closed(|| {
+            ConcaveTrim::run_or_retry(|trim| {
+                with_body("fillet_two_distances", body, |k, b| {
+                    let picked = match each_once(b.edge_list(), edges) {
+                        Ok(picked) => picked,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    let Some(along) =
+                        first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))?
+                    else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    let expect = blend_expect(k, b, contract)?;
+                    let section = Section::Conic {
+                        sizes: &sizes,
+                        along: &along,
+                    };
+                    let pass = together(&picked, section, Turn::Mitre, &[], &[], contract, trim);
+                    if let Err(e) = pass_or_refuse(k, b, pass)? {
+                        return Ok(Err(e));
+                    }
+                    done(k, b, expect, contract)
+                })?
+            })
         })
     })
 }
@@ -12735,10 +12908,12 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    or_with_trace_ends_closed(|| {
-        chamfer_sides_tried(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
+    or_with_short_end_faces(body, || {
+        or_with_trace_ends_closed(|| {
+            chamfer_sides_tried(
+                body, order, edges, along, distance, second, contract, in_turn,
+            )
+        })
     })
 }
 
@@ -13479,9 +13654,11 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    or_with_trace_ends_closed(|| {
-        law_corners_or_as_before(body, || {
-            fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+    or_with_short_end_faces(body, || {
+        or_with_trace_ends_closed(|| {
+            law_corners_or_as_before(body, || {
+                fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+            })
         })
     })
 }
@@ -13661,11 +13838,13 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    or_with_trace_ends_closed(|| {
-        law_corners_or_as_before(body, || {
-            fillet_variable_once(
-                body, order, edge, start, degree, knots, radii, contract, section,
-            )
+    or_with_short_end_faces(body, || {
+        or_with_trace_ends_closed(|| {
+            law_corners_or_as_before(body, || {
+                fillet_variable_once(
+                    body, order, edge, start, degree, knots, radii, contract, section,
+                )
+            })
         })
     })
 }
