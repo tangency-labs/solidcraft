@@ -2793,6 +2793,21 @@ fn placed_bodies(imported: &solidcraft_kernel::StepImport) -> impl Iterator<Item
     imported.bodies.iter().enumerate().filter(|(k, _)| imported.template_bodies.binary_search(k).is_err()).map(|(_, b)| b)
 }
 
+/// Is the solid `item` missing from a product that the file of `imported` places? Not when only
+/// templates of parts placed elsewhere lost it: a template's own place can fail where the parts made
+/// from it came in.
+fn lost_where_placed(imported: &solidcraft_kernel::StepImport, item: u64) -> bool {
+    fn lost(node: &solidcraft_kernel::StepNode, item: u64) -> bool {
+        node.left_out.iter().any(|l| l.item == item) || node.children.iter().any(|child| lost(child, item))
+    }
+    let came_in: std::collections::HashSet<u64> = placed_bodies(imported).map(|b| b.source_item).collect();
+    // A template none of whose solids came in has no body to say it is one: other products have them.
+    let made_elsewhere = |root: &solidcraft_kernel::StepNode| {
+        root.bodies.is_empty() && root.children.is_empty() && root.left_out.iter().all(|l| came_in.contains(&l.item))
+    };
+    imported.placed_roots().any(|root| lost(root, item) && !made_elsewhere(root))
+}
+
 /// The model as exact solids, whole bodies with their face paint; only scale is baked into the
 /// definition. `Err` says why the model has to stay a mesh: one body that is not an exact closed
 /// solid is enough, so that no body is lost.
@@ -2840,13 +2855,13 @@ fn step_model_meshes(
     totals: &mut (usize, usize),
 ) -> std::result::Result<(Vec<solidcraft_doc::MeshData>, Vec<String>), String> {
     let imported = solidcraft_kernel::step_import_shared(text).map_err(|error| short_reason(&error.to_string()))?;
-    let mut missing: Vec<String> = imported
+    let (missing, of_templates): (Vec<_>, Vec<_>) = imported
         .report
         .issues
         .iter()
         .filter(|issue| matches!(issue.kind, solidcraft_kernel::IssueKind::NotImported | solidcraft_kernel::IssueKind::Refused))
-        .map(|issue| short_reason(&issue.detail))
-        .collect();
+        .partition(|issue| issue.item.is_none_or(|item| lost_where_placed(&imported, item)));
+    let mut missing: Vec<String> = missing.iter().map(|issue| short_reason(&issue.detail)).collect();
     let total = placed_bodies(&imported).count().saturating_add(missing.len());
     let mut meshes = Vec::new();
     for body in placed_bodies(&imported) {
@@ -2870,6 +2885,10 @@ fn step_model_meshes(
     if !missing.is_empty() {
         let why = missing.first().map(String::as_str).unwrap_or("unsupported");
         warnings.push(model_loss_warning(label, missing.len(), total, why));
+    }
+    // Every part the model shows is there: said, and not counted as one of them.
+    if let Some(issue) = of_templates.first() {
+        warnings.push(format!("{label}: a template of parts placed elsewhere not imported ({})", short_reason(&issue.detail)));
     }
     Ok((meshes, warnings))
 }
