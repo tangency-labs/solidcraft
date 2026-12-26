@@ -1704,9 +1704,10 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     app.preferences.ground_shadow_style.hash(&mut h);
     // Crossing the ground plane toggles ground shadow visibility even when no grid is shown.
     (app.cam.pitch > 0.0).hash(&mut h);
-    // The ground shadow lies under the bodies where a joint drag draws them.
+    // The ground shadow lies under the bodies where a joint drag or a preview draws them.
     if ground_shadow_shown(app) {
         joint_motions::key(app).hash(&mut h);
+        hash_shadow_casts(app, &mut h);
     }
     // The grid this scene draws follows the view when the preference says so (#1470): turning it
     // on or off redraws even while the camera holds still.
@@ -5967,6 +5968,16 @@ struct ShadowGeometry {
     projection: Option<std::sync::Arc<solidcraft_viewport_gpu::view::ground_shadow::Projection>>,
 }
 
+/// Where a preview shows its bodies, for the keys of what holds the ground shadow: a move's step
+/// changes only that.
+fn hash_shadow_casts(app: &SolveApp, h: &mut impl std::hash::Hasher) {
+    let casts = app.preview.shadow_casts();
+    casts.is_some().hash(h);
+    for p in casts.into_iter().flatten().flat_map(|b| [b.min, b.max]) {
+        [p.x, p.y, p.z].map(f64::to_bits).hash(h);
+    }
+}
+
 /// Changing sides of the ground only changes whether this small shadow is drawn; it never
 /// rebuilds the model's bodies or uploads their plans and colours again.
 fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>) -> ShadowGeometry {
@@ -5974,12 +5985,7 @@ fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::M
     let key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (scene_key(app), joint_motions::key(app), app.preferences.ground_shadow_style).hash(&mut h);
-        // And where a preview shows its bodies: a move's step changes only that.
-        let casts = app.preview.shadow_casts();
-        casts.is_some().hash(&mut h);
-        for p in casts.into_iter().flatten().flat_map(|b| [b.min, b.max]) {
-            [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
-        }
+        hash_shadow_casts(app, &mut h);
         h.finish()
     };
     if let Some(geometry) =

@@ -768,6 +768,11 @@ fn the_ground_shadow_follows_a_move_preview() {
             let middles: Vec<f32> = shown.iter().map(|e| e[0][0].round()).collect();
             let moved = if x == "40 mm" { 50.0 } else { 60.0 };
             assert_eq!(middles, if copy { vec![10.0, moved, 110.0] } else { vec![moved, 110.0] }, "gpu {gpu}, {x}");
+            if gpu {
+                let bytes = shadow_geometry(&h.app, &crate::open_meshing::shown_world(&h.app)).bytes;
+                let slot = h.app.viewport.sketch_slot.lock().unwrap();
+                assert_eq!(slot.as_ref().map(|scene| &scene.shadow), Some(&*bytes), "the scene handed to the renderer has it: {x}");
+            }
         }
         let shown = shadow_ellipses(&h.app);
         h.app.cam.yaw += 0.5;
