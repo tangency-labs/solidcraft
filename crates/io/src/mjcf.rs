@@ -500,8 +500,8 @@ fn route_sites(
     (sites, tendons)
 }
 
-/// A joint's saved damping and dry friction as attributes.
+/// A joint's saved damping, dry friction and armature as attributes.
 fn passive(j: &UrdfJoint) -> String {
     let written = |name: &str, x: Option<f64>| x.map(|x| format!(" {name}=\"{}\"", num(x))).unwrap_or_default();
-    written("damping", j.dynamics.damping) + &written("frictionloss", j.dynamics.friction)
+    written("damping", j.dynamics.damping) + &written("frictionloss", j.dynamics.friction) + &written("armature", j.dynamics.armature)
 }

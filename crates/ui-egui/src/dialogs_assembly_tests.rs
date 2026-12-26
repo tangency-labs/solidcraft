@@ -6005,6 +6005,75 @@ fn the_edit_dialog_sets_and_shows_a_joints_dynamics() {
     assert!(app.session.doc.assembly.joints[0].dynamics.is_empty());
 }
 
+/// The armature and drive `joint.dynamics` saves have no fields in Edit Joint, so OK keeps
+/// them, whatever it changes of the fields it shows.
+#[test]
+fn the_edit_dialog_keeps_a_joints_armature_and_drive() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run(
+        "joint.create",
+        json!({"type": "revolute", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}, "name": "J"}),
+    )
+    .unwrap();
+    app.run("joint.dynamics", json!({"joint": "J", "armature": 0.002, "drive_stiffness": 6.0, "drive_damping": 0.1, "drive_target": 0.2})).unwrap();
+    let id = app.session.doc.assembly.joints[0].id;
+    for effort in ["", "3"] {
+        let mut d = edit_joint(&app, id).unwrap();
+        if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+            f.dynamics[0][0] = effort.into();
+        }
+        for (id, p) in apply_commands(&app, &d).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let saved = app.session.doc.assembly.joints[0].dynamics[0].unwrap();
+        assert_eq!(saved.armature, Some(0.002), "{effort}");
+        let drive = saved.drive.unwrap_or_else(|| panic!("the drive is gone ({effort})"));
+        assert_eq!((drive.stiffness, drive.damping, drive.target), (6.0, 0.1, 0.2));
+    }
+}
+
+/// A joint changed to another type in Edit Joint keeps the armature and the drive of a value both
+/// types have, wherever it is among them, and loses those of a value the new type has not: a drive
+/// in N m/rad is never saved as one in N/m.
+#[test]
+fn a_joints_drive_goes_with_the_value_it_drives_when_the_type_changes() {
+    // The type, the value driven, the new type, and the value that has the drive after it.
+    for (from, index, to, kept) in [
+        ("revolute", 0, "slider", None),
+        ("slider", 0, "revolute", None),
+        ("slider", 0, "cylindrical", Some(1)),
+        ("revolute", 0, "cylindrical", Some(0)),
+        ("cylindrical", 1, "slider", Some(0)),
+    ] {
+        let mut app = two_boxes();
+        let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+        app.run(
+            "joint.create",
+            json!({"type": from, "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}, "name": "J"}),
+        )
+        .unwrap();
+        let dynamics = json!({"joint": "J", "index": index, "armature": 0.002, "drive_stiffness": 6.0, "drive_damping": 0.1, "drive_target": 0.2});
+        app.run("joint.dynamics", dynamics).unwrap();
+        let id = app.session.doc.assembly.joints[0].id;
+        let mut d = edit_joint(&app, id).unwrap();
+        if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+            f.select_kind(TYPES.iter().position(|t| *t == to).unwrap(), &app.session.doc);
+        }
+        for (id, p) in apply_commands(&app, &d).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let joint = &app.session.doc.assembly.joints[0];
+        assert_eq!(joint.kind, JointKind::parse(to).unwrap());
+        let driven: Vec<usize> = joint.dynamics.iter().enumerate().filter(|(_, d)| d.is_some()).map(|(i, _)| i).collect();
+        assert_eq!(driven, kept.into_iter().collect::<Vec<_>>(), "{from} to {to}: {:?}", joint.dynamics);
+        for d in joint.dynamics.iter().flatten() {
+            assert_eq!(d.armature, Some(0.002), "{from} to {to}");
+            assert_eq!(d.drive.map(|d| (d.stiffness, d.damping, d.target)), Some((6.0, 0.1, 0.2)), "{from} to {to}");
+        }
+    }
+}
+
 #[test]
 fn find_limits_leaves_the_dynamics_out() {
     let mut app = two_boxes();
