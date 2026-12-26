@@ -953,6 +953,13 @@ pub trait OffsetExecutive<O> {
         let _ = original;
         false
     }
+    /// Not upstream (solidcore#3750): whether a local operation only makes original edge use
+    /// `original`'s edge shorter, its faces keeping their surfaces: its offsets are the faces'
+    /// own curves, cut at the new ends; `false` unless the adapter says so.
+    fn only_shortens(&self, original: O) -> bool {
+        let _ = original;
+        false
+    }
     /// Not upstream: whether the new surfaces of a local operation cross along original
     /// edge use `original`'s edge (certified on every normal section,
     /// `reach::LocalReach::crossing`), though its faces may have been tangent in the
@@ -9628,16 +9635,21 @@ impl OffsetGeometryCreation {
         let new_max = ivl.max() + 10.0 * ivl.length();
         let precise_extension = true; // Otherwise it adds another length of sIvl.
 
-        // pCurveExtended = Extend the UVCurve to the NewMin parameter value (a null
-        // extension, of a zero-length interval, is dereferenced upstream)
-        let curve_extended = uv_bs
-            .create_extended_curve(new_min, ContinuityType::G1G2, precise_extension)?
-            .ok_or(dangling("null extended curve"))?;
+        // (not upstream, solidcore#3750) an edge that is only made shorter is not extended
+        let mut uv_curve_extended = if executive.only_shortens(edgeuse) {
+            uv_bs.clone()
+        } else {
+            // pCurveExtended = Extend the UVCurve to the NewMin parameter value (a null
+            // extension, of a zero-length interval, is dereferenced upstream)
+            let curve_extended = uv_bs
+                .create_extended_curve(new_min, ContinuityType::G1G2, precise_extension)?
+                .ok_or(dangling("null extended curve"))?;
 
-        // pUVCurveExtended = ReExtend the Extended Curve to the NewMax parameter value
-        let mut uv_curve_extended = curve_extended
-            .create_extended_curve(new_max, ContinuityType::G1G2, precise_extension)?
-            .ok_or(dangling("null extended curve"))?;
+            // pUVCurveExtended = ReExtend the Extended Curve to the NewMax parameter value
+            curve_extended
+                .create_extended_curve(new_max, ContinuityType::G1G2, precise_extension)?
+                .ok_or(dangling("null extended curve"))?
+        };
 
         // Clean up extended curve pUVCurveExtended
         let mut ext_ivl = uv_curve_extended.natural_interval();
@@ -11455,7 +11467,9 @@ impl OffsetGeometryCreation {
                 }
             }
 
-            if tan_sec || lamina {
+            // (not upstream, solidcore#3750: nor is an edge mated that is only made shorter, at
+            // whatever angle its faces meet)
+            if tan_sec || lamina || executive.only_shortens(original_edgeuse) {
                 if let (Some(other), Some(off), Some(other_off)) =
                     (other_original_edgeuse, offset_edgeuse, other_offset_edgeuse)
                 {

@@ -5235,20 +5235,87 @@ fn kept_edge_corner(
 ) -> Result<Option<f64>> {
     let mut nearest: Option<f64> = None;
     for e in vertex_edges_between(b, at.vertex, f, g)? {
-        k.check_cancelled(LOCAL_OP)?;
-        let Some(pieces) = edge_pieces_about(b, e, Some((k, p)))? else {
-            continue;
-        };
-        let within = edge::tolerance(b, e)?.max(at.tolerance);
-        for piece in pieces {
-            k.check_cancelled(LOCAL_OP)?;
-            if let Some(reach) = rail_piece_crossing(piece, plane, p, None) {
-                let reach = round_up(reach + within);
-                nearest = Some(nearest.map_or(reach, |old| old.min(reach)));
-            }
+        if let Some(reach) = edge_crossing(k, b, e, p, plane)? {
+            let reach = round_up(reach + edge::tolerance(b, e)?.max(at.tolerance));
+            nearest = Some(nearest.map_or(reach, |old| old.min(reach)));
         }
     }
     Ok(nearest)
+}
+
+/// How far from `p` the nearest crossing of `plane` proved inside the interval of edge `e` lies;
+/// `None` where none is.
+fn edge_crossing(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    p: Vec3,
+    plane: Tangent,
+) -> Result<Option<f64>> {
+    k.check_cancelled(LOCAL_OP)?;
+    let mut nearest: Option<f64> = None;
+    for piece in edge_pieces_about(b, e, Some((k, p)))?.unwrap_or_default() {
+        k.check_cancelled(LOCAL_OP)?;
+        if let Some(reach) = rail_piece_crossing(piece, plane, p, None) {
+            nearest = Some(nearest.map_or(reach, |old| old.min(reach)));
+        }
+    }
+    Ok(nearest)
+}
+
+/// The edges of `b` a local operation only makes shorter: both faces of each keep their surfaces
+/// (`keeps`), and each end stays, or lies on one moved face, whose new surface is a plane that
+/// crosses the edge inside it. At least one end moves. Such an edge needs no surface carried on
+/// past its ends: what is left of it is on both faces as it stands.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the edge's curve; a cancel.
+pub(super) fn shortened_edges(
+    k: &Kernel,
+    b: &Brep,
+    moved: &[(FaceId, &Surface)],
+    keeps: &dyn Fn(FaceId) -> bool,
+) -> Result<Vec<crate::topology::EdgeId>> {
+    use crate::topology::vertex;
+    let mut planes = Vec::new();
+    for &(face, surface) in moved {
+        if let Some(Exact::Plane(plane)) = exact_class(k, surface, b.tolerance())? {
+            planes.push((face, plane));
+        }
+    }
+    let mut found = Vec::new();
+    'edges: for e in crate::topology::brep::p1::edges(b, None)? {
+        let faces = edge::faces(b, e, None)?;
+        if !matches!(faces.as_slice(), [f, g] if f != g && keeps(*f) && keeps(*g)) {
+            continue;
+        }
+        let (Some(start), Some(end)) = edge::start_end_vertices(b, e)? else {
+            continue;
+        };
+        let mut shorter = false;
+        for v in [start, end] {
+            let mut on: Vec<FaceId> = vertex::faces(b, v)?;
+            on.retain(|&f| !keeps(f));
+            on.dedup();
+            let plane = match on.as_slice() {
+                [] => continue,
+                [face] => planes.iter().find(|(f, _)| f == face),
+                _ => None,
+            };
+            let Some(&(_, plane)) = plane else {
+                continue 'edges;
+            };
+            if edge_crossing(k, b, e, vertex::point(b, v)?, plane)?.is_none() {
+                continue 'edges;
+            }
+            shorter = true;
+        }
+        if shorter {
+            found.push(e);
+        }
+    }
+    Ok(found)
 }
 
 /// Opposite endpoint signs prove a point of the trimmed Bézier piece lies on the
@@ -7327,10 +7394,12 @@ fn corner(
                             .filter(|(face, s)| matches!(s, Exact::Net(_)) && !is_moved(*face))
                             .filter_map(|(face, _)| face)
                             .collect();
-                        match kept.as_slice() {
+                        let meeting = match kept.as_slice() {
                             &[f, g] => kept_edge_corner(k, b, at, p, (f, g), x)?,
                             _ => None,
-                        }
+                        };
+                        found.on_kept_edge |= meeting.is_some();
+                        meeting
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }
@@ -7621,6 +7690,9 @@ pub struct LocalReach {
     /// ([`quadric::Radical::crosses`]): they meet at an angle, even where the faces were
     /// tangent in the input.
     pub crossing: Vec<crate::topology::EdgeId>,
+    /// Whether a corner's meeting was only found on an edge its faces keep
+    /// ([`kept_edge_corner`]).
+    pub on_kept_edge: bool,
 }
 
 /// Every face at `vertex` other than `own` (each once): its edge neighbours at the vertex
