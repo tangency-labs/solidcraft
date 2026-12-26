@@ -944,13 +944,13 @@ fn guarded_preview_validates_the_highlight_instead_of_the_empty_font() {
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let highlight = ("font".to_owned(), "Arial".to_owned());
     assert!(dialog.ready(&h.app).is_err());
-    let _ = dialog.ready_with_font_preview(&h.app, Some(&highlight));
+    let _ = dialog.ready_for_preview(&h.app, Some(&highlight), None);
     let mut validation = dialog.preview_validation.lock().unwrap();
     let running = validation.running.take().unwrap();
     let errors = running.reply.recv().unwrap();
     validation.cached = Some(CachedValidation { key: running.key.clone(), errors });
     drop(validation);
-    assert_eq!(dialog.ready_with_font_preview(&h.app, Some(&highlight)), Ok(json!({"font":"Arial"})));
+    assert_eq!(dialog.ready_for_preview(&h.app, Some(&highlight), None), Ok(json!({"font":"Arial"})));
     assert!(dialog.ready(&h.app).is_err());
 }
 
@@ -2791,8 +2791,8 @@ fn annotated_and_reserved_lists_become_selection_fields() {
     use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES, SNAP_POINTS, VERTICES};
     let fields = form(&pick_schema()).expect("drawn");
     let kinds: Vec<(&str, &Kind)> = fields.iter().map(|(f, _)| (f.key.as_str(), &f.kind)).collect();
-    assert_eq!(kinds[0], ("edges", &Kind::Selection { accept: EDGES, min: 1, max: None, names: false }));
-    assert_eq!(kinds[1], ("body", &Kind::Selection { accept: BODIES, min: 0, max: Some(1), names: false }));
+    assert_eq!(kinds[0], ("edges", &Kind::Selection { accept: EDGES, min: 1, max: None, names: false, route: false }));
+    assert_eq!(kinds[1], ("body", &Kind::Selection { accept: BODIES, min: 0, max: Some(1), names: false, route: false }));
     assert_eq!((fields[0].0.label.as_str(), fields[0].0.tip.as_deref()), ("Edges", Some("The rims to seat")));
     assert_eq!(fields[0].1, Input::Selection(Vec::new()), "nothing picked yet");
     let every = json!({"type":"object","properties":{"p":{"type":"array",
@@ -2805,7 +2805,7 @@ fn annotated_and_reserved_lists_become_selection_fields() {
         "x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
     assert_eq!(
         form(&points).unwrap()[0].0.kind,
-        Kind::Selection { accept: VERTICES | SNAP_POINTS, min: 2, max: None, names: false },
+        Kind::Selection { accept: VERTICES | SNAP_POINTS, min: 2, max: None, names: false, route: false },
         "a vertex field takes vertices and the snap points hovering wakes (a hole's centre)"
     );
     // What the field's own picker takes is what the engine's check accepts: a point on no body
@@ -2821,6 +2821,31 @@ fn annotated_and_reserved_lists_become_selection_fields() {
     );
     let origin = crate::viewport::Hit::ConstructionPoint { name: solidcraft_engine::origins::key(&[1], "O"), feature: None };
     assert_eq!(input.accepts(&origin, None, |_, _| false), None, "a component's origin is no vertex");
+    // With `"route": true` points go in the order clicked and a point picked again is added again
+    // (a loop closes on its first point); without it a list of vertex picks is a set.
+    assert!(!input.ordered_points, "a list of vertex picks is no route unless its schema says so");
+    let routed = json!({"type":"object","properties":{"corners":{"type":"array","minItems":2,
+        "x-solidcraft-selection":{"version":1,"accept":["vertex"],"route":true}}}});
+    let mut route = selection_input(&form(&routed).unwrap()[0].0, &[]);
+    assert!(route.ordered_points, "a route keeps its points in order");
+    let a = Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
+    let b = Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) };
+    route.toggle(vec![a.clone()]);
+    route.toggle(vec![b.clone()]);
+    route.toggle(vec![a.clone()]);
+    assert_eq!(route.items, vec![a.clone(), b, a], "the first point picked again closes the loop");
+    // A route that needs two points previews its first segment with the point under the pointer,
+    // while Run still needs the second click.
+    let two = json!({"type":"object","required":["route"],"properties":{"route":{"type":"array","minItems":2,
+        "x-solidcraft-selection":{"version":1,"accept":["vertex"],"route":true}}}});
+    let mut fields = form(&two).unwrap();
+    let start = Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
+    fields[0].1 = Input::Selection(vec![start]);
+    assert!(params(&fields).is_err(), "one clicked point is not a route yet");
+    let hover = Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(9.0, 0.0, 0.0) };
+    let preview = fields_with_next_point(&fields, "route", &hover).unwrap();
+    assert_eq!(params(&preview).unwrap()["route"].as_array().map(Vec::len), Some(2), "the point under the pointer completes the previewed route");
+    assert!(matches!(&fields[0].1, Input::Selection(picks) if picks.len() == 1), "the field keeps what was clicked");
     // The lists the manifest reserves are selection fields without the annotation.
     let reserved = |key: &str, items: Value| {
         let mut property = json!({"type":"array"});
@@ -2830,12 +2855,16 @@ fn annotated_and_reserved_lists_become_selection_fields() {
         form(&json!({"type":"object","properties":{key:property}})).map(|f| f[0].0.kind.clone())
     };
     for key in ["bodies", "body_ids"] {
-        assert_eq!(reserved(key, Value::Null), Some(Kind::Selection { accept: BODIES, min: 0, max: None, names: true }), "{key}");
+        assert_eq!(reserved(key, Value::Null), Some(Kind::Selection { accept: BODIES, min: 0, max: None, names: true, route: false }), "{key}");
         assert!(reserved(key, json!({"type":"string"})).is_some(), "{key}: names are strings");
         assert_eq!(reserved(key, json!({"type":"object"})), None, "{key}: not references");
     }
     for key in ["selection", "target", "targets"] {
-        assert_eq!(reserved(key, Value::Null), Some(Kind::Selection { accept: EDGES | FACES | BODIES, min: 0, max: None, names: false }), "{key}");
+        assert_eq!(
+            reserved(key, Value::Null),
+            Some(Kind::Selection { accept: EDGES | FACES | BODIES, min: 0, max: None, names: false, route: false }),
+            "{key}"
+        );
     }
     assert_eq!(reserved("points", Value::Null), None, "any other list is not guessed");
 }
@@ -2851,6 +2880,10 @@ fn a_selection_annotation_this_host_cannot_honour_is_not_guessed() {
         annotated(json!({"version":1,"accept":[]})),
         annotated(json!({"version":1,"accept":"edge"})),
         annotated(json!({"version":1,"accept":["edge"],"tangent_chain":true})),
+        annotated(json!({"version":1,"accept":["edge"],"route":true})),
+        annotated(json!({"version":1,"accept":["vertex","edge"],"route":true})),
+        annotated(json!({"version":1,"accept":["vertex"],"route":"yes"})),
+        json!({"type":"array","maxItems":1,"x-solidcraft-selection":{"version":1,"accept":["vertex"],"route":true}}),
         json!({"type":"array","minItems":2,"maxItems":1,"x-solidcraft-selection":{"version":1,"accept":["edge"]}}),
         json!({"type":"array","maxItems":0,"x-solidcraft-selection":{"version":1,"accept":["edge"]}}),
         json!({"type":"array","uniqueItems":true,"x-solidcraft-selection":{"version":1,"accept":["edge"]}}),
@@ -4165,6 +4198,49 @@ fn selection_fields_pick_in_the_viewport_each_into_its_own_field() {
     h.frames(2);
     assert!(h.app.dialog.is_none(), "no picks are taken for a closed dialog");
     assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+}
+
+/// Two corners of the box clicked in a `vertex` field with several points, the first one clicked
+/// again, then the pointer on a third: the points the field holds, those Preview runs with, and
+/// whether Ctrl+click on the first held point took one out, with the points left.
+fn vertex_clicks(annotation: &Value) -> (Vec<cad_values::Vec3>, Vec<cad_values::Vec3>, (bool, Vec<cad_values::Vec3>)) {
+    let points =
+        |picks: &[Sel]| picks.iter().map(|sel| if let Sel::Vertex { point, .. } = sel { *point } else { panic!("{sel:?}") }).collect::<Vec<_>>();
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({"type":"object","required":["corners"],"properties":{
+        "corners":{"type":"array","title":"Corners","x-solidcraft-selection":annotation}}});
+    open_dialog(&mut h);
+    for corner in [[20, 20, 0], [20, 0, 0], [20, 20, 0]] {
+        h.step(&json!({"click":{"world":corner}})).unwrap();
+        h.frames(2);
+    }
+    let held = points(&picks(&h)[0]);
+    h.app.viewport.hover = Some(crate::viewport::Hit::Vertex { body: "Body1".into(), point: cad_values::Vec3::new(20.0, 0.0, 10.0) });
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = true;
+    let (_, _, cmds) = preview_commands(&h.app).expect("the dialog is previewed");
+    let previewed: Vec<Sel> = serde_json::from_value(cmds[0].1["params"]["corners"].clone()).unwrap();
+    assert_eq!(points(&picks(&h)[0]), held, "Preview leaves the field as it was");
+    let first = picks(&h)[0][0].clone();
+    let taken = crate::dialogs_frame::take_out(&mut h.app, &first);
+    h.frames(2);
+    (held, points(&previewed), (taken, points(&picks(&h)[0])))
+}
+
+#[test]
+fn a_vertex_field_with_several_points_is_a_set_unless_its_schema_makes_it_a_route() {
+    use cad_values::Vec3;
+    let (a, b, pointer) = (Vec3::new(20.0, 20.0, 0.0), Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 10.0));
+    // As in 0.70.0: a click on a picked point takes it out, Preview shows only the clicked points,
+    // and Ctrl+click has no route to take a point out of.
+    for annotation in [json!({"version":1,"accept":["vertex"]}), json!({"version":1,"accept":["vertex"],"route":false})] {
+        assert_eq!(vertex_clicks(&annotation), (vec![b], vec![b], (false, vec![b])), "{annotation}");
+    }
+    // A route takes the point again, Preview adds the point under the pointer, and Ctrl+click takes
+    // out the point's last occurrence.
+    let (held, previewed, taken) = vertex_clicks(&json!({"version":1,"accept":["vertex"],"route":true}));
+    assert_eq!(held, [a, b, a]);
+    assert_eq!(previewed, [a, b, a, pointer]);
+    assert_eq!(taken, (true, vec![a, b]));
 }
 
 #[test]

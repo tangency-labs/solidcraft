@@ -1294,13 +1294,24 @@ key is the argument the plugin receives. The design follows the
   face's centre), the design's origin and the snap points of a sketch curve (its middle, ends and
   centre), so a plugin can take a run of points clicked on the model, such as the corners
   of a route. A component's origin is not taken there; with the dialog's Preview the result follows each click. A profile field takes profiles from any number of
-  sketches; the plugin decides what it accepts. The annotation has exactly `version` (1) and `accept`.
+  sketches; the plugin decides what it accepts. The annotation has `version` (1), `accept` and,
+  for a list of points, an optional `route`.
   An unknown version or category, or any other keyword on the property (`uniqueItems`, a detailed
   `items` schema), leaves Run off with the note to run the entry from the agent or the CLI.
 - **How many.** `minItems` and `maxItems` are the counts Run checks. With `maxItems: 1` a pick
   replaces the last one; otherwise a click adds an item, and clicking it again takes it out.
   `required` with `minItems` of 1 or more needs a pick; required with no minimum sends `[]`;
   an optional field with nothing picked is left out.
+- **Routes.** `"x-solidcraft-selection": {"version": 1, "accept": ["vertex"], "route": true}` makes
+  the points a route, as Frame Member's path: they go in the order clicked, a point clicked again
+  is added again (the first one closes a loop) and Ctrl+click takes out its last occurrence.
+  While it picks, the dialog's Preview runs with the point under the pointer as the route's next
+  one, so the result follows the pointer before the click; the field keeps only what was clicked.
+  Without `route`, or with `false`, a `vertex` field with several points is a set like any other
+  selection field: a click on a picked point takes it out, and Preview runs with the clicked
+  points only. `route` needs `accept` to be `vertex` alone and `maxItems` absent or above 1;
+  otherwise Run is off. SolidCraft 0.71.0 and earlier do not know `route` and leave Run off too, so
+  a plugin that uses it should ask for a later `min_host_version`.
 - **What the plugin receives.** Each item is the app's selection reference, as `select.set`
   takes it: `{"type": "edge", "body": "Body1", "index": 3, "point": [x, y, z]}`,
   `{"type": "face", ...}`, `{"type": "body", "name": "Body1"}`,

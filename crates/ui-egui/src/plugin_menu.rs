@@ -271,12 +271,14 @@ pub(crate) enum Kind {
         directory: bool,
     },
     /// Geometry picked in the viewport: what it takes, how many, and whether it sends body names
-    /// (a `bodies` or `body_ids` list) rather than selection references.
+    /// (a `bodies` or `body_ids` list) rather than selection references. A `route` keeps its points
+    /// in the order clicked, repeats included (`"route": true` in [`SELECTION_KEY`]).
     Selection {
         accept: Accept,
         min: usize,
         max: Option<usize>,
         names: bool,
+        route: bool,
     },
 }
 
@@ -547,7 +549,8 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
 }
 
 /// An array property as a selection field: one annotated with [`SELECTION_KEY`]
-/// (`{"version": 1, "accept": [...]}`, sending selection references), or one of the list inputs
+/// (`{"version": 1, "accept": [...]}`, sending selection references; `"route": true` with it makes
+/// a list of vertex picks an ordered route), or one of the list inputs
 /// the manifest reserves without it: `bodies` and `body_ids` take bodies and send their names;
 /// `selection`, `target` and `targets` take edges, faces and bodies. `minItems` and `maxItems` are
 /// the counts Run checks; `maxItems: 1` makes a pick replace the last one. `None` for any other
@@ -572,11 +575,14 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
     if p.keys().any(|k| !KEYWORDS.contains(&k.as_str())) {
         return None;
     }
-    let (accept, names) = match p.get(SELECTION_KEY) {
-        Some(annotation) => (annotated_accept(annotation)?, false),
+    let (accept, names, route) = match p.get(SELECTION_KEY) {
+        Some(annotation) => {
+            let (accept, route) = annotated_selection(annotation)?;
+            (accept, false, route)
+        }
         None => match key {
-            "bodies" | "body_ids" => (crate::selection::BODIES, true),
-            "selection" | "target" | "targets" => (crate::selection::EDGES | crate::selection::FACES | crate::selection::BODIES, false),
+            "bodies" | "body_ids" => (crate::selection::BODIES, true, false),
+            "selection" | "target" | "targets" => (crate::selection::EDGES | crate::selection::FACES | crate::selection::BODIES, false, false),
             _ => return None,
         },
     };
@@ -592,7 +598,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
         Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).map(Some),
     };
     let (min, max) = (count("minItems")?, count("maxItems")?);
-    if max == Some(0) || min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+    if max == Some(0) || min.zip(max).is_some_and(|(lo, hi)| lo > hi) || (route && max == Some(1)) {
         return None;
     }
     let text = |k: &str| match p.get(k) {
@@ -600,7 +606,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
         Some(v) => Some(Some(v.as_str()?.trim()).filter(|s| !s.is_empty()).map(str::to_owned)),
     };
     let (title, tip) = (text("title")?, text("description")?);
-    let kind = Kind::Selection { accept, min: min.unwrap_or(0), max, names };
+    let kind = Kind::Selection { accept, min: min.unwrap_or(0), max, names, route };
     Some((
         Field {
             key: key.to_owned(),
@@ -634,21 +640,27 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
     ))
 }
 
-/// The pick kinds a [`SELECTION_KEY`] annotation takes: version 1, and a non-empty `accept` list
-/// of [`CATEGORIES`] names. `None` for anything else, which this host cannot honour.
-fn annotated_accept(annotation: &Value) -> Option<Accept> {
+/// The pick kinds a [`SELECTION_KEY`] annotation takes, and whether its picks are a route: version
+/// 1, a non-empty `accept` list of [`CATEGORIES`] names, and an optional `route`, which only a field
+/// of `vertex` picks alone may set. `None` for anything else, which this host cannot honour.
+fn annotated_selection(annotation: &Value) -> Option<(Accept, bool)> {
     let annotation = annotation.as_object()?;
-    if annotation.keys().any(|k| !matches!(k.as_str(), "version" | "accept")) || annotation.get("version")?.as_u64()? != 1 {
+    if annotation.keys().any(|k| !matches!(k.as_str(), "version" | "accept" | "route")) || annotation.get("version")?.as_u64()? != 1 {
         return None;
     }
     let list = annotation.get("accept")?.as_array()?;
     if list.is_empty() {
         return None;
     }
-    list.iter().try_fold(0, |accept, category| {
+    let accept = list.iter().try_fold(0, |accept, category| {
         let name = category.as_str()?;
         CATEGORIES.iter().find(|(n, _)| *n == name).map(|(_, bit)| accept | bit)
-    })
+    })?;
+    let route = match annotation.get("route") {
+        None => false,
+        Some(route) => route.as_bool()?,
+    };
+    (!route || list.iter().all(|category| category == "vertex")).then_some((accept, route))
 }
 
 /// A choice's values and the titles shown for them, from `enum` (each value shown as it is) or
@@ -2547,11 +2559,14 @@ fn static_label(label: &str) -> &'static str {
 /// A selection field as the input of a pick dialog, holding `picks`. Its label is marked when
 /// required, as the other fields' are; its description is its tooltip.
 fn selection_input(field: &Field, picks: &[Sel]) -> SelInput {
-    let Kind::Selection { accept, max, .. } = field.kind else { return SelInput::new("", 0, false) };
+    let Kind::Selection { accept, max, route, .. } = field.kind else { return SelInput::new("", 0, false) };
     let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
     let mut input = SelInput::new(static_label(&label), accept, max != Some(1));
     input.tip = field.tip.as_deref().map(static_label);
     input.vertices_only = accept & crate::selection::VERTICES != 0;
+    // In a route points go in the order clicked and may repeat (the first one picked again closes
+    // a loop); Ctrl+click takes out the last occurrence, as in Frame Member's path.
+    input.ordered_points = route;
     input.items = picks.to_vec();
     input
 }
@@ -2887,10 +2902,14 @@ impl EntryDialog {
 
     /// The parameters to run with, or why Run is off (in words for the dialog).
     pub(crate) fn ready(&self, app: &SolveApp) -> Result<Value, String> {
-        self.ready_with_font_preview(app, None)
+        self.ready_for_preview(app, None, None)
     }
 
-    fn ready_with_font_preview(&self, app: &SolveApp, font_preview: Option<&(String, String)>) -> Result<Value, String> {
+    /// The parameters of a run, as [`Self::ready`], for a preview that tries `font_preview` (a
+    /// font field's key and the font under the pointer) and adds `next` (a route's field key and
+    /// the point under the pointer). The route is checked with that point, so a route that needs
+    /// two points previews its first segment before the second click.
+    fn ready_for_preview(&self, app: &SolveApp, font_preview: Option<&(String, String)>, next: Option<&(String, Sel)>) -> Result<Value, String> {
         if self.sketch_faces.is_some() {
             return Err(tr!(app, "ui.plugin_dialog_finish_tool").into());
         }
@@ -2931,7 +2950,8 @@ impl EntryDialog {
         {
             return Err(error.clone());
         }
-        let mut values = params(fields).map_err(|problem| match problem {
+        let routed = next.and_then(|(key, point)| fields_with_next_point(fields, key, point));
+        let mut values = params(routed.as_deref().unwrap_or(fields)).map_err(|problem| match problem {
             Problem::Missing(label) => tr!("ui.plugin_dialog_missing", field = &label),
             Problem::Invalid(label) => tr!("ui.plugin_dialog_invalid", field = &label),
         })?;
@@ -3017,9 +3037,42 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     if dialog.hook.as_ref().is_some_and(|hook| hook.pending.is_some() || hook.submitted != Some(hook.generation)) {
         return None;
     }
-    let params = dialog.ready_with_font_preview(app, dialog.font_preview.as_ref()).ok()?;
+    let next = next_point(app, dialog);
+    let params = dialog.ready_for_preview(app, dialog.font_preview.as_ref(), next.as_ref()).ok()?;
     let run = json!({"path": dialog.plugin.path, "approval": dialog.plugin.approval, "entry": dialog.entry, "params": params});
     Some((dialog.id, dialog.plugin.id.clone(), vec![("plugin.run".to_owned(), run)]))
+}
+
+/// While a route of points is being picked (a field with `"route": true`), the point under the pointer
+/// is previewed as its next one, so the result follows the pointer before the click: the key of
+/// the route's field and that point. Only the preview uses it: the field keeps what was clicked.
+fn next_point(app: &SolveApp, dialog: &EntryDialog) -> Option<(String, Sel)> {
+    let picker = app.dialog.as_ref().filter(|d| matches!(d.kind, crate::dialogs::Kind::PluginPick { dialog: id } if id == dialog.id))?;
+    let input = picker.inputs.get(picker.active).filter(|input| input.ordered_points)?;
+    let key = dialog.picker_fields.get(picker.active)?;
+    let hit = app.viewport.hover.as_ref()?;
+    let next = input.accepts(hit, None, |_, _| false).filter(|sel| matches!(sel, Sel::Vertex { .. }))?;
+    // Under the last point clicked: nothing new to show.
+    if input.items.last() == Some(&next) {
+        return None;
+    }
+    let (field, _) = dialog.fields.as_ref()?.iter().find(|(field, _)| &field.key == key)?;
+    if let Kind::Selection { max: Some(max), .. } = field.kind
+        && input.items.len() >= max
+    {
+        return None;
+    }
+    Some((key.clone(), next))
+}
+
+/// `fields` with `point` added after the picks of the selection field `key`.
+fn fields_with_next_point(fields: &[(Field, Input)], key: &str, point: &Sel) -> Option<Vec<(Field, Input)>> {
+    let index = fields.iter().position(|(field, input)| field.key == key && matches!(input, Input::Selection(_)))?;
+    let mut preview = fields.to_vec();
+    if let Some((_, Input::Selection(picks))) = preview.get_mut(index) {
+        picks.push(point.clone());
+    }
+    Some(preview)
 }
 
 /// Why the preview of `dialog` failed: the error of the run for its current inputs, while the
