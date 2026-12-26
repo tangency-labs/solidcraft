@@ -716,6 +716,19 @@ fn block_and_part() -> (Session, u64) {
     (s, part)
 }
 
+/// How many bodies the world holds, each checked to be a block of [`block_and_part`] bored at
+/// (5, 5): material at (7, 5, 3) and none at (5, 5, 3) in that body itself, so a copy displaced
+/// anywhere, or one whose bore missed, fails, whatever the other block holds (#34880 review).
+fn blocks_bored_at_five_five(s: &Session) -> usize {
+    let st = s.world_state().unwrap();
+    for b in &st.bodies {
+        let class = |p: Vec3| b.body.classify_point(p).unwrap();
+        assert_eq!(class(Vec3::new(7.0, 5.0, 3.0)), solidcraft_kernel::PointClass::Inside, "{} holds the block at (7, 5)", b.name);
+        assert_eq!(class(Vec3::new(5.0, 5.0, 3.0)), solidcraft_kernel::PointClass::Outside, "{} is bored at (5, 5)", b.name);
+    }
+    st.bodies.len()
+}
+
 /// The lowest corner of every body in the world, rounded.
 fn world_corners(s: &Session) -> Vec<Vec<f64>> {
     s.world_state()
@@ -1304,6 +1317,112 @@ fn move_features_refuses_a_move_that_would_break_a_feature() {
         assert!(e.contains("moving would"), "{moves:?}: {e}");
         assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps), "{moves:?}");
     }
+}
+
+/// A hole placed from the design's origin, moved with its block into a component placed 100 mm
+/// along X (#34880 review): it stays where it was in the world, its offset unchanged, because its
+/// reference carries the move's frame; without it the hole would follow the placement and leave
+/// the block. A Move of the component's body afterwards still carries the hole with it.
+#[test]
+fn move_features_keeps_a_hole_placed_from_the_origin_in_the_world() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    let bored = |s: &Session, p: Vec3| {
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() == solidcraft_kernel::PointClass::Outside)
+    };
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is at (5, 5) before the move");
+    let corners = world_corners(&s);
+    let r = run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": part}));
+    assert_eq!(r["moved"], json!(["S", "Extrude1", "Top", "H"]), "{r}");
+    assert_eq!(world_corners(&s), corners, "the block is where it was");
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is still at (5, 5) in the world");
+    let h = s.doc.find_feature("H").unwrap();
+    match &h.kind {
+        FeatureKind::Hole { references, .. } => {
+            assert_eq!(
+                references[0].circle.as_ref().map(|c| (c.x.to_string(), c.y.to_string())),
+                Some(("5".into(), "5".into())),
+                "the offset is as written"
+            );
+            assert!(references[0].datum_frame.is_some(), "the reference carries the move's frame");
+        }
+        k => panic!("{k:?}"),
+    }
+}
+
+/// #34880 review: an edit that sends the hole's parameter names with references that carry no
+/// frame (the command cannot send it back) still keeps the frame the move gave the origin, so
+/// the bore stays at (5, 5) in the world instead of following the component's placement.
+#[test]
+fn an_edit_with_parameter_names_keeps_the_origin_frame_of_a_moved_hole() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": part}));
+    let names = s.doc.find_feature("H").unwrap().param_names.clone();
+    // the stored references as an edit sends them back: without the frame, which it cannot carry
+    let mut sent = match &s.doc.find_feature("H").unwrap().kind {
+        FeatureKind::Hole { references, .. } => serde_json::to_value(references).unwrap(),
+        k => panic!("{k:?}"),
+    };
+    for r in sent.as_array_mut().unwrap() {
+        r.as_object_mut().unwrap().remove("datum_frame");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"references": sent, "param_names": names}}));
+    let bored = |s: &Session, p: Vec3| {
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() == solidcraft_kernel::PointClass::Outside)
+    };
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is still at (5, 5) in the world");
+    match &s.doc.find_feature("H").unwrap().kind {
+        FeatureKind::Hole { references, .. } => assert!(references[0].datum_frame.is_some(), "the frame is kept"),
+        k => panic!("{k:?}"),
+    }
+}
+
+/// #34880 review: a hole placed from the origin and moved into a component placed 100 mm along X,
+/// then redefined to be placed from the two axes instead, takes the frame its origin reference had:
+/// the axes it now names are where the move left the origin, so 5 from each puts it back at (5, 5)
+/// in the world. Without the frame the constructor measured from the component's own axes, 100 mm
+/// off, the centre left the block and the redefine was refused.
+#[test]
+fn a_moved_hole_redefined_from_the_origin_to_the_axes_keeps_the_moved_frame() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": part}));
+    let params = json!({"position": [5, 5, 5], "diameter": 2, "references": [{"axis": "y", "distance": 5}, {"axis": "x", "distance": 5}]});
+    run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": params}));
+    let bored = |s: &Session, p: Vec3| {
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() == solidcraft_kernel::PointClass::Outside)
+    };
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is still at (5, 5) in the world");
+}
+
+/// #34880 review: a copy of a block and its hole placed from the origin, taken from a component
+/// placed 100 mm along X and pasted into the design's root, comes back where the block is in the
+/// world, and its hole with it: the paste carries the origin reference's frame by its own map, as a
+/// Move does. Kept as the move left it, the frame took the copy's origin 100 mm off, and the copy's
+/// bore missed (5, 5).
+#[test]
+fn a_hole_placed_from_the_origin_is_pasted_with_its_block() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": part}));
+    run(&mut s, "timeline.copy", json!({"features": ["S", "Extrude1", "Top", "H"]}));
+    run(&mut s, "timeline.paste", json!({"component": 0}));
+    assert_eq!(blocks_bored_at_five_five(&s), 2, "the copy is a second block");
+}
+
+/// #34880 review: the other way, a block and its hole placed from the origin, made in the root
+/// (whose origin reference has no frame yet) and pasted into the component placed 100 mm along X:
+/// the paste gives the reference its own map as the frame, so the copy comes back where the block
+/// is in the world with its bore at (5, 5). Left without a frame, the copy's origin was the
+/// component's, and its bore went 100 mm off.
+#[test]
+fn a_hole_placed_from_the_origin_is_pasted_into_a_placed_component_with_its_block() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    run(&mut s, "timeline.copy", json!({"features": ["S", "Extrude1", "Top", "H"]}));
+    run(&mut s, "timeline.paste", json!({"component": part}));
+    assert_eq!(blocks_bored_at_five_five(&s), 2, "the copy is a second block");
 }
 
 #[test]

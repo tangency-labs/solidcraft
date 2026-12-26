@@ -15,6 +15,8 @@ pub const MAX_HOLE_REFERENCES: usize = 2;
 /// A reference edge's line in the face's plane.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReferenceLine {
+    /// For an axis, whether `toward` is its negative side ([`crate::HoleReference::negative_side`]).
+    pub negative_side: bool,
     /// A point on the line: the edge's middle, moved into the face's plane.
     pub point: Vec3,
     /// Along the edge (unit).
@@ -90,56 +92,184 @@ impl ReferenceFrame {
     }
 }
 
+/// One straight reference of a hole: an edge of its face (a point on it and, when it has one,
+/// its persistent name), or one of the design's axes (#33236).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineRef<'a> {
+    Edge(Vec3, Option<&'a str>),
+    /// One of the design's axes: through the origin (`through`), along `along`, both where the
+    /// placement resolving it puts them (moved with the body when a seed is taken back, #34880
+    /// review).
+    /// `positive` points into the positive side of the design's three axes, carried alike: a
+    /// hole on the axis itself has no side of its own, and its distance grows there, or on the
+    /// other side with `negative_side` ([`crate::HoleReference::negative_side`]).
+    Axis {
+        through: Vec3,
+        along: Vec3,
+        positive: Vec3,
+        negative_side: bool,
+    },
+}
+
 /// The reference frame of a hole placed at `at` (on the surface), drilled along `dir` (into the
 /// material), from its reference edges: a point on each edge and, when it has one, the edge's
 /// persistent name. A fresh pick (`exact`) must lie on its edge; a stored one is found by its
 /// name, else the edge nearest its point. The face is the flat face under `at` that faces the
 /// drill, else the one the edges border.
 pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Option<&str>)], exact: bool) -> Result<ReferenceFrame> {
-    if edges.len() > MAX_HOLE_REFERENCES {
+    let refs: Vec<LineRef> = edges.iter().map(|&(p, name)| LineRef::Edge(p, name)).collect();
+    reference_frame_with(st, at, dir, &refs, exact)
+}
+
+/// [`reference_frame`] from references that may also be the design's axes (#33236). An axis's
+/// line is the axis taken onto the face's plane; its distance grows toward the side of it the
+/// hole is on, as for an edge the face does not border; from a hole on the axis (a distance of 0),
+/// toward the side it was picked on. [`ReferenceFrame::edges`] lists the edges found, in order,
+/// without the axes.
+pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef], exact: bool) -> Result<ReferenceFrame> {
+    reference_frame_in(st, at, dir, refs, exact, &[])
+}
+
+/// [`reference_frame_with`] on one of the bodies `scope` names, when it names any (as
+/// [`origin_frame`] takes its body): a feature that names the bodies it cuts measures its
+/// references on them, so a body overlapping them at `at` that it leaves alone can't take the
+/// face (#34880 review). Empty or `["*"]`: every body, and every body too for an edge that none
+/// of those has ([`body_of_edges`]).
+pub fn reference_frame_in(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef], exact: bool, scope: &[String]) -> Result<ReferenceFrame> {
+    if refs.len() > MAX_HOLE_REFERENCES {
         return Err(DocError::Invalid(format!("a hole takes at most {MAX_HOLE_REFERENCES} reference edges")));
     }
-    let dir = dir.normalized().ok_or_else(|| DocError::Invalid("hole direction".into()))?;
-    if !at.is_finite() || edges.iter().any(|(p, _)| !p.is_finite()) {
+    let dir: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
+    let finite = |r: &LineRef| match r {
+        LineRef::Edge(p, _) => p.is_finite(),
+        LineRef::Axis { through, along, positive, .. } => through.is_finite() && along.is_finite() && positive.is_finite(),
+    };
+    if !at.is_finite() || !refs.iter().all(finite) {
         return Err(DocError::Invalid("reference edges need finite points".into()));
     }
-    let points: Vec<Vec3> = edges.iter().map(|(p, _)| *p).collect();
-    let b = body_for(st, at, &points)?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
+    let picks: Vec<Pick> = refs.iter().filter_map(|r| if let LineRef::Edge(p, name) = r { Some((*p, *name)) } else { None }).collect();
+    let b = body_of_edges(st, at, &picks, scope)?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
     let size = b.body.size().max(1e-9);
-    let mut found = Vec::with_capacity(edges.len());
-    for (k, (p, name)) in edges.iter().enumerate() {
-        found.push(find_edge(b, k, *p, *name, exact)?);
+    // Each reference's edge, `None` for an axis; the edges count from 1 in the messages, in the
+    // order the references are given.
+    let mut found = Vec::with_capacity(refs.len());
+    for (k, r) in refs.iter().enumerate() {
+        found.push(match r {
+            LineRef::Edge(p, name) => Some(find_edge(b, k, *p, *name, exact)?),
+            LineRef::Axis { .. } => None,
+        });
     }
-    let (face, origin, normal) = flat_face(b, at, dir, &found)?.ok_or_else(|| {
+    let edges: Vec<(Vec3, Vec3, usize)> = found.iter().flatten().copied().collect();
+    let (face, origin, normal) = flat_face(b, at, dir, &edges)?.ok_or_else(|| {
         DocError::Invalid("reference edges need the hole on a flat face: no flat face facing the drill at the hole or along its edges".into())
     })?;
-    let mut lines = Vec::with_capacity(found.len());
-    for (k, (a, z, _)) in found.iter().enumerate() {
-        let flat = |q: Vec3| q - normal * (q - origin).dot(normal);
-        let (a, z) = (flat(*a), flat(*z));
-        let along = (z - a).normalized().ok_or_else(|| DocError::Invalid(format!("reference edge {} is square to the face", k + 1)))?;
-        let across = normal.cross(along).normalized().ok_or_else(|| DocError::Invalid(format!("reference edge {} is square to the face", k + 1)))?;
-        let mid = (a + z) * 0.5;
-        // The side the face is on next to the edge; an edge the face doesn't border (or borders
-        // on both sides) takes the side the hole is on.
-        let side = face_side(b, face, mid, across, normal, size).unwrap_or_else(|| if (at - mid).dot(across) < 0.0 { -1.0 } else { 1.0 });
-        lines.push(ReferenceLine { point: mid, along, toward: across * side });
+    use cad_geom::hole_lines;
+    let (o3, n3) = (origin.into(), normal.into());
+    // The side of a line (through `mid`, square to it along `across`) the hole is on.
+    let hole_side = |mid: Vec3, across: Vec3| hole_lines::side_of(at.into(), mid.into(), across.into());
+    let mut lines = Vec::with_capacity(refs.len());
+    for (k, (r, edge)) in refs.iter().zip(&found).enumerate() {
+        let line = match (r, edge) {
+            (_, Some((a, z, _))) => {
+                let l = hole_lines::edge_on_plane((*a).into(), (*z).into(), o3, n3)
+                    .ok_or_else(|| DocError::Invalid(format!("reference edge {} is square to the face", k + 1)))?;
+                let (mid, along, across) = (Vec3::from(l.point), Vec3::from(l.along), Vec3::from(l.across));
+                // The side the face is on next to the edge; an edge the face doesn't border (or
+                // borders on both sides) takes the side the hole is on.
+                let side = face_side(b, face, mid, across, normal, size).unwrap_or_else(|| hole_side(mid, across));
+                ReferenceLine { point: mid, along, toward: across * side, negative_side: false }
+            }
+            (LineRef::Axis { through, along: axis, positive, negative_side }, None) => {
+                // The axis taken onto the face's plane: its part along the face, through the
+                // origin's foot on the plane.
+                let square = || DocError::Invalid(format!("reference {} is an axis square to the face: pick an axis along it", k + 1));
+                let l = hole_lines::axis_on_plane((*through).into(), (*axis).into(), o3, n3).ok_or_else(square)?;
+                let (point, along, across) = (Vec3::from(l.point), Vec3::from(l.along), Vec3::from(l.across));
+                // On the axis the hole has no side of its own: the one it was picked on, so that a
+                // distance raised from 0 moves it there (#34880 review). Pinned by
+                // `a_feature_on_an_axis_leaves_it_on_the_side_it_was_picked`.
+                let tol = (size * 1e-9).max(1e-9);
+                let (side, negative_side) = hole_lines::side_of_or(at.into(), l.point, l.across, (*positive).into(), *negative_side, tol);
+                ReferenceLine { point, along, toward: across * side, negative_side }
+            }
+            (LineRef::Edge(..), None) => return Err(DocError::Invalid(format!("reference edge {} no longer exists", k + 1))),
+        };
+        lines.push(line);
     }
     if let [a, b] = lines.as_slice()
-        && a.along.cross(b.along).len() < 1e-6
+        && !cad_geom::hole_lines::directions_cross(a.along.into(), b.along.into())
     {
         return Err(DocError::Invalid("the reference edges are parallel: pick edges that cross".into()));
     }
-    Ok(ReferenceFrame { body: b.name.clone(), face, origin, normal, lines, edges: found.iter().map(|(_, _, i)| *i).collect() })
+    Ok(ReferenceFrame { body: b.name.clone(), face, origin, normal, lines, edges: edges.iter().map(|(_, _, i)| *i).collect() })
+}
+
+/// The frame of the design's origin as a hole's reference (#33236), for a hole at `at` (on its
+/// face) drilled along `dir`: as a reference circle's ([`circle_frame`]) whose centre is the
+/// origin, moved along the drill onto the face's plane through `at`. Its offsets are measured
+/// along the same directions as a circle's, square to the drill, so the drill must be square to a
+/// flat face at `at`: on a tilted drill they would leave the face (#34880 review). With `carry`
+/// (a seed resolved as the body was carried, [`datum_origin`]) the origin and the world
+/// directions the offsets start from move and turn with it. It names the body the hole is
+/// drilled into and no edge.
+pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, carry: Option<&crate::Mat>, scope: &[String]) -> Result<CircleFrame> {
+    let origin = datum_origin(carry);
+    let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
+    if !at.is_finite() {
+        return Err(DocError::Invalid("the origin reference needs a finite hole point".into()));
+    }
+    let b = body_in(st, at, scope)?.ok_or_else(|| {
+        DocError::Invalid(
+            "the origin reference places a hole, or a cylinder's or cone's base, on a flat face, and no body is there: a base in empty space is placed from the origin by its own point".into(),
+        )
+    })?;
+    // (a hole replayed in its own opening finds no face at `at` at all, while a point on a face
+    // the drill runs along finds that face but no flat face it enters: that one is refused)
+    let square = || DocError::Invalid("the origin reference needs the drill square to the face: tilt the hole or pick edges instead".into());
+    match flat_face(b, at, down, &[])? {
+        Some((_, _, normal)) if cad_geom::affine::direction_cosine(normal.into(), down.into()).is_none_or(|c| c.abs() < 1.0 - 1e-9) => {
+            return Err(square());
+        }
+        Some(_) => {}
+        None => {
+            let tol = (b.body.size().max(1e-9) * 1e-4).max(1e-6);
+            if nearest_exact_face(b, at)?.is_some_and(|(d, _)| d <= tol) {
+                return Err(square());
+            }
+        }
+    }
+    let [x, y] = offset_axes_turned(down, carry)?;
+    let lift = solidcraft_kernel::affine::distance_along(origin.into(), down.into(), at.into());
+    let centre: Vec3 = solidcraft_kernel::affine::parallelogram_point(origin.into(), down.into(), x.into(), lift, 0.0).into();
+    Ok(CircleFrame { body: b.name.clone(), edge: None, centre, x, y, radius: 0.0 })
+}
+
+/// The directions a reference circle's or the origin's offset is measured along, for a drill
+/// along `down`: X along world X's part square to the drill (world Y's where the drill is along
+/// world X), and Y the axis out of the material crossed with it.
+fn offset_axes(down: Vec3) -> Result<[Vec3; 2]> {
+    offset_axes_turned(down, None)
+}
+
+/// [`offset_axes`], with world X and Y turned by `carry` when given ([`origin_frame`],
+/// [`CircleFrame::turned`]).
+fn offset_axes_turned(down: Vec3, carry: Option<&crate::Mat>) -> Result<[Vec3; 2]> {
+    let turned = |v: Vec3| -> [f64; 3] { carry.map_or(v, |m| crate::apply_vector(m, v)).into() };
+    // The kernel's frame about the drill: its `y` is the offset's X, and its `x` the offset's Y.
+    let [y, x] = solidcraft_kernel::affine::frame_axes(down.into(), turned(Vec3::new(1.0, 0.0, 0.0)))
+        .or_else(|_| solidcraft_kernel::affine::frame_axes(down.into(), turned(Vec3::new(0.0, 1.0, 0.0))))
+        .map_err(|_| DocError::Invalid("the reference circle's plane".into()))?;
+    Ok([Vec3::from(x), Vec3::from(y)])
 }
 
 /// A reference circle's frame (#18047): its centre on the hole's face, and the directions its
 /// offset is measured along.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CircleFrame {
-    /// The body and the circle's edge (its index in [`solidcraft_kernel::Body::edges`]).
+    /// The body and the circle's edge (its index in [`solidcraft_kernel::Body::edges`]); `None`
+    /// for the design's origin ([`origin_frame`]).
     pub body: String,
-    pub edge: usize,
+    pub edge: Option<usize>,
     /// The circle's centre, on the hole's face (see [`circle_frame`]).
     pub centre: Vec3,
     /// Square to the circle's axis: world X projected, else world Y where the axis is world X.
@@ -163,6 +293,19 @@ impl CircleFrame {
         Ok(solidcraft_kernel::affine::parallelogram_point(self.centre.into(), self.x.into(), self.y.into(), ox, oy).into())
     }
 
+    /// The circle with its offset measured along world X and Y as `carry` turns them, for a drill
+    /// along `dir`, already turned: a feature resolved where the Moves after it carried its body has
+    /// its offset turned with that body, as the origin's is ([`origin_frame`]). Unchanged without
+    /// `carry`. Pinned by `copies_keep_their_offset_from_a_circle_on_a_turned_body`.
+    pub(crate) fn turned(self, dir: Vec3, carry: Option<&crate::Mat>) -> Result<Self> {
+        if carry.is_none() {
+            return Ok(self);
+        }
+        let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
+        let [x, y] = offset_axes_turned(down, carry)?;
+        Ok(Self { x, y, ..self })
+    }
+
     /// The offset (X, Y) of `p` from the centre.
     pub fn offset_of(&self, p: Vec3) -> [f64; 2] {
         let along = |axis: Vec3| solidcraft_kernel::affine::distance_along(self.centre.into(), axis.into(), p.into());
@@ -177,12 +320,21 @@ impl CircleFrame {
 /// name, else the edge nearest its point. The edge must be a circle or an arc whose axis is along
 /// the drill. Read from the edge's exact curve.
 pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool) -> Result<CircleFrame> {
+    circle_frame_in(st, at, dir, edge, exact, &[])
+}
+
+/// [`circle_frame`] on one of the bodies `scope` names, when it names any, as
+/// [`reference_frame_in`] measures straight references and [`reference_names`] names the edge:
+/// where two bodies meet at the hole and both have an edge at the pick, the circle is the one on
+/// the body the feature cuts, which its edge name was given on (#34880 review). Empty or `["*"]`:
+/// every body, and every body too for a circle that none of those has ([`body_of_edges`]).
+pub fn circle_frame_in(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool, scope: &[String]) -> Result<CircleFrame> {
     let (p, name) = edge;
     let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     if !at.is_finite() || !p.is_finite() {
         return Err(DocError::Invalid("a reference circle needs a finite point".into()));
     }
-    let b = body_for(st, at, &[p])?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
+    let b = body_of_edges(st, at, &[edge], scope)?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
     let size = b.body.size().max(1e-9);
     let index = match name.filter(|n| !n.is_empty()) {
         Some(n) => crate::naming::locate_edge(b, n, p).map_err(|_| DocError::reselect(n))?.edge,
@@ -202,18 +354,12 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
     if solidcraft_kernel::affine::distance_along([0.0; 3], down.into(), axis.into()).abs() < 1.0 - 1e-6 {
         return Err(DocError::Invalid("the reference circle's axis is not along the hole's direction: pick a circle square to it".into()));
     }
-    // The kernel's frame about the drill, its `y` along world X's part square to the drill
-    // (world Y's where the drill is along world X): that is the offset's X, and the frame's `x`
-    // is the offset's Y, the axis out of the material crossed with it.
-    let [y, x] = solidcraft_kernel::affine::frame_axes(down.into(), [1.0, 0.0, 0.0])
-        .or_else(|_| solidcraft_kernel::affine::frame_axes(down.into(), [0.0, 1.0, 0.0]))
-        .map_err(|_| DocError::Invalid("the reference circle's plane".into()))?;
-    let (x, y) = (Vec3::from(x), Vec3::from(y));
+    let [x, y] = offset_axes(down)?;
     // The circle's axis (along the drill) meets the face's plane through the hole's point at the
     // centre: the circle's centre moved along the drill by the hole point's distance along it.
     let lift = solidcraft_kernel::affine::distance_along(c.center.into(), down.into(), at.into());
     let centre: Vec3 = solidcraft_kernel::affine::parallelogram_point(c.center.into(), down.into(), x.into(), lift, 0.0).into();
-    Ok(CircleFrame { body: b.name.clone(), edge: index, centre, x, y, radius: c.radius })
+    Ok(CircleFrame { body: b.name.clone(), edge: Some(index), centre, x, y, radius: c.radius })
 }
 
 /// Whether `p` lies on the flat face a reference frame was made for, its openings counted as
@@ -221,49 +367,316 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
 /// exact surface and trim, then on the face with its inner loops taken away.
 pub fn on_reference_face(st: &ModelState, frame: &ReferenceFrame, p: Vec3) -> bool {
     let Some(b) = st.bodies.iter().find(|b| b.name == frame.body) else { return false };
+    lies_on_face(b, frame.face, p)
+}
+
+/// Whether `p` lies on the flat face a hole placed from the design's origin goes into at `at`
+/// (drilled along `dir`), its openings counted as face, as [`on_reference_face`] decides for
+/// reference edges: an offset that takes the centre off that face is refused, not drilled into
+/// nothing (#34880 review). `None` where no such face is found at `at`: a base in empty space,
+/// which a placement that must lie on a face refuses (#34880 review), while a hole replayed in
+/// its own opening does not ask.
+pub fn on_origin_face(st: &ModelState, at: Vec3, dir: Vec3, p: Vec3, scope: &[String]) -> Result<Option<bool>> {
+    let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
+    let Some(b) = body_in(st, at, scope)? else { return Ok(None) };
+    let Some((face, _, _)) = flat_face(b, at, down, &[])? else { return Ok(None) };
+    Ok(Some(lies_on_face(b, face, p)))
+}
+
+/// Whether `p` lies on face `face` of `b`, or in one of its openings: decided on the face's exact
+/// surface and trim, then on the face with its inner loops taken away.
+fn lies_on_face(b: &ModelBody, face: usize, p: Vec3) -> bool {
     let tol = (b.body.size() * 1e-4).max(1e-6);
-    if matches!(b.body.point_lies_on_face(frame.face, p, tol), Ok(Some(_))) {
+    if matches!(b.body.point_lies_on_face(face, p, tol), Ok(Some(_))) {
         return true;
     }
     // Not on the face itself: maybe in one of its openings. Untrim fails on a face without one.
-    crate::kernel::untrim(&b.body, frame.face, crate::kernel::UntrimHoles::All, false, false)
+    crate::kernel::untrim(&b.body, face, crate::kernel::UntrimHoles::All, false, false)
         .is_ok_and(|whole| matches!(whole.point_lies_on_face(0, p, tol), Ok(Some(_))))
 }
 
 /// The persistent names of the edges at `edges`, on the body the hole at `at` is drilled into
 /// (empty where an edge has none).
-pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<String> {
-    match body_for(st, at, edges) {
+pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3], scope: &[String]) -> Vec<String> {
+    // a part scope is its part's bodies, as evaluation reads it
+    let scope = crate::scope_bodies(st, scope);
+    // found as the placement finds it, so the name and the place come from the same body
+    let picks: Vec<Pick> = edges.iter().map(|&p| (p, None)).collect();
+    match body_of_edges(st, at, &picks, &scope) {
         Ok(Some(b)) => crate::naming::edge_names_at(b, edges),
         _ => Vec::new(),
     }
 }
 
-/// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
-/// it stands on at `base` (its coordinates are numbers when it has reference edges).
-pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
-    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
-    let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
-    reference_edge_names(st, Vec3::new(x, y, z), &edges)
+/// The point `base` names, each coordinate read in `doc`'s length unit as the feature reads it
+/// (#34482): a base saved with its unit (an inch design writes one) is where it says, where a
+/// plain number parse found no number (#34880 review).
+pub fn base_point(doc: &crate::Document, base: &crate::PointExpr) -> Option<Vec3> {
+    let length = crate::expr::Kind::Length;
+    let vals = doc.evaluation_values();
+    let c = |e: &crate::Expr| crate::Document::eval_as_features(&vals, e.as_str(), length).ok();
+    let [x, y, z] = base;
+    Some(Vec3::new(c(x)?, c(y)?, c(z)?))
 }
 
-/// The (non-mesh) body whose surface is nearest `p`; of the bodies equally near (parts that touch
-/// at `p`), the one the `edges` run along, so a reference edge picked on one part is not looked
-/// for on the part beside it.
-fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Result<Option<&'a ModelBody>> {
-    let mut near = Vec::new();
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-        if let Some((d, _)) = nearest_exact_face(b, p)? {
-            near.push((d, b));
+/// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
+/// it stands on at `base` ([`base_point`]).
+pub fn cylinder_edge_names(
+    doc: &crate::Document,
+    st: &ModelState,
+    base: &crate::PointExpr,
+    references: &[crate::HoleReference],
+    scope: &[String],
+) -> Vec<String> {
+    reference_names(st, base_point(doc, base).unwrap_or(Vec3::ZERO), references, scope)
+}
+
+/// The persistent names of a hole's (or a cylinder's) references, one per reference, on the body
+/// at `at`: an edge's name, empty for one with none and for the design's datums (#33236), which
+/// are found by what they are, not by name. The body is one of those `scope` names (the feature's
+/// participants; empty or `*` for every body), as [`reference_frame_in`] measures the references
+/// on it: two parts drawn alike overlap in their own frames, and an edge named on the other part's
+/// body would not be found on the one drilled (#34880). An edge none of those has is named on the
+/// body that has it, where the placement finds it too ([`body_of_edges`]).
+pub fn reference_names(st: &ModelState, at: Vec3, references: &[crate::HoleReference], scope: &[String]) -> Vec<String> {
+    // The body is found from the real edges alone, as the placement finds it: a datum's point
+    // (the origin) would pull it toward a body near the origin (#34880 review).
+    let edges: Vec<Vec3> = references.iter().filter(|r| r.datum.is_none()).map(|r| r.edge.0).collect();
+    let named = reference_edge_names(st, at, &edges, scope);
+    // no body found for the edges: no names, as for any reference that finds none
+    if named.len() < edges.len() {
+        return Vec::new();
+    }
+    let mut found = named.into_iter();
+    references.iter().map(|r| if r.datum.is_some() { String::new() } else { found.next().unwrap_or_default() }).collect()
+}
+
+/// A hole's straight references as [`reference_frame_with`] takes them: an edge with its stored
+/// name (`names`, one per reference), or the axis a datum names (#33236), moved by `carry` when
+/// given (a seed resolved as the body was carried, [`datum_origin`]).
+pub fn line_refs<'a>(references: &[crate::HoleReference], names: &'a [String], carry: Option<&crate::Mat>) -> Vec<LineRef<'a>> {
+    references
+        .iter()
+        .enumerate()
+        .map(|(i, r)| match r.datum.and_then(crate::HoleDatum::axis) {
+            Some(axis) => {
+                let turned = |v: Vec3| carry.map_or(v, |m| crate::apply_vector(m, v));
+                LineRef::Axis {
+                    through: datum_origin(carry),
+                    along: turned(axis),
+                    positive: turned(Vec3::new(1.0, 1.0, 1.0)),
+                    negative_side: r.negative_side,
+                }
+            }
+            None => LineRef::Edge(r.edge.0, names.get(i).map(String::as_str)),
+        })
+        .collect()
+}
+
+/// The side of an axis a feature was picked on ([`crate::HoleReference::negative_side`]), taken from
+/// the references it had to those an edit sends for the same axis: the edit cannot say it, and at
+/// a distance of 0 the place does not show it (#34880 review).
+pub fn keep_axis_sides(before: &[crate::HoleReference], now: &mut [crate::HoleReference]) {
+    for r in now.iter_mut().filter(|r| r.datum.is_some()) {
+        r.negative_side |= before.iter().any(|b| b.datum == r.datum && b.negative_side);
+    }
+}
+
+/// The design's origin as a hole's references see it: where `carry` takes it, when a seed is
+/// resolved as the body was carried by the Moves after the hole, so the origin and axes follow the
+/// body as its edges do; else the origin itself.
+pub fn datum_origin(carry: Option<&crate::Mat>) -> Vec3 {
+    carry.map_or(Vec3::ZERO, |m| crate::apply_point(m, Vec3::ZERO))
+}
+
+/// The body the origin reference of a feature at `p` measures on: the nearest among the bodies
+/// `scope` names when it names any: a hole that names the bodies it cuts takes its face there, so a
+/// body overlapping them at `p` that the hole leaves alone can't take it (#34880 review). Empty or
+/// `["*"]`: every body.
+fn body_in<'a>(st: &'a ModelState, p: Vec3, scope: &[String]) -> Result<Option<&'a ModelBody>> {
+    Ok(nearest_with_edges(&bodies_near(st, p, |b| in_scope(scope, &b.name))?, &[]).map(|(b, _)| b))
+}
+
+/// Whether the body `name` is among those `scope` names: every body for an empty scope or `*`.
+fn in_scope(scope: &[String], name: &str) -> bool {
+    scope.is_empty() || scope.iter().any(|s| s == "*" || s == name)
+}
+
+/// The bodies feature `f` measures its references on, as evaluation places it and its dialog
+/// shows it (#34880 review): a Hole's, Cylinder's or Cone's participants, a part scope as that
+/// part's bodies, and with target features those they make now; for a Hole that names none, the
+/// bodies it cuts by default, its component's own ([`ModelBody::in_default_scope`]), not another
+/// component's body that shares its face. Empty (every body) for any other feature, and for a Hole
+/// whose component holds no body. Pinned by
+/// `references_are_measured_on_the_bodies_the_target_features_make`.
+pub fn reference_scope(st: &ModelState, f: &crate::Feature) -> Vec<String> {
+    use crate::FeatureKind;
+    match f.kind {
+        FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. } if !f.participant_features.is_empty() => {
+            // The names a feature with target features cuts, as evaluation resolves them: neither
+            // every body nor a part's stands beside them.
+            let mut names: Vec<String> = f.participants.iter().filter(|n| *n != "*" && !n.starts_with(crate::PART_SCOPE)).cloned().collect();
+            for made in f.participant_features.iter().flat_map(|id| st.feature_body_names(id.0)) {
+                if !names.iter().any(|n| n == made) {
+                    names.push(made.to_string());
+                }
+            }
+            names
+        }
+        FeatureKind::Hole { .. } if f.participants.is_empty() => st.bodies.iter().filter(|b| b.in_default_scope(f)).map(|b| b.name.clone()).collect(),
+        FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. } => {
+            crate::eval::scope_bodies(st, &f.participants).into_owned()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Carries the design's origin and axes that `kind`'s references are measured from (#33236) by `m`,
+/// the map its geometry was just taken by: the hole, cylinder or cone keeps its place in the
+/// world while its offsets and distances stay as written. Composed onto the frame an earlier move
+/// gave them. Every command that takes a feature into another frame calls it: Move Features, a
+/// paste, and a copy of a component a root feature cuts (#34880 review). Pinned by
+/// `a_copied_component_keeps_a_hole_from_the_air_placed_from_the_origin_or_the_axes`.
+pub fn carry_datums(kind: &mut crate::FeatureKind, m: &crate::Mat) {
+    use crate::FeatureKind;
+    if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } = kind {
+        for r in references.iter_mut().filter(|r| r.datum.is_some()) {
+            r.datum_frame = Some(r.datum_frame.map_or(*m, |d| crate::mat_mul(m, &d)));
+            // its point is the origin, which the design does not save, not a pick the map moves
+            r.edge = crate::Position(Vec3::ZERO);
         }
     }
-    let Some(nearest) = near.iter().map(|(d, _)| *d).min_by(f64::total_cmp) else { return Ok(None) };
-    let tied: Vec<&ModelBody> = near.iter().filter(|(d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6)).map(|(_, b)| *b).collect();
-    let has_edges = |b: &ModelBody| {
-        let reach = (b.body.size() * 1e-2).max(1e-3);
-        edges.iter().all(|q| matches!(b.body.nearest_edge(*q, (b.body.size() * 1e-4).max(1e-6)), Ok(Some((_, d))) if d <= reach))
+}
+
+/// The model a hole's position, and so its references and the face it starts on, are found in: for
+/// one placed from the air, whose position is in the frame of its component `component`, the
+/// bodies where that component sees them, as evaluation drills it. Every other feature's position
+/// is in the frame of the body it stands on: the model itself (#34880 review). Pinned by
+/// `a_hole_from_the_air_over_a_moved_component_is_placed_from_its_references` and
+/// `resetting_the_direction_of_a_hole_from_the_air_reads_the_face_where_its_component_shows_it`.
+pub fn reference_state<'a>(doc: &crate::Document, st: &'a ModelState, kind: &crate::FeatureKind, component: u64) -> std::borrow::Cow<'a, ModelState> {
+    match kind {
+        crate::FeatureKind::Hole { position_in_component: true, .. } => {
+            crate::state_in_frame(doc, st, component).unwrap_or(std::borrow::Cow::Borrowed(st))
+        }
+        _ => std::borrow::Cow::Borrowed(st),
+    }
+}
+
+/// A picked reference edge: a point on it, and its stored name when it has one.
+type Pick<'a> = (Vec3, Option<&'a str>);
+
+/// How a body has the edges a feature's references name, worst first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HasEdges {
+    /// One of them is not on it: no edge of that name, or no edge at the point of one without.
+    NotAll,
+    /// All are on it, one of them by its name alone: that edge has moved off its point since.
+    ByName,
+    /// All are on it, each through its point.
+    AtPoints,
+}
+
+/// How `b` has the edges `picks`, each looked up as [`find_edge`] does.
+fn has_edges(b: &ModelBody, picks: &[Pick]) -> HasEdges {
+    let reach = (b.body.size() * 1e-2).max(1e-3);
+    let one = |&(p, name): &Pick| match name.filter(|n| !n.is_empty()).map(|n| crate::naming::locate_edge(b, n, p)) {
+        Some(Ok(hit)) if hit.on_point => HasEdges::AtPoints,
+        Some(Ok(_)) => HasEdges::ByName,
+        Some(Err(_)) => HasEdges::NotAll,
+        None if matches!(b.body.nearest_edge(p, (b.body.size() * 1e-4).max(1e-6)), Ok(Some((_, d))) if d <= reach) => HasEdges::AtPoints,
+        None => HasEdges::NotAll,
     };
-    Ok(tied.iter().find(|b| has_edges(b)).or(tied.first()).copied())
+    picks.iter().map(one).min().unwrap_or(HasEdges::AtPoints)
+}
+
+/// A (non-mesh) body near a feature: its place in the design's list, how far its surface is, and
+/// the body.
+type Near<'a> = (usize, f64, &'a ModelBody);
+
+/// The bodies `keep` accepts, with their exact distances from `p`.
+fn bodies_near<'a>(st: &'a ModelState, p: Vec3, keep: impl Fn(&ModelBody) -> bool) -> Result<Vec<Near<'a>>> {
+    let mut near = Vec::new();
+    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && keep(b)) {
+        if let Some((d, _)) = nearest_exact_face(b, p)? {
+            near.push((i, d, b));
+        }
+    }
+    Ok(near)
+}
+
+/// The body whose surface is nearest, and how it has the edges `picks`; of the bodies equally near
+/// (parts that touch there), the first the edges run along, so a reference edge picked on one part
+/// is not looked for on the part beside it.
+fn nearest_with_edges<'a>(near: &[Near<'a>], picks: &[Pick]) -> Option<(&'a ModelBody, HasEdges)> {
+    let nearest = near.iter().map(|(_, d, _)| *d).min_by(f64::total_cmp)?;
+    let tied = near.iter().filter(|(_, d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6));
+    let mut best: Option<(&ModelBody, HasEdges)> = None;
+    for (_, _, b) in tied {
+        let has = has_edges(b, picks);
+        if best.is_none_or(|(_, was)| has > was) {
+            best = Some((b, has));
+        }
+        if has == HasEdges::AtPoints {
+            break;
+        }
+    }
+    best
+}
+
+/// The body the picked edges `picks` of a feature at `at` are read on, for its place and for the
+/// names it keeps ([`reference_names`]) alike. Of the bodies `scope` names, the ones it cuts, the
+/// nearest at `at`: where two bodies meet there and both have such an edge, the one that is cut
+/// has it (#34880 review), unless another body has one closer to a pick without a name: a thin
+/// sheet on the cut body, whose own edges lie within reach of a pick on the sheet's (bherbruck).
+/// An edge that body has not is looked for on every body, as designs saved
+/// by 0.70.0 have it: a cylinder that stands on one body and cuts another is placed from the edges
+/// of the one it stands on. An edge the cut body has by its name alone, moved off its point, stays
+/// that body's unless another body has it at the point (two placements of one part name their
+/// edges alike).
+///
+/// Pinned by `a_reference_edge_on_a_body_the_feature_leaves_alone_places_it`,
+/// `a_reference_edge_on_a_thin_sheet_is_not_taken_from_the_body_under_it` and
+/// `references_saved_by_0_70_on_a_body_left_alone_open_as_they_were`.
+fn body_of_edges<'a>(st: &'a ModelState, at: Vec3, picks: &[Pick], scope: &[String]) -> Result<Option<&'a ModelBody>> {
+    let mut near = bodies_near(st, at, |b| in_scope(scope, &b.name))?;
+    let cut = nearest_with_edges(&near, picks);
+    // How far a body's edges pass from the picks without a name, at most.
+    let gap = |b: &ModelBody| {
+        let unnamed = picks.iter().filter(|(_, name)| name.is_none_or(str::is_empty));
+        let far = |&(p, _): &Pick| b.body.nearest_edge(p, (b.body.size() * 1e-4).max(1e-6)).ok().flatten().map_or(f64::INFINITY, |(_, d)| d);
+        unnamed.map(far).fold(0.0, f64::max)
+    };
+    let mut closer_than = None;
+    if let Some((b, HasEdges::AtPoints)) = cut {
+        // A pick without a name is found within a reach that can span a thin body: the edge is
+        // the cut body's only where no other body has one closer to the pick.
+        let most = gap(b) - (b.body.size() * 1e-4).max(1e-6);
+        if most <= 0.0 || !st.bodies.iter().any(|o| !o.body.is_mesh() && gap(o) < most) {
+            return Ok(Some(b));
+        }
+        closer_than = Some(most);
+    }
+    let by_name = matches!(cut, Some((_, HasEdges::ByName)));
+    near.extend(bodies_near(st, at, |b| !in_scope(scope, &b.name) && (!by_name || has_edges(b, picks) == HasEdges::AtPoints))?);
+    // in the design's order, which decides between bodies that are alike in all else
+    near.sort_by_key(|(i, _, _)| *i);
+    // Of the bodies nearest at `at`, those with an edge closer to the picks come first: the cut
+    // body has one within reach too, and would be taken again as the first that has any (#34880
+    // review). Pinned by `a_reference_edge_beside_an_axis_is_the_closer_bodys`.
+    if let Some(gap_of_cut) = closer_than {
+        let nearest = near.iter().map(|(_, d, _)| *d).fold(f64::INFINITY, f64::min);
+        let closer: Vec<Near> =
+            near.iter().copied().filter(|(_, d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6) && gap(b) < gap_of_cut).collect();
+        if let Some((b, HasEdges::AtPoints)) = nearest_with_edges(&closer, picks) {
+            return Ok(Some(b));
+        }
+    }
+    let found = match nearest_with_edges(&near, picks) {
+        Some((_, has)) if by_name && has != HasEdges::AtPoints => cut,
+        any => any,
+    };
+    Ok(found.map(|(b, _)| b))
 }
 
 /// Reference edge `k` (its ends, and its canonical index), found by `name` (a name that finds

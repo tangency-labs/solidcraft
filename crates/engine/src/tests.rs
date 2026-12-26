@@ -12933,6 +12933,53 @@ fn hole_references_with_fractions_in_inch_design_build_in_inches() {
     }
 }
 
+/// #33236: a hole and a cylinder's base placed from the design's origin or its axes read a formula
+/// with no unit (`3/8`) in the design's inches, as reference edges do (#34482), when the command
+/// places them and when the design is opened again and rebuilt.
+#[cfg(feature = "solidcore")]
+#[test]
+fn origin_and_axis_references_with_fractions_build_in_the_designs_inches() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]}));
+    let hole = json!({"position": [25.4, 12.7, 12.7], "diameter": "0.125 in", "depth": "0.25 in"});
+    for references in
+        [json!([{"origin": true, "offset": ["3/8", "1/2"]}]), json!([{"axis": "y", "distance": "3/2"}, {"axis": "x", "distance": "1/4"}])]
+    {
+        let mut hole = hole.clone();
+        hole["references"] = references;
+        run(&mut s, "solid.hole", hole);
+    }
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({
+            "base": [25.4, 12.7, 12.7], "axis": [0, 0, 1], "radius": "0.1 in", "height": "0.5 in",
+            "operation": "new", "body_name": "Pin",
+            "references": [{"origin": true, "offset": ["3/4", "3/4"]}]
+        }),
+    );
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (s, when) in [(&s, "placed"), (&reopened, "opened again")] {
+        let axes = |body: &str| -> Vec<[f64; 2]> {
+            let body = s.model.state().body(body).unwrap().body.clone();
+            let mut at = Vec::new();
+            for f in &body.record().faces {
+                if let solidcraft_kernel::api::record::brep::Surface::Cylinder { frame, .. } = &f.surface {
+                    at.push([frame.origin[0], frame.origin[1]]);
+                }
+            }
+            at
+        };
+        let has = |axes: &[[f64; 2]], [x, y]: [f64; 2]| axes.iter().any(|a| (a[0] - x).abs() < 1e-6 && (a[1] - y).abs() < 1e-6);
+        let holes = axes("Body1");
+        assert!(has(&holes, [9.525, 12.7]), "{when}: 3/8 in and 1/2 in from the origin: {holes:?}");
+        assert!(has(&holes, [38.1, 6.35]), "{when}: 3/2 in and 1/4 in from the axes: {holes:?}");
+        let pin = axes("Pin");
+        assert!(has(&pin, [19.05, 19.05]), "{when}: the pin 3/4 in and 3/4 in from the origin: {pin:?}");
+    }
+}
+
 /// #34482: `hole-reference-fraction-0.67.1.sc` was saved by pre-fix 0.67.1 from the inch design
 /// above, when the `"3/8"` and `"1/2"` reference distances were rebuilt as millimetres (hole axis
 /// at (50.3, 0.375)). Opened now, the saved model shows first, `settle_recheck(true)` says Body1

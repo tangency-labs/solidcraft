@@ -68,6 +68,39 @@ fn solid_at(h: &Harness, p: Vec3) -> bool {
     h.app.session.model.state().bodies.iter().any(|b| b.body.classify_point(p).unwrap() == solidcraft_engine::kernel::PointClass::Inside)
 }
 
+/// #34880 review: Edit Feature of a hole placed in an inch design by edge distances written as
+/// fractions (`3/8`, `1/2`), or by a circle's offsets (`-1/2`, `1/4`), puts the dialog's hole
+/// where the feature built it: the fractions read in inches, as the feature reads them. Read
+/// as millimetres, the dialog put the first hole at (50.3, 0.375) and the second at
+/// (37.6, 9.775), and OK unchanged would have sent that place. Then a distance typed as a bare
+/// number moves it in inches, as OK places it.
+#[test]
+fn editing_a_hole_placed_by_fractions_in_an_inch_design_keeps_its_place() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]})).unwrap();
+    let edges = json!([{"edge": [25.4, 0, 12.7], "distance": "3/8"}, {"edge": [50.8, 12.7, 12.7], "distance": "1/2"}]);
+    h.app.run("solid.hole", json!({"position": [25.4, 12.7, 12.7], "diameter": "0.25 in", "depth": "0.25 in", "references": edges})).unwrap();
+    let circle = json!([{"circle": [41.275, 9.525, 12.7], "offset": ["-1/2", "1/4"]}]);
+    h.app.run("solid.hole", json!({"position": [25.4, 12.7, 12.7], "diameter": "0.125 in", "depth": "0.25 in", "references": circle})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    let holes: Vec<_> = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Hole { .. })).map(|f| f.id).collect();
+    assert_eq!(holes.len(), 2);
+    for (id, built) in holes.iter().zip([Vec3::new(38.1, 9.525, 12.7), Vec3::new(25.4, 15.875, 12.7)]) {
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(4);
+        assert!(place(&h).dist(built) < 1e-6, "hole {id:?}: the dialog's hole at {:?}, built at {built:?}", place(&h));
+        if *id == holes[0] {
+            type_into(&mut h, "dialog:Distance 1", "0.5");
+            assert!(place(&h).dist(Vec3::new(38.1, 12.7, 12.7)) < 1e-6, "0.5 typed is 0.5 in from the front edge: {:?}", place(&h));
+        }
+        h.app.dialog = None;
+        h.frames(2);
+    }
+}
+
 #[test]
 fn a_hole_is_placed_by_its_distances_from_two_edges() {
     let mut h = plate();
@@ -592,6 +625,156 @@ fn a_round_edge_puts_the_hole_on_its_centre() {
     }
 }
 
+/// #34880 review: a parameter changed while a hole on the origin is being edited moves the
+/// placement with it. A hole placed `P`, 5 from the origin with `P` = 5 mm is opened for editing,
+/// and `P` is set to 15 mm meanwhile: the placement goes to (15, 5), where the hole's references
+/// put it now. Before the fix the marker stayed at (5, 5) while the references said `P`. (OK
+/// itself is refused after a change of the design during the edit, as on `main`.)
+#[test]
+fn a_parameter_changed_during_an_edit_moves_the_holes_placement() {
+    let mut h = plate();
+    h.app.run("parameters.add", json!({"name": "P", "expression": "5", "unit": "mm"})).unwrap();
+    h.app
+        .run("solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "depth": 4, "references": [{"origin": true, "offset": ["P", 5]}]}))
+        .unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    let p = place(&h);
+    assert!((p.x - 5.0).abs() < 1e-6 && (p.y - 5.0).abs() < 1e-6, "opened at (5, 5): {p:?}");
+    h.app.run("parameters.change", json!({"name": "P", "expression": "15"})).unwrap();
+    h.frames(4);
+    let p = place(&h);
+    assert!((p.x - 15.0).abs() < 1e-6 && (p.y - 5.0).abs() < 1e-6, "the placement follows P: {p:?}");
+}
+
+/// #34880 review: a parameter that moves a kept reference edge while its hole is being edited
+/// moves the point the edit holds for that edge, which OK sends to find it: a hole 5 from the
+/// plate's right edge and 7 from the X axis, the plate grown from 50 to 60 mm long meanwhile,
+/// holds the edge's point at x = 60, on the edge where it is now. Before the fix it kept x = 50,
+/// where the edge was, and an edge nearer that point would have taken the hole.
+#[test]
+fn a_parameter_that_moves_a_kept_edge_moves_its_point() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("parameters.add", json!({"name": "L", "expression": "50", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "L", "width": 40, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.app
+        .run(
+            "solid.hole",
+            json!({"position": [45, 7, 10], "diameter": 2, "depth": 4, "references": [{"edge": [50, 20, 10], "distance": 5}, {"axis": "x", "distance": 7}]}),
+        )
+        .unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    let kept = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Hole { opts, .. }) => opts.refs.kept_points(),
+        _ => panic!("the hole dialog is open"),
+    };
+    assert!((kept(&h)[0].x - 50.0).abs() < 1e-6, "opened on the edge at x = 50: {:?}", kept(&h));
+    h.app.run("parameters.change", json!({"name": "L", "expression": "60"})).unwrap();
+    h.frames(4);
+    assert!((kept(&h)[0].x - 60.0).abs() < 1e-6, "the kept point follows the edge: {:?}", kept(&h));
+}
+
+/// #34880 review: a parameter that moves the face under a hole placed from the origin, while the
+/// hole is being edited, takes the placement marker onto the face where it is now: a hole 5, 5
+/// from the origin on a plate `H` = 10 mm high, `H` set to 15 meanwhile, has its marker at
+/// z = 15 and its origin reference kept. Before the fix the marker stayed at z = 10, inside the
+/// plate, and the next drag started from there.
+#[test]
+fn a_parameter_that_moves_the_face_under_an_origin_hole_moves_its_marker_onto_it() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("parameters.add", json!({"name": "H", "expression": "10", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 50, "width": 40, "height": "H", "corner": [0, 0, 0]})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.app.run("solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "depth": 4, "references": [{"origin": true, "offset": [5, 5]}]})).unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    let p = place(&h);
+    assert!((p.z - 10.0).abs() < 1e-6, "opened on the top at z = 10: {p:?}");
+    h.app.run("parameters.change", json!({"name": "H", "expression": "15"})).unwrap();
+    h.frames(4);
+    let p = place(&h);
+    assert!((p.x - 5.0).abs() < 1e-6 && (p.y - 5.0).abs() < 1e-6 && (p.z - 15.0).abs() < 1e-6, "the marker is on the top at z = 15: {p:?}");
+    let g = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &g.kind else { panic!("a hole") };
+    assert!(references.len() == 1 && references[0].datum.is_some(), "the origin reference is kept: {references:?}");
+}
+
+/// #34880 review: an edge selected before Edit Feature does not replace a hole's saved origin
+/// reference. Edit Feature fills the Reference inputs from the selection, and OK sends a picked
+/// edge in place of the saved references. A hole 5, 5 from the origin, opened with the plate's
+/// front edge selected and OK'd at once, keeps its origin reference and stays at (5, 5); before
+/// the fix the edge filled Reference 1 and replaced the origin.
+#[test]
+fn an_edge_selected_before_an_edit_leaves_the_holes_origin_reference() {
+    let mut h = plate();
+    h.app.run("solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "depth": 4, "references": [{"origin": true, "offset": [5, 5]}]})).unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    let front = crate::dialogs::edge_sel(&h.app.session, Vec3::new(25.0, 0.0, 10.0)).unwrap();
+    h.app.session.selection = vec![front];
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    assert_eq!(picked_edge(&h, "Reference 1"), None, "the selected edge is no pick of the edit");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let g = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &g.kind else { panic!("a hole") };
+    assert!(references.len() == 1 && references[0].datum.is_some(), "the origin reference is kept: {references:?}");
+    assert!(!solid_at(&h, Vec3::new(5.0, 5.0, 8.0)) && solid_at(&h, Vec3::new(25.0, 3.0, 8.0)), "the hole is still at (5, 5)");
+}
+
+/// #34880 review: a saved origin offset of bare numbers is in millimetres, and Edit Feature then
+/// OK unchanged sends it that way after the design is switched to inches. A hole 5, 5 mm from the
+/// origin of the 50 × 40 mm plate stays there; sent bare, the check read 5 in (127 mm), past the
+/// plate, and refused the OK with "the origin reference's offset puts the hole off its face".
+#[test]
+fn a_saved_bare_origin_offset_stays_in_millimetres_in_an_inch_design() {
+    let mut h = plate();
+    h.app.run("solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "depth": 4, "references": [{"origin": true, "offset": [5, 5]}]})).unwrap();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(5.0, 5.0, 8.0)) && solid_at(&h, Vec3::new(25.0, 3.0, 8.0)), "the hole is still at (5, 5) mm");
+}
+
+/// #34880 review: a Cylinder whose base holds parameters, edited on its face and OK'd unchanged,
+/// keeps the base as written, so a later change of the parameter still moves it. The peg at
+/// (bx, by) = (20, 15) on the plate moves to (30, 15) when bx becomes 30 mm; sent as the
+/// evaluated point, the base was frozen at (20, 15).
+#[test]
+fn a_cylinder_whose_base_holds_parameters_keeps_them_when_edited() {
+    let mut h = plate();
+    h.app.run("parameters.add", json!({"name": "bx", "expression": "20 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "by", "expression": "15 mm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": ["bx", "by", 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join"})).unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let g = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Cylinder { base, .. } = &g.kind else { panic!("a cylinder") };
+    assert_eq!(base[0].as_str(), "bx", "the base keeps its parameter: {base:?}");
+    h.app.run("parameters.change", json!({"name": "bx", "expression": "30 mm"})).unwrap();
+    h.settle();
+    assert!(solid_at(&h, Vec3::new(30.0, 15.0, 12.5)) && !solid_at(&h, Vec3::new(20.0, 15.0, 12.5)), "the peg follows bx");
+}
+
 #[test]
 fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
     let mut h = plate();
@@ -627,4 +810,215 @@ fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
     let f = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
     let FeatureKind::Hole { references, .. } = &f.kind else { panic!("a hole") };
     assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.00 mm".into()), "{references:?}");
+}
+
+/// #34880 review: a Cylinder in a component moved 100 mm along +x, its base at that component's
+/// (20, 15, 10), is edited on the face of the part it stands on. A plate of the root design has a
+/// face at the same numbers and was taken instead, for a base of numbers and one of a parameter.
+#[test]
+fn a_cylinder_in_a_moved_component_is_edited_on_its_own_face() {
+    for x in [json!(20), json!("bx")] {
+        let mut h = plate();
+        h.app.run("parameters.add", json!({"name": "bx", "expression": "20 mm"})).unwrap();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 50, "width": 40, "height": 10, "body_name": "Top"})).unwrap();
+        h.app.run("solid.cylinder", json!({"base": [x, 15, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join"})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let occurrence = h.app.session.doc.occurrences[0].id;
+        h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [100, 0, 0]})).unwrap();
+        h.settle();
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(4);
+        let picked: Vec<String> = h.app.dialog.as_ref().unwrap().inputs[0]
+            .items
+            .iter()
+            .filter_map(|i| if let Sel::Face { body, .. } = i { Some(body.clone()) } else { None })
+            .collect();
+        assert!(picked.len() == 1 && picked[0].starts_with("Top"), "the face of the part, not of the root's plate: {picked:?}");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert!(solid_at(&h, Vec3::new(20.0, 15.0, 12.5)), "the cylinder keeps its place on its part");
+    }
+}
+
+/// #34880 review: a Cylinder whose base and axis hold parameters, in a component moved 100 mm
+/// along +x or turned a quarter about X, keeps them through Edit Feature and an OK with nothing
+/// changed: `bx` set to 30 mm then moves it on its part. Its saved base, in the part's frame, was
+/// compared with the place in the world, so OK froze it at 20 mm.
+#[test]
+fn a_cylinder_of_formulas_in_a_moved_component_keeps_them_when_edited() {
+    for place in [json!({"translate": [100, 0, 0]}), json!({"axis": [1, 0, 0], "angle": "90 deg"})] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "bx", "expression": "20 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "tip", "expression": "0 deg"})).unwrap();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 50, "width": 40, "height": 10, "body_name": "Top"})).unwrap();
+        h.app
+            .run(
+                "solid.cylinder",
+                json!({"base": ["bx", 15, 10], "axis": ["sin(tip)", 0, "cos(tip)"], "radius": 2, "height": 5, "operation": "join"}),
+            )
+            .unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let mut moved = place.clone();
+        moved["occurrence"] = json!(h.app.session.doc.occurrences[0].id);
+        h.app.run("occurrence.move", moved).unwrap();
+        h.settle();
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(4);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{place}: OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let g = h.app.session.doc.features.iter().find(|g| g.id == id).unwrap();
+        let FeatureKind::Cylinder { base, axis, .. } = &g.kind else { panic!("a cylinder") };
+        assert_eq!(base[0].as_str(), "bx", "{place}: the base keeps its parameter: {base:?}");
+        assert!(axis[2].as_str().contains("cos(tip)"), "{place}: the axis keeps its parameter: {axis:?}");
+        h.app.run("parameters.change", json!({"name": "bx", "expression": "30 mm"})).unwrap();
+        h.settle();
+        assert!(
+            solid_at(&h, Vec3::new(30.0, 15.0, 12.5)) && !solid_at(&h, Vec3::new(20.0, 15.0, 12.5)),
+            "{place}: the cylinder follows bx on its part"
+        );
+    }
+}
+
+/// #34880 review: a reference edge whose saved name is lost is found by its point where the part
+/// is shown. A cylinder, or a hole, stands 5 mm in from the right edge (x = 50) of a plate whose
+/// component is moved 100 mm along +x. With its edge's name gone, Edit Feature picks the edge at
+/// x = 150 again, as evaluation finds it, and keeps the 5 mm. The saved point was looked up as if
+/// it were in the world, where the plate's left edge (x = 100) is the nearest.
+#[test]
+fn a_reference_edge_without_its_name_is_found_where_its_part_is_shown() {
+    let refs = json!([{"edge": [50, 20, 10], "distance": 5}]);
+    for (command, params) in [
+        ("solid.cylinder", json!({"base": [45, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "references": refs})),
+        ("solid.hole", json!({"position": [45, 20, 10], "diameter": 4, "depth": 4, "references": refs})),
+    ] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 50, "width": 40, "height": 10, "body_name": "Top"})).unwrap();
+        h.app.run(command, params).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let occurrence = h.app.session.doc.occurrences[0].id;
+        h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [100, 0, 0]})).unwrap();
+        let f = std::sync::Arc::make_mut(&mut h.app.session.doc).features.iter_mut().find(|f| f.id == id).unwrap();
+        assert!(f.edge_names.iter().any(|n| !n.is_empty()), "{command}: the edge had a name");
+        f.edge_names.clear();
+        h.settle();
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(4);
+        let edge = picked_edge(&h, "Reference 1");
+        assert!(edge.is_some_and(|p| (p.x - 150.0).abs() < 1e-6), "{command}: the plate's right edge, shown at x = 150: {edge:?}");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let at = |x: f64| solid_at(&h, Vec3::new(x, 20.0, if command == "solid.hole" { 8.0 } else { 12.5 }));
+        assert_eq!(
+            (at(45.0), at(30.0)),
+            if command == "solid.hole" { (false, true) } else { (true, false) },
+            "{command}: still 5 mm in from the right edge"
+        );
+    }
+}
+
+/// #34880 review: a kept edge without its name is looked up where its part is shown on every
+/// change, too. The cylinder stands `gap` = 5 mm in from the right edge (x = 50) of a plate moved
+/// 100 mm along +x, and on the X axis. Opened with the edge's name gone, the marker is at x = 145;
+/// `gap` set to 12 mm meanwhile takes it to 138. The edge's point, in the part's frame once it
+/// was found where it was saved, was looked up in the world, and the marker stayed.
+#[test]
+fn a_kept_edge_without_its_name_follows_a_parameter_on_a_moved_part() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "gap", "expression": "5 mm"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 50, "width": 40, "height": 10, "body_name": "Top"})).unwrap();
+    let refs = json!([{"edge": [50, 20, 10], "distance": "gap"}, {"axis": "x", "distance": 20}]);
+    h.app
+        .run("solid.cylinder", json!({"base": [45, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "references": refs}))
+        .unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let occurrence = h.app.session.doc.occurrences[0].id;
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [100, 0, 0]})).unwrap();
+    let f = std::sync::Arc::make_mut(&mut h.app.session.doc).features.iter_mut().find(|f| f.id == id).unwrap();
+    f.edge_names.clear();
+    h.settle();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(4);
+    let at = |h: &Harness| h.app.dialog.as_ref().and_then(crate::hole_refs::place).unwrap();
+    assert!((at(&h).x - 145.0).abs() < 1e-6, "opened 5 mm in from the edge: {:?}", at(&h));
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "12 mm"})).unwrap();
+    h.frames(4);
+    assert!((at(&h).x - 138.0).abs() < 1e-6 && (at(&h).y - 20.0).abs() < 1e-6, "the marker follows gap: {:?}", at(&h));
+}
+
+/// #34880 review: the Hole dialog measures its references on the bodies the hole cuts, as
+/// evaluation does, not on another body over the same place. Plate B (100 x 60 x 10) and plate A
+/// (100 x 40 x 10, made first) lie in the same place, their front edges and tops in one. A hole
+/// that cuts B alone stands 20 mm from the front edge; 50 mm from it is on B but past A, and the
+/// marker goes there, as OK drills it. Before, the face of A was measured, 50 mm was off it, and
+/// the marker stayed at 20 mm. So for a hole that names B, one given B in Target Bodies while it
+/// is edited, and a new one in B's component, which cuts that component's bodies by default.
+#[test]
+fn a_hole_is_measured_on_the_body_it_cuts_not_on_one_that_overlaps_it() {
+    for case in ["names B", "given B", "new in B's part"] {
+        let new = case == "new in B's part";
+        let mut h = Harness::new();
+        h.app.set_origin_shown(false);
+        let plate =
+            |width: f64, name: &str| json!({"length": 100, "width": width, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": name});
+        h.app.run("solid.box", plate(40.0, "A")).unwrap();
+        if new {
+            h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        }
+        h.app.run("solid.box", plate(60.0, "B")).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+        h.settle();
+        if new {
+            h.step(&json!({"start": "solid.hole"})).unwrap();
+            let at = screen(&mut h, Vec3::new(50.0, 20.0, 10.0));
+            h.step(&json!({"click": at})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:Reference 1"}})).unwrap();
+            let front = screen(&mut h, Vec3::new(30.0, 0.0, 10.0));
+            h.step(&json!({"click": front})).unwrap();
+        } else {
+            let cuts = if case == "names B" { "B" } else { "A" };
+            h.app
+                .run(
+                    "solid.hole",
+                    json!({"position": [50, 20, 10], "diameter": 4, "depth": 4, "participants": [cuts], "references": [{"edge": [50, 0, 10], "distance": 20}]}),
+                )
+                .unwrap();
+            h.settle();
+            let id = h.app.session.doc.features.last().unwrap().id;
+            h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        }
+        h.frames(4);
+        assert!(
+            picked_edge(&h, "Reference 1").is_some_and(|p| p.y.abs() < 1e-6),
+            "{case}: the front edge is Reference 1: {:?}",
+            picked_edge(&h, "Reference 1")
+        );
+        if case == "given B" {
+            let targets = h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == crate::dialogs::targets::TARGETS).unwrap();
+            targets.items = vec![Sel::Body { name: "B".into() }];
+            h.frames(2);
+        }
+        type_into(&mut h, "dialog:Distance 1", "50 mm");
+        h.frames(2);
+        assert!((place(&h).y - 50.0).abs() < 1e-6, "{case}: the marker is 50 mm from the edge, on B: {:?}", place(&h));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{case}: OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let bored = |h: &Harness, name: &str, y: f64| {
+            let st = h.app.session.model.state();
+            let body = &st.bodies.iter().find(|b| b.name.starts_with(name)).unwrap().body;
+            body.classify_point(Vec3::new(place_x(h), y, 8.0)).unwrap() != solidcraft_engine::kernel::PointClass::Inside
+        };
+        assert!(bored(&h, "B", 50.0) && !bored(&h, "B", 20.0) && !bored(&h, "A", 20.0), "{case}: drilled into B at 50 mm alone");
+    }
+}
+
+/// The x of the last hole's place.
+fn place_x(h: &Harness) -> f64 {
+    match &h.app.session.doc.features.last().unwrap().kind {
+        FeatureKind::Hole { position, .. } => position.0.x,
+        other => panic!("the last feature is a hole: {}", other.type_name()),
+    }
 }

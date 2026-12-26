@@ -6190,14 +6190,99 @@ pub struct Hardware {
 /// A Single hole's reference edge (#37): a point on a straight edge of the hole's face, and the
 /// distance of the hole's centre from that edge's line, in the face's plane. With `circle`, the
 /// edge is a circle or an arc instead (#18047): the centre goes on the circle's centre, moved by
-/// the offset, and `distance` is not used.
+/// the offset, and `distance` is not used. With `datum`, the reference is the design's origin or
+/// one of its axes instead of an edge (#33236), and `edge` holds the origin. It is then saved
+/// without `edge` ([`SavedHoleReference`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(try_from = "SavedHoleReference", into = "SavedHoleReference")]
 pub struct HoleReference {
     pub edge: Position,
     #[walk(length = "Reference distance")]
     pub distance: Expr,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circle: Option<CircleOffset>,
+    pub datum: Option<HoleDatum>,
+    /// (#34880 review) Where the design's origin and axes lie for a `datum` reference, in its
+    /// feature's component frame: set when the feature is moved into a component placed
+    /// elsewhere, so the hole keeps its place in the world while its offset or distance stay as
+    /// written (as a box's `turn` keeps a box's). `None`: the component's own origin and axes.
+    pub datum_frame: Option<crate::Mat>,
+    /// (#34880 review) The hole was picked on the negative side of its axis (left of Y, below X).
+    /// Its place tells the side while it is off the axis; at a distance of 0 only this does, and
+    /// a larger distance takes the hole back to the side it was picked on.
+    pub negative_side: bool,
+}
+
+/// A [`HoleReference`] as a design saves it. One to the origin or an axis has no `edge`: a
+/// version from before them (0.70.0) then can't read the feature, says so and keeps it for the
+/// next save, where it would take the origin it found in `edge` for a picked edge, and measure
+/// from any edge that runs through it (#34880 review). Pinned by
+/// `an_older_version_never_reads_a_datum_reference_as_an_edge`.
+#[derive(Serialize, Deserialize)]
+struct SavedHoleReference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edge: Option<Position>,
+    distance: Expr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    circle: Option<CircleOffset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    datum: Option<HoleDatum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    datum_frame: Option<crate::Mat>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    negative_side: bool,
+}
+
+impl From<HoleReference> for SavedHoleReference {
+    fn from(r: HoleReference) -> Self {
+        Self {
+            edge: r.datum.is_none().then_some(r.edge),
+            distance: r.distance,
+            circle: r.circle,
+            datum: r.datum,
+            datum_frame: r.datum_frame,
+            negative_side: r.negative_side,
+        }
+    }
+}
+
+impl TryFrom<SavedHoleReference> for HoleReference {
+    type Error = &'static str;
+
+    fn try_from(r: SavedHoleReference) -> std::result::Result<Self, Self::Error> {
+        let edge = match r.datum {
+            Some(_) => Position(Vec3::ZERO),
+            None => r.edge.ok_or("missing field `edge`")?,
+        };
+        Ok(Self { edge, distance: r.distance, circle: r.circle, datum: r.datum, datum_frame: r.datum_frame, negative_side: r.negative_side })
+    }
+}
+
+/// The design's own datums a hole (or a cylinder's base) can be placed from instead of an edge
+/// (#33236), so a part can be laid out about its origin without an edge to measure from. The hole
+/// or base still stands on a flat face of a body, as with edges; a base in empty space needs
+/// no reference, its own point being measured from the origin.
+/// The origin places the centre on it, as a reference circle does, moved by the reference's
+/// offset (with `circle`). An axis places it at the reference's distance from the axis's line,
+/// as a straight edge does. Both are taken onto the plane of the face the hole goes into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HoleDatum {
+    Origin,
+    X,
+    Y,
+    Z,
+}
+
+impl HoleDatum {
+    /// The axis's direction, `None` for the origin.
+    pub fn axis(self) -> Option<cad_values::Vec3> {
+        match self {
+            HoleDatum::Origin => None,
+            HoleDatum::X => Some(cad_values::Vec3::X),
+            HoleDatum::Y => Some(cad_values::Vec3::Y),
+            HoleDatum::Z => Some(cad_values::Vec3::Z),
+        }
+    }
 }
 
 /// How far a hole's centre (or a cylinder's base centre) sits from the centre of its reference

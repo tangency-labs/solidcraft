@@ -21,14 +21,15 @@ use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::HoleReference;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::hole_reference::{CircleFrame, ReferenceFrame, circle_frame, on_reference_face, reference_frame};
+use solidcraft_engine::doc::hole_reference::{CircleFrame, LineRef, ReferenceFrame, circle_frame_in, on_reference_face, reference_frame_in};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
+use crate::dialogs::targets::TARGETS;
 use crate::dialogs::{Dialog, Kind};
 use crate::place_gizmo::Freedom;
-use crate::selection::{EDGES, FACES, PLANAR_FACES, SelInput, VERTICES};
+use crate::selection::{EDGES, FACES, PLANAR_FACES, SelInput, SelectionExt as _, VERTICES};
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
@@ -61,15 +62,48 @@ pub struct Refs {
     offset_shown: [Option<String>; 2],
     circled: Option<Circled>,
     seen_circle: Option<SeenCircle>,
+    /// The saved references of a feature that names the design's origin or an axis (#33236),
+    /// which the reference inputs cannot show yet: OK sends them as they were while no reference
+    /// is picked, so an edit leaves the placement as it was (#34880 review).
+    kept: Vec<HoleReference>,
+    /// Where `kept` put the hole when they were last read: a move of the placement away from
+    /// it sets their values to the new place (#34880 review).
+    kept_at: Option<Vec3>,
+    /// The design's revision when `kept_at` was found: under a later one (a parameter of an
+    /// offset changed) an unmoved placement goes where `kept` put the hole now (#34880 review).
+    /// `None` after a sync whose references found no place, so the next one tries again, as
+    /// the world may resolve them later without a new revision (#34880 review).
+    kept_revision: Option<u64>,
+    /// The saved edge names of `kept`, as the restore resolved them: a marker measured again
+    /// finds each edge by its name, not by the point saved for it, which a parameter change may
+    /// have moved off the edge (#34880 review).
+    kept_names: Vec<String>,
+    /// Where each kept reference's edge is shown in the world. `kept` holds the point to send,
+    /// which for an edge found nowhere is the saved one, in its component's frame ([`as_saved`]):
+    /// looked up from there, the edge would not be found again (#34880 review).
+    kept_world: Vec<Vec3>,
+    /// What decided the drill when `kept_at` was found ([`drill_input`]): a direction edit with
+    /// the placement and the design unchanged changes the face and frame the references are
+    /// measured on, so the marker is placed again (#34880 review).
+    kept_drill: String,
+}
+
+#[cfg(test)]
+impl Refs {
+    /// The points the kept references hold for their edges, in order (the tests' view of them).
+    pub(crate) fn kept_points(&self) -> Vec<Vec3> {
+        self.kept.iter().map(|r| r.edge.0).collect()
+    }
 }
 
 /// The circle frame found for Reference 1 (none when it is not a circle), and what it was found
-/// for: the design's revision, the place and the edge.
+/// for: the design's revision, the place, the edge and the bodies picked to measure on.
 #[derive(Clone, Debug, PartialEq)]
 struct Circled {
     revision: u64,
     place: Vec3,
     edge: Vec3,
+    targets: (Vec<String>, Vec<u64>),
     frame: Option<CircleFrame>,
 }
 
@@ -84,18 +118,50 @@ struct SeenCircle {
 /// The text that drives the model for reference `k`: the exact measured value while the field
 /// still shows its rounded form, else what the user typed.
 fn model_text(refs: &Refs, k: usize) -> Option<&str> {
+    model_source(refs, k).map(|(t, _)| t)
+}
+
+/// [`model_text`], and whether it is the text saved in the feature (`true`) or typed here.
+fn model_source(refs: &Refs, k: usize) -> Option<(&str, bool)> {
     match (refs.exact.get(k).and_then(Option::as_deref), refs.shown.get(k).and_then(Option::as_deref)) {
-        (Some(exact), Some(shown)) if refs.distance.get(k).is_some_and(|d| d == shown) => Some(exact),
-        _ => refs.distance.get(k).map(String::as_str),
+        (Some(exact), Some(shown)) if refs.distance.get(k).is_some_and(|d| d == shown) => Some((exact, true)),
+        _ => refs.distance.get(k).map(|t| (t.as_str(), false)),
     }
+}
+
+/// Distance `k` as OK places the hole: [`model_source`] read by [`length_now`].
+fn distance_value(s: &Session, refs: &Refs, k: usize) -> Option<f64> {
+    let (text, saved) = model_source(refs, k)?;
+    length_now(s, text, saved)
+}
+
+/// A reference length as OK places the hole (#34880 review): text saved in the feature as the
+/// feature reads it (a bare number alone is millimetres, one in a formula such as `3/8` is in
+/// the design's unit), and text typed here as the command takes it (a bare number in the
+/// design's unit). Read as millimetres, an inch design's `3/8` put the dialog's hole 0.375 mm
+/// from its edge instead of 3/8 in.
+fn length_now(s: &Session, text: &str, saved: bool) -> Option<f64> {
+    let typed;
+    let read = if saved {
+        text
+    } else {
+        typed = s.doc.with_design_unit(text, ValueKind::Length);
+        &typed
+    };
+    s.doc.eval_as_built(read, ValueKind::Length).ok()
 }
 
 /// The text that drives the model for offset `k`: as [`model_text`] for the distances.
 fn offset_text(refs: &Refs, k: usize) -> &str {
+    offset_source(refs, k).0
+}
+
+/// [`offset_text`], and whether it is the text saved in the feature (`true`) or typed here.
+fn offset_source(refs: &Refs, k: usize) -> (&str, bool) {
     let typed = refs.offset.get(k).map_or("", |t| t.trim());
     match (refs.offset_exact.get(k).and_then(Option::as_deref), refs.offset_shown.get(k).and_then(Option::as_deref)) {
-        (Some(exact), Some(shown)) if typed == shown.trim() => exact,
-        _ => typed,
+        (Some(exact), Some(shown)) if typed == shown.trim() => (exact, true),
+        _ => (typed, false),
     }
 }
 
@@ -118,12 +184,13 @@ struct Seen {
 }
 
 /// The face's frame (with the reference inputs its lines are for) and what it was found for: the
-/// design's revision, the place and the edges.
+/// design's revision, the place, the edges and the bodies picked to measure on.
 #[derive(Clone, Debug, PartialEq)]
 struct Framed {
     revision: u64,
     place: Vec3,
     edges: [Option<Vec3>; 2],
+    targets: (Vec<String>, Vec<u64>),
     frame: Option<(ReferenceFrame, Vec<usize>)>,
 }
 
@@ -189,7 +256,7 @@ fn refs_mut(d: &mut Dialog) -> Option<&mut Refs> {
 }
 
 /// The place: the cylinder's base, else the hole's first face pick.
-fn place(d: &Dialog) -> Option<Vec3> {
+pub(crate) fn place(d: &Dialog) -> Option<Vec3> {
     if let Kind::Primitive { at, .. } = &d.kind {
         return at.map(|(p, _)| p);
     }
@@ -219,6 +286,24 @@ fn edges(d: &Dialog) -> [Option<Vec3>; 2] {
     })
 }
 
+/// What is picked in the dialog's Target Bodies: bodies, and features whose bodies are looked up at
+/// each rebuild.
+fn targets(d: &Dialog) -> (Vec<String>, Vec<u64>) {
+    let input = d.inputs.iter().find(|i| i.label == TARGETS);
+    input.map(|i| (i.items.body_names(), crate::dialogs::sel_feature_ids(&i.items))).unwrap_or_default()
+}
+
+/// What decides the drill's direction ([`direction`]) and the bodies the references are measured
+/// on: a primitive's face normal, the dialog's direction input and its Target Bodies, as text, so
+/// an edit of any is seen without finding the face.
+fn drill_input(d: &Dialog) -> String {
+    let normal = match &d.kind {
+        Kind::Primitive { at: Some((_, n)), .. } => format!("{n:?}"),
+        _ => String::new(),
+    };
+    format!("{normal}|{:?}|{:?}", d.extra.get("direction"), targets(d))
+}
+
 /// The way the hole drills at `at`: as it was made (editing), else into the face there. A
 /// cylinder's: into the face it stands on, against its axis.
 fn direction(s: &Session, d: &Dialog, at: Vec3) -> Option<Vec3> {
@@ -228,7 +313,7 @@ fn direction(s: &Session, d: &Dialog, at: Vec3) -> Option<Vec3> {
     d.extra
         .get("direction")
         .and_then(|v| crate::dialogs::axis_now(s, v))
-        .or_else(|| solidcraft_engine::doc::hole_direction_at(&crate::open_meshing::session_world(s), at, &[]))
+        .or_else(|| solidcraft_engine::doc::hole_direction_at(&crate::open_meshing::session_world(s), at, &origin_scope(s, d)))
 }
 
 /// The face's frame at the place for the picked edges (and which reference inputs they are), found
@@ -239,26 +324,31 @@ fn frame(s: &Session, d: &mut Dialog) -> Option<(ReferenceFrame, Vec<usize>)> {
     if edges.iter().all(Option::is_none) {
         return None;
     }
+    let targets = targets(d);
     if let Some(f) = &refs(d)?.frame
         && f.revision == s.revision
         && f.place == at
         && f.edges == edges
+        && f.targets == targets
     {
         return f.frame.clone();
     }
     let found = framed(s, d, at, edges);
     if let Some(refs) = refs_mut(d) {
-        refs.frame = Some(Framed { revision: s.revision, place: at, edges, frame: found.clone() });
+        refs.frame = Some(Framed { revision: s.revision, place: at, edges, targets, frame: found.clone() });
     }
     found
 }
 
-/// The face's frame at `at` for `edges`, found from the model as it is now.
+/// The face's frame at `at` for `edges`, found from the model as it is now, on the bodies
+/// evaluation measures them on ([`origin_scope`]). Pinned by
+/// `a_hole_is_measured_on_the_body_it_cuts_not_on_one_that_overlaps_it`.
 fn framed(s: &Session, d: &Dialog, at: Vec3, edges: [Option<Vec3>; 2]) -> Option<(ReferenceFrame, Vec<usize>)> {
     let picked: Vec<(usize, Vec3)> = edges.iter().enumerate().filter_map(|(k, e)| e.map(|p| (k, p))).collect();
     direction(s, d, at).and_then(|dir| {
-        let pts: Vec<(Vec3, Option<&str>)> = picked.iter().map(|(_, p)| (*p, None)).collect();
-        reference_frame(&crate::open_meshing::session_world(s), at, dir, &pts, true).ok().map(|f| (f, picked.iter().map(|(k, _)| *k).collect()))
+        let lines: Vec<LineRef> = picked.iter().map(|(_, p)| LineRef::Edge(*p, None)).collect();
+        let found = reference_frame_in(&crate::open_meshing::session_world(s), at, dir, &lines, true, &origin_scope(s, d)).ok()?;
+        Some((found, picked.iter().map(|(k, _)| *k).collect()))
     })
 }
 
@@ -271,16 +361,19 @@ pub(crate) fn circle(s: &Session, d: &mut Dialog) -> Option<CircleFrame> {
     }
     let at = place(d)?;
     let edge = edges(d)[0]?;
+    let targets = targets(d);
     if let Some(c) = &refs(d)?.circled
         && c.revision == s.revision
         && c.place == at
         && c.edge == edge
+        && c.targets == targets
     {
         return c.frame.clone();
     }
-    let found = direction(s, d, at).and_then(|dir| circle_frame(&crate::open_meshing::session_world(s), at, dir, (edge, None), true).ok());
+    let found = direction(s, d, at)
+        .and_then(|dir| circle_frame_in(&crate::open_meshing::session_world(s), at, dir, (edge, None), true, &origin_scope(s, d)).ok());
     if let Some(refs) = refs_mut(d) {
-        refs.circled = Some(Circled { revision: s.revision, place: at, edge, frame: found.clone() });
+        refs.circled = Some(Circled { revision: s.revision, place: at, edge, targets, frame: found.clone() });
     }
     found
 }
@@ -301,8 +394,8 @@ fn circled(d: &Dialog) -> bool {
 fn offset_values(s: &Session, refs: &Refs) -> Option<[f64; 2]> {
     let mut out = [0.0; 2];
     for (k, v) in out.iter_mut().enumerate() {
-        let t = offset_text(refs, k);
-        *v = if t.is_empty() { 0.0 } else { s.doc.eval(t, ValueKind::Length).ok()? };
+        let (t, saved) = offset_source(refs, k);
+        *v = if t.is_empty() { 0.0 } else { length_now(s, t, saved)? };
     }
     Some(out)
 }
@@ -359,9 +452,12 @@ pub(crate) fn keep_reachable(s: &Session, d: &mut Dialog) {
     let Some(at) = place(d) else { return };
     let Some(dir) = direction(s, d, at) else { return };
     let world = crate::open_meshing::session_world(s);
+    let scope = origin_scope(s, d);
     for (k, edge) in edges(d).into_iter().enumerate() {
         let Some(p) = edge else { continue };
-        if reference_frame(&world, at, dir, &[(p, None)], true).is_ok() || (k == 0 && circle_frame(&world, at, dir, (p, None), true).is_ok()) {
+        if reference_frame_in(&world, at, dir, &[LineRef::Edge(p, None)], true, &scope).is_ok()
+            || (k == 0 && circle_frame_in(&world, at, dir, (p, None), true, &scope).is_ok())
+        {
             continue;
         }
         if let Some(inp) = REFERENCES.get(k).and_then(|label| d.inputs.iter_mut().find(|i| i.label == *label)) {
@@ -394,7 +490,7 @@ pub(crate) fn freedom(s: &Session, d: &Dialog, i: usize) -> Freedom {
         return Freedom::Plane;
     }
     let edges = edges(d);
-    let Some(f) = refs.frame.as_ref().filter(|f| f.edges == edges) else { return Freedom::Plane };
+    let Some(f) = refs.frame.as_ref().filter(|f| f.edges == edges && f.targets == targets(d)) else { return Freedom::Plane };
     let fresh = if f.revision == s.revision { None } else { Some(place(d).and_then(|at| framed(s, d, at, edges))) };
     match fresh.as_ref().unwrap_or(&f.frame).as_ref().map(|(fr, _)| fr.lines.as_slice()) {
         Some([a]) => Freedom::Line(a.along),
@@ -424,7 +520,7 @@ pub(crate) fn drag_to(s: &Session, d: &mut Dialog, i: usize, near: Vec3) -> Resu
         return Err(Stuck::Not);
     }
     let Some(refs) = refs(d).filter(|_| takes(d)) else { return Err(Stuck::Not) };
-    let values: Option<Vec<f64>> = picked.iter().map(|k| model_text(refs, *k).and_then(|e| s.doc.eval(e, ValueKind::Length).ok())).collect();
+    let values: Option<Vec<f64>> = picked.iter().map(|k| distance_value(s, refs, *k)).collect();
     let Some(to) = values.and_then(|v| f.place(near, &v).ok()) else { return Err(Stuck::Not) };
     if !on_reference_face(&crate::open_meshing::session_world(s), &f, to) {
         return Err(Stuck::OffFace);
@@ -447,6 +543,16 @@ pub(crate) fn drag_to(s: &Session, d: &mut Dialog, i: usize, near: Vec3) -> Resu
 /// typed distance moves the place there (when it stays on the face). Run before the dialog's
 /// commands are made.
 pub(crate) fn sync(s: &Session, d: &mut Dialog, decimals: u8) {
+    // The placement moved away from where the kept references put it (the marker dragged): they
+    // are measured again from the new place, so OK sends what is shown (#34880 review).
+    keep_up(s, d);
+    // A reference picked replaces the saved ones kept for the origin or an axis: clearing that
+    // pick then leaves the references cleared (#34880 review).
+    if edges(d).iter().any(Option::is_some)
+        && let Some(refs) = refs_mut(d)
+    {
+        refs.kept.clear();
+    }
     if !takes(d) {
         return;
     }
@@ -474,8 +580,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog, decimals: u8) {
         match same {
             // Typed: the hole goes to the distances.
             Some(sn) if sn.distance != refs.distance => {
-                let values: Option<Vec<f64>> =
-                    picked.iter().map(|k| model_text(refs, *k).and_then(|e| s.doc.eval(e, ValueKind::Length).ok())).collect();
+                let values: Option<Vec<f64>> = picked.iter().map(|k| distance_value(s, refs, *k)).collect();
                 if let Some(c) =
                     values.and_then(|v| f.place(at, &v).ok()).filter(|c| on_reference_face(&crate::open_meshing::session_world(s), f, *c))
                 {
@@ -566,9 +671,15 @@ pub(crate) fn input_rows(d: &mut Dialog, host: &mut impl crate::dialogs::tool_bo
     enter
 }
 
-/// The `references` OK sends: each picked edge (a point on it) with its distance.
+/// The `references` OK sends: each picked edge (a point on it) with its distance; the saved
+/// references kept for a feature that names the origin or an axis, while none is picked.
 pub(crate) fn params(d: &Dialog) -> Vec<Value> {
     let Some(refs) = refs(d).filter(|_| takes(d)) else { return Vec::new() };
+    // saved references belong to the feature being edited: a new one (after Apply, or a
+    // dialog recalled with the last values) starts without them (#34880 review)
+    if d.editing.is_some() && !refs.kept.is_empty() && edges(d).iter().all(Option::is_none) {
+        return refs.kept.iter().map(reference_param).collect();
+    }
     if circled(d)
         && let Some(p) = edges(d)[0]
     {
@@ -587,22 +698,356 @@ pub(crate) fn params(d: &Dialog) -> Vec<Value> {
         .collect()
 }
 
+/// The saved `references` of a feature at `at` drilled along `dir`, with each edge's point moved
+/// to where its edge is now, found by its name (`names`) as the model finds it: sent back as a
+/// fresh pick, the saved point of an edge that has moved since would find no edge (#34880
+/// review). The origin and axes stay as saved, standing where `frame` ([`datum_world`]) puts them
+/// in the world; an edge not found keeps its point. The face is looked up on the bodies `scope`
+/// names (the feature's participants), as evaluation looks it up (#34880 review).
+pub(crate) fn references_now(
+    s: &Session,
+    at: Vec3,
+    dir: Option<Vec3>,
+    references: &[HoleReference],
+    names: &[String],
+    frame: Option<&solidcraft_engine::doc::Mat>,
+    scope: &[String],
+) -> Vec<HoleReference> {
+    let mut out = references.to_vec();
+    let Some(dir) = dir else { return out };
+    let st = crate::open_meshing::session_world(s);
+    let scope = solidcraft_engine::doc::scope_bodies(&st, scope);
+    let lines = solidcraft_engine::doc::hole_reference::line_refs(references, names, frame);
+    let Ok(frame) = solidcraft_engine::doc::hole_reference::reference_frame_in(&st, at, dir, &lines, false, &scope) else { return out };
+    let Some(mesh) = st.body(&frame.body).map(|b| b.mesh()) else { return out };
+    let mut found = frame.edges.iter();
+    for r in out.iter_mut().filter(|r| r.datum.is_none() && r.circle.is_none()) {
+        if let Some(p) = found.next().and_then(|i| mesh.edges.get(*i)).map(|e| crate::selection::polyline_mid(e)) {
+            r.edge.0 = p;
+        }
+    }
+    out
+}
+
+/// The saved `references` of `f` as the window looks them up: each edge's point taken from the
+/// frame it is saved in, that of the body `on` a hole stands on (a hole from the air's is its
+/// component's) or of a cylinder's or cone's component, into the world. An edge is found by its
+/// name first; one whose name is lost is then the edge nearest its point, as evaluation takes it,
+/// not one nearest the same numbers in the world (#34880 review). Pinned by
+/// `a_reference_edge_without_its_name_is_found_where_its_part_is_shown`.
+pub(crate) fn shown(s: &Session, f: &solidcraft_engine::doc::Feature, on: Option<&str>, references: &[HoleReference]) -> Vec<HoleReference> {
+    let component = match &f.kind {
+        solidcraft_engine::doc::FeatureKind::Hole { position_in_component: false, .. } => {
+            on.and_then(|b| s.model.state().body(b).map(|b| b.component)).unwrap_or(f.component)
+        }
+        _ => f.component,
+    };
+    let mut out = references.to_vec();
+    if component != 0 {
+        let frame = crate::dialogs::feature_frame(s, component);
+        for r in out.iter_mut().filter(|r| r.datum.is_none()) {
+            r.edge.0 = solidcraft_engine::doc::apply_point(&frame, r.edge.0);
+        }
+    }
+    out
+}
+
+/// `found` ([`references_now`] of the [`shown`] references) to send back: a cylinder's or cone's
+/// edge or a circle found nowhere goes at its saved point, which the redefine knows for its own
+/// (`crates/engine/src/frames.rs`); a hole's edge in the world, as a picked one.
+pub(crate) fn as_saved(
+    f: &solidcraft_engine::doc::Feature,
+    mut found: Vec<HoleReference>,
+    shown: &[HoleReference],
+    saved: &[HoleReference],
+) -> Vec<HoleReference> {
+    let hole = matches!(f.kind, solidcraft_engine::doc::FeatureKind::Hole { .. });
+    for ((r, was), saved) in found.iter_mut().zip(shown).zip(saved) {
+        if r.edge == was.edge && (!hole || r.circle.is_some()) {
+            r.edge = saved.edge;
+        }
+    }
+    found
+}
+
+/// The frame a Move into a placed component gave the datum references of `refs`, which the
+/// feature is placed in ([`HoleReference::datum_frame`]).
+fn carried(refs: &[HoleReference]) -> Option<&solidcraft_engine::doc::Mat> {
+    refs.iter().find_map(|r| r.datum_frame.as_ref())
+}
+
+/// Where the origin and axes of a feature's references stand in the world the dialog reads: the
+/// frame a Move into a placed component gave them ([`carried`]), then the place of the feature's
+/// `component` in the world. The saved frame stays in the component's own frame, as evaluation
+/// reads it; `None` for a feature of the design itself never moved so (#34880 review).
+pub(crate) fn datum_world(s: &Session, component: u64, refs: &[HoleReference]) -> Option<solidcraft_engine::doc::Mat> {
+    let local = carried(refs).copied();
+    if component == 0 {
+        return local;
+    }
+    let placed = crate::dialogs::feature_frame(s, component);
+    Some(local.map_or(placed, |m| solidcraft_engine::doc::mat_mul(&placed, &m)))
+}
+
+/// The component of the feature dialog `d` edits; the design's own (0) for a new one.
+pub(crate) fn component_of(s: &Session, d: &Dialog) -> u64 {
+    d.editing.and_then(|(id, _)| s.doc.feature(id)).map_or(0, |f| f.component)
+}
+
+/// The bodies dialog `d` measures its references on (the origin, an axis, the edges and a
+/// reference circle), as evaluation will read them once OK is pressed
+/// ([`solidcraft_engine::doc::hole_reference::reference_scope`]): the Target Bodies picked in it,
+/// else the edited feature's participants (a part scope as its part's bodies), and for a Hole
+/// that names none the bodies it cuts by default; none (every body) for a Cylinder or Cone that
+/// names none (#34880 review).
+fn origin_scope(s: &Session, d: &Dialog) -> Vec<String> {
+    let st = crate::open_meshing::session_world(s);
+    let (mut picked, features) = targets(d);
+    let hole = matches!(d.kind, Kind::Hole { .. });
+    let Some(f) = d.editing.and_then(|(id, _)| s.doc.feature(id)) else {
+        // a new hole that names no body cuts the active component's own (`solid.hole`)
+        if picked.is_empty() && features.is_empty() && hole && !s.cut_takes_every_body(&st) {
+            return st.bodies.iter().filter(|b| !b.envelope && b.component == s.active_component).map(|b| b.name.clone()).collect();
+        }
+        for made in features.iter().flat_map(|id| st.feature_body_names(*id)) {
+            if !picked.iter().any(|n| n == made) {
+                picked.push(made.to_string());
+            }
+        }
+        return picked;
+    };
+    // Target Bodies emptied in the window name none, unless it keeps the saved `*`.
+    let emptied = hole && !d.extra.contains_key("participants") && d.inputs.iter().any(|i| i.label == TARGETS);
+    let features: Vec<_> = features.into_iter().map(solidcraft_engine::doc::FeatureId).collect();
+    if (picked == f.participants && features == f.participant_features) || (picked.is_empty() && features.is_empty() && !emptied) {
+        return solidcraft_engine::doc::hole_reference::reference_scope(&st, f);
+    }
+    let mut f = f.clone();
+    f.participants = picked;
+    f.participant_features = features;
+    solidcraft_engine::doc::hole_reference::reference_scope(&st, &f)
+}
+
+/// Where saved references `refs` that name the origin or an axis put a hole at about `at`,
+/// drilled along `dir`, with their values worked out now; `None` where they place nothing.
+fn datum_place(
+    s: &Session,
+    at: Vec3,
+    dir: Vec3,
+    refs: &[HoleReference],
+    names: &[String],
+    frame: Option<&solidcraft_engine::doc::Mat>,
+    scope: &[String],
+) -> Option<Vec3> {
+    let st = crate::open_meshing::session_world(s);
+    let scope = solidcraft_engine::doc::scope_bodies(&st, scope);
+    // Read as the feature reads it: the parameters, and a bare number in the design's unit
+    // (#34482; #34880 review: an expression such as `1 + 0` too).
+    let length = |e: &solidcraft_engine::doc::Expr| s.doc.eval_as_built(e.as_str(), ValueKind::Length).ok();
+    if let [r] = refs
+        && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
+    {
+        let offset = match &r.circle {
+            Some(o) => [length(&o.x)?, length(&o.y)?],
+            None => [0.0, 0.0],
+        };
+        return solidcraft_engine::doc::hole_reference::origin_frame(&st, at, dir, frame, &scope).ok()?.place(offset).ok();
+    }
+    let distances: Option<Vec<f64>> = refs.iter().map(|r| length(&r.distance)).collect();
+    let lines = solidcraft_engine::doc::hole_reference::line_refs(refs, names, frame);
+    solidcraft_engine::doc::hole_reference::reference_frame_in(&st, at, dir, &lines, false, &scope).ok()?.place(at, &distances?).ok()
+}
+
+/// Whether two placements are the same point, within rounding.
+pub(crate) fn same_place(a: Vec3, b: Vec3) -> bool {
+    a.is_finite() && b.is_finite() && !cad_geom::constraint::values::distinct_points(a, b, 1e-9)
+}
+
+/// The names saved with the kept references, one per reference (empty where none is known).
+fn kept_names(refs: &Refs, n: usize) -> Vec<String> {
+    if refs.kept_names.len() == n { refs.kept_names.clone() } else { vec![String::new(); n] }
+}
+
+/// The kept references measured again from the placement, when it moved away from where they put
+/// the hole: the origin's offset, or each axis's and edge's distance, as numbers. Unmoved, they
+/// keep their expressions, and once the design changed (a parameter they name) the placement
+/// goes where they put the hole now, which is where OK puts it (#34880 review).
+fn keep_up(s: &Session, d: &mut Dialog) {
+    let Some(p) = place(d) else { return };
+    let drill = drill_input(d);
+    let Some(refs) = refs(d) else { return };
+    if d.editing.is_none() || refs.kept.is_empty() {
+        return;
+    }
+    let unmoved = refs.kept_at.is_some_and(|q| same_place(q, p));
+    if unmoved && refs.kept_revision == Some(s.revision) && refs.kept_drill == drill {
+        return;
+    }
+    let Some(dir) = direction(s, d, p) else { return };
+    // each edge's point taken where its edge is now, found by its name, as the restore takes it: the
+    // saved point of an edge a parameter moved would name another edge when sent (#34880 review)
+    let names = kept_names(refs, refs.kept.len());
+    let frame = datum_world(s, component_of(s, d), &refs.kept);
+    let scope = origin_scope(s, d);
+    let (sent, world) = (refs.kept.clone(), refs.kept_world.clone());
+    let mut looked_up = sent.clone();
+    for (r, at) in looked_up.iter_mut().zip(&world) {
+        r.edge.0 = *at;
+    }
+    let kept = references_now(s, p, Some(dir), &looked_up, &names, frame.as_ref(), &scope);
+    let shown = p;
+    // What OK sends of `found`: an edge still where it was is sent as before. Pinned by
+    // `a_kept_edge_without_its_name_follows_a_parameter_on_a_moved_part`.
+    let keep = |refs: &mut Refs, mut found: Vec<HoleReference>| {
+        refs.kept_world = found.iter().map(|r| r.edge.0).collect();
+        for ((r, was), sent) in found.iter_mut().zip(&world).zip(&sent) {
+            if r.edge.0 == *was {
+                r.edge = sent.edge;
+            }
+        }
+        refs.kept = found;
+    };
+    if unmoved {
+        // the marker taken onto the face where it is now, as opening the editor takes it
+        // (`hole_start`): a parameter that moved the face would leave it at the old height,
+        // inside or above the part (#34880 review)
+        let p = match d.editing.and_then(|(id, _)| s.doc.features.iter().find(|f| f.id == id)) {
+            Some(f) if matches!(f.kind, solidcraft_engine::doc::FeatureKind::Hole { .. }) => {
+                solidcraft_engine::doc::hole_start(&crate::open_meshing::session_world(s), f, p, dir)
+            }
+            _ => p,
+        };
+        let now = datum_place(s, p, dir, &kept, &names, frame.as_ref(), &scope);
+        if let Some(q) = now {
+            set_place(d, q);
+        }
+        if let Some(refs) = refs_mut(d) {
+            keep(refs, kept);
+            // the point the marker shows: unplaced, it stays where it was, and the next sync
+            // tries the placement again rather than measuring a new offset from it (#34880 review)
+            refs.kept_at = now.or(Some(shown));
+            refs.kept_revision = now.map(|_| s.revision);
+            refs.kept_drill = drill;
+        }
+        return;
+    }
+    let st = crate::open_meshing::session_world(s);
+    let scope = solidcraft_engine::doc::scope_bodies(&st, &scope);
+    let mut kept = kept;
+    if let [r] = kept.as_mut_slice()
+        && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
+    {
+        let Ok(origin) = solidcraft_engine::doc::hole_reference::origin_frame(&st, p, dir, frame.as_ref(), &scope) else { return };
+        let [x, y] = origin.offset_of(p);
+        // measured in mm: written with its unit, so a design in inches reads it as measured
+        let (x, y) = (crate::length_input::model(&s.doc, x), crate::length_input::model(&s.doc, y));
+        r.circle = Some(solidcraft_engine::doc::CircleOffset { x: x.into(), y: y.into() });
+    } else {
+        let lines = solidcraft_engine::doc::hole_reference::line_refs(&kept, &names, frame.as_ref());
+        let Ok(found) = solidcraft_engine::doc::hole_reference::reference_frame_in(&st, p, dir, &lines, false, &scope) else { return };
+        let ds = found.distances(p);
+        for (r, d) in kept.iter_mut().zip(ds) {
+            r.distance = crate::length_input::model(&s.doc, d).into();
+        }
+    }
+    if let Some(refs) = refs_mut(d) {
+        keep(refs, kept);
+        refs.kept_at = Some(p);
+        refs.kept_revision = Some(s.revision);
+        refs.kept_drill = drill;
+    }
+}
+
+/// A saved reference as `solid.hole` (or `solid.cylinder`) takes it: the origin with its offset,
+/// an axis with its distance, a circle with its offset, else an edge (a point on it) with its
+/// distance.
+///
+/// A saved bare number is a length in millimetres, as the feature reads it; it is written with
+/// `mm`, so a design in other units does not read it in its own unit when the command checks it
+/// (#34880 review). An expression is sent as saved.
+pub(crate) fn reference_param(r: &HoleReference) -> Value {
+    let mm = |e: &str| {
+        if solidcraft_engine::doc::expr::is_bare_number(e) { format!("{} mm", e.trim()) } else { e.to_string() }
+    };
+    let offset = |o: &solidcraft_engine::doc::CircleOffset| json!([mm(o.x.as_ref()), mm(o.y.as_ref())]);
+    let p = r.edge.0;
+    match (r.datum, &r.circle) {
+        (Some(solidcraft_engine::doc::HoleDatum::Origin), Some(o)) => json!({"origin": true, "offset": offset(o)}),
+        (Some(solidcraft_engine::doc::HoleDatum::Origin), None) => json!({"origin": true}),
+        (Some(datum), _) => {
+            let axis = match datum {
+                solidcraft_engine::doc::HoleDatum::X => "x",
+                solidcraft_engine::doc::HoleDatum::Y => "y",
+                _ => "z",
+            };
+            json!({"axis": axis, "distance": mm(r.distance.as_ref())})
+        }
+        (None, Some(o)) => json!({"circle": [p.x, p.y, p.z], "offset": offset(o)}),
+        (None, None) => json!({"edge": [p.x, p.y, p.z], "distance": mm(r.distance.as_ref())}),
+    }
+}
+
 /// Editing a hole (or a cylinder) with reference edges: the edges picked again where they are
 /// now, their distances, and the place where those distances put it now.
-pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference], names: &[String], decimals: u8) {
+///
+/// `f` is the edited feature: the dialog's `editing` and its Target Bodies are set only after
+/// the restore, so its component and the bodies it measures on are read from `f`.
+pub(crate) fn restore(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::Feature, references: &[HoleReference], decimals: u8) {
     if references.is_empty() {
+        return;
+    }
+    let names = f.edge_names.as_slice();
+    let st = crate::open_meshing::session_world(s);
+    let scope = solidcraft_engine::doc::hole_reference::reference_scope(&st, f);
+    let on = match d.inputs.first().and_then(|i| i.items.first()) {
+        Some(Sel::Face { body, .. }) => Some(body.as_str()),
+        _ => None,
+    };
+    let shown = shown(s, f, on, references);
+    if references.iter().any(|r| r.datum.is_some()) {
+        // an edge selected before the edit fills the reference inputs, and a picked edge would
+        // be sent in place of the saved references: it is no pick of this edit (#34880 review)
+        for label in REFERENCES {
+            if let Some(inp) = d.inputs.iter_mut().find(|i| i.label == label) {
+                inp.items.clear();
+            }
+        }
+        let at = place(d);
+        let dir = at.and_then(|at| direction(s, d, at));
+        let frame = datum_world(s, f.component, references);
+        let found = match (at, dir) {
+            (Some(at), dir) => references_now(s, at, dir, &shown, names, frame.as_ref(), &scope),
+            (None, _) => shown.clone(),
+        };
+        // the marker goes where the references put the hole now (an offset's expression may
+        // have changed since it was saved), as an edge's restore does (#34880 review)
+        let now = at.zip(dir).and_then(|(at, dir)| datum_place(s, at, dir, &found, names, frame.as_ref(), &scope));
+        if let Some(p) = now {
+            set_place(d, p);
+        }
+        let world = found.iter().map(|r| r.edge.0).collect();
+        let kept = as_saved(f, found, &shown, references);
+        let drill = drill_input(d);
+        if let Some(refs) = refs_mut(d) {
+            refs.kept = kept;
+            refs.kept_world = world;
+            refs.kept_at = now.or(at);
+            refs.kept_revision = now.map(|_| s.revision);
+            refs.kept_drill = drill;
+            refs.kept_names = names.to_vec();
+        }
         return;
     }
     let Some(at) = place(d) else { return };
     if let [r] = references
         && let Some(o) = &r.circle
     {
-        restore_circle(s, d, r.edge.0, o, names.first().map(String::as_str), decimals);
+        let edge = shown.first().map_or(r.edge.0, |r| r.edge.0);
+        restore_circle(s, d, (edge, r.edge.0), o, names.first().map(String::as_str), &scope, decimals);
         return;
     }
-    let st = crate::open_meshing::session_world(s);
-    let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(k, r)| (r.edge.0, names.get(k).map(String::as_str))).collect();
-    let found = direction(s, d, at).and_then(|dir| reference_frame(&st, at, dir, &edges, false).ok());
+    let lines = solidcraft_engine::doc::hole_reference::line_refs(&shown, names, None);
+    let found = direction(s, d, at).and_then(|dir| reference_frame_in(&st, at, dir, &lines, false, &scope).ok());
     let mesh = found.as_ref().and_then(|f| st.body(&f.body)).map(|b| b.mesh());
     for (k, r) in references.iter().enumerate().take(REFERENCES.len()) {
         // Where the edge is now, else where it was picked.
@@ -611,7 +1056,11 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference],
             let point = crate::selection::polyline_mid(m.edges.get(index)?);
             Some(Sel::Edge { body: f.body.clone(), index, point })
         });
-        let sel = sel.or_else(|| nearest_edge(s, at, r.edge.0));
+        let sel = sel.or_else(|| {
+            let edge = shown.get(k)?.edge.0;
+            let hole = matches!(f.kind, solidcraft_engine::doc::FeatureKind::Hole { .. });
+            nearest_edge(s, at, edge, if hole { edge } else { r.edge.0 })
+        });
         if let (Some(label), Some(sel)) = (REFERENCES.get(k), sel)
             && let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == *label)
         {
@@ -644,7 +1093,7 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference],
     if let Some(f) = &found
         && let Some(refs) = refs(d)
     {
-        let values: Option<Vec<f64>> = (0..f.lines.len()).map(|k| model_text(refs, k).and_then(|e| s.doc.eval(e, ValueKind::Length).ok())).collect();
+        let values: Option<Vec<f64>> = (0..f.lines.len()).map(|k| distance_value(s, refs, k)).collect();
         if let Some(c) = values.and_then(|v| f.place(at, &v).ok()).filter(|c| on_reference_face(&st, f, *c)) {
             to = c;
         }
@@ -657,17 +1106,27 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference],
 }
 
 /// Editing a hole (or a cylinder) on a reference circle (#18047): the circle picked again where it
-/// is now, its offsets, and the place where they put it now.
-fn restore_circle(s: &Session, d: &mut Dialog, edge: Vec3, offset: &solidcraft_engine::doc::CircleOffset, name: Option<&str>, decimals: u8) {
+/// is now, its offsets, and the place where they put it now. `edge` is its point where the window
+/// shows it ([`shown`]), then as saved.
+fn restore_circle(
+    s: &Session,
+    d: &mut Dialog,
+    (edge, saved): (Vec3, Vec3),
+    offset: &solidcraft_engine::doc::CircleOffset,
+    name: Option<&str>,
+    scope: &[String],
+    decimals: u8,
+) {
     let Some(at) = place(d) else { return };
     let st = crate::open_meshing::session_world(s);
-    let found = direction(s, d, at).and_then(|dir| circle_frame(&st, at, dir, (edge, name), false).ok());
+    let found = direction(s, d, at).and_then(|dir| circle_frame_in(&st, at, dir, (edge, name), false, scope).ok());
     let sel = found.as_ref().and_then(|c| {
         let m = st.body(&c.body)?.mesh();
-        let point = crate::selection::polyline_mid(m.edges.get(c.edge)?);
-        Some(Sel::Edge { body: c.body.clone(), index: c.edge, point })
+        let index = c.edge?;
+        let point = crate::selection::polyline_mid(m.edges.get(index)?);
+        Some(Sel::Edge { body: c.body.clone(), index, point })
     });
-    let sel = sel.or_else(|| nearest_edge(s, at, edge));
+    let sel = sel.or_else(|| nearest_edge(s, at, edge, saved));
     let picked = match &sel {
         Some(Sel::Edge { point, .. }) => Some(*point),
         _ => None,
@@ -699,15 +1158,15 @@ fn restore_circle(s: &Session, d: &mut Dialog, edge: Vec3, offset: &solidcraft_e
     set_place(d, to);
 }
 
-/// The edge of the body under `at` nearest `p`, picked at `p` (a reference edge that is not
-/// found as it was made: OK then reports why).
-fn nearest_edge(s: &Session, at: Vec3, p: Vec3) -> Option<Sel> {
+/// The edge of the body under `at` nearest `p`, picked at `kept`, the point the design keeps (a
+/// reference edge that is not found as it was made: OK then reports why).
+fn nearest_edge(s: &Session, at: Vec3, p: Vec3, kept: Vec3) -> Option<Sel> {
     let Some(Sel::Face { body, .. }) = crate::dialogs::face_sel(s, at) else { return None };
     let st = crate::open_meshing::session_world(s);
     let m = st.body(&body)?.mesh();
     let to = |e: &Vec<Vec3>| e.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
     let index = m.edges.iter().enumerate().map(|(i, e)| (to(e), i)).filter(|(d, _)| d.is_finite()).min_by(|a, b| a.0.total_cmp(&b.0))?.1;
-    Some(Sel::Edge { body, index, point: p })
+    Some(Sel::Edge { body, index, point: kept })
 }
 
 /// The reference distances on the canvas: a dimension from each edge to the hole's centre, and a
