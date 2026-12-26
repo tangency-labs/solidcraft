@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Embedded in solidcraft.exe by build.rs.
+
+  heapType: the process heap, which every Rust allocation uses, is Windows' segment heap. The older
+  default heap keeps its free blocks over 32 KiB in one sorted list and walks it, holding the lock
+  of the whole heap, for every allocation and free of that size. In a long session with large
+  designs the list grows to tens of thousands of blocks and each call takes milliseconds, so the
+  window and every rebuild take turns on one core. Windows before 10 version 2004 ignores the setting.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>
