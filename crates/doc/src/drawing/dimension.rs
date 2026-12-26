@@ -2060,7 +2060,7 @@ impl Document {
                 let other = other.ok_or_else(|| {
                     DocError::Invalid(format!("edge {edge} isn't a round end of a slot: two equal arcs joined by two straight edges on one face"))
                 })?;
-                (body, vec![edge, other])
+                (body, vec![(edge, pick.point()), (other, None)])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
             CornerPick::Extreme { .. } => return Err(DocError::Invalid(EXTREME_NEEDS_DIRECTION.into())),
