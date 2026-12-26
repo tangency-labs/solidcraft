@@ -3150,6 +3150,49 @@ fn a_cut_that_lands_on_a_6_mm_wall_keeps_that_wall() {
     assert!((max_z - 6.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
 }
 
+/// #40909: a box that joins two older cuts along a bend, each of its walls in one plane with
+/// theirs, took the plate and the flange between them and left the bend standing. The three
+/// leave what one box over their whole length does, whichever of the two is cut first: the sheet
+/// less that length of the quarter ring and of the plate and the flange beside it.
+/// `sheet-cut-joining-two-cuts-0.72.0.sc` is the first of them saved by the 0.72.0 release with
+/// that bend standing: it opens as saved, says that it came out differently, and Undo shows it cut.
+#[test]
+fn a_box_joining_two_cuts_along_a_bend_takes_the_bend_between_them() {
+    // Thickness, K, inside radius, the boxes' far side and top, and the three boxes along x.
+    let parts = [
+        (3.0, 0.44, 5.0, [22.702, 12.719], [[27.471, 46.831], [54.159, 65.605], [42.689, 55.659]]),
+        (2.0, 0.44, 3.0, [22.0, 14.0], [[20.0, 40.0], [47.0, 60.0], [36.0, 49.0]]),
+        (2.0, 0.44, 4.0, [22.0, 14.0], [[30.0, 50.0], [58.0, 70.0], [45.0, 60.0]]),
+    ];
+    for (t, k, r, [far, top], boxes) in parts {
+        let c = t + r;
+        let ring = PI / 4.0 * (c * c - r * r);
+        let whole = 100.0 * ((60.0 - c) * t + (30.0 - c) * t + ring);
+        let taken = (boxes[1][1] - boxes[0][0]) * ((far - c) * t + (top - c) * t + ring);
+        for order in [[0, 1, 2], [1, 0, 2]] {
+            let mut s = bend_of(t, k, r);
+            for [x0, x1] in order.map(|i| boxes[i]) {
+                let size = json!({"corner": [x0, -5, -10], "length": x1 - x0, "width": far + 5.0, "height": top + 10.0, "operation": "cut"});
+                run(&mut s, "solid.box", size);
+            }
+            let (left, want) = (exact_volume(&s), whole - taken);
+            assert!((left - want).abs() < 1e-3, "{t} {r} {order:?}: {left} vs {want}");
+            assert!(s.model.state().bodies[0].body.validity().is_empty(), "{t} {r} {order:?}");
+        }
+    }
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-joining-two-cuts-0.72.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 22097.6475;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 21873.187).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
+}
+
 /// A slanted hole through the bend of [`bent_wall`]. SolidCraft 0.69.0 and main both build it and
 /// measure 17287.6487 mm³. A region step that cannot work the shadow out keeps the shadow, so
 /// this cut still builds.

@@ -2701,7 +2701,9 @@ fn onto_panels(
     let mut through_laps: BTreeSet<usize> = BTreeSet::new();
     // Unfolded, the flat's pieces: what of a panel's chart lies on another's material there.
     let mut laid: Vec<(Piece, Region2)> = Vec::new();
-    if let Some(walls) = walls.filter(|w| !w.is_empty()) {
+    // A cut with no wall of its own is read too: each of its walls lies in one plane with an older
+    // cut's, and the bend between two such cuts goes with it (#40909).
+    if let Some(walls) = walls {
         let fold =
             if sk.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places).map_err(|e| e.to_string())?) };
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut FlatWork::new()).map_err(|e| e.to_string())?.geometry;
