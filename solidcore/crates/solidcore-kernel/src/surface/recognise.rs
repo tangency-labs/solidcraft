@@ -33,6 +33,7 @@
 //! |----------------------|----------|
 //! | [`analytic_of`]      | (none)   |
 //! | [`analytic_of_form`] | (none)   |
+//! | [`revolved_arc_of`]  | (none)   |
 //! | [`Recognised`]       | (none)   |
 //! | [`torus_of`]         | (none)   |
 //! | [`RecognisedTorus`]  | (none)   |
@@ -193,6 +194,40 @@ pub fn analytic_of_form(k: &Kernel, form: &BSplineSurface, tol: f64) -> Result<O
     Ok(None)
 }
 
+/// The circle arc revolved about an axis that the NURBS form of `s` is, every sample of a dense grid
+/// within `tol` (at least [`SCREEN_REL`] of its size), as the torus its tube is. `major` is signed: negative
+/// where the arc's centre is past the axis, as a barrel's is, whose wall is the inner part of a
+/// torus that runs through itself. [`analytic_of`] names no such torus, and only its caller knows
+/// that `major` may be negative here. `None` for any other surface, a sphere included (its axis
+/// can't be read off it).
+///
+/// # Errors
+///
+/// Those of making the form and of evaluating it.
+pub fn revolved_arc_of(k: &Kernel, s: &Surface, tol: f64) -> Result<Option<Implicit>> {
+    if let Some(a @ Implicit::Torus { .. }) = AnalyticSupport::of(s).map(|a| a.implicit()) {
+        return Ok(Some(a));
+    }
+    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+        return Ok(None);
+    };
+    let Some(samples) = Samples::of(k, &form)? else {
+        return Ok(None);
+    };
+    let tol = tol.max(SCREEN_REL * samples.size);
+    let fits = |a: &Implicit| samples.sane(a) && samples.holds(a, tol);
+    if samples.sphere()?.is_some_and(|a| fits(&a)) {
+        return Ok(None);
+    }
+    let Some((origin, axis)) = samples.axis()? else {
+        return Ok(None);
+    };
+    let Some(arc) = samples.revolved_circle(origin, axis)?.filter(fits) else {
+        return Ok(None);
+    };
+    Ok(within(&form, &arc, tol)?.then_some(arc))
+}
+
 /// A torus a surface is ([`torus_of`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecognisedTorus {
@@ -227,7 +262,7 @@ pub struct RecognisedTorus {
 ///
 /// Where the proof fails, the torus fitted to the form's samples: the first kind of
 /// [`analytic_of_form`]'s fit that holds them, where it is a torus, and else the torus whose
-/// meridian circle has its centre across the axis ([`Samples::meridian_torus`], a lemon), taken
+/// meridian circle has its centre across the axis ([`Samples::revolved_circle`], a lemon), taken
 /// where every sample and every point of [`within`]'s grid lies within the model's zone
 /// tolerance of it (the session's `SM_ZONE_TOL_3D`, 1e-5 mm by default, within which two
 /// surfaces are one to a boolean): `exact` false. This is [`analytic_of_form`]'s second step,
@@ -268,7 +303,7 @@ pub fn torus_of(k: &Kernel, s: &Surface, domain: &Extent2d) -> Result<Option<Rec
             let Some((origin, axis)) = samples.axis()? else {
                 return Ok(None);
             };
-            match samples.meridian_torus(origin, axis, &samples.meridian(origin, axis))? {
+            match samples.revolved_circle(origin, axis)? {
                 Some(lemon @ Implicit::Torus { major, .. })
                     if major < 0.0 && samples.sane(&lemon) && samples.holds(&lemon, zone) =>
                 {
@@ -547,7 +582,7 @@ impl Samples {
                 major,
                 minor,
                 ..
-            } => near(*centre) && *major <= d && *minor <= d,
+            } => near(*centre) && major.abs() <= d && *minor <= d,
         }
     }
 
@@ -642,7 +677,15 @@ impl Samples {
     /// The cylinder, cone and torus about the axis through `origin` along the unit `axis`
     /// that fit the samples' meridian points `(h, rho)` best, in that order.
     fn revolved(&self, origin: Vec3, axis: Vec3) -> Result<Vec<Implicit>> {
-        let meridian = self.meridian(origin, axis);
+        let meridian: Vec<(f64, f64)> = self
+            .points
+            .iter()
+            .map(|p| {
+                let d = *p - origin;
+                let h = d.dot(axis);
+                (h, (d - axis * h).length())
+            })
+            .collect();
         let mut out = Vec::new();
         // a cylinder: rho constant
         let radius = mean(meridian.iter().map(|m| m.1));
@@ -677,49 +720,27 @@ impl Samples {
                 tan_angle: at(&x, 1),
             });
         }
-        // a torus of a ring radius above 0
-        if let Some(torus @ Implicit::Torus { major, .. }) =
-            self.meridian_torus(origin, axis, &meridian)?
-        {
-            if major > 0.0 {
+        // a torus, its tube's centre on the meridian's own side of the axis
+        if let Some(torus) = self.revolved_circle(origin, axis)? {
+            if matches!(torus, Implicit::Torus { major, .. } if major > 0.0) {
                 out.push(torus);
             }
         }
         Ok(out)
     }
 
-    /// The samples' meridian points `(h, rho)` about the axis through `origin` along the unit
-    /// `axis`: each one's height along the axis and its distance from it.
-    fn meridian(&self, origin: Vec3, axis: Vec3) -> Vec<(f64, f64)> {
-        self.points
-            .iter()
-            .map(|p| {
-                let d = *p - origin;
-                let h = d.dot(axis);
-                (h, (d - axis * h).length())
-            })
-            .collect()
-    }
-
-    /// The torus about the axis through `origin` along the unit `axis` whose meridian circle
-    /// fits the samples' meridian points `meridian` best (least squares, heights and radii
-    /// scaled by the size). Its ring radius is that circle's centre's distance from the axis,
-    /// below 0 where the centre lies across the axis (a lemon), so its distance
-    /// ([`Implicit::distance`]) is from the part of the torus the samples are on. `None` where
-    /// the equations are singular or the tube's radius is not a number above 0.
-    fn meridian_torus(
-        &self,
-        origin: Vec3,
-        axis: Vec3,
-        meridian: &[(f64, f64)],
-    ) -> Result<Option<Implicit>> {
+    /// The circle that fits the samples' meridian points about the axis through `origin` along the
+    /// unit `axis` best, as a torus: `major` negative where its centre is past the axis.
+    fn revolved_circle(&self, origin: Vec3, axis: Vec3) -> Result<Option<Implicit>> {
         let s = 1.0 / self.size;
         // the meridian circle (h - h0)^2 + (rho - R)^2 = r^2, linear as
         // h^2 + rho^2 = 2 h0 h + 2 R rho + c
         let mut m = [0.0_f64; 9];
         let mut rhs = [0.0_f64; 3];
-        for &(h, rho) in meridian {
-            let (h, rho) = (h * s, rho * s);
+        for p in &self.points {
+            let d = *p - origin;
+            let h = d.dot(axis);
+            let (h, rho) = (h * s, (d - axis * h).length() * s);
             let row = [2.0 * h, 2.0 * rho, 1.0];
             for r in 0..3 {
                 for c in 0..3 {
@@ -737,14 +758,12 @@ impl Samples {
         };
         let (h0, major, c) = (at(&x, 0), at(&x, 1), at(&x, 2));
         let minor = (c + h0 * h0 + major * major).sqrt();
-        Ok(
-            (major.is_finite() && minor.is_finite() && minor > 0.0).then(|| Implicit::Torus {
-                centre: origin + axis * (h0 * self.size),
-                axis,
-                major: major * self.size,
-                minor: minor * self.size,
-            }),
-        )
+        Ok((minor.is_finite() && minor > 0.0).then(|| Implicit::Torus {
+            centre: origin + axis * (h0 * self.size),
+            axis,
+            major: major * self.size,
+            minor: minor * self.size,
+        }))
     }
 }
 
