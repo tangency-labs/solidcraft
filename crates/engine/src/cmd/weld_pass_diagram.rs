@@ -2,8 +2,8 @@
 //! passes numbered in the order they are welded, for a weld procedure's joint sketch.
 //!
 //! The section, the passes and the parts beside them are the weld's own
-//! (`solidcraft_doc::weld_build::section`): the passes drawn are those its beads are shown as. Here
-//! they are laid on paper as a scene (`solidcraft_geom::paper`): the parts grey and hatched, the
+//! (`solidcraft_doc::weld_build::section`): the passes drawn are its saved layout's, else those it lays
+//! by itself. Here they are laid on paper as a scene (`solidcraft_geom::paper`): the parts grey and hatched, the
 //! passes in the weld's colour, layers next to each other light and dark in turn, and the numbers
 //! black. Both tints are light, so lines and numbers still read on a black and white copy.
 use super::CommandSpec;
@@ -30,7 +30,6 @@ const CONTRACT: TypedContract<WeldPassDiagramParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Weld Pass Diagram", crate::checked!("weld.pass_diagram", diagram))
     .icon("weld")
     .noundo()
-    .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<WeldPassDiagram>)
     .params(concat!(
@@ -291,6 +290,11 @@ fn diagram(s: &mut Session, p: &Value) -> Result<Value> {
     };
     match request.path {
         Some(path) => {
+            // cancelled before the file is replaced: the one there stays (once it is written, the
+            // reply says so whatever is cancelled after: `execute_spec_inner`)
+            if solidcraft_doc::progress::cancelled() {
+                return Err(EngineError::Cancelled(CMD.into()));
+            }
             solidcraft_io::vfs::check(&path).map_err(|e| EngineError::Other(e.to_string()))?;
             solidcraft_io::write_atomic(std::path::Path::new(&path), &svg, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
             reply.path = Some(path);

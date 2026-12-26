@@ -27,6 +27,9 @@ pub(super) struct GrooveRead {
     frame: Plane,
     /// Each plate: its index in the parts, and its face on the side welded.
     plates: [(usize, usize); 2],
+    /// Whether the weld has a root bead of its own behind a T's stem (melt-through, a backing run), beside
+    /// the groove's bead.
+    pub(super) back_run: bool,
 }
 
 /// Where [`super::butt_on`] leaves the straight groove it reads, in place of laying its passes:
@@ -48,7 +51,7 @@ impl GrooveRead {
             Some((region, along)) => Section::prism(&g.frame, region, along),
             None => Section::straight(&g.body, &g.frame)?,
         };
-        Ok(Self { section, frame: g.frame, plates })
+        Ok(Self { section, frame: g.frame, plates, back_run: false })
     }
 }
 
@@ -57,7 +60,7 @@ impl GrooveRead {
 pub enum LayoutFrom {
     /// Given by the caller.
     Given,
-    /// Saved with the weld.
+    /// Saved with the weld, whether its beads are shown pass by pass or as one.
     Saved,
     /// Laid by itself from the weld's size, its process and position, or its pass height.
     ByItself,
@@ -108,7 +111,12 @@ pub fn groove_section(s: &WeldSettings, parts: &[(&str, &Body)], layout: Option<
     }
     let read = RefCell::new(None);
     butt_on(s, parts, Some(&read))?;
-    let GrooveRead { section, frame, plates } = read.into_inner().ok_or(NOT_STRAIGHT)?;
+    let GrooveRead { section, frame, plates, back_run } = read.into_inner().ok_or(NOT_STRAIGHT)?;
+    if back_run {
+        return Err(WeldBuildRefusal::WrongJoint(
+            "a pass diagram is not drawn of a T joint's groove with a root bead behind the stem (melt-through, backing run): it is a bead of its own beside the groove's",
+        ));
+    }
     // a weld on a stretch of its joint: cut half way along the stretch
     let section = match stretch_ends(s, parts)? {
         Some([p, q]) => {
@@ -127,7 +135,7 @@ pub fn groove_section(s: &WeldSettings, parts: &[(&str, &Body)], layout: Option<
     };
     let (layout, layout_from) = match layout {
         Some(layout) => (layout.to_vec(), LayoutFrom::Given),
-        None if s.passes_shown && !s.passes.is_empty() => (s.passes.clone(), LayoutFrom::Saved),
+        None if !s.passes.is_empty() => (s.passes.clone(), LayoutFrom::Saved),
         None => {
             let limits = pass_limits(s.process.as_deref(), s.position.as_deref(), false);
             let (height, width, area) = laid.size()?;

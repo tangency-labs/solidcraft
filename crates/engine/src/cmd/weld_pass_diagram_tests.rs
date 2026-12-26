@@ -191,6 +191,44 @@ fn a_changed_thickness_is_drawn_at_the_next_export_and_the_design_stays_as_it_wa
     assert_ne!(std::fs::read_to_string(&path).unwrap(), first);
 }
 
+/// A model left behind the design (a sketch dragged live, say) is evaluated before it is drawn.
+#[test]
+fn a_model_behind_the_design_is_brought_up_to_it_before_it_is_drawn() {
+    let (mut s, id) = bevel_made(19.0, json!([1, 1, 1, 1]));
+    run(&mut s, "parameters.change", json!({"name": "t", "expression": "25"}));
+    let thicker = s.doc.clone();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, CMD, json!({"id": id}))["thickness_mm"], json!([19.0, 19.0]));
+    s.doc = thicker;
+    s.model.results.iter_mut().for_each(|r| r.stale = true);
+    assert_eq!(run(&mut s, CMD, json!({"id": id}))["thickness_mm"], json!([25.0, 25.0]));
+}
+
+/// Cancelled before the file is replaced, the file there stays; cancelled once it is written, the
+/// reply still says it was.
+#[test]
+fn a_cancelled_picture_leaves_the_file_there_and_a_written_one_is_told() {
+    use solidcraft_kernel::watch::{Watch, watching};
+    struct CancelWhen<F>(F);
+    impl<F: Fn() -> bool + Send + Sync> Watch for CancelWhen<F> {
+        fn cancelled(&self) -> bool {
+            (self.0)()
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+    let (mut s, id) = bevel_made(19.0, json!([1, 1]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w1.svg");
+    std::fs::write(&path, b"the last picture").unwrap();
+    let r = watching(std::sync::Arc::new(CancelWhen(|| true)), || s.execute(CMD, &json!({"id": id, "path": path})));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"the last picture");
+    std::fs::remove_file(&path).unwrap();
+    let there = path.clone();
+    let reply = watching(std::sync::Arc::new(CancelWhen(move || there.exists())), || s.execute(CMD, &json!({"id": id, "path": path})));
+    assert_eq!(reply.unwrap()["path"], json!(path));
+}
+
 /// A weld no picture is drawn of is refused with the reason, and no file is written.
 #[test]
 fn a_weld_not_drawn_is_refused_with_the_reason_and_writes_no_file() {

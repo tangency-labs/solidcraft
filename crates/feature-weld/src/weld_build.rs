@@ -7509,6 +7509,11 @@ fn butt_read(
         && let Some(back) = t_back_run(parts, [a, b], groove.iter().find_map(|p| p.at), height)
     {
         let mut built = build(None)?;
+        if let Some(reading) = reading
+            && let Some(read) = reading.borrow_mut().as_mut()
+        {
+            read.back_run = true;
+        }
         built.bodies.push(back);
         return Ok(built);
     }

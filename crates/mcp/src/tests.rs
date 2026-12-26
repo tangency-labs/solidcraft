@@ -8253,6 +8253,7 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     let step_path = dir.path().join("dry.step");
     let stl_path = dir.path().join("dry.stl");
     let csv_path = dir.path().join("dry.csv");
+    let svg_path = dir.path().join("dry.svg");
     let extra_box = json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]}});
 
     for (step, expected_cmd) in [
@@ -8267,6 +8268,7 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
         (json!({"command": "execute", "params": {"command": "FILE.SAVE", "params": {"path": sc_path.to_string_lossy()}}}), "file.save"),
         (json!({"command": "parameters.export", "params": {"path": csv_path.to_string_lossy()}}), "parameters.export"),
         (json!({"command": "assembly.bom", "params": {"path": csv_path.to_string_lossy()}}), "assembly.bom"),
+        (json!({"command": "weld.pass_diagram", "params": {"id": 1, "path": svg_path.to_string_lossy()}}), "weld.pass_diagram"),
         (json!({"command": "panel.open", "params": {}}), "panel.open"),
         (json!({"command": "VIEW.QUICK_MEASURE", "params": {"on": true}}), "view.quick_measure"),
     ] {
@@ -8282,7 +8284,7 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
         let err = body["failed"]["error"].as_str().unwrap();
         assert!(err.contains(expected_cmd) && err.contains("dry_run"), "{step}: {err}");
     }
-    for path in [&sc_path, &step_path, &stl_path, &csv_path] {
+    for path in [&sc_path, &step_path, &stl_path, &csv_path, &svg_path] {
         assert!(!path.exists(), "dry_run must never write {}", path.display());
     }
 

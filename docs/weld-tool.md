@@ -236,16 +236,17 @@ carry the same `id`, and `side_count` says how many rows the weld has.
 `weld.pass_diagram` with a weld's `id` draws its section, cut square half way along the joint, as an
 SVG picture at 1:1 with each pass numbered in the order it is welded: 1 the root, then layer by
 layer, always from the same side. With a `path` ending in `.svg` it writes the file; without one the
-text comes back as `svg`. The passes are those the weld's beads are shown as: the saved layout, else
-the one it lays by itself (`layout_from` says which). `passes` (passes per layer, root first) draws
+text comes back as `svg`. The passes are the weld's saved layout, also while
+its beads are not shown pass by pass, else the one it lays by itself (`layout_from` says which). `passes` (passes per layer, root first) draws
 another layout and saves nothing. The parts the section cuts are grey and hatched, so a backing strip
 shows where it is a part of the design; the passes are in the weld's colour, layers next to each other
 light and dark in turn; a number too large for its pass stands beside the drawing with a line to it.
 The line under the picture gives the plate thickness, the layers and the passes.
 It draws straight grooves welded from one side (`square`, `v`, `bevel`, `u`, `j`, `y`, `hy`). A groove
-prepared or welded from both sides, a weld round a pipe or a bend, a flare groove, a floating weld and
-every other weld type are refused with the reason, and no file is written. The outlines of the passes
-are the layout's, not a prediction of the real beads.
+prepared or welded from both sides, a T joint's groove with a root bead behind the stem
+(melt-through or a backing run), a groove with a fillet added over it (`add_fillet`), a weld round a
+pipe or a bend, a flare groove, a floating weld and every other weld type are refused with the reason,
+and no file is written. The outlines of the passes are the layout's, not a prediction of the real beads.
 
 Joint finding (`weld_joints::find_joints`) is part of picking: for two placed parts it
 returns where a weld can run between them, from planar faces and straight edges:

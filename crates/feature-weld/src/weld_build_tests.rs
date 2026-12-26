@@ -5746,6 +5746,20 @@ fn a_t_joint_groove_reads_bevel_or_k_and_its_back_run_lies_behind_the_stem() {
     let backed = backed.unwrap_or_else(|e| panic!("backing run: {e}"));
     assert_eq!(backed.len(), 2, "the groove's bead and the back run");
     let back = backed.iter().map(|b| b.exact_bounds().unwrap()).find(|bb| bb.max.x < -3.9).expect("a bead behind the stem");
+    // its section is drawn with no bead behind the stem, and with one, melt-through's too, refused,
+    // not drawn a bead short (#40133)
+    let drawn = |root: &str| {
+        let bevel = single.face_hits_by_ray([10.0, 0.0, 9.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("stem", bevel.face, bevel.point)])], |s| {
+            (s.groove, s.face, s.root) = ("bevel".into(), "flat".into(), root.into());
+        });
+        groove_section(&s, &[("stem", &single), ("base", &base)], None).map(|cut| cut.passes.len()).map_err(|e| e.to_string())
+    };
+    assert_eq!(drawn("as_welded"), Ok(1));
+    for root in ["melt_through", "backing_run"] {
+        assert_eq!(butt(&single, &|s| s.root = root.into()).1.map(|w| w.len()), Ok(2), "{root}: a bead behind the stem");
+        assert!(drawn(root).is_err_and(|why| why.contains("root bead behind the stem")), "{root}");
+    }
     assert!(back.min.x < -4.5 && back.min.z > 8.0 - 1e-6 && back.max.z > 8.5, "{back:?}");
     // pg2 W2, 14 Dec (the side follows the model): the single bevel is a T cut from one face, the
     // K is not; its other side is the same bead in the bevel (the arrow on the stem's flat face)
@@ -7196,6 +7210,9 @@ fn a_groove_s_section_has_the_passes_its_bodies_are_drawn_as() {
         assert_eq!(cut.thickness, [Some(t), Some(t)]);
         // the strip whole: 47 by 9
         assert!((area(&cut.parts[2].regions) - 47.0 * 9.0).abs() < 1e-6);
+        // the saved layout is the procedure's, also while the weld is shown as one bead
+        let hidden = groove_section(&WeldSettings { passes_shown: false, ..s.clone() }, &parts, None).unwrap();
+        assert_eq!((&hidden.layout, hidden.layout_from), (&layout, LayoutFrom::Saved));
         // another layout is drawn as given, the settings left as they are
         let other = groove_section(&s, &parts, Some(&[1, 2])).unwrap();
         assert_eq!((other.layout, other.layout_from, other.passes.len()), (vec![1, 2], LayoutFrom::Given, 3));
