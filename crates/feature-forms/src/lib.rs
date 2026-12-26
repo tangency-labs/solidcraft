@@ -10,6 +10,7 @@ use solidcraft_geom::Mesh;
 pub mod edit;
 pub mod fitting;
 pub mod hierarchy;
+pub mod interpolate;
 pub mod make_symmetric;
 pub mod matching;
 pub mod pipe_network;
@@ -20,6 +21,7 @@ pub mod pull;
 pub mod smooth;
 pub mod stable_extrusion;
 mod surface_plan;
+mod symmetric_tools;
 pub mod symmetry;
 pub mod topology_tools;
 
