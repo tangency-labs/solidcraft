@@ -1278,10 +1278,11 @@ impl DialogComputation {
     fn compute(mut self) -> Result<solidcraft_engine::ComputedCommands, String> {
         match self.editing {
             Some(state) => {
-                for (command, params) in &mut self.cmds {
-                    if command == "timeline.redefine" {
-                        carry_revolve_axis(&self.session, &state.original, params);
-                    }
+                let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
+                for (_, params) in self.cmds.iter_mut().filter(|(command, params)| command == "timeline.redefine" && revolves(params)) {
+                    // As OK builds it: with a parameter changed while the window was open.
+                    let whole = self.session.with_changed_parameters(&state.source, state.original.scratch()).map_err(|e| e.to_string())?;
+                    carry_revolve_axis(&self.session, &whole, params);
                 }
                 self.session.compute_editor_commands(&self.cmds, &state.source, state.original)
             }
@@ -6351,9 +6352,6 @@ fn revolve_axis_as_saved(s: &Session, d: &Dialog, id: u64) -> Option<Value> {
 /// turns about the line that was shown (#37646).
 fn carry_revolve_axis(shown: &Session, whole: &Session, redefine: &mut Value) {
     use solidcraft_engine::doc::{apply_point, apply_vector, is_identity, mat_inverse, mat_mul};
-    if !matches!(redefine.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve")) {
-        return;
-    }
     let Some(component) = redefine.get("feature").and_then(Value::as_u64).and_then(|id| whole.doc.feature(id)).map(|f| f.component) else { return };
     let (from, to) = (feature_frame(shown, component), feature_frame(whole, component));
     let Some(axis) = redefine.pointer_mut("/params/axis").filter(|_| from != to) else { return };
