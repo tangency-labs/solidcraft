@@ -30,7 +30,7 @@
 //!
 //! **What is planned.** A vertex where exactly four edge ends meet, all of picked edges: two
 //! convex that run on into each other, and two concave that each leave along one of the convex
-//! ones, on a face both bound. The first turn takes the convex edges of every run of picked
+//! ones, on a face both bound; a wall's seam ending there is no edge of the touch. The first turn takes the convex edges of every run of picked
 //! edges (joined at their vertices) that holds such a vertex; every other picked edge goes
 //! second. Anything else is not planned and is blended as before.
 //!
@@ -67,6 +67,21 @@ pub(crate) fn leaving_ends(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Resu
     Ok(out)
 }
 
+/// The edges at `v` but the seams of closed faces: a seam bounds nothing, and where it lies is an
+/// accident of how the wall was made (a post turned about its axis can have it end at the touch).
+///
+/// # Errors
+/// Those of the topology reads.
+fn ends_at(b: &Brep, v: VertexId) -> Result<Vec<EdgeId>> {
+    let mut out = Vec::new();
+    for e in vertex::edges(b, v, None)? {
+        if !vertex::is_seam_edge(b, e)? {
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the four edge ends at `v` are a rim touching a foot (module docs, "What is
 /// planned"), for `picked` edges with their convexity `concave`; directions compared within
 /// `angle` radians.
@@ -80,7 +95,7 @@ fn touches_at(
 ) -> Result<bool> {
     // each end at V: its edge, whether it is concave, the way it leaves
     let mut ends: Vec<(EdgeId, bool, Vec3)> = Vec::new();
-    for e in vertex::edges(b, v, None)? {
+    for e in ends_at(b, v)? {
         let flag = picked
             .iter()
             .position(|&p| p == e)
@@ -144,7 +159,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], angle: f64) -> Result<O
     // the convexity tests cost more than the walk: only where a vertex has the edges for it
     let mut crowded = Vec::new();
     for v in at {
-        let here = vertex::edges(b, v, None)?;
+        let here = ends_at(b, v)?;
         if (here.len() == 3 || here.len() == 4) && here.iter().all(|e| picked.contains(e)) {
             crowded.push(v);
         }

@@ -35,7 +35,8 @@ fn a_rim_round_touching_a_posts_foot_saved_by_0_70_0_says_it_came_out_differentl
     let right = |s: &mut Session, when: &str| {
         let (volume, reach) = measured(s);
         assert!((volume - want).abs() < 2e-3, "{when}: {volume} against {want}");
-        assert!((reach - 10.0).abs() < 1e-6, "{when}: reaches y = {reach}");
+        // (the round meets the side within the body's tolerance of 2e-5, as two rounds made one by one do)
+        assert!((reach - 10.0).abs() < 2e-5, "{when}: reaches y = {reach}");
     };
     let mut fresh = Session::default();
     bar_with_a_post_at_its_side(&mut fresh);
