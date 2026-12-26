@@ -1044,6 +1044,36 @@ fn a_thickened_extruded_spline_gives_the_mean_area() {
     assert!((area - mean).abs() <= 1e-4 * mean, "{area} against {mean}");
 }
 
+/// #38600: a loft of three splines cut by the plane x = 10, then thickened by 2 to one side. The
+/// cut sheet's face keeps the whole loft's surface and its box, the thickened face only the part
+/// past the cut: the two are proved one the other's offset over that part. The sheet halfway has
+/// the area of the loft's part past x = 10 moved 1 along its normals, integrated numerically from
+/// the loft's own net apart from the app: 2822.158 mm².
+#[test]
+fn a_loft_trimmed_by_a_plane_and_thickened_gives_its_mid_sheet() {
+    let mut commands = Vec::new();
+    for (name, back, z) in [("A", 0, 0.0), ("B", 20, -1.0), ("C", 40, -2.0)] {
+        let points = json!([[0, z - 3.6], [20, z - 8.4], [40, z - 10.0], [60, z - 8.4], [80, z - 3.6]]);
+        commands.push(("sketch.create", json!({"plane": "XZ", "offset": back, "name": name})));
+        commands.push(("sketch.spline.fit_point", json!({"points": points})));
+        commands.push(("sketch.finish", json!({})));
+    }
+    let sections = json!([{"sketch": "A", "curves": ["s1"]}, {"sketch": "B", "curves": ["s1"]}, {"sketch": "C", "curves": ["s1"]}]);
+    commands.push(("surface.loft", json!({"sections": sections, "body_name": "Sheet"})));
+    commands.push(("surface.trim", json!({"body": "Sheet", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}, "keep": [40, 20, 11]})));
+    for (thickness, body) in [(-2, "Down"), (2, "Up")] {
+        let mut s = design(&commands);
+        s.execute("surface.thicken", &json!({"bodies": ["Sheet"], "thickness": thickness, "body_name": body})).unwrap_or_else(|e| panic!("{e}"));
+        let (pairs, a) = analysed(&mut s, body, json!({}));
+        assert_eq!(pairs.len(), 1, "{body}: {a}");
+        assert_eq!(pairs[0].get("confidence").and_then(Value::as_str), Some("high"), "{body}: {a}");
+        let (area, warning) = midsurface_area(&mut s, body, json!({}));
+        // The other side's sheet, by the same integral, is 2863.161 mm².
+        let expected = if thickness < 0 { 2822.158 } else { 2863.161 };
+        assert!((area - expected).abs() < 0.05, "{body}: {area} against {expected}, {warning}");
+    }
+}
+
 /// With "Certify geometry" off (a new design's setting), the thickened face keeps its offset
 /// definition with a sampled bound, not a proved one. The wall's reading proves it (on its own
 /// copy) before it is used, so the wall is exact as with the setting on, and its sheet is built.
