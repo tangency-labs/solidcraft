@@ -429,7 +429,15 @@ fn cached_impossible_overlap_matches_uncached_and_reuses_body_mass() {
 
     let masses: Vec<super::MassSlot> = (0..3).map(|_| OnceLock::new()).collect();
     let bounds = |min: [f64; 3], max: [f64; 3]| Aabb3 { min: Vec3::new(min[0], min[1], min[2]), max: Vec3::new(max[0], max[1], max[2]) };
-    let meas = |volume: f64, bbox: Aabb3| MassMeasure { volume, area: 100.0, centroid: bbox.center(), bbox, measured_by: "smlib", notes: Vec::new() };
+    let meas = |volume: f64, bbox: Aabb3| MassMeasure {
+        volume,
+        area: 100.0,
+        centroid: bbox.center(),
+        bbox,
+        inertia: None,
+        measured_by: "smlib",
+        notes: Vec::new(),
+    };
 
     // Valid overlap of Plate (0) and PinA (1): 6 x 6 x 5 = 180 mm³ inside [10..16, 10..16, 5..10].
     let valid_a = meas(180.0, bounds([10.0, 10.0, 5.0], [16.0, 16.0, 10.0]));
@@ -468,6 +476,7 @@ fn unchecked_overlap_sanity_accepts_bounded_overlap_and_rejects_corrupted_result
         area,
         centroid: Vec3::new(centroid[0], centroid[1], centroid[2]),
         bbox,
+        inertia: None,
         measured_by: "smlib",
         notes: Vec::new(),
     };
@@ -547,6 +556,7 @@ fn result_only_check_refusal_falls_back_when_sane_and_stays_unchecked_otherwise(
         area: 1200.0,
         centroid: Vec3::new(85.0, 15.0, 15.0),
         bbox: Aabb3 { min: Vec3::new(80.0, 10.0, 10.0), max: Vec3::new(90.0, 20.0, 20.0) },
+        inertia: None,
         measured_by: "smlib",
         notes: Vec::new(),
     };
@@ -747,6 +757,7 @@ fn a_misread_order_falls_through_to_the_other_order() {
             area: 1.0,
             centroid: Vec3::new(5.0, 5.0, 5.0),
             bbox: Aabb3 { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(10.0, 10.0, 10.0) },
+            inertia: None,
             measured_by: "smlib",
             notes: Vec::new(),
         })
