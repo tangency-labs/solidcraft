@@ -135,6 +135,53 @@ fn an_independent_base_of_a_closed_surface_body_stays_a_surface_body() {
     }
 }
 
+/// #39649: a component whose Pattern copies a closed surface body (the ring of
+/// [`an_independent_base_of_a_closed_surface_body_stays_a_surface_body`]), copied with its history
+/// in its own design and pasted into another one, makes what it makes in its design: a surface body
+/// in a design made now, and in one saved before copies kept their kind the solid of 45π² mm³ it was.
+#[test]
+fn a_copied_components_pattern_of_a_closed_surface_makes_what_the_original_makes() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 1.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.sweep", json!({"sketch": "Tube", "curves": ["c1"], "path_sketch": "Path", "path": ["c1"], "body_name": "R"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["R"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 40}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in saved["features"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("keeps_closed_surfaces");
+    }
+    let older = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    // The ring, a surface body, and its copy: a surface body too, or the older design's solid.
+    let check = |s: &Session, owner: u64, solid: bool, what: &str| {
+        let st = s.model.state();
+        let bodies: Vec<_> = st.bodies.iter().filter(|b| b.component == owner).collect();
+        assert_eq!(bodies.iter().map(|b| b.is_closed()).collect::<Vec<_>>(), [false, solid], "{what}");
+        assert_eq!(bodies.iter().map(|b| b.is_surface()).collect::<Vec<_>>(), [true, !solid], "{what}");
+        if solid {
+            let volume = bodies[1].volume().unwrap();
+            assert!((volume - 45.0 * PI * PI).abs() < 1e-4, "{what}: {volume}");
+        }
+    };
+    for (mut source, solid, what) in [(s, false, "made now"), (older, true, "saved before")] {
+        check(&source, part, solid, what);
+        let occ = source.doc.occurrence_of(part).unwrap().id;
+        let foreign = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap();
+        let mut target = Session { foreign_copy: Some(std::sync::Arc::new(foreign)), ..Session::default() };
+        let pasted = run(&mut target, "component.paste_from_design", json!({}));
+        let path = pasted["paths"][0][0].as_u64().unwrap();
+        let there = target.doc.occurrences.iter().find(|o| o.id == path).unwrap().component;
+        check(&target, there, solid, &format!("{what}, pasted into another design"));
+        let here = copy(&mut source, part)["component"].as_u64().unwrap();
+        check(&source, here, solid, &format!("{what}, Paste New"));
+    }
+}
+
 #[test]
 fn deleting_an_independent_base_keeps_the_copied_component() {
     let mut s = Session::default();
