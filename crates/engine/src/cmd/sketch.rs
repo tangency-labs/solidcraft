@@ -4477,6 +4477,95 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
 }
 
+/// For a value change that the sketch refuses: when the conflicting constraints `conflict`
+/// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
+/// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
+/// changing `d1` alone is refused because `d2` already sets it. `expr_of` gives a parameter's
+/// expression: a dimension driven by another parameter (`d1 = A`) is shown with it, as
+/// "`d1` (`A`)", since that is the name the person changed. `None` when no other driving
+/// dimension takes part, or a changed one has no parameter to name. `before` holds the
+/// dimensions' values from before the change, by constraint id: the hint to set one to the
+/// other is given only when that keeps them as they were and the sketch solves with it (#34371
+/// review): two equal lengths up to a fixed line or a projected edge add up to its distance, so
+/// setting one to the other is refused again.
+pub(crate) fn dimensions_holding(
+    sk: &Sketch,
+    changed: &[String],
+    conflict: &[String],
+    before: &std::collections::BTreeMap<String, f64>,
+    expr_of: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let is_name = |e: &str| e.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && e.chars().all(|c| c.is_alphanumeric() || c == '_');
+    // (the dimension's own parameter, the label the message shows)
+    let param = |c: &solidcraft_sketch::Constraint| {
+        let p = c.param.as_deref().filter(|_| !c.driven)?;
+        let label = match expr_of(p).map(|e| e.trim().to_string()) {
+            Some(e) if e != p && is_name(&e) => format!("`{p}` (`{e}`)"),
+            _ => format!("`{p}`"),
+        };
+        Some((format!("`{p}`"), label, std::mem::discriminant(&c.kind), c.id.clone()))
+    };
+    type Named = (String, String, std::mem::Discriminant<solidcraft_sketch::ConstraintKind>, String);
+    let mut own: Vec<Named> = Vec::new();
+    let mut others: Vec<Named> = Vec::new();
+    for c in &sk.constraints {
+        let Some(p) = param(c) else { continue };
+        let list = if changed.contains(&c.id) {
+            &mut own
+        } else if conflict.contains(&c.id) {
+            &mut others
+        } else {
+            continue;
+        };
+        if !list.iter().any(|q| q.0 == p.0) {
+            list.push(p);
+        }
+    }
+    if own.is_empty() || others.is_empty() {
+        return None;
+    }
+    let and = |names: &[Named]| {
+        let labels: Vec<&str> = names.iter().map(|(_, l, _, _)| l.as_str()).collect();
+        match labels.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => labels.concat(),
+        }
+    };
+    // Equal values keep the two in step only when both measure the same kind of size and were
+    // equal before the change: a diameter held by a radius needs twice it, and a half length
+    // held by a whole one, or an angle of 120 held by one of 60, is refused again when set
+    // to it.
+    let was_equal = |a: &str, b: &str| match (before.get(a), before.get(b)) {
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+        _ => false,
+    };
+    // Advice is tried before it is given: the sketch must solve with the other at the new value.
+    let solves_equal = |a: &str, b: &str| {
+        let mut t = sk.clone();
+        let Some(v) = t.constraints.iter().find(|c| c.id == a).and_then(|c| c.kind.value()) else { return false };
+        let Some(other) = t.constraints.iter_mut().find(|c| c.id == b) else { return false };
+        other.kind.set_value(v);
+        probe_holds(&t)
+    };
+    let keep_equal = match (own.as_slice(), others.as_slice()) {
+        ([(a, _, ka, ia)], [(b, _, kb, ib)]) if ka == kb && was_equal(ia, ib) && solves_equal(ia, ib) => {
+            format!(" (set {b} to the expression {a} to keep them equal)")
+        }
+        _ => String::new(),
+    };
+    // With several changed dimensions, not each need be held by the others: say only that the
+    // change meets them.
+    let held = if own.len() == 1 {
+        format!("{} is already set by {}", and(&own), and(&others))
+    } else {
+        format!("changing {} conflicts with {}", and(&own), and(&others))
+    };
+    Some(format!(
+        "{held} through the other constraints listed; change {} as well{keep_equal}, or make one of these dimensions driven (reference)",
+        and(&others),
+    ))
+}
+
 /// The fixed curves that take part in the conflict of the constraints `conflict` (ids), in words
 /// to put after a refusal's list of constraints: Fix on a curve is a flag, not a constraint, so
 /// that list cannot name it (#36177). A fixed curve the conflict does not need is dropped, as
