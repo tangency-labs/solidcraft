@@ -2150,13 +2150,34 @@ pub fn is_inner_shell_of_tri(
 /// [`SolidError::NotFound`] for a dangling id; [`SolidError::InvalidInput`] where
 /// upstream dereferences null (a wire shell without edge or edge curve, a vertex shell
 /// without vertex, a crossing face without surface or face uses); the errors upstream
-/// does not ignore; an [`SolidError::Unported`] or cancelled call always propagates.
-#[allow(clippy::too_many_lines)] // one upstream routine
+/// does not ignore; an [`SolidError::Unported`] or cancelled call propagates. None but a
+/// cancelled call does once a ray that starts on a sliver has answered: that answer stands.
 pub fn is_inner_shell_of(
     k: &mut Kernel,
     b: &mut Brep,
     id: ShellId,
     outer: Option<ShellId>,
+) -> Result<i32> {
+    // the first answer of a ray that starts on a sliver
+    let mut doubtful = None;
+    let asked = is_inner_shell_of_holding(k, b, id, outer, &mut doubtful);
+    // a held answer stands where a later face's sample, ray or crossing fails: without the
+    // sliver's rays put last it was the answer, and no later face was asked
+    match (asked, doubtful) {
+        (Ok(SM_UNSURE), Some(held)) => Ok(held),
+        (Err(e), Some(held)) if !e.is_cancelled() => Ok(held),
+        (asked, _) => asked,
+    }
+}
+
+/// [`is_inner_shell_of`], with the answer of a ray that starts on a sliver left in `doubtful`.
+#[allow(clippy::too_many_lines)] // one upstream routine
+fn is_inner_shell_of_holding(
+    k: &mut Kernel,
+    b: &mut Brep,
+    id: ShellId,
+    outer: Option<ShellId>,
+    doubtful: &mut Option<i32>,
 ) -> Result<i32> {
     use crate::curve::curve::Curve;
     use crate::curve::line::{BoundedLineOptions, Line};
@@ -2238,8 +2259,6 @@ pub fn is_inner_shell_of(
     let is_vertex_shell = shell.is_vertex_shell();
 
     let mut found_solution = false;
-    // the first answer of a ray that starts on a sliver
-    let mut doubtful = None;
     let cnt = if is_fu_shell { inner_faceuses.len() } else { 1 };
     let mut smp_pv: Vec<Vec3> = Vec::new();
     let mut ii = 0;
@@ -2532,7 +2551,7 @@ pub fn is_inner_shell_of(
             let answer = if inside { SM_TRUE } else { SM_FALSE };
             if let Some(f) = source {
                 if starts_on_sliver(k, b, f, line_pnt, line_vec, tol)? {
-                    doubtful = doubtful.or(Some(answer));
+                    *doubtful = doubtful.or(Some(answer));
                     found_solution = false;
                     continue;
                 }
@@ -2544,7 +2563,7 @@ pub fn is_inner_shell_of(
 
     // arrive here when no candidate ray produced a simple set of intersections, but for those
     // that start on a sliver
-    Ok(doubtful.unwrap_or(SM_UNSURE))
+    Ok(SM_UNSURE)
 }
 
 #[cfg(test)]
