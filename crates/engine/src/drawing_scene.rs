@@ -5397,9 +5397,10 @@ type ShownFor = (Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>);
 pub struct Job(Work);
 
 enum Work {
-    View(ViewJob),
-    Picture(PictureJob),
-    Image(images::ImageJob),
+    // Boxed as in `Worked`: a view's and a picture's job each carry a session, about 16 KB.
+    View(Box<ViewJob>),
+    Picture(Box<PictureJob>),
+    Image(Box<images::ImageJob>),
 }
 
 /// A job's work, for [`finish`].
@@ -5466,7 +5467,7 @@ struct ViewJob {
 }
 
 /// What a job was asked from: its request, the view as it resolved, and the session's world state,
-/// revision and the drawing's lettering then.
+/// revision, model revision and the drawing's lettering then.
 struct Ticket {
     request: u64,
     drawing: u64,
@@ -5474,6 +5475,8 @@ struct Ticket {
     resolved: DrawnView,
     state: Arc<ModelState>,
     revision: u64,
+    /// [`Session::model_revision`]: what a selection, a hide or a section leaves alone.
+    model_revision: u64,
     lettering: Lettering,
 }
 
@@ -5611,10 +5614,10 @@ pub fn begin(s: &mut Session) -> Option<Job> {
     match next(s, &d, &on, &state)? {
         Next::View(id, view) => {
             let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
-            Some(Job(Work::View(job_for(s, &d, id, view.clone(), state, near))))
+            Some(Job(Work::View(Box::new(job_for(s, &d, id, view.clone(), state, near)))))
         }
-        Next::Images => images::job(s).map(|job| Job(Work::Image(job))),
-        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(job))),
+        Next::Images => images::job(s).map(|job| Job(Work::Image(Box::new(job)))),
+        Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(Box::new(job)))),
         Next::Dimensions(_) | Next::Fills | Next::Sketches | Next::Bands => None,
     }
 }
@@ -5654,13 +5657,16 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
     } else {
         (None, None)
     };
-    let ticket = Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, lettering };
+    let ticket =
+        Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, model_revision: s.model_revision(), lettering };
     ViewJob { copy, refused, later, placed, base, drawing: d.clone(), ticket, shown, prepared, section_prepared, neighbours }
 }
 
 /// Takes a job's work into the cache when it is for its latest request and nothing it was asked from
-/// has changed since. Otherwise it is dropped and nothing changes, but for the bodies a view's job
-/// prepared, kept for the next view (`Cache::take_back`). Says whether it was taken.
+/// has changed since. A change that only moves what is shown (a selection, a hide, a section) is not
+/// one: the lines are of the model, and a view that follows the design's eyes resolves differently.
+/// Otherwise it is dropped and nothing changes, but for the bodies a view's job prepared, kept for
+/// the next view (`Cache::take_back`). Says whether it was taken.
 pub fn finish(s: &mut Session, done: Done) -> bool {
     forget_closed(s);
     let drawing = match &done.0 {
@@ -5689,7 +5695,8 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
 }
 
 /// [`finish`] for a view's lines: nothing they were asked from has changed, the drawing, the model
-/// and the view as it resolves.
+/// (by [`Session::model_revision`], so a selection or a hide doesn't throw the lines away) and the
+/// view as it resolves.
 fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared } = done;
     if s.drawing_scenes.requested != Some(ticket.request) {
@@ -5697,9 +5704,12 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
         return false;
     }
     s.drawing_scenes.requested = None;
-    // Any change to the document since, even one undone, moves the revision: so the drawing, its
-    // dimensions' records and its lettering (units, font, language) are as they were.
-    let holds = s.revision == ticket.revision
+    // Any change to the document since, even one undone, moves the model revision: so the drawing,
+    // its dimensions' records and its lettering (units, font, language) are as they were. What is
+    // only shown differently (selection, hidden items, a section) moves the revision alone: the view
+    // as it resolves says whether the design's eyes matter to it. The dimensions are kept at the
+    // full `ticket.revision`, so a record that reads the document is read again after such a change.
+    let holds = s.model_revision() == ticket.model_revision
         && s.world_state().is_ok_and(|state| Arc::ptr_eq(&state, &ticket.state))
         && s.drawing(CMD).ok().and_then(|d| drawn_view(s, d, ticket.view).ok()).is_some_and(|view| view == ticket.resolved);
     if !holds {
@@ -6067,11 +6077,11 @@ struct PictureJob {
 }
 
 /// What a picture's setup was asked from: its request, its view, what the picture is drawn from,
-/// and the session's world state and revision then.
+/// and the session's world state and model revision then.
 struct PictureTicket {
     request: u64,
     drawing: u64,
-    revision: u64,
+    model_revision: u64,
     state: Arc<ModelState>,
     view: u64,
     picture: Picture,
@@ -6121,12 +6131,13 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
     let scene = bodies(s, state).0;
     let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     s.drawing_scenes.requested = Some(request);
-    let ticket = PictureTicket { request, drawing: s.open_drawing?, revision: s.revision, state: state.clone(), view, picture, from };
+    let ticket = PictureTicket { request, drawing: s.open_drawing?, model_revision: s.model_revision(), state: state.clone(), view, picture, from };
     Some(PictureJob { copy: designed(s), ticket, resolved, grid, scene, others, max_pixel_tests })
 }
 
-/// [`finish`] for a picture's setup: nothing it was asked from has changed, the design, the model,
-/// and what the picture is drawn from. Then [`step`] draws its bands, or it keeps why it can't be
+/// [`finish`] for a picture's setup: nothing it was asked from has changed, the design, the model
+/// (by [`Session::model_revision`], so a selection or a hide doesn't throw the setup away) and what
+/// the picture is drawn from. Then [`step`] draws its bands, or it keeps why it can't be
 /// drawn.
 fn finish_picture(s: &mut Session, done: PictureDone) -> bool {
     let PictureDone { ticket, started } = done;
@@ -6134,7 +6145,7 @@ fn finish_picture(s: &mut Session, done: PictureDone) -> bool {
         return false;
     }
     s.drawing_scenes.requested = None;
-    let holds = s.revision == ticket.revision
+    let holds = s.model_revision() == ticket.model_revision
         && s.world_state().is_ok_and(|state| Arc::ptr_eq(&state, &ticket.state))
         && (s.drawing_scenes.views.get(&ticket.view).zip(s.drawing_scenes.bodies.as_ref()))
             .is_some_and(|(entry, b)| ticket.from.same(&DrawnFrom::of(entry, &b.looks, dpi_now(s))));
