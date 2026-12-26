@@ -1308,23 +1308,39 @@ fn box_of(points: &[[f64; 2]]) -> [[f64; 2]; 2] {
     )
 }
 
-/// The pairs of `boxes` that come within `margin` of each other in u and in v, each pair once:
-/// found along u, so boxes far apart there are never compared.
-fn near_pairs(boxes: &[[[f64; 2]; 2]], margin: f64) -> Vec<(usize, usize)> {
-    let mut along: Vec<(usize, &[[f64; 2]; 2])> = boxes.iter().enumerate().collect();
-    along.sort_by(|(_, a), (_, b)| a[0][0].total_cmp(&b[0][0]));
-    let mut pairs = Vec::new();
-    for (n, (i, a)) in along.iter().enumerate() {
-        for (j, b) in along.iter().skip(n + 1) {
+/// Whether `holds` is true of every pair of `boxes` that come within `margin` of each other in u
+/// and in v, one of them at least in `changed`: each pair once, and the first answer that is not
+/// `Some(true)`. Found along u, so boxes far apart there are never compared, and none is kept:
+/// thousands of long slanting edges make millions of pairs.
+fn near_pairs_hold(
+    boxes: &[[[f64; 2]; 2]],
+    changed: &[bool],
+    margin: f64,
+    mut holds: impl FnMut(usize, usize) -> Option<bool>,
+) -> Option<bool> {
+    let mut along: Vec<(usize, &[[f64; 2]; 2], bool)> = boxes
+        .iter()
+        .zip(changed)
+        .enumerate()
+        .map(|(i, (b, c))| (i, b, *c))
+        .collect();
+    along.sort_by(|(_, a, _), (_, b, _)| a[0][0].total_cmp(&b[0][0]));
+    for (n, (i, a, a_changed)) in along.iter().enumerate() {
+        for (j, b, b_changed) in along.iter().skip(n + 1) {
             if b[0][0] > a[1][0] + margin {
                 break;
             }
-            if !(b[0][1] > a[1][1] + margin || a[0][1] > b[1][1] + margin) {
-                pairs.push((*i, *j));
+            if (*a_changed || *b_changed)
+                && !(b[0][1] > a[1][1] + margin || a[0][1] > b[1][1] + margin)
+            {
+                let held = holds(*i, *j);
+                if held != Some(true) {
+                    return held;
+                }
             }
         }
     }
-    pairs
+    Some(true)
 }
 
 /// Whether the loops of a plane face (on `plane`, its box `domain`) are simple and nested: no
@@ -1378,8 +1394,17 @@ pub fn plane_loops_hold(
     let [[u0, u1], [v0, v1]] = domain;
     let eps = 1e-9 * (u1 - u0).abs().max((v1 - v0).abs()).max(1.0) + 10.0 * tolerance;
     let boxes: Vec<[[f64; 2]; 2]> = pieces.iter().map(Piece::bounds).collect();
+    let changed: Vec<bool> = edges.iter().map(|e| e.changed).collect();
+    // a changed edge that is not followed, whether another comes near it or not
+    if pieces
+        .iter()
+        .zip(&changed)
+        .any(|(p, changed)| *changed && matches!(p, Piece::Box(..)))
+    {
+        return None;
+    }
     // edges whose boxes are further apart than `eps` do not meet (twice it, for the rounding)
-    for (i, j) in near_pairs(&boxes, 2.0 * eps) {
+    let apart = near_pairs_hold(&boxes, &changed, 2.0 * eps, |i, j| {
         for (a, b) in [(i, j), (j, i)] {
             let (ea, pa) = (edges.get(a)?, pieces.get(a)?);
             let (eb, pb) = (edges.get(b)?, pieces.get(b)?);
@@ -1437,6 +1462,10 @@ pub fn plane_loops_hold(
                 }
             }
         }
+        Some(true)
+    });
+    if apart != Some(true) {
+        return apart;
     }
     // nesting: the loop of the largest area is the outer, every other one lies inside it
     let loops = edges.iter().map(|e| e.r#loop).max().map_or(0, |m| m + 1);
@@ -1478,7 +1507,8 @@ pub fn plane_loops_hold(
             .map(|e| e.r#loop)
             .collect();
         let loop_boxes: Vec<[[f64; 2]; 2]> = polys.iter().map(|p| box_of(p)).collect();
-        for (li, lj) in near_pairs(&loop_boxes, 0.0) {
+        let grew: Vec<bool> = (0..loops).map(|li| grown.contains(&li)).collect();
+        return near_pairs_hold(&loop_boxes, &grew, 0.0, |li, lj| {
             for (around, within) in [(li, lj), (lj, li)] {
                 let (ring, p) = (polys.get(around)?, polys.get(within)?);
                 if within != outer
@@ -1488,7 +1518,8 @@ pub fn plane_loops_hold(
                     return Some(false);
                 }
             }
-        }
+            Some(true)
+        });
     }
     Some(true)
 }

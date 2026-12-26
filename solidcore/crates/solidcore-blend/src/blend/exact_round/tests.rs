@@ -109,6 +109,51 @@ fn rings_hold(rings: &[(&[[f64; 2]], bool)]) -> Option<bool> {
     plane_loops_hold(&face, [[0.0, 20.0], [0.0, 20.0]], &edges, 1e-6)
 }
 
+/// A face whose one edge is a closed polyline, which the check does not follow: it is never said
+/// to hold once the rounds changed it, though no other edge comes near it.
+#[test]
+fn a_changed_closed_polyline_is_not_followed() {
+    let ring = [[2.0, 2.0, 0.0], [8.0, 2.0, 0.0], [5.0, 8.0, 0.0]];
+    let curve = Curve::Polyline {
+        points: [&ring[..], &ring[..1]].concat(),
+    };
+    let face = plane([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let holds = |changed: bool| {
+        let edge = PlaneEdge {
+            curve: &curve,
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [0, 0],
+            points: [ring[0]; 2],
+            changed,
+            forward: true,
+            r#loop: 0,
+        };
+        plane_loops_hold(&face, [[0.0, 20.0], [0.0, 20.0]], &[edge], 1e-6)
+    };
+    assert_eq!(holds(true), None);
+    assert_eq!(holds(false), Some(true));
+}
+
+/// Pairs are walked, not kept, and two that did not change are never looked at.
+#[test]
+fn only_near_pairs_with_a_changed_box_are_asked_about() {
+    let boxes = [0.0, 0.5, 5.0, 0.8].map(|x| [[x, 0.0], [x + 1.0, 1.0]]);
+    let mut seen = Vec::new();
+    let held = near_pairs_hold(&boxes, &[false, false, true, true], 0.0, |i, j| {
+        seen.push([i.min(j), i.max(j)]);
+        Some(true)
+    });
+    seen.sort_unstable();
+    assert_eq!((held, seen), (Some(true), vec![[0, 3], [1, 3]]));
+    let mut asked = 0;
+    let held = near_pairs_hold(&boxes, &[true; 4], 0.0, |_, _| {
+        asked += 1;
+        None
+    });
+    assert_eq!((held, asked), (None, 1));
+}
+
 /// The corners of the square from (`a`, `a`) to (`b`, `b`).
 fn square(a: f64, b: f64) -> [[f64; 2]; 4] {
     [[a, a], [b, a], [b, b], [a, b]]
