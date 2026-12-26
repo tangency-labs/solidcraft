@@ -524,8 +524,8 @@ mod tests {
     /// Beside slots that cross at different heights a shell gets one second try, which makes the
     /// shell once, or twice where its short walls are left alone too: the block of
     /// solidcraft#38871, which it builds, and one with the floor of its lower slots open too, which
-    /// it does not. That one's walls do not close, so before it the two tries with the regions of
-    /// its inset taken another way are made (solidcraft#37404), each the shell once. By the rules
+    /// it does not. The first one's walls do not close, so before it the two tries with the regions
+    /// of its inset taken another way are made (solidcraft#37404), each the shell once. By the rules
     /// for a touching wall, a second try themselves, there is none.
     #[test]
     fn a_second_try_starts_no_other() {
@@ -598,7 +598,7 @@ mod tests {
             assert!(once.is_err(), "the first try's wall is too thin");
             assert_eq!(made_once, first_try);
             let more = tries - first_try;
-            let regions = if floor_open { 2 } else { 0 };
+            let regions = if floor_open { 0 } else { 2 };
             assert!(
                 (1..=2).contains(&(more - regions)),
                 "{tries} shells, {first_try} first"
