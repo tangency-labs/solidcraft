@@ -8943,8 +8943,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Translated footer actions wider than the card widen it too, so they stay in one row (#29323).
         let actions_width = ctx.data(|data| data.get_temp::<f32>(crate::ui_kit::Panel::actions_width_key(grow_key))).unwrap_or(0.0);
         let actions_width = actions_width.min((vp.width() - t.space_24).max(0.0));
+        // Its dropdowns widen it too, a little, so their longest choice shows in full (#9083).
+        // Thread's standards have the longest names, beside a long label.
+        let most = if matches!(d.kind, Kind::Thread { .. }) { 2.0 * (t.space_24 + t.space_16) } else { t.space_24 + t.space_12 };
         let base_width = card_width(&d);
-        panel.width((base_width + label_grow).max(actions_width).min(max_width)).grow_label(grow_key, base_width)
+        let room = vp.width() - t.space_24 - base_width - label_grow;
+        let choice_grow = crate::plugin_menu::card_choice_growth(ctx, grow_key, base_width + label_grow, room.min(most));
+        let width = (base_width + label_grow + choice_grow).max(actions_width).min(max_width);
+        crate::plugin_menu::note_card_grown(ctx, grow_key, width - base_width);
+        panel.width(width).grow_label(grow_key, base_width)
     };
     let x = panel.bounded_anchor(ctx).x;
     let width = panel.width.min(drag_bounds.width().max(0.0));
@@ -9275,6 +9282,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Err(error) => d.refuse(app, error),
         }
     }
+    crate::plugin_menu::settle_docked_card(ctx, grow_key, grow_key);
     cancel |= !keep;
     // A Mirror whose preview has not set its operation yet sets it now (#17377). When that
     // changes what the Operation row showed, the window stays open showing it, with a note, and

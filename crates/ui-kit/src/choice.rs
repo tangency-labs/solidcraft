@@ -1,6 +1,5 @@
 //! Choice elements for dense cards; see `docs/ui-kit.md` for tokens and usage.
 use super::{
-    fields::dropdown,
     layout::{label, section},
     metrics::*,
     text::paint_text,
@@ -84,18 +83,25 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
         .iter()
         .map(|option| ui.painter().layout_no_wrap((*option).to_owned(), crate::type_face::semibold(font_size), t.form_ink).size().x)
         .fold(0.0, f32::max);
-    let need = if intrinsic { total } else { (widest + 2.0 * t.space_8) * options.len() as f32 };
+    // Equal segments need the room of the widest, segments as wide as their own words that of them
+    // all. Proportional ones shrink together, for as long as each word still fits its segment.
+    let need = if intrinsic {
+        total
+    } else if proportional {
+        total * natural.iter().map(|width| 1.0 - t.space_16 / width.max(t.space_16)).fold(0.0, f32::max)
+    } else {
+        (widest + 2.0 * t.space_8) * options.len() as f32
+    };
     if enabled.is_empty()
         && disabled.is_empty()
         && disabled_reasons.is_empty()
-        && !proportional
         && !compact
         && !super::fits_steadily(ui, label(ui), need, segment_width * options.len() as f32)
     {
         let before = *selected;
         let id = format!("segments_fallback_{}", label(ui));
-        dropdown(ui, &id, selected, options);
-        return *selected != before;
+        let picked = super::fields::dropdown_in_place_of_segments(ui, &id, selected, options, targets);
+        return picked || *selected != before;
     }
     let desired = if intrinsic { total.min(dimension(ui.available_width())) } else { dimension(ui.available_width()) };
     let (rect, response) = ui.allocate_exact_size(
