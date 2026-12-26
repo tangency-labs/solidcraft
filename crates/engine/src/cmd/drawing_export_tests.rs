@@ -150,6 +150,39 @@ fn a_title_blocks_text_is_written_as_filled_outlines() {
     assert_eq!(png, scene_png(&s, sheet, PngOptions { dpi: 50.0, colour: PngColour::Grey }));
 }
 
+/// A drawing held until it is updated is read as the sheet page shows it, but an export never goes
+/// without a text whose font the window is still searching for. The character is this test's alone.
+#[test]
+fn a_held_drawings_export_waits_for_a_texts_font() {
+    let (mut s, sheet, _) = front_and_top();
+    let block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block}));
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let hold = solidcraft_sketch::fallback::gate::hold('\u{31f0}');
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block_overrides": {"title": "Plate \u{31f0}"}}));
+    // Its views are drawn: only the text is left to wait for.
+    run(&mut s, "drawing.update", json!({}));
+    let svg = exported(&mut s, json!({"sheet": ids::encode(sheet)}));
+    drop(hold);
+    assert_eq!(String::from_utf8(svg).unwrap(), String::from_utf8(scene_svg(&s, sheet)).unwrap());
+}
+
+/// The same for a dimension's text in such a drawing.
+#[test]
+fn a_held_drawings_export_waits_for_a_dimensions_font() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let hold = solidcraft_sketch::fallback::gate::hold('\u{31f1}');
+    let p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}});
+    let added = run(&mut s, "drawing.dimension.add", p)["dimension"].clone();
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": added, "set": {"override_text": "\u{31f1} 100"}}));
+    // Its views are drawn: only the text is left to wait for.
+    run(&mut s, "drawing.update", json!({}));
+    let svg = exported(&mut s, json!({"sheet": ids::encode(sheet)}));
+    drop(hold);
+    assert_eq!(String::from_utf8(svg).unwrap(), String::from_utf8(scene_svg(&s, sheet)).unwrap());
+}
+
 /// With a path the file holds the same SVG and the reply names it instead.
 #[test]
 fn a_path_gets_the_svg_written_to_it() {

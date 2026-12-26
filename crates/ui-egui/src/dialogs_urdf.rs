@@ -53,7 +53,7 @@ pub fn params(f: &UrdfExport, path: &str) -> Result<Value, String> {
     for (key, label, text) in [("effort", "Joint effort", &f.effort), ("velocity", "Joint velocity", &f.velocity)] {
         let text = text.trim();
         if !text.is_empty() {
-            let x = text.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0);
+            let x = crate::ui_kit::parse_number(text).filter(|x| *x > 0.0);
             let x = x.ok_or_else(|| format!("{}: {}", solidcraft_ui_text::tr_label(label), solidcraft_ui_text::tr_label("urdf.positive_number")))?;
             p[key] = json!(x);
         }
@@ -124,6 +124,14 @@ mod tests {
             p,
             json!({"path": "r.urdf", "format": "urdf", "mimic": false, "place_meshes": true, "mesh_prefix": "package://r/meshes/", "effort": 5.0, "velocity": 2.5})
         );
+    }
+
+    #[test]
+    fn the_numbers_take_a_decimal_comma() {
+        let f = UrdfExport { effort: "5,5".into(), velocity: "0,25".into(), ..form() };
+        let p = params(&f, "r.urdf").unwrap();
+        assert_eq!((&p["effort"], &p["velocity"]), (&json!(5.5), &json!(0.25)));
+        assert!(params(&UrdfExport { effort: "1.234,5".into(), ..form() }, "r.urdf").is_err(), "not guessed at");
     }
 
     #[test]
