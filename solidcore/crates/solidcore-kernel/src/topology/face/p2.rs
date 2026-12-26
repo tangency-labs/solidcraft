@@ -87,8 +87,8 @@
 //!   move of its end turned a sphere's meridian, a line in UV, up to 69 mm off its edge. Where
 //!   either trim is seen farther from its edge than the tolerance of its edge and of the corner,
 //!   and was not before (`leaves_edge`), both are put back and the gap stays, as one too wide
-//!   to close does. Beside a pole is where the trim moved over ten times as far as its end
-//!   (`turned_at_a_pole`): a surface's pole can lie far from the corner.
+//!   to close does. Beside a pole is where the trim moved over half as far again as its
+//!   end (`turned_at_a_pole`): a surface's pole can lie far from the corner.
 //! - **Not upstream (#14257): the end move is spread.** Upstream moves each trim's end
 //!   control point alone onto the vertex's UV point, which turns the end control leg by
 //!   any angle when the gap is not small against it (WR-794). Here the control points
@@ -4334,10 +4334,14 @@ fn leaves_edge(
 }
 
 /// Not upstream (#29854): whether the edit of a trim's end that made `after` of `before` moved the
-/// trim on `surface` over ten times as far as it moved the end. A step that closes a gap moves a
-/// trim about as far as its end, but not beside a pole, where the end hardly moves. A surface can
-/// have a pole far from the corner, as a torus wider than its ring has where it crosses its axis
-/// (#40001): a trim there is no farther off its edge than the gap was wide. Where a point can't be
+/// trim on `surface` farther than it moved the end, by over half as much again. A step that closes a
+/// gap moves a trim about as far as its end, but not beside a pole, where the end hardly moves: a
+/// ball's meridian that ends a fifth of its radius from the pole moves twice as far.
+///
+/// A surface can have a pole far from the corner, as a torus wider than its ring has where it
+/// crosses its axis (#40001). There a rim's trim is no farther off its edge than the gap was wide:
+/// the step runs along the rim, and moves no point of it farther than the end but by the uneven
+/// pace of its parameter, up to 1.18 times on a rational quarter arc. Where a point can't be
 /// evaluated the step counts as one beside a pole.
 fn turned_at_a_pole(k: &Kernel, surface: &Surface, before: &Curve, after: &Curve) -> Result<bool> {
     const PIECES: u32 = 8;
@@ -4361,7 +4365,7 @@ fn turned_at_a_pole(k: &Kernel, surface: &Surface, before: &Curve, after: &Curve
             inside = inside.max(moved);
         }
     }
-    Ok(inside > 10.0 * ends)
+    Ok(inside > 1.5 * ends)
 }
 
 /// Not upstream (#18162): after [`fix_uv_trim_curves_notified`] edited the UV trim held at

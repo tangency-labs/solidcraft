@@ -9329,7 +9329,7 @@ fn a_barrel_whose_torus_leans_a_hair_and_starts_beside_its_rims_keeps_its_side()
             faces.push(w.face(&[(rim, way)], plane));
         }
         let text = w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)");
-        let below = |z: f64| a * a * z + a * (z * across(z) + b * b * (z / b).det_asin()) + b * b * z - z.powi(3) / 3.0;
+        let below = |z: f64| a * a * z + a * (z * across(z) + b * b * (z / b).det_asin()) + b * b * z - z * z * z / 3.0;
         let volume = std::f64::consts::PI * (below(ends[1]) - below(ends[0]));
         let case = format!("ring {a}, tube {b}");
         let imp = step_import(&text).unwrap_or_else(|e| panic!("{case}: {e}"));

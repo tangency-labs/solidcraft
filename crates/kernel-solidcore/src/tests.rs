@@ -1988,6 +1988,31 @@ fn a_box_corner_beside_a_balls_poles_builds() {
     }
 }
 
+/// #29854: half a ball and a box whose corner lies `a` from the ball's axis, a side of it 0.00002
+/// past the axis. A meridian of the ball ends up to a fifth of the radius from the pole here, and the
+/// step that joins it to the next edge moves it only twice as far as its end: too little for a
+/// limit of ten times, with which these were refused.
+///
+/// By hand: a quarter of the cap past `a`, pi (r - a)^2 (2 r + a) / 3, less half the slab of
+/// thickness h between the axis and the side, h (r^2 acos(a / r) - a sqrt(r^2 - a^2)).
+#[test]
+fn half_a_ball_meets_a_box_corner_a_fifth_of_its_radius_from_the_pole() {
+    let h = 2e-5;
+    for (r, a) in [(25.0_f64, 5.0_f64), (55.44, 11.088), (60.0, 4.487)] {
+        let below = box_solid(Vec3::new(-2.5 * r, -2.5 * r, -2.5 * r), Vec3::new(2.5 * r, 2.5 * r, 0.0)).unwrap();
+        let tool = box_solid(Vec3::new(a, h, -2.5 * r), Vec3::new(a + 2.5 * r, h + 2.5 * r, 2.5 * r)).unwrap();
+        let cap = PI * (r - a) * (r - a) * (2.0 * r + a) / 3.0;
+        let want = cap / 4.0 - h * (r * r * (a / r).det_acos() - a * (r * r - a * a).sqrt()) / 2.0;
+        let made = validating(Validation::EachFeature, || {
+            let half = boolean(&sphere(Vec3::ZERO, r).unwrap(), &below, BoolOp::Cut)?.unwrap();
+            let made = boolean(&half, &tool, BoolOp::Intersect)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-9, "radius {r}, corner at {a}: {got} against {want}");
+    }
+}
+
 /// #29854: a box whose upright edge passes exactly the tolerance, 0.00002, beside a ball's axis, on
 /// a side that goes through it. The intersection built before a pole that far off an edge was kept
 /// from splitting it, and must go on building: refused so, it is done again with the split.

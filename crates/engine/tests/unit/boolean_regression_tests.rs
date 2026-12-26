@@ -9459,7 +9459,8 @@ fn a_leaning_barrel_saved_by_0_73_0_opens_with_its_side() {
         if shown_first {
             opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         }
-        opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "reuse_import": false})).unwrap();
+        let answer = opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "reuse_import": false})).unwrap();
+        assert!(!answer.to_string().contains("came out differently"), "shown first {shown_first}: {answer}");
         let said = opened.settle_recheck(true);
         assert!(said.is_empty(), "shown first {shown_first}: {said:?}");
         let m = opened.execute("inspect.measure", &json!({})).unwrap();
