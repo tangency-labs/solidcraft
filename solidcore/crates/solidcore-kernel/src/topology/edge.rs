@@ -180,8 +180,8 @@ use crate::topology::topology::Topology;
 use crate::topology::topology::{self as topo};
 use crate::topology::vertexuse as vu1;
 use crate::topology::{
-    Brep, Edge, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopuseId, RegionId, ShellId, VertexId,
-    VertexuseId,
+    Brep, BrepEdit, Edge, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopuseId, RegionId, ShellId,
+    VertexId, VertexuseId,
 };
 
 pub use crate::topology::edgeuse::p1::{
@@ -1011,11 +1011,11 @@ fn sector_at_edge(
         for &eu in cands {
             match radial_sector_classify_at_edge(
                 k,
-                b,
+                (&mut *b).into(),
                 e,
                 param,
                 eu,
-                other.as_deref_mut(),
+                other.as_deref_mut().map(BrepEdit::new),
                 classify_eu,
             ) {
                 Ok(Some(RadialSectorClass::Inside)) => {
@@ -1092,20 +1092,20 @@ pub fn lamina_side_at_edge(
 /// without a shell.
 pub fn find_radial_sector_at_edge(
     k: &Kernel,
-    b: &mut Brep,
+    mut b: BrepEdit<'_>,
     e: EdgeId,
-    mut other: Option<&mut Brep>,
+    mut other: Option<BrepEdit<'_>>,
     classify_eu: EdgeuseId,
     required_orientation: OrientType,
 ) -> Result<Option<EdgeuseId>> {
     let mut cands = Vec::new();
-    for eu in edgeuses(b, e, None, None)? {
-        eu1::shell(b, eu)?.ok_or_else(|| null("FindRadialSector: edge use without shell"))?;
-        if eu1::orientation(b, eu)? == required_orientation {
+    for eu in edgeuses(&b, e, None, None)? {
+        eu1::shell(&b, eu)?.ok_or_else(|| null("FindRadialSector: edge use without shell"))?;
+        if eu1::orientation(&b, eu)? == required_orientation {
             cands.push(eu);
         }
     }
-    if cands.is_empty() || (cands.len() == 1 && is_wire(b, e)?) {
+    if cands.is_empty() || (cands.len() == 1 && is_wire(&b, e)?) {
         return Ok(None);
     }
     // unlike `sector_at_edge`, which stops at the first edge use that reads `Inside`, every
@@ -1118,11 +1118,11 @@ pub fn find_radial_sector_at_edge(
         for &eu in &cands {
             match radial_sector_classify_at_edge(
                 k,
-                b,
+                b.reborrow(),
                 e,
                 param,
                 eu,
-                other.as_deref_mut(),
+                other.as_mut().map(BrepEdit::reborrow),
                 classify_eu,
             ) {
                 Ok(Some(RadialSectorClass::Inside)) => inside.push(eu),
@@ -3342,7 +3342,7 @@ fn set_curve_with_identity(
 
     // update the value
     b.edge_mut(e)?.curve = new_curve;
-    b.geometry_owner_keys.insert(EntityRef::Edge(e), this);
+    b.set_geometry_owner_key(EntityRef::Edge(e), Some(this));
 
     // side effect: Add to spatial cache.
     if options.call_notify && has_brep {
@@ -3538,7 +3538,7 @@ fn blend_edgeuse_unless(
         // `SE`: a failing step-off keeps what it wrote into the same locals
         for (eu, ev) in [(cur0, &mut ev0), (cur1, &mut ev1)] {
             shell_step_off_status(eu2::evaluate_binormal_step_off_into(
-                k, b, eu, test_param, step_off, &opts, ev,
+                k, &mut *b, eu, test_param, step_off, &opts, ev,
             ))?;
         }
         let (pnt, fu_normal) = (ev0.point, ev0.face_normal);
@@ -3651,6 +3651,82 @@ pub mod notification_test_support {
 mod tests {
 
     use super::*;
+
+    /// #40977: the sector two blocks meet in along an edge is read without writing to either, so
+    /// a check that lends them copy on write copies neither. Where a UV trim curve is missing the
+    /// reading builds it: that block alone is saved first and put back as it came, and the
+    /// sector is the same one.
+    #[test]
+    fn a_sector_read_saves_a_body_only_where_it_builds_a_trim_curve() {
+        let mut k = Kernel::default();
+        let mut block = |at: f64| {
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Vec3::new(at, at, 0.0),
+                2.0,
+                2.0,
+                2.0,
+            )
+            .unwrap();
+            let faces: Vec<FaceId> = b.faces().iter().map(|(f, _)| f).collect();
+            for f in faces {
+                crate::topology::trimming_tools::create_uv_trim_curves(&k, &mut b, f).unwrap();
+            }
+            b
+        };
+        let (mut one, mut two) = (block(0.0), block(2.0));
+        // the edge both have at x = y = 2
+        let shared = |b: &Brep| {
+            b.edges()
+                .iter()
+                .find(|(_, e)| {
+                    let c = e.curve.as_ref().unwrap();
+                    [e.interval.min(), e.interval.max()].iter().all(|&t| {
+                        let p = c.evaluate_point(&k, t).unwrap();
+                        (p.x - 2.0).abs() < 1e-12 && (p.y - 2.0).abs() < 1e-12
+                    })
+                })
+                .unwrap()
+                .0
+        };
+        let (e, of) = (shared(&one), shared(&two));
+        let wall = edgeuses(&two, of, None, None).unwrap()[0];
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        // the sector, and whether each block was written to
+        let read = |one: &mut Brep, two: &mut Brep| {
+            one.with_rollback_on_write(
+                |mut one| {
+                    two.with_rollback_on_write(
+                        |mut two| {
+                            let sector = find_radial_sector_at_edge(
+                                &k,
+                                one.reborrow(),
+                                e,
+                                Some(two.reborrow()),
+                                wall,
+                                OrientType::Same,
+                            )?;
+                            Ok((sector, one.wrote(), two.wrote()))
+                        },
+                        |_| false,
+                    )
+                },
+                |_| false,
+            )
+            .unwrap()
+        };
+        let (sector, wrote_one, wrote_two) = read(&mut one, &mut two);
+        assert!(sector.is_some());
+        assert_eq!((wrote_one, wrote_two), (false, false));
+
+        let faces: Vec<FaceId> = two.faces().iter().map(|(f, _)| f).collect();
+        for f in faces {
+            crate::topology::face::p1::remove_uv_trim_curves(&mut two, f).unwrap();
+        }
+        let before = (value(&one), value(&two));
+        assert_eq!(read(&mut one, &mut two), (sector, false, true));
+        assert_eq!((value(&one), value(&two)), before);
+    }
 
     #[test]
     fn cancellation_status_trimmed_curve_handler_preserves_control_errors() {

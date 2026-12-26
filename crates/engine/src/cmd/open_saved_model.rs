@@ -10,7 +10,8 @@
 //! A body an older version kept as saved, because it could not read the feature that makes it, is
 //! there twice once that feature builds again: one of the two is left out
 //! ([`super::kept_body::settle_built_again`]), as part of the open, so Undo never brings it back.
-//! A body the rebuild has and the saved model has not is shown, and said.
+//! A body the rebuild has and the saved model has not is shown, and said, unless a body kept as it
+//! was saved already contains it: then it goes with the rebuilt one.
 //! A step that built when the design was saved and fails now is named. The bodies it works on that
 //! the saved model no longer has, such as the tool of a Combine, were used up by it: a Remove
 //! feature takes them away again (in the same undo step), unless a body that differs could not be
@@ -279,11 +280,14 @@ fn edge_lengths(
     Some(lengths)
 }
 
-/// The faces of `a`, and those of `b`, that are not the other's surface within `tol` in the same
-/// place in the order.
-fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> [Vec<usize>; 2] {
-    let surface_tol = body_tolerance(a).min(tol);
-    let same = |i: usize| a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
+/// The faces of `a`, and those of `b`, that are not the other's surface within `tol` (a spline's
+/// within `spline_tol`) in the same place in the order.
+fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64, spline_tol: f64) -> [Vec<usize>; 2] {
+    let stated = body_tolerance(a);
+    let same = |i: usize| {
+        let surface_tol = stated.min(if analytic(a, i) { tol } else { spline_tol });
+        a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol))
+    };
     [a, b].map(|x| (0..x.face_count()).filter(|i| !same(*i)).collect())
 }
 
@@ -294,7 +298,7 @@ fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol:
 /// its stated tolerance. `false` too where those faces are all planes, cylinders, cones, spheres
 /// and tori, which their edges hold in place.
 fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    let [of_a, of_b] = other_surfaces(a, b, SNUG);
+    let [of_a, of_b] = other_surfaces(a, b, SNUG, SNUG);
     if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
         return false;
     }
@@ -313,10 +317,10 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 
 /// The area, volume or centre of mass that differs between bodies `a` and `b` whose corners, edges and faces lie in
 /// the same places, said in plain words. Only the faces that are not the same surface in the same
-/// place in the order have their area measured, and none where all of those are planes, cylinders,
-/// cones, spheres and tori, which cannot fold between the same edges. The volume is measured then
-/// too only where a face points the other way ([`points_another_way`]). A body that cannot be
-/// measured is not said to differ.
+/// place in the order (a spline to the last digit) have their area measured, and none where all of
+/// those are planes, cylinders, cones, spheres and tori, which cannot fold between the same edges.
+/// The volume is measured then too only where a face points the other way ([`points_another_way`]).
+/// A body that cannot be measured is not said to differ.
 ///
 /// What may differ follows from the faces lying within `tol` of each other. Moving a face's rim by
 /// `tol` changes its area by up to `tol` times the rim's length. Moving the face itself changes it
@@ -333,7 +337,9 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 /// the body's reach (no point of it is farther from its centre than its box's diagonal). A sheet's
 /// centre also moves with its faces, by up to `tol`.
 fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
-    let [of_a, of_b] = other_surfaces(a, b, tol);
+    // A spline within the tolerance of the other and not the same to the last digit was read
+    // another way: a ring whose ends were a hair apart was covered in part between the same edges.
+    let [of_a, of_b] = other_surfaces(a, b, tol, 0.0);
     // The area that may differ; `None` where no face can fold, and only a turned one is looked for.
     let area_tol = if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
         if !points_another_way(a, b, &of_a, tol) {
@@ -1383,7 +1389,8 @@ fn free_name(doc: &Document, name: String) -> String {
 struct Early {
     saved: Arc<SavedModel>,
     opened: Arc<Document>,
-    /// The model as rebuilt before the edit.
+    /// The model as rebuilt before the edit: every step, and what it ends with.
+    model: solidcraft_doc::Model,
     rebuilt: Arc<ModelState>,
     /// The bodies of it that came out differently: name and how.
     bodies: Vec<(String, String)>,
@@ -1435,8 +1442,18 @@ fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str, used: &BTre
 ///   saved body, or of one joined into a saved body since. The pieces of a body that a kept one only
 ///   cuts are that body's;
 /// - what a later step separates or copies from such a piece: that step had no body to work on;
-/// - a copy a step built then too, called otherwise now because a piece has its name.
-fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebuilt: &ModelState) -> BTreeMap<String, String> {
+/// - a copy a step built then too, called otherwise now because a piece has its name;
+/// - a body a step built then too makes now and that lies in one of the bodies `differing` from their
+///   rebuild, or would had it been moved with it ([`moved_with`]): that step parts the body now.
+///   Where it lies says whose it is, since the pieces of one body are named after another where it
+///   was parted before, and after none by a join (#38620).
+fn made_of_saved(
+    doc: &Document,
+    built: &BTreeSet<u64>,
+    saved: &ModelState,
+    rebuilt: &ModelState,
+    differing: &[&ModelBody],
+) -> BTreeMap<String, String> {
     let mut held: BTreeMap<&str, &str> = saved.bodies.iter().map(|body| (body.name.as_str(), body.name.as_str())).collect();
     for step in doc.features.iter().rev().filter(|step| built.contains(&step.id)) {
         if let FeatureKind::Combine { target, tools, .. } = &step.kind
@@ -1477,10 +1494,35 @@ fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebu
         let more: Vec<_> =
             new.iter().filter(|body| !found.contains_key(&body.name)).filter_map(|body| Some((body.name.clone(), holder(body)?))).collect();
         if more.is_empty() {
-            return found;
+            break;
         }
         found.extend(more);
     }
+    for body in new.iter().filter(|body| built.contains(&body.feature)) {
+        let holds = |whole: &&&ModelBody| {
+            let Some(there) = moved_with(body, rebuilt.body(&whole.name).unwrap_or(whole)) else { return false };
+            lies_in(&there, &whole.body) && solidcraft_kernel::interiors_disjoint(&there, &whole.body) != Some(true)
+        };
+        // The one it was found to be of, where that holds it too.
+        let mut held_by = differing.iter().filter(holds);
+        let Some(first) = held_by.next() else { continue };
+        if !found.get(&body.name).is_some_and(|name| first.name == *name || held_by.any(|whole| whole.name == *name)) {
+            found.insert(body.name.clone(), first.name.clone());
+        }
+    }
+    found
+}
+
+/// `piece` where it would be had each Move made of `whole` since moved it too: a Move names the
+/// bodies it moves, and the one that moved the saved whole leaves a piece the rebuild parts from it
+/// where it was. `None` where it can't be moved.
+fn moved_with(piece: &ModelBody, whole: &ModelBody) -> Option<solidcraft_kernel::Body> {
+    let (from, to) = (piece.support_frame(), whole.support_frame());
+    if from == to {
+        return Some(piece.body.clone());
+    }
+    let since = solidcraft_doc::mat_mul(&to, &solidcraft_doc::mat_inverse(&from)?);
+    solidcraft_kernel::transform_matrix(&piece.body, since).ok()
 }
 
 /// [`keep_saved_model`] for the design `s`, edited since it opened. Of the bodies that came out
@@ -1521,9 +1563,12 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     let refused = refused_steps(&s.model.results, &early.refused);
     let used_before = all_used_up(&early.opened, early.refused.iter().copied(), &original, &early.rebuilt);
     let used = all_used_up(&s.doc, refused.iter().map(|step| step.feature), &saved, &now);
+    // An edit of a body that a refused step used up is no edit of the saved body, which may only
+    // have a face of it. Once the edit took that step away, its bodies are there on their own: that
+    // is an edit of the saved body, which still shows what the step did.
     let edit_changed = |name: &str| {
-        let was = with_pieces(&original, &early.rebuilt, name, &used_before);
-        let is = with_pieces(&saved, &now, &now_called(name), &used);
+        let was = stands_for(&early.model, &original, &early.rebuilt, name, &used_before);
+        let is = stands_for(&s.model, &saved, &now, &now_called(name), &used);
         let new_piece = is.iter().any(|n| !was.iter().any(|w| now_called(w) == *n));
         new_piece
             || was.iter().any(|w| match (early.rebuilt.body(w), now.body(&now_called(w))) {
@@ -1643,7 +1688,9 @@ fn keep_bodies(
             used.push((step, bodies.into_iter().collect()));
         }
     }
-    let all_used = all_used_up(&s.doc, refused.iter().map(|step| step.feature), saved_state, &rebuilt);
+    // Those bodies, and the ones that stay: none goes with a kept body that holds it or has a face of it.
+    let mut apart = all_used_up(&s.doc, refused.iter().map(|step| step.feature), saved_state, &rebuilt);
+    apart.extend(edited.iter().flat_map(|edited| edited.stay.iter().cloned()));
     let total = changes.len();
     if total == 0 && used.is_empty() {
         return (warnings, BTreeMap::new());
@@ -1657,7 +1704,7 @@ fn keep_bodies(
     };
     // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
     // front of it would hide what Update Links brings from the file, so it is shown as rebuilt.
-    let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
+    let mut candidates: Vec<(&ModelBody, String, bool, Frozen, std::collections::BTreeSet<String>)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
         let linked = linked_component(&before.doc, body).or_else(|| rebuilt.body(&body.name).and_then(|b| linked_component(&before.doc, b)));
@@ -1675,7 +1722,7 @@ fn keep_bodies(
             continue;
         }
         match freeze_as_saved(s, body) {
-            Ok(frozen) => candidates.push((body, why, still_built, frozen)),
+            Ok(frozen) => candidates.push((body, why, still_built, frozen, stands_for(&s.model, saved_state, &rebuilt, &body.name, &apart))),
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
     }
@@ -1693,7 +1740,8 @@ fn keep_bodies(
     }
     // A step edited since the design opened makes what the edit asks for, not what was saved.
     let steps: BTreeSet<u64> = model.built_features().into_iter().filter(|id| opened.feature(*id) == before.doc.feature(*id)).collect();
-    let mut of_saved = made_of_saved(&before.doc, &steps, saved_state, &rebuilt);
+    let to_keep: Vec<&ModelBody> = candidates.iter().map(|(body, ..)| *body).collect();
+    let mut of_saved = made_of_saved(&before.doc, &steps, saved_state, &rebuilt, &to_keep);
     of_saved.retain(|name, _| !used.iter().any(|(_, bodies)| bodies.contains(name)));
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
@@ -1702,18 +1750,33 @@ fn keep_bodies(
         let mut doc: Document = (*before.doc).clone();
         let mut kept: Vec<Kept> = Vec::new();
         let mut failed: Vec<usize> = Vec::new();
-        for (i, (body, why, still_built, frozen)) in candidates.iter().enumerate() {
+        // The new bodies taken away so far: one that two saved bodies contain goes once.
+        let mut gone = std::collections::BTreeSet::new();
+        for (i, (body, why, still_built, frozen, stood_for)) in candidates.iter().enumerate() {
             // Replacing the saved whole must also remove pieces that exist only
-            // because this rebuild separated it. Bodies already saved separately stay.
-            let mut removed = with_pieces(saved_state, &rebuilt, &body.name, &all_used);
-            removed.extend(of_saved.iter().filter(|(_, holder)| **holder == body.name).map(|(name, _)| name.clone()));
+            // because this rebuild separated it. Bodies already saved separately stay, and a piece
+            // that lies in another saved body goes with that one.
+            let here = |name: &&String| of_saved.get(*name).is_none_or(|holder| *holder == body.name);
+            let stood_for: BTreeSet<String> = stood_for.iter().filter(here).cloned().collect();
+            let mut own = BTreeSet::from([body.name.clone()]);
+            add_split_pieces(&mut own, saved_state, &rebuilt);
+            own.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
+            // Of a body that is not built any more, only others it contains are left to take away.
+            let others = !*still_built && !stood_for.is_subset(&own);
+            let mut removed = stood_for;
+            removed.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
+            let made = of_saved.iter().filter(|(name, holder)| **holder == body.name && !apart.contains(*name));
+            removed.extend(made.map(|(name, _)| name.clone()));
+            removed.retain(|name| !gone.contains(name));
             if !*still_built {
                 removed.remove(&body.name);
             }
-            removed.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
             let removed: Vec<BodyName> = removed.into_iter().map(BodyName).collect();
-            match keep_body(&mut doc, &before.doc, body, &removed, frozen) {
-                Ok(k) => kept.push(Kept { index: i, why: why.clone(), ..k }),
+            match keep_body(&mut doc, &before.doc, body, (&removed, others), frozen) {
+                Ok(k) => {
+                    kept.push(Kept { index: i, why: why.clone(), ..k });
+                    gone.extend(removed.into_iter().map(|b| b.0));
+                }
                 Err(e) => {
                     warnings.push(not_kept(&body.name, why, &e.to_string()));
                     failed.push(i);
@@ -1884,12 +1947,53 @@ struct Kept {
     map: std::collections::BTreeMap<String, Option<String>>,
 }
 
+/// The bodies of `rebuilt` that the body `name` of `saved` stands for: itself with its pieces
+/// ([`with_pieces`]), and those it already contains with theirs (#35653). A Join merged them then
+/// and leaves them apart now: shown beside it, their material would be there twice. Those of
+/// `apart` do not count as contained: a step that fails now had used them up, and a Cut leaves
+/// a face of its tool on the body too.
+fn stands_for(model: &solidcraft_doc::Model, saved: &ModelState, rebuilt: &ModelState, name: &str, apart: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut names = with_pieces(saved, rebuilt, name, apart);
+    let Some(body) = saved.body(name) else { return names };
+    let again = rebuilt.body(name);
+    for new in rebuilt.bodies.iter().filter(|b| saved.body(&b.name).is_none()) {
+        if contains(model, body, again, new) {
+            names.extend(with_pieces(saved, rebuilt, &new.name, apart).into_iter().filter(|name| !apart.contains(name)));
+        }
+    }
+    names
+}
+
+/// Whether the saved body `saved` already contains the rebuilt body `new`: it has a face that `new`
+/// had when its feature made it, and that the rebuild of `saved` (`again`) has not. A face `new` got
+/// later does not count: a tool joined to `saved` then may be on `new` now.
+fn contains(model: &solidcraft_doc::Model, saved: &ModelBody, again: Option<&ModelBody>, new: &ModelBody) -> bool {
+    let faces = |body: &ModelBody| -> std::collections::BTreeSet<String> {
+        let names = face_names(body);
+        names.iter().filter(|n| !n.is_empty()).map(|n| strip_piece(n).to_string()).collect()
+    };
+    let Some(made) = model.result(new.feature).and_then(|r| r.state.body(&new.name)).map(faces) else { return false };
+    let (had, has) = (faces(saved), again.map(faces).unwrap_or_default());
+    made.iter().any(|n| had.contains(n) && !has.contains(n))
+}
+
+/// What the Remove feature in front of a saved body is called, before that body's name, when it
+/// takes away only other bodies the saved one contains: the body itself is not built (#35653).
+pub(super) const REMOVE_OTHERS: &str = "Remove Bodies in ";
+
 /// Put the saved `body` (`frozen`) in `doc` where the history marker is, as adding a feature
-/// does: a Remove feature for the rebuilt body and its newly separated pieces, and a base
+/// does: a Remove feature for the rebuilt body and the new bodies that go with it, and a base
 /// feature with its B-rep. A body that had no material of its own took its copy seed's in
 /// `opened` (the design as it opened); the base feature makes it no copy any more, so that
-/// material becomes its own. All or nothing: on an error `doc` is as it was.
-fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &[BodyName], frozen: &Frozen) -> crate::Result<Kept> {
+/// material becomes its own. With `others`, the rebuilt body is not among the `removed`, and the
+/// Remove feature is called so ([`REMOVE_OTHERS`]). All or nothing: on an error `doc` is as it was.
+fn keep_body(
+    doc: &mut Document,
+    opened: &Document,
+    body: &ModelBody,
+    (removed, others): (&[BodyName], bool),
+    frozen: &Frozen,
+) -> crate::Result<Kept> {
     let (step, records) = match &frozen.payload {
         FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
         FrozenPayload::Step(st) => (st.clone(), None),
@@ -1897,7 +2001,7 @@ fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &
     let mut next = doc.clone();
     let mut added = Vec::new();
     if !removed.is_empty() {
-        let name = free_name(&next, format!("Remove {}", body.name));
+        let name = free_name(&next, format!("{}{}", if others { REMOVE_OTHERS } else { "Remove " }, body.name));
         added.push(next.add_feature(FeatureKind::Remove { bodies: removed.to_vec(), body_features: Vec::new() }, Some(&name))?);
     }
     let base_name = free_name(&next, format!("{} Saved Model", body.name));
@@ -2335,17 +2439,34 @@ impl Session {
         }
     }
 
+    /// The faces of rounds have their names of today ([`super::round_names`]), in the undo and redo steps
+    /// too: after an edit the saved bodies no longer say which faces they were.
+    fn rounds_named(&mut self) {
+        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| step.doc.rounds_named_before) {
+            Arc::make_mut(&mut step.doc).rounds_named_before = false;
+        }
+        if self.doc.rounds_named_before {
+            let saved = Arc::ptr_eq(&self.saved, &self.doc);
+            self.doc_mut().rounds_named_before = false;
+            if saved {
+                self.saved = self.doc.clone();
+            }
+        }
+    }
+
     /// The names of the pieces joins split bodies into are settled ([`super::piece_names`]), in the undo
     /// and redo steps too, so what to check is said once.
     fn pieces_named(&mut self) {
-        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| step.doc.pieces_named_before) {
-            Arc::make_mut(&mut step.doc).pieces_named_before = false;
+        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| step.doc.pieces_named_before || step.doc.rounds_named_before) {
+            let doc = Arc::make_mut(&mut step.doc);
+            (doc.pieces_named_before, doc.rounds_named_before) = (false, false);
         }
-        if !self.doc.pieces_named_before {
+        if !self.doc.pieces_named_before && !self.doc.rounds_named_before {
             return;
         }
         let saved = Arc::ptr_eq(&self.saved, &self.doc);
-        self.doc_mut().pieces_named_before = false;
+        let doc = self.doc_mut();
+        (doc.pieces_named_before, doc.rounds_named_before) = (false, false);
         if saved {
             self.saved = self.doc.clone();
         }
@@ -2380,6 +2501,11 @@ impl Session {
     /// only a refresh that reuses every result, and the bodies' display is made already when the
     /// window asked for it ([`Session::draw_recheck_at`]).
     pub fn settle_recheck(&mut self, wait: bool) -> Vec<String> {
+        // What the rebuild settles is no change of the user's: rows checked before stay checked.
+        self.keeping_row_checks(false, |s| Ok(s.take_recheck(wait))).unwrap_or_default()
+    }
+
+    fn take_recheck(&mut self, wait: bool) -> Vec<String> {
         let Some(recheck) = self.recheck.take() else { return Vec::new() };
         if self.live_links.is_some() || self.active_sketch.is_some() || self.provisional {
             self.recheck = Some(recheck);
@@ -2402,12 +2528,18 @@ impl Session {
             if let Some(realigned) = &realigned {
                 self.take_piece_names(realigned);
             }
-            // Undoing the edit gives the design as it opened, each body there once.
+            // Undoing the edit gives the design as it opened, each body there once. The steps have the
+            // names of today by now, so that design is looked for with them.
             if let Some(kept) = &kept
                 && kept.before != recheck.doc
             {
-                self.settle_steps(&recheck.doc, &kept.before);
+                let mut opened = (*recheck.doc).clone();
+                if let Some(realigned) = &realigned {
+                    super::piece_names::take(&mut opened, realigned);
+                }
+                self.settle_steps(&opened, &kept.before);
             }
+            self.rounds_named();
             // The next rebuild settles the names of the pieces the edit made, of a join it switched
             // on; those stored now are not looked at again.
             // Edited meanwhile: what was worked out is of the design before the edit, and is not
@@ -2419,7 +2551,7 @@ impl Session {
                     rebuilt.state(),
                 );
                 let bodies = differs.iter().map(|(name, _, why)| (name.clone(), why.clone())).collect();
-                Some(Arc::new(Early { saved, opened: recheck.doc.clone(), rebuilt: state, bodies, refused, new }))
+                Some(Arc::new(Early { saved, opened: recheck.doc.clone(), model: rebuilt.clone(), rebuilt: state, bodies, refused, new }))
             });
             if early.is_some() {
                 self.recheck = Recheck::start_after(self.doc.clone(), None, None, early, self.model.state(), self.validation());
@@ -2950,19 +3082,17 @@ mod tests {
 
     /// The patch's edges picked from another one on: the same corners, edges, area and volume, with the
     /// crown turned by a third of a turn. That is another shape, alone and stitched to its prism, and
-    /// where the crown is steep only the centre of mass tells: from a crown of 0.25 between straight
-    /// sides, and of 0.3 between these bowed ones. Below that a point looked at on the face does.
+    /// where the crown is steep only the centre of mass tells.
     #[test]
     fn a_crowned_patch_turned_by_a_third_of_a_turn_is_another_shape() {
-        for (bow, crown, steep) in [(0.0, 0.25, true), (1.0, 0.2, false), (1.0, 0.4, true)] {
+        for (bow, crown) in [(0.0, 0.25), (1.0, 0.2)] {
             for (stitch, name) in [(false, "P"), (true, "J")] {
                 let [as_picked, again, second, third] = [0, 0, 1, 2].map(|first| capped(first, bow, crown, stitch));
                 let differs = |to: &Session| difference(as_picked.model.state().body(name).unwrap(), to.model.state().body(name));
-                assert_eq!(differs(&again), None, "sides bowed by {bow}, crown {crown}, {name}");
+                assert_eq!(differs(&again), None, "sides bowed by {bow}, {name}");
                 for turned in [&second, &third] {
                     let said = differs(turned).unwrap_or_default();
-                    let told = said.starts_with(super::CHANGED_CENTRE) || !steep && said.starts_with("its face through ");
-                    assert!(told, "sides bowed by {bow}, crown {crown}, {name}: {said}");
+                    assert!(said.starts_with(super::CHANGED_CENTRE), "sides bowed by {bow}, {name}: {said}");
                 }
             }
         }
@@ -2977,6 +3107,7 @@ mod tests {
         super::Early {
             saved,
             opened: opened.doc.clone(),
+            model: opened.model.clone(),
             rebuilt: opened.model.state(),
             bodies: Vec::new(),
             refused: refused.then_some(combine).into_iter().collect(),
