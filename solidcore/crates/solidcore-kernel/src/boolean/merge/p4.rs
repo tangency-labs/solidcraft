@@ -5026,7 +5026,7 @@ fn void_sided_cone(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
 /// Sorts `pairs` by the length of their first edge, an edge of `b`, the longest first; edges of
 /// one length, and those without a curve, stay in order, the latter last.
 fn longest_first(k: &Kernel, b: &Brep, pairs: &mut Vec<(EdgeId, EdgeId)>) -> Result<()> {
-    let mut by_length = Vec::with_capacity(pairs.len());
+    let mut by_length = Vec::new();
     for &pair in pairs.iter() {
         let edge = b.edge(pair.0)?;
         let length = match edge.curve.as_ref() {
