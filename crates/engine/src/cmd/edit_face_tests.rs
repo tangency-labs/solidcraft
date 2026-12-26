@@ -183,8 +183,8 @@ fn a_ruled_strip_that_would_cross_itself_keeps_a_smoother_far_edge() {
 /// #40960, the issue's script: strips 0.2436 wide leaning 54.3 degrees round the top rim of a wall
 /// of four curves, with round corners. The wall turns inwards by 4.5 degrees at one of its corners.
 /// Integrated from the curves apart from the kernel, the four strips are 30.21681 mm², 0.00137 of it
-/// overlaps at that corner, and the cones at the other three (they turn 61.671 degrees together) are
-/// 0.2436² / 2 · cos 54.3° · 1.07636 = 0.01863: 30.2341 in all. It came out 397.355.
+/// overlaps at that corner, and the cones at the other three, each about the bisector of its two
+/// walls' normals, are 0.01853 together: 30.2340 in all. It came out 397.355.
 #[test]
 fn round_cornered_strips_round_a_rim_with_an_inside_corner_are_as_wide_as_asked() {
     let mut s = Session::default();
@@ -229,7 +229,7 @@ fn round_cornered_strips_round_a_rim_with_an_inside_corner_are_as_wide_as_asked(
     let st = s.world_state().unwrap();
     let st = st.body("St").unwrap();
     let area = st.measure().unwrap().area;
-    assert!((area - 30.2341).abs() < 0.01, "{area} mm²");
+    assert!((area - 30.2340).abs() < 0.01, "{area} mm²");
     assert_eq!(st.body.face_count(), 7, "four strips and three cones");
 }
 
@@ -246,7 +246,7 @@ fn a_rim_strip_saved_by_0_72_0_opens_as_saved_and_undo_shows_it_as_wide_as_asked
     let area = |s: &Session| s.world_state().unwrap().body("St").unwrap().measure().unwrap().area;
     assert!((area(&s) - 397.355).abs() < 1e-2, "kept as saved: {}", area(&s));
     run(&mut s, "edit.undo", json!({}));
-    assert!((area(&s) - 30.2341).abs() < 0.01, "rebuilt: {}", area(&s));
+    assert!((area(&s) - 30.2340).abs() < 0.01, "rebuilt: {}", area(&s));
 }
 
 /// `ruled-strip-used-up-between-corners-0.72.0.sc`, saved by the 0.72.0 release CLI: three strips

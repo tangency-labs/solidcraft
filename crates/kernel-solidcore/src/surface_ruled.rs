@@ -1585,7 +1585,9 @@ impl Joint {
         }
         // Rounded: the incoming ruling turned into the outgoing one about an axis both keep the
         // same angle to (the reference direction, or the faces' normal: a cone), else about the
-        // axis square to both (a flat sector).
+        // axis square to both (a flat sector). Not about one that takes a half turn to bring the
+        // one to the other, whatever the corner: the normals of two faces about their own bisector,
+        // as the rulings of flat strips off two walls are.
         let mut axes: Vec<Vec3> = Vec::new();
         if let RuledMode::Angle { reference: Some(r), .. } = mode {
             axes.push(*r);
@@ -1597,7 +1599,8 @@ impl Joint {
         let axis = axes
             .into_iter()
             .find(|ax| {
-                (ea.ruling.dot(*ax) - eb.ruling.dot(*ax)).abs() <= 1e-9 && flat(ea.ruling, *ax).len() > 1e-6 && flat(eb.ruling, *ax).len() > 1e-6
+                let (pa, pb) = (flat(ea.ruling, *ax), flat(eb.ruling, *ax));
+                (ea.ruling.dot(*ax) - eb.ruling.dot(*ax)).abs() <= 1e-9 && pa.len() > 1e-6 && pb.len() > 1e-6 && (pa + pb).len() > 1e-6
             })
             .or_else(|| ea.ruling.cross(eb.ruling).normalized())
             .ok_or_else(|| refuse("the strips turn back on each other"))?;
@@ -2305,10 +2308,22 @@ mod tests {
         (p.x * q.y - p.y * q.x).det_atan2(p.x * q.x + p.y * q.y)
     }
 
+    /// The area of the sector between two strips at an outside corner of a wall that turns by `turn`.
+    /// Flat strips (`angle` 0 or π) have a fan between them, width² / 2 · turn. Leaning ones have a
+    /// cone about the bisector of the two walls' normals. Across that axis a ruling reaches
+    /// h = |cos(angle)| sin(turn / 2) to the one side, the other as far to the other side, and both
+    /// s = |sin(angle)| up or down: so the cone's radius is √(h² + s²) of the width, it turns by
+    /// 2 atan(h / s), and its area is width² / 2 · √(h² + s²) · 2 atan(h / s).
+    fn sector_area(turn: f64, width: f64, angle: f64) -> f64 {
+        let (h, s) = (angle.det_cos().abs() * (turn / 2.0).det_sin(), angle.det_sin().abs());
+        let fan = if s < 1e-9 { turn } else { h.det_hypot(s) * 2.0 * h.det_atan2(s) };
+        width * width / 2.0 * fan
+    }
+
     /// Strips off the top edges of `spans`, one after another (`closed`: round to the first), as
-    /// `r` says and with either corners, are those edges' strips, less what overlaps at each inside
-    /// corner, with a sector at each outside one: a cone of slant `width` turned by the corner,
-    /// width² / 2 · |cos(angle)| · turn. Neighbours share their sides, and nothing crosses itself.
+    /// `r` says and with round corners, are those edges' strips, less what overlaps at each inside
+    /// corner ([`overlap`]), with a sector at each outside one ([`sector_area`]). Neighbours share
+    /// their sides, and nothing crosses itself.
     fn assert_strips(b: &Body, spans: &[[(f64, f64); 4]], closed: bool, r: &Ruled, angle: f64, told: &str) {
         let at: Vec<Vec3> = spans.iter().map(|s| cubic(s, 0.5).0).map(|p| Vec3::new(p.x, p.y, 20.0)).collect();
         let s = ruled_surface(b, &at, r).unwrap_or_else(|e| panic!("{told}: {e}"));
@@ -2320,11 +2335,11 @@ mod tests {
         for i in 0..n - usize::from(!closed) {
             let (x, y) = (&spans[i], &spans[(i + 1) % n]);
             // The strip leaves to the left where σ cos(angle) > 0: a turn to the left is inside there.
-            let turn = corner_turn(x, y) * side * up.det_cos();
-            if turn > 0.0 {
+            let turn = corner_turn(x, y);
+            if turn * side * up.det_cos() > 0.0 {
                 want -= overlap(x, y, r.distance, up, side);
             } else {
-                want += r.distance * r.distance / 2.0 * turn.abs();
+                want += sector_area(turn.abs(), r.distance, up);
                 sectors += 1;
             }
         }
