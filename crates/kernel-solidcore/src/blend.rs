@@ -3665,7 +3665,7 @@ mod tests {
             let rim = [p(24.0, 0.0, 60.0), p(9.5, 0.0, 30.0), p(9.5, 0.0, 90.0), p(x, 0.0, 30.0 + d), p(x, 0.0, 90.0 - d)];
             let rounded = crate::fillet(&part, &rim, 3.0 * scale).unwrap_or_else(|e| panic!("at {at:?}, {scale} times the size: {e}"));
             assert!(rounded.validity().is_empty(), "at {at:?}: {:?}", rounded.validity());
-            (part.volume_at(0.0).unwrap() - rounded.volume_at(0.0).unwrap()) / scale.powi(3)
+            (part.volume_at(0.0).unwrap() - rounded.volume_at(0.0).unwrap()) / scale.det_powi(3)
         };
         let here = removed(Vec3::ZERO, 1.0);
         for (at, scale) in [

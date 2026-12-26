@@ -238,7 +238,7 @@ pub(super) fn turn_past_flat(
             plan(k, b, &picked, radius, back)
         })?;
         let Some(turned) = planned else {
-            return Ok(None);
+            continue;
         };
         let (out, made) = match build(&snapshot, &turned, &points, radius, options) {
             Ok(Some(built)) => built,
