@@ -119,6 +119,7 @@ mod drawing_ui;
 mod drawing_view;
 mod edit;
 pub use edit::convert_blend_refusal;
+pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
 mod export_stamp;

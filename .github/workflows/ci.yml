@@ -948,6 +948,8 @@ jobs:
         run: python3 -I scripts/ci/test_affected.py
       - name: Build disk file times self-test
         run: python3 -I scripts/ci/test_warm_target.py
+      - name: Merge onto main self-test
+        run: python3 -I scripts/ci/test_merge_main.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
       - name: SolidCore result check self-test
@@ -1030,7 +1032,6 @@ jobs:
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/merge-main
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -1043,9 +1044,26 @@ jobs:
           key: ${{ github.repository }}-${{ env.WARM_TARGET }}-clippy
           path: ${{ github.workspace }}/target
           commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      # A pull request is merged onto the main commit that wrote this disk, so that only its own changes
+      # compile. What landed since is checked with it in the merge batch, and by the other jobs, which take
+      # today's main. No disk, no commit on it, too old or a conflict: today's main here too.
+      - name: The main commit of the build directory
+        id: disk
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(head -c 40 target/.warm-base 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/merge-main
+        id: merged
+        with:
+          try-base-sha: ${{ steps.disk.outputs.sha }}
+      # The merge tooling reads this: a change of the lint rules after that commit was not checked here.
+      - name: Say which main Clippy checks
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ steps.merged.outputs.base }}
+        run: echo "::notice title=Clippy base::$BASE"
       - name: Mark what changed since the build directory's tree
         id: target
-        run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
+        run: python3 -I scripts/ci/warm_target.py prepare --target target --incremental-limit 60 ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -1058,7 +1076,11 @@ jobs:
         # affected packages, scripts/ci/affected.py) is linted again, and `-p` for a few packages
         # resolved other features than main's build, so it compiled their dependencies again. On a
         # cold disk (no warm build to start from) a pull request lints only its packages, as before.
+        # Incremental here and in the stub build: a change in one big crate is then checked in a third of
+        # the time. Both only check, so nothing that runs is compiled this way. Set on the steps, because
+        # rust-cache sets it to 0 for the job, and clippy-queue, which writes main's disk, needs the same.
         env:
+          CARGO_INCREMENTAL: "1"
           FULL: ${{ needs.changes.outputs.full }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
@@ -1080,6 +1102,8 @@ jobs:
       # every test: `cargo xtask kernel-stub` runs in the batch that lands it (every batch that reaches
       # code runs this job), on main and in the nightly.
       - name: Stub kernel build
+        env:
+          CARGO_INCREMENTAL: "1"
         run: |
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then cargo xtask kernel-stub; fi
           cargo check -p solidcraft-kernel -p solidcraft-exchange -p solidcraft-cli -p solidcraft -p solidcraft-engine \
