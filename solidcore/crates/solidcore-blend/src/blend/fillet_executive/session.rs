@@ -9694,17 +9694,24 @@ fn inside_band_past_run_end(
     if !across.success || !across_other.success {
         return Ok(false);
     }
+    let across_pt = rail.evaluate_point(k, across.parameter)?;
     // the run-on: from the point across from the end to the kept end on the side away from
-    // the point across from the edge's other end
-    let (lo, hi) = if across_other.parameter <= across.parameter {
-        (across.parameter, t1)
+    // the point across from the edge's other end. Because the caller classifies any foot
+    // within `tol` of `end` as `at_run_end` (skipping the interior band test), a sample right
+    // on the end section — or up to `tol` on its interior side (e.g. a round equal to an
+    // adjacent chamfer, SolidCraft #35578) — lands at or within `tol` of `across_pt` while
+    // `across` still lies strictly inside the kept rail `(t0, t1)`.
+    let on_run_on = if across_other.parameter <= across.parameter {
+        t >= across.parameter && t < t1
     } else {
-        (t0, across.parameter)
+        t > t0 && t <= across.parameter
     };
-    if !(t > lo && t < hi) {
+    let on_end_section =
+        t0 < across.parameter && across.parameter < t1 && (r - across_pt).length() <= tol;
+    if !(on_run_on || on_end_section) {
         return Ok(false);
     }
-    let section = end - rail.evaluate_point(k, across.parameter)?;
+    let section = end - across_pt;
     let width = section.length();
     if !matches!(
         width.partial_cmp(&(2.0 * apart)),
