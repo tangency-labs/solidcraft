@@ -55,7 +55,8 @@ use solidcore::sweep::api_brep::{
 };
 use solidcore::sweep::api_surfaces::{
     create_loft_primitive, create_skin_primitive, create_skin_primitive_with_ends,
-    create_skin_primitive_with_sources, create_skin_primitive_with_sources_and_ends, SkinSources,
+    create_skin_primitive_with_sources, create_skin_primitive_with_sources_and_ends,
+    refuse_folded_wall, SkinSources,
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
@@ -1086,7 +1087,7 @@ fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
     if parts.len() == 1 {
         return Ok(parts.pop());
     }
-    BSplineCurve::create_by_joining(&mut parts, None).map(Some)
+    BSplineCurve::create_path_by_joining(&mut parts).map(Some)
 }
 
 /// [`one_bspline`], a curve with no B-spline form [`Error::Argument`] and the join's error its
@@ -2596,6 +2597,7 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftEndFolds { .. } => {
             "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
         }
+        SweepFailure::LoftWallsFold { .. } => "the loft's walls fold",
         _ => return None,
     };
     Some(Error::Refused {
@@ -3042,10 +3044,11 @@ fn skinned_sheet(
                 }
             }
             let counts = vec![n; sections.len()];
+            let refs = made.refs();
             let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
                 k,
                 &counts,
-                &made.refs(),
+                &refs,
                 degree as usize,
                 false,
                 ends,
@@ -3054,6 +3057,9 @@ fn skinned_sheet(
                 Ok(r) => r,
                 Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
             };
+            if let Err(e) = refuse_folded_wall(k, &skin, &refs) {
+                return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e))));
+            }
             let traced = match sources {
                 SkinSources::Traced(faces) => Some(faces),
                 SkinSources::NotTraced { .. } => None,
@@ -5314,6 +5320,40 @@ mod tests {
                 (got - volume).abs() < 0.01,
                 "{w:?} {h:?}: {got} for {volume}"
             );
+        }
+    }
+
+    /// The same step with one height at every section, so that its turning wall is flat, and between
+    /// two sections, where that wall is ruled: neither is refused for that wall folding (#33629).
+    /// The width and the height are linear or quadratic between the sections, 60 mm apart in all,
+    /// and the volume is 60 times the mean of 10 h + w (10 - h).
+    #[test]
+    fn a_loft_of_a_step_whose_turning_wall_is_flat_or_ruled_builds() {
+        for (what, w, h, volume) in [
+            ("flat, ruled", vec![8.0, 12.0], vec![5.0, 5.0], 6000.0),
+            ("slanted, ruled", vec![8.0, 12.0], vec![5.0, 6.0], 5980.0),
+            ("flat", vec![8.0, 12.0, 8.0], vec![5.0; 3], 6200.0),
+        ] {
+            let spans = w.len() - 1;
+            let sections: Vec<Vec<Curve>> = w
+                .into_iter()
+                .zip(h)
+                .enumerate()
+                .map(|(i, (w, h))| {
+                    let step = [
+                        [0.0, 0.0],
+                        [10.0, 0.0],
+                        [10.0, h],
+                        [w, h],
+                        [w, 10.0],
+                        [0.0, 10.0],
+                    ];
+                    outline(60.0 * i as f64 / spans as f64, &step)
+                })
+                .collect();
+            let body = loft(&sections, spans as u32, true).expect(what);
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - volume).abs() < 0.01, "{what}: {got} for {volume}");
         }
     }
 

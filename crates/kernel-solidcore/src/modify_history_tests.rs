@@ -1237,9 +1237,9 @@ fn thicken_offsets_the_surface() {
 }
 
 /// tangency-labs/solidcraft#37149: a floor and a wall whose seam is not square to their side
-/// edges, thickened into the corner, is built from the moved sheet. Its two sides and its walls
-/// are named from the sheet as a square corner's are: the faces on the sheet are its own, the
-/// faces 3 off it their offsets, and a side wall stands on its edge.
+/// edges, thickened into the corner. Its two sides and its walls are named from the sheet as a
+/// square corner's are: the faces on the sheet are its own, the faces 3 off it their offsets, and
+/// a side wall stands on its edge.
 #[test]
 fn thicken_a_skewed_corner_keeps_the_sides_of_the_sheet() {
     let outer = Loop2::polygon(&[Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 50.0), Vec2::new(0.0, 40.0)]);

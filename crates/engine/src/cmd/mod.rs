@@ -323,7 +323,7 @@ mod component_link;
 pub(crate) use component_link::kept_changed;
 pub use component_link::resolve_design_links;
 pub use design_link::resolve as resolve_design_link_path;
-mod config;
+pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
@@ -1212,8 +1212,8 @@ pub fn normalize_command_id(id: &str) -> Option<&str> {
 ///
 /// An id that is the start of real ids (`sketch.rectangle`, of `sketch.rectangle.center`) names
 /// those first, the shortest first: nothing is a few letters from it, and it ends in another word
-/// (#31963). An MCP tool that is no command (`body_topology`) says so, with the commands a script
-/// uses in its place where there are some.
+/// (#31963). An MCP tool that is no command (`body_topology`) says so and to call the tool itself,
+/// with the commands a script uses in its place where there are some (#38024).
 pub(crate) fn did_you_mean(id: &str) -> String {
     let id = id.to_ascii_lowercase();
     if id.len() > 64 {
@@ -1222,10 +1222,8 @@ pub(crate) fn did_you_mean(id: &str) -> String {
     let tool_name = id.replace(['-', ' '], "_");
     let tool = crate::agent_tools::tool_command(&tool_name);
     if tool.is_none() && crate::agent_tools::MESSAGE_TOOLS.contains(&tool_name.as_str()) {
-        return match tool_name.as_str() {
-            "body_topology" => " (`body_topology` is an MCP tool, not a command: use `model.edges` {body} and `model.faces` {body})".to_string(),
-            _ => format!(" (`{tool_name}` is an MCP tool, not a command)"),
-        };
+        let instead = crate::agent_tools::commands_instead(&tool_name).map(|c| format!(", or use {c} in a script")).unwrap_or_default();
+        return format!(" (`{tool_name}` is an MCP tool, not a command: call the tool itself{instead})");
     }
     let last = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
     let near = (id.chars().count() / 4).max(2);

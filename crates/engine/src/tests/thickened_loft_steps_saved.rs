@@ -1,6 +1,7 @@
 //! Steps on thickened lofts that 0.69.0 builds: a round on a rim, and Offset Surface on one face
-//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577). And a thicken of
-//! stitched sheets that 0.70.0 built short of a wall (#37023).
+//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577). A thicken that
+//! 0.69.0 refused, in a design it saved (#38064). And a thicken of stitched sheets that 0.70.0
+//! built short of a wall (#37023).
 
 use super::*;
 
@@ -127,6 +128,30 @@ fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
             last_body(&mut s, "Body2", "volume_mm3", want, 13);
         }
     });
+}
+
+/// `thicken-walls-leaning-differently-refused-0.69.0.sc`, saved by 0.69.0: a block of 35 x 35 x 10
+/// from (-5, -5, 5), cut by two flat walls, lofted from z = 0 to 20 and thickened 1 outwards. The
+/// first is x = 20, the second y = 20, each to the other. The parameter `lean` then took the first
+/// wall's top from x = 20 to 22, and 0.69.0 refused the thicken and saved the block uncut (#38064).
+///
+/// At height z the leaning wall is at x = 20 + z / 10 and its offset L = sqrt(1.01) further out, the
+/// upright one's 1. The section of the thickened walls is 20 L + (20 + z / 10) + L, on average
+/// 21 L + 21 over z = 5 to 15, so 210 L + 210 is cut out of 12250. The design opens as
+/// saved, the note says that the block came out differently, and Undo shows it cut.
+#[test]
+fn a_thicken_of_walls_that_lean_differently_refused_by_0_69_0_builds_when_opened() {
+    let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+    let (whole, cut) = (12250.0, 12250.0 - 210.0 * (1.01_f64.sqrt() + 1.0));
+    let mut s = open("thicken-walls-leaning-differently-refused-0.69.0.sc");
+    assert!(rel(block(&s), whole) < 1e-9, "shown as saved: {}", block(&s));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the thicken");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!(rel(block(&s), whole) < 1e-9, "kept as saved: {}", block(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(block(&s), cut) < 1e-9, "rebuilt: {} against {cut}", block(&s));
 }
 
 /// Offset Surface on a face of a tube split along its sides and thickened 2 mm inwards, where
