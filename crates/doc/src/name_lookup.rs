@@ -121,7 +121,11 @@ impl BodyEdges {
             let Some(level) = read.matches(&self.faces, *fa, *fb) else { continue };
             keep_best(&mut best, level, i);
         }
-        let (level, cands) = best?;
+        let Some((level, cands)) = best else {
+            // A numbered name needs the reference's point, which there is none of here.
+            let unnumbered = wanted.len() == name.len();
+            return unnumbered.then(|| edge_by_former_faces(&self.faces, &self.mesh.edge_faces, wanted)).flatten().map(EdgeMatch::Edge);
+        };
         let one = match cands.as_slice() {
             [i] if level >= Match::Piece => Some(*i),
             _ => None,
@@ -191,6 +195,12 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         if let Some(hit) = recover_numbered_sphere_edge(b, &faces, wanted, near) {
             return hit;
         }
+        if let Some(i) = edge_by_former_faces(&faces, lookup.faces(), wanted) {
+            let on = on_edge(i)?;
+            if on || !numbered {
+                return exact(i, on);
+            }
+        }
         if loose {
             return resuffixed_edge(b, lookup.faces(), &faces, wanted, near, !numbered)
                 .map(resuffixed)
@@ -217,6 +227,33 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
     }
+}
+
+/// The one edge builds before named `wanted` (without its number), where a face it separates had
+/// a name another face has now ([`crate::history_names::Names`] keeps it for edge names only):
+/// the two names together still say which edge it was, when exactly one edge's faces had them.
+/// Asked only where no edge's faces answer to the name today.
+fn edge_by_former_faces(faces: &Names, edge_faces: &[Vec<u32>], wanted: &str) -> Option<usize> {
+    if faces.info.iter().all(|i| i.edge_former.is_none()) {
+        return None;
+    }
+    // A face's name as builds before gave it.
+    let then = |f: u32| {
+        let f = f as usize;
+        let info = faces.info.get(f)?;
+        info.edge_former.as_deref().or(info.former.as_deref()).or_else(|| faces.faces.get(f).map(String::as_str))
+    };
+    let lost = |f: u32| faces.info.get(f as usize).is_some_and(|i| i.edge_former.is_some());
+    let mut hits = edge_faces.iter().enumerate().filter(|(_, fs)| {
+        let [a, b] = fs.as_slice() else { return false };
+        let (true, Some(x), Some(y)) = (lost(*a) || lost(*b), then(*a), then(*b)) else { return false };
+        wanted.match_indices('|').any(|(k, _)| {
+            let (Some(p), Some(q)) = (wanted.get(..k), wanted.get(k + 1..)) else { return false };
+            (p, q) == (x, y) || (p, q) == (y, x)
+        })
+    });
+    let (i, _) = hits.next()?;
+    hits.next().is_none().then_some(i)
 }
 
 /// The piece a numbered edge name (`~k`) meant when its number finds no edge, but several edges
