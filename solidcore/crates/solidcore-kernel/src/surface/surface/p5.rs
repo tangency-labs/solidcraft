@@ -215,7 +215,10 @@ impl Surface {
         } else {
             (uv.x, domain.u_interval(), SS_UMIN, SS_UMAX)
         };
-        let (at_low, at_high) = (are_same(across, ends.min()), are_same(across, ends.max()));
+        // (to the rounding of the range, not of the end's own value: an apex stands at 0 as often)
+        let rounding = EFF_ZERO * (1.0 + ends.length());
+        let at_low = (across - ends.min()).abs() <= rounding;
+        let at_high = (across - ends.max()).abs() <= rounding;
         if !(at_low || at_high) {
             return Ok(false);
         }
@@ -3032,11 +3035,12 @@ mod tests {
             .is_ok());
     }
 
-    /// tangency-labs/solidcraft#41119: a cone's apex is a pole wherever the cone is and however
-    /// large. A cone leant and moved so that its apex comes to the origin keeps there the rounding
-    /// of its coordinates, a few 1e-12 on one some metres across; the speed round the apex was
-    /// then taken for one that points somewhere, and the apex for no pole. Half way up the cone
-    /// there is none.
+    /// tangency-labs/solidcraft#41119: a cone's apex is a pole wherever the cone is, however large,
+    /// and at either end of its height. A cone leant and moved so that its apex comes to the origin
+    /// keeps there the rounding of its coordinates, a few 1e-12 on one some metres across; the
+    /// speed round the apex was then taken for one that points somewhere, and the apex for no pole.
+    /// A trim ends on the apex to the rounding of the height, also where the height there is 0.
+    /// Half way up the cone there is no pole.
     #[test]
     fn a_cones_apex_is_a_pole_wherever_it_is() {
         let k = Kernel::default();
@@ -3044,32 +3048,42 @@ mod tests {
             let s = 125.0 * f64::from(i);
             let (radius, height) = (s, 2.4 * s);
             for apex in [Vec3::ZERO, Vec3::new(0.3 * s, -1.7 * s, 0.9 * s)] {
-                let base = apex + Vec3::new(0.0, 0.6 * height, -0.8 * height);
-                let mut cone = crate::primitive::api_primitives::create_cone_surface(
-                    &k,
-                    Vec3::ZERO,
-                    radius,
-                    0.0,
-                    height,
-                )
-                .unwrap();
-                let place = crate::geom::axis2_placement::Axis2Placement::new(
-                    base,
-                    Vec3::new(1.0, 0.0, 0.0),
-                    Vec3::new(0.0, 0.8, 0.6),
-                );
-                cone.transform(&k, &place, None).unwrap();
-                let surface = Surface::from(cone);
-                let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
-                for u in [0.0, 0.13, 0.25, 0.4, 0.62, 0.75, 0.99, 1.0] {
-                    let at = |v| surface.is_singularity(&k, domain.evaluate(u, v), 1e-5, true);
-                    let end = at(1.0).unwrap();
-                    assert_eq!(
-                        (end.singular, end.direction),
-                        (true, SurfParamType::U),
-                        "radius {radius}, apex {apex:?}, u {u}"
+                for (bottom, top, end) in [(radius, 0.0, 1.0), (0.0, radius, 0.0)] {
+                    let up = Vec3::new(0.0, -0.6 * height, 0.8 * height);
+                    let mut cone = crate::surface::cone::Cone::create_canonical(
+                        &k,
+                        &crate::geom::axis2_placement::Axis2Placement::IDENTITY,
+                        bottom,
+                        top,
+                        height,
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                    let place = crate::geom::axis2_placement::Axis2Placement::new(
+                        apex - up * end,
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Vec3::new(0.0, 0.8, 0.6),
                     );
-                    assert!(!at(0.5).unwrap().singular, "radius {radius}, u {u}");
+                    cone.transform(&k, &place, None).unwrap();
+                    let surface = Surface::from(cone);
+                    let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+                    let inward = (1.0 - 2.0 * end) * f64::EPSILON * domain.y_length();
+                    for u in [0.0, 0.13, 0.25, 0.4, 0.62, 0.75, 0.99, 1.0] {
+                        for off in [0.0, 0.25, 0.5, 1.0, 2.0, 4.0].map(|n| n * inward) {
+                            let mut uv = domain.evaluate(u, end);
+                            uv.y += off;
+                            let at = surface.is_singularity(&k, uv, 1e-5, true).unwrap();
+                            assert_eq!(
+                                (at.singular, at.direction),
+                                (true, SurfParamType::U),
+                                "radius {radius}, apex {apex:?} at {end}, u {u}, {off:e} off"
+                            );
+                        }
+                        let middle = domain.evaluate(u, 0.5);
+                        let at = surface.is_singularity(&k, middle, 1e-5, true).unwrap();
+                        assert!(!at.singular, "radius {radius}, u {u}");
+                    }
                 }
             }
         }
