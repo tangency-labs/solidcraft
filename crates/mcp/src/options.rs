@@ -5,6 +5,11 @@
 //! app's Preferences (AI › MCP agents), which it reports as `mcp.options` ([`Options::from_app`]).
 //! Either one is enough ([`Options::or`]).
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde_json::Value;
+
 /// The environment variable that turns on compact output: `1`, `true`, `yes` or `on`
 /// (`0`, `false`, `no`, `off` or empty: off). `solidcraft-cli mcp --compact` does the same.
 pub const COMPACT_ENV: &str = "SOLIDCRAFT_MCP_COMPACT";
@@ -143,6 +148,49 @@ impl Options {
     /// Tool JSON as text: compact, or pretty-printed (the default).
     pub(crate) fn json_text(self, v: &serde_json::Value) -> String {
         if self.compact { v.to_string() } else { serde_json::to_string_pretty(v).unwrap_or_default() }
+    }
+}
+
+/// The commands the app never runs for this session's agent, each with the reason: what the in-app
+/// Assistant's `mcp.options` reply lists as `refused_commands` (`{id: reason}`), from its own gate.
+/// Empty for every other client, which the app refuses none. The app still decides on each call;
+/// this only keeps the command search and the command help from offering what it would refuse.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Refused(Arc<BTreeMap<String, String>>);
+
+impl Refused {
+    /// The refused commands in the app's `mcp.options` reply; none when it names none.
+    pub(crate) fn from_app(reply: &Value) -> Self {
+        let named = reply.get("refused_commands").and_then(Value::as_object);
+        Self(Arc::new(named.into_iter().flatten().filter_map(|(id, why)| Some((id.clone(), why.as_str()?.to_string()))).collect()))
+    }
+
+    /// Whether the app never runs the command registered as `id`.
+    pub(crate) fn has(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
+    /// The reply of `command` as this session's agent should read it: `engine.commands` without
+    /// the refused commands, and `engine.describe` of one with the reason as `refused`. Any other
+    /// reply stays as it is.
+    pub(crate) fn shape(&self, command: &str, reply: &mut Value) {
+        if self.0.is_empty() {
+            return;
+        }
+        match solidcraft_engine::find_command(command).map(|spec| spec.id) {
+            Some("engine.commands") => {
+                if let Some(list) = reply.as_array_mut() {
+                    list.retain(|c| c.get("id").and_then(Value::as_str).is_none_or(|id| !self.has(id)));
+                }
+            }
+            Some("engine.describe") => {
+                let why = reply.get("id").and_then(Value::as_str).and_then(|id| self.0.get(id)).cloned();
+                if let (Some(why), Some(described)) = (why, reply.as_object_mut()) {
+                    described.insert("refused".into(), Value::String(why));
+                }
+            }
+            _ => {}
+        }
     }
 }
 

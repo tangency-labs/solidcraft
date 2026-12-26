@@ -322,12 +322,13 @@ fn on_worker(b: &mut dyn Backend, ctx: &CallContext, mode: &Mode, source: &str, 
                     }
                     match req {
                         Request::Command { id, params, options, line, reply } => {
-                            let r = if cancelled.load(Ordering::Relaxed) {
+                            let mut r = if cancelled.load(Ordering::Relaxed) {
                                 Err(HostError::failed("cancelled"))
                             } else {
                                 command(b, mode, steps, &mut last, Asked { id: id.clone(), params, options, line })
                             };
-                            if r.is_ok() {
+                            if let Ok(v) = &mut r {
+                                ctx.refused.shape(&id, v);
                                 let n = steps.ran.len();
                                 ctx.report_progress(n as f64, None, Some(&format!("step {n}: {id}")));
                             }

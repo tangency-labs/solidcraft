@@ -1779,6 +1779,21 @@ fn the_chat_may_read_the_design_revision_without_a_notice_or_change() {
     }
 }
 
+/// The chat tells its agent's tools which commands its gate never runs, with the gate's own
+/// reasons, whether a message is in progress or not.
+#[test]
+fn the_chat_tells_the_agents_tools_which_commands_it_refuses() {
+    let (mut app, tx) = app_in_a_turn();
+    end_turn(&mut app);
+    let reply = ask(&tx, "mcp.options", json!({}));
+    frame(&mut app);
+    let options = reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["result"].clone();
+    assert_eq!(options["in_app_assistant"], true, "{options}");
+    assert_eq!(options["refused_commands"], Value::Object(gate::refused_commands()));
+    let reason = options["refused_commands"]["diagnostics.validation"].as_str().unwrap_or_default();
+    assert!(reason.contains("`inspect.measure`"), "{options}");
+}
+
 /// #29607: the agent's tools subscribe to design changes when they start, often with no message
 /// in progress. The chat lets them, says nothing about it and counts no change; the reply names
 /// the design as `document.revision` does. A subscription sent as a list is still refused.

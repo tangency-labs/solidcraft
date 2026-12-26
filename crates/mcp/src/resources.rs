@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_mcp_server::{Contents, Reference};
 
 use crate::backend::Backend;
+use crate::options::Refused;
 use crate::skill_reference;
 
 pub(crate) const BODY_TEMPLATE: &str = "solidcraft://body/{name}";
@@ -54,8 +55,9 @@ pub(crate) fn templates() -> Vec<Value> {
 }
 
 /// Read a URI matching one of SolidCraft's resource templates.
+/// A command in `refused` is described with the reason the app never runs it.
 /// Returns `None` when the URI does not match a template or names a missing target (`-32002`).
-pub(crate) fn read_template(backend: &mut dyn Backend, uri: &str) -> Option<Result<Contents, String>> {
+pub(crate) fn read_template(backend: &mut dyn Backend, uri: &str, refused: &Refused) -> Option<Result<Contents, String>> {
     if let Some(raw_name) = uri.strip_prefix("solidcraft://body/") {
         return read_body(backend, raw_name);
     }
@@ -66,7 +68,7 @@ pub(crate) fn read_template(backend: &mut dyn Backend, uri: &str) -> Option<Resu
         return read_feature(backend, raw_id);
     }
     if let Some(raw_id) = uri.strip_prefix("solidcraft://command/") {
-        return read_command(backend, raw_id);
+        return read_command(backend, raw_id, refused);
     }
     if let Some(rest) = uri.strip_prefix("solidcraft://skill/") {
         return read_skill(rest);
@@ -74,14 +76,14 @@ pub(crate) fn read_template(backend: &mut dyn Backend, uri: &str) -> Option<Resu
     None
 }
 
-/// Suggest completions for a resource template parameter or prompt argument.
-pub(crate) fn complete(backend: &mut dyn Backend, reference: Reference<'_>, argument: &str, value: &str) -> Vec<String> {
+/// Suggest completions for a resource template parameter or prompt argument; no command in `refused`.
+pub(crate) fn complete(backend: &mut dyn Backend, reference: Reference<'_>, argument: &str, value: &str, refused: &Refused) -> Vec<String> {
     match reference {
         Reference::Resource(uri) => match (uri, argument) {
             (BODY_TEMPLATE, "name") => filter_completions(design_body_names(backend), value),
             (SKETCH_TEMPLATE, "name") => filter_completions(design_sketch_names(backend), value),
             (FEATURE_TEMPLATE, "id") => filter_completions(design_feature_refs(backend), value),
-            (COMMAND_TEMPLATE, "id") => filter_completions(command_ids(backend), value),
+            (COMMAND_TEMPLATE, "id") => filter_completions(command_ids(backend, refused), value),
             (u, "skill") if u.starts_with("solidcraft://skill/") => filter_completions(skill_reference::skill_names(), value),
             (u, "file") if u.starts_with("solidcraft://skill/") => {
                 let files = skill_from_template_uri(u).map_or_else(skill_reference::all_skill_files, |skill| skill_reference::skill_files(&skill));
@@ -174,13 +176,16 @@ fn read_feature(backend: &mut dyn Backend, raw_id: &str) -> Option<Result<Conten
     }
 }
 
-fn read_command(backend: &mut dyn Backend, raw_id: &str) -> Option<Result<Contents, String>> {
+fn read_command(backend: &mut dyn Backend, raw_id: &str, refused: &Refused) -> Option<Result<Contents, String>> {
     let id = percent_decode(raw_id);
     if id.is_empty() {
         return None;
     }
     match backend.call("engine.execute", json!({"command": "engine.describe", "params": {"command": id}})) {
-        Ok(v) => Some(Ok(Contents::json(&v))),
+        Ok(mut v) => {
+            refused.shape("engine.describe", &mut v);
+            Some(Ok(Contents::json(&v)))
+        }
         Err(e) if is_command_not_found(&e) => None,
         Err(e) => Some(Err(e)),
     }
@@ -387,9 +392,10 @@ fn assembly_joints(backend: &mut dyn Backend) -> Vec<String> {
     list["joints"].as_array().map(|items| items.iter().filter_map(|j| j["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
-fn command_ids(backend: &mut dyn Backend) -> Vec<String> {
-    let Ok(list) = backend.call("engine.commands", json!({})) else {
+fn command_ids(backend: &mut dyn Backend, refused: &Refused) -> Vec<String> {
+    let Ok(mut list) = backend.call("engine.commands", json!({})) else {
         return Vec::new();
     };
+    refused.shape("engine.commands", &mut list);
     list.as_array().map(|items| items.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
