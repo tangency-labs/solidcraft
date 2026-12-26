@@ -323,7 +323,7 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
     if second_try() {
         return settled(&AddedCrossings::default(), &mut attempt, &stands).0;
     }
-    settling_contacts_held(attempt, stands, |_, _| None)
+    settling_crossed(attempt, stands, |_, _| None, false)
 }
 
 /// How deep a dip is, in tolerances of the solve it is from, for an answer with the crossings beside
@@ -333,6 +333,11 @@ const HELD: f64 = 100.0;
 /// How deep it is for the answer without such crossings, the one there was before they were added:
 /// that one leaves out thin gaps, and only a dip far from thin shows that it is wrong.
 const HELD_WITHOUT: f64 = 1000.0;
+
+/// How deep it is for the answer without a wall's crossing to be taken before the one with it
+/// (tangency-labs/solidcraft#38047, review): a strip this thin or thinner may be left out, and one
+/// kept has edges a later offset cannot move.
+const HELD_BEFORE: f64 = 30.0;
 
 /// [`settling_contacts`] of an operation whose answers can be held against where the curves a
 /// crossing was added to are farthest from the plane they go through ([`AddedCrossings::dips`]).
@@ -344,10 +349,26 @@ const HELD_WITHOUT: f64 = 1000.0;
 /// A second try's answer is held against the dips of every curve, whether or not a crossing was added
 /// to it, and between each dip and the plane too: the check refused the first answer, and does not see
 /// a dip that is lost.
+///
+/// Where a crossing was added to where a wall and a plane meet ([`AddedCrossings::of_a_wall`]), the
+/// answer without comes first: the one with it is taken only where the other does not stand, or is
+/// wrong at one of those points.
 pub fn settling_contacts_held<T>(
+    attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+) -> T {
+    settling_crossed(attempt, stands, refuted, true)
+}
+
+/// [`settling_contacts_held`], or where `refuted` tells nothing (`held` false)
+/// [`settling_contacts`]: an answer without a wall's crossing is then not taken before the one with
+/// it, as nothing shows whether it is wrong.
+fn settling_crossed<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+    held: bool,
 ) -> T {
     let second = second_try();
     let crossings = if second {
@@ -365,7 +386,8 @@ pub fn settling_contacts_held<T>(
         let points = |d: &Dip| std::iter::once(d.at).chain(second.then_some(d.middle));
         dips.iter().filter(deep).flat_map(points).collect()
     };
-    if stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none() {
+    let right = stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none();
+    if right && !(held && crossings.of_a_wall()) {
         return first;
     }
     if !crossings.any() {
@@ -375,6 +397,10 @@ pub fn settling_contacts_held<T>(
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
     let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
+    if right && !(stands(&without) && refuted(&without, &deeper(HELD_BEFORE)).is_none()) {
+        let _ = (take_failure_detail(), take_failure_code());
+        return first;
+    }
     let than = if second { HELD } else { HELD_WITHOUT };
     refuted(&without, &deeper(than)).unwrap_or(without)
 }
@@ -652,22 +678,8 @@ pub fn settling_splits_held<T>(
 ) -> T {
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
-    // whether the last attempt's answer stands, where that was asked
-    let asked = Cell::new(None);
-    let ask = |answer: &T| {
-        let stood = stands(answer);
-        asked.set(Some(stood));
-        stood
-    };
-    // (a refusal takes the place of the answer it was asked of)
-    let refute = |answer: &T, dips: &[[f64; 3]]| {
-        let refusal = refuted(answer, dips)?;
-        asked.set(Some(stands(&refusal)));
-        Some(refusal)
-    };
     let first = settling_contacts_held(
         || {
-            asked.set(None);
             let answer = attempt();
             CONTACTS.with(|c| {
                 let readings = c.borrow();
@@ -676,13 +688,14 @@ pub fn settling_splits_held<T>(
             });
             answer
         },
-        ask,
-        refute,
+        &stands,
+        &refuted,
     );
     if !split.get() && !left_edge.get() {
         return first;
     }
-    let stood = asked.get().unwrap_or_else(|| stands(&first));
+    // (asked of the answer given, which is not always the last one made)
+    let stood = stands(&first);
     if stood && (!split.get() || whole(&first)) {
         return first;
     }
@@ -690,15 +703,14 @@ pub fn settling_splits_held<T>(
     let mut again = |readings: fn(&ContactReadings) -> ContactReadings| {
         let answer = settling_contacts_held(
             || {
-                asked.set(None);
                 let readings = CONTACTS.with(|c| readings(&c.borrow()));
                 reading_contacts(readings, &mut attempt)
             },
-            ask,
-            refute,
+            &stands,
+            &refuted,
         );
-        let stands = asked.get().unwrap_or_else(|| stands(&answer));
-        (answer, stands)
+        let stood = stands(&answer);
+        (answer, stood)
     };
     if split.get() {
         let (unsplit, stands) = again(ContactReadings::strict);

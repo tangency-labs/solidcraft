@@ -387,6 +387,7 @@ pub struct AddedCrossings {
     every_dip: bool,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
+    walls: Arc<AtomicBool>,
 }
 
 /// A place where a curve of one body that goes through a plane of the other, by a crossing that was
@@ -448,6 +449,19 @@ impl AddedCrossings {
     #[must_use]
     pub fn any(&self) -> bool {
         self.added.load(Ordering::Relaxed)
+    }
+
+    /// Notes that some crossing was added to where a wall and a plane meet, not to where a curve
+    /// meets one (tangency-labs/solidcraft#38047).
+    pub fn note_wall(&self) {
+        self.note();
+        self.walls.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added to where a wall and a plane meet.
+    #[must_use]
+    pub fn of_a_wall(&self) -> bool {
+        self.walls.load(Ordering::Relaxed)
     }
 
     /// Notes where the curves a crossing was added to are farthest from the plane.

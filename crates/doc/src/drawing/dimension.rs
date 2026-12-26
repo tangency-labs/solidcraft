@@ -1189,6 +1189,27 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// Whether the edge `pick` names has a centre a `{centre}` pick can name on a view drawn on
+    /// `basis`: it is a circle or an arc in the model ([`Document::edge_is_round`]), or the view
+    /// draws it as one, as [`Document::corner_reference_on`] accepts it (#35510). With no basis,
+    /// only the model's circles and arcs.
+    pub fn edge_has_centre(&self, model: &Model, pick: &EdgePick, path: &[u64], basis: Option<&Plane>) -> bool {
+        let mut picker = Picker::new(self, model, path);
+        let Ok((body, edge)) = picker.edge(pick) else { return false };
+        picker.round(body, edge).is_ok() || basis.is_some_and(|basis| self.round_in_view(model, &picker, body, edge, path, basis))
+    }
+
+    /// Whether edge `edge` of body `body`, found by `picker`, is a circle or an arc as a view on `basis`
+    /// draws it: the test `radial` reads it by ([`Lookup::whole_arc`]), one for the engine and the
+    /// drawing UI alike.
+    fn round_in_view(&self, model: &Model, picker: &Picker<'_>, body: usize, edge: usize, path: &[u64], basis: &Plane) -> bool {
+        let Ok((name, feature, names)) = picker.names(body, &[edge]) else { return false };
+        names.into_iter().next().is_some_and(|name_of_edge| {
+            let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
+            Lookup::new(self, model).whole_arc(&edge, basis).is_ok()
+        })
+    }
+
     /// The outermost point, on `side` along the unit direction `along` of the design's frame, of the
     /// circle or arc edge `pick` names on a body placed through `path`: the point a dimension
     /// measured that way ends at (#35223), found as the dimension finds it again. `None` when the
@@ -1789,10 +1810,12 @@ impl Document {
     }
 
     /// As [`Document::finds_one_point`], read on `view`: a crossing finds its point only where its
-    /// edge still crosses the view's cut, which its edge alone doesn't say.
+    /// edge still crosses the view's cut, which its edge alone doesn't say, and a centre may be that
+    /// of an edge only the view draws as a circle (#35510).
     pub fn finds_one_point_on(&self, model: &Model, point: &ModelPoint, view: Option<&ResolvedView>) -> bool {
         match point {
             ModelPoint::Crossing(point) => Lookup::new(self, model).crossing(&point.crossing, view.and_then(section_plane).as_ref()).is_ok(),
+            ModelPoint::Body(body) if body.centre => Lookup::new(self, model).point(point, view.map(|v| &v.basis), None, None).is_ok(),
             _ => self.finds_one_point(model, point),
         }
     }
@@ -1925,7 +1948,13 @@ impl Document {
             }
             CornerPick::Centre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
-                picker.round(body, edge)?;
+                if let Err(refused) = picker.round(body, edge) {
+                    // Not a circle in the model, but the view may draw it as one, as `radial` reads
+                    // it: where a cross hole meets a cylinder, seen along the hole (#35510).
+                    if !view.is_some_and(|view| self.round_in_view(model, &picker, body, edge, path, &view.basis)) {
+                        return Err(refused);
+                    }
+                }
                 (body, vec![edge])
             }
             // Its edge is checked below, as the midpoint will be read.
@@ -2737,7 +2766,7 @@ impl<'a> Lookup<'a> {
                 }
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(
-                        "a true length needs 3D points: an intersection of skew lines only meets in this view's projection".into(),
+                        "a true length needs 3D points: an intersection of skew lines, or the centre of an edge only this view reads as a circle, has a place only in this view's projection".into(),
                     ));
                 }
                 let mut measured = measure::linear(basis, a.at, b.at, *direction, *reading).map_err(unmeasurable)?;
@@ -3268,11 +3297,28 @@ impl<'a> Lookup<'a> {
     ) -> std::result::Result<ResolvedPoint, Status> {
         match point {
             ModelPoint::Body(body_point) => {
-                let found = match body_point.extreme {
+                let mut found = match body_point.extreme {
                     Some(side) => self.extreme(body_point, side, along),
                     None => self.corner(body_point),
                 };
-                found.map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true })
+                let mut in_3d = true;
+                // A centre of an edge the view draws as a circle, though the model's curve isn't
+                // one: the centre of the circle the view reads (#35510).
+                if let (Err(Status::Unmeasurable(_)), true, Some(basis), Some(name)) = (&found, body_point.centre, basis, body_point.edges.first()) {
+                    let edge = ModelEdge {
+                        body: body_point.body.clone(),
+                        origin_feature: body_point.origin_feature,
+                        name: name.clone(),
+                        path: body_point.path.clone(),
+                    };
+                    if let Ok((_, [centre, ..], exact)) = self.whole_arc(&edge, basis) {
+                        found = Ok((centre, exact));
+                        // The circle is read in a plane through where the edge starts: its depth
+                        // along the view means nothing, as a skew intersection's.
+                        in_3d = false;
+                    }
+                }
+                found.map(|(at, exact)| ResolvedPoint { at, exact, in_3d })
             }
             ModelPoint::Intersection(int) => self.intersection(&int.intersection, basis),
             ModelPoint::Crossing(crossing) => self.crossing(&crossing.crossing, section).map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true }),

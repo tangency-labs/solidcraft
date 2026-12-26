@@ -17837,6 +17837,148 @@ fn a_corner_whose_side_bows_into_the_plate_goes_with_the_bend() {
     }
 }
 
+/// The area-weighted middle of the sheet's body, from its B-rep: where its flanges stand.
+fn centroid(s: &Session) -> Vec3 {
+    let state = s.model.state();
+    let body = state.bodies.first().expect("the sheet's body");
+    solidcraft_kernel::measure_mass(&body.body).expect("the sheet's mass").centroid
+}
+
+/// A 100 x `d` base flange whose depth follows the parameter `d`, with a path drawn across its
+/// back edge near the left corner: up 10 mm, then out 10 mm.
+fn deep_base_with_path(s: &mut Session, d: f64) {
+    run(s, "parameters.add", json!({"name": "d", "expression": format!("{d} mm")}));
+    base(s, 100.0, d);
+    run(s, "sketch.edit", json!({"sketch": "Base"}));
+    run(s, "sketch.dimension", json!({"entities": ["l2"], "value": "d"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sketch.create", json!({"plane": {"origin": [2, d, 2], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [0, 10], [10, 10]], "ids": ["p1", "p2"]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A path flange picked near a corner stays on its edge when the sheet gets deeper, rather than
+/// moving to the side edge the pick point is now nearest, or starting at the path's far end.
+#[test]
+fn a_path_flange_stays_on_its_edge_when_the_sheet_gets_deeper() {
+    for (d, curves) in [(64.0, json!(["p1"])), (64.0, json!(["p1", "p2"])), (75.0, json!(["p1", "p2"]))] {
+        let along = |d: f64| json!({"edge": [2, d, 2], "sketch": "Path", "curves": curves});
+        let mut s = Session::default();
+        deep_base_with_path(&mut s, 60.0);
+        run(&mut s, "sheet.path_flange", along(60.0));
+        run(&mut s, "parameters.change", json!({"name": "d", "expression": format!("{d} mm")}));
+        assert!(no_errors_or_warnings(&s), "{d}: {:?}", s.model.results);
+        let mut fresh = Session::default();
+        deep_base_with_path(&mut fresh, d);
+        run(&mut fresh, "sheet.path_flange", along(d));
+        assert!(rel(volume(&mut s), volume(&mut fresh)) < 1e-9, "{d}: {} vs {}", volume(&mut s), volume(&mut fresh));
+        assert!(centroid(&s).dist(centroid(&fresh)) < 1e-6, "{d}: {:?} vs {:?}", centroid(&s), centroid(&fresh));
+        // An edit that sends the saved point back, as the edit window does, leaves it on its edge.
+        run(&mut s, "timeline.edit", json!({"feature": "PathFlange1", "set": {"edge": [2, 60, 2], "radius": 2}}));
+        run(&mut fresh, "timeline.edit", json!({"feature": "PathFlange1", "set": {"radius": 2}}));
+        assert!(no_errors_or_warnings(&s), "{d}: {:?}", s.model.results);
+        assert!(centroid(&s).dist(centroid(&fresh)) < 1e-6, "{d} after an edit: {:?} vs {:?}", centroid(&s), centroid(&fresh));
+    }
+}
+
+/// The edit window redefines a hem or a path flange with the points it was saved with. After the
+/// sheet moved, that leaves the feature on its edge.
+#[test]
+fn redefining_a_hem_or_path_flange_after_its_edge_moved_leaves_it_there() {
+    for (command, feature, made, sent) in [
+        ("sheet.hem", "Hem1", json!({"edges": [[2, 60, 2]], "length": 8}), json!({"edges": [[2, 60, 2]], "length": 9})),
+        (
+            "sheet.path_flange",
+            "PathFlange1",
+            json!({"edge": [2, 60, 2], "sketch": "Path", "curves": ["p1", "p2"]}),
+            json!({"edge": [2, 60, 2], "sketch": "Path", "curves": ["p1", "p2"], "radius": 2}),
+        ),
+    ] {
+        for d in [64.0, 75.0] {
+            let mut s = Session::default();
+            deep_base_with_path(&mut s, 60.0);
+            run(&mut s, command, made.clone());
+            run(&mut s, "parameters.change", json!({"name": "d", "expression": format!("{d} mm")}));
+            run(&mut s, "timeline.redefine", json!({"feature": feature, "command": command, "params": sent.clone()}));
+            assert!(no_errors_or_warnings(&s), "{command} {d}: {:?}", s.model.results);
+            // The same part as one made on the moved edge with the new value.
+            let mut fresh = Session::default();
+            deep_base_with_path(&mut fresh, d);
+            let mut there = sent.clone();
+            there[if command == "sheet.hem" { "edges" } else { "edge" }] = if command == "sheet.hem" { json!([[2, d, 2]]) } else { json!([2, d, 2]) };
+            run(&mut fresh, command, there);
+            assert!(centroid(&s).dist(centroid(&fresh)) < 1e-6, "{command} {d}: {:?} vs {:?}", centroid(&s), centroid(&fresh));
+        }
+    }
+}
+
+/// A notch cut into the edge a path flange is on, added before it in the timeline: the edge is in two
+/// pieces and its name finds neither, so the flange stays on the piece at the picked point.
+#[test]
+fn a_path_flange_stays_when_a_notch_is_cut_into_its_edge() {
+    for x in [2.0, 50.0] {
+        let part = |late: bool| {
+            let mut s = Session::default();
+            base(&mut s, 100.0, 60.0);
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [x, 60, 2], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 10], [10, 10]], "ids": ["p1", "p2"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            rectangle_tool(&mut s, "Notch", [60.0, 50.0], [80.0, 60.0]);
+            run(
+                &mut s,
+                "solid.extrude",
+                json!({"sketch": "Notch", "through_all": true, "operation": "cut", "direction": "symmetric", "name": "Cut"}),
+            );
+            if late {
+                run(&mut s, "timeline.suppress", json!({"feature": "Cut", "suppressed": true}));
+            }
+            run(&mut s, "sheet.path_flange", json!({"edge": [x, 60, 2], "sketch": "Path", "curves": ["p1", "p2"]}));
+            if late {
+                run(&mut s, "timeline.suppress", json!({"feature": "Cut", "suppressed": false}));
+            }
+            s
+        };
+        let (mut s, mut fresh) = (part(true), part(false));
+        assert!(no_errors_or_warnings(&s), "{x}: {:?}", s.model.results);
+        assert!(rel(volume(&mut s), volume(&mut fresh)) < 1e-9, "{x}: {} vs {}", volume(&mut s), volume(&mut fresh));
+        assert!(centroid(&s).dist(centroid(&fresh)) < 1e-6, "{x}: {:?} vs {:?}", centroid(&s), centroid(&fresh));
+    }
+}
+
+/// Editing a hem or a path flange to another edge moves it there.
+#[test]
+fn a_hem_or_path_flange_edited_to_another_edge_moves_to_it() {
+    let mut stayed = Vec::new();
+    for (command, feature, first, second, edit) in [
+        (
+            "sheet.hem",
+            "Hem1",
+            json!({"edges": [[50, 60, 2]], "length": 8}),
+            json!({"edges": [[50, 0, 2]], "length": 8}),
+            json!({"edges": [[50, 0, 2]]}),
+        ),
+        (
+            "sheet.path_flange",
+            "PathFlange1",
+            json!({"edge": [2, 60, 2], "sketch": "Path", "curves": ["p1", "p2"]}),
+            json!({"edge": [2, 0, 2], "sketch": "Path", "curves": ["p1", "p2"]}),
+            json!({"edge": [2, 0, 2]}),
+        ),
+    ] {
+        let mut s = Session::default();
+        deep_base_with_path(&mut s, 60.0);
+        run(&mut s, command, first);
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": edit}));
+        let mut fresh = Session::default();
+        deep_base_with_path(&mut fresh, 60.0);
+        run(&mut fresh, command, second);
+        if centroid(&s).dist(centroid(&fresh)) >= 1e-6 {
+            stayed.push(format!("{command}: {:?} vs {:?}", centroid(&s), centroid(&fresh)));
+        }
+    }
+    assert!(stayed.is_empty(), "{stayed:#?}");
+}
+
 /// And where the inner corner of the cut is rounded by about the bend's size (#38093): the bend's end
 /// then crosses the round, not the strip's straight top. 0.69.0 kept the strip, 0.70.0 dropped it.
 #[test]
