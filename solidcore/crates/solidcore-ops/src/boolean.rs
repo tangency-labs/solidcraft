@@ -53,7 +53,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points_with_tolerances, Located};
+use crate::measure::{locate_points_with_tolerances, AlongAxis, LocateFailure, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
@@ -302,7 +302,9 @@ fn sides_there(op: BooleanOp, of: &[Side]) -> Option<[bool; 2]> {
 /// that was missed shows so: a wave's crest left out of a union, or a groove left in a difference, is
 /// a closed valid solid all the same, and has no vertex of an operand on it. Of two bodies only the
 /// edges and faces in reach of both are asked. Points that cannot be made are no such proof, and a
-/// point that cannot be located shows nothing.
+/// point that cannot be located shows nothing. Nor does one that a ray along another axis places
+/// otherwise ([`AlongAxis`]): beside two faces that nearly touch, a ray along them is not
+/// to be relied on.
 ///
 /// # Errors
 /// A cancellation or a spent work budget; the kernel's error from a copy.
@@ -330,30 +332,61 @@ pub fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) -> Result
                 Err(_) => return Ok(false),
             }
         }
+        let side = |l: std::result::Result<Located, LocateFailure>| match l {
+            Ok(Located::OnBoundary) => Some(None),
+            Ok(Located::InRegion { material, .. }) => material.map(Some),
+            Err(_) => None,
+        };
         let sides = |b: &Brep| -> Vec<Option<Side>> {
             locate_points_with_tolerances(k, b, &points)
                 .into_iter()
-                .map(|l| match l {
-                    Ok(Located::OnBoundary) => Some(None),
-                    Ok(Located::InRegion { material, .. }) => material.map(Some),
-                    Err(_) => None,
-                })
+                .map(side)
                 .collect()
         };
         let in_result = sides(&made);
         let in_operands: Vec<Vec<Option<Side>>> = of.iter().map(sides).collect();
         k.check_cancelled("SmApiBoolean")?;
-        Ok(in_result.iter().enumerate().all(|(i, found)| {
-            let Some(Some(material)) = found else {
-                return true;
+        let holds =
+            |at: &[Side], material: bool| sides_there(op, at).is_none_or(|s| s == [material; 2]);
+        let mut made_along = AlongAxis::of(k, &made);
+        let mut of_along: Vec<_> = of.iter().map(|b| AlongAxis::of(k, b)).collect();
+        for (i, (&(p, _), found)) in points.iter().zip(&in_result).enumerate() {
+            let &Some(Some(material)) = found else {
+                continue;
             };
             let at: Option<Vec<Side>> = in_operands
                 .iter()
                 .map(|located| located.get(i).copied().flatten())
                 .collect();
-            at.and_then(|at| sides_there(op, &at))
-                .is_none_or(|sides| sides == [*material; 2])
-        }))
+            let Some(at) = at.filter(|at| !holds(at, material)) else {
+                continue;
+            };
+            let mut agree = 0;
+            for axis in 0..3 {
+                let Some(Some(material)) = side(made_along.locate(k, p, axis)) else {
+                    continue;
+                };
+                // (a boundary the point is on stays its boundary)
+                let along: Option<Vec<Side>> = at
+                    .iter()
+                    .zip(&mut of_along)
+                    .map(|(at, b)| at.map_or(Some(None), |_| side(b.locate(k, p, axis))))
+                    .collect();
+                match along {
+                    Some(along) if holds(&along, material) => {
+                        agree = 0;
+                        break;
+                    }
+                    Some(_) => agree += 1,
+                    None => {}
+                }
+            }
+            k.check_cancelled("SmApiBoolean")?;
+            if agree > 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     })
 }
 

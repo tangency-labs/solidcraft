@@ -403,6 +403,36 @@ pub(crate) fn locate_points_with_tolerances(
         .collect()
 }
 
+/// Where points clear of a body's boundary lie by the rays along one axis alone, at the body's own zone
+/// tolerance ([`BrepClassifier::region_along_axis`]), through one classifier for all of them.
+pub(crate) struct AlongAxis<'b> {
+    classifier: BrepClassifier<'static, 'b>,
+    tol: f64,
+}
+
+impl<'b> AlongAxis<'b> {
+    pub(crate) fn of(k: &Kernel, b: &'b Brep) -> Self {
+        Self {
+            classifier: BrepClassifier::of_brep(b),
+            tol: brep_zone_tol_3d(k, b, SmallTopoType::NormalSize),
+        }
+    }
+
+    pub(crate) fn locate(
+        &mut self,
+        k: &Kernel,
+        p: [f64; 3],
+        axis: usize,
+    ) -> std::result::Result<Located, LocateFailure> {
+        let p = point(p).map_err(|_| LocateFailure::NotFinite)?;
+        let pc = self
+            .classifier
+            .region_along_axis(k, p, self.tol, axis)
+            .map_err(LocateFailure::Classify)?;
+        located(self.classifier.brep(), &pc)
+    }
+}
+
 /// One point of [`locate_points`] through `classifier` at zone tolerance `tol`.
 fn locate(
     k: &Kernel,

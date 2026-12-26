@@ -1981,10 +1981,12 @@ impl<'a> BrepQuery<'a> {
             point,
             point_zone_tol_3d,
             do_boundary_intersections,
+            None,
         )
     }
 
-    /// [`BrepQuery::point_3d_classify`] on `target`.
+    /// [`BrepQuery::point_3d_classify`] on `target`; with `axis`, by the rays along that one of
+    /// [`CLASSIFY_RAYS`] alone, and by none that is uncertain.
     fn classify(
         &self,
         k: &Kernel,
@@ -1992,6 +1994,7 @@ impl<'a> BrepQuery<'a> {
         point: Point3,
         point_zone_tol_3d: f64,
         do_boundary_intersections: bool,
+        axis: Option<usize>,
     ) -> Result<PointClassification<EntityRef>> {
         let identity = self.effective_identity();
         let BrepIdentity {
@@ -2093,7 +2096,10 @@ impl<'a> BrepQuery<'a> {
             let c = body_cylinders(target.shared())?;
             self.cylinders.get_or_init(|| c)
         };
-        let rays = classify_rays(cylinders, point, point_zone_tol_3d);
+        let rays = match axis {
+            Some(axis) => CLASSIFY_RAYS.get(axis).copied().into_iter().collect(),
+            None => classify_rays(cylinders, point, point_zone_tol_3d),
+        };
         // the region a ray finds, and whether its hit is certain; `None` where the ray fails
         let mut fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, bool)>> {
             let b = target.mutable()?;
@@ -2157,7 +2163,7 @@ impl<'a> BrepQuery<'a> {
         }
 
         let region = region
-            .or(uncertain)
+            .or_else(|| uncertain.filter(|_| axis.is_none()))
             .ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::RegionNotFound))?;
 
         // load output
@@ -2447,7 +2453,31 @@ impl<'a, 'b> BrepClassifier<'a, 'b> {
             point,
             point_zone_tol_3d,
             do_boundary_intersections,
+            None,
         )
+    }
+
+    /// The region of a `point` clear of the boundary, by rays along one of the three axes alone
+    /// (not upstream). A ray that runs nearly along a face may count a crossing too many or too few,
+    /// and [`BrepClassifier::point_3d_classify`] takes the first ray that answers: a caller for whom
+    /// one wrong answer is too many asks each axis.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BrepQuery::point_3d_classify`]; `SM_ERR` for an `axis` past the third too.
+    pub fn region_along_axis(
+        &mut self,
+        k: &Kernel,
+        point: Point3,
+        point_zone_tol_3d: f64,
+        axis: usize,
+    ) -> Result<PointClassification<EntityRef>> {
+        let target = Target::Shared {
+            source: self.source,
+            copy: &mut self.copy,
+        };
+        self.query
+            .classify(k, target, point, point_zone_tol_3d, false, Some(axis))
     }
 }
 

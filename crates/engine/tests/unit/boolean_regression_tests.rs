@@ -9051,6 +9051,35 @@ fn a_join_read_another_way_does_not_leave_out_the_crests_of_a_wave() {
     }
 }
 
+/// A box's face cuts a plate along its wavy side, which it runs beside for 20 mm, at most 0.02 mm off
+/// but at the end. As the crossings are read first, the cut is refused; read another way it is right,
+/// and is taken: the check that nothing was left out does not rely on a ray that runs along the wave.
+/// The plate is 0.5 thick, and what is left of it is the area above both the wave and the box's face.
+#[test]
+fn a_cut_along_a_shallow_wave_read_another_way_is_taken() {
+    let (step, top) = (20.73317048841343 / 3.0, 3.3538676875220337);
+    let ys = [0.0068700747403677214, -0.014273632060206855, 0.029651538318262498, -0.0616001803473141];
+    let end = 3.0 * step;
+    let points: Vec<[f64; 2]> = ys.iter().enumerate().map(|(i, &y)| [step * i as f64, y]).collect();
+    let mut s = crate::session();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.spline.control_point", json!({"points": points})),
+        ("sketch.line", json!({"points": [[end, ys[3]], [end, top], [0, top], [0, ys[0]]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 0.5, "body_name": "Plate"})),
+        (
+            "solid.box",
+            json!({"corner": [-1, -2.2573780702956934, -1], "length": end + 2.0, "width": 2.2573780702956934, "height": 2.5, "operation": "new", "body_name": "Box"}),
+        ),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "cut"})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let (got, want) = (volume(&s, "Plate"), 0.5 * (top * end - step * area_of_the_crests(&ys)));
+    assert!((got - want).abs() < 1e-6, "{got} expected {want}");
+}
+
 /// #36480: contacts one reading cannot settle. Closed forms: over `[-10, 10]` with knots at -0.05
 /// and 0.05 and only the end heights not 0, the side is `((|x| - 0.05) / 9.95)^3` times that end's
 /// height beyond the flat piece, 9.95 / 4 of area on each side; `a (x / 20)^4` over `[-20, 20]`
