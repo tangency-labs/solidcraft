@@ -1882,6 +1882,16 @@ fn build_to(
         for link in scratch.doc_mut().assembly.links.iter_mut().skip(links_before) {
             link.offset_expr = None;
         }
+        // A component copied into (Break Link) is left as it is.
+        if into.is_none() {
+            bring_motion_parameters(
+                &mut scratch,
+                source,
+                (links_before, studies_before),
+                &mut parameters,
+                other_units.as_ref().map(|(_, values)| values),
+            )?;
+        }
     }
     // A mirrored placement inside the copy goes on following: its source, its plane and the frame
     // the plane is in are the copy's. The copy's own placement is a free one.
@@ -2766,7 +2776,9 @@ fn copy_user_parameters(
             }
         }
     }
-    let copied: Vec<&solidcraft_doc::Param> = source.params.iter().filter(|p| used.contains(p.name.as_str())).collect();
+    // One `parameters` names already has come along.
+    let copied: Vec<&solidcraft_doc::Param> =
+        source.params.iter().filter(|p| used.contains(p.name.as_str()) && !parameters.contains_key(&p.name)).collect();
     if scratch.doc.params.len() + copied.len() > solidcraft_doc::MAX_PARAMS {
         return Err(bad(CMD, "too many copied parameters"));
     }
@@ -2780,6 +2792,124 @@ fn copy_user_parameters(
         let name = parameters.get(&p.name).cloned().unwrap_or_default();
         let expr = solidcraft_doc::clone_expression(&p.expr, parameters);
         scratch.doc_mut().params.push(solidcraft_doc::Param { name, expr, unit: p.unit.clone(), comment: p.comment.clone(), model: false });
+    }
+    Ok(())
+}
+
+/// The couplings and motion studies just pasted from another design (those after the counts in
+/// `before`) name its parameters. The ones they read come along, and are read under the names
+/// they have here. A gear size or key value that reads what is not copied, even through another
+/// parameter, is kept as the number the source shows. So is one typed for other units, unless it
+/// is only the name of a parameter that has a unit. `other_units` is the source's parameter values
+/// where its units differ from this design's.
+fn bring_motion_parameters(
+    scratch: &mut Session,
+    source: &Document,
+    before: (usize, usize),
+    parameters: &mut BTreeMap<String, String>,
+    other_units: Option<&BTreeMap<String, solidcraft_doc::expr::Value>>,
+) -> Result<()> {
+    use solidcraft_doc::expr::{Kind, references};
+    use solidcraft_doc::joints::Size;
+    use solidcraft_doc::text_params;
+    // The parameters that read, directly or through others, something that is not copied.
+    let user: BTreeSet<&str> = source.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+    let mut readers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut broken: Vec<&str> = Vec::new();
+    for p in source.params.iter().filter(|p| !p.model) {
+        for name in references(&p.expr) {
+            if user.contains(name.as_str()) {
+                readers.entry(name).or_default().push(&p.name);
+            } else if !parameters.contains_key(&name) {
+                broken.push(&p.name);
+            }
+        }
+    }
+    let mut unsound: BTreeSet<&str> = BTreeSet::new();
+    while let Some(name) = broken.pop() {
+        if unsound.insert(name) {
+            broken.extend(readers.get(name).into_iter().flatten());
+        }
+    }
+    let comes = |e: &str, parameters: &BTreeMap<String, String>| {
+        references(e).iter().all(|n| if user.contains(n.as_str()) { !unsound.contains(n.as_str()) } else { parameters.contains_key(n) })
+    };
+    let assembly = &scratch.doc.assembly;
+    let links = assembly.links.get(before.0..).unwrap_or_default();
+    let studies = assembly.studies.get(before.1..).unwrap_or_default();
+    let sizes = links.iter().filter_map(|l| l.coupling.as_ref()).flat_map(|c| c.sizes());
+    let mut read: Vec<String> = sizes.filter_map(|s| if let Size::Expr(e) = s { Some(e.clone()) } else { None }).collect();
+    read.extend(studies.iter().flat_map(|s| &s.keys).flat_map(|k| k.exprs.iter().flatten().cloned()));
+    read.retain(|e| comes(e, parameters));
+    for key in studies.iter().flat_map(|s| &s.keys) {
+        // `step` and `t` in a curve are its own variables.
+        let curves = key.curves.iter().flatten().flat_map(|c| references(c));
+        read.extend(curves.filter(|name| name != "step" && name != "t"));
+    }
+    for key in studies.iter().flat_map(|s| &s.params) {
+        read.push(key.name.clone());
+        if text_params::is_built(&key.value) {
+            read.extend(text_params::references(&key.value));
+        } else if source.text_param(&key.name).is_none() {
+            // A text parameter's plain value is words, whatever they say.
+            read.push(key.value.clone());
+        }
+    }
+    let known: BTreeSet<String> = parameters.keys().cloned().collect();
+    copy_user_parameters(scratch, source, &[], read, parameters)?;
+    for (old, new) in parameters.iter().filter(|(old, _)| !known.contains(*old)) {
+        if let Some(comment) = source.param_comments.get(old) {
+            scratch.doc_mut().param_comments.insert(new.clone(), comment.clone());
+        }
+    }
+    // A parameter's own unit goes with it, so its name alone reads the same in any units.
+    let follows = |e: &str| comes(e, parameters) && other_units.is_none_or(|values| values.get(e.trim()).is_some_and(|v| !v.unitless()));
+    let rename = |e: &str| solidcraft_doc::clone_expression(e, parameters);
+    let mut curve_names = parameters.clone();
+    curve_names.retain(|old, _| old != "step" && old != "t");
+    let assembly = &mut scratch.doc_mut().assembly;
+    for coupling in assembly.links.iter_mut().skip(before.0).filter_map(|l| l.coupling.as_mut()) {
+        for size in coupling.sizes_mut() {
+            let Size::Expr(e) = size else { continue };
+            if follows(e) {
+                *e = rename(e);
+            } else if let Ok(length) = source.eval(e, Kind::Length) {
+                *size = Size::Length(length);
+            }
+        }
+    }
+    // The copied studies' joints have new ids, so the kind of value a key asks for is read off them.
+    let angles: BTreeSet<(u64, usize)> =
+        assembly.joints.iter().flat_map(|j| (0..j.kind.dofs().len()).filter(|i| j.kind.is_angle(*i)).map(|i| (j.id, i))).collect();
+    for study in assembly.studies.iter_mut().skip(before.1) {
+        for key in &mut study.keys {
+            let kind = if angles.contains(&(key.joint, key.index)) { Kind::Angle } else { Kind::Length };
+            for (e, point) in key.exprs.iter_mut().zip(&mut key.points) {
+                let Some(text) = e.as_deref() else { continue };
+                if follows(text) {
+                    *e = Some(rename(text));
+                } else if let Ok(value) = source.eval(text, kind) {
+                    point.1 = value;
+                    *e = None;
+                }
+            }
+            if key.exprs.iter().all(Option::is_none) {
+                key.exprs.clear();
+            }
+            for curve in key.curves.iter_mut().flatten() {
+                *curve = solidcraft_doc::clone_expression(curve, &curve_names);
+            }
+        }
+        for key in &mut study.params {
+            if text_params::is_built(&key.value) {
+                key.value = renamed_words(&key.value, parameters);
+            } else if source.text_param(&key.name).is_none() {
+                key.value = rename(&key.value);
+            }
+            if let Some(new) = parameters.get(&key.name) {
+                key.name = new.clone();
+            }
+        }
     }
     Ok(())
 }

@@ -2057,6 +2057,20 @@ pub fn face_pick_on_body(st: &ModelState, body: &str, name: &str, p: Vec3) -> Op
     Some((hit.face, hit.exact_pick(st, p).unwrap_or(hit.point)))
 }
 
+/// The face named `name` of `body` for a feature that only needs the surface it lies on (the tool
+/// face of a Surface Trim, say), with the point the feature takes on it: found on that body alone, as
+/// the feature finds it, so a piece of a face that was split since stands for the whole face. The
+/// point keeps clear of the face's edges, so a pick there finds this face again and not its neighbour.
+pub fn level_face_pick_on_body(body: &ModelBody, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
+    if body.body.is_mesh() {
+        return None;
+    }
+    let mut st = ModelState::default();
+    st.bodies.push(body.clone());
+    let hit = crate::name_lookup::locate_level_face_on_body(&st, Some(body.name.as_str()), name, p)?;
+    Some((hit.face, hit.pick_point(&st, p)))
+}
+
 #[cfg(test)]
 mod tests {
     thread_local! {

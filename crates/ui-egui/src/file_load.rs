@@ -715,6 +715,12 @@ impl FileLoad {
     pub fn idle(&self) -> bool {
         self.running.is_none() && self.waiting.is_empty() && self.queued.is_empty()
     }
+    /// Whether an export is still writing its file, or one queued for the tab `shown` is about to:
+    /// quitting waits for it, or the file is never written. A cancelled one is not waited for.
+    pub(crate) fn exporting(&self, shown: u64) -> bool {
+        self.running.as_ref().is_some_and(|r| r.request.kind.exports() && r.ready.is_none() && !r.cancelled())
+            || self.queued.iter().any(|q| q.kind.exports() && q.tab.is_none_or(|tab| tab == shown))
+    }
     /// Signal cancellation, release the import slot and drop queued requests.
     pub fn cancel(&mut self) {
         self.cancel_running();
@@ -892,8 +898,10 @@ impl SolveApp {
     /// A file operation holds the design: with Preferences > Layout > "Wait for files to open"
     /// on, the design waits (commands, shortcuts and edits) while one runs or waits its turn.
     /// Off, the design stays usable: an operation's result lands after the person's edits.
+    /// Quitting that waits for an export holds it either way: the app then closes without
+    /// asking about unsaved changes again, so an edit made meanwhile would be lost.
     pub fn file_load_holds(&self) -> bool {
-        self.insert_design_options.is_some() || (self.preferences.file_operations_wait && self.file_load.busy())
+        self.insert_design_options.is_some() || (self.preferences.file_operations_wait && self.file_load.busy()) || self.quit_waits_for_export()
     }
 }
 
@@ -5001,7 +5009,7 @@ M30
         });
         let row = running(progress.clone());
         let status = row.importer_status.expect("a running importer has a status");
-        assert_eq!(status.text, "Importing with Dutchman...");
+        assert_eq!(status.text, "Importing with Dutchman…");
         assert_eq!(status.fraction, None);
 
         solidcraft_engine::doc::progress::watch(progress.clone(), || {
