@@ -247,6 +247,7 @@ pub fn rational_span(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::CPoint;
     use crate::nurbs::srf_basic::Surface as NlSurface;
@@ -482,7 +483,7 @@ mod tests {
         let mut without = Vec::new();
         for i in 0..=512 {
             let angle = f64::from(i) / 512.0 * 2.0 * std::f64::consts::FRAC_PI_3;
-            let point = Point3::new(r * angle.cos(), r * angle.sin(), z);
+            let point = Point3::new(r * det::cos(angle), r * det::sin(angle), z);
             let Some(foot) = foot_on_surface(&k, &round, point, guess).unwrap() else {
                 without.push(i);
                 continue;

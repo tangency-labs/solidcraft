@@ -374,6 +374,7 @@ mod tests {
     use crate::curve::curve::CurveKind;
     use crate::curve::line::Line;
     use crate::geom::axis2_placement::Axis2Placement;
+    use crate::math::det;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::crv_basic::Curve as NlCurve;
     use crate::nurbs::math::CPoint;
@@ -549,12 +550,12 @@ mod tests {
     /// spans of `span` radians each, their knots evenly spaced over [0, 1]: its control
     /// points in the plane, with their weights.
     fn arc_net(r: f64, spans: usize, span: f64) -> (Vec<[f64; 3]>, Vec<f64>) {
-        let w = (span / 2.0).cos();
+        let w = det::cos(span / 2.0);
         let points = (0..=2 * spans)
             .map(|i| {
                 let angle = span / 2.0 * i as f64;
                 let (r, w) = if i % 2 == 0 { (r, 1.0) } else { (r / w, w) };
-                [r * angle.cos(), r * angle.sin(), w]
+                [r * det::cos(angle), r * det::sin(angle), w]
             })
             .collect();
         let mut knots = vec![0.0; 3];
@@ -570,15 +571,15 @@ mod tests {
     fn arc_angle(spans: usize, span: f64, t: f64) -> f64 {
         let whole = (t * spans as f64).floor().min(spans as f64 - 1.0);
         let s = t * spans as f64 - whole;
-        let (sin, cos) = (span / 2.0).sin_cos();
-        whole * span + 2.0 * (s * sin).atan2(1.0 - s + s * cos)
+        let (sin, cos) = det::sin_cos(span / 2.0);
+        whole * span + 2.0 * det::atan2(s * sin, 1.0 - s + s * cos)
     }
 
     /// The parameter an arc of [`arc_net`] stands at `angle` at: [`arc_angle`]'s inverse.
     fn arc_parameter(spans: usize, span: f64, angle: f64) -> f64 {
         let whole = (angle / span).floor().min(spans as f64 - 1.0);
-        let tan = ((angle - whole * span) / 2.0).tan();
-        let (sin, cos) = (span / 2.0).sin_cos();
+        let tan = det::tan((angle - whole * span) / 2.0);
+        let (sin, cos) = det::sin_cos(span / 2.0);
         (whole + tan / (sin + tan * (1.0 - cos))) / spans as f64
     }
 
