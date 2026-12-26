@@ -1,1 +1,0 @@
-boolean: a ball and a ring that touch all round but for a hair between their axes keep the thin sliver of the ring outside the ball; the crossing round it was missed, and the result was that of one axis (#38841)

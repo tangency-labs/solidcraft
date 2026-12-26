@@ -1,0 +1,1 @@
+boolean: a cut across two close breaks of a spline wall is no longer refused for a rim piece measured at the wrong speed (#37500)
