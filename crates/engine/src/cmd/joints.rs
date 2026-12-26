@@ -340,19 +340,6 @@ fn set_reexpressed_studies(doc: &mut Document, changed: Vec<(usize, usize, Vec<(
     }
 }
 
-/// [`reexpress`] and then [`recouple`], done to `doc` itself, a design no session holds: each
-/// stores what the session's would.
-fn reexpress_and_recouple(doc: &mut Document, st: &ModelState) {
-    let changed = reexpressed(doc, st);
-    set_reexpressed(doc, changed);
-    let changed = reexpressed_studies(doc);
-    set_reexpressed_studies(doc, changed);
-    let changed = recoupled(doc, st);
-    set_recoupled(doc, changed);
-    let offsets = relinked_offsets(doc);
-    set_relinked_offsets(doc, offsets);
-}
-
 fn reexpressed_studies(doc: &Document) -> Vec<(usize, usize, Vec<(f64, f64)>)> {
     if !doc.assembly.studies.iter().any(|m| m.keys.iter().any(solidcraft_doc::motion::StudyKey::has_exprs)) {
         return Vec::new();
@@ -421,6 +408,7 @@ fn recouple(s: &mut Session) {
     if !offsets.is_empty() {
         set_relinked_offsets(s.doc_mut(), offsets);
     }
+    s.cam_tables_recorded();
 }
 
 /// Store the offsets [`relinked_offsets`] worked out.
@@ -469,7 +457,138 @@ fn recoupled(doc: &Document, st: &ModelState) -> Recoupled {
         .links
         .iter()
         .enumerate()
-        .filter_map(|(i, l)| joints::coupling_values(doc, st, l)?.ok().filter(|(r, t)| *r != l.ratio || *t != l.lift).map(|v| (i, v)))
+        .filter_map(|(i, l)| {
+            #[cfg(test)]
+            if matches!(l.coupling, Some(joints::Coupling::Cam(_))) {
+                solve_counts::cam_coupling_evaluated();
+            }
+            joints::coupling_values(doc, st, l)?.ok().filter(|(r, t)| *r != l.ratio || *t != l.lift).map(|v| (i, v))
+        })
+        .collect()
+}
+
+/// Occurrence ids referenced by a cam link's joints, follower tip/roller, or edge profile.
+fn cam_occurrences(doc: &Document, l: &MotionLink, c: &joints::cam::Cam) -> Vec<u64> {
+    let mut occs = Vec::with_capacity(7);
+    if let Some(cam) = doc.assembly.joints.iter().find(|j| j.id == l.a) {
+        occs.push(cam.a.occurrence);
+        occs.push(cam.b.occurrence);
+    }
+    if let Some(fol) = doc.assembly.joints.iter().find(|j| j.id == l.b) {
+        occs.push(fol.a.occurrence);
+        occs.push(fol.b.occurrence);
+    }
+    if let Some(tip) = &c.tip {
+        occs.push(tip.occurrence);
+    }
+    if let joints::cam::Follower::Roller { radius: joints::Size::Circle(o) } = &c.follower {
+        occs.push(o.occurrence);
+    }
+    if let joints::cam::CamProfile::Edges { occurrence, .. } = &c.profile {
+        occs.push(*occurrence);
+    }
+    occs
+}
+
+fn joint_matches_except_values(a: &solidcraft_doc::joints::Joint, b: &solidcraft_doc::joints::Joint) -> bool {
+    let solidcraft_doc::joints::Joint {
+        id,
+        name,
+        kind,
+        a: oa,
+        b: ob,
+        values: _,
+        limits,
+        flip,
+        offset,
+        offset_xy,
+        angle,
+        suppressed,
+        exprs,
+        captured,
+        base_values,
+        base_exprs,
+        starts_at,
+        constraint,
+        center_faces,
+        dynamics,
+    } = a;
+    *id == b.id
+        && *name == b.name
+        && *kind == b.kind
+        && *oa == b.a
+        && *ob == b.b
+        && *limits == b.limits
+        && *flip == b.flip
+        && *offset == b.offset
+        && *offset_xy == b.offset_xy
+        && *angle == b.angle
+        && *suppressed == b.suppressed
+        && *exprs == b.exprs
+        && *captured == b.captured
+        && *base_values == b.base_values
+        && *base_exprs == b.base_exprs
+        && *starts_at == b.starts_at
+        && *constraint == b.constraint
+        && *center_faces == b.center_faces
+        && *dynamics == b.dynamics
+}
+
+/// True when only joint DOF values and occurrence placements differ between `before` and `after`.
+fn only_values_and_poses_changed(before: &Document, after: &Document) -> bool {
+    before.params == after.params
+        && before.text_params == after.text_params
+        && before.assembly.links == after.assembly.links
+        && before.assembly.studies == after.assembly.studies
+        && before.assembly.joints.len() == after.assembly.joints.len()
+        && before.assembly.joints.iter().zip(&after.assembly.joints).all(|(a, b)| joint_matches_except_values(a, b))
+}
+
+/// Occurrence ids whose world placement changed between `before` and `after`.
+fn moved_occurrence_set(before: &Document, after: &Document) -> std::collections::HashSet<u64> {
+    if before.occurrences == after.occurrences {
+        return std::collections::HashSet::new();
+    }
+    let before_worlds: std::collections::HashMap<u64, solidcraft_doc::Mat> =
+        before.occurrences.iter().zip(joints::occurrence_worlds(before)).map(|(o, w)| (o.id, w)).collect();
+    let after_worlds: std::collections::HashMap<u64, solidcraft_doc::Mat> =
+        after.occurrences.iter().zip(joints::occurrence_worlds(after)).map(|(o, w)| (o.id, w)).collect();
+    let mut moved = std::collections::HashSet::new();
+    for (id, w_after) in &after_worlds {
+        if before_worlds.get(id) != Some(w_after) {
+            moved.insert(*id);
+        }
+    }
+    for id in before_worlds.keys() {
+        if !after_worlds.contains_key(id) {
+            moved.insert(*id);
+        }
+    }
+    moved
+}
+
+/// Like [`recoupled`], but skips cam links that already have a valid table and whose referenced
+/// occurrences are not in `moved_occurrences`.
+fn recoupled_for(doc: &Document, st: &ModelState, moved_occurrences: &std::collections::HashSet<u64>) -> Recoupled {
+    if doc.assembly.links.iter().all(|l| l.coupling.is_none()) {
+        return Vec::new();
+    }
+    doc.assembly
+        .links
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            if let Some(joints::Coupling::Cam(c)) = &l.coupling {
+                let needs_cam = l.lift.len() != joints::cam::CAM_SAMPLES
+                    || cam_occurrences(doc, l, c).into_iter().any(|occ| occ != 0 && moved_occurrences.contains(&occ));
+                if !needs_cam {
+                    return None;
+                }
+                #[cfg(test)]
+                solve_counts::cam_coupling_evaluated();
+            }
+            joints::coupling_values(doc, st, l)?.ok().filter(|(r, t)| *r != l.ratio || *t != l.lift).map(|v| (i, v))
+        })
         .collect()
 }
 
@@ -528,10 +647,31 @@ fn same_as_a_solve_of_its_own(s: &Session, held: &joints::Held, sol: &joints::So
     );
 }
 
+/// Refresh coupled links from the last recorded cam baseline when only joint values and
+/// occurrence poses changed, or fall back to a full [`recouple`].
+fn recouple_from_settled(s: &mut Session) {
+    if let Some(settled) = s.settled_cam_doc()
+        && only_values_and_poses_changed(&settled, &s.doc)
+    {
+        let moved = moved_occurrence_set(&settled, &s.doc);
+        let changed = recoupled_for(&s.doc, &s.model.state(), &moved);
+        if !changed.is_empty() {
+            set_recoupled(s.doc_mut(), changed);
+        }
+        let offsets = relinked_offsets(&s.doc);
+        if !offsets.is_empty() {
+            set_relinked_offsets(s.doc_mut(), offsets);
+        }
+        s.cam_tables_recorded();
+    } else {
+        recouple(s);
+    }
+}
+
 /// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
 fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
     reexpress(s);
-    recouple(s);
+    recouple_from_settled(s);
     resolve_with_analysis(s, &BTreeMap::new(), analysis, false)
 }
 
@@ -3525,17 +3665,6 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         // not move them either (#26373).
         _ => solution(s, &BTreeMap::new(), analysis).grounded_placements(),
     };
-    // When the drive already placed every occurrence and joint identically to a fresh solve
-    // (and no expression or coupling changed), the refresh after the command can skip re-solving.
-    if !hold && !s.doc.has_capture_position_timeline() {
-        let st = s.model.state();
-        if reexpressed(&s.doc, &st).is_empty() && recoupled(&s.doc, &st).is_empty() {
-            let mut probe = (*s.doc).clone();
-            if !probe.apply_joint_solution(&sol) || (probe.occurrences == s.doc.occurrences && probe.assembly.joints == s.doc.assembly.joints) {
-                s.joints_placed();
-            }
-        }
-    }
     // How motion stopped, as `motion::drive_with_contact` says: an object, or null.
     let stop = |key: &str| r.get(key).filter(|v| v.is_object()).cloned();
     let stopped_by_contact =
@@ -3877,6 +4006,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    recouple_from_settled(s);
     let st = s.model.state();
     let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone(), scope };
     let r = joints::reach(&s.doc, &st, &asked);
@@ -4099,7 +4229,22 @@ fn placed_with_values(s: &Session, values: &BTreeMap<u64, Vec<f64>>) -> Document
             j.values.clone_from(q);
         }
     }
-    reexpress_and_recouple(&mut doc, &st);
+    let changed = reexpressed(&doc, &st);
+    set_reexpressed(&mut doc, changed);
+    let changed = reexpressed_studies(&doc);
+    set_reexpressed_studies(&mut doc, changed);
+    if let Some(settled) = s.settled_cam_doc()
+        && only_values_and_poses_changed(&settled, &doc)
+    {
+        let moved = moved_occurrence_set(&settled, &doc);
+        let changed = recoupled_for(&doc, &st, &moved);
+        set_recoupled(&mut doc, changed);
+    } else {
+        let changed = recoupled(&doc, &st);
+        set_recoupled(&mut doc, changed);
+    }
+    let offsets = relinked_offsets(&doc);
+    set_relinked_offsets(&mut doc, offsets);
     #[cfg(test)]
     solve_counts::record(joints::Analysis::Placement);
     let sol = joints::solve_holding_with_analysis(&doc, &st, &joints::Held::new(), joints::Analysis::Placement);
@@ -4168,7 +4313,7 @@ pub fn reach_preview(
     // As `place` does after it.
     let changed = reexpressed(doc, st);
     set_reexpressed(doc, changed);
-    let changed = recoupled(doc, st);
+    let changed = recoupled_for(doc, st, &std::collections::HashSet::new());
     set_recoupled(doc, changed);
     let sol = joints::solve_holding_with_analysis(doc, st, &joints::Held::new(), joints::Analysis::Placement);
     if !sol.world.is_empty() {
@@ -5845,6 +5990,17 @@ pub(super) mod solve_counts {
         static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         static COPIES: Cell<usize> = const { Cell::new(0) };
         static WORLDS: Cell<usize> = const { Cell::new(0) };
+        static CAM_COUPLINGS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A cam link's table was evaluated in `recoupled` / `recoupled_for`.
+    pub fn cam_coupling_evaluated() {
+        CAM_COUPLINGS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The cam coupling evaluations since the last call.
+    pub fn take_cam_couplings() -> usize {
+        CAM_COUPLINGS.with(|c| c.replace(0))
     }
 
     /// A pass over the whole design worked out where every placement is.

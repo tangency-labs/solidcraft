@@ -743,3 +743,80 @@ fn a_flexible_occurrence_of_a_linked_design_has_its_cam() {
     assert!(close(shown(&mut back, "Tappet"), there, 1e-3), "{} vs {there}", shown(&mut back, "Tappet"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn driving_or_reaching_one_cam_does_not_recouple_unrelated_cams() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "rc", "expression": "40 mm"}));
+    for i in 0..5 {
+        let x = 1000.0 * f64::from(i);
+        let side = format!("Side {i}");
+        let door = format!("Door {i}");
+        let carrier = format!("Carrier {i}");
+        for (name, len, cx) in [(&side, 100.0, x - 120.0), (&door, 100.0, x), (&carrier, 20.0, x - 60.0)] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": len, "width": 100, "height": 100, "corner": [cx, -50, 0], "operation": "new", "body_name": name}),
+            );
+            run(&mut s, "component.create", json!({"name": name, "parent": "root", "activate": false}));
+            run(&mut s, "component.move_bodies", json!({"bodies": [name], "component": name}));
+        }
+        run(&mut s, "occurrence.ground", json!({"occurrence": format!("{side}:1"), "grounded": true}));
+        let pts: Vec<[f64; 2]> = (0..36)
+            .map(|k| {
+                let a = f64::from(k) * std::f64::consts::PI / 18.0;
+                let r = 40.0 + 10.0 * a.det_cos();
+                [x + r * a.det_cos(), r * a.det_sin()]
+            })
+            .collect();
+        run(&mut s, "component.activate", json!({"component": door}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("Cam {i}"), "offset": "50"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": pts, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "slider",
+                "name": format!("Slide {i}"),
+                "a": {"occurrence": format!("{side}:1"), "point": [x, 0, 50], "z": [1, 0, 0]},
+                "b": {"occurrence": format!("{carrier}:1"), "point": [x, 0, 50], "z": [1, 0, 0]},
+            }),
+        );
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "revolute",
+                "name": format!("Hinge {i}"),
+                "a": {"occurrence": format!("{carrier}:1"), "point": [x, 0, 50], "z": [0, 0, 1]},
+                "b": {"occurrence": format!("{door}:1"), "point": [x, 0, 50], "z": [0, 0, 1]},
+            }),
+        );
+        run(&mut s, "joint.cam", json!({"a": format!("Hinge {i}"), "b": format!("Slide {i}"), "profile": {"sketch": format!("Cam {i}")}}));
+    }
+
+    // Settle initial placements, then clear the counter.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge 0", "value": 0}));
+    let _ = crate::cmd::joints::solve_counts::take_cam_couplings();
+
+    // Driving Hinge 0 must not re-evaluate any cam table.
+    let slide0_before = shown(&mut s, "Slide 0");
+    run(&mut s, "joint.drive", json!({"joint": "Hinge 0", "value": 90}));
+    assert_eq!(crate::cmd::joints::solve_counts::take_cam_couplings(), 0, "joint.drive should not re-sample cam tables");
+    assert!(close(shown(&mut s, "Hinge 0"), 90.0, 1e-3));
+    assert!((shown(&mut s, "Slide 0") - slide0_before).abs() > 1.0, "Slide 0 should follow Hinge 0");
+    assert!(close(shown(&mut s, "Hinge 1"), 0.0, 1e-6), "unrelated Hinge 1 should stay at 0");
+
+    // Reaching Door 0:1 may refresh at most the 1 moved cam (from the prior drive), never the 4 unrelated cams.
+    run(&mut s, "joint.reach", json!({"occurrence": "Door 0:1", "point": [50, 50, 50]}));
+    let reach_evals = crate::cmd::joints::solve_counts::take_cam_couplings();
+    assert!(reach_evals <= 2, "expected only the moved cam to be re-evaluated (pre/post reach), got {reach_evals}");
+    assert!(close(shown(&mut s, "Hinge 1"), 0.0, 1e-6), "unrelated Hinge 1 should still stay at 0");
+
+    // Changing a parameter triggers a model/design refresh, which still re-evaluates cam tables.
+    run(&mut s, "parameters.change", json!({"name": "rc", "expression": "45 mm"}));
+    assert!(crate::cmd::joints::solve_counts::take_cam_couplings() > 0, "parameter change should re-evaluate cam tables");
+}
