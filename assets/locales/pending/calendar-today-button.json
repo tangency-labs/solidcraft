@@ -1,0 +1,35 @@
+{
+  "ar": {
+    "ui.calendar.today": "اليوم"
+  },
+  "de": {
+    "ui.calendar.today": "Heute"
+  },
+  "en": {
+    "ui.calendar.today": "Today"
+  },
+  "es": {
+    "ui.calendar.today": "Hoy"
+  },
+  "eu": {
+    "ui.calendar.today": "Gaur"
+  },
+  "he": {
+    "ui.calendar.today": "היום"
+  },
+  "ja": {
+    "ui.calendar.today": "今日"
+  },
+  "ko": {
+    "ui.calendar.today": "오늘"
+  },
+  "sv": {
+    "ui.calendar.today": "Idag"
+  },
+  "vi": {
+    "ui.calendar.today": "Hôm nay"
+  },
+  "zh": {
+    "ui.calendar.today": "今天"
+  }
+}
