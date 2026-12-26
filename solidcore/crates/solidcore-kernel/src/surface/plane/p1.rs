@@ -131,6 +131,7 @@ use crate::math::{
     max2, min2, rad_to_deg, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT,
     INFINITE_PARAMETER,
 };
+use crate::nurbs::b_spline_curve::p2::runs_evenly;
 use crate::nurbs::b_spline_curve::{BSplineCurve, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{
@@ -1717,8 +1718,16 @@ impl Plane {
         };
 
         // locals
-        let is_line =
-            matches!(curve.kind(), CurveKind::Line(_)) || curve.is_line(k, 5, EFF_ZERO)?.is_some();
+        // The line drawn below runs evenly in the curve's parameter, so a B-spline that passes
+        // for a line at five points must run evenly between them too (not upstream:
+        // tangency-labs/solidcraft#38068). One that doesn't has its control points projected,
+        // which is exact.
+        let is_line = matches!(curve.kind(), CurveKind::Line(_))
+            || (curve.is_line(k, 5, EFF_ZERO)?.is_some()
+                && match curve.b_spline_base() {
+                    Some(spline) => runs_evenly(spline, EFF_ZERO)?,
+                    None => true,
+                });
         let mut ivl = *interval;
 
         // Check the fairly trivial case of projecting a line to a plane.
@@ -1899,7 +1908,8 @@ impl Plane {
             }
 
             // arrive here when all control points drop nicely within the plane trim boundaries
-            if keep_all || max_drop_sq < approx_tol * approx_tol {
+            // (a drop that is exact is within a tolerance of 0 too, as for the line above)
+            if keep_all || max_drop_sq <= approx_tol * approx_tol {
                 // build 2d UVDropCurve
                 let rational = b_spline.is_rational()?;
                 let uv_curve = BSplineCurve::create_canonical(&CanonicalData {
@@ -2925,6 +2935,54 @@ mod tests {
                 None
             )
             .is_err());
+    }
+
+    /// #38068: a cubic along x from 0 to 8 on the knots 0, 3/4 (twice) and 1. An even line's
+    /// control points are at 8 times the means of three neighbouring knots: 0, 2, 4, 20/3, 22/3
+    /// and 8. With the fifth moved on by 0.2 the curve still runs evenly to 3/4, so the line test's
+    /// five points (every quarter) see nothing. After that it is ahead by 0.2 times that control
+    /// point's basis function: `3 s^2 (1 - s)` for `s` from 0 to 1 over the last quarter, largest
+    /// 4/9 at `s = 2/3`. Its trim has to be ahead by as much at the same parameter.
+    #[test]
+    fn a_straight_edge_of_uneven_pace_is_dropped_at_its_own_parameter() {
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let plane = Plane::new(
+            Point3::new(-1.0, 0.0, 3.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        for ahead in [0.0, 0.2] {
+            let xs = [0.0, 2.0, 4.0, 20.0 / 3.0, 22.0 / 3.0 + ahead, 8.0];
+            let points = xs.map(|x| CPoint::new(x, 5.0, 3.0, NOW)).to_vec();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 0.75, 0.75, 1.0, 1.0, 1.0, 1.0];
+            let nurb = crate::nurbs::crv_basic::Curve::new(points, 3, knots).unwrap();
+            let edge = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+            assert!(edge.is_line(&k, 5, EFF_ZERO).unwrap().is_some(), "{ahead}");
+            let interval = edge.natural_interval();
+            let domain = plane.step_uv_domain();
+            let drop = plane
+                .drop_curve(&k, &domain, &edge, &interval, 1e-6, false, true, None)
+                .unwrap();
+            let [trim] = drop.uv_curves.as_slice() else {
+                panic!("{ahead}: {} trims", drop.uv_curves.len());
+            };
+            for i in 0..=48 {
+                let t = f64::from(i) / 48.0;
+                let s = ((t - 0.75) / 0.25).max(0.0);
+                let x = 8.0 * t + ahead * 3.0 * s * s * (1.0 - s);
+                let uv = trim.evaluate_point(&k, t).unwrap();
+                assert!(
+                    (uv.x - (x + 1.0)).abs() < 1e-12 && (uv.y - 5.0).abs() < 1e-12,
+                    "{ahead}, t = {t}: {uv:?}"
+                );
+            }
+            // an even one keeps its trim of two points
+            let points = trim.number_control_points().unwrap();
+            assert_eq!(points == 2, ahead == 0.0, "{ahead}: {points}");
+        }
     }
 
     #[test]

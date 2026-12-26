@@ -7632,9 +7632,7 @@ impl OffsetGeometryCreation {
             // ends at the one of the two cuts its offset reaches first coming from its
             // other end. Of four edges with one unlike the rest (#10333), the edge across
             // the vertex from that one ends at the cut it reaches last, the others at the
-            // first. In a local operation (solidcraft#39608), two concave edges across the vertex
-            // from each other end at the last, the two convex ones between them at the first.
-            // With other mixes the nearest point stays.
+            // first. With other mixes the nearest point stays.
             if found && face_solutions.len() == 2 {
                 if let Some(param) = self.first_cut_from_far_end(
                     k,
@@ -7648,7 +7646,6 @@ impl OffsetGeometryCreation {
                     &solutions,
                     &face_solutions,
                     tan_tol_deg,
-                    executive.is_local_operation(),
                 )? {
                     found_param = param;
                     found_twin = false;
@@ -8108,9 +8105,7 @@ impl OffsetGeometryCreation {
     /// first trim point again round a closed curve, [`is_first_point_again`]), and the two
     /// cuts are apart, the one nearer along the
     /// curve to where the base edge's middle drops onto it; for the edge across the vertex
-    /// from the unlike one, the other. So too in a local operation (`moves`) where two concave
-    /// edges face each other across the vertex between two convex ones (solidcraft#39608): the
-    /// other for the concave ones. `None` keeps the nearest.
+    /// from the unlike one, the other. `None` keeps the nearest.
     #[allow(clippy::too_many_arguments)]
     fn first_cut_from_far_end<O: ClassObject + SolutionObject>(
         &self,
@@ -8125,7 +8120,6 @@ impl OffsetGeometryCreation {
         solutions: &SolutionArray<O>,
         face_solutions: &[(usize, usize)],
         tan_tol_deg: f64,
-        moves: bool,
     ) -> Result<Option<f64>> {
         // an open edge's second trim point is never the first one again reached round a
         // closed 3D curve (WR-673, [`is_first_point_again`], as in `trim_extended_edge_ends`)
@@ -8147,7 +8141,6 @@ impl OffsetGeometryCreation {
             }
         }
         let mut kinds: Vec<(bool, bool)> = Vec::new();
-        let mut base_convex = None;
         let mut sided = true;
         for &e in &v_edges {
             let mut side: Option<O> = None;
@@ -8172,11 +8165,7 @@ impl OffsetGeometryCreation {
                 sided = false;
                 break;
             }
-            let convex = brep.edgeuse_is_convex_radial_sector(k, side, 10)?;
-            if e == base_edge {
-                base_convex = Some(convex);
-            }
-            kinds.push((convex, touches));
+            kinds.push((brep.edgeuse_is_convex_radial_sector(k, side, 10)?, touches));
         }
         // Whether the edge ends at the cut its offset reaches last from its other end:
         // with every edge convex (or every one concave) the first. Of four edges with one
@@ -8184,16 +8173,8 @@ impl OffsetGeometryCreation {
         // of the two faces away from the odd edge with the union (intersection) of the
         // two at it: an edge whose faces both meet the odd edge only on the far side has
         // its offset bounded by the union (intersection) and ends at the last cut, every
-        // other edge at the first. Of two concave edges and two convex ones by turns (an inside
-        // corner of two walls under a top that dips where they meet), the solid is the union of
-        // the two faces at one concave edge, intersected with that of the two at the other: each
-        // concave edge runs on to its last cut, so both creases stay where they were, and each
-        // convex one ends at its first. By the nearest cut the four edges could disagree, or
-        // agree on a solid where one face runs on past the crease beside it. Only in a
-        // local operation (a face moved or drafted, and some outward shells); a whole offset, other
-        // shells and other mixes keep the nearest.
+        // other edge at the first. Other mixes keep the nearest.
         let convex_count = kinds.iter().filter(|&&(convex, _)| convex).count();
-        let mut by_turns = false;
         let last = if !sided {
             None
         } else if convex_count == 0 || convex_count == kinds.len() {
@@ -8204,13 +8185,6 @@ impl OffsetGeometryCreation {
                 .iter()
                 .find(|&&(convex, _)| convex == odd)
                 .map(|&(_, touches)| !touches)
-        } else if moves && kinds.len() == 4 && convex_count == 2 {
-            // by turns: the edge across the vertex is as the base edge is
-            by_turns = true;
-            let across = kinds.iter().find(|&&(_, touches)| !touches);
-            base_convex
-                .filter(|&convex| across.is_some_and(|&(other, _)| other == convex))
-                .map(|convex| !convex)
         } else {
             None
         };
@@ -8279,24 +8253,7 @@ impl OffsetGeometryCreation {
             return Ok(None);
         };
         let d_mid = first_sol.start.param(0)?;
-        // By turns, a cut may lie past the edge's other end (a steep face carried far along its
-        // neighbour), where it is the first from there and yet far from the middle: such cuts are
-        // told apart along the curve, towards this vertex. Round a closed curve there is no such
-        // order, and the distance from the middle decides.
-        let curve = curve_of(brep, curve_3d)?;
-        let mut order = 0.0;
-        if by_turns && !curve.is_closed(k, &curve.natural_interval(), same_tol)? {
-            let at_mid = curve.evaluate(k, d_mid, 1, true, true)?;
-            let tangent = at_mid.get(1).copied().ok_or(dangling("tangent missing"))?;
-            order = tangent.dot(base_point - mid);
-        }
-        let p0_first = if order > 0.0 {
-            p0 <= p1
-        } else if order < 0.0 {
-            p0 >= p1
-        } else {
-            (p0 - d_mid).abs() <= (p1 - d_mid).abs()
-        };
+        let p0_first = (p0 - d_mid).abs() <= (p1 - d_mid).abs();
         Ok(Some(if p0_first == (last == Some(true)) {
             p1
         } else {
