@@ -72,8 +72,13 @@ impl TrialCounts {
     /// failed. Each end takes half of the doubt. Where no trial failed for certain the lower one is 0
     /// without any, and where all did or may have the upper one is 1, so the other end takes it all.
     /// As that is chosen after counting, the range holds the true rate a little less often than
-    /// `confidence` says, and much less often at a low one.
+    /// `confidence` says, and much less often at a low one. `confidence` is at least 0.5 and below 1,
+    /// whatever was counted.
     pub fn failure_limits(&self, confidence: f64) -> Result<FailureLimits, LimitRefused> {
+        // Before half of the doubt goes to each end, which would lift a lower one into the range.
+        if !(0.5..1.0).contains(&confidence) {
+            return Err(LimitRefused::Confidence);
+        }
         let trials = self.trials();
         let (least, most) = (self.failed(), self.failed() + self.unsolved);
         let one_sided = least == 0 || most == trials;
@@ -156,6 +161,27 @@ mod tests {
         let limits = all.failure_limits(0.95).unwrap();
         assert!(limits.one_sided && limits.rate.max == 1.0);
         assert_eq!(limits.rate.min, failure_rate_lower(3, 3, 0.95).unwrap());
+    }
+
+    /// With no failure one end takes all of the doubt, with some and not all each takes half.
+    #[test]
+    fn the_counts_do_not_decide_which_confidence_is_taken() {
+        for failed in [0, 5, 10] {
+            let counts = TrialCounts {
+                good: 10 - failed,
+                outside: failed,
+                ..TrialCounts::default()
+            };
+            for confidence in [-0.5, 0.1, 0.499, 1.0, f64::NAN] {
+                assert_eq!(
+                    counts.failure_limits(confidence),
+                    Err(LimitRefused::Confidence),
+                    "{failed} failed, {confidence}"
+                );
+            }
+            let limits = counts.failure_limits(0.5).unwrap();
+            assert_eq!(limits.one_sided, failed != 5);
+        }
     }
 
     #[test]
