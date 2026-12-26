@@ -4140,3 +4140,29 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
+
+/// `corner-chamfer-under-a-fold-0.73.0.sc` was saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`,
+/// #39951): a 40 x 40 block whose top falls from 20 at x = 0 to 19.5 at x = 1, then rises to 28.5 at
+/// x = 10 and stays flat, its upright corner edge chamfered 5. 0.73.0 stopped the chamfer at the plane of
+/// the first face, `z = 20 - x / 2`, and left what stands above it: `3 (x - 1) / 2` high over the width
+/// `5 - x`, from 1 to 5, 16 mm³. Opened, the block is shown as saved, said to come out differently and
+/// kept; Undo shows the chamfer going on to the top.
+#[test]
+fn a_chamfer_that_0_73_0_stopped_under_a_fold_is_said_and_goes_on_when_rebuilt() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/corner-chamfer-under-a-fold-0.73.0.sc");
+    // the block's side: 1 wide at 19.75, 9 wide at 24 and 30 wide at 28.5 in the middle
+    let block = 40.0 * (19.75 + 9.0 * 24.0 + 30.0 * 28.5);
+    // the triangle 5 x 5 below `z = 20 - x / 2`, its middle at x = 5 / 3
+    let saved = block - 12.5 * (20.0 - 5.0 / 6.0);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "as saved: {got}, by hand {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    let got = volume(&mut s);
+    assert!(rel(got, saved) < 1e-9, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!(rel(got, saved - 16.0) < 1e-9, "rebuilt: {got}, by hand {}", saved - 16.0);
+}
