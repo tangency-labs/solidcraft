@@ -546,9 +546,11 @@ fn notes(host: &mut impl ToolBody, d: &mut Dialog) {
         host.show([Field::warning("loft_notice", why)]);
     }
     // Only once there are two sections, and only for a loft that builds: one that does not shows
-    // its own reason.
+    // its own reason. A loft to a point never has handles, so none are missing there.
+    let to_point = d.loft_shape.asked.as_ref().is_some_and(Asked::to_point);
     if let Some(why) = d.loft_shape.refused.as_ref().filter(|_| d.loft_shape.bare)
         && sections.is_some_and(|n| n >= 2)
+        && !to_point
     {
         host.show([Field::warning("loft_no_handles", &tr!("ui.loft_no_handles", reason = why))]);
     }
@@ -611,6 +613,13 @@ fn set_leave(extra: &mut Map<String, Value>, end: usize, angle: f64, strength: f
         *slot = entry;
     }
     extra.insert(LEAVE.into(), Value::Array(list));
+}
+
+impl Asked {
+    /// Whether one of the loft's sections is a sketch point.
+    fn to_point(&self) -> bool {
+        self.params.get("sections").and_then(Value::as_array).is_some_and(|l| l.iter().any(|s| s.get("point").is_some_and(|p| !p.is_null())))
+    }
 }
 
 /// The loft command and parameters the dialog would run now (the edited feature's, unwrapped).

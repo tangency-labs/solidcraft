@@ -27,8 +27,9 @@ fn setup(h: &mut Harness) -> (u64, u64, u64) {
     (id(h, "Base"), id(h, "Top"), id(h, "R"))
 }
 
+/// Presses OK once the preview has answered: a row its answer adds moves the button.
 fn ok(h: &mut Harness) {
-    h.frames(2);
+    h.frames_after_preview(2);
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?} {:?}", h.app.dialog.as_ref().map(|d| &d.error), h.app.session.log);
 }
@@ -426,6 +427,33 @@ fn a_loft_to_a_point_keeps_the_point_section_when_reopened_for_editing() {
     );
     ok(&mut h);
     assert_eq!(sections(&h), stored);
+}
+
+/// A loft to a point never has connector dots or end arrows, so its dialog does not say that they
+/// are missing, and OK stays where it is when the preview arrives.
+#[test]
+fn a_loft_to_a_point_adds_no_note_about_handles_when_its_preview_arrives() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"name": "Apex", "plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 0], "id": "p1"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    let (base, apex) = (id(&h, "Base"), id(&h, "Apex"));
+
+    h.step(&json!({"call": "ui.start", "params": {"command": "solid.loft"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::SketchPoint { id: format!("{apex}:p1") }];
+    let (command, params) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let why = h.app.session.loft_handles(&command, &params).expect_err("no handles on a loft to a point");
+    h.frames(1);
+    let before = h.widget("OK").unwrap();
+    h.frames_after_preview(3);
+    assert!(matches!(h.app.preview.answer(), Some(Ok(()))), "the loft builds");
+    h.step(&json!({"expect": {"not_shown": format!("No connector dots or end arrows: {why}")}})).unwrap();
+    assert_eq!(h.widget("OK").unwrap(), before, "OK does not move under the pointer");
 }
 
 /// #12195: the Loft dialog's Tip row shows once a sketch point is among the profiles. Tangent
