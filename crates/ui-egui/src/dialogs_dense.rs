@@ -2550,6 +2550,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             enter |= crate::dialogs_move::pivot_rows(host, &d.kind, &d.inputs, &mut d.extra);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
+            crate::dialogs_move::zero_fields_row(host, app, d, &move_constraint);
             crate::dialogs_move::welded_note(host, app, d);
             if shared {
                 render(
