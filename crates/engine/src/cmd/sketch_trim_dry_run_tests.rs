@@ -49,7 +49,7 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
             let cut = super::super::sketch_group::refuse_members(sk, &id, cmd)
                 .and_then(|()| release_trim_offsets(sk, &mut super::TrimDoc::Edit(doc, None), live_driven.as_ref(), ci, q, cmd))
-                .and_then(|released| {
+                .and_then(|(ci, released)| {
                     let ci = detach_linked(sk, ci, cmd)?;
                     let follows = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
                     let (out, gone) = remove_piece(sk, ci, q, cmd)?;

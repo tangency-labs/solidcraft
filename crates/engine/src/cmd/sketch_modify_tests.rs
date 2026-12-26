@@ -2977,6 +2977,87 @@ fn offset_tools_name_the_constraints_that_do_not_solve() {
     }
 }
 
+/// A rounded outline with an offset `gap` inside it, then five lines `u0` to `u4`, drawn after it,
+/// `u0` with an offset of its own. `gap` then grows past the outline's corner radius of 2, so the
+/// offset's four corner arcs go when the sketch is solved, and the lines move up in its list of
+/// curves. `gap` is a parameter, or follows a length another sketch measures (`measured`). Gives
+/// the offset's dimension.
+fn an_offset_whose_corners_went(s: &mut Session, measured: bool) -> String {
+    let block = s.active_sketch.unwrap();
+    let gap = if measured {
+        run(s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20], [0, 20]], "closed": true, "ids": ["b1", "b2", "b3", "b4"]}));
+        run(s, "sketch.constraint.horizontal", json!({"line": "b1"}));
+        run(s, "sketch.constraint.vertical", json!({"line": "b2"}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": block, "distance": 5}));
+        run(s, "sketch.create", json!({"plane": "XY"}));
+        run(s, "sketch.dimension", json!({"entities": [{"edge": [15, 0, 0]}], "driven": true, "name": "run"}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sketch.create", json!({"plane": "XY"}));
+        "run - 29 mm"
+    } else {
+        run(s, "parameters.add", json!({"name": "gap", "expression": "1 mm"}));
+        "gap"
+    };
+    let outline = s.active_sketch.unwrap();
+    let sides = ids(&run(s, "sketch.rectangle.two_point", json!({"p0": [-20, -45], "p1": [20, -15]}))["curves"]);
+    let corners: Vec<String> = sides.iter().map(|side| format!("{side}.start")).collect();
+    run(s, "sketch.fillet", json!({"points": corners, "radius": "2 mm"}));
+    let inside = run(s, "sketch.offset", json!({"curves": [sides[0]], "distance": gap, "side": [0, -30]}));
+    for i in 0..5 {
+        let y = 100 + 10 * i;
+        run(s, "sketch.line", json!({"points": [[0, y], [10, y]], "ids": [format!("u{i}")]}));
+    }
+    run(s, "sketch.offset", json!({"curves": ["u0"], "distance": 1}));
+    run(s, "sketch.finish", json!({}));
+    if measured {
+        widen_block(s, block, 32.0);
+    } else {
+        run(s, "parameters.change", json!({"name": "gap", "expression": "3 mm"}));
+    }
+    run(s, "sketch.edit", json!({"sketch": outline}));
+    let arcs = |sk: &Sketch| sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).count();
+    assert_eq!((arcs(s.doc.sketch(outline).unwrap()), arcs(&sketch(s))), (8, 4), "stored and shown arcs");
+    ids(&inside["created"]["dimensions"])[0].clone()
+}
+
+/// Delete, Trim and Drag find the curve they were given by its id once the sketch is solved: a
+/// solve that takes an offset's corner arcs away renumbers the curves after them, and the
+/// position found before it named another line. Only `u1` (or the trimmed `u0`) goes or moves.
+#[test]
+fn a_curve_is_found_again_after_an_offset_loses_its_corners() {
+    let mut wrong = Vec::new();
+    for measured in [false, true] {
+        for case in ["delete", "trim", "trim path", "drag"] {
+            let mut s = new_sketch();
+            let dimension = an_offset_whose_corners_went(&mut s, measured);
+            let shown = |s: &Session| -> std::collections::BTreeMap<String, f64> {
+                let sk = sketch(s);
+                (0..5).filter_map(|i| Some((format!("u{i}"), sk.point(sk.resolve_point(&format!("u{i}.start"))?)?.y))).collect()
+            };
+            let mut want = shown(&s);
+            assert_eq!(want.len(), 5, "{want:?}");
+            let (id, params) = match case {
+                "delete" => ("sketch.delete", json!({"entities": [dimension, "u1"]})),
+                "trim" => ("sketch.trim", json!({"curve": "u0", "at": [5, 100]})),
+                "trim path" => ("sketch.trim.path", json!({"points": [[5, 99.5], [5, 100.5]]})),
+                _ => ("sketch.drag", json!({"entity": "u1", "from": [5, 110], "to": [5, 113]})),
+            };
+            match case {
+                "delete" => want.remove("u1"),
+                "drag" => want.insert("u1".into(), 113.0),
+                _ => want.remove("u0"),
+            };
+            match s.execute(id, &params) {
+                Ok(_) if shown(&s).iter().map(|(k, y)| (k, (y * 1e6).round())).eq(want.iter().map(|(k, y)| (k, (y * 1e6).round()))) => {}
+                Ok(_) => wrong.push(format!("measured {measured}, {case}: {:?}, not {want:?}", shown(&s))),
+                Err(e) => wrong.push(format!("measured {measured}, {case}: {e}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #35963: the end of the floor's offset, 3 below it, is held on the wall's line. The fillet cuts
 /// the floor back to x = 25 and the offset with it, so holding that end at the wall would tilt the
 /// wall, or conflict where the wall is fixed upright. It is let go and named, the offset ends at
