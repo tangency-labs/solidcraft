@@ -1467,10 +1467,6 @@ mod imp {
         Plane { origin: center + turned(pl.origin - center, k, angle), x: turned(pl.x, k, angle), y: turned(pl.y, k, angle) }
     }
 
-    fn moved_plane(pl: &Plane, by: Vec3) -> Plane {
-        Plane { origin: pl.origin + by, ..*pl }
-    }
-
     /// Where `s` starts and ends.
     fn seg_ends(s: &crate::PathSeg) -> Result<(Vec3, Vec3)> {
         Ok(match *s {
@@ -1935,7 +1931,9 @@ mod imp {
                 _ => f64::NAN,
             })
             .sum();
-        (turn.abs() - std::f64::consts::TAU).abs() <= 1e-6 && plane.to_world(center).dist(start) <= tol && plane.normal().cross(t0).len() <= 1e-6
+        (turn.abs() - std::f64::consts::TAU).abs() <= 1e-6
+            && plane.to_world(center).dist(start) <= tol
+            && plane.normal().dist(t0).min(plane.normal().dist(-t0)) <= 1e-6
     }
 
     /// What of `a` stands past the corner `at` (towards `past`) outside `b`: the lumps of `a`
@@ -1947,7 +1945,7 @@ mod imp {
         for lump in &lumps {
             let bounds = lump.exact_bounds()?;
             let centre = (bounds.min + bounds.max) * 0.5;
-            if (centre - at).dot(past) > 0.0 && bounds.min.dist(at).max(bounds.max.dist(at)) <= near {
+            if crate::PathSeg::beyond_corner(centre, at, past, near) && bounds.min.dist(at).max(bounds.max.dist(at)) <= near {
                 tips.push(crate::native::smlib_body(lump)?);
             }
         }
@@ -1968,16 +1966,10 @@ mod imp {
         }
     }
 
-    /// `length` of `s` before its start `a0`, running into it (`t`).
-    fn led_in(s: &crate::PathSeg, a0: Vec3, t: Vec3, length: f64) -> Result<crate::PathSeg> {
-        Ok(match *s {
-            crate::PathSeg::Arc { a, center, axis, angle } => {
-                let turn = angle.signum() * length / a.dist(center);
-                let k = axis.normalized().ok_or_else(|| KernelError::Invalid("path arc axis".into()))?;
-                crate::PathSeg::Arc { a: crate::build::rotate_about(a0, center, k, -turn), center, axis, angle: turn }
-            }
-            _ => crate::PathSeg::Line { a: a0 - t * length, b: a0 },
-        })
+    /// `length` of `s` before its start `a0`, running into it (`t`): the reversed segment
+    /// carried on, and turned round again.
+    fn led_in(s: &crate::PathSeg, a0: Vec3, t: Vec3, length: f64) -> crate::PathSeg {
+        carried_on(&s.reversed(), a0, -t, length).reversed()
     }
 
     /// The line, or the turn about one axis, that `a` and then `b` run as one.
@@ -2073,7 +2065,7 @@ mod imp {
                 let mut route = Vec::with_capacity(segs.len() + 2);
                 // (straight past a mitre's plane; along the run itself where the runs cut each other)
                 let straight_in = crate::PathSeg::Line { a: a0 - t0 * pre, b: a0 };
-                let lead_in = if round_entry && pre > 0.0 { led_in(first, a0, t0, pre)? } else { straight_in };
+                let lead_in = if round_entry && pre > 0.0 { led_in(first, a0, t0, pre) } else { straight_in };
                 let straight_on = crate::PathSeg::Line { a: b1, b: b1 + t1 * post };
                 let carry_on = if round_exit { carried_on(last, b1, t1, post) } else { straight_on };
                 // (a run cut by the runs themselves takes its lead as part of its end segment, so
@@ -2090,21 +2082,18 @@ mod imp {
                     }
                 }
                 if pre > 0.0 && round_entry {
-                    let at = route.len() - segs.len();
-                    if let Some(start) = route.get_mut(at) {
+                    // (no lead-in segment was pushed: the run's own first segment leads the route)
+                    if let Some(start) = route.first_mut() {
                         *start = joined_segs(&lead_in, start);
                     }
                 }
                 // The profile carried back over a lead-in, or a lead-out, of either kind.
-                let back = |pl: &Plane, s: &crate::PathSeg, along: Vec3| match arc_spec(s) {
-                    Some((center, axis, angle)) => axis.normalized().map(|k| turned_plane(pl, center, k, -angle)),
-                    None => Some(moved_plane(pl, -along)),
-                };
+                let back = |pl: &Plane, s: &crate::PathSeg| carried_along(&[s.reversed()], seg_len(s)).map(|m| placed(pl, &m));
                 let bad = || KernelError::Invalid("path arc axis".into());
-                let from = if pre > 0.0 { back(&pose, &lead_in, t0 * pre).ok_or_else(bad)? } else { pose };
+                let from = if pre > 0.0 { back(&pose, &lead_in).ok_or_else(bad)? } else { pose };
                 let (mut piece, [_, middle, last_affine]) = swept_run(&from, pieces, &route, false)?;
                 let end_pose = placed(&from, &last_affine);
-                let exit_pose = if post > 0.0 { back(&end_pose, &carry_on, t1 * post).ok_or_else(bad)? } else { end_pose };
+                let exit_pose = if post > 0.0 { back(&end_pose, &carry_on).ok_or_else(bad)? } else { end_pose };
                 // Each wall is known by its piece's middle half way along the stretch of the run
                 // that point keeps between the mitres: a point standing `s` ahead of the path
                 // keeps the stretch `s` back from the run's (a profile at a slant to a run shorter

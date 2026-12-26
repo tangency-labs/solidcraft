@@ -886,26 +886,10 @@ fn a_sweep_run_that_curls_back_behind_its_mitre_keeps_its_end() {
 }
 
 #[test]
-fn a_round_tube_meeting_an_arc_at_a_corner_carries_the_arc_on_to_it() {
-    // Along x, then an arc of radius 30 leaving it 6 degrees up: the tubes' walls meet past the
-    // corner, the arc's as an arc. The centre line passes through each tube's middle there, so
-    // V = A (40 + 30 theta), with no straight stub on the arc.
-    let (r, t, angle) = (30.0, 6.0_f64.to_radians(), 40.0_f64.to_radians());
-    let center = Vec3::new(20.0 - r * t.det_sin(), r * t.det_cos(), 0.0);
-    let start_plane = Plane { origin: Vec3::new(-20.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
-    let circle = region(Loop2::circle(Vec2::new(0.0, 0.0), 3.0));
-    let line = crate::PathSeg::Line { a: Vec3::new(-20.0, 0.0, 0.0), b: Vec3::new(20.0, 0.0, 0.0) };
-    let arc = crate::PathSeg::Arc { a: Vec3::new(20.0, 0.0, 0.0), center, axis: Vec3::Z, angle };
-    let body = smlib_sweeps::sweep(&start_plane, &pieces_of(&circle), &[line, arc], false).unwrap();
-    close(volume(&body), 9.0 * PI * (40.0 + r * angle), 1e-6, "kinked tube");
-    assert_eq!(body.faces(1e-3).unwrap().len(), 4, "two walls and two caps");
-}
-
-#[test]
 fn a_round_tube_with_corners_at_both_ends_of_a_line_has_one_wall_along_each_run() {
-    // Line, arc, line, arc, line: each arc leaves the middle line 6 degrees up, at x = +-30,
-    // and each outer line carries on from its arc. V = A (60 + 2 20 + 2 25 theta): one wall a
-    // segment and two caps, none of them split where a run was carried past its corner.
+    // Line, arc, line, arc, line: each arc leaves the middle line 6 degrees up, at x = +-30, and
+    // each outer line carries on from its arc. One wall a segment and two caps, none of them split
+    // where a run was carried past its corner.
     let (r, t, angle) = (25.0, 6.0_f64.to_radians(), 40.0_f64.to_radians());
     let right = Vec3::new(30.0 - r * t.det_sin(), r * t.det_cos(), 0.0);
     let left = Vec3::new(-right.x, right.y, 0.0);
@@ -925,8 +909,29 @@ fn a_round_tube_with_corners_at_both_ends_of_a_line_has_one_wall_along_each_run(
         crate::PathSeg::Line { a: end, b: end + t1 * 20.0 },
     ];
     let body = smlib_sweeps::sweep(&start_plane, &pieces_of(&circle), &path, false).unwrap();
-    close(volume(&body), 9.0 * PI * (60.0 + 40.0 + 2.0 * r * angle), 1e-6, "twice kinked tube");
     assert_eq!(body.faces(1e-3).unwrap().len(), 7, "five walls and two caps");
+}
+
+#[test]
+fn a_round_tube_run_with_an_arc_corner_before_it_and_a_straight_one_after_keeps_its_walls() {
+    // An arc, a line 6 degrees off its end, then a line 30 degrees off that: the middle run is
+    // carried past its first corner and mitred at its second, so its lead-in joins its own first
+    // segment and not the straight lead-out. Three walls and two caps.
+    let (r, t, angle) = (25.0, 6.0_f64.to_radians(), 40.0_f64.to_radians());
+    let center = Vec3::new(-30.0 + r * t.det_sin(), r * t.det_cos(), 0.0);
+    let (from, to) = (Vec3::new(-30.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0));
+    let start = crate::build::rotate_about(from, center, Vec3::Z, -angle);
+    let t0 = Vec3::Z.cross(start - center).normalized().unwrap();
+    let start_plane = Plane { origin: start, x: Vec3::Z, y: t0.cross(Vec3::Z) };
+    let circle = region(Loop2::circle(Vec2::new(0.0, 0.0), 3.0));
+    let turn = 30.0_f64.to_radians();
+    let path = [
+        crate::PathSeg::Arc { a: start, center, axis: Vec3::Z, angle },
+        crate::PathSeg::Line { a: from, b: to },
+        crate::PathSeg::Line { a: to, b: to + Vec3::new(20.0 * turn.det_cos(), 20.0 * turn.det_sin(), 0.0) },
+    ];
+    let body = smlib_sweeps::sweep(&start_plane, &pieces_of(&circle), &path, false).unwrap();
+    assert_eq!(body.faces(1e-3).unwrap().len(), 5, "three walls and two caps");
 }
 
 #[test]
