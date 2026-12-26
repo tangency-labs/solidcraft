@@ -50,6 +50,88 @@ impl PlanarTensor {
         })
     }
 
+    /// The plane's unit normal, `u × v`: the side of the net's natural normal `∂S/∂u × ∂S/∂v`
+    /// at the middle of the domain [`PlanarTensor::of`] was given (`v` is the normal turned
+    /// from `u`, so this is that normal again), the side the patch's offsets go.
+    #[must_use]
+    pub fn normal(&self) -> Option<Vec3> {
+        self.u.cross(self.v).normalized()
+    }
+
+    /// Whether the natural normal `∂S/∂u × ∂S/∂v` of `surface`, a net on this plane, keeps the
+    /// side of [`PlanarTensor::normal`] over the whole patch, so its offsets move it as one
+    /// piece: a folded net, whose normal turns over within the patch, is not. Certified for a
+    /// net of equal weights, where `∂S/∂u × ∂S/∂v` is a sum of `ΔᵤP × ΔᵥQ` over the net's
+    /// differences with non-negative basis products: every such cross on the side of the
+    /// normal (none against it, at least one with it) proves the side. `false` when that does
+    /// not hold, for unequal weights, and for nets past `MAX_PAIRS` difference pairs (refused
+    /// rather than certified slowly).
+    #[must_use]
+    pub fn one_sided(&self, surface: &SurfaceEval) -> bool {
+        const MAX_PAIRS: usize = 1 << 22;
+        let SurfaceEval::Eval(super::EvalSurface::Nurbs(nurbs), _) = surface else {
+            return false;
+        };
+        let Some(normal) = self.normal() else {
+            return false;
+        };
+        let [nu, nv] = nurbs.count();
+        let ctrl = nurbs.ctrl();
+        let Some(w0) = ctrl.first().map(|c| c[3]) else {
+            return false;
+        };
+        if nu < 2
+            || nv < 2
+            || ctrl.len() != nu * nv
+            || !(w0.is_finite() && w0 > 0.0)
+            || ctrl.iter().any(|c| c[3] != w0)
+        {
+            return false;
+        }
+        let at = |i: usize, j: usize| {
+            let [x, y, z, _] = *ctrl.get(j * nu + i)?;
+            Some(Vec3::new(x, y, z))
+        };
+        let diff = |(a, b): ((usize, usize), (usize, usize))| Some(at(b.0, b.1)? - at(a.0, a.1)?);
+        let Some(du) = (0..nv)
+            .flat_map(|j| (0..nu - 1).map(move |i| ((i, j), (i + 1, j))))
+            .map(diff)
+            .collect::<Option<Vec<Vec3>>>()
+        else {
+            return false;
+        };
+        let Some(dv) = (0..nv - 1)
+            .flat_map(|j| (0..nu).map(move |i| ((i, j), (i, j + 1))))
+            .map(diff)
+            .collect::<Option<Vec<Vec3>>>()
+        else {
+            return false;
+        };
+        if du.len().saturating_mul(dv.len()) > MAX_PAIRS {
+            return false;
+        }
+        let scale = du
+            .iter()
+            .chain(&dv)
+            .map(|d| d.len())
+            .fold(0.0_f64, f64::max);
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let floor = 64.0 * f64::EPSILON * scale * scale;
+        let mut with = false;
+        for a in &du {
+            for b in &dv {
+                let side = a.cross(*b).dot(normal);
+                if side < -floor {
+                    return false;
+                }
+                with |= side > floor;
+            }
+        }
+        with
+    }
+
     /// Project all the controls of a spline into the plane in their native parameter.
     pub fn parameter_curve(self, curve: Curve) -> Option<Curve2> {
         let point = |x, y, z, w| {

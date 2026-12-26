@@ -30,6 +30,28 @@ pub fn opposed(
         .ok_or(Error::Argument)
 }
 
+/// The unit normal of a planar spline surface, on the side of its natural normal
+/// `∂S/∂u × ∂S/∂v` (the side its offsets go): the kernel's [`PlanarTensor`]
+/// (`solidcore::eval::planar_tensor`), which takes the plane only when the whole control hull
+/// lies on it within rounding, and whose natural normal keeps that side over the whole patch
+/// ([`PlanarTensor::one_sided`]). `None` for a surface that is not a planar, positive-weight
+/// spline over a bounded domain, for a folded one, and for one of unequal weights.
+///
+/// # Errors
+/// [`Error::Argument`] for a surface the record conversion or the evaluator refuses.
+pub fn planar_spline_normal(surface: &Surface) -> Result<Option<[f64; 3]>> {
+    use solidcore::eval::planar_tensor::PlanarTensor;
+    let converted = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
+    let evaluator = solidcore::eval::SurfaceEval::new(&converted).map_err(|_| Error::Argument)?;
+    let [Some((u0, u1)), Some((v0, v1))] = evaluator.domain().range else {
+        return Ok(None);
+    };
+    Ok(PlanarTensor::of(&evaluator, [[u0, u1], [v0, v1]])
+        .filter(|plane| plane.one_sided(&evaluator))
+        .and_then(|plane| plane.normal())
+        .map(|n| [n.x, n.y, n.z]))
+}
+
 /// Give a planar tensor face an analytic support, projecting its existing
 /// boundary curves without changing their intervals or weights.
 pub fn planar_tensor(
@@ -686,5 +708,50 @@ fn wall(s: &Surface) -> Wall {
         ),
         Surface::RationalSpline { homogeneous, .. } => Wall::Net(homogeneous.clone()),
         _ => Wall::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bilinear patch: corners `p[i][j]`, i along u.
+    fn patch(p: [[[f64; 3]; 2]; 2]) -> Surface {
+        Surface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: p.iter().map(|row| row.to_vec()).collect(),
+        }
+    }
+
+    /// The normal is the natural one, `∂S/∂u × ∂S/∂v`: +z with u along x and v along y, -z with
+    /// the two swapped. A twisted patch is no plane.
+    #[test]
+    fn a_planar_patch_gives_its_natural_normal_and_a_twisted_one_none() {
+        let flat = patch([
+            [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+            [[20.0, 0.0, 0.0], [20.0, 20.0, 0.0]],
+        ]);
+        assert_eq!(planar_spline_normal(&flat).unwrap(), Some([0.0, 0.0, 1.0]));
+        let swapped = patch([
+            [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+            [[0.0, 20.0, 0.0], [20.0, 20.0, 0.0]],
+        ]);
+        assert_eq!(
+            planar_spline_normal(&swapped).unwrap(),
+            Some([0.0, 0.0, -1.0])
+        );
+        let twisted = patch([
+            [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+            [[20.0, 0.0, 0.0], [20.0, 20.0, 5.0]],
+        ]);
+        assert_eq!(planar_spline_normal(&twisted).unwrap(), None);
+        // Flat, but folded: ∂S/∂u × ∂S/∂v is +200 z at the middle and -200 z at (1, 1), so
+        // no one normal moves it to its offset.
+        let folded = patch([
+            [[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+            [[20.0, 0.0, 0.0], [-10.0, 20.0, 0.0]],
+        ]);
+        assert_eq!(planar_spline_normal(&folded).unwrap(), None);
     }
 }

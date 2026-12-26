@@ -9,7 +9,7 @@ const MAX_INSTANCES: usize = 100_000;
 const MAX_REFERENCES: usize = 4 * MAX_ENTITIES;
 
 /// Surface entities with no reader of their own: a root of one of these is reported, not read.
-const UNREAD_SURFACES: [i64; 11] = [108, 114, 118, 120, 122, 140, 190, 192, 194, 196, 198];
+const UNREAD_SURFACES: [i64; 9] = [108, 114, 120, 122, 190, 192, 194, 196, 198];
 
 /// The parameter index of the surface pointer of an entity that has one: SURF of a face (510),
 /// PTS of a trimmed surface (144), SPTR of a bounded surface (143) and of a curve on a surface
@@ -190,12 +190,17 @@ impl Assembly {
                 let Some(d) = f.des.get(&s) else { continue };
                 match d.typ {
                     143 | 144 => surfaces.push(s),
-                    128 if !self.surface_references.contains(&s) => surfaces.push(s),
+                    128 | 118 | 140 if !self.surface_references.contains(&s) => surfaces.push(s),
+                    // Offset surfaces that are each other's base (or a longer ring of them)
+                    // are all used as surfaces, so no root reads them: each is reported here.
+                    140 if t.i(s as i64, 5).and_then(|b| t.de(b)).is_ok_and(|b| b.typ == 140) => {
+                        t.warn(format!("{}: not imported: an offset of an offset surface is not read", t.describe(s)));
+                    }
                     // Used as another entity's surface: it is imported through that entity.
-                    128 => {}
+                    128 | 118 | 140 => {}
                     typ if UNREAD_SURFACES.contains(&typ) && !self.surface_references.contains(&s) => {
                         t.warn(format!(
-                            "{}: not imported: only trimmed, bounded and B-spline surfaces are read as surfaces of their own",
+                            "{}: not imported: only trimmed, bounded, B-spline, ruled and offset surfaces are read as surfaces of their own",
                             t.describe(s)
                         ));
                     }
@@ -284,6 +289,10 @@ pub(super) fn entity_name(f: &Iges, seq: usize) -> Option<&str> {
             let points = k1.checked_add(1)?.checked_mul(k2.checked_add(1)?)?.checked_mul(4)?;
             knots.checked_add(points)?.checked_add(14)?
         }
+        // A ruled surface: its two curves, DIRFLG and DEVFLG.
+        118 => 5,
+        // An offset surface: its indicator (three numbers), its distance and its base.
+        140 => 6,
         // A bounded surface: its type, surface and N boundaries.
         143 => count(3)?.checked_add(4)?,
         // A trimmed surface: its surface, N1, N2 inner boundaries and its outer one.
