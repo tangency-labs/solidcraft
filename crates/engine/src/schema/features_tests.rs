@@ -730,6 +730,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "curves",
         "exact_regions",
         "name",
+        "omit_construction",
         "participants",
         "path",
         "path_body",
