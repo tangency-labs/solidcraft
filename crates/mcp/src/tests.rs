@@ -4010,6 +4010,28 @@ fn screenshot_can_leave_the_grid_and_the_axes_out() {
     }
 }
 
+/// Cosmetic thread marks are left out of a headless screenshot unless `threads: true` asks.
+#[test]
+fn headless_screenshot_draws_thread_marks_only_when_asked() {
+    if !renders() {
+        return;
+    }
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.cylinder", "params": {"diameter": 6.35, "height": 20, "base": [0, 0, 0]}}));
+    let shot = |s: &mut Server, extra: Value| {
+        let mut args = json!({"view": "front", "width": 200, "height": 140, "grid": false, "axes": false});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        tool(s, "screenshot", args)["data"].as_str().unwrap_or_default().to_string()
+    };
+    let smooth = shot(&mut s, json!({}));
+    assert!(smooth.starts_with("iVBORw0KGgo"), "not a PNG");
+    tool(&mut s, "execute", json!({"command": "solid.thread", "params": {"face": [3.175, 0, 10], "series": "acme", "designation": "1/4-16 ACME"}}));
+    assert_eq!(shot(&mut s, json!({})), smooth);
+    assert_eq!(shot(&mut s, json!({"threads": false})), smooth);
+    assert_ne!(shot(&mut s, json!({"threads": true})), smooth);
+    assert_eq!(raw_tool(&mut s, "screenshot", json!({"threads": "yes"}))["error"]["code"], -32602);
+}
+
 #[test]
 fn headless_screenshot_labels_visible_bodies_and_reports_occlusion() {
     if !renders() {
@@ -4155,6 +4177,14 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
     let (calls, r) = shoot(json!({"source": "model", "grid": false}), true);
     assert!(r["isError"] != json!(true), "{r}");
     assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "grid": false}))]);
+    // Thread marks asked for or left out make it a model render too.
+    for threads in [true, false] {
+        let (calls, r) = shoot(json!({"threads": threads}), true);
+        assert!(r["isError"] != json!(true), "{r}");
+        assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "threads": threads}))]);
+    }
+    let (calls, r) = shoot(json!({"source": "window", "threads": true}), true);
+    assert!(r["isError"] == json!(true) && calls.is_empty(), "{r}");
     // A picture's own Show/Hide and Opacity make it a model render and travel with it.
     let opacity = json!([{"percent": 25, "bodies": ["Shell"]}]);
     let (calls, r) = shoot(json!({"hide": ["Shell"], "isolate": [[4]], "opacity": opacity}), true);
@@ -4232,6 +4262,38 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
             let clear = json!({"transparent": true, "path": path});
             assert_eq!(remote.call("ui.render", clear).unwrap_err(), crate::backend::TRANSPARENT_NOT_ADVERTISED);
             assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
+        }
+    }
+}
+
+/// `threads: false` goes only to an app that advertises it: an older one would draw the marks
+/// all the same. `threads: true` is what such an app does anyway, so it is sent on.
+#[test]
+fn bridged_screenshot_refuses_threads_false_for_an_older_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    for supports_threads in [false, true] {
+        std::fs::write(&path, b"existing picture").unwrap();
+        let (addr, seen) = scripted_app(move |req| match req["method"].as_str() {
+            Some("control.capabilities") => json!({"ok": true, "result": {"screenshot_threads": supports_threads}}),
+            Some("ui.render") => {
+                std::fs::write(req["params"]["path"].as_str().unwrap(), b"\x89PNG").unwrap();
+                json!({"ok": true, "result": {}})
+            }
+            _ => json!({"ok": false, "error": "unexpected request"}),
+        });
+        let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"threads": false, "path": path}));
+        assert_eq!(reply["isError"] == true, !supports_threads, "{reply}");
+        if supports_threads {
+            assert_eq!(seen.lock().unwrap().1, ["control.capabilities", "ui.render"]);
+        } else {
+            assert!(reply["content"][0]["text"].as_str().unwrap().contains("does not take `threads: false`"), "{reply}");
+            assert_eq!(seen.lock().unwrap().1, ["control.capabilities"]);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
+            let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"threads": true, "path": path}));
+            assert_ne!(reply["isError"], true, "{reply}");
+            assert_eq!(seen.lock().unwrap().1, ["control.capabilities", "ui.render"]);
         }
     }
 }
@@ -6398,7 +6460,7 @@ fn open_takes_the_kicad_board_options_of_doc_open() {
 fn unknown_arguments_list_the_real_ones() {
     let mut s = server();
     for (tool_name, want) in [
-        ("screenshot", &["view", "camera", "path", "width", "height", "source", "grid", "axes", "labels"][..]),
+        ("screenshot", &["view", "camera", "path", "width", "height", "source", "grid", "axes", "threads", "labels"][..]),
         ("inspect_design", &["measure", "sketches"][..]),
         ("body_topology", &["body"][..]),
     ] {

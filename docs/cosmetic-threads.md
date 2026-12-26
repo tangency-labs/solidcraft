@@ -28,7 +28,9 @@ geometry, volume, physical material, design format, or mesh-export data changes.
 
 The shaded desktop/web viewport and its GPU/CPU model snapshots (`ui.render`)
 draw the markings with the same generator. Ordinary headless engine scene helpers leave markings
-off; callers can explicitly request them through `scene_with_thread_markings`. The marking needs no texture
+off; callers can explicitly request them through `scene_with_thread_markings`, as
+`solidcraft-cli snapshot --threads` and `threads: true` in a headless MCP `screenshot` do. In the app,
+`threads: false` leaves them out of one `ui.render`. The marking needs no texture
 file, compute shader or new graphics capability.
 The wireframe viewport omits the marking. Transparent or faded bodies omit it because the
 ordinary depth-tested line pass cannot represent their visibility correctly.
