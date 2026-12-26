@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.surface_fillet_hold_line": "Hold line"
+  },
+  "ar": {
+    "ui.surface_fillet_hold_line": "خط التثبيت"
+  },
+  "de": {
+    "ui.surface_fillet_hold_line": "Haltelinie"
+  },
+  "he": {
+    "ui.surface_fillet_hold_line": "קו החזקה"
+  },
+  "ja": {
+    "ui.surface_fillet_hold_line": "保持ライン"
+  },
+  "ko": {
+    "ui.surface_fillet_hold_line": "유지선"
+  },
+  "vi": {
+    "ui.surface_fillet_hold_line": "Đường giữ"
+  },
+  "zh": {
+    "ui.surface_fillet_hold_line": "保持线"
+  }
+}
