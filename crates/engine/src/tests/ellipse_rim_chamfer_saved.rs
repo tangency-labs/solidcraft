@@ -27,3 +27,60 @@ fn a_chamfer_round_an_ellipse_cut_plate_rebuilds_as_0_71_0_saved_it() {
     let thicker = volume(&mut s);
     assert!(rel(thicker, plate(3.0)) < 1e-7, "{thicker} against {}", plate(3.0));
 }
+
+/// The volume of the plate an ellipse of half axes 12 and 4 cuts, `thick` thick, with a round of
+/// radius `r` along one rim. At `s` in from the rim the section of a plate of area `A` and perimeter
+/// `P` is `A - P s + pi s^2`, up to the rim's tightest bend, 4^2 / 12 = 1.33. A round's section stands
+/// `s = r - sqrt(r^2 - z^2)` in, whose integral over its height is `(1 - pi / 4) r^2` and whose
+/// square's is `(5 / 3 - pi / 2) r^3`.
+fn rounded_ellipse_plate(thick: f64, r: f64) -> f64 {
+    let (a, b) = (12.0_f64, 4.0_f64);
+    let steps = 20_000;
+    let turn = 2.0 * PI / f64::from(steps);
+    let around = |t: f64| (a * a * t.det_sin() * t.det_sin() + b * b * t.det_cos() * t.det_cos()).sqrt() * turn;
+    let perimeter: f64 = (0..steps).map(|i| around(turn * (f64::from(i) + 0.5))).sum();
+    PI * a * b * thick - perimeter * (1.0 - PI / 4.0) * r * r + PI * (5.0 / 3.0 - PI / 2.0) * r * r * r
+}
+
+/// #39533: a flat sheet cut by an ellipse, thickened, with a round all along one rim. The wall was
+/// ruled between two fits of the ellipse with joints at slightly different places, which the ruling
+/// moved onto each other, so the wall was creased along them and the round's definition covered a
+/// strip at each crease twice: the 1 mm round measured 742.8152 mm3, not 742.8109 (5.8e-6 of it),
+/// and the 0.5 mm one was 4.6e-7 off.
+#[test]
+fn a_round_along_an_ellipse_cut_plate_takes_off_what_it_should() {
+    for r in [0.5, 1.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+        run(&mut s, "sketch.line", json!({"points": [[-14, 0], [14, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["l1"], "distance": 44, "body_name": "B"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+        run(&mut s, "sketch.ellipse", json!({"center": [22, 0], "major": [34, 0], "minor_radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [22, 0, 0], "name": "Cut"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": 5, "body_name": "P"}));
+        let plate = volume(&mut s);
+        assert!(rel(plate, rounded_ellipse_plate(5.0, 0.0)) < 2e-7, "{plate}");
+        run(&mut s, "solid.fillet", json!({"edges": [[14.93798659293585, -3.2339856152783604, 0]], "radius": r, "body": "P"}));
+        let rounded = volume(&mut s);
+        assert!(rel(rounded, rounded_ellipse_plate(5.0, r)) < 2e-7, "radius {r}: {rounded}");
+    }
+}
+
+/// #39533: `ellipse-plate-round-0.71.0.sc`, saved by SolidCraft 0.71.0, is the plate of
+/// [`a_round_along_an_ellipse_cut_plate_takes_off_what_it_should`] with its 1 mm round. It opens as
+/// saved, 5.8e-6 too large, and rebuilds as the same faces and edges with the right volume.
+#[test]
+fn a_round_along_an_ellipse_cut_plate_saved_by_0_71_0_rebuilds_with_the_right_volume() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ellipse-plate-round-0.71.0.sc");
+    let right = rounded_ellipse_plate(5.0, 1.0);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!((saved - 742.8152).abs() < 1e-4, "shown as saved: {saved}");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "the same body within its tolerance: {said:?}");
+    let rebuilt = volume(&mut s);
+    assert!(rel(rebuilt, right) < 2e-7, "{rebuilt} against {right}");
+}

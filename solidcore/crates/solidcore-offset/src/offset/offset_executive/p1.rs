@@ -116,7 +116,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::solution_array::{Solution, SolutionArray};
-use crate::geom::tol::Relation;
+use crate::geom::tol::{are_same, Relation};
 use crate::geom::vector2d::Point2;
 use crate::heal::stitch::p1::{BorrowedStitchEdits, StitchEditContext};
 use crate::heal::stitch::p2 as stitch;
@@ -4467,6 +4467,18 @@ impl OffsetExecutive {
                             // piece's middle, never moves an end (#18010).
                             uv_tol,
                         )?;
+                        // Not upstream (solidcraft#39533): the edges a sheet's side walls
+                        // are ruled between have the same knots on a flat face.
+                        if self.create_offset_solid() {
+                            translate_flat_rim(
+                                kernel.kernel(),
+                                original,
+                                original_face_id,
+                                original_edge,
+                                present(self.offset_brep.as_mut(), NO_OFFSET)?,
+                                offset_edge,
+                            )?;
+                        }
                         if let Some(slot) = original_uses.get_mut(slot) {
                             *slot = None;
                         }
@@ -4584,6 +4596,92 @@ fn keep_source_tolerances(
         }
     }
     Ok(())
+}
+
+/// (Not upstream, solidcraft#39533.) Gives `offset_edge` of `result`, the offset of the open
+/// edge `original_edge` of the flat face `face`, the original's own curve, moved with the
+/// plane: the offset of a plane is the plane moved along its normal, and so is every curve on
+/// it. The curve the offset face was made with is fitted anew to the face's UV trim curve lifted
+/// onto the offset plane. It runs at the original's pace (1e-5 apart at one parameter on an
+/// ellipse of half axes 12 and 4), but its joints lie at other parameters. A side wall is ruled
+/// between the two edges ([`OffsetExecutive::build_side_wall_of_edgeuse`]), and the ruled surface
+/// takes joints of the two within a thousandth of the parameter range for one, moved to their
+/// average (`make_compatible_knot_tol`). That changes each edge's pace from joint to joint, up to
+/// 0.006 there, so the wall was creased along its joints, smooth as both edges are, and a round
+/// along it had two contacts on either side of a crease and covered the strip between them twice.
+/// With the original's own joints on both edges none moves, and the wall is the exact extrusion
+/// of the rim.
+///
+/// Only a B-spline has joints of its own: a line's or a conic's ends are its only ones, which
+/// every fit shares. An offset edge that is a piece of the original, or runs the other way, keeps
+/// the curve it has: its interval, ends or start tangent are not the original's. Where a rim
+/// crosses a crease between two flat faces, its offset is lengthened or cut back at the crease
+/// after this (`close_loop_gaps`), so the two edges differ in range and that stretch of wall can
+/// still be creased.
+///
+/// # Errors
+///
+/// Those of the topology reads, the evaluations and the curve's copy and transform.
+fn translate_flat_rim(
+    k: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    original_edge: EdgeId,
+    result: &mut Brep,
+    offset_edge: EdgeId,
+) -> Result<()> {
+    use crate::geom::axis2_placement::Axis2Placement;
+    if !eu::edge_is_lamina(original, original_edge)? {
+        return Ok(());
+    }
+    let Some(SurfaceKind::Plane(plane)) = original.face(face)?.surface.as_ref().map(Surface::kind)
+    else {
+        return Ok(());
+    };
+    let (Some(rim), Some(lifted)) = (
+        edge::curve(original, original_edge)?,
+        edge::curve(result, offset_edge)?,
+    ) else {
+        return Ok(());
+    };
+    if !matches!(rim.kind(), CurveKind::BSpline(_)) {
+        return Ok(());
+    }
+    let interval = edge::interval(result, offset_edge)?;
+    let source = edge::interval(original, original_edge)?;
+    if !(are_same(source.min(), interval.min()) && are_same(source.max(), interval.max())) {
+        return Ok(());
+    }
+    let start = lifted.evaluate_point(k, interval.min())?;
+    let end = lifted.evaluate_point(k, interval.max())?;
+    // (the lifted curve lies on the moved plane, the original's only within its tolerance)
+    let position = plane.position();
+    let normal = position.z_axis();
+    let by = normal * (start - position.origin()).dot(normal);
+    let mut moved = rim.copy(k)?;
+    moved.transform(k, &Axis2Placement::from_stored(by, Vec3::X, Vec3::Y), None)?;
+    let tolerance = edge::tolerance(result, offset_edge)?;
+    let ends_meet = moved
+        .evaluate_point(k, interval.min())?
+        .distance(start)
+        .max(moved.evaluate_point(k, interval.max())?.distance(end))
+        <= tolerance;
+    let tangent = |c: &Curve| -> Result<Option<Vec3>> {
+        Ok(c.evaluate(k, interval.min(), 1, true, true)?
+            .get(1)
+            .copied())
+    };
+    let same_way = match (tangent(&moved)?, tangent(lifted)?) {
+        (Some(a), Some(b)) => a.dot(b) > 0.0,
+        _ => false,
+    };
+    if !(ends_meet && same_way) {
+        return Ok(());
+    }
+    moved.set_owner(lifted.owner(), None);
+    result.edge_mut(offset_edge)?.curve = Some(moved);
+    // (the gaps measured against the old curve go with it)
+    edge::set_interval(result, offset_edge, &interval)
 }
 
 /// The vertex an edge use starts at (`GetVertexuse()->GetVertex()`).
