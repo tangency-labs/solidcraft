@@ -3104,8 +3104,9 @@ fn joint_origin(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // An earlier placement may have taken its origin with it, leaving the name free again.
     s.visibility.hidden_joint_origins.retain(|hidden| *hidden != name);
-    s.doc_mut().assembly.origins.push(NamedOrigin { name: name.clone(), origin, export_frame });
-    reply(cmd, MakeJointOriginResult { origin: name, warnings, param_warnings: Vec::new() })
+    let id = s.doc_mut().allocate_id()?;
+    s.doc_mut().assembly.origins.push(NamedOrigin { id, name: name.clone(), origin, export_frame });
+    reply(cmd, MakeJointOriginResult { id, origin: name, warnings, param_warnings: Vec::new() })
 }
 
 fn kind_param(p: &Value, cmd: &str) -> Result<JointKind> {
@@ -5864,7 +5865,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         solved,
         joints: js,
         links: s.doc.assembly.links.iter().map(|l| link_info(s, &st, l)).collect(),
-        origins: s.doc.assembly.origins.iter().map(|o| ListedOrigin { name: o.name.clone(), occurrence: o.origin.occurrence }).collect(),
+        origins: s.doc.assembly.origins.iter().map(|o| ListedOrigin { id: o.id, name: o.name.clone(), occurrence: o.origin.occurrence }).collect(),
         floating,
         omitted: omitted.some(),
         summary: want_summary.then(|| filter::summary(&s.doc, &groups)),

@@ -1367,7 +1367,7 @@ fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<O
         return Err(bad(cmd, format!("give `{fk}` or `{other}`, not both")));
     }
     let st = s.model.state();
-    let (frame, on) = frame_param(s, v, cmd, &fk)?;
+    let (frame, on) = frame_param(s, v, cmd, &fk, false)?;
     // The move is worked out in that component's coordinates: every body must be in it, and a
     // component placed twice would not say which placement the picks were made in.
     if bodies.iter().any(|b| st.body(b).map_or(0, |b| s.doc.model_body_component(b)) != on) {
@@ -1385,7 +1385,7 @@ fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<O
 }
 
 /// Shared frame reader for Align sides and an Amalgam Tag seat.
-pub(super) fn frame_param(s: &Session, v: &Value, cmd: &str, key: &str) -> Result<(AlignFrame, u64)> {
+pub(super) fn frame_param(s: &Session, v: &Value, cmd: &str, key: &str, placed: bool) -> Result<(AlignFrame, u64)> {
     Ok(match v.get("sketch") {
         Some(sk) => {
             let sketch = super::features::sketch_id(s, Some(sk), cmd, key)?;
@@ -1400,8 +1400,10 @@ pub(super) fn frame_param(s: &Session, v: &Value, cmd: &str, key: &str) -> Resul
             // On its part, in the part's own coordinates: the same in every copy of a
             // sub-assembly the part is in, wherever it was picked.
             let picked = super::joints::origin_param(s, Some(v), cmd)?;
-            let origin = solidcraft_doc::joints::JointOrigin::new(picked.part(), picked.snap);
-            let on = super::joints::component_of(s, origin.occurrence);
+            // Align works in the part's own coordinates. Placement seeds keep the whole
+            // picked occurrence path, so another copy of that part remains another seed.
+            let origin = if placed { picked } else { solidcraft_doc::joints::JointOrigin::new(picked.part(), picked.snap) };
+            let on = super::joints::component_of(s, origin.part());
             (AlignFrame::Origin { origin: Box::new(origin) }, on)
         }
     })

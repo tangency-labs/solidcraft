@@ -380,6 +380,13 @@ fn has_legacy_names(doc: &Document) -> bool {
                 return true;
             }
             FeatureKind::AmalgamTag { seat: Some(crate::AlignFrame::Origin { origin }), .. } if marked_origin(origin) => return true,
+            FeatureKind::Amalgamate { seeds, .. }
+                if seeds.iter().any(|seed| {
+                    seed.frame(doc).is_ok_and(|frame| matches!(frame, crate::AlignFrame::Origin { origin } if marked_origin(&origin)))
+                }) =>
+            {
+                return true;
+            }
             _ => {}
         }
         let encoded = match &f.kind {

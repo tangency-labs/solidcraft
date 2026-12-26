@@ -234,6 +234,29 @@ impl DependencyGraph {
                         }
                     }
                 }
+                FeatureKind::Amalgamate { seeds, remove_from, add_to, .. } => {
+                    for body in remove_from.iter().chain(add_to) {
+                        if let Some(&creator) = body_producers.get(body.as_ref()) {
+                            prereqs.insert(creator);
+                        }
+                    }
+                    for seed in seeds {
+                        if let Ok(solidcraft_engine::doc::AlignFrame::Origin { origin }) = seed.frame(doc) {
+                            for name in origin.snap.face_names() {
+                                if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name) {
+                                    prereqs.insert(creator);
+                                }
+                            }
+                            let mut snap = &origin.snap;
+                            while let solidcraft_engine::doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } = snap {
+                                snap = inner;
+                            }
+                            if let solidcraft_engine::doc::joints::Snap::SketchPoint { sketch, .. } = snap {
+                                prereqs.insert(*sketch);
+                            }
+                        }
+                    }
+                }
                 FeatureKind::Combine { target, tools, .. } => {
                     if let Some(&creator) = body_producers.get(target.as_ref())
                         && creator != f.id

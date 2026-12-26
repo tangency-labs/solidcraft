@@ -348,12 +348,15 @@ pub(super) fn clone_assembly_with_joint_ids(
     let mut a = doc.assembly.clone();
     let mut messages = Vec::new();
     let mut origin_names = a.origins.iter().map(|o| o.name.clone()).collect();
+    let mut origin_ids = BTreeMap::new();
     for old in &source.assembly.origins {
         if !occurrences.contains_key(&old.origin.occurrence) {
             continue;
         }
         if let Some(new) = origin(&old.origin, occurrences, features, bodies, doc) {
             let mut item = old.clone();
+            item.id = next_id(&mut item_id)?;
+            origin_ids.insert(old.id, item.id);
             item.name = unique_name(&old.name, &mut origin_names)?;
             item.origin = new;
             a.origins.push(item);
@@ -498,6 +501,20 @@ pub(super) fn clone_assembly_with_joint_ids(
     }
     budget(&a)?;
     doc.next_id = item_id.checked_add(1).ok_or_else(|| invalid("assembly identifier space is exhausted"))?;
+    // Whole component copies use their copied named origins. Copying only a feature in the
+    // same design intentionally keeps references to origins outside the copied tree.
+    let copied_features: BTreeSet<u64> = features.values().copied().collect();
+    for feature in doc.features.iter_mut().filter(|f| copied_features.contains(&f.id)) {
+        if let solidcraft_doc::FeatureKind::Amalgamate { seeds, .. } = &mut feature.kind {
+            for seed in seeds {
+                if let solidcraft_doc::amalgam::AmalgamSeed::SavedOrigin { origin } = seed
+                    && let Some(mapped) = origin_ids.get(origin)
+                {
+                    *origin = *mapped;
+                }
+            }
+        }
+    }
     doc.assembly = a;
     Ok((messages, joints))
 }

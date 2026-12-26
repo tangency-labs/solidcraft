@@ -608,6 +608,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Move { .. } | FeatureKind::TransformFace { .. } => "move",
         FeatureKind::CapturePosition { .. } => "capture",
         FeatureKind::AmalgamTag { .. } => "feature",
+        FeatureKind::Amalgamate { .. } => "combine",
         FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } | FeatureKind::MeshConvert { .. } => "import",
         FeatureKind::MeshReduce { .. } => "mesh_reduce",
         FeatureKind::BodyTransfer { .. } => "move",

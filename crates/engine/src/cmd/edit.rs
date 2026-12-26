@@ -2666,6 +2666,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Move { .. }
             | FeatureKind::Emboss { .. }
             | FeatureKind::AmalgamTag { .. }
+            | FeatureKind::Amalgamate { .. }
     );
     let defer = s.defers_edit_refresh() && !reads_model_throughout;
     if reads_model_throughout {
@@ -2773,6 +2774,26 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let st = s.model.state_before(id);
         solidcraft_doc::amalgam::check_tag(&s.doc, &st, remove, add, new, seat.as_ref()).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    if let FeatureKind::Amalgamate { tool, seeds, turns, remove_from, add_to, .. } = &nf.kind {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "placement seeds"));
+        }
+        if let FeatureKind::Amalgamate { tool: old_tool, .. } = &f.kind
+            && tool != old_tool
+        {
+            return Err(bad(cmd, "an Amalgamate keeps its embedded tool; redefine it to read the source again"));
+        }
+        solidcraft_doc::amalgam::check_placement(tool, seeds.len(), *turns, remove_from, add_to).map_err(|e| bad(cmd, e.to_string()))?;
+        let before = s.model.state_before(id);
+        let mut keys = std::collections::BTreeSet::new();
+        for seed in seeds {
+            let key = seed.key().map_err(|e| bad(cmd, e.to_string()))?;
+            if !keys.insert(key) {
+                return Err(bad(cmd, "the same placement seed is listed twice"));
+            }
+            seed.placement(&s.doc, &before).map_err(|e| bad(cmd, e.to_string()))?;
+        }
     }
     if repick_align {
         super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks)?;
@@ -4983,7 +5004,8 @@ fn ahead_of_what_they_use(before: &solidcraft_doc::Document, after: &solidcraft_
         // an exact name before the id it reads as (#9748, #11258), so a frame called "1" naming
         // itself is not feature 1. An ambiguous name is left to the build check.
         let named = f.kind.referenced_feature_names().into_iter().filter_map(|n| after.resolve_feature_name_in(&n, f.component).ok().map(|g| g.id));
-        let mut used: Vec<u64> = f.kind.referenced_features().into_iter().chain(named).filter(|id| *id != f.id && newly_ahead(f.id, *id)).collect();
+        let mut used: Vec<u64> =
+            after.feature_references(&f.kind).into_iter().chain(named).filter(|id| *id != f.id && newly_ahead(f.id, *id)).collect();
         used.sort_unstable_by_key(|id| now.get(id).copied());
         used.dedup();
         let used: Vec<String> = used.iter().filter_map(|id| after.feature(*id).map(|g| g.name.clone())).collect();

@@ -34,6 +34,7 @@ pub(crate) trait Walk {
     fn walk_geometry_mut<'a>(&'a mut self, _: &mut dyn FnMut(GeoItemMut<'a>)) {}
 }
 
+impl Walk for crate::amalgam::AmalgamTool {}
 impl Walk for String {}
 impl Walk for std::sync::Arc<str> {}
 impl Walk for bool {}
@@ -985,6 +986,3 @@ impl Walk for PointDef {
     }
     construct_geometry!();
 }
-
-// Embedded tool records name no geometry of the receiving design.
-impl Walk for Box<crate::amalgam::AmalgamTool> {}

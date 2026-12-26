@@ -5111,7 +5111,7 @@ pub enum FeatureKind {
     /// Place an embedded tool at persistent seeds, cutting Remove before joining Add.
     Amalgamate {
         tool: Box<crate::amalgam::AmalgamTool>,
-        seeds: Vec<AlignFrame>,
+        seeds: Vec<crate::amalgam::AmalgamSeed>,
         #[serde(default, skip_serializing_if = "is_zero_u32")]
         turns: u32,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -9336,6 +9336,7 @@ impl Document {
             .chain(self.welds.iter().map(|w| w.id))
             .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
             .chain(a.joints.iter().map(|j| j.id))
+            .chain(a.origins.iter().map(|o| o.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
             .chain(a.studies.iter().map(|s| s.id))
             .chain(a.exploded.iter().map(|v| v.id))
@@ -9371,6 +9372,7 @@ impl Document {
             .chain(self.welds.iter().map(|w| w.id))
             .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
             .chain(a.joints.iter().map(|j| j.id))
+            .chain(a.origins.iter().map(|o| o.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
             .chain(a.studies.iter().map(|s| s.id))
             .chain(a.exploded.iter().map(|v| v.id))
@@ -11324,7 +11326,7 @@ impl Document {
         let dependants: Vec<u64> = self
             .features
             .iter()
-            .filter(|f| !gone.contains(&f.id) && f.kind.deleted_with_sketches().iter().any(|sketch| gone.contains(sketch)))
+            .filter(|f| !gone.contains(&f.id) && self.feature_deleted_with_sketches(&f.kind).iter().any(|sketch| gone.contains(sketch)))
             .map(|f| f.id)
             .collect();
         gone.extend(dependants);
@@ -11339,7 +11341,8 @@ impl Document {
                 _ => None,
             })
             .filter(|sketch| {
-                !gone.contains(sketch) && !self.features.iter().any(|f| !gone.contains(&f.id) && f.kind.input_sketches().contains(sketch))
+                !gone.contains(sketch)
+                    && !self.features.iter().any(|f| !gone.contains(&f.id) && self.feature_input_sketches(&f.kind).contains(sketch))
             })
             .collect();
         for sketch in profiles {

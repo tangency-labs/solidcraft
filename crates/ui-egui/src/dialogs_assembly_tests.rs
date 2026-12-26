@@ -3929,7 +3929,7 @@ fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
     let plane = PlaneRef::Datum { datum: DatumRef { path: vec![copy, inner], item: DatumItem::XY } };
     let root_datum = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
     for (name, origin) in [("On the part", part_point), ("Datum on the copy", root_datum)] {
-        doc.assembly.origins.push(NamedOrigin { name: name.into(), origin, export_frame: false });
+        doc.assembly.origins.push(NamedOrigin { id: 0, name: name.into(), origin, export_frame: false });
     }
     let mut s = solidcraft_engine_app::session_new(doc);
     let check = |s: &Session, x, z| {

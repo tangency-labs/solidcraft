@@ -126,7 +126,7 @@ pub struct AmalgamTool {
     /// The tag the bodies were taken by: its feature's name in the tool design.
     pub tag: String,
     /// The bodies, in the tag's order (Remove, then Add).
-    pub records: std::sync::Arc<solidcraft_kernel::ImportRecords>,
+    pub records: solidcraft_kernel::SharedRecords,
     /// Each body's role, in the records' order.
     pub roles: Vec<Role>,
     /// Each body's face names in the tool design, by body then face (empty where not known).
@@ -138,6 +138,21 @@ impl AmalgamTool {
     pub fn has(&self, role: Role) -> bool {
         self.roles.contains(&role)
     }
+}
+
+/// Check a resolved target before importing or placing any tool body. Sheet metal must keep
+/// its flat pattern until Amalgamate can carry both ordered phases back onto the sheet.
+pub fn check_target(st: &ModelState, body: &crate::ModelBody) -> Result<()> {
+    if st.surface_sheets.iter().any(|sheet| sheet.body == body.name) {
+        return Err(DocError::Invalid(format!(
+            "`{}` is sheet metal: Amalgamate cannot preserve its flat pattern yet; make the hole with Hole or Extrude",
+            body.name
+        )));
+    }
+    if body.body.is_mesh() {
+        return Err(DocError::Invalid(format!("`{}` is a mesh body: Amalgamate takes solid targets only", body.name)));
+    }
+    Ok(())
 }
 
 /// Checks what an Amalgamate is given, before anything is placed: one seed at least and at most
@@ -153,8 +168,14 @@ pub fn check_placement(tool: &AmalgamTool, seeds: usize, turns: u32, remove_from
     if turns > 3 {
         return Err(DocError::Invalid(format!("{turns} quarter turns: give 0 to 3")));
     }
-    if tool.roles.len() != tool.records.bodies.len() || tool.roles.contains(&Role::New) {
+    if tool.roles.is_empty() || tool.roles.len() != tool.records.bodies.len() || tool.roles.contains(&Role::New) {
         return Err(DocError::Invalid("the tool's bodies and their roles don't match".into()));
+    }
+    if tool.roles.len() > MAX_TAGGED {
+        return Err(DocError::Invalid(format!("the tool has {} bodies; an Amalgam Tag takes at most {MAX_TAGGED}", tool.roles.len())));
+    }
+    if let Some(body) = tool.records.bodies.iter().find(|body| body.mesh.is_some() || body.sheet) {
+        return Err(DocError::Invalid(format!("the tool body `{}` is a mesh or surface body: Amalgamate takes closed solids only", body.name)));
     }
     for (role, targets, key, verb) in [(Role::Remove, remove_from, "remove_from", "cut from"), (Role::Add, add_to, "add_to", "joined into")] {
         match (tool.has(role), targets.is_empty()) {
@@ -171,29 +192,83 @@ pub fn check_placement(tool: &AmalgamTool, seeds: usize, turns: u32, remove_from
     Ok(())
 }
 
-/// A seed's name: what it is found by on the model (a sketch point's or curve's id, the name of
-/// the face, circle or edge a joint origin snaps to). Copies of the tool are told apart by it,
-/// never by the seeds' order, so removing a seed renames nothing at the others. A seed with
-/// nothing named to find it by (a bare point or frame) has none, and is refused.
+/// The identity that places one tool copy. Named joint origins retain their design identity,
+/// so editing or renaming an origin moves its copy without changing the copy's face names.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AmalgamSeed {
+    Frame { frame: AlignFrame },
+    SavedOrigin { origin: u64 },
+}
+
+impl AmalgamSeed {
+    /// The saved or inline frame, with a saved origin looked up again on every rebuild.
+    pub fn frame(&self, doc: &Document) -> Result<AlignFrame> {
+        match self {
+            Self::Frame { frame } => Ok(frame.clone()),
+            Self::SavedOrigin { origin } => doc
+                .assembly
+                .origins
+                .iter()
+                .find(|o| o.id == *origin && *origin != 0)
+                .map(|o| AlignFrame::Origin { origin: Box::new(o.origin.clone()) })
+                .ok_or_else(|| DocError::Unknown(format!("joint origin {origin} used by Amalgamate"))),
+        }
+    }
+
+    /// A copy is named by its seed's identity, never by its position in the seed list.
+    pub fn key(&self) -> Result<String> {
+        match self {
+            Self::Frame { frame } => seed_key(frame),
+            Self::SavedOrigin { origin } if *origin != 0 => Ok(format!("origin:{origin}")),
+            Self::SavedOrigin { .. } => Err(DocError::Invalid("an Amalgamate seed needs a saved joint origin's id".into())),
+        }
+    }
+
+    /// Resolve through Align's existing frame path and carry its result into design coordinates.
+    /// The caller takes this world frame into the feature's component when placing the body.
+    pub fn placement(&self, doc: &Document, st: &ModelState) -> Result<crate::Mat> {
+        self.key()?;
+        let frame = self.frame(doc)?;
+        let local = frame.placement(doc, st)?;
+        let world = match &frame {
+            AlignFrame::Origin { origin } => crate::joints::occurrence_world_as_designed(doc, origin.occurrence),
+            AlignFrame::SketchPoint { sketch, .. } | AlignFrame::SketchCurve { sketch, .. } => {
+                let component = doc.feature(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.component;
+                doc.component_transform(component)
+            }
+        };
+        Ok(crate::mat_mul(&world, &local))
+    }
+}
+
+/// A seed's named geometry, rather than coordinates or a list index. Both walls of a
+/// between-faces origin contribute, in name order, along with its optional snapped geometry.
 pub fn seed_key(seed: &AlignFrame) -> Result<String> {
-    use crate::joints::Snap;
+    fn snap_key(snap: &crate::joints::Snap) -> Result<String> {
+        use crate::joints::Snap;
+        Ok(match snap {
+            Snap::FaceCenter { face: Some(face), .. } => format!("face:{face}"),
+            Snap::CircleCenter { face: Some(face), end, .. } => format!("circle:{face}|{}", end.as_deref().unwrap_or("")),
+            Snap::Edge { edge: Some(edge), corner, .. } => format!("edge:{edge}|{}", corner.as_deref().unwrap_or("")),
+            Snap::SketchPoint { sketch, point, .. } => format!("S{sketch}.point:{point}"),
+            Snap::BetweenFaces { a, b, snap } => {
+                let (a, b) = if a.face <= b.face { (&a.face, &b.face) } else { (&b.face, &a.face) };
+                let inner = snap.as_ref().map(|s| snap_key(s)).transpose()?.unwrap_or_default();
+                format!("between:{a}|{b}/{inner}")
+            }
+            _ => return Err(DocError::Invalid(
+                "a seed needs named geometry or a saved joint origin: pick a face centre, circle, edge or sketch point; a bare point is not a seed"
+                    .into(),
+            )),
+        })
+    }
     Ok(match seed {
         AlignFrame::SketchPoint { sketch, point } => format!("S{}.point:{point}", sketch.0),
         AlignFrame::SketchCurve { sketch, curve } => format!("S{}.curve:{curve}", sketch.0),
         AlignFrame::Origin { origin } => {
-            let at = match &origin.snap {
-                Snap::FaceCenter { face: Some(face), .. } => format!("face:{face}"),
-                Snap::CircleCenter { face: Some(face), end, .. } => format!("circle:{face}|{}", end.as_deref().unwrap_or("")),
-                Snap::Edge { edge: Some(edge), corner, .. } => format!("edge:{edge}|{}", corner.as_deref().unwrap_or("")),
-                _ => {
-                    return Err(DocError::Invalid(
-                        "not supported yet: a seed at a point or frame with no named geometry; pick a face, a circle, an edge or a sketch point"
-                            .into(),
-                    ));
-                }
-            };
             let path: Vec<String> = origin.occurrences().map(|o| o.to_string()).collect();
-            format!("o{}/{at}", path.join("/"))
+            format!("o{}/{}", path.join("/"), snap_key(&origin.snap)?)
         }
     })
 }
@@ -205,32 +280,19 @@ fn digest(text: &str) -> u64 {
 
 /// The roles of the faces of the copy of a tool body placed at the seed named `seed`, the body's
 /// faces named `carried` in the tool design: `at:<seed>:link:<face>` (digests of the two names),
-/// also answering to `at:<seed>:face:<k>`. Each copy's faces are named after its seed, so a
-/// reference to one copy's face finds that copy's.
-pub fn copy_roles(seed: &str, carried: &[String], faces: usize) -> Vec<Vec<String>> {
+/// also answering to `at:<seed>:body:<body>:face:<k>`. Numbered aliases include the tool
+/// body's name: two tagged bodies at the same seed must never share face 0's name.
+/// Each copy's faces are named after its seed, so a reference finds that copy's face.
+pub fn copy_roles(seed: &str, body: &str, carried: &[String], faces: usize) -> Vec<Vec<String>> {
     let at = format!("at:{:016x}", digest(seed));
+    let body = format!("body:{:016x}", digest(body));
     (0..faces)
         .map(|k| {
-            let numbered = format!("{at}:face:{k}");
+            let numbered = format!("{at}:{body}:face:{k}");
             match carried.get(k).filter(|n| !n.is_empty()) {
                 Some(name) => vec![format!("{at}:link:{:016x}", digest(name)), numbered],
                 None => vec![numbered],
             }
         })
         .collect()
-}
-
-/// The turn every copy is given on its seed's frame: `turns` quarter turns about z, then, with
-/// `flip`, over about x (its z against the seed's).
-pub fn turn(turns: u32, flip: bool) -> crate::Mat {
-    let (c, s) = match turns % 4 {
-        0 => (1.0, 0.0),
-        1 => (0.0, 1.0),
-        2 => (-1.0, 0.0),
-        _ => (0.0, -1.0),
-    };
-    let f = if flip { -1.0 } else { 1.0 };
-    // Columns x, y, z, origin: the turn about z after the flip over x (its y and z reversed),
-    // Rz(turns) * Rx(flip ? 180° : 0).
-    [[c, s, 0.0, 0.0], [-s * f, c * f, 0.0, 0.0], [0.0, 0.0, f, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }

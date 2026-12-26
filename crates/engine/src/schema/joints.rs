@@ -1619,6 +1619,8 @@ pub struct ListedJoint {
 /// A named joint origin.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ListedOrigin {
+    /// Stable identity, accepted as an Amalgamate seed.
+    pub id: u64,
     /// Its name.
     pub name: String,
     /// The occurrence it is on, by id.
@@ -3084,6 +3086,8 @@ impl<'de> Deserialize<'de> for MakeJointOriginParams {
 /// What `joint.origin` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MakeJointOriginResult {
+    /// Stable identity, accepted as an Amalgamate seed.
+    pub id: u64,
     /// The new joint origin's name, as joints take it for a side.
     pub origin: String,
     /// A `face` point on the border between faces: which one was taken, and the others there. Left

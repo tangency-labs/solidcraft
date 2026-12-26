@@ -685,6 +685,9 @@ impl ModelState {
 /// A named joint origin (Joint Origin command), referenced by joints by name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NamedOrigin {
+    /// Stable design identity; zero is only used while reading an older design.
+    #[serde(default)]
+    pub id: u64,
     pub name: String,
     pub origin: JointOrigin,
     /// Robot exports write it as a frame of its own (a tool tip, a sensor mount).
@@ -1638,6 +1641,27 @@ pub struct Assembly {
     /// Occurrences placed as the mirror image of others, following them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrors: Vec<crate::occurrence_mirror::OccurrenceMirror>,
+}
+
+impl Document {
+    /// Give origins from older files persistent identities from the design's shared counter.
+    /// Existing identities remain, and a removed origin's identity is never issued again.
+    pub fn ensure_origin_ids(&mut self) -> Result<()> {
+        let mut ids = std::collections::BTreeSet::new();
+        for origin in &self.assembly.origins {
+            if origin.id != 0 && !ids.insert(origin.id) {
+                return Err(DocError::Invalid(format!("duplicate joint origin id {}", origin.id)));
+            }
+        }
+        let missing: Vec<usize> = self.assembly.origins.iter().enumerate().filter_map(|(i, o)| (o.id == 0).then_some(i)).collect();
+        for index in missing {
+            let id = self.allocate_id()?;
+            if let Some(origin) = self.assembly.origins.get_mut(index) {
+                origin.id = id;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Assembly {
@@ -5989,6 +6013,60 @@ fn keep_in_place_gap(dt: f64, da: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_origin_ids_survive_renaming_saving_and_deletion() {
+        let mut doc = Document::default();
+        let origin = JointOrigin::new(0, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+        doc.assembly.origins.push(NamedOrigin { id: 0, name: "Seat".into(), origin: origin.clone(), export_frame: false });
+        doc.ensure_origin_ids().unwrap();
+        let id = doc.assembly.origins[0].id;
+        assert_ne!(id, 0);
+        doc.assembly.origins[0].name = "Moved seat".into();
+        let mut loaded = Document::from_json(&doc.to_json()).unwrap();
+        assert_eq!(loaded.assembly.origins[0].id, id);
+        loaded.assembly.origins.clear();
+        let replacement = loaded.allocate_id().unwrap();
+        assert_ne!(replacement, id, "deletion never makes an origin's id available again");
+        loaded.assembly.origins.push(NamedOrigin { id: replacement, name: "Seat".into(), origin, export_frame: false });
+        assert!(crate::amalgam::AmalgamSeed::SavedOrigin { origin: id }.frame(&loaded).is_err());
+    }
+
+    #[test]
+    fn amalgamate_refuses_oversized_mesh_and_surface_tool_records() {
+        use crate::amalgam::{AmalgamTool, MAX_TAGGED, check_placement};
+        let tool = |bodies: Vec<serde_json::Value>| -> AmalgamTool {
+            serde_json::from_value(serde_json::json!({
+                "source": {"path": "tool.sc"}, "tag": "Tool",
+                "roles": vec!["remove"; bodies.len()], "records": {"bodies": bodies}
+            }))
+            .unwrap()
+        };
+        let targets = [crate::BodyName("Plate".into())];
+        let oversized = tool(vec![serde_json::json!({"name": "Copy", "copy_of": 0}); MAX_TAGGED + 1]);
+        assert!(check_placement(&oversized, 1, 0, &targets, &[]).unwrap_err().to_string().contains("at most"));
+        for body in
+            [serde_json::json!({"name": "Mesh", "mesh": {"positions": [], "triangles": []}}), serde_json::json!({"name": "Surface", "sheet": true})]
+        {
+            assert!(check_placement(&tool(vec![body]), 1, 0, &targets, &[]).unwrap_err().to_string().contains("closed solids"));
+        }
+        assert!(check_placement(&tool(Vec::new()), 1, 0, &targets, &[]).is_err());
+    }
+
+    #[test]
+    fn amalgamate_names_sketch_and_between_faces_origins_by_geometry() {
+        use crate::amalgam::{AmalgamSeed, seed_key};
+        let sketch = Snap::SketchPoint { sketch: 19, point: "p7".into(), x: None };
+        let joint = |snap| crate::AlignFrame::Origin { origin: Box::new(JointOrigin::new(0, snap)) };
+        assert_eq!(seed_key(&joint(sketch.clone())).unwrap(), "o0/S19.point:p7");
+        let wall = |face: &str| FacePick { face: face.into(), pick: Vec3::ZERO };
+        let forward = joint(Snap::BetweenFaces { a: wall("F2:left"), b: wall("F2:right"), snap: Some(Box::new(sketch.clone())) });
+        let reverse = joint(Snap::BetweenFaces { a: wall("F2:right"), b: wall("F2:left"), snap: Some(Box::new(sketch)) });
+        assert_eq!(seed_key(&forward).unwrap(), seed_key(&reverse).unwrap());
+        assert!(seed_key(&joint(Snap::Point { point: Vec3::ZERO, z: None, x: None })).is_err());
+        assert_ne!(AmalgamSeed::SavedOrigin { origin: 27 }.key().unwrap(), AmalgamSeed::SavedOrigin { origin: 28 }.key().unwrap());
+    }
+
     use crate::FeatureKind;
     use crate::construct::DatumItem;
     use std::cell::Cell;

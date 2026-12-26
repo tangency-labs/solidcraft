@@ -5147,6 +5147,7 @@ impl SolveApp {
                         FeatureKind::Repair { .. } => language.text("ui.feature_kind.repair"),
                         FeatureKind::Align { .. } => language.text("ui.feature_kind.align"),
                         FeatureKind::AmalgamTag { .. } => language.text("cmd.solid_amalgam_tag"),
+                        FeatureKind::Amalgamate { .. } => language.text("cmd.solid_amalgamate"),
                         FeatureKind::BodyTransfer { .. } => language.text("ui.feature_kind.body_transfer"),
                         FeatureKind::ConstructionAxis { .. } => language.text("ui.feature_kind.construction_axis"),
                         FeatureKind::ConstructionPoint { .. } => language.text("ui.feature_kind.construction_point"),

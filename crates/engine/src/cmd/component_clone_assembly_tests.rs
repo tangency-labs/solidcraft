@@ -70,6 +70,7 @@ fn documents() -> (Document, Document) {
     source.assembly.joints = vec![joint(1, 1, 2), joint(2, 1, 2), joint(3, 2, 9), joint(4, 8, 9)];
     source.assembly.origins = vec![
         NamedOrigin {
+            id: 0,
             name: "Typed origin".into(),
             origin: JointOrigin::new(
                 1,
@@ -82,11 +83,12 @@ fn documents() -> (Document, Document) {
             export_frame: false,
         },
         NamedOrigin {
+            id: 0,
             name: "Foreign geometry".into(),
             origin: JointOrigin::new(1, Snap::CircleCenter { pick: Vec3::ZERO, face: Some("F99:end".into()), end: None, x: None }),
             export_frame: false,
         },
-        NamedOrigin { name: "Outside".into(), origin: at(9), export_frame: false },
+        NamedOrigin { id: 0, name: "Outside".into(), origin: at(9), export_frame: false },
     ];
     source.assembly.links = vec![
         MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None },
@@ -161,24 +163,27 @@ fn internal_relationships_receive_independent_ids_and_remapped_typed_references(
             .unwrap();
     let a = &destination.assembly;
     assert_eq!(a.joints.len(), 6);
-    assert_eq!((a.joints[4].id, a.joints[5].id), (1000, 1001));
+    // One copied origin takes 1000, then two joints take 1001 and 1002, followed
+    // by one contact set, one study and one exploded view (1003 through 1005).
+    assert_eq!((a.joints[4].id, a.joints[5].id), (1001, 1002));
     assert_eq!((a.joints[4].a.occurrence, a.joints[4].b.occurrence), (101, 102));
     assert_eq!(a.joints[4].values, source.assembly.joints[0].values);
     assert_eq!(a.joints[4].limits, source.assembly.joints[0].limits);
     assert_eq!(a.joints[4].offset_xy, source.assembly.joints[0].offset_xy);
     assert_eq!(a.joints[4].name, "Joint1 (2)");
     assert_eq!(a.origins.len(), 4);
+    assert_eq!(a.origins[3].id, 1000);
     // Its x reference's face is the copy's too.
     assert!(matches!(&a.origins[3].origin.snap, Snap::FaceCenter { face: Some(face), x: Some(XRef::Face { face: x, .. }), .. }
         if face == "F11:start@F110.2" && x == "F110:side"));
-    assert_eq!((a.links[2].a, a.links[2].b, a.links[2].ratio), (1000, 1001, -2.0));
-    assert_eq!(a.contact_sets[2].id, 1002);
+    assert_eq!((a.links[2].a, a.links[2].b, a.links[2].ratio), (1001, 1002, -2.0));
+    assert_eq!(a.contact_sets[2].id, 1003);
     assert_eq!(a.contact_sets[2].occurrences, vec![101, 102]);
     assert!(a.contact_sets[2].suppressed);
-    assert_eq!(a.studies[2].id, 1003);
-    assert_eq!(a.studies[2].keys.iter().map(|k| k.joint).collect::<Vec<_>>(), vec![1000, 1001]);
-    assert_eq!(a.exploded[2].id, 1004);
-    assert_eq!(destination.next_id, 1005);
+    assert_eq!(a.studies[2].id, 1004);
+    assert_eq!(a.studies[2].keys.iter().map(|k| k.joint).collect::<Vec<_>>(), vec![1001, 1002]);
+    assert_eq!(a.exploded[2].id, 1005);
+    assert_eq!(destination.next_id, 1006);
     assert_eq!(a.exploded[2].moves, vec![(101, Vec3::X * 10.0), (102, Vec3::Y * 20.0)]);
     assert_eq!(report.len(), 6);
     for kind in ["joint origin", "joint `Joint3`", "motion link", "contact set", "motion study", "exploded view"] {
@@ -562,6 +567,7 @@ fn an_edge_origin_is_copied_onto_the_copys_edges() {
     let edge = |e: &str| Some(e.to_string());
     let mut source = source;
     source.assembly.origins = vec![NamedOrigin {
+        id: 0,
         name: "Corner".into(),
         origin: JointOrigin::new(
             1,
@@ -662,4 +668,32 @@ fn pasted_gear_sizes_and_study_keys_read_the_parameters_that_come_with_them() {
     assert_eq!(link.ratio, ratio, "{link:?}");
     assert_eq!(serde_json::to_value(&link.coupling).unwrap()["ra"], json!(10.0));
     assert!(!bare.doc.params.iter().any(|p| p.name == "Teeth_2"), "{:?}", bare.doc.params);
+}
+
+/// A tool placed by a saved origin inside an independently copied component follows the
+/// copied origin, not the original one; their identities remain distinct after renaming.
+#[test]
+fn a_copied_amalgamate_follows_the_copied_saved_origin() {
+    let (mut source, mut destination) = documents();
+    source.assembly.origins.truncate(1);
+    source.assembly.origins[0].id = 71;
+    destination.assembly.origins.clear();
+    let kind = serde_json::from_value(serde_json::json!({
+        "type": "amalgamate", "tool": {"source": {"path": "tool.sc"}, "tag": "Tool", "records": {"bodies": []}, "roles": []},
+        "seeds": [{"type": "saved_origin", "origin": 71}]
+    }))
+    .unwrap();
+    let placed = destination.add_feature(kind, Some("Tool placement")).unwrap();
+    clone_assembly(
+        &mut destination,
+        &source,
+        &BTreeMap::from([(1, 101), (2, 102)]),
+        &BTreeMap::from([(1, 11), (10, 110), (300, placed)]),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let origin = destination.assembly.origins.last().unwrap().id;
+    assert_ne!(origin, 71);
+    let solidcraft_doc::FeatureKind::Amalgamate { seeds, .. } = &destination.feature(placed).unwrap().kind else { panic!("Amalgamate") };
+    assert_eq!(seeds, &[solidcraft_doc::amalgam::AmalgamSeed::SavedOrigin { origin }]);
 }

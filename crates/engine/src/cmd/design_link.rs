@@ -213,6 +213,11 @@ pub(super) fn located(doc: &mut Document, from: Option<&str>) {
         whole.to_string_lossy().into_owned()
     });
     put(doc, whole);
+    let mut tools = Cow::Borrowed(&*doc);
+    amalgam_paths_through(&mut tools, |path| absolute(&resolve(from, path)).to_string_lossy().into_owned());
+    if let Cow::Owned(changed) = tools {
+        *doc = changed;
+    }
     // A sketch text's font file is read against the design's folder too (#20502).
     let fonts = {
         let mut seen = Cow::Borrowed(&*doc);
@@ -300,9 +305,32 @@ fn font_paths_through(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> Opti
 /// of its own does. Opening ([`located`]) and saving ([`filed`]) a design take its paths through
 /// here, and so does anything else that rewrites them (a pack's entry names).
 pub(crate) fn map_paths(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> String) {
+    amalgam_paths_through(design, &map);
     let changed = mapped(design, &map);
     if changed.0.is_some() || changed.1.is_some() {
         put(design.to_mut(), changed);
+    }
+}
+
+/// Frozen tool records rebuild without a file; only their source path is rebased on Save As.
+fn amalgam_paths_through(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> String) {
+    let changed: Vec<(usize, String)> = design
+        .features
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let FeatureKind::Amalgamate { tool, .. } = &f.kind else { return None };
+            let next = map(&tool.source.path);
+            (next != tool.source.path).then_some((i, next))
+        })
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    for (i, path) in changed {
+        if let Some(FeatureKind::Amalgamate { tool, .. }) = design.to_mut().features.get_mut(i).map(|f| &mut f.kind) {
+            tool.source.path = path;
+        }
     }
 }
 

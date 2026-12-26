@@ -1,5 +1,8 @@
-//! Amalgamate features (#18799): `{"type": "amalgamate", "tool": {source, tag, records, roles, faces?},
-//! "seeds": [frame..], "turns"?, "flip"?, "remove_from"?, "add_to"?}` place the bodies an Amalgam Tag
-//! labels in another design (kept here as B-rep records, in the tag's seat frame) at each seed.
-//! Older designs have none and are unchanged. The last release warns about the newer format number,
-//! opens what it can read and keeps the rest.
+//! Amalgamate keeps a tool's exact body records, role and face-name tables, source path,
+//! configuration row identity and last-read digest. Its sketch and joint-origin seeds place
+//! those saved bodies without reopening the tool file. Every Remove role has cut targets,
+//! every Add role has join targets; Remove is evaluated before Add. New bodies are not yet
+//! placed. Joint origins now carry stable ids from the design's persistent counter; older
+//! origins receive ids when their design opens, without moving them. Older designs have no
+//! Amalgamate features and rebuild as before. The last release warns about the newer format,
+//! opens what it understands and preserves the unknown feature records.

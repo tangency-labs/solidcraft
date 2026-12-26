@@ -1783,6 +1783,8 @@ fn replies_of_the_rest_match_the_output_schema() {
     ] {
         let r = put(&mut s, "joint.origin", p.clone());
         ok(schema(), "joint.origin", &r);
+        assert!(r["id"].as_u64().is_some_and(|id| id != 0));
+        assert_eq!(r["id"], json!(s.doc.assembly.origins.last().unwrap().id));
         made.push(r["origin"].as_str().unwrap_or_default().to_string());
     }
     assert_eq!(made[0], "TopPoint");

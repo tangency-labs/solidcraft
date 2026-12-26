@@ -5372,6 +5372,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     rolled_back.hash(&mut h);
     vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
     let cached = hash_feature_json(f, steps, &mut h);
+    // A saved origin is a live reference outside the feature's serialised fields. Moving or
+    // deleting it must rebuild the placement even when the timeline prefix is unchanged.
+    if let FeatureKind::Amalgamate { seeds, .. } = &f.kind {
+        for seed in seeds {
+            if let crate::amalgam::AmalgamSeed::SavedOrigin { origin } = seed {
+                origin.hash(&mut h);
+                match seed.frame(doc) {
+                    Ok(frame) => serde_json::to_string(&frame).unwrap_or_default().hash(&mut h),
+                    Err(error) => error.to_string().hash(&mut h),
+                }
+            }
+        }
+    }
     if f.touching == crate::Touching::Separate && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
         // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
         // line tangency to a hub. Rebuild saved joins that used the mesh candidate search;
@@ -11001,6 +11014,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
     }
     match &f.kind {
+        FeatureKind::Amalgamate { .. } => reads.all = true,
         // A path along a body's edges is read where that body is placed relative to the feature.
         FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, .. } => {
             if let Some(body) = path_body {
@@ -18026,67 +18040,80 @@ fn empty_boolean_targets(doc: &Document, state: &ModelState, f: &Feature, tools:
     DocError::Invalid(plain.into())
 }
 
-/// Amalgamate: the tool's bodies placed at every seed, where the seeds are now (each
-/// copy turned as the feature says), its Remove copies cut from `remove_from` first and only then
-/// its Add copies joined into `add_to`. Each copy's faces are named after its seed.
+/// Place every Remove copy before joining any Add copy. Records are embedded: rebuilding
+/// never reads the tool file. Persistent face roles use a seed's identity, never its order.
 #[allow(clippy::too_many_arguments)]
 fn eval_amalgamate(
     doc: &Document,
     st: &mut ModelState,
     f: &Feature,
     tool: &crate::amalgam::AmalgamTool,
-    seeds: &[crate::AlignFrame],
+    seeds: &[crate::amalgam::AmalgamSeed],
     turns: u32,
     flip: bool,
     remove_from: &[crate::BodyName],
     add_to: &[crate::BodyName],
 ) -> Result<()> {
-    use crate::amalgam::{Role, check_placement, copy_roles, seed_key, turn};
+    use crate::amalgam::{Role, check_placement, copy_roles};
     check_placement(tool, seeds.len(), turns, remove_from, add_to)?;
-    let records = &tool.records;
-    let imp = kernel::records_import_shared(records)?;
-    if imp.bodies.len() != tool.roles.len() {
+    for targets in [remove_from, add_to].into_iter().filter(|targets| !targets.is_empty()) {
+        let names = crate::plain::<String, _>(targets);
+        for index in boolean_targets(doc, st, f, &names, false)? {
+            if let Some(body) = st.bodies.get(index) {
+                crate::amalgam::check_target(st, body)?;
+            }
+        }
+    }
+    let imported = kernel::records_import_shared(&tool.records)?;
+    if imported.bodies.len() != tool.roles.len() {
         return Err(DocError::Invalid("the tool's bodies and their roles don't match".into()));
     }
-    let digest = crate::config::payload_digest(&kernel::records_text(records)?);
-    // Each seed's frame, as the model is before this feature, and its name.
-    let turned = turn(turns, flip);
+    if imported.bodies.iter().any(|b| b.body.is_mesh() || !ModelBody::new(String::new(), b.body.clone(), f.id).is_closed()) {
+        return Err(DocError::Invalid("an Amalgamate tool needs closed solid bodies, never meshes or open surfaces".into()));
+    }
+    let digest = kernel::records_digest(&tool.records)?.sha256.clone();
+    let author = crate::mat_inverse(&doc.component_transform(f.component))
+        .ok_or_else(|| DocError::Invalid("the Amalgamate's component has no invertible frame".into()))?;
     let mut placed: Vec<(crate::Mat, String)> = Vec::with_capacity(seeds.len());
+    // Select the requested quarter turn; the frame matcher does the geometry.
+    let angle = match turns {
+        0 => 0.0,
+        1 => std::f64::consts::FRAC_PI_2,
+        2 => std::f64::consts::PI,
+        _ => 270.0_f64.to_radians(),
+    };
     for seed in seeds {
-        let key = seed_key(seed)?;
-        if placed.iter().any(|(_, k)| *k == key) {
-            return Err(DocError::Invalid(format!("two seeds are at the same place ({key})")));
+        let key = seed.key()?;
+        if placed.iter().any(|(_, kept)| kept == &key) {
+            return Err(DocError::Invalid(format!("two seeds name the same place ({key})")));
         }
-        placed.push((crate::mat_mul(&seed.placement(doc, st)?, &turned), key));
+        let local = crate::mat_mul(&author, &seed.placement(doc, st)?);
+        let frame = crate::AlignFrame::motion(&crate::IDENTITY, &local, !flip, angle, [true; 6])?;
+        placed.push((frame, key));
     }
     let copies = |role: Role| -> Result<Vec<Traced>> {
         let mut out = Vec::new();
-        for (k, (read, r)) in imp.bodies.iter().zip(&tool.roles).enumerate() {
-            if *r != role {
+        for (index, (read, saved_role)) in imported.bodies.iter().zip(&tool.roles).enumerate() {
+            if *saved_role != role {
                 continue;
             }
             let body = read.body.clone().with_import_certificate(&digest, f.id)?;
-            let carried = tool.faces.get(k).map_or(&[][..], Vec::as_slice);
-            for (m, key) in &placed {
-                let copy = kernel::transform_matrix(&body, *m)?;
-                let roles = copy_roles(key, carried, copy.face_count());
+            let carried = tool.faces.get(index).map_or(&[][..], Vec::as_slice);
+            for (frame, key) in &placed {
+                let copy = kernel::transform_matrix(&body, *frame)?;
+                let roles = copy_roles(key, &read.name, carried, copy.face_count());
                 out.push(Traced::made(copy, Some(roles)));
             }
         }
         Ok(out)
     };
-    // Remove first, always; then Add.
     let cut = copies(Role::Remove)?;
     if !cut.is_empty() {
         apply_traced(doc, st, f, cut, Operation::Cut, &crate::plain::<String, _>(remove_from))?;
     }
-    let joined = copies(Role::Add)?;
-    if !joined.is_empty() {
-        apply_traced(doc, st, f, joined, Operation::Join, &crate::plain::<String, _>(add_to))?;
-        // A copy that touched none of them is a body of its own, not a loose piece of one.
-        for target in add_to {
-            split_off_apart(st, target)?;
-        }
+    let added = copies(Role::Add)?;
+    if !added.is_empty() {
+        apply_traced(doc, st, f, added, Operation::Join, &crate::plain::<String, _>(add_to))?;
     }
     Ok(())
 }
@@ -18329,15 +18356,18 @@ fn apply_traced_with(
             // A join restricted to one piece of an already split body must not hide
             // disconnected material in that piece. The excluded siblings remain independent,
             // and a tool that misses the selected piece becomes an independent body too.
-            let separate_disjoint = state.bodies.iter().enumerate().any(|(i, body)| {
-                !target_idx.contains(&i)
-                    && body
-                        .split_from
-                        .as_ref()
-                        .is_some_and(|parent| target_idx.iter().any(|i| state.bodies.get(*i).is_some_and(|target| &target.name == parent)))
-            });
+            let separate_disjoint = matches!(f.kind, FeatureKind::Amalgamate { .. })
+                || state.bodies.iter().enumerate().any(|(i, body)| {
+                    !target_idx.contains(&i)
+                        && body
+                            .split_from
+                            .as_ref()
+                            .is_some_and(|parent| target_idx.iter().any(|i| state.bodies.get(*i).is_some_and(|target| &target.name == parent)))
+                });
             let joined = join(state, tools, &target_idx)?;
-            if f.touching == crate::Touching::Separate && (!joined.all_apart || separate_disjoint) {
+            if (f.touching == crate::Touching::Separate || matches!(f.kind, FeatureKind::Amalgamate { .. }))
+                && (!joined.all_apart || separate_disjoint)
+            {
                 let mut kept = None;
                 // The pieces split off take the names stored for them in this feature's
                 // `split_names` (#30840), in the order of the bodies they came from.
@@ -18939,8 +18969,34 @@ fn separate_touching(
     if n < 2 {
         return Ok(None);
     }
+    // Pieces sharing a face are one solid: each group is listed under its least piece.
     let contacts = mb.body.region_contacts()?;
-    let (groups, group_of) = face_groups(n, &contacts);
+    let mut root: Vec<usize> = (0..n).collect();
+    let find = |root: &[usize], mut k: usize| {
+        while let Some(&r) = root.get(k).filter(|&&r| r != k) {
+            k = r;
+        }
+        k
+    };
+    for c in contacts.iter().filter(|c| c.contact == Contact::Face) {
+        let [a, b] = c.regions.map(|k| find(&root, k));
+        if let Some(slot) = root.get_mut(a.max(b)) {
+            *slot = a.min(b);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_of: Vec<usize> = Vec::with_capacity(n);
+    let mut by_root: BTreeMap<usize, usize> = BTreeMap::new();
+    for k in 0..n {
+        let g = *by_root.entry(find(&root, k)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        if let Some(list) = groups.get_mut(g) {
+            list.push(k);
+        }
+        group_of.push(g);
+    }
     // The groups each group touches along an edge or at a point (groups never share a face), and
     // the most any two of them share.
     let mut touches: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
@@ -19028,62 +19084,6 @@ fn separate_touching(
     split.extend(named.iter().skip(1).map(|b| b.name.clone()));
     state.bodies.splice(i..=i, named);
     Ok(most)
-}
-
-/// The `n` pieces (material regions) of a body in groups: pieces sharing a face are one solid,
-/// one group, listed in the order of their least piece. Also each piece's group.
-fn face_groups(n: usize, contacts: &[solidcore_record::brep::part::RegionContact]) -> (Vec<Vec<usize>>, Vec<usize>) {
-    let mut root: Vec<usize> = (0..n).collect();
-    let find = |root: &[usize], mut k: usize| {
-        while let Some(&r) = root.get(k).filter(|&&r| r != k) {
-            k = r;
-        }
-        k
-    };
-    for c in contacts.iter().filter(|c| c.contact == Contact::Face) {
-        let [a, b] = c.regions.map(|k| find(&root, k));
-        if let Some(slot) = root.get_mut(a.max(b)) {
-            *slot = a.min(b);
-        }
-    }
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut group_of: Vec<usize> = Vec::with_capacity(n);
-    let mut by_root: BTreeMap<usize, usize> = BTreeMap::new();
-    for k in 0..n {
-        let g = *by_root.entry(find(&root, k)).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        if let Some(list) = groups.get_mut(g) {
-            list.push(k);
-        }
-        group_of.push(g);
-    }
-    (groups, group_of)
-}
-
-/// Amalgamate: an Add copy that touches none of the bodies named for it comes in as a
-/// body of its own, as a union with a tool apart from its target does. The joined body `name`
-/// keeps the groups of pieces that hold its material from before the feature (and what is joined
-/// to them along a face); every other group becomes a body of its own, named as a cut's pieces
-/// are. Where the body's history doesn't say which pieces are its own, it is left as it is.
-fn split_off_apart(state: &mut ModelState, name: &str) -> Result<()> {
-    let Some(i) = state.bodies.iter().position(|b| b.name == name) else { return Ok(()) };
-    let Some(mb) = state.bodies.get(i).filter(|b| !b.body.is_mesh()) else { return Ok(()) };
-    let n = mb.body.record().material_regions().len();
-    if n < 2 {
-        return Ok(());
-    }
-    let (groups, _) = face_groups(n, &mb.body.region_contacts()?);
-    let Some(own) = groups_from_body(mb, &groups).filter(|own| own.contains(&true) && own.contains(&false)) else { return Ok(()) };
-    let mut kept: Vec<usize> = groups.iter().zip(&own).filter(|(_, o)| **o).flat_map(|(g, _)| g.iter().copied()).collect();
-    kept.sort_unstable();
-    let parts: Vec<Vec<usize>> = std::iter::once(kept).chain(groups.into_iter().zip(&own).filter(|(_, o)| !**o).map(|(g, _)| g)).collect();
-    let pieces = mb.body.parts(&parts)?;
-    let mut taken: std::collections::BTreeSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
-    let named = named_pieces(mb, pieces, &mut taken);
-    state.bodies.splice(i..=i, named);
-    Ok(())
 }
 
 /// The pairs of `pieces` (positions) that touch though `touches` (the pieces each touches, as
@@ -39889,6 +39889,14 @@ fn eval_feature_kind(
     // Its tools meet bodies in other placements where those are shown (#3383).
     let _frames = ToolFrames::install(doc, f, st);
     refuse_ambiguous_targets(doc, st, f, &f.participants)?;
+    if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
+        && let Some(source) = features.iter().filter_map(|id| doc.feature(id.0)).find(|g| matches!(g.kind, FeatureKind::Amalgamate { .. }))
+    {
+        return Err(DocError::Invalid(format!(
+            "{} is an Amalgamate: Pattern and Mirror of its ordered Remove and Add operations are not supported yet; add seeds to the Amalgamate instead",
+            source.name
+        )));
+    }
     match &f.kind {
         FeatureKind::NewerFileFeature { raw } => Err(DocError::Invalid(raw.why())),
         FeatureKind::Form { definition, operation, targets, .. } => {
@@ -43607,7 +43615,10 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::BoundaryFill { operation, .. } => *operation != Operation::NewBody,
-        FeatureKind::CellGrid { .. } | FeatureKind::LivingHinge { .. } | FeatureKind::Hole { position_in_component: true, .. } => true,
+        FeatureKind::Amalgamate { .. }
+        | FeatureKind::CellGrid { .. }
+        | FeatureKind::LivingHinge { .. }
+        | FeatureKind::Hole { position_in_component: true, .. } => true,
         _ => false,
     }
 }

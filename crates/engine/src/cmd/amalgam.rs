@@ -1,7 +1,6 @@
 //! Amalgamate. An Amalgam Tag labels bodies of a design Remove, Add or New, which makes
 //! the design a tool that other designs place: where it is placed, the Remove bodies are cut
 //! first, then the Add bodies are joined, and the New bodies come in as a part of their own.
-use std::sync::Arc;
 
 use super::{CommandSpec, not_in_sketch};
 use crate::params::bad;
@@ -10,7 +9,7 @@ use crate::schema::features::FeatureResult;
 use crate::schema::{Contract, StringList, TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::Value;
-use solidcraft_doc::amalgam::{AmalgamTool, check_placement, seed_key};
+use solidcraft_doc::amalgam::{AmalgamSeed, AmalgamTool, check_placement};
 use solidcraft_doc::{BodyName, FeatureKind};
 
 const TAG_CONTRACT: TypedContract<AmalgamTagParams> = TypedContract::new();
@@ -43,7 +42,7 @@ fn amalgam_tag(s: &mut Session, p: &Value) -> Result<Value> {
     let seat = match args.seat {
         None => None,
         Some(v) => {
-            let (frame, on) = super::features_more::frame_param(s, &v, cmd, "seat")?;
+            let (frame, on) = super::features_more::frame_param(s, &v, cmd, "seat", false)?;
             if on != s.active_component {
                 return Err(bad(cmd, "not supported yet: a `seat` on another component than the tag's"));
             }
@@ -66,26 +65,38 @@ fn amalgamate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let args: AmalgamateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let given = args.path.as_deref().ok_or_else(|| bad(cmd, "`path` is required"))?;
+    let (remove_from, add_to) = (names(args.remove_from), names(args.add_to));
+    let st = s.model.state();
+    // Refuse unsupported targets before even opening and rebuilding the source tool.
+    // Rebuild also checks resolved targets, including names an earlier Combine absorbed.
+    for targets in [&remove_from, &add_to] {
+        let all = targets.len() == 1 && targets.first().is_some_and(|name| name.0 == "*");
+        for body in st.bodies.iter().filter(|body| (all && !body.envelope) || targets.iter().any(|name| name.0 == body.name)) {
+            solidcraft_doc::amalgam::check_target(&st, body).map_err(|e| bad(cmd, e.to_string()))?;
+        }
+    }
     let tool = read_tool(s, p, given, args.tag.as_deref(), cmd)?;
     // The seeds, each found on this design now and named by what it is found by.
-    let st = s.model.state();
     let mut seeds = Vec::with_capacity(args.seeds.len());
     let mut keys: Vec<String> = Vec::with_capacity(args.seeds.len());
     for (i, v) in args.seeds.iter().enumerate() {
         let at = format!("seeds[{i}]");
-        let (frame, on) = super::features_more::frame_param(s, v, cmd, &at)?;
-        if on != s.active_component {
-            return Err(bad(cmd, format!("not supported yet: `{at}` on another component than the feature's")));
-        }
-        let key = seed_key(&frame).map_err(|e| bad(cmd, format!("`{at}`: {e}")))?;
+        let seed = if let Some(named) = s.doc.assembly.origins.iter().find(|o| v.as_u64() == Some(o.id) || v.as_str() == Some(o.name.as_str())) {
+            AmalgamSeed::SavedOrigin { origin: named.id }
+        } else if let Some(id) = v.as_u64() {
+            return Err(bad(cmd, format!("`{at}`: no joint origin {id}")));
+        } else {
+            let (frame, _) = super::features_more::frame_param(s, v, cmd, &at, true)?;
+            AmalgamSeed::Frame { frame }
+        };
+        let key = seed.key().map_err(|e| bad(cmd, format!("`{at}`: {e}")))?;
         if keys.contains(&key) {
             return Err(bad(cmd, format!("`{at}` is at the same place as an earlier seed")));
         }
-        frame.placement(&s.doc, &st).map_err(|e| bad(cmd, format!("`{at}`: {e}")))?;
+        seed.placement(&s.doc, &st).map_err(|e| bad(cmd, format!("`{at}`: {e}")))?;
         keys.push(key);
-        seeds.push(frame);
+        seeds.push(seed);
     }
-    let (remove_from, add_to) = (names(args.remove_from), names(args.add_to));
     let turns = args.turns.unwrap_or(0);
     check_placement(&tool, seeds.len(), turns, &remove_from, &add_to).map_err(|e| bad(cmd, e.to_string()))?;
     let kind = FeatureKind::Amalgamate { tool: Box::new(tool), seeds, turns, flip: args.flip.unwrap_or(false), remove_from, add_to };
@@ -99,7 +110,12 @@ fn amalgamate(s: &mut Session, p: &Value) -> Result<Value> {
 fn read_tool(s: &Session, p: &Value, given: &str, tag: Option<&str>, cmd: &str) -> Result<AmalgamTool> {
     let (part, source) = super::component_link::open_amalgam_tool(s, p, given, cmd)?;
     let shown = given;
-    let tags: Vec<&solidcraft_doc::Feature> = part.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::AmalgamTag { .. })).collect();
+    let tags: Vec<&solidcraft_doc::Feature> = part
+        .doc
+        .features
+        .iter()
+        .filter(|f| !f.suppressed && matches!(f.kind, FeatureKind::AmalgamTag { .. }) && part.model.result(f.id).is_some_and(|r| !r.skipped))
+        .collect();
     let feature = match tag {
         Some(name) => tags.iter().rev().find(|f| f.name == name).copied().ok_or_else(|| {
             let known: Vec<String> = tags.iter().map(|f| format!("`{}`", f.name)).collect();
@@ -121,17 +137,20 @@ fn read_tool(s: &Session, p: &Value, given: &str, tag: Option<&str>, cmd: &str) 
     }
     let st = part.model.state();
     let seat_frame = match seat {
-        Some(seat) => seat.placement(&part.doc, &st).map_err(|e| bad(cmd, format!("{shown}: the tag's seat: {e}")))?,
+        Some(seat) => {
+            let local = seat.placement(&part.doc, &st).map_err(|e| bad(cmd, format!("{shown}: the tag's seat: {e}")))?;
+            solidcraft_doc::mat_mul(&part.doc.component_transform(feature.component), &local)
+        }
         None => solidcraft_doc::IDENTITY,
     };
     let into_seat = solidcraft_doc::mat_inverse(&seat_frame).ok_or_else(|| bad(cmd, format!("{shown}: the tag's seat is not a frame")))?;
+    solidcraft_doc::amalgam::check_tag(&part.doc, &st, remove, add, new, seat.as_ref()).map_err(|e| bad(cmd, format!("{shown}: {e}")))?;
     let (mut bodies, mut roles, mut faces) = (Vec::new(), Vec::new(), Vec::new());
     for (name, role) in solidcraft_doc::amalgam::roles(remove, add, new) {
         let b = st.body(name).ok_or_else(|| bad(cmd, format!("{shown}: the tagged body `{name}` is not there at the end of the tool design")))?;
-        if part.doc.model_body_component(b) != 0 {
-            return Err(bad(cmd, format!("not supported yet: `{name}` is in a component of the tool design")));
-        }
-        let moved = solidcraft_kernel::transform_matrix(&b.body, into_seat).map_err(|e| bad(cmd, format!("{shown}: `{name}`: {e}")))?;
+        let body_frame = part.doc.body_frame_at(b, &[]).map_err(|e| bad(cmd, format!("{shown}: `{name}`: {e}")))?;
+        let moved = solidcraft_kernel::transform_matrix(&b.body, solidcraft_doc::mat_mul(&into_seat, &body_frame))
+            .map_err(|e| bad(cmd, format!("{shown}: `{name}`: {e}")))?;
         let brep = solidcraft_kernel::brep_record(&moved).map_err(|e| bad(cmd, format!("{shown}: `{name}`: {e}")))?;
         let count = brep.faces.len();
         let mut carried: Vec<String> = solidcraft_doc::naming::face_names(b).iter().cloned().collect();
@@ -166,7 +185,7 @@ fn read_tool(s: &Session, p: &Value, given: &str, tag: Option<&str>, cmd: &str) 
     }];
     let mut records = solidcraft_kernel::ImportRecords::new(bodies, tree, Vec::new(), "SolidCraft".into());
     records.native = true;
-    Ok(AmalgamTool { source, tag: feature.name.clone(), records: Arc::new(records), roles, faces })
+    Ok(AmalgamTool { source, tag: feature.name.clone(), records: records.into(), roles, faces })
 }
 
 #[cfg(test)]

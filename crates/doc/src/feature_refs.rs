@@ -134,6 +134,45 @@ fn remap_amalgam_frame(frame: &mut crate::AlignFrame, ids: &BTreeMap<u64, u64>) 
 }
 
 impl Document {
+    /// Input sketches with saved joint-origin seeds resolved in this design.
+    pub fn feature_input_sketches(&self, kind: &FeatureKind) -> Vec<u64> {
+        let mut sketches = kind.input_sketches();
+        if let FeatureKind::Amalgamate { seeds, .. } = kind {
+            for seed in seeds {
+                if let crate::amalgam::AmalgamSeed::SavedOrigin { .. } = seed
+                    && let Ok(frame) = seed.frame(self)
+                {
+                    sketches.extend(amalgam_frame_dependencies(&frame).0);
+                }
+            }
+        }
+        sketches.sort_unstable();
+        sketches.dedup();
+        sketches
+    }
+
+    /// Sketches whose deletion deletes this feature, including a saved origin's sketch.
+    pub fn feature_deleted_with_sketches(&self, kind: &FeatureKind) -> Vec<u64> {
+        if matches!(kind, FeatureKind::SurfaceTspline { .. }) { Vec::new() } else { self.feature_input_sketches(kind) }
+    }
+
+    /// Timeline references with a saved origin's live geometry included.
+    pub fn feature_references(&self, kind: &FeatureKind) -> Vec<u64> {
+        let mut features = kind.referenced_features();
+        if let FeatureKind::Amalgamate { seeds, .. } = kind {
+            for seed in seeds {
+                if let crate::amalgam::AmalgamSeed::SavedOrigin { .. } = seed
+                    && let Ok(frame) = seed.frame(self)
+                {
+                    features.extend(amalgam_frame_dependencies(&frame).1);
+                }
+            }
+        }
+        features.sort_unstable();
+        features.dedup();
+        features
+    }
+
     /// A Break or Trim cut curve `curve` of sketch `sketch` into `pieces`: every feature that
     /// lists the curve now lists all of them.
     pub fn follow_split_curve(&mut self, sketch: u64, curve: &str, pieces: &[String]) {
@@ -253,7 +292,17 @@ enum CurveList<'a> {
 impl FeatureKind {
     /// The frames an Amalgam Tag reads: its seat.
     fn amalgam_frames(&self) -> Vec<&crate::AlignFrame> {
-        if let FeatureKind::AmalgamTag { seat, .. } = self { seat.iter().collect() } else { Vec::new() }
+        match self {
+            FeatureKind::AmalgamTag { seat, .. } => seat.iter().collect(),
+            FeatureKind::Amalgamate { seeds, .. } => seeds
+                .iter()
+                .filter_map(|seed| match seed {
+                    crate::amalgam::AmalgamSeed::Frame { frame } => Some(frame),
+                    crate::amalgam::AmalgamSeed::SavedOrigin { .. } => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn follow_joined_curve(&mut self, sketch: u64, joined: &Joined) {
@@ -533,8 +582,16 @@ impl FeatureKind {
             }
             Ref::Body(_) => {}
         });
-        if let FeatureKind::AmalgamTag { seat: Some(frame), .. } = self {
-            remap_amalgam_frame(frame, ids);
+        match self {
+            FeatureKind::AmalgamTag { seat: Some(frame), .. } => remap_amalgam_frame(frame, ids),
+            FeatureKind::Amalgamate { seeds, .. } => {
+                for seed in seeds {
+                    if let crate::amalgam::AmalgamSeed::Frame { frame } = seed {
+                        remap_amalgam_frame(frame, ids);
+                    }
+                }
+            }
+            _ => {}
         }
         // The axis a revolve or coil turns about can be a line of another sketch. The feature is not
         // built from that sketch (`input_sketches`), so the walk does not list it.

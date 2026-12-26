@@ -58,7 +58,7 @@ pub struct AmalgamateParams {
     /// found again whenever the design changes. A seed is told apart by what it is found by (a
     /// sketch point, a face, a circle or an edge), so a bare point or frame can't be one.
     #[serde(deserialize_with = "seeds")]
-    #[schemars(with = "Vec<FrameSchema>", length(min = 1, max = 256))]
+    #[schemars(with = "Vec<SeedSchema>", length(min = 1, max = 256))]
     pub seeds: Vec<Value>,
     /// Quarter turns about each seed's z, the same for every copy. Default: 0.
     #[serde(default)]
@@ -77,6 +77,23 @@ pub struct AmalgamateParams {
     pub common: ConstructionCommon,
 }
 
+fn path_only_required(schema: &mut schemars::Schema) {
+    super::component_link::require(schema, "path");
+}
+
+/// A saved joint origin by stable id or name, or an inline frame.
+struct SeedSchema;
+
+impl JsonSchema for SeedSchema {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "AmalgamSeed".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let frame = generator.subschema_for::<FrameSchema>();
+        schemars::json_schema!({"anyOf": [frame, {"type": "integer", "minimum": 1}]})
+    }
+}
+
 /// `seeds`: 1 to 256 frames, each checked as Align checks one.
 fn seeds<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
     let list = match Value::deserialize(d)? {
@@ -84,6 +101,9 @@ fn seeds<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
         _ => return Err(D::Error::custom("must be a list of 1 to 256 frames")),
     };
     for (i, v) in list.iter().enumerate() {
+        if v.as_u64().is_some_and(|id| id > 0) {
+            continue;
+        }
         if let Some(problem) = frame_problem(v, &format!("seeds[{i}]")) {
             return Err(D::Error::custom(problem));
         }
@@ -102,7 +122,3 @@ fn seat<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
 #[cfg(test)]
 #[path = "amalgam_tests.rs"]
 mod tests;
-
-fn path_only_required(schema: &mut schemars::Schema) {
-    super::component_link::require(schema, "path");
-}

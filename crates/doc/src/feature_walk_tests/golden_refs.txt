@@ -366,5 +366,5 @@ amalgam_tag
   remap_bodies: add[0], new[0], remove[0]
 amalgamate
   sketches: [1]
-  remap_refs: seeds[0].sketch
+  remap_refs: seeds[0].frame.sketch
   remap_bodies: add_to[0], remove_from[0]

@@ -483,3 +483,40 @@ fn an_amalgam_tag_supplies_no_bodies() {
     let kind: FeatureKind = serde_json::from_value(value).unwrap();
     assert!(!kind.can_supply_bodies());
 }
+
+/// A saved origin's sketch remains a dependency when only the origin's stable id is stored.
+#[test]
+fn amalgamate_saved_and_inline_origins_report_their_sketch_dependencies() {
+    use crate::joints::{JointOrigin, NamedOrigin, Snap};
+    let mut doc = crate::Document::default();
+    let sketch = doc
+        .add_feature(
+            FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: solidcraft_sketch::Sketch::new() },
+            Some("Seed sketch"),
+        )
+        .unwrap();
+    doc.assembly.origins.push(NamedOrigin {
+        id: 73,
+        name: "Seat".into(),
+        export_frame: false,
+        origin: JointOrigin::new(0, Snap::SketchPoint { sketch, point: "p1".into(), x: None }),
+    });
+    let tool = serde_json::json!({"source": {"path": "tool.sc"}, "tag": "Tool", "records": {"bodies": []}, "roles": []});
+    let saved: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "amalgamate", "tool": tool, "seeds": [{"type": "saved_origin", "origin": 73}]
+    }))
+    .unwrap();
+    assert_eq!(doc.feature_input_sketches(&saved), vec![sketch]);
+    assert_eq!(doc.feature_references(&saved), vec![sketch]);
+    let inline: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "amalgamate", "tool": tool, "seeds": [{"type": "frame", "frame": {
+            "type": "origin", "origin": {"occurrence": 0, "snap": {"type": "sketch_point", "sketch": sketch, "point": "p1"}}
+        }}]
+    }))
+    .unwrap();
+    assert_eq!(inline.input_sketches(), vec![sketch]);
+    assert_eq!(inline.referenced_features(), vec![sketch]);
+    let first = doc.add_feature(saved, Some("Saved origin tool")).unwrap();
+    let second = doc.add_feature(inline, Some("Inline origin tool")).unwrap();
+    assert_eq!(doc.delete_feature(sketch).unwrap(), vec![sketch, first, second]);
+}

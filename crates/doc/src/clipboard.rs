@@ -1018,6 +1018,20 @@ impl crate::Feature {
                 }
             }
             K::AmalgamTag { seat: Some(seat), .. } => remap_frame_refs(seat, ids, bodies, frozen_faces, false)?,
+            K::Amalgamate { seeds, .. } => {
+                for seed in seeds {
+                    match seed {
+                        crate::amalgam::AmalgamSeed::Frame { frame } => remap_frame_refs(frame, ids, bodies, frozen_faces, false)?,
+                        crate::amalgam::AmalgamSeed::SavedOrigin { .. } if matches!(placements, PlacementRemap::Clone(Some(clone)) if !clone.same_document) =>
+                        {
+                            return Err(crate::DocError::Invalid(
+                                "copying an Amalgamate with a saved joint origin into another design needs that origin".into(),
+                            ));
+                        }
+                        crate::amalgam::AmalgamSeed::SavedOrigin { .. } => {}
+                    }
+                }
+            }
             K::CapturePosition { moves, .. } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
                     // A move's inputs are named in the order of the moves: the names of a move
