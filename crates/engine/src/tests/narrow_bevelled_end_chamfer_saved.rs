@@ -35,3 +35,38 @@ fn a_chamfer_past_a_narrow_bevelled_end_saved_by_0_69_0_opens_as_saved() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("P", 23851.0, 14)]);
 }
+
+/// #15509: `chamfer-end-at-a-ridge-0.71.0.sc`, saved by SolidCraft 0.71.0, is an L of side 20, its
+/// inner edge along z at x = y = 0, under two sloped planes that meet at that edge's top: the lower
+/// of 20 + x / 2 + y and 20 + x + 3 y / 4, the second one where y > 2 x. The edge has a 2 mm chamfer.
+///
+/// The L is 300 mm² by 20, 6000 mm³, less 250 and 500 for x / 2 and y (x and y each come to -500 over
+/// the L, what the missing quarter would balance), less the integral of (y - 2 x) / 4 where that is
+/// positive: 541 2/3 over the whole square and 20 5/6 over the missing quarter. So 4729 1/6 mm³.
+///
+/// The chamfer fills the triangle x + y < 2, of area 2 with its centroid at 2/3: 42 mm³ under the
+/// first plane, less 1/9 for the part y > 2 x (area 2/3, centroid (2/9, 10/9)): 41 8/9. 0.71.0 closed
+/// the end on one plane only and filled 41 2/3. It opens as saved and says so; Undo takes the right
+/// one.
+#[test]
+fn a_chamfer_ending_at_a_ridge_saved_by_0_71_0_opens_as_saved() {
+    let volume = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+        m["bodies"][0]["volume_mm3"].as_f64().unwrap()
+    };
+    let whole = 4729.0 + 1.0 / 6.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-end-at-a-ridge-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s) - whole;
+    assert!((saved - (41.0 + 2.0 / 3.0)).abs() < 1e-6, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = volume(&mut s) - whole;
+    assert!((kept - (41.0 + 2.0 / 3.0)).abs() < 1e-6, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = volume(&mut s) - whole;
+    assert!((rebuilt - (41.0 + 8.0 / 9.0)).abs() < 1e-6, "rebuilt: {rebuilt}");
+}

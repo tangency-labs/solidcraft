@@ -7,6 +7,7 @@
 //! |------|----------|
 //! | [`find_surface_extension_dist_at_corner`] | `sm_FindSurfaceExtensionDistAtCorner` |
 //! | `finish_nx1_end` (crate) | tail of `SmFilletNx1Corner::MakeCornerTopology` |
+//! | `ridge::ridge_end` (private) | none (solidcore-native, SolidCraft #15509: two end faces that meet on a ridge) |
 //! | `rolled_rail_turns_back`, `rail_passes_side_edge_end` (crate) | none (solidcore-native) |
 //!
 //! Deviations: the solver is the caller's concrete solver object instead of a
@@ -27,6 +28,7 @@
 mod chord_end;
 mod foot;
 pub(crate) mod reach;
+mod ridge;
 
 use std::collections::BTreeMap;
 
@@ -2506,8 +2508,46 @@ impl FilletCorner {
 
         let start = self.vertices.first().copied();
         let end = self.vertices.get(1).copied();
-        // the rib, or its two pieces through S (the piece at the tangent end on the end face,
-        // the other on the wall)
+        // Not upstream (SolidCraft #15509): neither end face ends both rails, since they meet on
+        // a ridge that runs on into the blend: the rib and the cap are on both (`ridge`)
+        let ridge = if seam.is_none()
+            && end_face.is_none()
+            && total == 4
+            && mixed
+            && same == [false, false]
+            && tangent_side == [false, false]
+            && seam_side == [false, false]
+            && turned_back.iter().all(Option::is_none)
+        {
+            ridge::ridge_end(
+                k,
+                target,
+                solver,
+                filleted,
+                sides,
+                vertex,
+                self.approx_tol_3d,
+            )?
+        } else {
+            None
+        };
+        if let Some(r) = ridge {
+            end_face = r.faces.first().copied();
+            extend_edge = Some(r.side_edge);
+            ext_dist = ext_dist.max(2.0 * r.reach);
+        }
+        // S, and the faces of the rib's pieces before and after it: at a seam the piece at the
+        // tangent end is on the end face, the other on the wall
+        let split = match (seam, ridge) {
+            // tangent_side[1]: the rib's end is the tangent end, its start on the wall
+            (Some(se), _) if tangent_side[1] => {
+                Some((se.split, se.wall, [Some(se.wall), end_face]))
+            }
+            (Some(se), _) => Some((se.split, se.wall, [end_face, Some(se.wall)])),
+            (None, Some(r)) => Some((r.split, r.faces[1], r.faces.map(Some))),
+            (None, None) => None,
+        };
+        // the rib, or its two pieces through S
         let mut split_vertex = None;
         // Not upstream (#33644): the rib of an end whose end face stops at a side edge's far
         // vertex W is split where it passes W: from the rail's end to there the round meets the
@@ -2525,25 +2565,19 @@ impl FilletCorner {
             }
         }
         let [short0, short1] = short_vertices;
-        let pieces = match seam {
-            Some(se) => {
+        let pieces = match split {
+            Some((point, wall, [first_face, second_face])) => {
                 let fs = pseudo.brep_mut().add_unlinked_vertex_record(Vertex {
-                    point: se.split,
+                    point,
                     tolerance: 0.0,
                     ..Vertex::default()
                 })?;
                 pseudo.insert_fillet_vertex(fs, FilletVertex::new(k, Some(corner)));
                 let record = pseudo.fillet_vertex_mut(fs)?;
-                record.set_point_class(PointClassType::Face, Some(EntityRef::Face(se.wall)));
+                record.set_point_class(PointClassType::Face, Some(EntityRef::Face(wall)));
                 record.set_fillet_vertex_type(FilletVertexType::Precomputed);
                 record.set_status(FilStatus::Processed);
                 split_vertex = Some(fs);
-                // tangent_side[1]: the rib's end is the tangent end, its start on the wall
-                let (first_face, second_face) = if tangent_side[1] {
-                    (Some(se.wall), end_face)
-                } else {
-                    (end_face, Some(se.wall))
-                };
                 vec![(start, Some(fs), first_face), (Some(fs), end, second_face)]
             }
             None => vec![(short0.or(start), short1.or(end), None)],
@@ -2904,10 +2938,11 @@ impl FilletCorner {
 
         // Not upstream (#10876): across the cliff's tangent seam the wall is continued as
         // itself, whether or not the end face is, so that it holds the rib's piece and the
-        // cap's past its own boundary (S is on its continuation, r2 - h past W)
-        if let Some(se) = seam {
+        // cap's past its own boundary (S is on its continuation, r2 - h past W). So is a
+        // ridge's second end face, past V.
+        if let Some((_, wall, _)) = split {
             let surface = need(
-                target.face(se.wall)?.surface.as_ref(),
+                target.face(wall)?.surface.as_ref(),
                 "the wall without surface",
             )?;
             let new_surface = surface
@@ -2919,7 +2954,7 @@ impl FilletCorner {
                 )?
                 .surface
                 .copy_and_add_analytics(k)?;
-            Self::add_extended_original_surface_with_map(extended_surfaces, se.wall, new_surface);
+            Self::add_extended_original_surface_with_map(extended_surfaces, wall, new_surface);
         }
 
         // When adding an endSurface to fill the 'hole',
@@ -3154,6 +3189,20 @@ impl FilletCorner {
                     end_face,
                     wall: se.wall,
                     seam_point: se.at,
+                    seam_vertex: None,
+                });
+            }
+            if let Some(r) = ridge {
+                let fs = need(split_vertex, "the ridge's split vertex")?;
+                self.vertices.push(fs);
+                let [end_face, wall] = r.faces;
+                self.seam_cap = Some(crate::blend::fillet_corner::p3::SeamCap {
+                    split_vertex: fs,
+                    rail_vertex: v1,
+                    end_face,
+                    wall,
+                    seam_point: r.at,
+                    seam_vertex: Some(v2),
                 });
             }
 

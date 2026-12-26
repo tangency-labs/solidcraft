@@ -388,12 +388,14 @@ pub struct FilletCorner {
 }
 
 /// Not upstream (#10876): an Nx1 End whose rib and cap span the end face and the wall across
-/// the cliff's tangent seam ([`FilletCorner::seam_cap`]).
+/// the cliff's tangent seam ([`FilletCorner::seam_cap`]), or the two end faces of an End on a
+/// ridge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SeamCap {
     /// The fillet vertex S where the rib crosses the seam's line (placed by the topology).
     pub split_vertex: VertexId,
-    /// The corner's rail end that is not the tangent end (on the wall's rim).
+    /// The corner's rail end that is not the tangent end (on the wall's rim); the rail end on
+    /// `wall` where neither is one.
     pub rail_vertex: VertexId,
     /// The end face, the cap piece at the tangent end lies on (its extension).
     pub end_face: FaceId,
@@ -401,6 +403,11 @@ pub(crate) struct SeamCap {
     pub wall: FaceId,
     /// W, where the seam meets the cap's side edge: the caps' other common point.
     pub seam_point: Point3,
+    /// Not upstream (SolidCraft #15509): the fillet vertex W is, where the two faces are the
+    /// end faces of an End on a ridge, which meet at the corner's own vertex
+    /// (`fillet_corner::topology::nx1_end::ridge`); no side edge is cut there. `None` at the
+    /// cliff's seam, where W is inside a side edge.
+    pub seam_vertex: Option<VertexId>,
 }
 
 /// What the corner methods operate on besides the corner itself.
