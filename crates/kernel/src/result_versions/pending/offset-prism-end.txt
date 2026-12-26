@@ -1,1 +1,0 @@
-offset: where the general move of a prism's end is refused (walls that meet at a few degrees), the end is moved by building the same section at the new height, so Offset Face no longer refuses it (#37012)
