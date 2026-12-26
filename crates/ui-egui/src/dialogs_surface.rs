@@ -2326,7 +2326,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceNetwork { u, v, operation } => {
+        FeatureKind::SurfaceNetwork { u, v, operation, .. } => {
             // A network with a point for a side has nothing to pick it with here.
             if u.iter().chain(v).any(|c| c.point.is_some()) {
                 return None;
