@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/delete-face-sloping-end-round-refused-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate and a block with sloping ends and a rounded foot, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

@@ -67,6 +67,8 @@ struct Offset {
     /// The vertices the use starts and ends at, in the loop's direction: two uses meet at a
     /// corner only where one ends at the vertex the next starts at (not across a seam left out).
     vertices: [u32; 2],
+    /// The face the use is on.
+    face: usize,
     /// The use itself.
     of: Use,
 }
@@ -86,12 +88,16 @@ impl Offset {
     }
 }
 
-/// Face `face` of the one-face sheet `body` trimmed back from its edges by `distance` (mm, > 0)
-/// measured along the face, keeping the regions of what is left that `keep` (points on the
-/// face) lie in; `tolerance` (mm) the offsets' fit. See the module notes.
+/// The sheet `body` trimmed back from its boundary edges by `distance` (mm, > 0) measured along
+/// it, keeping the regions of what is left that `keep` (points on the sheet) lie in; `tolerance`
+/// (mm) the offsets' fit. `face` is 0: the whole sheet is inset, every face of it. Each boundary
+/// edge's offset runs on its own face to where that face ends; on a sheet of several faces the
+/// outline must run straight on where it passes from one face to the next (as a line runs into
+/// a round's face), so that the offsets on the two faces meet end to end. See the module notes.
 ///
 /// # Errors
-/// [`KernelError::Invalid`] for a body that is not a one-face sheet, a face with no edges to
+/// [`KernelError::Invalid`] for a `face` other than 0, an outline that turns a corner where two
+/// faces meet (not supported yet), a sheet with no edges to
 /// inset from, a distance or tolerance that is not a positive number, no point to keep, an
 /// offset the kernel refuses (it folds over itself, it leaves the surface), and a kept region
 /// that would reach the face's edges (the distance too large for the face, or a point picked
@@ -121,23 +127,21 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
         return Err(KernelError::Invalid(format!("{NAME}: pick a point on the part of the face to keep")));
     }
     let r = body.record();
-    if r.faces.len() != 1 || face != 0 {
-        return Err(KernelError::Invalid(format!(
-            "{NAME}: not supported yet: a surface body of {} faces; inset works on a surface of one face",
-            r.faces.len()
-        )));
+    if face != 0 {
+        return Err(KernelError::Invalid(format!("{NAME}: the whole sheet is inset; name its first face (0)")));
     }
-    let f = r.faces.first().ok_or_else(|| KernelError::Invalid(format!("{NAME}: the body has no face")))?;
-    let planar = matches!(f.surface, brep::Surface::Plane { .. });
-    let seams = seams(f);
+    if r.faces.is_empty() {
+        return Err(KernelError::Invalid(format!("{NAME}: the body has no face")));
+    }
+    // An edge two faces share, or a seam one loop runs along both ways, is no boundary.
+    let inner = inner_edges(r);
+    let planar = r.faces.iter().all(|f| matches!(f.surface, brep::Surface::Plane { .. }));
     let size = body.size().max(1e-9);
-    let sheet = if planar { None } else { Some(crate::surfaces::face_sheet(body, face)?) };
-    let chains = cut_lines(body, face, f, planar, distance, tolerance)?;
-    keeps_inside(r, size, keep, distance, sheet.as_ref().map(Body::record), &seams)?;
-    let cut_along = |chains: &[Vec<Curve>]| -> Result<Body> {
-        let chains: Vec<(usize, Vec<Curve>)> = chains.iter().map(|c| (face, c.clone())).collect();
-        let cut = crate::surface_trim::trim_faces_by_curves(NAME, body, &chains, keep, refusal)?;
-        lies_the_distance_inside(r, size, cut.record(), distance, tolerance, &seams, sheet.as_ref().map(Body::record))?;
+    let chains = cut_lines(body, &inner, distance, tolerance)?;
+    keeps_inside(r, size, keep, distance, (!planar).then_some(body), &inner)?;
+    let cut_along = |chains: &[(usize, Vec<Curve>)]| -> Result<Body> {
+        let cut = crate::surface_trim::trim_faces_by_curves(NAME, body, chains, keep, refusal)?;
+        lies_the_distance_inside(r, body, cut.record(), distance, tolerance, &inner)?;
         Ok(cut)
     };
     let mut made = cut_along(&chains);
@@ -147,7 +151,7 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
             break;
         }
         fit *= CLOSER;
-        match cut_lines(body, face, f, planar, distance, fit).and_then(|chains| cut_along(&chains)) {
+        match cut_lines(body, &inner, distance, fit).and_then(|chains| cut_along(&chains)) {
             // An offset that can't be fitted so closely: the refusal stands.
             Err(e) if !matches!(e, KernelError::Stopped(_)) && !misses(&e, distance) => break,
             again => made = again,
@@ -163,47 +167,73 @@ fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], 
 const CLOSER_FITS: usize = 2;
 const CLOSER: f64 = 1.0 / 16.0;
 
-/// The cut lines of every loop of face `f` (`face` of `body`), the offsets fitted within
-/// `tolerance` ([`loop_chains`]).
-fn cut_lines(body: &Body, face: usize, f: &brep::Face, planar: bool, distance: f64, tolerance: f64) -> Result<Vec<Vec<Curve>>> {
+/// The cut lines of every loop of the sheet `body` (`inner` its edges that are no boundary), the
+/// offsets fitted within `tolerance` ([`loop_chains`]), each with the face it is on.
+fn cut_lines(body: &Body, inner: &[usize], distance: f64, tolerance: f64) -> Result<Vec<(usize, Vec<Curve>)>> {
     const NAME: &str = "inset surface";
-    let mut chains: Vec<Vec<Curve>> = Vec::new();
+    let r = body.record();
+    let mut chains: Vec<(usize, Vec<Curve>)> = Vec::new();
+    let mut ends: Vec<Offset> = Vec::new();
     let mut edges = 0usize;
-    for wire in &f.loops {
-        let brep::Loop::Edges { edges: uses } = wire else { continue };
-        // A seam (an edge the loop runs along both ways) is not a boundary.
-        let uses: Vec<Use> = uses
-            .iter()
-            .filter(|u| uses.iter().filter(|o| o.edge == u.edge).count() == 1)
-            .map(|u| Use { edge: u.edge as usize, forward: u.forward })
-            .collect();
-        edges += uses.len();
-        if edges > MAX_EDGES {
-            return Err(KernelError::Invalid(format!("{NAME}: not supported yet: a face of more than {MAX_EDGES} edges")));
+    for (fi, f) in r.faces.iter().enumerate() {
+        for wire in &f.loops {
+            let brep::Loop::Edges { edges: uses } = wire else { continue };
+            let uses: Vec<Use> =
+                uses.iter().filter(|u| !inner.contains(&(u.edge as usize))).map(|u| Use { edge: u.edge as usize, forward: u.forward }).collect();
+            edges += uses.len();
+            if edges > MAX_EDGES {
+                return Err(KernelError::Invalid(format!("{NAME}: not supported yet: a sheet of more than {MAX_EDGES} edges")));
+            }
+            let flat = matches!(f.surface, brep::Surface::Plane { .. });
+            let (made, offsets) = crate::watch::under_stop(|| -> Result<_> {
+                let offsets = uses.iter().map(|u| offset_of(body, fi, *u, distance, tolerance)).collect::<Result<Vec<_>>>()?;
+                Ok((loop_chains(body, fi, flat, &offsets, distance, tolerance)?, offsets))
+            })?;
+            chains.extend(made.into_iter().map(|c| (fi, c)));
+            ends.extend(offsets);
         }
-        chains.extend(crate::watch::under_stop(|| {
-            let offsets = uses.iter().map(|u| offset_of(body, face, *u, distance, tolerance)).collect::<Result<Vec<_>>>()?;
-            loop_chains(body, face, planar, &offsets, distance, tolerance)
-        })?);
     }
+    outline_smooth_where_faces_meet(&ends)?;
     if chains.is_empty() {
         return Err(KernelError::Invalid(format!("{NAME}: the face has no edges to inset from")));
     }
     Ok(chains)
 }
 
-/// The face's seams: the edges one of its loops runs along both ways.
-fn seams(f: &brep::Face) -> Vec<usize> {
-    let mut out = Vec::new();
-    for wire in &f.loops {
-        let brep::Loop::Edges { edges: uses } = wire else { continue };
-        for u in uses {
-            if uses.iter().filter(|o| o.edge == u.edge).count() > 1 && !out.contains(&(u.edge as usize)) {
-                out.push(u.edge as usize);
+/// The sheet's edges that are no boundary: those its faces' loops use more than once (an edge
+/// two faces share, or a seam one loop runs along both ways).
+fn inner_edges(r: &brep::Brep) -> Vec<usize> {
+    let mut count = vec![0usize; r.edges.len()];
+    for f in &r.faces {
+        for wire in &f.loops {
+            let brep::Loop::Edges { edges: uses } = wire else { continue };
+            for u in uses {
+                if let Some(c) = count.get_mut(u.edge as usize) {
+                    *c += 1;
+                }
             }
         }
     }
-    out
+    count.iter().enumerate().filter(|(_, c)| **c > 1).map(|(i, _)| i).collect()
+}
+
+/// Where the outline passes from one face to the next (a boundary edge ends on an edge two
+/// faces share and the next boundary edge starts there, on the other face), the two offsets
+/// meet end to end only if the outline runs straight on: no spoke or corner arc joins offsets
+/// on two faces. Refused, as not supported yet, where it turns.
+fn outline_smooth_where_faces_meet(uses: &[Offset]) -> Result<()> {
+    for a in uses {
+        let Some(b) = uses.iter().find(|b| b.vertices[0] == a.vertices[1] && !std::ptr::eq(*b, a)) else { continue };
+        if a.face == b.face {
+            continue;
+        }
+        if !solidcore_ops::curve::runs_straight_on(arr(a.tangents[1]), arr(b.tangents[0]), SMOOTH) {
+            return Err(KernelError::Invalid(
+                "inset surface: not supported yet: the sheet's outline turns a corner where two of its faces meet".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The cut lines of one loop of the face, whose edge uses' offsets are `offsets` (in the loop's
@@ -350,7 +380,7 @@ fn offset_of(body: &Body, face: usize, u: Use, distance: f64, tolerance: f64) ->
     };
     let (start, end) = (spoke(first), spoke(last));
     let feet = [spoke_foot(body, face, u.edge, start, distance)?, spoke_foot(body, face, u.edge, end, distance)?];
-    Ok(Offset { start, end, feet, pieces: made.curves, tangents, forward: u.forward, vertices, of: u })
+    Ok(Offset { start, end, feet, pieces: made.curves, tangents, forward: u.forward, vertices, face, of: u })
 }
 
 /// How near the next edge, of the distance, an offset ends to be joined to that edge rather than to
@@ -364,14 +394,14 @@ fn spoke_foot(body: &Body, face: usize, edge: usize, spoke: Option<(Vec3, Vec3)>
     let Some((corner, end)) = spoke else { return Ok(None) };
     let r = body.record();
     let Some(f) = r.faces.get(face) else { return Ok(Some(corner)) };
-    let seams = seams(f);
+    let inner = inner_edges(r);
     let size = body.size().max(1e-9);
     // The offset is cut within a millionth of the size of the boundary ([`crate::offset_curve`]).
     let on = 2.0 * (size * 1e-6 + 1e-7);
     // On a plane the corner, whatever edge is near.
     let beside = if matches!(f.surface, brep::Surface::Plane { .. }) { on } else { BESIDE * distance };
     let mut best = (beside, corner);
-    for (_, e) in r.edges.iter().enumerate().filter(|(i, _)| *i != edge && !seams.contains(i)) {
+    for (_, e) in r.edges.iter().enumerate().filter(|(i, _)| *i != edge && !inner.contains(i)) {
         let near = nearest_on_edge(e, end, size)?;
         if near.0 < best.0 {
             best = near;
@@ -462,42 +492,24 @@ const SPANS: usize = 8;
 /// the sheet.
 const STRAY: [f64; 2] = [3.0, 1e-5];
 
-/// Refused unless the boundary of `cut` (what the inset kept of the sheet `r`, `size` across) lies
-/// `distance` from the nearest of `r`'s edges (`seams`, no boundary, left out) all along, within a
+/// Refused unless the boundary of `cut` (what the inset kept of `sheet`, its record `r`) lies
+/// `distance` from the nearest of `r`'s edges (`seams`, edges inside the sheet, no boundary, left out) all along, within a
 /// few times `fit`: no nearer to any (a cut line was missed) and no further from all of them (the
 /// cut went where no line belongs). Measured at points along each edge of the cut from every edge
 /// of `r`, and from the corners of `r` to every edge of the cut, which between straight edges finds
 /// the least distance there is.
 ///
-/// In space, where the distance is never longer than along the face: too far there is too far. Too
-/// near there is so on a plane, within half the distance on any face (nearer only on one folded
-/// tighter than any inset reaches), and otherwise on the curved one-face `sheet` where a geodesic
-/// and the gap it leaves to the edge are together so short ([`along_face`]), or none can be
-/// measured. An edge that can't be measured fails the check
-/// ([`nearest_on_edge`]).
-pub(crate) fn lies_the_distance_inside(
-    r: &brep::Brep,
-    size: f64,
-    cut: &brep::Brep,
-    distance: f64,
-    fit: f64,
-    seams: &[usize],
-    sheet: Option<&brep::Brep>,
-) -> Result<()> {
+/// In space, where the distance is never longer than along the sheet: too far there is too far. Too
+/// near there is measured along it ([`along_sheet`]): a sheet that bends back comes near itself in
+/// space without being so. An edge that can't be measured fails the check ([`nearest_on_edge`]).
+pub(crate) fn lies_the_distance_inside(r: &brep::Brep, sheet: &Body, cut: &brep::Brep, distance: f64, fit: f64, seams: &[usize]) -> Result<()> {
+    let size = sheet.size().max(1e-9);
     let stray = STRAY[0] * fit + STRAY[1] * size;
     let least = (distance - stray).max(0.5 * distance);
     let too_near = |e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Vec3)| -> Result<bool> {
-        if apart >= least {
-            return Ok(false);
-        }
-        let Some(sheet) = sheet.filter(|_| apart >= 0.5 * distance) else { return Ok(true) };
-        match along_face(sheet, e, p, nearest, distance, size) {
-            Ok((along, off)) => Ok(along + off < least),
-            Err(e @ KernelError::Stopped(_)) => Err(e),
-            Err(_) => Ok(true),
-        }
+        Ok(apart < least && along_sheet(sheet, e, p, (apart, nearest), distance, size)?.is_none_or(|along| along < least))
     };
-    let own_seams: Vec<usize> = cut.faces.iter().flat_map(self::seams).collect();
+    let own_seams = inner_edges(cut);
     let outline: Vec<&brep::Edge> = r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)).map(|(_, e)| e).collect();
     let corners: Vec<Vec3> = outline.iter().flat_map(|e| &e.vertices).filter_map(|&v| r.vertices.get(v as usize)).map(|v| v.point.into()).collect();
     for (_, e) in cut.edges.iter().enumerate().filter(|(i, _)| !own_seams.contains(i)) {
@@ -531,29 +543,33 @@ pub(crate) fn lies_the_distance_inside(
 /// The refusal of a cut whose boundary is not the distance from the face's edges.
 fn misplaced(distance: f64) -> String {
     format!(
-        "inset surface: not supported yet: this face at {distance} mm, the cut does not come out that far from its edges everywhere; try another distance"
+        "inset surface: not supported yet: this surface at {distance} mm, the cut does not come out that far from its edges everywhere; try another distance"
     )
 }
 
 /// Refused when a point to keep lies within `distance` of one of the edges of the sheet `r`,
-/// `size` across (`seams` left out): it is in the band the inset trims away, and where the face
+/// `size` across (`seams`, edges inside the sheet, left out): it is in the band the inset trims away, and where the face
 /// is narrower than twice the distance the offsets of facing edges cross and bound a piece of
 /// that band too, which the cut would keep. Measured in space, where on a plane the distance is
-/// the one along the face. On a curved face (`curved`, the face as a sheet of its own) the
-/// distance along it is never shorter, so a point at least `distance` away in space is clear; one
-/// up to a thousandth nearer (as far as the two differ where the surface turns about 0.15 rad
-/// along it) is measured along the face ([`along_face`]), and a nearer one is refused. An edge
-/// that can't be measured fails the check ([`nearest_on_edge`]).
-pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f64, curved: Option<&brep::Brep>, seams: &[usize]) -> Result<()> {
+/// the one along the face. On a sheet that is not all flat (`curved`, the sheet) the distance along
+/// it is never shorter, so a point at least `distance` away in space is clear; one up to a
+/// thousandth nearer (as far as the two differ where the surface turns about 0.15 rad along it) is
+/// measured along the face they are both on ([`along_face`]), and a nearer one is refused, as is
+/// one on another face than the edge. An edge that can't be measured fails the check
+/// ([`nearest_on_edge`]).
+pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f64, curved: Option<&Body>, seams: &[usize]) -> Result<()> {
     let least = distance * (1.0 - 1e-9);
     for k in keep {
-        for (_, e) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
+        for (i, e) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
             let (apart, nearest) = nearest_on_edge(e, *k, size)?;
             if apart >= least {
                 continue;
             }
             let clear = match curved {
-                Some(sheet) if apart >= distance * (1.0 - 1e-3) => along_face(sheet, e, *k, nearest, distance, size)?.0 >= least,
+                Some(sheet) if apart >= distance * (1.0 - 1e-3) => match shared_face(sheet, i, *k, size)? {
+                    Some(face) => along_face(crate::surfaces::face_sheet(sheet, face)?.record(), e, *k, nearest, distance, size)?.0 >= least,
+                    None => false,
+                },
                 _ => false,
             };
             if !clear {
@@ -562,6 +578,110 @@ pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f
         }
     }
     Ok(())
+}
+
+/// The face of `sheet`, `size` across, that `p` lies on and edge `edge` bounds.
+fn shared_face(sheet: &Body, edge: usize, p: Vec3, size: f64) -> Result<Option<usize>> {
+    let faces = &sheet.record().faces;
+    let bounds = |f: usize| {
+        faces
+            .get(f)
+            .is_some_and(|f| f.loops.iter().any(|l| matches!(l, brep::Loop::Edges { edges } if edges.iter().any(|u| u.edge as usize == edge))))
+    };
+    Ok(sheet.faces_within(p, size * 1e-6)?.into_iter().map(|(f, _)| f).find(|f| bounds(*f)))
+}
+
+/// How far the edge `e` lies from `p` along `sheet`, `size` across, `nearest` its point nearest `p`
+/// in space and how far that is. On a face they are both on, the straight distance on a plane; on a
+/// curved face the geodesic's and the gap it leaves to the edge ([`along_face`]), except that within
+/// half of `distance` in space it is the straight one (nearer only on a face folded tighter than any
+/// inset reaches). On two faces that share an edge, the shortest way across that ([`across`]). None where it can't be measured, and where they lie on faces further
+/// apart, which is not measured.
+fn along_sheet(sheet: &Body, e: &brep::Edge, p: Vec3, (apart, nearest): (f64, Vec3), distance: f64, size: f64) -> Result<Option<f64>> {
+    let faces = &sheet.record().faces;
+    let of = |p: Vec3| -> Result<Vec<usize>> { Ok(sheet.faces_within(p, size * 1e-5 + 1e-6)?.into_iter().map(|(f, _)| f).collect()) };
+    let (from, to) = (of(p)?, of(nearest)?);
+    let flat = |f: usize| faces.get(f).is_some_and(|f| matches!(f.surface, brep::Surface::Plane { .. }));
+    let unless_stopped = |made: Result<f64>| match made {
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        made => Ok(made.ok()),
+    };
+    if let Some(&f) = from.iter().find(|f| to.contains(f)) {
+        if flat(f) || apart < 0.5 * distance {
+            return Ok(Some(apart));
+        }
+        let along = crate::surfaces::face_sheet(sheet, f)
+            .and_then(|own| along_face(own.record(), e, p, nearest, distance, size))
+            .map(|(along, gap)| along + gap);
+        return unless_stopped(along);
+    }
+    let mut best: Option<f64> = None;
+    for (&a, &b) in from.iter().flat_map(|a| to.iter().map(move |b| (a, b))) {
+        for shared in shared_edges(faces, a, b) {
+            let Some(shared) = sheet.record().edges.get(shared) else { continue };
+            let Some(way) = unless_stopped(across(sheet, shared, [(a, p), (b, nearest)], distance, size))? else { return Ok(None) };
+            best = Some(best.map_or(way, |b| b.min(way)));
+        }
+    }
+    Ok(best)
+}
+
+/// The edges faces `a` and `b` both use.
+fn shared_edges(faces: &[brep::Face], a: usize, b: usize) -> Vec<usize> {
+    let used = |f: usize| -> Vec<usize> {
+        let loops = faces.get(f).map(|f| f.loops.as_slice()).unwrap_or_default();
+        let uses = loops.iter().filter_map(|l| if let brep::Loop::Edges { edges } = l { Some(edges) } else { None });
+        uses.flatten().map(|u| u.edge as usize).collect()
+    };
+    let other = used(b);
+    used(a).into_iter().filter(|e| other.contains(e)).collect()
+}
+
+/// The length of the shortest way found from one of two points to the other, each on its face,
+/// across the edge `shared` between the faces: to the point of the edge the straight distances add
+/// up to least at, then along each face to it, with the gap a geodesic leaves to that point.
+fn across(sheet: &Body, shared: &brep::Edge, points: [(usize, Vec3); 2], distance: f64, size: f64) -> Result<f64> {
+    const SPLITS: usize = 32;
+    let unmeasured = |e| crate::body::ops_failure(UNMEASURED, e);
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(shared.parameters()).map_err(|e| KernelError::Failed(format!("{UNMEASURED}: {e}")))?;
+    let [mut lo, mut hi] = shared.interval;
+    let [(_, p), (_, q)] = points;
+    let mut at = (f64::INFINITY, p);
+    // The least of the sums over even splits of the range, then over the two splits about it.
+    for _ in 0..6 {
+        let step = (hi - lo) / SPLITS as f64;
+        let mut best = (f64::INFINITY, lo);
+        for k in 0..=SPLITS {
+            let t = lo + step * k as f64;
+            let Some(s) = curve.point(t) else { continue };
+            let sum = p.dist(s) + s.dist(q);
+            if sum < best.0 {
+                best = (sum, t);
+            }
+            if sum < at.0 {
+                at = (sum, s);
+            }
+        }
+        (lo, hi) = ((best.1 - step).max(lo), (best.1 + step).min(hi));
+    }
+    let through = at.1;
+    let mut way = 0.0;
+    for (face, from) in points {
+        let straight = from.dist(through);
+        if straight <= size * 1e-9 || sheet.record().faces.get(face).is_some_and(|f| matches!(f.surface, brep::Surface::Plane { .. })) {
+            way += straight;
+            continue;
+        }
+        let own = crate::surfaces::face_sheet(sheet, face)?;
+        way += crate::watch::under_stop(|| -> Result<f64> {
+            let line = solidcore_ops::curve::geodesic_toward(own.record(), from.into(), through.into(), 1.01 * distance.max(straight), size * 1e-7)
+                .map_err(unmeasured)?;
+            let passes = solidcore_ops::curve::closest_point(&line.curve, through.into(), size * 1e-9).map_err(unmeasured)?;
+            let passes = passes.ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))?;
+            Ok(passes.parameter + Vec3::from(passes.point).dist(through))
+        })?;
+    }
+    Ok(way)
 }
 
 /// How many times [`along_face`] aims again.

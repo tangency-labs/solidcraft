@@ -87,6 +87,20 @@
 //!   feature is then judged against the concave rounds in those roles (`Feature::fills`) and
 //!   against the others as before. A boss that ends within the round is cut by its top too, so
 //!   every face of it is a wall.
+//! - **A tube in a concave round.** A boss whose bore goes on through the floor is kept whether
+//!   the caller asks or not, for it is no island a caller can watch (`unwatched`). Its outside
+//!   cuts the round; where the round stands over its top, its bore goes on up from its mouth
+//!   there as a hole's does (`tube_faces`). The holes right through beside it are kept with it.
+//!   A boss of more faces than a caller watches is kept the same way: left to the caller, it
+//!   would be lost without a message. A chamfer is left to its caller unless it asks: refused
+//!   here over a tube, it is cut as the half-space it takes, with every feature in its width. A
+//!   round that would take out a tube, or another boss or hole beside one, is refused
+//!   (`Standing`).
+//! - **A blind hole in a boss under a concave round (solidcraft#38840).** Where the caller asks for
+//!   every feature, a hole in a boss's top goes on up through a round that covers it, as a tube's
+//!   bore does, whether it ends in the boss or in the body below. A hole that ends in the boss has
+//!   solid ground under it, so the piece of the round over it is told by the hole's own mouth
+//!   (`over_loop`).
 //! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
@@ -101,6 +115,7 @@ use super::{invalid, FilletObject, FilletSession};
 use crate::blend::chamfer_side;
 use crate::blend::fillet_cliff_overflow::{distance_to_surface, edge_curve, plane_of, Refusal};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomType, FilletSurfaceStorage};
+use crate::blend::fillet_solver::p1::{FilletSurfaceGenerator, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
@@ -200,6 +215,7 @@ fn edge_along(k: &Kernel, b: &Brep, e: EdgeId, curves: &[Curve], tol: f64) -> Re
         let mut on = true;
         for i in 0..=4u32 {
             let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+            k.work_counters.add_keep_feature_edge_drop();
             let dropped = c.drop_point(
                 k,
                 &c.natural_interval(),
@@ -401,6 +417,9 @@ fn lean(k: &Kernel, b: &Brep, f: FaceId, up: Vec3) -> Result<f64> {
 struct Feature {
     /// The face the footprint is an inner loop of.
     support: FaceId,
+    /// The face whose rounds can reach it: `support`, or for the mouth of a tube's bore the face
+    /// the tube stands on.
+    ground: FaceId,
     /// Copies of the footprint's edges.
     rim_curves: Vec<Curve>,
     /// Its walls are continued from its footprint to the round: a boss's down to a round that
@@ -428,14 +447,17 @@ struct Feature {
     /// continued along their own lean.
     upright_by_angle: bool,
     /// A hole a concave round fills over: a point of the plane it opens in, and that plane's
-    /// normal out of the body.
+    /// normal out of the body. For a tube and its bore's mouth, the plane the tube stands on.
     opens: Option<(Point3, Vec3)>,
+    /// The mouth of a hole in a boss's top, which goes on up through a round over the boss.
+    mouth: bool,
 }
 
 impl Feature {
     /// Not the fork's: whether the piece `piece` of a concave round's sheet lies where this
-    /// feature stands: inside the pin (in `target`'s material), or straight over the hole (in its
-    /// void just below the face it opens in). Read at a point inside the piece.
+    /// feature stands: inside the pin (in `target`'s material), or straight over the hole or the
+    /// tube's bore (in its void just below the face it opens in, or the tube stands on). Read at a
+    /// point inside the piece.
     fn covers(&self, k: &Kernel, target: &Brep, sheet: &mut Brep, piece: FaceId) -> Result<bool> {
         let edges = face::p4::edges(sheet, piece, None, false, None)?;
         let mut cut = false;
@@ -448,13 +470,56 @@ impl Feature {
         if !cut {
             return Ok(false);
         }
-        let mut p = face_internal_point(k, sheet, piece)?;
-        if let Some((at, up)) = self.opens {
-            p += up * ((at - p).dot(up) - UNDER_MOUTH * target.tolerance());
+        let p = face_internal_point(k, sheet, piece)?;
+        let in_material = |p: Point3| -> Result<Option<bool>> {
+            let read = crate::blend::band_islands::in_material(k, target, &[p])?;
+            Ok(read.first().copied().flatten())
+        };
+        if !self.continued && in_material(p)? == Some(true) {
+            return Ok(true);
         }
-        let inside = crate::blend::band_islands::in_material(k, target, &[p])?;
-        Ok(inside.first() == Some(&Some(self.opens.is_none())))
+        let Some((at, up)) = self.opens else {
+            return Ok(false);
+        };
+        let under = p + up * ((at - p).dot(up) - UNDER_MOUTH * target.tolerance());
+        if in_material(under)? == Some(false) {
+            return Ok(true);
+        }
+        // a hole that ends inside the boss it opens in: the ground under it is solid
+        Ok(self.mouth && over_loop(k, &self.rim_curves, up, p)?)
     }
+}
+
+/// Not the fork's: points read along each curve of a hole's mouth in [`over_loop`].
+const MOUTH_SAMPLES: u32 = 32;
+
+/// Not the fork's: whether `p` lies straight over or under the inside of the closed loop `rim`
+/// makes, seen along `up` (even-odd over the loop's curves read as polylines).
+fn over_loop(k: &Kernel, rim: &[Curve], up: Vec3, p: Point3) -> Result<bool> {
+    let across = if up.x.abs() < 0.5 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let u = up.cross(across);
+    let v = up.cross(u);
+    let mut inside = false;
+    for curve in rim {
+        let span = curve.natural_interval();
+        let mut last: Option<(f64, f64)> = None;
+        for i in 0..=MOUTH_SAMPLES {
+            let share = f64::from(i) / f64::from(MOUTH_SAMPLES);
+            let d = curve.evaluate_point(k, span.evaluate(share))? - p;
+            let (x, y) = (d.dot(u), d.dot(v));
+            if let Some((x0, y0)) = last {
+                if (y0 > 0.0) != (y > 0.0) && x0 - y0 * (x - x0) / (y - y0) > 0.0 {
+                    inside = !inside;
+                }
+            }
+            last = Some((x, y));
+        }
+    }
+    Ok(inside)
 }
 
 /// Not the fork's: how far under the face a hole opens in [`Feature::covers`] looks for its void,
@@ -799,6 +864,175 @@ fn feature_faces(b: &Brep, support: FaceId, walls: &[FaceId]) -> Result<Vec<Face
     Ok(found)
 }
 
+/// Not the fork's: a loop of a face judged as a feature's footprint.
+#[derive(Clone)]
+struct Site {
+    /// The face the loop is an inner loop of.
+    support: FaceId,
+    /// The face whose rounds can reach the feature ([`Feature::ground`]).
+    ground: FaceId,
+    /// The loop's edges.
+    rim: Vec<EdgeId>,
+    /// Judged against the rounds that add material ([`Feature::fills`]).
+    fills: bool,
+    /// For the mouth of a tube's bore, a point of the plane the tube stands on and its normal.
+    stands_on: Option<(Point3, Vec3)>,
+}
+
+/// Not the fork's: a boss or a hole in the width of a concave round that keeps a tube, which the
+/// round must not take out: the tube itself, whose outside can touch the round's edge without
+/// cutting it while its bore is cut, and what stands beside it and is not kept with it.
+struct Standing {
+    /// A boss, else a hole.
+    boss: bool,
+    /// Its faces (a boss's outside, not its bore's), and the pieces the round's edges cut them in.
+    faces: BTreeSet<FaceId>,
+    /// Those of a boss's faces that a hole which is not kept opens in ([`holed`]).
+    holed: BTreeSet<FaceId>,
+}
+
+/// Not the fork's: which of `faces`, a boss's, have an inner loop that is no smaller boss's foot
+/// (not every edge of it is concave): a hole opens there. A round over the whole boss would fill it.
+fn holed(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<BTreeSet<FaceId>> {
+    let mut found = BTreeSet::new();
+    for &f in faces {
+        for l in face::p2::loops(b, f, false, None)? {
+            if loopuse::is_outer_loop(b, l)? {
+                continue;
+            }
+            let edges: Vec<EdgeId> = loopuse::loop_edges(b, l)?.into_iter().flatten().collect();
+            for e in edges {
+                if !is_concave_edge(k, b, e)? {
+                    found.insert(f);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Not the fork's: about how many points of the faces a round takes [`points_on`] reads, and the
+/// most and the fewest along one edge.
+const STANDING_POINTS: usize = 256;
+const MOST_ALONG: usize = 16;
+const FEWEST_ALONG: usize = 2;
+
+/// Not the fork's: points of `faces`: along each edge between two of them, or the two sides of one
+/// (its ends left out), and one inside each face where it can be read. An edge they share with
+/// another face is left out: the round may end there.
+fn points_on(k: &Kernel, b: &mut Brep, faces: &BTreeSet<FaceId>) -> Result<Vec<Point3>> {
+    let mut edges = BTreeSet::new();
+    let mut points = Vec::new();
+    for &f in faces {
+        for e in face::p4::edges(b, f, None, false, None)? {
+            if edge::faces(b, e, None)?.iter().all(|g| faces.contains(g)) {
+                edges.insert(e);
+            }
+        }
+        match face_internal_point(k, b, f) {
+            Ok(p) => points.push(p),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let each = STANDING_POINTS
+        .checked_div(edges.len())
+        .unwrap_or(0)
+        .clamp(FEWEST_ALONG, MOST_ALONG);
+    for e in edges {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let span = edge::interval(b, e)?;
+        for i in 0..each {
+            #[allow(clippy::cast_precision_loss)] // at most MOST_ALONG
+            let share = (i as f64 + 0.5) / each as f64;
+            points.push(curve.evaluate_point(k, span.evaluate(share))?);
+        }
+    }
+    Ok(points)
+}
+
+/// Not the fork's: the faces across `rim` from `support`, each once.
+fn faces_across(b: &Brep, support: FaceId, rim: &[EdgeId]) -> Result<Vec<FaceId>> {
+    let mut across = Vec::new();
+    for &e in rim {
+        for f in edge::faces(b, e, None)? {
+            if f != support && !across.contains(&f) {
+                across.push(f);
+            }
+        }
+    }
+    Ok(across)
+}
+
+/// Not the fork's: whether the feature on `support` with the footprint `rim` is no island
+/// ([`crate::blend::band_islands::island`]) that a round's caller watches, so that only this
+/// step can keep it. That says nothing of how the feature is joined to the body, for it is so in
+/// two cases:
+///
+/// - it runs on into the rest of the body (a tube, whose bore goes on through the floor; a
+///   pillar up to a ceiling; a hole right through). The faces the rails enclose then have no end
+///   at the feature: from the band over the tube's wall, its top, and down its bore they come out
+///   past the rails, and the merge refuses the trim;
+/// - it has more faces than the caller's search takes. The caller, which looks with the same
+///   search, doesn't see such a boss, and a round that drops it would pass.
+fn unwatched(
+    b: &Brep,
+    support: FaceId,
+    rim: &[EdgeId],
+    rolled_on: &BTreeSet<FaceId>,
+) -> Result<bool> {
+    let Some(&start) = faces_across(b, support, rim)?.first() else {
+        return Ok(false);
+    };
+    Ok(crate::blend::band_islands::island(b, support, start, rolled_on)?.is_none())
+}
+
+/// Not the fork's: a tube's faces that can cut a round over its foot, and the mouths of the holes
+/// in them: from `walls` (at its foot on `support`) over its shoulders and its top, stopping at
+/// each hole (an inner loop whose edges are all sharp and convex), given as the face it opens in
+/// and its edges. `walls` alone where the feature has more than [`MOST_FEATURE_FACES`] besides them, or
+/// runs on into a face of `rolled_on` otherwise than through a hole (a pillar up to a ceiling).
+#[allow(clippy::type_complexity)] // faces, and each mouth as a face and its edges
+fn tube_faces(
+    k: &Kernel,
+    b: &mut Brep,
+    support: FaceId,
+    walls: &[FaceId],
+    rolled_on: &BTreeSet<FaceId>,
+) -> Result<(Vec<FaceId>, Vec<(FaceId, Vec<EdgeId>)>)> {
+    let mut found = walls.to_vec();
+    let mut mouths = Vec::new();
+    let mut next = 0;
+    while let Some(&f) = found.get(next) {
+        next += 1;
+        for l in face::p2::loops(b, f, false, None)? {
+            let edges: Vec<EdgeId> = loopuse::loop_edges(b, l)?.into_iter().flatten().collect();
+            if !loopuse::is_outer_loop(b, l)? && !edges.is_empty() {
+                let mut hole = !smooth_rim(k, b, &edges)?;
+                for &e in &edges {
+                    hole = hole && !is_concave_edge(k, b, e)?;
+                }
+                if hole {
+                    mouths.push((f, edges));
+                    continue;
+                }
+            }
+            for other in faces_across(b, f, &edges)? {
+                if other == support || found.contains(&other) {
+                    continue;
+                }
+                if rolled_on.contains(&other) || found.len() >= walls.len() + MOST_FEATURE_FACES {
+                    return Ok((walls.to_vec(), Vec::new()));
+                }
+                found.push(other);
+            }
+        }
+    }
+    Ok((found, mouths))
+}
+
 /// Whether `sheet_face` can reach a feature on `support`: its round rolls on `support`, or it is
 /// in no solver's round ([`round_supports`]). A feature stands in a round's band only on a face
 /// that round rolls on; a boss's walls continued down through the body meet the rounds of other
@@ -994,10 +1228,18 @@ const NOT_UPRIGHT: &str = "Fillet Error: a boss inside a round's band, kept, who
 const ON_CURVED_FACE: &str = "Fillet Error: a boss inside a round's band, kept, standing on a curved face (its walls continued down a curved face are not built yet)";
 const NO_ROUND: &str = "Fillet Error: a kept boss's wall continued down meets no round";
 const NOT_CLOSED: &str = "Fillet Error: a round kept round a feature does not close on the body (its rails and creases enclose no part of it)";
+const FEATURE_LOST: &str =
+    "Fillet Error: a round kept round a tube would take out the tube, or a boss or hole beside it";
 const NOT_SEWN: &str =
     "Fillet Error: a round kept round a feature does not sew into the body along its rails and creases";
 
 impl FilletSession<'_> {
+    /// Not the fork's: the refusal of a round that would take out a tube or what is beside it.
+    fn feature_lost(&mut self) -> SolidError {
+        self.note_keep_refusal(FilletErrorType::BadMerge, FEATURE_LOST);
+        not_built(KeepStop::FeatureLost)
+    }
+
     /// The refusal of a kept boss whose walls lean over the band.
     fn not_upright(&mut self) -> SolidError {
         self.note_keep_refusal(FilletErrorType::NotExact, NOT_UPRIGHT);
@@ -1065,6 +1307,8 @@ impl FilletSession<'_> {
                 .key
             });
         let mut rounds: Vec<(Vec<FaceId>, Vec<FaceId>)> = Vec::new();
+        // not the fork's: whether each solver makes a chamfer
+        let mut chamfers: Vec<bool> = Vec::new();
         for &solver in &solvers {
             let FilletObject::Solver(id) = solver else {
                 return Err(invalid("object is not a solver"));
@@ -1101,13 +1345,29 @@ impl FilletSession<'_> {
                 }
             }
             rounds.push((own, rolls_on));
+            chamfers.push(
+                base.fsg
+                    .as_ref()
+                    .map(FilletSurfaceGenerator::fillet_surface_generator_type)
+                    == Some(FilletSurfaceGeneratorType::Linear),
+            );
         }
-        // not the fork's: whether each round adds material (its edge is concave)
+        // not the fork's: whether each round adds material (its edge is concave). A chamfer is
+        // not asked unless its caller wants every feature kept: over a tube its caller cuts the
+        // half-space it takes, which keeps the bosses and holes beside the tube too
         let mut concave = vec![false; blended_edges.len()];
-        if self.executive.options.keep_in_fills {
-            for (adds, &e) in concave.iter_mut().zip(&blended_edges) {
-                *adds = is_concave_edge(k, self.objects.target, e)?;
+        for ((adds, &e), &chamfer) in concave.iter_mut().zip(&blended_edges).zip(&chamfers) {
+            if chamfer && !self.executive.options.keep_in_fills {
+                continue;
             }
+            *adds = match is_concave_edge(k, self.objects.target, e) {
+                Ok(is) => is,
+                // read for tubes alone, an edge that cannot be told leaves the round as it was
+                Err(e) if self.executive.options.keep_in_fills || e.is_unported_or_cancelled() => {
+                    return Err(e);
+                }
+                Err(_) => false,
+            };
         }
         let on_tol = 10.0 * tol;
         // A crease off a planar wall is exact; any other is fitted, within a tenth of the
@@ -1193,19 +1453,20 @@ impl FilletSession<'_> {
         let sheet_faces = crate::topology::brep::p1::faces(sheet, None)?;
 
         // 1: the features, each footprint an inner loop of a support face, and their walls
-        let mut features: Vec<Feature> = Vec::new();
+        let keep_all = self.executive.options.keep_in_fills;
+        let rolled_on: BTreeSet<FaceId> = supports.iter().copied().collect();
+        let mut sites: Vec<Site> = Vec::new();
+        // not the fork's: the footprints standing in a concave round, and whether one is a tube's
+        // (or another boss's that the caller doesn't watch)
+        let mut filled: Vec<Site> = Vec::new();
+        let mut any_tube = false;
         for &support in supports {
             // not the fork's: each judged against the rounds that take material off and, where a
             // concave one rolls on the face, against those that add it (`Feature::fills`)
             let in_fill = sheet_faces
                 .iter()
                 .any(|f| filling.contains(f) && reaches(reach, *f, support));
-            let loops = face::p2::loops(self.objects.target, support, false, None)?;
-            let judged = loops.into_iter().flat_map(|l| {
-                let kinds: &[bool] = if in_fill { &[false, true] } else { &[false] };
-                kinds.iter().map(move |&fills| (l, fills))
-            });
-            for (l, fills) in judged {
+            for l in face::p2::loops(self.objects.target, support, false, None)? {
                 if loopuse::is_outer_loop(self.objects.target, l)? {
                     continue;
                 }
@@ -1216,133 +1477,273 @@ impl FilletSession<'_> {
                 if rim.is_empty() || rim.iter().any(|e| blended_edges.contains(e)) {
                     continue;
                 }
-                let mut concave = 0usize;
-                let mut walls: Vec<FaceId> = Vec::new();
-                let mut manifold = true;
-                for &e in &rim {
-                    if is_concave_edge(k, self.objects.target, e)? {
-                        concave += 1;
+                let site = Site {
+                    support,
+                    ground: support,
+                    rim,
+                    fills: false,
+                    stands_on: None,
+                };
+                if in_fill {
+                    // asked for or not, a tube is kept: the merge has no other end for it, and the
+                    // caller doesn't watch it (`unwatched`). A hole right through is kept with
+                    // it: alone, the caller fills it, rounds, and cuts it again
+                    if !keep_all && !any_tube {
+                        let mut boss = true;
+                        for &e in &site.rim {
+                            boss = boss && is_concave_edge(k, self.objects.target, e)?;
+                        }
+                        any_tube =
+                            boss && unwatched(self.objects.target, support, &site.rim, &rolled_on)?;
                     }
-                    let faces: Vec<FaceId> = edge::faces(self.objects.target, e, None)?;
-                    let [a, b] = faces[..] else {
-                        manifold = false;
-                        break;
-                    };
-                    let wall = if a == support { b } else { a };
-                    if !walls.contains(&wall) {
-                        walls.push(wall);
-                    }
-                }
-                // a footprint whose rim is all of one kind: a boss's, or a cut's
-                if !manifold || (concave != 0 && concave != rim.len()) {
-                    continue;
-                }
-                let boss = concave != 0;
-                let continued = boss != fills;
-                if fills {
-                    if smooth_rim(k, self.objects.target, &rim)? {
-                        continue;
-                    }
-                    if boss {
-                        walls = feature_faces(self.objects.target, support, &walls)?;
-                    }
-                }
-                let mut rim_curves = Vec::with_capacity(rim.len());
-                for &e in &rim {
-                    rim_curves.push(edge_curve(k, self.objects.target, e)?);
-                }
-                if !continued {
-                    features.push(Feature {
-                        support,
-                        rim_curves,
-                        continued,
-                        fills,
-                        on_curved_face: false,
-                        walls,
-                        creases: Vec::new(),
-                        tilted_walls: Vec::new(),
-                        upright_by_angle: false,
-                        opens: None,
+                    filled.push(Site {
+                        fills: true,
+                        ..site.clone()
                     });
+                }
+                sites.push(site);
+            }
+        }
+        let mut standing: Vec<Standing> = Vec::new();
+        for site in filled {
+            if keep_all
+                || (any_tube
+                    && unwatched(self.objects.target, site.support, &site.rim, &rolled_on)?)
+            {
+                sites.push(site);
+            } else if any_tube {
+                // a boss or a hole beside a tube, for the caller to watch; not every caller does
+                let mut boss = true;
+                for &e in &site.rim {
+                    boss = boss && is_concave_edge(k, self.objects.target, e)?;
+                }
+                let walls = faces_across(self.objects.target, site.support, &site.rim)?;
+                let faces = feature_faces(self.objects.target, site.support, &walls)?;
+                let holed = if boss {
+                    holed(k, self.objects.target, &faces)?
+                } else {
+                    BTreeSet::new()
+                };
+                standing.push(Standing {
+                    boss,
+                    faces: faces.into_iter().collect(),
+                    holed,
+                });
+            }
+        }
+        let mut features: Vec<Feature> = Vec::new();
+        let mut next_site = 0;
+        while let Some(site) = sites.get(next_site).cloned() {
+            next_site += 1;
+            let Site {
+                support,
+                ground,
+                rim,
+                fills,
+                stands_on,
+            } = site;
+            let mut concave = 0usize;
+            let mut walls: Vec<FaceId> = Vec::new();
+            let mut manifold = true;
+            for &e in &rim {
+                if is_concave_edge(k, self.objects.target, e)? {
+                    concave += 1;
+                }
+                let faces: Vec<FaceId> = edge::faces(self.objects.target, e, None)?;
+                let [a, b] = faces[..] else {
+                    manifold = false;
+                    break;
+                };
+                let wall = if a == support { b } else { a };
+                if !walls.contains(&wall) {
+                    walls.push(wall);
+                }
+            }
+            // a footprint whose rim is all of one kind: a boss's, or a cut's
+            if !manifold || (concave != 0 && concave != rim.len()) {
+                continue;
+            }
+            let boss = concave != 0;
+            let continued = boss != fills;
+            let mut opens = None;
+            if fills {
+                if smooth_rim(k, self.objects.target, &rim)? {
                     continue;
                 }
-                // A boss's walls continued down from its footprint: the footprint swept into
-                // the body, along the planar face's normal, past the whole sheet.
-                let support_surface = face::p2::surface(self.objects.target, support)?
-                    .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
-                let frame = plane_of(k, support_surface)?;
-                let (at, normal) = frame.map_or((Point3::ZERO, Vec3::ZERO), |p| (p.origin, p.z));
-                if frame.is_none() {
-                    // no plane to continue the walls along: judged below, only if the band
-                    // reaches it (its own walls kept to find whether the round crosses them)
-                    features.push(Feature {
-                        support,
-                        rim_curves,
-                        continued,
-                        fills,
-                        on_curved_face: true,
-                        walls: Vec::new(),
-                        creases: Vec::new(),
-                        tilted_walls: walls,
-                        upright_by_angle: false,
-                        opens: None,
-                    });
-                    continue;
-                }
-                let up = rising(k, self.objects.target, &rim, support, normal)?;
-                let mut depth = 0.0;
-                // the way its walls are continued: a boss's down into the body, a cut's up
-                let onward = if fills { up } else { -up };
-                for &corner in &corners {
-                    depth = smos_max(depth, (corner - at).dot(onward));
-                }
-                depth += sheet_size;
-                // upright: every wall's lean moves its continuation, `depth` long, by no more
-                // than the tolerance ([`lean`])
-                let mut most: f64 = 0.0;
-                for &wall in &walls {
-                    most = most.max(lean(k, self.objects.target, wall, normal)?);
-                }
-                // (a hole under a concave round goes straight up from its mouth however its own
-                // walls below lean)
-                let is_upright = fills || leans_within(most, depth, tol);
-                // leaning walls: the footprint is swept all the same, to find whether the band
-                // takes the ground under it; the walls themselves are judged after
-                let leaning = if is_upright { Vec::new() } else { walls };
-                // Each rim curve swept in two halves: every continued wall a patch whose crease
-                // with the round runs from one of its sides to the other (a closed rim swept
-                // whole is a tube, which its crease would go round).
-                let mut profile = Vec::with_capacity(2 * rim_curves.len());
-                for rim_curve in &rim_curves {
-                    let ivl = rim_curve.natural_interval();
-                    let mid = ivl.evaluate(0.5);
-                    for h in 0..2 {
-                        let mut half = rim_curve.copy(k)?;
-                        let mut part = if h == 0 {
-                            crate::geom::extent1d::Extent1d::from_min_max(ivl.min(), mid)
-                        } else {
-                            crate::geom::extent1d::Extent1d::from_min_max(mid, ivl.max())
-                        };
-                        half.trim(k, &mut part, TrimMode::Notify)?;
-                        profile.push(half);
+                if boss && unwatched(self.objects.target, support, &rim, &rolled_on)? {
+                    // a tube, or a boss of many faces: cut by its outside, and where the round
+                    // stands over its top, its bore goes on up from its mouth there as a hole's
+                    // does
+                    let plane = face::p2::surface(self.objects.target, support)?
+                        .map(|s| plane_of(k, s))
+                        .transpose()?
+                        .flatten();
+                    if let Some(p) = plane {
+                        let up = rising(k, self.objects.target, &rim, support, p.z)?;
+                        opens = Some((p.origin, up));
                     }
+                    let (faces, mouths) =
+                        tube_faces(k, self.objects.target, support, &walls, &rolled_on)?;
+                    walls = faces;
+                    standing.push(Standing {
+                        boss,
+                        faces: walls.iter().copied().collect(),
+                        // (its holes go on up through the round)
+                        holed: BTreeSet::new(),
+                    });
+                    for (top, mouth) in mouths {
+                        // (the bore's own wall cuts the round below its mouth)
+                        for f in faces_across(self.objects.target, top, &mouth)? {
+                            if !walls.contains(&f) {
+                                walls.push(f);
+                            }
+                        }
+                        if opens.is_some() {
+                            sites.push(Site {
+                                support: top,
+                                ground,
+                                rim: mouth,
+                                fills: true,
+                                stands_on: opens,
+                            });
+                        }
+                    }
+                } else if boss {
+                    // a hole in its top goes on up through a round that covers it, as a tube's
+                    // bore does (solidcraft#38840)
+                    let plane = face::p2::surface(self.objects.target, support)?
+                        .map(|s| plane_of(k, s))
+                        .transpose()?
+                        .flatten();
+                    if let Some(p) = plane {
+                        let (_, mouths) =
+                            tube_faces(k, self.objects.target, support, &walls, &rolled_on)?;
+                        if !mouths.is_empty() {
+                            let up = rising(k, self.objects.target, &rim, support, p.z)?;
+                            opens = Some((p.origin, up));
+                        }
+                        for (top, mouth) in mouths {
+                            sites.push(Site {
+                                support: top,
+                                ground,
+                                rim: mouth,
+                                fills: true,
+                                stands_on: opens,
+                            });
+                        }
+                    }
+                    walls = feature_faces(self.objects.target, support, &walls)?;
                 }
-                // Not the fork's (#2404): the walls are swept in a body of their own and
-                // copied into the sheet with their own topology (`sweep_walls`).
-                let swept = sweep_walls(k, sheet, profile, onward, depth)?;
+            }
+            let mut rim_curves = Vec::new();
+            for &e in &rim {
+                rim_curves.push(edge_curve(k, self.objects.target, e)?);
+            }
+            if !continued {
                 features.push(Feature {
                     support,
+                    ground,
                     rim_curves,
                     continued,
                     fills,
                     on_curved_face: false,
-                    walls: swept,
+                    walls,
                     creases: Vec::new(),
-                    tilted_walls: leaning,
-                    upright_by_angle: most <= ang_tol,
-                    opens: fills.then_some((at, up)),
+                    tilted_walls: Vec::new(),
+                    upright_by_angle: false,
+                    opens,
+                    mouth: false,
                 });
+                continue;
             }
+            // A boss's walls continued down from its footprint: the footprint swept into
+            // the body, along the planar face's normal, past the whole sheet.
+            let support_surface = face::p2::surface(self.objects.target, support)?
+                .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+            let frame = plane_of(k, support_surface)?;
+            let (at, normal) = frame.map_or((Point3::ZERO, Vec3::ZERO), |p| (p.origin, p.z));
+            if frame.is_none() && stands_on.is_some() {
+                // (a bore's mouth in a curved top: a round over it is refused as not closing)
+                continue;
+            }
+            if frame.is_none() {
+                // no plane to continue the walls along: judged below, only if the band
+                // reaches it (its own walls kept to find whether the round crosses them)
+                features.push(Feature {
+                    support,
+                    ground,
+                    rim_curves,
+                    continued,
+                    fills,
+                    on_curved_face: true,
+                    walls: Vec::new(),
+                    creases: Vec::new(),
+                    tilted_walls: walls,
+                    upright_by_angle: false,
+                    opens: None,
+                    mouth: false,
+                });
+                continue;
+            }
+            let up = rising(k, self.objects.target, &rim, support, normal)?;
+            let mut depth = 0.0;
+            // the way its walls are continued: a boss's down into the body, a cut's up
+            let onward = if fills { up } else { -up };
+            for &corner in &corners {
+                depth = smos_max(depth, (corner - at).dot(onward));
+            }
+            depth += sheet_size;
+            // upright: every wall's lean moves its continuation, `depth` long, by no more
+            // than the tolerance ([`lean`])
+            let mut most: f64 = 0.0;
+            for &wall in &walls {
+                most = most.max(lean(k, self.objects.target, wall, normal)?);
+            }
+            if stands_on.is_some() && !leans_within(most, depth, tol) {
+                // (a bore that leans to its mouth: which way it goes on from there is not told)
+                continue;
+            }
+            // (a hole under a concave round goes straight up from its mouth however its own
+            // walls below lean)
+            let is_upright = fills || leans_within(most, depth, tol);
+            // leaning walls: the footprint is swept all the same, to find whether the band
+            // takes the ground under it; the walls themselves are judged after
+            let leaning = if is_upright { Vec::new() } else { walls };
+            // Each rim curve swept in two halves: every continued wall a patch whose crease
+            // with the round runs from one of its sides to the other (a closed rim swept
+            // whole is a tube, which its crease would go round).
+            let mut profile = Vec::new();
+            for rim_curve in &rim_curves {
+                let ivl = rim_curve.natural_interval();
+                let mid = ivl.evaluate(0.5);
+                for h in 0..2 {
+                    let mut half = rim_curve.copy(k)?;
+                    let mut part = if h == 0 {
+                        crate::geom::extent1d::Extent1d::from_min_max(ivl.min(), mid)
+                    } else {
+                        crate::geom::extent1d::Extent1d::from_min_max(mid, ivl.max())
+                    };
+                    half.trim(k, &mut part, TrimMode::Notify)?;
+                    profile.push(half);
+                }
+            }
+            // Not the fork's (#2404): the walls are swept in a body of their own and
+            // copied into the sheet with their own topology (`sweep_walls`).
+            let swept = sweep_walls(k, sheet, profile, onward, depth)?;
+            features.push(Feature {
+                support,
+                ground,
+                rim_curves,
+                continued,
+                fills,
+                on_curved_face: false,
+                walls: swept,
+                creases: Vec::new(),
+                tilted_walls: leaning,
+                upright_by_angle: most <= ang_tol,
+                opens: fills.then_some(stands_on.unwrap_or((at, up))),
+                mouth: stands_on.is_some(),
+            });
         }
         if features.is_empty() {
             return Ok(false);
@@ -1367,7 +1768,15 @@ impl FilletSession<'_> {
             CurveOnClassifyCache::default(),
             CurveOnClassifyCache::default(),
         );
+        let none = BTreeSet::new();
         for feature in &mut features {
+            // (with only tubes kept in the concave rounds, the others are judged against every
+            // round, as the fork does)
+            let filling = if keep_all || feature.fills {
+                filling
+            } else {
+                &none
+            };
             if feature.on_curved_face {
                 // A boss on a curved face: its walls can't be continued down, so it is refused
                 // where a round reaches it. The boxes first: a sheet face whose box misses the
@@ -1465,7 +1874,7 @@ impl FilletSession<'_> {
                     // along its rail (`rolls_on`); a boss's continued walls are the sheet's
                     if sheet_box.are_disjoint(&wall_box, on_tol)
                         || filling.contains(&sheet_face) != feature.fills
-                        || !reaches(reach, sheet_face, feature.support)
+                        || !reaches(reach, sheet_face, feature.ground)
                         || (!feature.continued && rolls_on(reach, sheet_face, wall))
                     {
                         continue;
@@ -1529,7 +1938,7 @@ impl FilletSession<'_> {
                     for (sheet_box, &sheet_face) in sheet_boxes.iter().zip(&sheet_faces) {
                         if sheet_box.are_disjoint(&wall_box, on_tol)
                             || filling.contains(&sheet_face) != feature.fills
-                            || !reaches(reach, sheet_face, feature.support)
+                            || !reaches(reach, sheet_face, feature.ground)
                             || rolls_on(reach, sheet_face, wall)
                         {
                             continue;
@@ -1655,14 +2064,21 @@ impl FilletSession<'_> {
             }
         }
         let sheet_edges = crate::topology::brep::p1::edges(sheet, None)?;
+        // whether each sheet edge is a lamina edge off the bosses' creases: the sheet does not
+        // change in this loop, so each is decided once, at the first face, in the same order
+        let mut boundary: Vec<Option<bool>> = sheet_edges.iter().map(|_| None).collect();
         let mut stops: BTreeSet<EdgeId> = BTreeSet::new();
         for f in crate::topology::brep::p1::faces(self.objects.target, None)? {
             let mut on: Vec<Curve> = Vec::new();
-            for &e in &sheet_edges {
-                if !eu1::edge_is_lamina(sheet, e)? {
-                    continue;
-                }
-                if edge_along(k, sheet, e, &boss_creases, on_tol)? {
+            for (&e, known) in sheet_edges.iter().zip(boundary.iter_mut()) {
+                let is_boundary = match *known {
+                    Some(is_boundary) => is_boundary,
+                    None => *known.insert(
+                        eu1::edge_is_lamina(sheet, e)?
+                            && !edge_along(k, sheet, e, &boss_creases, on_tol)?,
+                    ),
+                };
+                if !is_boundary {
                     continue;
                 }
                 if !edge_on_surface(k, sheet, e, self.objects.target, f, on_tol)? {
@@ -1673,8 +2089,13 @@ impl FilletSession<'_> {
             if on.is_empty() {
                 continue;
             }
-            let (_, on_edges) = merge_on_face(k, self.objects.target, f, tol, &on, None)?;
+            let (pieces, on_edges) = merge_on_face(k, self.objects.target, f, tol, &on, None)?;
             stops.extend(on_edges);
+            for one in &mut standing {
+                if one.faces.contains(&f) {
+                    one.faces.extend(pieces.iter().copied());
+                }
+            }
         }
         // a kept boss stands on its footprint: the faces the blends take stop there
         for e in crate::topology::brep::p1::edges(self.objects.target, None)? {
@@ -1721,6 +2142,20 @@ impl FilletSession<'_> {
         if gone.is_empty() || gone.len() >= target_faces {
             self.note_keep_refusal(FilletErrorType::BadMerge, NOT_CLOSED);
             return Err(not_built(KeepStop::RoundNotClosed));
+        }
+        // not the fork's: what the round takes of a tube, or of a boss beside it, must end up
+        // inside the round; a hole beside it that the round does not go on up must not go at all,
+        // in the floor or in a boss
+        let mut taken: Vec<Point3> = Vec::new();
+        for one in &standing {
+            let faces: BTreeSet<FaceId> = one.faces.intersection(&gone).copied().collect();
+            if faces.is_empty() {
+                continue;
+            }
+            if !one.boss || !one.holed.is_disjoint(&gone) {
+                return Err(self.feature_lost());
+            }
+            taken.extend(points_on(k, self.objects.target, &faces)?);
         }
         for f in gone {
             delete(k, self.objects.target, f)?;
@@ -1779,6 +2214,13 @@ impl FilletSession<'_> {
         {
             self.note_keep_refusal(FilletErrorType::BadMerge, NOT_SEWN);
             return Err(not_built(KeepStop::RoundNotSewn));
+        }
+        // (a point on the boundary, or that cannot be read, is no loss)
+        if !taken.is_empty()
+            && crate::blend::band_islands::in_material(k, self.objects.target, &taken)?
+                .contains(&Some(false))
+        {
+            return Err(self.feature_lost());
         }
         // each boss's wall and its continuation one face again: only the edges along its
         // footprint go

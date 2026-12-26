@@ -11,6 +11,8 @@ pub(crate) mod draft;
 mod driven;
 mod extrusion_preview;
 mod freeze;
+pub(crate) mod interpolate;
+mod net_lines;
 mod objects;
 mod placement;
 mod surface_extrusion;
@@ -21,6 +23,7 @@ pub mod validation;
 
 pub use driven::DrivenShift;
 pub use extrusion_preview::{ExtrusionPreview, ExtrusionResponse};
+pub use net_lines::{NetLine, NetPick};
 pub use objects::Part;
 pub use transform_job::{BrowserTransform, FormTargetSpace, FormTransformJob, FormTransformStamp, PreparedFormTransform};
 pub(crate) use transform_job::{derived_edit_tolerance, qualify_derived_edit};
@@ -156,6 +159,18 @@ enum ResponseSpace {
     BaseSurface,
     HierarchicalControl,
     HierarchicalSurface(usize),
+    /// As `HierarchicalSurface`, with every control that was not requested left where it shows.
+    HierarchicalThrough(usize),
+}
+
+/// What a refined solve is given places for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    Controls,
+    /// The controls' points on the surface. Controls beside them go part of the way along.
+    Surface,
+    /// The controls' points on the surface, and no control but these moves (Interpolate).
+    SurfaceAlone,
 }
 
 struct ResponseCache {
@@ -656,8 +671,13 @@ impl Form {
         self.adopt_candidate(candidate, true)
     }
     pub(crate) fn insert_points(&mut self, records: &[([usize; 2], f64)], state: Option<&crate::doc::ModelState>, tolerance: f64) -> Result<()> {
-        if self.symmetry.is_some() || !(2..=32).contains(&records.len()) {
-            return Err(error("Insert Point needs 2..32 edge positions with symmetry off"));
+        if self.symmetry.is_some() {
+            return Err(error(
+                "Insert Point needs a Form without symmetry: turn it off first, in the Form's card under More, Symmetry and pivot (form.prototype.symmetry with axis null)",
+            ));
+        }
+        if !(2..=32).contains(&records.len()) {
+            return Err(error(format!("Insert Point needs 2..32 edge positions, not {}", records.len())));
         }
         self.insert_source_points(records, state, tolerance, false)
     }
@@ -1093,7 +1113,7 @@ impl Form {
     }
     fn set_local(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool) -> Result<()> {
         if self.hierarchy.is_some() {
-            return self.set_hierarchical(indices, positions, checkpoint, false);
+            return self.set_hierarchical(indices, positions, checkpoint, Placed::Controls);
         }
         if indices.is_empty() || indices.len() != positions.len() || indices.len() > self.cage.points.len() {
             return Err(EngineError::Other("select matching vertices and positions".into()));
@@ -1170,7 +1190,7 @@ impl Form {
             return self.set_local(indices, positions, checkpoint);
         }
         if self.hierarchy.is_some() {
-            return self.set_hierarchical(indices, positions, checkpoint, true);
+            return self.set_hierarchical(indices, positions, checkpoint, Placed::Surface);
         }
         if indices.len() != positions.len() {
             return Err(error("select matching vertices and positions"));
@@ -1278,7 +1298,8 @@ impl Form {
             self.response.clone_from(&other.response);
         }
     }
-    fn set_hierarchical(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, surface: bool) -> Result<()> {
+    fn set_hierarchical(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, placed: Placed) -> Result<()> {
+        let surface = placed != Placed::Controls;
         if indices.len() != positions.len() || indices.is_empty() || indices.len() > 256 {
             return Err(error("select at most256 matching hierarchical targets"));
         }
@@ -1317,7 +1338,11 @@ impl Form {
         if rhs.iter().all(|v| v.len() < 1e-12) {
             return Ok(());
         }
-        let space = if surface { ResponseSpace::HierarchicalSurface(order) } else { ResponseSpace::HierarchicalControl };
+        let space = match placed {
+            Placed::Controls => ResponseSpace::HierarchicalControl,
+            Placed::Surface => ResponseSpace::HierarchicalSurface(order),
+            Placed::SurfaceAlone => ResponseSpace::HierarchicalThrough(order),
+        };
         let response = match &self.response {
             Some(response) if response.matches(indices, self.levels, space) => response.clone(),
             // Frozen controls that the moved ones would carry along join the solve, held in place.
@@ -1326,6 +1351,11 @@ impl Form {
         rhs.resize(response.vertices.len(), Vec3::ZERO);
         let deltas = solve_response(&response.matrix, rhs)?;
         h.add_deltas(&response.vertices, &deltas).map_err(error)?;
+        if placed == Placed::SurfaceAlone {
+            // What the moved controls carried along goes back, as the response reckoned.
+            let kept = interpolate::left_in_place(&h, indices);
+            h = self.put_back(h, &kept)?;
+        }
         self.adopt_hierarchy(h, checkpoint)?;
         // Only detail coefficients changed. Structural edits and history restores
         // clear this cache through their ordinary adoption paths.
@@ -1360,6 +1390,22 @@ impl Form {
             || self.hierarchy.as_ref().is_some_and(|h| {
                 !h.is_retired_collapse_control(id) && h.has_trim_wall() && id >= self.cage.points.len() && id < self.logical.points.len()
             })
+    }
+    /// The points a whole-Form tool (Smooth, Interpolate) works on: `vertices`, or every point of
+    /// a face that can be edited when none is given. A point that is none of this Form's, or
+    /// that is given twice, is refused.
+    pub fn editable_points(&self, vertices: &[usize]) -> Result<BTreeSet<usize>> {
+        let editable = |id: usize| id < self.logical.points.len() && self.selectable_control(id);
+        let mut points = BTreeSet::new();
+        if vertices.is_empty() {
+            points.extend(self.logical.faces.iter().flatten().copied().filter(|&id| editable(id)));
+        }
+        for &id in vertices {
+            if !editable(id) || !points.insert(id) {
+                return Err(error(format!("point {id} is not a point of this Form, or is listed twice")));
+            }
+        }
+        Ok(points)
     }
     pub fn history(&mut self, redo: bool) -> Result<()> {
         let snap = if redo { self.redo.last() } else { self.undo.last() }

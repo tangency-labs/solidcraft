@@ -78,6 +78,90 @@ fn a_bored_ring_shelled_by_0_69_0_takes_a_thicker_wall() {
     assert!(rel(volume(&mut s), 1_758.538_541_355) < 1e-9, "thicker: {}", volume(&mut s));
 }
 
+/// A 20 x 20 x 10 block (A) under a sleeve (B: radius 8, bore 5.05, z = 2 to 22) that stands 2 clear
+/// of it, and a pin 30 long from inside the block (z = -1) up through the bore, joined to
+/// whichever of the two it meets: a hexagonal pin with its corners at radius 5, or a round one of
+/// radius 5 that leans 1 in 1200.
+fn pin_through_a_sleeve(s: &mut Session, hexagonal: bool) {
+    run(s, "solid.box", json!({"corner": [-10, -10, -10], "length": 20, "width": 20, "height": 10, "operation": "new", "body_name": "A"}));
+    run(s, "solid.cylinder", json!({"radius": 8, "height": 20, "base": [0, 0, 2], "operation": "new", "body_name": "B"}));
+    run(s, "solid.cylinder", json!({"radius": 5.05, "height": 20, "base": [0, 0, 2], "operation": "cut", "targets": ["B"]}));
+    if hexagonal {
+        let h = 2.5 * 3f64.sqrt();
+        run(s, "sketch.create", json!({"plane": "XY", "offset": -1, "name": "P"}));
+        run(s, "sketch.line", json!({"points": [[5, 0], [2.5, h], [-2.5, h], [-5, 0], [-2.5, -h], [2.5, -h]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "P", "distance": 30, "operation": "join", "name": "Pin"}));
+    } else {
+        run(s, "solid.cylinder", json!({"radius": 5, "axis": [1.0 / 1200.0, 0, 1], "height": 30, "base": [0, 0, -1], "operation": "join"}));
+    }
+}
+
+/// #34448: SolidCraft 0.70.0 saved `hex-pin-through-sleeve-0.70.0.sc` and
+/// `tilted-pin-through-sleeve-0.70.0.sc` from the design above. The pin clears the bore by at
+/// least 0.03, but 0.70.0's contact test left the two undecided, which a join of several targets
+/// takes as touching: one body A of two separate pieces. This build proves the gap (the boolean
+/// family's pending `boolean-contact-trim-hulls-piece-normals.txt`), so the pin joins the block
+/// alone and the sleeve stays its own body. Opened, the design is shown as saved, the rebuild
+/// says it came out differently and keeps it (the sleeve in A, as saved, and not once more as the
+/// body the rebuild makes of it), and Undo shows it rebuilt as built fresh here.
+///
+/// By hand: the sleeve is `pi (8^2 - 5.05^2) 20`; the block's body is 4000 and the pin above
+/// z = 0, `29 * 75 sqrt(3) / 2` for the hexagon and `25 pi (30 - sqrt(1 + 1 / 1200^2))` for the
+/// leaning round pin, whose axis crosses z = 0 that far from its middle at z = -1.
+#[test]
+fn a_pin_joined_through_a_sleeve_it_clears_saved_by_0_70_0_says_it_came_out_differently() {
+    let sleeve = PI * (64.0 - 5.05 * 5.05) * 20.0;
+    let hexagon = 29.0 * 37.5 * 3f64.sqrt();
+    let leaning = 25.0 * PI * (30.0 - (1.0 + 1.0 / (1200.0 * 1200.0_f64)).sqrt());
+    for (file, hexagonal, pin) in [("hex-pin-through-sleeve-0.70.0.sc", true, hexagon), ("tilted-pin-through-sleeve-0.70.0.sc", false, leaning)] {
+        let (saved, rebuilt) = ([4000.0 + pin + sleeve], [sleeve, 4000.0 + pin]);
+        let near = |got: Vec<f64>, want: &[f64], what: &str| {
+            assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| rel(*g, *w) < 1e-9), "{file}, {what}: {got:?} against {want:?}");
+        };
+
+        let mut fresh = Session::default();
+        pin_through_a_sleeve(&mut fresh, hexagonal);
+        near(volumes(&mut fresh), &rebuilt, "built here");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        near(volumes(&mut opened), &saved, "shown as 0.70.0 saved it at first");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently when this version of SolidCraft rebuilt the design"), "{file}: {said}");
+        assert!(said.contains("The body as it was saved is kept") && said.contains("Undo shows the rebuilt one"), "{file}: {said}");
+        near(volumes(&mut opened), &saved, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        near(volumes(&mut opened), &rebuilt, "rebuilt as built here");
+    }
+}
+
+/// An edit made before the rebuild of the hexagonal pin's design ended. The sleeve made thinner
+/// (radius 7) stays that way, though it still lies in the saved A, which has it 8: A is shown as
+/// rebuilt, which is said. A box beside them changes nothing of A, which is kept as saved, and the
+/// rebuild's own sleeve is not shown beside it.
+#[test]
+fn an_edit_of_the_sleeve_saved_in_the_pins_body_stays() {
+    let pinned = 4000.0 + 29.0 * 37.5 * 3f64.sqrt();
+    let sleeve = |radius: f64| PI * (radius * radius - 5.05 * 5.05) * 20.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hex-pin-through-sleeve-0.70.0.sc");
+    let thinner = ("timeline.edit", json!({"feature": "Cylinder1", "set": {"radius": 7}}));
+    let beside = ("solid.box", json!({"corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}));
+    for ((command, params), want, told) in
+        [(thinner, [sleeve(7.0), pinned], "A is shown as rebuilt"), (beside, [125.0, pinned + sleeve(8.0)], "The body as it was saved is kept")]
+    {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!(s.rechecking(), "{command}: the rebuild has not ended");
+        run(&mut s, command, params);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently") && said.contains(told), "{command}: {said}");
+        let got = volumes(&mut s);
+        assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-9), "{command}: {got:?} against {want:?}");
+    }
+}
+
 /// #37901: `patterned-combine-skip-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli
 /// run --save --allow-errors`): a 40 x 50 x 3 plate (6000 mm³), a 30 x 2 x 12 wall (720 mm³) joined
 /// to it by a Combine that does not keep its tools, and both patterned four times with the second
@@ -682,7 +766,8 @@ fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
     let dir = tempfile::tempdir().unwrap();
     let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
+    // Not from the model another test of this process kept for the same file: its pieces are named.
+    run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
     s.drop_recheck();
     let on = |s: &mut Session, on: bool| {
         for join in ["J", "Pat"] {
@@ -700,20 +785,48 @@ fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
 }
 
 /// #37253: a design the first build that stores the names saved without them is looked at again, and
-/// one it saved with them is left alone, with nothing said.
+/// one it saved with them is left alone, with nothing said. One with the later record
+/// alone says what to check (#38829): that step may be one made after the join nobody looked at.
 #[test]
 fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them() {
     let dir = tempfile::tempdir().unwrap();
     let (plain, _) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": plain}));
+    // A join that build made later, which has a record, says nothing of the ones before it.
+    run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Aside"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [205, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "join", "targets": ["Aside"], "name": "Later"}),
+    );
+    assert_eq!(s.doc.features.iter().find(|f| f.name == "Later").unwrap().name_kept_by, Some(Vec::new()));
     let saved = dir.path().join("saved.json");
     run(&mut s, "file.save_as", json!({"path": saved}));
     let mut design: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
-    let marks = design["format_pending"].as_array_mut().expect("changes no release has a number for");
-    marks.retain(|mark| mark != "join-piece-names-settled");
-    // With both records, with the pattern's alone (the join's came out of the later one), with none.
-    for (without, stored) in [(None, true), (Some("J"), true), (Some("Pat"), false)] {
+    // Format 101 while it was pending, as that build wrote it: with every change but the one that
+    // settles the names (`join-piece-names-settled`). It says so before and after a release numbers it.
+    design["format"] = json!(solidcraft_doc::format::format_string(101));
+    design["format_pending"] = json!([
+        "design-notes",
+        "edit-face-driven",
+        "hole-reference-length-in-design-unit",
+        "joins-saved-as-one",
+        "kicad-stackup-dimensions",
+        "loft-section-loop-3d",
+        "numbered-edge-link-planes",
+        "rib-copy-side",
+        "scale-turned-directions",
+        "sketch-3d-blend-follows",
+        "sketch-copy-visibility",
+        "sketch-group-text",
+        "surface-chamfer-up",
+        "tangent-draft",
+    ]);
+    // With both records, with the pattern's alone, with none.
+    let on_them = "J splits Wheel into Wheel and Wheel (1)";
+    let on_one = "check that Mv, made on one of them";
+    for (without, said) in [(None, None), (Some("J"), Some(on_them)), (Some("Pat"), Some(on_one))] {
         for f in design["features"].as_array_mut().unwrap() {
             if without.is_some_and(|name| f["name"] == name) {
                 f.as_object_mut().unwrap().remove("name_kept_by");
@@ -723,7 +836,10 @@ fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them
         std::fs::write(&first, design.to_string()).unwrap();
         let mut opened = Session::default();
         let reply = run(&mut opened, "doc.open", json!({"path": first}));
-        assert_eq!(reply["warnings"].to_string().contains("check that Mv, made on one of them"), !stored, "{reply}");
+        match said {
+            Some(said) => assert!(reply["warnings"].to_string().contains(said) && reply["warnings"].to_string().contains("Mv"), "{reply}"),
+            None => assert!(reply.get("warnings").is_none(), "{reply}"),
+        }
         assert!(names_stored(&opened) && !opened.is_dirty());
     }
 }
@@ -787,6 +903,72 @@ fn a_wheel_saved_while_its_checks_ran_keeps_the_name_and_the_move_on_the_rim() {
             run(&mut reopened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
             on_the_rim(&reopened, &format!("stepped {stepped}, {count} spokes"));
         }
+    }
+}
+
+/// #38829: 0.71.0 could open the wheel without looking at the names of its pieces, and save it again.
+/// `spoked-wheel-9-unasked-0.71.0.sc` is that wheel as 0.71.0 saved it, less the join's and the
+/// pattern's `name_kept_by` (and the hash of the design in its cache redone): the hub is `Wheel` and moved, though 0.69.0 moved the rim. Its saved bodies
+/// agree with the rebuild, so only the missing records tell. The step to check is said once, in a
+/// window's `doc.open`, in its steps and with no window, and the names are stored.
+#[test]
+fn a_wheel_0_71_0_saved_again_without_asking_names_the_step_to_check() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-9-unasked-0.71.0.sc");
+    let (_, stale) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("its saved bodies are read");
+    assert!(stale.final_state().unwrap().body("Wheel").is_some_and(|hub| hub.body.face_count() == 3), "saved with the hub as Wheel");
+    let dir = tempfile::tempdir().unwrap();
+    for (window, stepped) in [(true, false), (true, true), (false, false)] {
+        let when = format!("window {window}, stepped {stepped}");
+        let mut s = Session::default();
+        if window {
+            s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        let reply = if stepped {
+            let mut steps = crate::OpenSteps::start(&json!({"path": path}), Default::default()).unwrap().expect("a design");
+            while steps.step() {}
+            steps.finish(&mut s).unwrap()
+        } else {
+            run(&mut s, "doc.open", json!({"path": path}))
+        };
+        let said = format!("{} {}", reply["warnings"], s.settle_recheck(true).join(" "));
+        assert_eq!(said.matches("check that Mv, made on one of them").count(), 1, "{when}: {said}");
+        assert!(names_stored(&s) && !s.is_dirty() && s.undo.is_empty(), "{when}");
+        let again = dir.path().join(format!("{window}-{stepped}.sc"));
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        let reply = run(&mut reopened, "doc.open", json!({"path": again}));
+        assert!(reply.get("warnings").is_none(), "{when}: {reply}");
+        for count in [10, 8] {
+            run(&mut reopened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
+            let [(hub, up), (rim, low)] = hub_and_rim(&reopened);
+            assert!(
+                hub == "Wheel" && (up - 10.0).abs() < 1e-6 && rim == "Wheel (1)" && low.abs() < 1e-6,
+                "{when}, {count}: {hub} at {up}, {rim} at {low}"
+            );
+        }
+    }
+}
+
+/// `pattern-splits-two-0.71.0.sc`, made in 0.71.0: a pattern splits two bodies at once, which that build
+/// stores no record for, and B is moved 30 up after it. It stores one for the joins before the pattern, so the
+/// pattern is its own, and nothing is to be checked: B is the post at 110 that moved, as saved.
+#[test]
+fn a_pattern_0_71_0_split_two_bodies_with_opens_with_nothing_to_check() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-splits-two-0.71.0.sc");
+    for window in [true, false] {
+        let mut s = Session::default();
+        if window {
+            s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        assert!(run(&mut s, "doc.open", json!({"path": path})).get("warnings").is_none(), "window {window}");
+        assert_eq!(s.settle_recheck(true), Vec::<String>::new(), "window {window}");
+        let pattern = s.doc.features.iter().find(|f| f.name == "Pat").unwrap();
+        let before: Vec<bool> =
+            s.doc.features.iter().filter(|f| ["Low", "High", "Bar"].contains(&f.name.as_str())).map(|f| f.name_kept_by.is_some()).collect();
+        assert!(before == [true; 3] && pattern.name_kept_by.as_ref().is_none_or(|kept| kept.len() == 2), "{:?}", pattern.name_kept_by);
+        let moved = s.model.state().body("B").unwrap().body.exact_bounds().unwrap();
+        assert!((moved.min.y - 110.0).abs() < 1e-6 && (moved.min.z - 30.0).abs() < 1e-6, "{moved:?}");
+        assert!(!s.is_dirty() && s.undo.is_empty());
     }
 }
 

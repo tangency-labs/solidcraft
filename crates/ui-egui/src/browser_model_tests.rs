@@ -552,6 +552,68 @@ fn browser_move_copy_takes_a_group_or_the_bodies_folder_in_one_click() {
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
 }
 
+/// #36443: Move/Copy in a body group's menu opens with every body of the group and of the groups
+/// inside it, whatever was selected before.
+#[test]
+fn move_copy_in_a_body_groups_menu_takes_every_body_in_the_group() {
+    use crate::context_menu::{Target, entries, run_item};
+    use solidcraft_engine::doc::ids::ObjectId;
+    let mut h = crate::scenario::Harness::new();
+    two_bodies(&mut h);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "Other"})).unwrap();
+    let mut group = |params: serde_json::Value| ObjectId::from_json(&h.app.run("browser.group", params).unwrap()["group"]).unwrap();
+    let outer = group(json!({"component": 0, "folder": "bodies", "name": "Set", "items": ["Left"]}));
+    group(json!({"component": 0, "folder": "bodies", "name": "Inner", "items": ["Right"], "parent": outer}));
+    let empty = group(json!({"component": 0, "folder": "bodies", "name": "Empty", "items": []}));
+    let item = |app: &crate::SolveApp, id| {
+        entries(app, &Target::Group { id, scope: "c0".into() }).into_iter().find(|i| i.label == "Move/Copy").expect("the group's menu has Move/Copy")
+    };
+
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Other"}]})).unwrap();
+    let entry = item(&h.app, outer);
+    assert!(entry.enabled);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(body_names(&h.app), ["Left", "Right"], "the group's bodies, and not the one selected before");
+    h.app.dialog = None;
+
+    // A component picked before lets go too: its bodies are not in the group.
+    h.app.run("component.from_bodies", json!({"bodies": ["Other"]})).unwrap();
+    let leg = h.app.session.doc.components.last().unwrap().id;
+    assert!(!crate::browser::bodies_of_component(&h.app, leg).is_empty(), "the component has a body of its own");
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.tree.picked_components = vec![leg];
+    let mut entry = item(&h.app, outer);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(move_bodies(&h.app), ["Left", "Right"], "the group's bodies, and not those of the component picked before");
+    h.app.dialog = None;
+
+    // A body's own menu still takes a component picked together with the body.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Left"}]})).unwrap();
+    h.app.tree.picked_components = vec![leg];
+    let body = entries(&h.app, &Target::Body { name: "Left".into() }).into_iter().find(|i| i.label == "Move/Copy").unwrap();
+    run_item(&mut h.app, &body, egui::pos2(0.0, 0.0));
+    assert_eq!(move_bodies(&h.app).len(), 2, "the body and the component's body: {:?}", move_bodies(&h.app));
+    h.app.dialog = None;
+
+    // More bodies than a selection holds: Move/Copy says so and does not open on the old selection.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Left"}]})).unwrap();
+    entry.params = Some(json!({"bodies": vec!["Left"; 10_001]}));
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert!(h.app.dialog.is_none(), "nothing opens on a selection the group did not make");
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "and the refusal is shown");
+
+    // A hidden group still moves; the menu is how its bodies are reached.
+    h.app.run("browser.visibility", json!({"tree_folders": [format!("c0/g{outer}")], "visible": false})).unwrap();
+    let entry = item(&h.app, outer);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(body_names(&h.app), ["Left", "Right"]);
+    h.app.dialog = None;
+
+    assert!(!item(&h.app, empty).enabled, "an empty group has nothing to move");
+    h.app.session.visibility.locked_bodies.push("Right".into());
+    assert!(!item(&h.app, outer).enabled, "a locked body keeps the set from moving, as for several selected bodies");
+}
+
 /// #4771: one click on a component adds every body it owns. The design row does the same.
 #[test]
 fn browser_move_copy_takes_a_component_clicked_in_the_tree() {
@@ -620,6 +682,113 @@ fn browser_shift_click_adds_the_bodies_in_between_to_move_copy() {
     h.frames(1);
     let names = body_names(&h.app);
     assert!(names.contains(&"Left".into()) && names.contains(&"Right".into()) && names.contains(&"Far".into()), "{names:?}");
+}
+
+/// A canvas picked in the Browser is no part of the selection, so a click that picks something else
+/// instead lets it go: Delete then takes what was clicked, and the canvas stays. A Ctrl-click adds
+/// to it.
+#[test]
+fn a_click_on_anything_else_lets_go_of_a_canvas_picked_in_the_browser() {
+    let bodies = |h: &Harness| h.app.session.world_state().unwrap().bodies.len();
+    // What is clicked, how, and how many of the two bodies Delete then leaves.
+    let clicks: [(&str, fn(&mut Harness), usize); 10] = [
+        ("a row", |h| click(h, "row:Left"), 1),
+        (
+            "a right-click on a row",
+            |h| {
+                h.step(&json!({"click": {"handle": "row:Left"}, "button": "right"})).unwrap();
+                h.frames(3);
+                crate::context_menu::close(&mut h.app);
+            },
+            1,
+        ),
+        (
+            "a range of rows",
+            |h| {
+                h.step(&json!({"click": {"handle": "row:Left"}, "ctrl": true})).unwrap();
+                h.step(&json!({"click": {"handle": "row:Right"}, "shift": true})).unwrap();
+                h.frames(3);
+            },
+            0,
+        ),
+        ("the design's row", |h| click(h, "row:Untitled"), 2),
+        ("a plane's row", |h| super::pick_from_browser(&mut h.app, Sel::Plane { name: "XY".into(), feature: None }, None), 2),
+        ("a body in the view", |h| crate::viewport::select(&mut h.app, Some(Sel::Body { name: "Left".into() }), false, false), 1),
+        ("the empty view", |h| crate::viewport::select(&mut h.app, None, false, false), 2),
+        ("a feature in the History bar", |h| click(h, "timeline:Left box"), 1),
+        (
+            "a range in the History bar",
+            |h| {
+                h.step(&json!({"click": {"handle": "timeline:Left box"}, "ctrl": true})).unwrap();
+                h.step(&json!({"click": {"handle": "timeline:Right box"}, "shift": true})).unwrap();
+                h.frames(3);
+            },
+            0,
+        ),
+        (
+            "Escape",
+            |h| {
+                h.step(&json!({"key": "Escape"})).unwrap();
+                h.frames(2);
+            },
+            2,
+        ),
+    ];
+    let with_the_canvas_picked = || {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = true;
+        for (name, x) in [("Left", 0), ("Right", 30)] {
+            let feature = format!("{name} box");
+            h.app
+                .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name, "name": feature}))
+                .unwrap();
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(png.get_ref()), "width": 40, "name": "Photo"})).unwrap();
+        h.frames(3);
+        click(&mut h, "row:Photo");
+        assert_eq!((h.app.tree.picked_canvases.len(), bodies(&h)), (1, 2));
+        h
+    };
+    for (what, pick_instead, left) in clicks {
+        let mut h = with_the_canvas_picked();
+        pick_instead(&mut h);
+        assert!(h.app.tree.picked_canvases.is_empty(), "{what}: the canvas is let go");
+        crate::delete::delete_selection(&mut h.app);
+        assert_eq!((h.app.session.doc.canvases.len(), bodies(&h)), (1, left), "{what}: Delete takes what was clicked, and leaves the canvas");
+        let kept_right = h.app.session.world_state().unwrap().bodies.iter().any(|body| body.name == "Right");
+        assert_eq!(kept_right, left > 0, "{what}: the body left is the one not clicked");
+    }
+
+    let mut h = with_the_canvas_picked();
+    h.app.run("named_selection.save", json!({"name": "Kept", "items": [{"type": "body", "name": "Left"}]})).unwrap();
+    super::apply_named_selection(&mut h.app, "Kept");
+    assert!(h.app.tree.picked_canvases.is_empty(), "a named selection lets go too");
+
+    // The other way round: a right-click on the canvas picks it alone.
+    let mut h = with_the_canvas_picked();
+    click(&mut h, "row:Left");
+    h.step(&json!({"click": {"handle": "row:Photo"}, "button": "right"})).unwrap();
+    h.frames(3);
+    crate::context_menu::close(&mut h.app);
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!((h.app.session.doc.canvases.len(), bodies(&h)), (0, 2), "Delete takes the canvas right-clicked, not the body picked before");
+
+    let mut h = with_the_canvas_picked();
+    h.step(&json!({"click": {"handle": "row:Left"}, "ctrl": true})).unwrap();
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!((h.app.session.doc.canvases.len(), bodies(&h)), (0, 1), "a Ctrl-click adds to the canvas: Delete takes both");
+
+    let mut h = with_the_canvas_picked();
+    h.step(&json!({"click": {"handle": "timeline:Left box"}, "ctrl": true, "shift": true})).unwrap();
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!((h.app.session.doc.canvases.len(), bodies(&h)), (0, 1), "so does a first Ctrl+Shift-click in the History bar");
+
+    let mut h = with_the_canvas_picked();
+    super::pick_from_browser(&mut h.app, Sel::Plane { name: "XY".into(), feature: None }, Some(&super::How::Toggle));
+    assert_eq!(h.app.tree.picked_canvases.len(), 1, "a Ctrl-click on a plane's row keeps the canvas too");
 }
 
 #[test]
