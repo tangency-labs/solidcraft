@@ -7220,6 +7220,174 @@ fn a_tangent_chain_is_one_chamfer_held_at_every_station() {
     }
 }
 
+/// A stadium in the plane x = 0 of radius `radius` round the centres (0, 0, -30) and
+/// (0, 0, -10), its straights at y = +-radius, counterclockwise seen from +x.
+fn stadium_across_x(radius: f64) -> [Curve; 4] {
+    let (low, high) = (-30.0, -10.0);
+    let up = [0.0, 1.0, 0.0];
+    let along = [1.0, 0.0, 0.0];
+    [
+        Curve::Line {
+            start: [0.0, radius, low],
+            end: [0.0, radius, high],
+        },
+        Curve::Arc {
+            center: [0.0, 0.0, high],
+            axis: along,
+            reference: up,
+            radius,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [0.0, -radius, high],
+            end: [0.0, -radius, low],
+        },
+        Curve::Arc {
+            center: [0.0, 0.0, low],
+            axis: along,
+            reference: up,
+            radius,
+            start: PI,
+            end: 2.0 * PI,
+        },
+    ]
+}
+
+/// #26005's part: a cylinder r 10 about z, from z = -40 to 0, with a racetrack groove cut
+/// into its side, 1 wide and 0.2 deep. The groove is the band between the stadiums of
+/// radius 1.5 and 2.5 across x, outside the cylinder r 9.8. Its walls run along x and its
+/// floor is the cylinder r 9.8.
+fn racetrack_grooved_cylinder() -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let prism = |radius: f64| {
+        extrude(
+            &stadium_across_x(radius),
+            [1.0, 0.0, 0.0],
+            11.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let band = boolean(prism(2.5), prism(1.5), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let floor = make_cylinder([0.0, 0.0, -41.0], 9.8, 42.0).unwrap();
+    let groove = boolean(band, floor, BooleanOp::Subtract).unwrap().unwrap();
+    let part = make_cylinder([0.0, 0.0, -40.0], 10.0, 40.0).unwrap();
+    boolean(part, groove, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// What of `body` lies in the slab z = -20.5 to -19.5 across both straight runs of the groove.
+fn racetrack_slab_volume(body: Body) -> f64 {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let slab = make_box([8.0, -5.0, -20.5], [3.0, 10.0, 1.0]).unwrap();
+    volume(&boolean(body, slab, BooleanOp::Intersect).unwrap().unwrap())
+}
+
+/// The section an equal setback `d` cuts when both feet are measured in the tangent planes
+/// where they meet the edge's section (a line and a circle of radius `rho`). A circle of
+/// radius `r` inside the groove is tangent to the wall `y = wall` and to the floor. Its
+/// feet and the point where the floor's tangent meets the wall are the construction in
+/// #26005; `r` is the one whose tangent length from that point is `d`. The section is the
+/// triangle from the edge to the two feet, less the floor's circular segment.
+fn tangent_plane_section(rho: f64, wall: f64, d: f64) -> f64 {
+    let ball = |r: f64| {
+        let cy = wall + r;
+        let cx = ((rho + r) * (rho + r) - cy * cy).sqrt();
+        let on_floor = (cx * rho / (rho + r), cy * rho / (rho + r));
+        let meet = ((rho * rho - wall * on_floor.1) / on_floor.0, wall);
+        ((cx, wall), on_floor, meet)
+    };
+    let mut lo = 1e-6;
+    let mut hi = 1.0;
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let (on_wall, _, meet) = ball(mid);
+        if on_wall.0 - meet.0 < d {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let (on_wall, on_floor, _) = ball(lo);
+    let at_edge = (wall / rho).asin();
+    let edge = (rho * at_edge.cos(), wall);
+    let triangle = 0.5
+        * ((on_floor.0 - edge.0) * (on_wall.1 - edge.1)
+            - (on_wall.0 - edge.0) * (on_floor.1 - edge.1))
+            .abs();
+    let turn = on_floor.1.atan2(on_floor.0) - at_edge;
+    triangle - 0.5 * rho * rho * (turn - turn.sin())
+}
+
+/// #26005: an equal chamfer of a tangent chain follows the angle between the two faces at
+/// each edge, with the point-by-point solve the program already uses. The groove's
+/// island-side floor edges are one chain: two straight runs and two half circles. On a
+/// straight run the floor (the circle r 9.8) and the wall (the plane y = 1.5) meet at
+/// 90° + asin(1.5 / 9.8). Feet a distance d along each face (#25592) add 0.00492859 mm²
+/// per mm at d = 0.1, and an edge chamfered on its own gives that. The point-by-point
+/// solve holds an equal setback in the tangent planes, which on this curved floor is
+/// [`tangent_plane_section`]: 0.00495001 mm² per mm, about 0.43% more. One offset for the
+/// whole chain, taken where the half circles meet at 90°, added 0.00357167 mm² per mm,
+/// about 28% too little.
+///
+/// The slab across both runs, 1 thick, takes the section of two runs.
+#[test]
+fn a_tangent_chain_chamfers_each_run_at_its_own_faces_angle() {
+    all_fixes();
+    let (rho, wall, d) = (9.8_f64, 1.5_f64, 0.1_f64);
+    let at_edge = (wall / rho).asin();
+    let edge = (rho * at_edge.cos(), wall);
+    let on_wall = (edge.0 + d, wall);
+    let turn = d / rho;
+    let on_floor = (rho * (at_edge + turn).cos(), rho * (at_edge + turn).sin());
+    let triangle = 0.5
+        * ((on_floor.0 - edge.0) * (on_wall.1 - edge.1)
+            - (on_wall.0 - edge.0) * (on_floor.1 - edge.1))
+            .abs();
+    let along_faces = triangle - 0.5 * rho * rho * (turn - turn.sin());
+    assert!((along_faces - 0.004_928_59).abs() < 1e-8, "{along_faces}");
+    let planes = tangent_plane_section(rho, wall, d);
+    assert!((planes - 0.004_950_009_638_546).abs() < 1e-12, "{planes}");
+
+    let before = racetrack_slab_volume(racetrack_grooved_cylinder());
+    let run_at = |b: &Body, y: f64| edge_at(b, [(rho * rho - wall * wall).sqrt(), y, -20.0]);
+    let chamfered = |chain: bool| {
+        let body = racetrack_grooved_cylinder();
+        let runs = [run_at(&body, wall), run_at(&body, -wall)];
+        let edges = if chain {
+            let chain = tangent_chain(&body, None, &runs[..1], &[], HALF_DEGREE).unwrap();
+            assert!(chain.undecided.is_empty(), "{chain:?}");
+            // the two runs and the half circles, which may come in more than one edge each
+            assert!(chain.members.len() >= 4, "{chain:?}");
+            assert!(chain.members.contains(&runs[1]), "{chain:?}");
+            chain.members
+        } else {
+            runs.to_vec()
+        };
+        blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "chain {chain}: {report:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        (racetrack_slab_volume(body) - before) / 2.0
+    };
+    let alone = chamfered(false);
+    assert!(
+        (alone - along_faces).abs() < 1e-6,
+        "alone {alone}, along the faces {along_faces}"
+    );
+    let in_chain = chamfered(true);
+    assert!(
+        (in_chain - planes).abs() < 1e-6,
+        "in the chain {in_chain}, tangent planes {planes}, along the faces {along_faces}"
+    );
+}
+
 #[test]
 fn a_round_larger_than_its_faces_is_refused_with_the_size_that_fits() {
     all_fixes();
