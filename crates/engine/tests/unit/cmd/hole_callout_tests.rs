@@ -243,6 +243,52 @@ fn holes_at_sketch_points_count_and_a_deleted_point_is_lost() {
     assert!(near(&back["callout"]["start"][0], -47.5), "{back}");
 }
 
+/// A sketch point that cuts nothing is no hole: off the part (the feature warns that 1 of 4 holes
+/// removes no material), or over a hole an earlier feature drilled the same way.
+#[test]
+fn a_callout_counts_only_the_points_that_cut_material() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 6, "name": "First"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+    for (id, x) in [("a", 10.0), ("b", 25.0), ("drilled", 45.0), ("off", 100.0)] {
+        run(&mut s, "sketch.point", json!({"point": [x, 15], "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["a", "b", "drilled", "off"], "diameter": 6, "name": "H"}));
+    assert_eq!(made["warning"], "1 of 4 holes remove no material", "{made}");
+    for id in ["a", "b"] {
+        let c = callout_with(&mut s, "H", Some(id), json!({}));
+        assert_eq!(c["callout"]["count"], 2, "{id}: {c}");
+        assert_eq!(lines(&c), ["2× ⌀6.00 THRU"]);
+    }
+    for id in ["drilled", "off"] {
+        let c = callout_with(&mut s, "H", Some(id), json!({}));
+        assert_eq!(c["status"], "failed", "{id}: {c}");
+    }
+}
+
+/// A counterbore or countersink over a hole already drilled cuts only its recess: still a hole.
+#[test]
+fn a_callout_counts_a_recess_cut_over_a_drilled_hole() {
+    for recess in [json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 3}), json!({"type": "countersink", "cs_diameter": 10})] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [45, 15, 8], "diameter": 6, "name": "Pilot"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+        run(&mut s, "sketch.point", json!({"point": [15, 15], "id": "new"}));
+        run(&mut s, "sketch.point", json!({"point": [45, 15], "id": "drilled"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut hole = json!({"sketch": "Pts", "points": ["new", "drilled"], "diameter": 6, "name": "H"});
+        if let (Some(hole), Some(recess)) = (hole.as_object_mut(), recess.as_object()) {
+            hole.extend(recess.clone());
+        }
+        run(&mut s, "solid.hole", hole);
+        let c = callout_with(&mut s, "H", Some("new"), json!({}));
+        assert_eq!(c["callout"]["count"], 2, "{recess}: {c}");
+    }
+}
+
 /// #24862: a Coincident merges `c1.center` into `l1.end`, and both ids name the one point. A Hole
 /// at `q`, `c1.center` and `l1.end` drills two holes, so each callout counts two, and both ids of
 /// the merged point find its hole at (10, 0).
