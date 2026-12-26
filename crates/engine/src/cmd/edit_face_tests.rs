@@ -123,6 +123,63 @@ fn a_ruled_strip_with_moved_handles_on_an_offset_saved_by_0_70_0_rebuilds() {
     }
 }
 
+/// #40675: `ruled-strips-on-a-wave-0.72.0.sc` was saved by the 0.72.0 release CLI: the spline
+/// through (0, 2.99), (15.733, 3.45), (31.467, -1.16) and (47.2, 2.75) extruded 20.62 (`P`), and
+/// three `surface.ruled` strips 0.5 wide at 70 degrees off its top edge: `Plain`, which came out
+/// 71.502 mm² there, `Six` and `Eight`, with 6 and 8 handles (`far`) on the line from (0, 1, 24) to
+/// (47.2, 1, 24), the two numbers 0.72.0 takes for that edge.
+///
+/// Opened, `Plain` is kept as saved and said to have come out differently, and Undo shows it
+/// rebuilt: the strip asked for, 0.5 times the edge's 48.627, more or less 0.5² / 2 · cos 70° times
+/// the edge's turn from end to end, less than a right angle: within 0.07 of 24.314 mm². `Six` and
+/// `Eight` find their handles and keep their area all along.
+#[test]
+fn ruled_strips_saved_by_0_72_0_are_as_wide_as_asked_and_keep_their_handles() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-strips-on-a-wave-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plain came out differently"), "{said}");
+    assert!(!said.contains("Six") && !said.contains("Eight"), "{said}");
+    let areas = |s: &mut Session| {
+        let r = run(s, "inspect.measure", json!({}));
+        ["Plain", "Six", "Eight"].map(|name| {
+            let strip = r["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == name));
+            strip.and_then(|b| b["area_mm2"].as_f64()).unwrap_or_else(|| panic!("no {name}: {r}"))
+        })
+    };
+    let shaped = |areas: [f64; 3]| areas[1..].iter().all(|a| (a - 160.962_689).abs() < 1e-4);
+    let kept = areas(&mut s);
+    assert!((kept[0] - 71.502_126).abs() < 1e-4 && shaped(kept), "kept as saved: {kept:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = areas(&mut s);
+    assert!((rebuilt[0] - 0.5 * 48.627).abs() < 0.07 && shaped(rebuilt), "rebuilt: {rebuilt:?}");
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+}
+
+/// #40675: a flat strip 6 wide inside a spline bent like a horseshoe, 10 wide at its neck. Its
+/// tightest bend on that side has a radius of 8.06, so no ruling reaches another beside it, but at
+/// the neck the strip's two arms would run over each other: its far edge would cross itself, which
+/// the kernel's check lets pass. The strip keeps the smoother far edge it always had, and the
+/// area 0.72.0 gave it: one face whose boundary crosses nothing.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_ruled_strip_that_would_cross_itself_keeps_a_smoother_far_edge() {
+    let mut s = Session::default();
+    let horseshoe = json!([[-12, 27.8], [-5, 14.6], [-7.7, 9.2], [-11.3, -4.1], [0, -12], [11.3, -4.1], [7.7, 9.2], [5, 14.6], [12, 27.8]]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": horseshoe}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": ["s1"], "distance": 20, "body_name": "Shoe"}));
+    run(&mut s, "surface.ruled", json!({"body": "Shoe", "edges": [[0, -12, 20]], "distance": 6, "flip": true, "body_name": "Lip"}));
+    let st = s.world_state().unwrap();
+    let lip = st.body("Lip").unwrap();
+    assert_eq!((lip.body.face_count(), lip.body.crossed_face_loops().unwrap()), (1, 0));
+    let area = lip.measure().unwrap().area;
+    assert!((area - 489.780).abs() < 1e-2, "{area} mm²");
+}
+
 /// An inner point moved: the edited net is the old one with that point displaced and every other
 /// point (each side's row with it) where it was, one face as before, and undo takes it back.
 #[test]
@@ -389,6 +446,91 @@ fn locked_points_and_hostile_moves_are_refused() {
         let _ = refused(&mut s, p);
     }
     assert_eq!(net(&mut s).1, before, "nothing changed");
+}
+
+/// A row, a column and a region move exactly the points that would be named one by one: the panel's
+/// net has 4 points along one way and 3 along the other, read here with the kernel's own indices.
+#[test]
+fn a_row_a_column_and_a_region_move_the_points_they_name() {
+    let mut s = Session::default();
+    panel(&mut s);
+    let r = run(&mut s, "model.control_net", json!({"body": "Panel", "face": {"index": 0}}));
+    let points = r["control_points"].as_array().unwrap();
+    let (rows, cols) = (points.len(), points[0].as_array().unwrap().len());
+    assert_eq!(rows * cols, 12);
+    let before = world_net(&s);
+    let features = s.doc.features.len();
+    let picks: [(Value, Vec<[usize; 2]>); 3] = [
+        (json!({"row": 1}), (0..cols).map(|j| [1, j]).collect()),
+        (json!({"column": 1}), (0..rows).map(|i| [i, 1]).collect()),
+        (json!({"region": [[2, 1], [1, 0]]}), vec![[1, 0], [1, 1], [2, 0], [2, 1]]),
+    ];
+    for by in [json!([0, 0, 2]), json!([0, 0, "1 mm + 1 mm"])] {
+        for (pick, named) in &picks {
+            let mut whole = pick.clone();
+            whole["by"] = by.clone();
+            let made = run(&mut s, "surface.edit_face", json!({"face": ON_PANEL, "moves": [whole]}));
+            assert_eq!(made["largest_move_mm"], 2.0, "{pick}: {made}");
+            let by_pick = world_net(&s);
+            run(&mut s, "edit.undo", json!({}));
+            let moves: Vec<Value> = named.iter().map(|at| json!({"at": at, "by": by})).collect();
+            run(&mut s, "surface.edit_face", json!({"face": ON_PANEL, "moves": moves}));
+            assert_eq!(by_pick, world_net(&s), "{pick} by {by}");
+            // Told apart by where they are: the rebuilt face can list its net the other way round.
+            let moved: Vec<_> = by_pick.iter().filter(|p| !before.iter().any(|q| near(**p, *q))).collect();
+            assert_eq!(moved.len(), named.len(), "{pick} by {by}");
+            assert!(moved.iter().all(|p| before.iter().any(|q| near(**p, [q[0], q[1], q[2] + 2.0]))), "{pick} by {by}: {moved:?}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+    for outside in [json!({"row": rows}), json!({"column": cols}), json!({"region": [[0, 0], [rows, 0]]})] {
+        let mut whole = outside.clone();
+        whole["by"] = json!([0, 0, 1]);
+        let said = refused(&mut s, json!({"face": ON_PANEL, "moves": [whole]}));
+        assert!(said.contains(&format!("{rows} rows and {cols} columns")), "{outside}: {said}");
+    }
+    for wrong in [json!({"row": 1, "at": [0, 0], "by": [0, 0, 1]}), json!({"row": -1, "by": [0, 0, 1]}), json!({"region": [[0, 0]], "by": [0, 0, 1]})]
+    {
+        assert!(refused(&mut s, json!({"face": ON_PANEL, "moves": [wrong]})).contains("`moves` must list"), "{wrong}");
+    }
+    assert_eq!((s.doc.features.len(), world_net(&s)), (features, before), "nothing was changed");
+}
+
+/// A net that closes to a point (a sphere, a cone with its tip) has a line of points tied into one,
+/// which lies on every column. Edit Face doesn't open it as a cage, so the window's Row, Column and
+/// Region never meet one.
+#[test]
+fn a_face_whose_net_closes_to_a_point_does_not_open_in_form_mode() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "body_name": "Ball"}));
+    run(&mut s, "solid.cone", json!({"base": [50, 0, 0], "radius": 10, "height": 10, "body_name": "Tip"}));
+    for (body, at) in [("Ball", [10.0, 0.0, 0.0]), ("Tip", [55.0, 0.0, 5.0])] {
+        let points = edit_points(&mut s, body, at);
+        let (_, tip) = points.iter().find(|(_, p)| points.iter().filter(|(_, q)| near(*p, *q)).count() > 2).unwrap();
+        assert!(near(*tip, [if body == "Tip" { 50.0 } else { 0.0 }, 0.0, tip[2]]) && (tip[2].abs() - 10.0).abs() < 1e-9, "{body}: {tip:?}");
+        let opened = s.execute("form.edit_face", &json!({"face": at, "body": body, "freeform": true}));
+        assert!(opened.is_err_and(|e| e.to_string().contains("closes to a point")) && s.forms_prototype.is_none(), "{body}");
+    }
+}
+
+/// The line round the top of a cylinder's side moves with one pick, its seam's two points as one:
+/// pushed 3 mm over, the volume stays pi r^2 h and the centroid goes over by half of that.
+#[test]
+fn a_line_round_a_closed_face_moves_as_one() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+    let points = edit_points(&mut s, "Can", [10.0, 0.0, 10.0]);
+    let top: Vec<[usize; 2]> = points.iter().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9).map(|(at, _)| *at).collect();
+    let pick = if top.iter().all(|at| at[0] == top[0][0]) {
+        json!({"row": top[0][0], "by": [3, 0, 0]})
+    } else {
+        json!({"column": top[0][1], "by": [3, 0, 0]})
+    };
+    run(&mut s, "surface.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true, "moves": [pick]}));
+    let state = s.model.state();
+    let mass = solidcraft_kernel::measure(&state.body("Can").unwrap().body).unwrap();
+    let cylinder = std::f64::consts::PI * 100.0 * 20.0;
+    assert!((mass.volume - cylinder).abs() <= 1e-6 * cylinder && (mass.centroid.x - 1.5).abs() < 1e-5, "{} {}", mass.volume, mass.centroid.x);
 }
 
 /// Edit Face in Form mode: a box's top opens as a cage of its net; its points dragged up by 2
@@ -1062,5 +1204,122 @@ fn a_move_by_an_expression_is_limited_only_where_it_goes() {
         let x = s.forms_prototype.as_ref().unwrap().control_positions()[0].x;
         assert!(x < 99_999.5, "{points}: {x}");
         assert!(s.execute("form.edit_face.move", &json!({"vertices": [0], "by": ["9 mm", 0, 0], "points": points})).is_err());
+    }
+}
+
+/// #38985: a face picked on a mesh body is refused by Edit Face, on the model and in Form mode, and
+/// by Rebuild Surface as one of a mesh, naming the body and Convert Mesh. Beside the body the pick
+/// still finds nothing.
+#[test]
+fn a_face_picked_on_a_mesh_body_is_refused_as_a_mesh() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-38985-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("block.stl");
+    let mut made = Session::default();
+    run(&mut made, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut made, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    let asks = |at: Value| {
+        [
+            ("form.edit_face", json!({"face": at, "freeform": true})),
+            ("surface.edit_face", json!({"face": at, "freeform": true, "moves": [{"at": [1, 1], "by": [0, 0, 1]}]})),
+            ("surface.rebuild", json!({"faces": [at], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 0.01})),
+        ]
+    };
+    for (command, params) in asks(json!([10, 10, 10])) {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{mesh}` is a mesh body")) && e.contains("Convert Mesh"), "{command}: {e}");
+    }
+    for (command, params) in asks(json!([10, 10, 60])) {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains("no face of a shown body"), "{command}: {e}");
+    }
+}
+
+/// A falloff on a cylinder's side, from the line round its top: the net has two points down the
+/// side, so with a linear radius of 1 the base goes half as far as the top. Pushed 4 mm over at
+/// the top and 2 at the base, every section stays the circle: the volume is pi r^2 h, and the
+/// centroid is over by their mean. Given as an expression, it follows the parameter.
+#[test]
+fn a_falloff_moves_the_next_line_by_its_weight() {
+    for by in [json!([4, 0, 0]), json!(["push", 0, 0])] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "push", "expression": "4 mm"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+        let points = edit_points(&mut s, "Can", [10.0, 0.0, 10.0]);
+        let top: Vec<[usize; 2]> = points.iter().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9).map(|(at, _)| *at).collect();
+        let mut pick = json!({"by": by, "falloff": {"radius": 1, "shape": "linear"}});
+        if top.iter().all(|at| at[0] == top[0][0]) {
+            pick["row"] = json!(top[0][0]);
+        } else {
+            pick["column"] = json!(top[0][1]);
+        }
+        run(&mut s, "surface.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true, "moves": [pick]}));
+        let over = |s: &Session, want: f64| {
+            let state = s.model.state();
+            let mass = solidcraft_kernel::measure(&state.body("Can").unwrap().body).unwrap();
+            let cylinder = std::f64::consts::PI * 100.0 * 20.0;
+            assert!((mass.volume - cylinder).abs() <= 1e-6 * cylinder, "{by}: {}", mass.volume);
+            assert!((mass.centroid.x - want).abs() < 1e-5, "{by}: {}, want {want}", mass.centroid.x);
+        };
+        over(&s, 3.0);
+        run(&mut s, "parameters.change", json!({"name": "push", "expression": "8 mm"}));
+        over(&s, if by[0] == "push" { 6.0 } else { 3.0 });
+    }
+}
+
+/// A lock on one side of a cylinder's seam holds the seam, both its ends, against a falloff that
+/// reaches it. The side's net is a ring of four quarter arcs at the top and one at the base. With
+/// X taken through the seam, the corner at (10, -10) of the top goes 4 mm along -Y, and by the
+/// linear weight one step out (1/2) the base's corner and both ends of the line at (0, -10) go 2
+/// mm. An arc of fixed weight cuts off its chord k = pi/2 - 1 of its corner triangle (as for the
+/// circle), so with the corner a mean of 3 mm out over the height the mean section is the
+/// quadrilateral of the joints, 220 mm2, and k times the triangles, 50 + 50 + 50 + 65 mm2.
+#[test]
+fn a_lock_on_one_side_of_a_seam_holds_the_whole_seam_against_a_falloff() {
+    let k = std::f64::consts::FRAC_PI_2 - 1.0;
+    let want = 20.0 * (220.0 + 215.0 * k);
+    for end in ["min", "max"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+        let points = edit_points(&mut s, "Can", [10.0, 0.0, 10.0]);
+        let index = |p: [f64; 3]| points.iter().filter(|(_, q)| near(p, *q)).map(|(at, _)| *at).collect::<Vec<_>>();
+        let start = points.iter().map(|(_, p)| *p).find(|p| p[2] > 10.0 && index(*p).len() == 2).unwrap();
+        let (x, y) = ([start[0] / 10.0, start[1] / 10.0], [-start[1] / 10.0, start[0] / 10.0]);
+        let (seam, corner) = (index(start), index([10.0 * (x[0] - y[0]), 10.0 * (x[1] - y[1]), 20.0]));
+        assert_eq!((seam.len(), corner.len()), (2, 1), "{points:?}");
+        let along = if seam[0][0] == seam[1][0] { "v" } else { "u" };
+        let locks = json!({format!("{along}_{end}"): "g0"});
+        let moves = json!([{"at": corner[0], "by": [-4.0 * y[0], -4.0 * y[1], 0], "falloff": {"radius": 1, "shape": "linear"}}]);
+        run(&mut s, "surface.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true, "locks": locks, "moves": moves}));
+        let got = volume(&s, "Can");
+        assert!((got - want).abs() <= 1e-6 * want, "{locks}: {got}, want {want}");
+    }
+}
+
+/// A falloff leaves a locked side where it is, though it reaches it; a wrong one is refused.
+#[test]
+fn a_falloff_stops_at_a_locked_side_and_a_wrong_one_is_refused() {
+    let mut s = Session::default();
+    panel(&mut s);
+    let locks = json!({"u_min": "g0", "u_max": "g0", "v_min": "g0", "v_max": "g0"});
+    let lift = |falloff: Value| json!({"face": ON_PANEL, "locks": locks, "moves": [{"at": [1, 1], "by": [0, 0, 3], "falloff": falloff}]});
+    let before = world_net(&s);
+    run(&mut s, "surface.edit_face", lift(json!({"radius": 5})));
+    // Inside its sides the panel's net has two points: the picked one goes all the way, the next
+    // one by the smooth weight one step out of a radius of 5, 1 - (3 / 36 - 2 / 216).
+    let after = world_net(&s);
+    let mut moved: Vec<f64> = after.iter().filter(|p| !before.iter().any(|q| near(**p, *q))).map(|p| p[2]).collect();
+    moved.sort_by(f64::total_cmp);
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    let weight = 1.0 - (3.0 / 36.0 - 2.0 / 216.0);
+    assert!((moved[1] - 13.0).abs() < 1e-9 && (moved[0] - (10.0 + 3.0 * weight)).abs() < 1e-9, "{moved:?}");
+    for wrong in
+        [json!({}), json!({"radius": -1}), json!({"radius": 4097}), json!({"radius": 1, "shape": "sharp"}), json!({"radius": 1, "x": 1}), json!(2)]
+    {
+        assert!(refused(&mut s, lift(wrong.clone())).contains("`moves` must list"), "{wrong}");
     }
 }

@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/weaving-blend-a-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a cylinder and a slot above it, and a stitched Blend Surface between their rims, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/weaving-blend-b-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a cylinder and a slot above it, and a stitched Blend Surface between their rims, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

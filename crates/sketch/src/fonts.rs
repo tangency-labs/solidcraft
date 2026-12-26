@@ -11,10 +11,17 @@ use crate::model::{Result, SketchError};
 pub mod fallback;
 
 static DEFAULT_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/liberation-sans/LiberationSans-Regular.ttf"));
-static DRAWING_SYMBOL_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf"));
+/// The drawing symbols shared by paper text and the desktop and web interfaces.
+pub static DRAWING_SYMBOL_FONT: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf"));
 
 /// Family name of the built-in font (also what an empty or absent font name means).
 pub const DEFAULT_FONT_FAMILY: &str = "Liberation Sans";
+
+/// Raw TrueType bytes of the embedded built-in font (`Liberation Sans`).
+pub fn default_font_bytes() -> &'static [u8] {
+    DEFAULT_FONT
+}
 /// Largest font file read.
 const MAX_FONT_BYTES: u64 = 64 << 20;
 /// Most font files looked at when searching the font folders.
@@ -42,6 +49,16 @@ static FILE_CHECK: OnceLock<fn(&Path) -> std::result::Result<(), String>> = Once
 /// Set the check run on font paths before probing or reading them.
 pub fn set_font_file_check(check: fn(&Path) -> std::result::Result<(), String>) {
     let _ = FILE_CHECK.set(check);
+}
+
+/// Reads a font file (at most the byte cap it is given) where the disk is not where files are:
+/// the browser keeps them in memory, in a layer above this crate (#35442). Unset, font files are
+/// read from disk. The first reader set stays.
+static FILE_READER: OnceLock<fn(&Path, u64) -> std::result::Result<Vec<u8>, String>> = OnceLock::new();
+
+/// Set how font files are read instead of from disk.
+pub fn set_font_file_reader(read: fn(&Path, u64) -> std::result::Result<Vec<u8>, String>) {
+    let _ = FILE_READER.set(read);
 }
 
 /// The bytes of a font file and the face to use in it (collections hold several faces).
@@ -77,7 +94,7 @@ impl FontData {
     }
 }
 
-/// The bundled paper fallback for depth, counterbore and countersink symbols.
+/// The bundled paper fallback for diameter, depth, counterbore and countersink symbols.
 pub(crate) fn drawing_symbols() -> FontData {
     FontData { bytes: FontBytes::Builtin(DRAWING_SYMBOL_FONT), index: 0, weight: None }
 }
@@ -451,40 +468,286 @@ fn search_style(dirs: &[PathBuf], want: &str, bold: bool, italic: bool) -> Searc
     Search { found, started, stamped, uncertain: refused }
 }
 
+/// An installed font family and its preferred upright regular face on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledFamily {
+    pub name: String,
+    pub path: PathBuf,
+    pub index: u32,
+}
+
 /// The family names of the installed fonts, for choosing one by name: sorted, without repeats
 /// and without the built-in family. Only each file's name table is read.
 pub fn installed_families() -> Vec<String> {
     families_in(&font_dirs())
 }
 
+/// The installed font families together with each family's preferred upright regular face on disk.
+pub fn installed_family_faces() -> Vec<InstalledFamily> {
+    family_faces_in(&font_dirs())
+}
+
 /// The family names of the fonts under `dirs` (see [`installed_families`]).
 pub fn families_in(dirs: &[PathBuf]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::from([normalize(DEFAULT_FONT_FAMILY)]);
-    let mut out = Vec::new();
+    family_faces_in(dirs).into_iter().map(|family| family.name).collect()
+}
+
+/// The installed font families under `dirs` with each family's preferred upright regular face.
+/// Reads only small metadata tables (`name`, `head`, `OS/2`, `post` header) from each font file.
+pub fn family_faces_in(dirs: &[PathBuf]) -> Vec<InstalledFamily> {
+    let builtin = normalize(DEFAULT_FONT_FAMILY);
+    let mut best: HashMap<String, (RegularRank, InstalledFamily)> = HashMap::new();
     for path in font_files(dirs) {
-        for family in file_families(&path) {
-            let key = normalize(&family);
+        if fallback::placeholder(&path) {
+            continue;
+        }
+        for candidate in file_family_faces(&path) {
+            let key = normalize(&candidate.name);
             // Names starting with a dot are a system's private fonts.
-            if !key.is_empty() && !family.starts_with('.') && check_family(&family).is_ok() && seen.insert(key) {
-                out.push(family);
+            if key.is_empty() || key == builtin || candidate.name.starts_with('.') || check_family(&candidate.name).is_err() {
+                continue;
+            }
+            let entry = InstalledFamily { name: candidate.name, path: path.clone(), index: candidate.index };
+            match best.get_mut(&key) {
+                Some((rank, current)) if candidate.rank < *rank => {
+                    *rank = candidate.rank;
+                    *current = entry;
+                }
+                None => {
+                    best.insert(key, (candidate.rank, entry));
+                }
+                Some(_) => {}
             }
         }
     }
-    out.sort_by_cached_key(|f| f.to_lowercase());
+    let mut out: Vec<InstalledFamily> = best.into_values().map(|(_, family)| family).collect();
+    out.sort_by_cached_key(|f| f.name.to_lowercase());
     out
+}
+
+/// Preference order for choosing a family's representative upright regular face:
+/// upright before italic/oblique, non-bold before bold, nearest weight to 400, nearest width to 5 (Normal).
+type RegularRank = (bool, bool, u16, u16);
+
+struct FamilyFaceCandidate {
+    name: String,
+    index: u32,
+    rank: RegularRank,
 }
 
 /// Largest name table read when listing families.
 const MAX_NAME_TABLE: u32 = 1 << 20;
+/// Largest `cmap` table read during preview pre-filtering.
+const MAX_PREVIEW_CMAP: u32 = 8 << 20;
 
-/// The family names of each face of a font file, from its name tables alone.
-fn file_families(path: &Path) -> Vec<String> {
-    let names = face_tables(path, b"name", MAX_NAME_TABLE);
-    names
-        .iter()
-        .filter(|face| face.outlines)
-        .filter_map(|face| ttf_parser::name::Table::parse(face.table.as_deref()?).and_then(|table| family_name(&table)))
-        .collect()
+/// The family name and regular-upright rank of each outline face of a font file, from small metadata tables alone.
+fn file_family_faces(path: &Path) -> Vec<FamilyFaceCandidate> {
+    use std::io::{Read, Seek, SeekFrom};
+    if check_font_file(path).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
+    let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0; len];
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
+    };
+    let be16 = |b: &[u8], at: usize| b.get(at..at + 2).and_then(|s| s.try_into().ok()).map(u16::from_be_bytes);
+    let be32 = |b: &[u8], at: usize| b.get(at..at + 4).and_then(|s| s.try_into().ok()).map(u32::from_be_bytes);
+    let Some(head) = read_at(0, 12) else { return Vec::new() };
+    let faces: Vec<u32> = if head.starts_with(b"ttcf") {
+        let count = be32(&head, 8).unwrap_or(0).min(64) as usize;
+        read_at(12, count * 4).map(|b| (0..count).filter_map(|i| be32(&b, i * 4)).collect()).unwrap_or_default()
+    } else {
+        vec![0]
+    };
+    let mut out = Vec::new();
+    for (index, face_offset) in (0u32..).zip(faces) {
+        let Some(dir) = read_at(u64::from(face_offset), 12) else { continue };
+        let tables = usize::from(be16(&dir, 4).unwrap_or(0).min(512));
+        let Some(records) = read_at(u64::from(face_offset) + 12, tables * 16) else { continue };
+        let find_table = |want: &[u8; 4]| -> Option<(u32, u32)> {
+            let record = (0..tables).map(|i| i * 16).find(|&r| records.get(r..r + 4) == Some(want))?;
+            Some((be32(&records, record + 8)?, be32(&records, record + 12)?))
+        };
+        let outlines = find_table(b"glyf").or_else(|| find_table(b"CFF ")).or_else(|| find_table(b"CFF2")).is_some();
+        if !outlines {
+            continue;
+        }
+        let Some((name_off, name_len)) = find_table(b"name") else { continue };
+        if name_len == 0 || name_len > MAX_NAME_TABLE {
+            continue;
+        }
+        let Some(name_bytes) = read_at(u64::from(name_off), name_len as usize) else { continue };
+        let Some(name) = ttf_parser::name::Table::parse(&name_bytes).and_then(|table| family_name(&table)) else {
+            continue;
+        };
+        let head_bytes = find_table(b"head").and_then(|(off, len)| read_at(u64::from(off), len.min(54) as usize));
+        let os2_bytes = find_table(b"OS/2").and_then(|(off, len)| read_at(u64::from(off), len.min(108) as usize));
+        let post_bytes = find_table(b"post").and_then(|(off, len)| read_at(u64::from(off), len.min(16) as usize));
+        let mac_style = head_bytes.as_deref().and_then(|b| be16(b, 44)).unwrap_or(0);
+        let weight = os2_bytes.as_deref().and_then(|b| be16(b, 4)).filter(|&w| w > 0).unwrap_or(400);
+        let width = os2_bytes.as_deref().and_then(|b| be16(b, 6)).filter(|&w| w > 0).unwrap_or(5);
+        let fs_selection = os2_bytes.as_deref().and_then(|b| be16(b, 62)).unwrap_or(0);
+        let italic_angle = post_bytes.as_deref().and_then(|b| be32(b, 4)).unwrap_or(0);
+        // `fsSelection`: bit 0 = ITALIC, bit 5 = BOLD, bit 9 = OBLIQUE.
+        // `macStyle`: bit 0 = Bold, bit 1 = Italic.
+        let is_italic = (fs_selection & 0x0201 != 0) || (mac_style & 0x0002 != 0) || italic_angle != 0;
+        let is_bold = (fs_selection & 0x0020 != 0) || (mac_style & 0x0001 != 0);
+        let rank = (is_italic, is_bold, weight.abs_diff(400), width.abs_diff(5));
+        out.push(FamilyFaceCandidate { name, index, rank });
+    }
+    out
+}
+
+/// Whether raw `OS/2` table bytes mark the face as pictorial or symbol-only.
+fn os2_is_symbol_only(os2: &[u8]) -> bool {
+    let be16 = |at: usize| os2.get(at..at + 2).and_then(|s| s.try_into().ok()).map(u16::from_be_bytes);
+    let be32 = |at: usize| os2.get(at..at + 4).and_then(|s| s.try_into().ok()).map(u32::from_be_bytes);
+    // PANOSE bFamilyType == 5 (Pictorial).
+    if os2.get(32) == Some(&5) {
+        return true;
+    }
+    // sFamilyClass high byte == 12 (Symbolic).
+    if be16(30).is_some_and(|class| (class >> 8) == 12) {
+        return true;
+    }
+    // Version >= 1: ulCodePageRange1 == 0x8000_0000 (Symbol-only; Latin-1 and other codepages unset).
+    if be16(0).is_some_and(|version| version >= 1) && be32(78) == Some(0x8000_0000) {
+        return true;
+    }
+    false
+}
+
+/// Whether `cmap` has a Windows Symbol subtable (`(Windows, 0)`), covers every non-whitespace
+/// character of `sample` through Unicode subtables, and does not collapse distinct characters
+/// onto one glyph.
+fn cmap_supports_preview(cmap: &ttf_parser::cmap::Table<'_>, sample: &str) -> bool {
+    if cmap.subtables.into_iter().any(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 0) {
+        return false;
+    }
+    let mut first_char: Option<char> = None;
+    let mut first_gid: Option<u16> = None;
+    let mut distinct_chars = false;
+    let mut distinct_gids = false;
+    for ch in sample.chars().filter(|c| !c.is_whitespace()) {
+        let gid = cmap.subtables.into_iter().filter(|s| s.is_unicode()).find_map(|s| s.glyph_index(u32::from(ch)).filter(|g| g.0 != 0));
+        let Some(gid) = gid else { return false };
+        match (first_char, first_gid) {
+            (None, _) => {
+                first_char = Some(ch);
+                first_gid = Some(gid.0);
+            }
+            (Some(fc), Some(fg)) => {
+                if ch != fc {
+                    distinct_chars = true;
+                }
+                if gid.0 != fg {
+                    distinct_gids = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    first_char.is_some() && (!distinct_chars || distinct_gids)
+}
+
+/// Whether `data` at `index` is a readable, non-symbol outline face whose Unicode character map
+/// covers every non-whitespace character of `sample` with non-empty outlines.
+pub fn face_suitable_for_preview(data: &[u8], index: u32, sample: &str) -> bool {
+    let Ok(face) = ttf_parser::Face::parse(data, index) else { return false };
+    let tables = face.tables();
+    if tables.glyf.is_none() && tables.cff.is_none() && tables.cff2.is_none() {
+        return false;
+    }
+    if face.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).is_some_and(os2_is_symbol_only) {
+        return false;
+    }
+    let Some(cmap) = tables.cmap else { return false };
+    if !cmap_supports_preview(&cmap, sample) {
+        return false;
+    }
+    for ch in sample.chars().filter(|c| !c.is_whitespace()) {
+        let Some(gid) = face.glyph_index(ch).filter(|g| g.0 != 0) else { return false };
+        let Some(bbox) = face.glyph_bounding_box(gid) else { return false };
+        if bbox.x_max <= bbox.x_min || bbox.y_max <= bbox.y_min {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads a font file for dropdown preview if it passes the file policy check, stays within
+/// `max_bytes`, and passes a cheap table-level check (`OS/2` + `cmap`) before loading full outlines.
+/// Returns `None` for symbol-only, non-covering, oversized, or unreadable fonts.
+pub fn preview_font_bytes(path: &Path, index: u32, sample: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if fallback::placeholder(path) || check_font_file(path).is_err() {
+        return None;
+    }
+    let limit = max_bytes.min(MAX_FONT_BYTES);
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 || len > limit {
+        return None;
+    }
+    // Stage 1: inspect only the target face's table directory, `OS/2`, and `cmap` so symbol or
+    // non-Latin fonts are rejected without reading megabytes of outlines.
+    {
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut read_at = |offset: u64, size: usize| -> Option<Vec<u8>> {
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            let mut buf = vec![0; size];
+            file.read_exact(&mut buf).ok()?;
+            Some(buf)
+        };
+        let be16 = |b: &[u8], at: usize| b.get(at..at + 2).and_then(|s| s.try_into().ok()).map(u16::from_be_bytes);
+        let be32 = |b: &[u8], at: usize| b.get(at..at + 4).and_then(|s| s.try_into().ok()).map(u32::from_be_bytes);
+        let head = read_at(0, 12)?;
+        let face_offset = if head.starts_with(b"ttcf") {
+            let count = be32(&head, 8)?.min(64);
+            if index >= count {
+                return None;
+            }
+            let offsets = read_at(12, count as usize * 4)?;
+            be32(&offsets, index as usize * 4)?
+        } else if index == 0 {
+            0
+        } else {
+            return None;
+        };
+        let dir = read_at(u64::from(face_offset), 12)?;
+        let tables = usize::from(be16(&dir, 4)?.min(512));
+        let records = read_at(u64::from(face_offset) + 12, tables * 16)?;
+        let find_table = |want: &[u8; 4]| -> Option<(u32, u32)> {
+            let record = (0..tables).map(|i| i * 16).find(|&r| records.get(r..r + 4) == Some(want))?;
+            Some((be32(&records, record + 8)?, be32(&records, record + 12)?))
+        };
+        find_table(b"glyf").or_else(|| find_table(b"CFF ")).or_else(|| find_table(b"CFF2"))?;
+        if let Some((off, size)) = find_table(b"OS/2")
+            && let Some(os2) = read_at(u64::from(off), size.min(108) as usize)
+            && os2_is_symbol_only(&os2)
+        {
+            return None;
+        }
+        let (cmap_off, cmap_len) = find_table(b"cmap")?;
+        if cmap_len == 0 || cmap_len > MAX_PREVIEW_CMAP {
+            return None;
+        }
+        let cmap_bytes = read_at(u64::from(cmap_off), cmap_len as usize)?;
+        let cmap = ttf_parser::cmap::Table::parse(&cmap_bytes)?;
+        if !cmap_supports_preview(&cmap, sample) {
+            return None;
+        }
+    }
+    // Stage 2: bounded full read + full outline bounding-box verification.
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(len.min(limit) as usize);
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit || !face_suitable_for_preview(&bytes, index, sample) {
+        return None;
+    }
+    Some(bytes)
 }
 
 /// One table of one face of a font file, and what its table directory says of the face.
@@ -1069,6 +1332,14 @@ fn check_font_file(path: &Path) -> std::result::Result<(), String> {
 /// A font file's bytes (bounded in size).
 fn read_file(path: &Path) -> std::result::Result<Vec<u8>, String> {
     check_font_file(path)?;
+    if let Some(read) = FILE_READER.get() {
+        return read(path, MAX_FONT_BYTES);
+    }
+    read_from_disk(path)
+}
+
+/// A font file's bytes from disk (bounded in size).
+fn read_from_disk(path: &Path) -> std::result::Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a file".into());
@@ -1241,6 +1512,26 @@ mod tests {
         assert!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_NAME))).is_some());
         assert_eq!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_PATH))), None);
         assert_eq!(font_file_path(&"a".repeat(MAX_FONT_NAME + 1)), None);
+    }
+
+    /// #35442: in the browser a font file is in memory, not on disk; the reader the layer above
+    /// sets reads it. Every other path still reads from disk, as the other tests expect.
+    #[test]
+    fn a_font_file_is_read_with_the_reader_set_for_it() {
+        const KEPT: &str = "/upload/KeptInMemory.ttf";
+        set_font_file_reader(|path, max| {
+            if path != Path::new(KEPT) {
+                return read_from_disk(path);
+            }
+            assert_eq!(max, MAX_FONT_BYTES, "the reader is given the font size cap");
+            Ok(DEFAULT_FONT.to_vec())
+        });
+        assert!(!Path::new(KEPT).exists());
+        let data = font_data(Some(KEPT)).unwrap();
+        assert_eq!(data.path(), Some(Path::new(KEPT)));
+        assert_eq!(data.bytes(), DEFAULT_FONT);
+        let missing = font_data(Some("/upload/NotKept.ttf")).err().unwrap();
+        assert!(missing.to_string().contains("font file `/upload/NotKept.ttf`"), "{missing}");
     }
 
     #[test]

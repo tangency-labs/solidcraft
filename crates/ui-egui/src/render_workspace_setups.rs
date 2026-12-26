@@ -495,7 +495,7 @@ fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current:
 }
 
 /// Compare the complete authoring source, excluding saved Render settings, drawings, review
-/// pictures and user parameter groups.
+/// pictures, modelling-only identification colours and user parameter groups.
 /// Stable body labels alone do not prove that geometry or its material is unchanged.
 pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solidcraft_engine::doc::Document>) -> bool {
     if app.session.model.is_stale() {
@@ -513,6 +513,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 render: _,
                 drawings: _,
                 markup_images: _,
+                identification: _,
                 view_frame: _,
                 load_warnings: _,
                 faces_renumbered: _,
@@ -524,6 +525,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 container_generator: _,
                 kernel: _,
                 deleted_feature_names: _,
+                // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
+                kept_faces: _,
                 user_parameter_groups: _,
                 // Design notes record changes; they draw nothing.
                 design_notes: _,

@@ -28,6 +28,28 @@ fn reads_a_transformed_indexed_face_set() {
     assert_eq!(mesh.warnings, Vec::<String>::new());
 }
 
+/// A concave face (an L of area 3, from a corner that does not see the others) keeps its notch,
+/// and `ccw FALSE` still turns its triangles over.
+#[test]
+fn a_concave_face_keeps_its_notch() {
+    for (ccw, up) in [("TRUE", 1.0), ("FALSE", -1.0)] {
+        let source = format!(
+            "#VRML V2.0 utf8\nShape {{ geometry IndexedFaceSet {{ convex FALSE ccw {ccw} coord Coordinate {{ point [ 2 0 0, 2 1 0, 1 1 0, 1 2 0, 0 2 0, 0 0 0 ] }} coordIndex [ 0, 1, 2, 3, 4, 5, -1 ] }} }}\n"
+        );
+        let mesh = read_vrml(source.as_bytes(), "ell.wrl").unwrap();
+        let areas: Vec<f64> = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+                0.5 * (b - a).cross(c - a).z * up
+            })
+            .collect();
+        assert_eq!(areas.len(), 4);
+        assert!(areas.iter().all(|a| *a > 0.0) && (areas.iter().sum::<f64>() - 3.0).abs() < 1e-12, "{areas:?}");
+    }
+}
+
 #[test]
 fn resolves_def_use_and_counts_primitives() {
     let source = r#"#VRML V2.0 utf8
@@ -158,5 +180,27 @@ fn a_switch_draws_the_choice_that_which_choice_names() {
     assert!(triangles("whichChoice 2").is_err(), "a choice the switch does not have draws nothing, so no geometry");
     for huge in ["whichChoice 600000", "whichChoice 1e300"] {
         assert!(triangles(huge).is_err(), "{huge}: a choice far past the last draws nothing, not the first");
+    }
+}
+
+/// A `ROUTE` (three words), an `EXTERNPROTO` (which has no body) and a `PROTO` (whose interface may
+/// hold a node of its own) draw nothing, and leave the shape after them as it is. A comma between
+/// their parts is white space.
+#[test]
+fn a_route_or_a_prototype_leaves_the_shape_after_it() {
+    let shape = "Shape { geometry Box { size 2 2 2 } }\n";
+    for before in [
+        "ROUTE clock.fraction_changed TO turn.set_fraction\n",
+        "EXTERNPROTO Bolt [ field SFFloat length ] \"bolt.wrl\"\n",
+        "EXTERNPROTO Bolt [ ] [ \"bolt.wrl\" \"http://example.com/bolt.wrl\" ]\n",
+        "ROUTE clock.fraction_changed, TO, turn.set_fraction,\n",
+        "EXTERNPROTO, Bolt, [ ], \"bolt.wrl\",\n",
+        "PROTO Bolt, [ ], { Shape { geometry Box { size 3 3 3 } } }\n",
+        "PROTO Bolt [ field SFNode head Sphere { } field SFFloat length 3 ] { Group { children [ Shape { geometry Sphere { } } ] } }\n",
+    ] {
+        let mesh = read_vrml(format!("#VRML V2.0 utf8\n{before}{shape}").as_bytes(), "part.wrl").unwrap();
+        assert_eq!(mesh.triangles.len(), 12, "{before}");
+        let both = read_vrml(format!("#VRML V2.0 utf8\n{shape}{before}{shape}").as_bytes(), "part.wrl").unwrap();
+        assert_eq!(both.triangles.len(), 24, "{before}");
     }
 }
