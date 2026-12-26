@@ -3671,7 +3671,11 @@ impl<'a> FindClippedRadiusEfo<'a> {
 /// temporarily enabled (`SmTemporaryChangeValue` on `GetOutOfBoundsEnabled` of
 /// `SM_CAST_PTR(SmBSplineSurface, ..)`: B-splines, planes and surfaces of revolution;
 /// only the `SmBSplineSurface` member changes, not a revolution's generator).
-fn evaluate_point_out_of_bounds(k: &Kernel, base: &Surface, uv: Point2) -> Result<Point3> {
+pub(in crate::blend::fillet_solver) fn evaluate_point_out_of_bounds(
+    k: &Kernel,
+    base: &Surface,
+    uv: Point2,
+) -> Result<Point3> {
     // the flag is set on the surface itself upstream: evaluate an exact copy
     let mut s = base.clone_for_evaluation()?;
     match s.kind_mut() {

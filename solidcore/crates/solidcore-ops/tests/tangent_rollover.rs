@@ -10344,6 +10344,522 @@ mod strip_step {
     }
 }
 
+/// A block with a cove on its side, under an end that leans back from a line across the cove
+/// (SolidCraft #40653). The block's profile in (y, z), drawn through x from -50: (-13, 0),
+/// (12, 0), (12, 20), (22, 40), (-13, 40), with the hollow corner (12, 20) between the wall W
+/// (y = 12) and the leaning side S rounded by the cove: a cylinder of radius `cove` about the
+/// line through (12 + cove, z0) along x, z0 = 20 - cove tan(theta / 2), theta = atan(1 / 2) the
+/// angle between W and S. The end face E, x = 15, stops at the ridge z = zr, a line across the
+/// cove, and above the ridge the end is the plane L through it leaning back 30 degrees:
+/// x = 15 - (z - zr) / sqrt(3).
+///
+/// The round of radius r of E's edge with W and the cove ends at the ridge. Its ball stays
+/// tangent to E's plane and to the side W + C + S as a set: its centre is at x = 15 - r and r
+/// under the side, so its contact passes from the wall onto the cove and, above the ridge, from
+/// the cove onto S, each at the tangent line, with its foot on E's plane past the ridge. The
+/// round is a cylinder on W, a torus on the cove and a cylinder on S, the last two cut by L from
+/// Q, the end of the rail on E at the ridge, through K, where L crosses the ball section at the
+/// tangent line of the cove with S, to R, the end of the rail on S at z = zr + sqrt(3) r.
+///
+/// The definition's volume: a point of the block at a depth t < r under the side and at
+/// x > 15 - r is taken off where no ball holds it, `(x - (15 - r))^2 + (r - t)^2 > r^2`, so the
+/// round takes the integral over the strip 0 < t < r under the side of
+/// `max(0, xmax(z) - (15 - r) - sqrt(2 r t - t^2))`, xmax the end's x at the height z. The
+/// values below are that integral under W, under the cove (in polar coordinates about its
+/// axis) and under S, in closed form along the side and by Gauss-Legendre quadrature at 40
+/// digits over t, split where the limits change form; a cubature of the same set over (y, z)
+/// without the three zones agrees to its 1e-3.
+mod cove_under_a_leaning_end {
+    use super::*;
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_ops::PointClass;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Block {
+        pub cove: f64,
+        /// The cove is made by rounding the profile's corner, not drawn in the profile.
+        pub rounded: bool,
+        /// The body is read back from its record, as an application holds a body and as a
+        /// STEP file gives it: the end face's plane then spans the face, z from 0 to the
+        /// ridge, where the built body's spans the cut's outline, z from -6.
+        pub recorded: bool,
+    }
+
+    /// The cove drawn in the profile.
+    const fn drawn(cove: f64) -> Block {
+        Block {
+            cove,
+            rounded: false,
+            recorded: false,
+        }
+    }
+
+    impl Block {
+        fn theta() -> f64 {
+            det::atan2(1.0, 2.0)
+        }
+        /// The height of the tangent line of the wall with the cove.
+        fn z0(&self) -> f64 {
+            20.0 - self.cove * (5.0_f64.sqrt() - 2.0)
+        }
+        /// The height of the ridge, `cove (1 - cos 30 deg)` above that line.
+        fn ridge(&self) -> f64 {
+            self.z0() + self.cove * (1.0 - 0.75_f64.sqrt())
+        }
+        /// The tangent line of the cove with S, in (y, z).
+        fn t(&self) -> [f64; 2] {
+            let th = Self::theta();
+            [
+                12.0 + self.cove - self.cove * det::cos(th),
+                self.z0() + self.cove * det::sin(th),
+            ]
+        }
+        fn profile(&self) -> Region2 {
+            let v = Vec2::new;
+            let (r, z0, t) = (self.cove, self.z0(), self.t());
+            let mut segs = vec![Seg2::Line {
+                a: v(-13.0, 0.0),
+                b: v(12.0, 0.0),
+            }];
+            if self.rounded {
+                segs.push(Seg2::Line {
+                    a: v(12.0, 0.0),
+                    b: v(12.0, 20.0),
+                });
+                segs.push(Seg2::Line {
+                    a: v(12.0, 20.0),
+                    b: v(22.0, 40.0),
+                });
+            } else {
+                segs.push(Seg2::Line {
+                    a: v(12.0, 0.0),
+                    b: v(12.0, z0),
+                });
+                segs.push(Seg2::Arc {
+                    center: v(12.0 + r, z0),
+                    radius: r,
+                    start: PI,
+                    sweep: -Self::theta(),
+                });
+                segs.push(Seg2::Line {
+                    a: v(t[0], t[1]),
+                    b: v(22.0, 40.0),
+                });
+            }
+            segs.push(Seg2::Line {
+                a: v(22.0, 40.0),
+                b: v(-13.0, 40.0),
+            });
+            segs.push(Seg2::Line {
+                a: v(-13.0, 40.0),
+                b: v(-13.0, 0.0),
+            });
+            Region2 {
+                outer: Loop2 { segs },
+                holes: vec![],
+            }
+        }
+
+        pub fn build(&self) -> Body {
+            let b = extrude_planar_regions(&Plane::YZ, &[self.profile()], -50.0, 60.0).unwrap();
+            if self.rounded {
+                let e = edge_at(&b, [0.0, 12.0, 20.0]);
+                blend(&b, Blend::Round, &[e], &[self.cove], &[], Corners::Filled).unwrap();
+            }
+            let zr = self.ridge();
+            let xt = 15.0 - (46.0 - zr) / 3.0_f64.sqrt();
+            // (x, z) drawn as (x, -z) on the XZ plane
+            let outline = [
+                [-70.0, -6.0],
+                [15.0, -6.0],
+                [15.0, zr],
+                [xt, 46.0],
+                [-70.0, 46.0],
+            ];
+            let mut points: Vec<Vec2> = outline.iter().map(|q| Vec2::new(q[0], -q[1])).collect();
+            points.reverse();
+            let region = Region2 {
+                outer: Loop2::polygon(&points),
+                holes: vec![],
+            };
+            let prism = extrude_planar_regions(&Plane::XZ, &[region], -70.0, 70.0).unwrap();
+            let made = boolean(b, prism, BooleanOp::Intersect).unwrap().unwrap();
+            if !self.recorded {
+                return made;
+            }
+            let (record, _) = made.to_record().unwrap();
+            Body::from_record(&record, true).unwrap().0
+        }
+
+        /// The round of radius `r` of E's edge with the cove, picked 0.12 below the ridge, and
+        /// with the wall.
+        pub fn round(&self, r: f64) -> Result<Body, Error> {
+            fixes();
+            let b = self.build();
+            let z = self.ridge() - 0.12;
+            let d = z - self.z0();
+            let on_cove = [
+                15.0,
+                12.0 + self.cove - (self.cove * self.cove - d * d).sqrt(),
+                z,
+            ];
+            let chain = [
+                edge_at(&b, on_cove),
+                edge_at(&b, [15.0, 12.0, 0.5 * self.z0()]),
+            ];
+            blend(&b, Blend::Round, &chain, &[r, r], &[], Corners::Filled)?;
+            Ok(b)
+        }
+
+        /// The distance from (y, z) to the side as a set: the wall up to its tangent line with
+        /// the cove, the cove inside its sector, S from its tangent line to the top.
+        fn side_distance(&self, y: f64, z: f64) -> f64 {
+            let (r, z0, th, t) = (self.cove, self.z0(), Self::theta(), self.t());
+            let wall = det::hypot(y - 12.0, z - z.clamp(0.0, z0));
+            let yc = 12.0 + r;
+            let angle = det::atan2(z - z0, yc - y).clamp(0.0, th);
+            let cove = det::hypot(
+                y - (yc - r * det::cos(angle)),
+                z - (z0 + r * det::sin(angle)),
+            );
+            let along = [det::sin(th), det::cos(th)];
+            let s = ((y - t[0]) * along[0] + (z - t[1]) * along[1])
+                .clamp(0.0, (40.0 - t[1]) / along[1]);
+            let slant = det::hypot(y - t[0] - s * along[0], z - t[1] - s * along[1]);
+            wall.min(cove).min(slant)
+        }
+
+        /// The vertices of the round of radius `r` that closed forms give: Q and R, the foot
+        /// on the side of the ball section at the tangent line of the cove with S, the feet
+        /// of the section at the tangent line of the wall with the cove, and the feet on the
+        /// bottom.
+        fn vertices(&self, r: f64) -> Vec<[f64; 3]> {
+            let (z0, zr, t) = (self.z0(), self.ridge(), self.t());
+            let reach = self.cove + r;
+            let q = 12.0 + self.cove - (reach * reach - (zr - z0) * (zr - z0)).sqrt();
+            let zs = zr + 3.0_f64.sqrt() * r;
+            vec![
+                [15.0, q, zr],
+                [15.0 - r, t[0] + 0.5 * (zs - t[1]), zs],
+                [15.0 - r, t[0], t[1]],
+                [15.0, 12.0 - r, z0],
+                [15.0 - r, 12.0, z0],
+                [15.0, 12.0 - r, 0.0],
+                [15.0 - r, 12.0, 0.0],
+            ]
+        }
+    }
+
+    /// The round of radius `r` of `block` is the definition's: valid at every check level, of
+    /// the definition's `volume` within 1e-6, with a vertex within 1e-9 of each of
+    /// [`Block::vertices`] and of `k`, and of three faces every sampled point of which lies on
+    /// a ball of radius `r` whose centre (the point `r` along the face's normal, on one side
+    /// of it) is at x = 15 - r and `r` from the side as a set ([`Block::side_distance`]),
+    /// within 1e-9, and not outside the block. A face of the
+    /// round is one with a point inside it off the block's boundary; the samples are 9 points
+    /// along each of its edges and those of a 9 x 9 grid of the box of their parameters on
+    /// the surface that are in the face.
+    fn assert_definition(block: Block, r: f64, volume: f64, k: [f64; 3]) {
+        use solidcore::nurbs::knots::Side as KnotSide;
+        use solidcore::query::api_queries::surface_closest_point;
+        use solidcore::query::face::p1::point_on_face;
+        use solidcore::topology::{edge, face::p2 as face};
+        const TOL: f64 = 1e-9;
+        let what = format!("{block:?} r {r}");
+        let made = block.round(r).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(
+            made.check(CheckLevel::All).unwrap().is_valid(),
+            "{what}: not valid"
+        );
+        let got = made.volume(1e-12).unwrap();
+        assert!(
+            (got - volume).abs() <= 1e-6,
+            "{what}: volume {got}, the definition's {volume} (off by {:e})",
+            got - volume
+        );
+        for want in block.vertices(r).into_iter().chain([k]) {
+            let d = nearest_vertex(&made, want);
+            assert!(d <= TOL, "{what}: no vertex at {want:?} (nearest {d:e})");
+        }
+        let input = block.build();
+        let within = made.tolerance().unwrap();
+        let (kernel, mut b) = common::kernel_copy(&made);
+        let faces: Vec<_> = b.face_list().to_vec();
+        let edges: Vec<_> = b.edge_list().to_vec();
+        let mut round_faces = 0;
+        for f in faces {
+            let surface = face::surface(&b, f).unwrap().unwrap().clone();
+            let mut rim = vec![];
+            for &e in &edges {
+                if !edge::faces(&b, e, None).unwrap().contains(&f) {
+                    continue;
+                }
+                let record = b.edge(e).unwrap();
+                let (curve, ivl) = (record.curve.as_ref().unwrap(), record.interval);
+                for i in 0..9 {
+                    let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 8.0;
+                    rim.push(curve.evaluate_point(&kernel, t).unwrap());
+                }
+            }
+            let uvs: Vec<_> = rim
+                .iter()
+                .map(|&p| surface_closest_point(&kernel, &surface, p).unwrap().uvs[0])
+                .collect();
+            let low = uvs
+                .iter()
+                .fold([f64::INFINITY; 2], |m, uv| [m[0].min(uv.x), m[1].min(uv.y)]);
+            let high = uvs.iter().fold([f64::NEG_INFINITY; 2], |m, uv| {
+                [m[0].max(uv.x), m[1].max(uv.y)]
+            });
+            let mut inside = vec![];
+            for i in 1..=9 {
+                for j in 1..=9 {
+                    let uv = solidcore::Vec2::new(
+                        low[0] + (high[0] - low[0]) * f64::from(i) / 10.0,
+                        low[1] + (high[1] - low[1]) * f64::from(j) / 10.0,
+                    );
+                    let p = surface.evaluate_point(&kernel, uv).unwrap();
+                    if point_on_face(&kernel, &mut b, f, p, 1e-7)
+                        .unwrap()
+                        .is_some()
+                    {
+                        inside.push(p);
+                    }
+                }
+            }
+            let class = |p: solidcore::Vec3| input.classify_point([p.x, p.y, p.z]).unwrap();
+            if inside
+                .first()
+                .is_none_or(|&p| class(p) == PointClass::OnBoundary)
+            {
+                continue;
+            }
+            round_faces += 1;
+            for &p in inside.iter().chain(&rim) {
+                assert!(
+                    class(p) != PointClass::Outside,
+                    "{what}: {p:?} of the round is outside the block"
+                );
+                // on the surface: an edge's curve is the surface's only within the body's
+                // tolerance
+                let uv = surface_closest_point(&kernel, &surface, p).unwrap().uvs[0];
+                let on = surface.evaluate_point(&kernel, uv).unwrap();
+                let off = on.distance(p);
+                assert!(off <= within, "{what}: {p:?} is {off:e} off its face");
+                let n = surface
+                    .evaluate_normal(&kernel, uv, KnotSide::Left, KnotSide::Left)
+                    .unwrap();
+                // the centre is on one side of the surface; on the rail on the side both are
+                // on the offset of the end face's plane
+                let under = |c: solidcore::Vec3| (c.x - (15.0 - r)).abs();
+                let off_side = |c: solidcore::Vec3| (block.side_distance(c.y, c.z) - r).abs();
+                let (c0, c1) = (on - n * r, on + n * r);
+                let c = if under(c0) + off_side(c0) <= under(c1) + off_side(c1) {
+                    c0
+                } else {
+                    c1
+                };
+                assert!(
+                    under(c) <= TOL,
+                    "{what}: the ball at {p:?} is {:e} off the offset of the end face's plane",
+                    under(c)
+                );
+                assert!(
+                    off_side(c) <= TOL,
+                    "{what}: the ball at {p:?} is {:e} off the side",
+                    off_side(c)
+                );
+            }
+        }
+        assert_eq!(round_faces, 3, "{what}: the faces of the round");
+        assert_eq!(made.counts().unwrap(), [12, 28, 18], "{what}");
+    }
+
+    /// The blocks are what the expected values were worked out on: their volumes and counts.
+    #[test]
+    fn the_blocks_with_a_cove_under_a_leaning_end_have_their_volumes_and_counts() {
+        fixes();
+        for (cove, volume) in [
+            (4.0, 67705.178226469793),
+            (6.0, 67638.421511255254),
+            (7.0, 67605.632575743525),
+        ] {
+            for (rounded, recorded) in [(false, false), (true, false), (false, true)] {
+                let b = Block {
+                    cove,
+                    rounded,
+                    recorded,
+                }
+                .build();
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                assert!((b.volume(1e-12).unwrap() - volume).abs() <= 1e-8);
+                assert_eq!(b.counts().unwrap(), [9, 21, 14]);
+            }
+        }
+    }
+
+    /// The controls: rounds whose last section's foot on the end face's plane is within half
+    /// the plane's span of the face, which the solve of the planned end's sections reached
+    /// before it held the plan's feet.
+    #[test]
+    fn a_round_under_a_leaning_end_whose_cut_ends_near_the_ridge_is_the_definition_s() {
+        assert_definition(
+            drawn(4.0),
+            2.6,
+            67675.213957368908,
+            [14.11080181638587, 11.84793036624024, 21.13176290688072],
+        );
+        assert_definition(
+            drawn(4.0),
+            3.2,
+            67659.232317943114,
+            [14.04033509556554, 11.60382648483309, 21.2538148475843],
+        );
+    }
+
+    /// A round of 4.2 beside a cove of 4: the plan's last section, a radius past the farthest
+    /// point of the cut by the leaning end, has its foot on the end face's plane 12.9 above
+    /// the ridge, and the plane spans 25.6 below it. The sections of a planned end were
+    /// solved over the support's own parameters carried on by half their span, 12.8 here, so
+    /// the foot was not found and the round was refused ("Fillet Surface Computation
+    /// Failure"); before the end was planned the cove was carried on past its tangent line
+    /// with S and the round left 1.11 too much.
+    #[test]
+    fn a_round_of_4_2_beside_a_cove_of_4_under_a_leaning_end_is_the_definition_s() {
+        assert_definition(
+            drawn(4.0),
+            4.2,
+            67624.426086714447,
+            [13.91855825128111, 11.18197912186101, 21.46473852907034],
+        );
+    }
+
+    /// A round of 5.6 beside a cove of 4.
+    #[test]
+    fn a_round_of_5_6_beside_a_cove_of_4_under_a_leaning_end_is_the_definition_s() {
+        assert_definition(
+            drawn(4.0),
+            5.6,
+            67557.617139762468,
+            [13.74338144575463, 10.57514886690205, 21.76815365654981],
+        );
+    }
+
+    /// A round of 5.6 beside a cove of 6 made by a round of the block's corner.
+    #[test]
+    fn a_round_of_5_6_beside_a_cove_of_6_made_by_a_round_is_the_definition_s() {
+        assert_definition(
+            Block {
+                cove: 6.0,
+                rounded: true,
+                recorded: false,
+            },
+            5.6,
+            67492.378484263268,
+            [13.46382527220864, 11.0708394897374, 22.04817239013256],
+        );
+    }
+
+    /// A round of 4.2 beside a cove of 6 drawn as an arc.
+    #[test]
+    fn a_round_of_4_2_beside_a_cove_of_6_under_a_leaning_end_is_the_definition_s() {
+        assert_definition(
+            drawn(6.0),
+            4.2,
+            67558.512632439752,
+            [13.63143070622153, 11.65144174440733, 21.7578712627976],
+        );
+    }
+
+    /// A round of 4.2 beside a cove of 7.
+    #[test]
+    fn a_round_of_4_2_beside_a_cove_of_7_under_a_leaning_end_is_the_definition_s() {
+        assert_definition(
+            drawn(7.0),
+            4.2,
+            67526.139605521796,
+            [13.4837829419781, 11.87202569338905, 21.91151131080695],
+        );
+    }
+
+    /// Larger rounds, up to near the radius at which the cut by the leaning end reaches the
+    /// block's top (11.78 beside a cove of 4), where the last section's foot is farthest past
+    /// the end face.
+    #[test]
+    fn a_round_of_9_beside_a_cove_of_4_under_a_leaning_end_is_the_definition_s() {
+        assert_definition(
+            drawn(4.0),
+            9.0,
+            67298.881942663913,
+            [13.3088186899277, 9.069779322563286, 22.5208384287192],
+        );
+    }
+
+    #[test]
+    fn a_round_of_11_beside_a_cove_of_4_under_a_leaning_end_is_the_definition_s() {
+        assert_definition(
+            drawn(4.0),
+            11.0,
+            67076.110217657516,
+            [13.05064319508524, 8.175433173890499, 22.96801150305559],
+        );
+    }
+
+    /// The block read back from its record.
+    const fn read_back(cove: f64) -> Block {
+        Block {
+            cove,
+            rounded: false,
+            recorded: true,
+        }
+    }
+
+    /// The same rounds on the block read back from its record, as a STEP file gives it: the
+    /// end face's plane then spans the face alone, 19.6 below the ridge, so the solve of the
+    /// sections reached 9.8 above it and the rounds of 3.2, whose last foot is 9.83 above,
+    /// were refused on the body read back while the built body took them.
+    #[test]
+    fn a_round_of_3_2_beside_a_cove_of_4_of_a_block_read_back_is_the_definition_s() {
+        assert_definition(
+            read_back(4.0),
+            3.2,
+            67659.232317943114,
+            [14.04033509556554, 11.60382648483309, 21.2538148475843],
+        );
+    }
+
+    #[test]
+    fn a_round_of_3_2_beside_a_cove_of_6_of_a_block_read_back_is_the_definition_s() {
+        assert_definition(
+            read_back(6.0),
+            3.2,
+            67592.958308740026,
+            [13.74480807333803, 12.04419246495565, 21.56149590252344],
+        );
+    }
+
+    #[test]
+    fn a_round_of_4_2_beside_a_cove_of_4_of_a_block_read_back_is_the_definition_s() {
+        assert_definition(
+            read_back(4.0),
+            4.2,
+            67624.426086714447,
+            [13.91855825128111, 11.18197912186101, 21.46473852907034],
+        );
+    }
+
+    #[test]
+    fn a_round_of_5_6_beside_a_cove_of_7_of_a_block_read_back_is_the_definition_s() {
+        assert_definition(
+            read_back(7.0),
+            5.6,
+            67460.339926171191,
+            [13.3205864172397, 11.3066963484579, 22.19417598327252],
+        );
+    }
+}
+
 /// Sphere R=32 cut at `y <= 18, x >= 0` joined to a tangent cylinder R=32 along `-Z` (or `+Z`
 /// when `tail_sign > 0`), with an R4 convex rim round along both rim edges (producing a smooth
 /// cylinder-fillet | sphere-torus seam at `z = 0`) and a concentric R30 spherical boss (`x >= 0`).

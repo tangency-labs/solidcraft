@@ -713,7 +713,8 @@ fixed face, so they bound the pieces until the merge cuts them away and are impr
 face. The rule is the definition's: no ball of the round crosses a face of the body, so a
 round never rests on a face's surface carried past the face's tangent line with the next. A
 plan that cannot be certified, or a case outside the reach above (an end face that crosses
-one ball section twice among them), is not planned and is built as before. Two of the
+one ball section twice, or a cut by the end face that runs out through a third face, so that
+the two rails end on different faces, among them), is not planned and is built as before. Two of the
 certificates: an
 edge is read as straight only where its curve is proved to be (an analytic line, or a spline
 whose control points lie on its chord), never from samples of it; and the end face is clear of
@@ -723,11 +724,22 @@ tolerance, so an end face that passes within the tolerance of a section between 
 not planned either. A root on a straight edge is worked out from a point of the line on the
 edge: an unbounded line (a straight edge of a body read from its record is one) is held from
 a start far outside the body, and a root worked out from there loses the digits that
-distance takes. Tests:
+distance takes. Each ball section of the plan is solved on its piece's supports, from the
+plan's centre and feet, over parameters that hold those feet. The last piece is built up to
+the section one radius past the farthest point of the end face's cut, and past the end of the
+rail on the fixed face every foot on that face lies on its plane continued, as far from the
+face as the cut runs: a length of the plan's, which no share of the face's own span bounds
+(the trace's extension, half the support's span, is the wrong length for it, and differs
+between a body as built and the same body read from its record or a STEP file, whose planes
+span their faces alone). So a plane's parameters are grown to hold the foot and a radius
+about it (`fillet_solver/p5/planned.rs`, `hold_foot`). Tests:
 `a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`,
 `a_round_whose_end_face_crosses_a_ball_section_at_a_smooth_edge_is_cut_on_both_pieces`,
 `a_round_whose_end_face_crosses_a_ball_section_is_the_same_on_a_body_read_from_its_record`
-and their neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
+and their neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`);
+`a_round_of_4_2_beside_a_cove_of_4_under_a_leaning_end_is_the_definition_s`,
+`a_round_of_3_2_beside_a_cove_of_6_of_a_block_read_back_is_the_definition_s` and their neighbours
+(module `cove_under_a_leaning_end`).
 
 An end that is not planned, whose rail passes the far end of its side edge and rolls over a
 smooth edge there, wholly before the end face, ends on the edge between the face reached and
