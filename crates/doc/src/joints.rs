@@ -3482,6 +3482,49 @@ fn close_within_by(f: &mut Sloped, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol:
     (left <= loose).then(|| (4.0 * left).clamp(tol, loose.max(tol)))
 }
 
+/// A free closing pin can turn without moving the tree. A held angle or a
+/// motion link target is absent from `vars`. A link source could move other
+/// joints, so it cannot be seated on its own either.
+fn closing_pin(tree: &Tree, asm: &Assembly, closing: &[u64], vars: &[(u64, usize)]) -> Option<usize> {
+    let [id] = closing else { return None };
+    let j = tree.joints.get(id)?;
+    if j.kind != JointKind::Revolute || j.exprs.value(0).is_some() || asm.links.iter().any(|link| link.a == *id) {
+        return None;
+    }
+    vars.iter().position(|v| *v == (*id, 0))
+}
+
+/// At a half turn about a pin the squared point gaps are largest, but their
+/// slope is zero. If the initial fit stalls there, fit just the closing pin
+/// from the other side, keeping the tree where it started. Never restart
+/// during a drive or drag: the loop must stay closed along the whole path.
+fn close_at_start(f: &mut Sloped, x: &mut Vec<f64>, bounds: &[(f64, f64)], tol: f64, loose: f64, sloped: bool, pin: Option<usize>) -> Option<f64> {
+    let Some(i) = pin else { return close_within_by(f, x, bounds, tol, loose, sloped) };
+    let mut start = x.clone();
+    if let Some(t) = close_within_by(f, x, bounds, tol, loose, sloped) {
+        return Some(t);
+    }
+    let &(lo, hi) = bounds.get(i)?;
+    let from = *start.get(i)?;
+    for turn in [std::f64::consts::PI, -std::f64::consts::PI] {
+        let to = from + turn;
+        if !(lo..=hi).contains(&to) {
+            continue;
+        }
+        let mut angle = vec![to];
+        let mut gaps = |q: &[f64]| {
+            *start.get_mut(i)? = *q.first()?;
+            f(&start, None)
+        };
+        if let Some(t) = close_within(&mut gaps, &mut angle, &[(lo, hi)], tol, loose) {
+            *start.get_mut(i)? = *angle.first()?;
+            *x = start;
+            return Some(t);
+        }
+    }
+    None
+}
+
 /// Occurrences whose degrees of freedom are worked out through their loops, at most; the rest
 /// keep the tree's count.
 const MAX_DOF_OCCURRENCES: usize = 256;
@@ -4181,7 +4224,8 @@ fn close_group_by(
     let mut x = x0;
     let start = largest(&gaps(&x, 0.0, None)?);
     let loose = loose_gap(scale);
-    let tol = match close_within_by(&mut |x, jac| gaps(x, 0.0, jac), &mut x, &free, tol, loose, slopes > 0)? {
+    let pin = if start > loose { closing_pin(tree, asm, closing, &vars) } else { None };
+    let tol = match close_at_start(&mut |x, jac| gaps(x, 0.0, jac), &mut x, &free, tol, loose, slopes > 0, pin)? {
         t if t > tol && moves.is_empty() && start <= t => return Some(BTreeMap::new()),
         t => t,
     };
@@ -7158,6 +7202,80 @@ mod tests {
             (j.a.occurrence, j.b.occurrence) = (a, b);
         }
         (asm, parent, (1..=placed).collect(), (placed + 1..=placed + between.len() as u64).collect())
+    }
+
+    /// Two hinges 40 mm apart on Z. The second pin points down and its x
+    /// references are opposite, so its angle is 180° minus the first's, modulo
+    /// a turn. Both values were saved at zero, half a turn from closure.
+    #[test]
+    fn opposite_revolutes_follow_the_same_pin() {
+        let mut doc = Document::default();
+        let part = doc.add_component_unplaced(Some("Arm"), 0).unwrap();
+        let arm = doc.add_occurrence(part, 0, IDENTITY).unwrap();
+        doc.assembly = revolutes(&[0], &[(0, arm)]).0;
+        let side = |occ, origin, z, x| JointOrigin::new(occ, Snap::Frame { origin, z, x: Some(x) });
+        let pin = Vec3::Z * 40.0;
+        let joints = &mut doc.assembly.joints;
+        joints[0].a = side(0, Vec3::ZERO, Vec3::Z, Vec3::X);
+        joints[0].b = side(arm, Vec3::ZERO, Vec3::Z, Vec3::X);
+        joints[1].a = side(0, pin, -Vec3::Z, Vec3::X);
+        joints[1].b = side(arm, pin, -Vec3::Z, -Vec3::X);
+        joints[0].flip = true;
+        joints[1].flip = true;
+
+        let st = ModelState::default();
+        let initial = solve(&doc, &st);
+        assert!(initial.conflicts.is_empty(), "{:?}", initial.conflicts);
+        assert_eq!(initial.dof[&arm], 1);
+        assert!(close(&initial.world[&arm], &IDENTITY));
+
+        // Drag a point 20 mm from the pin through 30°, then drive to the same
+        // pose from the saved values. The second hinge must follow both.
+        let ask = Reach {
+            occurrence: arm,
+            point: Vec3::X * 20.0,
+            to: Vec3::new(10.0 * 3f64.sqrt(), 10.0, 0.0),
+            axis: None,
+            joints: None,
+            path: vec![],
+            scope: ReachScope::Chain,
+        };
+        let turn = 30f64.to_radians();
+        let dragged = reach(&doc, &st, &ask).unwrap();
+        assert!(close(&rot_z(dragged.values[&1][0]), &rot_z(turn)));
+        doc.assembly.joints[0].values[0] = turn;
+        let held = Held::from([((1, 0), 0.0)]);
+        let driven = solve_holding(&doc, &st, &held);
+        assert!(driven.conflicts.is_empty(), "{:?}", driven.conflicts);
+        assert!(close(&driven.world[&arm], &rot_z(turn)));
+        for values in [&dragged.values, &driven.values] {
+            assert!(close(&rot_z(values[&2][0]), &rot_z(150f64.to_radians())));
+        }
+        // A second held angle cannot be changed to close the loop.
+        let locked = solve_holding(&doc, &st, &Held::from([((1, 0), 0.0), ((2, 0), 0.0)]));
+        assert!(!locked.conflicts.is_empty() && locked.values.is_empty());
+
+        // A closed pair already a turn further on stays on that turn.
+        let mut moved = doc.clone();
+        moved.assembly.joints[0].values[0] = 45f64.to_radians();
+        moved.assembly.joints[1].values[0] = 510f64.to_radians();
+        let next = solve_holding(&moved, &st, &Held::from([((1, 0), turn)]));
+        assert!(next.conflicts.is_empty() && (next.values[&2][0] - 495f64.to_radians()).abs() < 1e-9);
+
+        // Only the negative half turn is allowed. The pin can follow a
+        // negative drive to −150°, but the positive drive hits its stop.
+        doc.assembly.joints[1].limits[0] = Some((-std::f64::consts::PI, 0.0));
+        assert!(!solve_holding(&doc, &st, &held).conflicts.is_empty());
+        doc.assembly.joints[0].values[0] = -turn;
+        let back = solve_holding(&doc, &st, &held);
+        assert!(back.conflicts.is_empty(), "{:?}", back.conflicts);
+        assert!((back.values[&2][0] + 150f64.to_radians()).abs() < 1e-9);
+
+        // No turn can take up a gap along the pin.
+        doc.assembly.joints[1].limits[0] = None;
+        doc.assembly.joints[1].offset = 1.0;
+        assert!(!solve_holding(&doc, &st, &held).conflicts.is_empty());
+        assert!(reach(&doc, &st, &ask).is_err());
     }
 
     /// A frame of `n` profiles: each placed from the base and held to it by a joint of its own, so
