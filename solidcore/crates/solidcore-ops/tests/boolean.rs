@@ -21685,6 +21685,85 @@ fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
     assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }
 
+/// The cut of [`a_cut_along_a_body_edge_splits_the_twisted_face_that_crosses_its_front_plane`]
+/// with the left end of the shared edge `d` left of the ruling's foot, so that the leg's ruling
+/// starts beside a corner of the cut. The ruling is 30 mm long: however near the corner it
+/// starts, it is a crossing and not a corner the curve cuts off (#38274). With x from
+/// foot - `d` to 57.25 the cut removes the part of [`leg_part_behind`]'s section right of its
+/// left side, here the midpoint rule on 20 000 intervals.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operand geometry and closed form
+fn a_twisted_face_is_split_along_a_ruling_that_starts_beside_a_corner_of_the_cut() {
+    all_fixes();
+    let (sin_a, cos_a) = 5f64.to_radians().sin_cos();
+    let u_star = -10.5 * 2.5f64.to_radians().tan();
+    let closed = |p: &[[f64; 3]]| -> Vec<Curve> {
+        (0..p.len())
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % p.len()],
+            })
+            .collect()
+    };
+    for d in [3e-5, 5e-5, 1e-4, 2e-4, 1e-3, 1e-2] {
+        let left = 47.25 + u_star - d;
+        let block = extrude(
+            &closed(&[
+                [0.0, 0.0, 0.0],
+                [94.5, 0.0, 0.0],
+                [94.5, 20.0, 0.0],
+                [57.25, 21.0, 0.0],
+                [left, 21.0, 0.0],
+                [0.0, 20.0, 0.0],
+            ]),
+            [0.0, 0.0, 1.0],
+            50.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let corners = [[-23.5, -10.5], [23.5, -10.5], [23.5, 10.5], [-23.5, 10.5]];
+        let bottom = corners.map(|[u, v]| [47.25 + u, 10.5 + v, 50.0]);
+        let top = corners.map(|[u, v]| {
+            [
+                47.25 + u * cos_a + v * sin_a,
+                10.5 - u * sin_a + v * cos_a,
+                80.0,
+            ]
+        });
+        let leg = solidcore_ops::sweep::loft(&[closed(&bottom), closed(&top)], 1, true).unwrap();
+        let body = boolean(block, leg, BooleanOp::Union).unwrap().unwrap();
+        let before = body.volume(1e-10).unwrap();
+        let tool = make_box([left, 21.0, 50.0], [57.25 - left, 9.0, 35.0]).unwrap();
+        let cut = boolean(body, tool, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1);
+        // 3e-5 from the corner one face more stays split, with its edge
+        let extra = usize::from(d < 4e-5);
+        assert_eq!(
+            cut.counts().unwrap(),
+            [18 + extra, 42 + extra, 26],
+            "{d}: faces, edges, vertices"
+        );
+        let n = 20_000;
+        let removed = 30.0 / f64::from(n)
+            * (0..n)
+                .map(|i| {
+                    let s = (f64::from(i) + 0.5) / f64::from(n);
+                    let kappa = 1.0 - s + s * cos_a;
+                    let u_left = (left - 47.25 - 10.5 * s * sin_a) / kappa;
+                    kappa * s * sin_a * (u_star - u_left).max(0.0).powi(2) / 2.0
+                })
+                .sum::<f64>();
+        let got = before - cut.volume(1e-10).unwrap();
+        assert!((got - removed).abs() < 1e-4, "{d}: {got}, {removed}");
+    }
+}
+
 /// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
 /// along Y) must cut cleanly on a 60 m block—at the origin, turned, moved far from the origin,
 /// and both—just as they do at 60 mm and 0.6 mm, and crossed cylinders must also union,

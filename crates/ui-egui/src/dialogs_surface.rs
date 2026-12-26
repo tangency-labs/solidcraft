@@ -104,8 +104,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             "keep_original": keep_original,
         });
         // The two faces are picked, each where its surface is kept (#24974): the command takes a
-        // point on each, which also says which side of the other surface stays.
-        Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
+        // point on each, which also says which side of the other surface stays. An optional hold
+        // line (#30367), sketch curves on the first surface, takes the radius's place.
+        Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false), ("ui.surface_fillet_hold_line", CURVES, true)],
             FeatureKind::SurfaceFillet { radius, trim, extend, section, .. }) {
             radius: String = "2 mm".into() => radius.to_string(),
             trim: usize = 0 => trim_index(trim),
@@ -618,6 +619,19 @@ fn trim_params(mut p: Value, index: usize) -> Value {
     p
 }
 
+/// Surface Fillet's hold line input: the third, after the two faces.
+const FILLET_HOLD: usize = 2;
+
+/// Surface Fillet's hold line as the command takes it, {sketch, curves}, picked as a sweep's guide
+/// rail is (a piece in another sketch as {sketch, curve}); none when nothing is picked.
+fn hold_line(app: &SolveApp, picks: &[Sel]) -> Result<Option<Value>, String> {
+    let mut p = json!({});
+    if !crate::dialogs_sweep::rail_params(app, 0, &[picks], &mut p)? {
+        return Ok(None);
+    }
+    Ok(p.get_mut("rails").and_then(Value::as_array_mut).and_then(|rails| rails.pop()))
+}
+
 /// One of the two faces of a Surface Fillet or Chamfer as the command takes it: its body and the
 /// picked point, which also chooses the side of the other surface that is kept.
 fn fillet_face(picks: &[Sel], which: &str) -> Result<Value, String> {
@@ -849,10 +863,13 @@ pub(crate) fn rows(
             continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
         }
         Surf::Fillet { radius, trim, extend, ftype } => {
-            let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
-            render(host, [Field::choice("fillet_type", "Type", ftype, &labels)]);
-            let chord = SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == SurfaceFilletType::Chord);
-            enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
+            // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
+            if items(inputs, FILLET_HOLD).is_empty() {
+                let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
+                render(host, [Field::choice("fillet_type", "Type", ftype, &labels)]);
+                let chord = SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == SurfaceFilletType::Chord);
+                enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
+            }
             enter |= fillet_trim_rows(host, trim, extend);
         }
         Surf::Chamfer { distance, ctype, distance2, angle, reference, flip, trim, extend } => {
@@ -1920,7 +1937,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let a = fillet_face(items(inputs, 0), "first")?;
             let b = fillet_face(items(inputs, 1), "second")?;
             let cmd = if matches!(k, Surf::Fillet { .. }) { "surface.fillet" } else { "surface.chamfer" };
-            (cmd, json!({"a": a, "b": b}))
+            let mut p = json!({"a": a, "b": b});
+            if matches!(k, Surf::Fillet { .. })
+                && let Some(hold) = hold_line(app, items(inputs, FILLET_HOLD))?
+            {
+                p["hold"] = hold;
+            }
+            (cmd, p)
         }
         Surf::Match { .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -2217,6 +2240,17 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
     };
     k.fill_simple_params(&mut p);
+    if let Surf::Fillet { radius, .. } = k
+        && p.get("hold").is_some()
+        && let Value::Object(m) = &mut p
+    {
+        // Radius and Type are not shown beside a hold line. The radius is kept for when the line is
+        // taken away, but one that is no length is left out: it cannot be seen to be put right.
+        m.remove("type");
+        if app.session.doc.eval(radius, ValueKind::Length).is_err() {
+            m.remove("radius");
+        }
+    }
     if let Value::Object(m) = &mut p {
         // A ruled surface's kept direction is used above, or dropped with its mode.
         // The Component name goes with New Component only (`dialogs_new_component::apply`).
@@ -2674,7 +2708,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     |f: &FaceAt, m: &Mat| crate::dialogs::face_sel_shown_on(s, f.body.as_ref(), solidcraft_engine::doc::apply_point(m, f.point.0));
                 Some(vec![vec![face(a, &of_a)?], vec![face(b, &of_b)?]])
             };
-            let fill = if *picks_on_bodies {
+            let mut fill = if *picks_on_bodies {
                 faces([shown_in(a), shown_in(b)])?
             } else {
                 // Saved before #37978, both points are read in the frame of the first surface.
@@ -2683,6 +2717,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 let a_solid = st.body(a.body.as_ref()).is_some_and(|m| !m.body.is_surface());
                 faces([shown_in(if a_solid { b } else { a }); 2]).or_else(|| faces([*frame; 2]))?
             };
+            if let FeatureKind::SurfaceFillet { hold: Some(hold), .. } = kind {
+                fill.extend(crate::dialogs_sweep::rail_sels(std::slice::from_ref(hold), s.active_sketch));
+            }
             (Surf::simple_restore(kind)?, fill)
         }
         FeatureKind::SurfaceMorph { body, faces, base, base_face, control, control_face, projection, .. } => {
