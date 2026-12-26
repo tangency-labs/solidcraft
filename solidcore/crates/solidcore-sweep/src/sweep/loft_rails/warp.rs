@@ -106,7 +106,12 @@ pub(super) fn warp_station(
             .flat_map(|c| c.points.iter().copied())
             .collect();
         let axis = plane_through(&hull, FLAT * size).map_or(normal, |plane| plane.normal);
-        project(axis)?
+        let fitted = project(axis)?;
+        if fitted.spans_plane() || axis == normal {
+            fitted
+        } else {
+            project(normal)?
+        }
     };
     if !projection.spans_plane() {
         return Err(invalid(
