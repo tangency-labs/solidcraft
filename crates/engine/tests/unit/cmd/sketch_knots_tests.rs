@@ -332,6 +332,7 @@ fn a_weighted_cubic_extrudes_to_a_rational_face_with_its_weights() {
         let (pts, wts) = (run_of(&cps), run_of(&ws));
         assert_eq!(pts.len(), 4);
         let w: Vec<f64> = wts.iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(w.len(), 4, "weights {w:?}");
         for (got, want) in w.iter().zip([1.0, 2.0, 2.0, 1.0]) {
             assert!((got - want).abs() < 1e-12, "weights {w:?}");
         }
