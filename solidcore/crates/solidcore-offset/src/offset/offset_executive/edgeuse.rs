@@ -1621,6 +1621,12 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn note_settled_corner(&mut self, vertex: Handle) {
+        if let Object::Topology(Arena::Original, EntityRef::Vertex(v)) = vertex.object {
+            self.inner.settled_corners.insert(v);
+        }
+    }
+
     fn note_unreached_edgeuse(&mut self, original: Handle) {
         if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
             self.inner.unreached_edgeuses.insert(u);
@@ -1634,12 +1640,6 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         ) = (original.object, vertex.object)
         {
             self.inner.dropped_ends.insert((u, v));
-        }
-    }
-
-    fn note_settled_corner(&mut self, vertex: Handle) {
-        if let Object::Topology(Arena::Original, EntityRef::Vertex(v)) = vertex.object {
-            self.inner.settled_corners.insert(v);
         }
     }
 

@@ -968,6 +968,11 @@ pub trait OffsetExecutive<O> {
     fn note_inverted_face(&mut self, offset_face: O) {
         let _ = offset_face;
     }
+    /// Not upstream (#41630): the ends of the edges at `vertex` of the original were read from
+    /// the side its new corner lies on: no later step chooses them again.
+    fn note_settled_corner(&mut self, vertex: O) {
+        let _ = vertex;
+    }
     /// Not upstream: notes original edge use `original`, whose mated offset reached no
     /// neighbour's offset at either end (see `TrimmedEdge::unreached`); nothing unless
     /// the adapter keeps it.
@@ -979,12 +984,6 @@ pub trait OffsetExecutive<O> {
     /// offset bounds it there; nothing unless the adapter keeps it.
     fn note_dropped_end(&mut self, original: O, vertex: O) {
         let _ = (original, vertex);
-    }
-
-    /// Not upstream (#41630): the ends of the edges at `vertex` of the original were read from
-    /// the side its new corner lies on: no later step chooses them again.
-    fn note_settled_corner(&mut self, vertex: O) {
-        let _ = vertex;
     }
     /// Not upstream: whether original face `face` is a face of two edges whose offset is
     /// empty, its neighbours' offsets mated across it (`empty_lens`); `false` unless the
@@ -4528,13 +4527,6 @@ fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Resul
     }))
 }
 
-/// The largest angle in degrees between two faces' planes across a kept edge of a local operation
-/// at which the edge gives the end of a moved edge that runs up to it, as a tangent edge does
-/// (`end_on_kept_tangent_edge`; tangency-labs/solidcraft#36673). A crossing of two curves solved to
-/// the approximation tolerance is that over the angle's sine off: 60 times it at 1 degree, twice at
-/// 30. Moves were refused for it at angles up to 11 degrees.
-const BLUNT_EDGE_DEG: f64 = 30.0;
-
 /// Not upstream (#41630): a corner of two walls on a tangent edge
 /// ([`OffsetGeometryCreation::walls_on_tangent_edge`]).
 struct WallsOnTangentEdge<O> {
@@ -4552,6 +4544,13 @@ struct WallsOnTangentEdge<O> {
     /// corner there: less than half a turn from one wall to the other.
     corner_out: bool,
 }
+
+/// The largest angle in degrees between two faces' planes across a kept edge of a local operation
+/// at which the edge gives the end of a moved edge that runs up to it, as a tangent edge does
+/// (`end_on_kept_tangent_edge`; tangency-labs/solidcraft#36673). A crossing of two curves solved to
+/// the approximation tolerance is that over the angle's sine off: 60 times it at 1 degree, twice at
+/// 30. Moves were refused for it at angles up to 11 degrees.
+const BLUNT_EDGE_DEG: f64 = 30.0;
 
 impl OffsetGeometryCreation {
     /// `SmOffsetGeometryCreation(dOffsetDistance, dThisApproxTol3d)`: tangency
