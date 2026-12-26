@@ -2302,12 +2302,16 @@ mod tests {
     // Kit rows publish identities independently of translated text. Long forms scroll through
     // the same wheel events as a person; assertions still verify the saved rules and geometry.
     // A table row scrolled out of view is not built, so its handle is missing until the form
-    // scrolls back up to the table above the rules.
+    // scrolls back up to the table above the rules. A text field scrolled out of view has no
+    // handle either, but the kit still publishes its rect, which says which way to scroll.
     fn reveal_config_handle(h: &mut crate::scenario::Harness, handle: &str) {
         for _ in 0..24 {
             let header = crate::scenario::rect_of("dialog:header").unwrap();
             let footer = crate::scenario::rect_of("dialog:footer").unwrap();
-            let at = crate::scenario::handle_at(handle).or_else(|| crate::scenario::rect_of(handle).map(|rect| rect.center()));
+            let field = handle.strip_prefix("dialog:").map(|own| format!("dialog:widget:{own}"));
+            let at = crate::scenario::handle_at(handle)
+                .or_else(|| crate::scenario::rect_of(handle).map(|rect| rect.center()))
+                .or_else(|| field.and_then(|field| crate::scenario::rect_of(&field)).map(|rect| rect.center()));
             if handle.starts_with("config:activate:") && at.is_none() {
                 h.call("ui.scroll", json!({"x":header.left()+Tokens::get().space_6,"y":(header.bottom()+footer.top())*0.5,"delta":160.0}));
                 h.frames(6);
