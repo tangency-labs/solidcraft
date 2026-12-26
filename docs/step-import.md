@@ -154,7 +154,8 @@ The list is kept in the import's report, which a saved design holds with its mod
 made again from the file's text in the design, so it is there after reopening. A design whose
 model an earlier version saved has it once the import is evaluated again. Not read: pockets,
 slots and process plans, holes an assembly rather than a part has, and anything through the
-cadmpeg reader. A STEP export does not write the records.
+cadmpeg reader. A STEP export writes such records for the holes of the design's own Hole features
+([Holes in a STEP export](formats/step-holes.md)), not for the ones listed here.
 
 ## Imported appearances
 
