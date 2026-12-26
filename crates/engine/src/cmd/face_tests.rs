@@ -1189,6 +1189,51 @@ fn replace_face_moves_the_named_body_of_a_flush_face_and_warns_for_an_unnamed_on
     assert!((body_volume(&mut s, "Big") - 24000.0).abs() < 1e-6);
 }
 
+/// #39338: a flat target face is taken though another body touches it there, flush or with a round
+/// wall, shown or hidden, and with no body named. Where the touching body has a flat face at another
+/// angle the point could mean either, and the refusal names both bodies.
+#[test]
+fn replace_face_takes_a_target_face_that_another_body_touches() {
+    let turned = json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Other"});
+    let flush = json!({"length": 10, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Other"});
+    let round = json!({"base": [50, 10, 0], "axis": [0, 0, 1], "radius": 10, "height": 10, "operation": "new", "body_name": "Other"});
+    for (what, command, other) in
+        [("flush", "solid.box", &flush), ("hidden", "solid.box", &flush), ("round", "solid.cylinder", &round), ("turned", "solid.box", &turned)]
+    {
+        for body in [Some("Step"), None] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "operation": "new", "body_name": "Step"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "operation": "join", "targets": ["Step"]}),
+            );
+            run(&mut s, command, other.clone());
+            match what {
+                "hidden" => drop(run(&mut s, "browser.visibility", json!({"items": ["Other"], "visible": false}))),
+                // One upright edge on the target face, its two walls at 45 degrees to it.
+                "turned" => {
+                    drop(run(&mut s, "solid.move", json!({"bodies": ["Other"], "axis": [0, 0, 1], "angle": "-45 deg", "translate": [40, 10, 0]})))
+                }
+                _ => {}
+            }
+            let mut params = json!({"faces": [[20, 10, 15]], "target_face": [40, 10, 5]});
+            if let Some(body) = body {
+                params["body"] = json!(body);
+            }
+            let r = s.execute("solid.replace_face", &params);
+            if what == "turned" {
+                let said = r.unwrap_err().to_string();
+                assert!(said.contains("the target point [40, 10, 5] is on faces of Step and Other in different planes"), "{said}");
+                continue;
+            }
+            r.unwrap_or_else(|e| panic!("{what} {body:?}: {e}"));
+            let v = body_volume(&mut s, "Step");
+            assert!((v - 16000.0).abs() < 1e-6, "{what} {body:?}: {v}");
+        }
+    }
+}
+
 /// Replace Face on a named body takes the named body's face, though another body has a face a
 /// hair from the pick (#16871): B's top moves to z = 10.02 (30 × 20 × 10.02) whatever A is.
 #[test]

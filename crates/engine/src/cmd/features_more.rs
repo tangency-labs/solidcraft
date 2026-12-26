@@ -876,7 +876,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let target = match p.get("target_face").and_then(vec3) {
         Some(tp) => {
-            let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
+            let n = super::face::target_face_normal(s, tp, picked.lookup()).map_err(|why| bad(cmd, why))?;
             face_plane(None, Some((tp, n))).ok_or_else(|| bad(cmd, "the target face's plane"))?
         }
         None => plane_param(s, p.get("target"), cmd)?,
