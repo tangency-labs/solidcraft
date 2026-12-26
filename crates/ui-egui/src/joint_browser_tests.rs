@@ -364,6 +364,49 @@ fn eyes_hide_and_show_joints_and_the_folder_keeps_their_state() {
     assert!(!h.app.session.folder_hidden("c0/joints"));
 }
 
+/// The Cable routes folder: a row per saved route with an eye that hides its centreline, and
+/// the folder's own eye that hides them all and keeps each route's.
+#[test]
+fn eyes_hide_and_show_cable_routes_and_the_folder_keeps_their_state() {
+    let mut h = harness();
+    for (name, x) in [("Lead", 10), ("Spare", 20)] {
+        h.app
+            .run(
+                "route.create",
+                json!({"name": name, "anchors": [{"occurrence": "A:1", "point": [x, 10, 10]}, {"occurrence": "B:1", "point": [x + 30, 10, 10]}]}),
+            )
+            .unwrap();
+    }
+    h.frames(3);
+    let shown = |h: &Harness| h.app.session.shown_routes().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(shown(&h), ["Lead", "Spare"], "every route draws by default");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"], "a hidden route isn't drawn");
+    assert!(crate::scenario::handle_at("row:Lead").is_some(), "a hidden route stays listed");
+    click(&mut h, "eye:Cable routes");
+    assert!(shown(&h).is_empty());
+    assert!(h.app.session.folder_hidden("c0/routes"));
+    click(&mut h, "eye:Cable routes");
+    assert_eq!(shown(&h), ["Spare"], "the folder shown again, Lead stays hidden");
+    // With only a route hidden the view's menu offers Show All, and a swap turns the routes round.
+    let show_all = |h: &Harness| {
+        let menu = context_menu::items(&h.app, &Target::Viewport);
+        menu.into_iter().find(|i| i.id == "ui.showAll").expect("Show All").enabled
+    };
+    assert!(show_all(&h), "Show All brings back a hidden route");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead"], "the hidden route shows and the shown one is hidden");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Spare"], "swapped back");
+    h.app.run("browser.show_all", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
+    assert!(!show_all(&h), "nothing is hidden any more");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"]);
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
+}
+
 /// #31863: dimming alone cannot distinguish a suppressed joint when every row is dim.
 #[test]
 fn hidden_joints_folder_explains_placement_eyes_and_keeps_suppression_visible() {
@@ -957,6 +1000,85 @@ mod delete {
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.assembly.joints.len(), 2);
         assert_eq!(features(&h), before);
+    }
+
+    /// #38098: Shift-click picks the joints from the one clicked last to this one, either way
+    /// round, as it does for features; Ctrl+Shift adds them. The range starts from a joint in a
+    /// placement's folder too, where a joint listed twice is picked once, and Delete takes it all.
+    #[test]
+    fn shift_click_picks_a_range_of_joints() {
+        let mut h = assembly();
+        for (name, x) in [("D", 90), ("E", 120)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let b = json!({"occurrence": format!("{name}:1"), "face": [x + 10, 10, 0]});
+            let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+            h.app.run("joint.create", json!({"type": "rigid", "name": format!("Fix {name}"), "a": a, "b": b})).unwrap();
+        }
+        h.frames(3);
+        let [hinge, glue, d, e] = ["Hinge", "Glue", "Fix D", "Fix E"].map(|n| joint(&h, n));
+        let shift = |h: &mut Harness, row: &str, ctrl: bool| {
+            h.step(&json!({"click": {"handle": row}, "shift": true, "ctrl": ctrl})).unwrap();
+            h.frames(3);
+        };
+
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d], "from the first to the third");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "the range starts from the same joint again");
+        click(&mut h, "row:Fix E");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [d, e], "upwards, and only the new range");
+        h.step(&json!({"click": {"handle": "row:Hinge"}, "ctrl": true})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Glue", true);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "Ctrl+Shift adds the range from the joint Ctrl picked");
+
+        // Shift with an arrow key takes the joints on the way, as on any row.
+        click(&mut h, "row:Glue");
+        h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [glue, d]);
+
+        // The range replaces a selection made since the first click, and hides and deletes as one.
+        click(&mut h, "row:Hinge");
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Fix D", false);
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d]);
+        h.step(&json!({"key": "V"})).unwrap();
+        h.frames(3);
+        assert_eq!([hinge, glue, d, e].map(|j| h.app.session.joint_visible(j)), [false, false, false, true]);
+
+        // From the design's folder down into A's own, which lists all four again: each once.
+        let a = h.app.session.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
+        h.app.tree.expanded.insert(format!("o:{a}"));
+        h.app.tree.expanded.insert(format!("o:{a}/joints"));
+        h.frames(3);
+        let rows =
+            |name: &str| -> Vec<egui::Pos2> { crate::browser::drawn_rows().into_iter().filter(|r| r.0 == name).map(|r| r.1.center()).collect() };
+        // The range starts and ends at Fix D: its two rows are both in it.
+        let (from, to) = (rows("Fix D"), rows("Fix D"));
+        assert_eq!((from.len(), to.len()), (2, 2), "each joint has a row in both folders");
+        h.step(&json!({"click": [from[0].x, from[0].y]})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": [to[1].x, to[1].y], "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "across the two folders");
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "a range inside a placement's folder");
+
+        let before = features(&h);
+        h.step(&json!({"key": "Delete"})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect::<Vec<_>>(), [d, e]);
+        assert_eq!(features(&h), before);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 4, "one undo step brings them back");
     }
 
     #[test]
@@ -2514,7 +2636,6 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
 #[test]
 fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     let mut h = Harness::new();
-    h.app.home.open = false;
     h.app.ui.show_browser = true;
     // a weld is placed on its joint (no weld placed nowhere, 18 Dec): a plate on a base
     let [id] = plated_base(&mut h, 1, 20.0, false)[..] else { panic!("one weld") };
@@ -2717,7 +2838,6 @@ fn weld_symbols_on_the_model_take_their_own_look_over_the_designs() {
 #[test]
 fn a_weld_rows_eye_hides_only_its_own_symbol() {
     let mut h = Harness::new();
-    h.app.home.open = false;
     h.app.ui.show_browser = true;
     // two welds each placed on a joint of its own (no weld placed nowhere, 18 Dec)
     let [first, second] = plated_base(&mut h, 2, 40.0, false)[..] else { panic!("two welds") };
@@ -2758,30 +2878,24 @@ fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
             )
             .unwrap();
     }
+    (0..n).map(|i| weld_plate(h, "Base", &format!("P{i}"), at(i))).collect()
+}
+
+/// A fillet weld where the plate `plate`, 8 mm thick from `x`, stands on the top (z = 8) of
+/// `base`, on the plate's +x side: the weld id.
+fn weld_plate(h: &mut Harness, base: &str, plate: &str, x: f64) -> u64 {
     let state = h.app.session.model.state();
-    let base = &state.body("Base").unwrap().body;
-    let picks: Vec<_> = (0..n)
-        .map(|i| {
-            let plate = &state.body(&format!("P{i}")).unwrap().body;
-            let side = plate
-                .face_hits_by_ray([at(i) + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0])
-                .unwrap()
-                .into_iter()
-                .find(|hit| (hit.point[0] - at(i) - 8.0).abs() < 1e-6)
-                .unwrap();
-            let top = base
-                .face_hits_by_ray([at(i) + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0])
-                .unwrap()
-                .into_iter()
-                .find(|hit| (hit.point[2] - 8.0).abs() < 1e-6)
-                .unwrap();
-            json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
-                {"face": side.point, "body": format!("P{i}"), "index": side.face},
-                {"face": top.point, "body": "Base", "index": top.face}
-            ]}})
-        })
-        .collect();
-    picks.into_iter().map(|p| h.app.run("weld.create", p).unwrap()["id"].as_u64().unwrap()).collect()
+    let hit = |body: &str, from: [f64; 3], dir: [f64; 3], axis: usize, at: f64| {
+        let hits = state.body(body).unwrap().body.face_hits_by_ray(from, dir).unwrap();
+        hits.into_iter().find(|hit| (hit.point[axis] - at).abs() < 1e-6).unwrap()
+    };
+    let side = hit(plate, [x + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0], 0, x + 8.0);
+    let top = hit(base, [x + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0], 2, 8.0);
+    let weld = json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
+        {"face": side.point, "body": plate, "index": side.face},
+        {"face": top.point, "body": base, "index": top.face}
+    ]}});
+    h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap()
 }
 
 /// Each weld's id and where its symbol stands, as the view works them out now.
@@ -2806,13 +2920,18 @@ fn place_direct(h: &Harness, id: u64) -> Option<Resolved> {
 
 /// A change that touches no weld, or one only of them, finds again only the joints it touches:
 /// adding a parameter finds none; moving a part finds its weld's, equal to asking the kernel
-/// directly, and undoing the move finds it once more. (The part is moved by an edit of its box:
-/// a Move of it would take the base along, and with it the other plate, as welded parts move as
-/// one, #24180.)
+/// directly, and undoing the move finds it once more. The joints are apart, each on a base of its
+/// own: a part takes every part welded to it along (W85), and with one base both joints would move.
 #[test]
 fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     let mut h = Harness::new();
-    let ids = plated_base(&mut h, 2, 20.0, false);
+    let mut ids = plated_base(&mut h, 1, 20.0, false);
+    for (name, corner, size) in [("Base2", [90, -20, 0], [30, 40, 8]), ("P1", [100, -20, 8], [8, 40, 32])] {
+        let [length, width, height] = size;
+        let plate = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name});
+        h.app.run("solid.box", plate).unwrap();
+    }
+    ids.push(weld_plate(&mut h, "Base2", "P1", 100.0));
     let first = places(&h);
     assert!(first.iter().all(|p| p.1.is_some()), "{first:?}");
     let calls = crate::model_weld_symbols::tie_calls();
@@ -2822,7 +2941,7 @@ fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     assert_eq!(places(&h), first, "the same places");
     assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no weld found again");
 
-    h.app.run("timeline.edit", json!({"feature": "p1", "set": {"corner": [23, -20, 8]}})).unwrap();
+    h.app.run("solid.move", json!({"bodies": ["P1"], "translate": [3, 0, 0]})).unwrap();
     let moved = places(&h);
     assert_eq!(crate::model_weld_symbols::tie_calls(), calls + 1, "only the moved part's weld");
     assert_eq!(moved[0], first[0]);

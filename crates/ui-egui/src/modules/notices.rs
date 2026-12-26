@@ -157,7 +157,7 @@ impl Notices {
                 } else {
                     if app.offers_rebuilt() {
                         n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, Some(message("kept_body.use_rebuilt_tip")));
-                    } else if app.status_save_sc {
+                    } else if app.offers_save_sc() {
                         n.respond("save", message("document.save_as_sc"), primary, None);
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
@@ -311,10 +311,13 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             }
         }
         ("status", "save") => {
+            let offered = app.offers_save_sc();
             app.status = None;
             app.status_save_sc = false;
-            let name = app.session.save_as_name();
-            crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+            if offered {
+                let name = app.session.save_as_name();
+                crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+            }
         }
         ("status", "use_rebuilt") => {
             let offered = app.offers_rebuilt();

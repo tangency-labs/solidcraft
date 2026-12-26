@@ -226,6 +226,11 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
     }
 }
 
+/// What an import of file `name` says when the file holds drawings: they do not come in.
+pub(crate) fn drawings_note(name: &str, ir: &CadIr) -> Option<String> {
+    (!ir.model.drawings.is_empty()).then(|| format!("{name}: the file's drawings are not imported, only its parts"))
+}
+
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
 /// own conversion does, adding its findings to `warnings`. The loose edges and points a body
 /// with faces also lists (a FreeCAD compound that holds a solid and, again, some of the solid's
@@ -257,9 +262,7 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
             )
         }));
     }
-    if !ir.model.drawings.is_empty() {
-        warnings.push(format!("{name}: the file's drawings are not imported, only its parts"));
-    }
+    warnings.extend(drawings_note(name, ir));
     let validation = check(ir)?;
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
     if !validation.is_ok() {
