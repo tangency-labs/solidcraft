@@ -410,6 +410,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.start("scan.align");
             }
         }
+        "ui.pointCloudDeviation" => {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
+                app.tree.deviation_card = Some(crate::point_cloud_deviation::DeviationCard::new(c));
+            }
+        }
         "ui.editCanvas" | "ui.calibrateCanvas" => {
             if let Some(c) = p.get("canvas").and_then(ObjectId::from_json) {
                 let calibrate = item.id == "ui.calibrateCanvas";
