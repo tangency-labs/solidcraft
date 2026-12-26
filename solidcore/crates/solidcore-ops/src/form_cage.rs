@@ -6,6 +6,7 @@ use solidcore_record::Vec3;
 
 pub mod pull;
 
+pub use kernel::bridge::MAX_SEGMENTS as MAX_BRIDGE_SEGMENTS;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
 pub use kernel::projection::Projection;
 pub use kernel::smooth::{SmoothLevel, Smoothing};
@@ -85,6 +86,68 @@ pub fn smooth_points(
         .collect())
 }
 
+/// Where interpolated points end ([`interpolate`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interpolated {
+    /// Each target's point and where it ends, in the order of the targets.
+    pub points: Vec<(usize, Vec3)>,
+    /// The largest distance left between a target and its point's place on the surface, in mm.
+    pub deviation: f64,
+}
+
+/// Interpolate: move the points named in `targets` so that each one's place on the limit surface
+/// comes to its target; the other points stay. `limits` gives the place of every point on the
+/// limit surface for the cage at the points it is handed, or nothing where it cannot; it must be
+/// linear in the points (`solidcore::form_cage::interpolate::interpolate`). The reply tells how
+/// far the surface is still off: the solve ends at `tolerance`, when it comes no nearer, or at
+/// its limit of questions.
+///
+/// # Errors
+/// As the kernel's.
+pub fn interpolate<F>(
+    points: &[Vec3],
+    targets: &[(usize, Vec3)],
+    tolerance: f64,
+    mut limits: F,
+) -> solidcore::Result<Interpolated>
+where
+    F: FnMut(&[Vec3]) -> Option<Vec<Vec3>>,
+{
+    let points = checked_controls(points)?;
+    let targets: Vec<_> = targets.iter().map(|&(id, to)| (id, vec3(to))).collect();
+    let mut cage = Vec::with_capacity(points.len());
+    let places = |at: &[solidcore::Vec3]| {
+        cage.clear();
+        cage.extend(at.iter().copied().map(record_vec3));
+        limits(&cage).map(|places| places.into_iter().map(vec3).collect())
+    };
+    let solved = kernel::interpolate::interpolate(&points, &targets, tolerance, places)?;
+    Ok(Interpolated {
+        points: solved
+            .points
+            .into_iter()
+            .map(|(id, point)| (id, record_vec3(point)))
+            .collect(),
+        deviation: solved.deviation,
+    })
+}
+
+/// Bridge: the points of the rings between two openings that `strands` join with `segments`
+/// rows of faces, ring by ring from the first opening, one point per strand. Each strand's
+/// points lie on a curve that leaves and arrives the way the cage's `faces` reach its two ends,
+/// by the share `blend` from 0 (straight strands) to 1.
+pub fn bridge_rings(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    strands: &[[usize; 2]],
+    segments: usize,
+    blend: f64,
+) -> solidcore::Result<Vec<Vec3>> {
+    let points = checked_controls(points)?;
+    let rings = kernel::bridge::bridge_rings(&points, faces, strands, segments, blend)?;
+    Ok(rings.into_iter().map(record_vec3).collect())
+}
+
 fn checked_controls(points: &[Vec3]) -> solidcore::Result<Vec<solidcore::Vec3>> {
     if points.len() > MAX_POINTS {
         return Err(solidcore::SolidError::InvalidInput {
@@ -147,6 +210,19 @@ pub fn offset_controls(
         .map(|result| result.into_iter().map(record_vec3).collect())
 }
 
+/// Whether a face's corners lie on one line, so that it has no area (to within a millionth of
+/// its size). More corners than a cage may have points are refused.
+pub fn on_one_line(corners: &[Vec3]) -> solidcore::Result<bool> {
+    if corners.len() > MAX_POINTS {
+        return Err(solidcore::SolidError::InvalidInput {
+            operation: "form cage",
+            reason: "face corner budget exceeded",
+        });
+    }
+    let corners = corners.iter().copied().map(vec3).collect::<Vec<_>>();
+    Ok(kernel::on_one_line(&corners))
+}
+
 fn checked_path(path: &[Vec3]) -> solidcore::Result<Vec<solidcore::Vec3>> {
     if path.len() > kernel::MAX_PATH_POINTS {
         return Err(solidcore::SolidError::InvalidInput {
@@ -186,4 +262,27 @@ pub fn cubic_start_tangent(parameters: &[f64], points: &[Vec3]) -> solidcore::Re
 /// Construct exact homogeneous controls for a ruled trim strip.
 pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> solidcore::Result<Vec<[f64; 4]>> {
     kernel::ruled_strip(seam, vec3(delta))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corners_on_one_line_are_measured_up_to_the_cage_budget() {
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let row = [at(0.0, 0.0), at(10.0, 0.0), at(20.0, 0.0)];
+        let triangle = [at(0.0, 0.0), at(10.0, 0.0), at(0.0, 10.0)];
+        assert!(matches!(on_one_line(&row), Ok(true)));
+        assert!(matches!(on_one_line(&triangle), Ok(false)));
+        // One corner more than a cage may have points is refused before anything is measured.
+        let many = vec![at(0.0, 0.0); MAX_POINTS + 1];
+        assert!(matches!(
+            on_one_line(&many),
+            Err(solidcore::SolidError::InvalidInput {
+                reason: "face corner budget exceeded",
+                ..
+            })
+        ));
+    }
 }
