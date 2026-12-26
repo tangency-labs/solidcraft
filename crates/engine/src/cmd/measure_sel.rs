@@ -1223,14 +1223,15 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
 /// their spacing.
 pub(crate) fn measure_selections(s: &Session, items: &Value) -> Result<Value> {
     let st = s.world_state()?;
-    let (out, _) = measure_items(s, &st, items)?;
+    let (out, _) = measure_items(s, &st, items, true)?;
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() })
         .map_err(|e| bad("inspect.measure", e.to_string()))
 }
 
 /// What [`measure_selections`] answers, measured in the placed model `st`, and which of its figures
-/// were read off the display mesh: `measurement.list` measures many in one model.
-pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items: &Value) -> Result<(MeasuredItems, OnMesh)> {
+/// were read off the display mesh: `measurement.list` measures many in one model. `area_moments`:
+/// with a flat face's second moments of area, which no kept measurement gives.
+pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items: &Value, area_moments: bool) -> Result<(MeasuredItems, OnMesh)> {
     let cmd = "inspect.measure";
     let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
     if list.is_empty() {
@@ -1298,6 +1299,16 @@ pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items:
         out.spacing = Some(spacing(cmd, &described)?);
     }
     let mut on_mesh = OnMesh::default();
+    let moments = |face: &Item, along: Option<Vec3>| match (&face.exact, face.shape) {
+        (Some(Exact::Faces { body, faces }), Shape::Plane { .. }) => super::measure_moments::of_face(st.body(body)?, faces, along),
+        _ => None,
+    };
+    out.area_moments = match described.as_slice() {
+        _ if !area_moments => None,
+        [face] => moments(face, None),
+        [face, Item { shape: Shape::Line { a, b }, .. }] | [Item { shape: Shape::Line { a, b }, .. }, face] => moments(face, Some(*b - *a)),
+        _ => None,
+    };
     if let [one] = described.as_slice() {
         on_mesh = one.on_mesh;
         let copy = |k: &str| one.json.get(k).cloned();

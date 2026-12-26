@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.sketch_snap_next": "Next Snap",
+    "cmd.sketch_snap_previous": "Previous Snap"
+  },
+  "ar": {
+    "cmd.sketch_snap_next": "الالتقاط التالي",
+    "cmd.sketch_snap_previous": "الالتقاط السابق"
+  },
+  "de": {
+    "cmd.sketch_snap_next": "Nächster Einrastpunkt",
+    "cmd.sketch_snap_previous": "Vorheriger Einrastpunkt"
+  },
+  "he": {
+    "cmd.sketch_snap_next": "ההצמדה הבאה",
+    "cmd.sketch_snap_previous": "ההצמדה הקודמת"
+  },
+  "ja": {
+    "cmd.sketch_snap_next": "次のスナップ",
+    "cmd.sketch_snap_previous": "前のスナップ"
+  },
+  "ko": {
+    "cmd.sketch_snap_next": "다음 스냅",
+    "cmd.sketch_snap_previous": "이전 스냅"
+  },
+  "vi": {
+    "cmd.sketch_snap_next": "Bắt điểm tiếp theo",
+    "cmd.sketch_snap_previous": "Bắt điểm trước"
+  },
+  "zh": {
+    "cmd.sketch_snap_next": "下一个捕捉",
+    "cmd.sketch_snap_previous": "上一个捕捉"
+  }
+}
