@@ -31,6 +31,7 @@ use crate::body::Body;
 use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
+use crate::surfaces::nearest_record_edge;
 use crate::{KernelError, Result};
 use solidcore_nurbs::loop_dome::dome_loop;
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
@@ -152,12 +153,11 @@ pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Bo
 /// made by separate blends, #23659). `bodies[0]` is the body the patch names; the others are the
 /// surfaces a pick may also lie on. When some pick lies on an edge of another surface and not of
 /// the first, those surfaces and the first are sewn together (tolerance 0) and the loop is filled
-/// on that; otherwise, or with per-edge continuity (whose edges are the first body's), on the first.
+/// on that, each edge with a continuity of its own found on the sewn surfaces (#36444); otherwise
+/// on the first.
 pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Body> {
     let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
-    if spec.edges.is_empty()
-        && let Some(owners) = loop_owners(bodies, at)
-    {
+    if let Some(owners) = loop_owners(bodies, at) {
         let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
         let joined = crate::surfaces::stitch(&parts, 0.0)?;
         return patch_edges_with(&joined, at, spec);
@@ -220,11 +220,11 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
         return patch_edges_crowned(body, at, spec.crown).map(|b| (b, PatchReport::default()));
     }
     body.require_brep("patch")?;
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::shared_brep_record(body)?;
     let chain = picked_loop(&record, at, pick_reach(body))?;
     let mut orders = vec![spec.continuity; chain.len()];
     for (p, g) in &spec.edges {
-        let e = nearest_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let (_, e) = nearest_record_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         let k = chain.iter().position(|c| c.0 == e).ok_or_else(|| KernelError::Invalid("a continuity pick is not on an edge of the loop".into()))?;
         if let Some(slot) = orders.get_mut(k) {
             *slot = *g;
@@ -340,7 +340,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
     if chain.len() < 2 {
         return Err(KernelError::Invalid("a patch needs a loop of two or more edges".into()));
     }
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::shared_brep_record(body)?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
     let mut sides = Vec::with_capacity(chain.len());
     let mut beside = Vec::with_capacity(chain.len());
@@ -657,7 +657,7 @@ pub fn patch_edges_crowned(body: &Body, at: &[Vec3], crown: f64) -> Result<Body>
 /// certainly planar (within [`planarity_tolerance`]), else the height field crowned by `crown`.
 /// What `crate::patch_edges` makes with `crown` 0.
 pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::shared_brep_record(body)?;
     let chain = picked_loop(&record, at, pick_reach(body))?;
     fill_chain(body, &record, &chain, crown, None)
 }
@@ -791,7 +791,7 @@ fn picked_loop(record: &b::Brep, at: &[Vec3], reach: f64) -> Result<Vec<(usize, 
         if !p.is_finite() {
             return Err(KernelError::Invalid(format!("no edge at {p}")));
         }
-        let e = nearest_edge(record, *p, reach).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let (_, e) = nearest_record_edge(record, *p, reach).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         if !picked.contains(&e) {
             picked.push(e);
         }
@@ -832,23 +832,6 @@ fn closed_chain(record: &b::Brep, mut picked: Vec<usize>) -> Result<Vec<(usize, 
     Ok(chain)
 }
 
-/// The record edge whose curve comes nearest `p` (by samples along each), within `reach`.
-fn nearest_edge(record: &b::Brep, p: Vec3, reach: f64) -> Option<usize> {
-    let mut best: Option<(f64, usize)> = None;
-    for (i, e) in record.edges.iter().enumerate() {
-        let Ok(c) = ExactCurve::read(e.parameters()) else { continue };
-        let [t0, t1] = e.interval;
-        for k in 0..=32 {
-            let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / 32.0) else { continue };
-            let d = q.dist(p);
-            if best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, i));
-            }
-        }
-    }
-    best.filter(|(d, _)| *d <= reach).map(|(_, e)| e)
-}
-
 /// One edge of the loop as the fill samples it: `t` from 0 at the loop's start of the edge to 1 at
 /// its end, the start being the edge's own vertex (an imported edge's curve may end a little off
 /// it).
@@ -885,6 +868,14 @@ impl Side {
         let (_, d) = self.curve.derivs(if self.forward { a + (z - a) * s } else { z - (z - a) * s })?;
         (if self.forward { d } else { d * -1.0 }).normalized()
     }
+}
+
+/// Repair finds connected edges in no particular order. Walk them head to tail
+/// before checking the boundary curves against the plane as Patch does.
+pub(crate) fn planar_boundary(record: &b::Brep, edges: &[u32], tol: f64) -> bool {
+    let Ok(chain) = closed_chain(record, edges.iter().map(|&e| e as usize).collect()) else { return false };
+    let Ok(mut sides) = chain.iter().map(|&(e, forward)| Side::new(record, e, forward)).collect::<Result<Vec<_>>>() else { return false };
+    flat_loop(record, &chain, &mut sides, tol).is_some()
 }
 
 /// The plane of the loop when its edges certainly lie in one within `tol`, `None` otherwise

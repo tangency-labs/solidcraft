@@ -60,7 +60,7 @@ pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
 };
-pub use field::{field_face, field_of_moves, field_plus, offset_field};
+pub use field::{field_face, field_of_moves, field_plus, offset_field, soft_points};
 pub use solidcore::nurbs::offset_field::{Lock as FieldLock, Locks as FieldLocks, OffsetField};
 
 /// The most sample points a rebuild fits (rows times columns).
@@ -1461,6 +1461,9 @@ fn splice_judged(
             }
         }
     }
+    // an edge turned over lists its ends the other way round, so its vertices can now be met
+    // out of the order the record holds them in
+    number_vertices(&mut out)?;
     // each rebuilt neighbour's box around its new loops, the kernel's
     let neighbours: Vec<usize> = refit
         .iter()
@@ -1486,6 +1489,53 @@ fn splice_judged(
     let (after, order) = Body::from_record(&out, true)?;
     stays_solid(was_solid, &after)?;
     Ok((out, after, order))
+}
+
+/// Numbers `b`'s vertices in the record's canonical order, the order they are first met in
+/// walking the edges (start, end), then the vertex loops, then the vertex shells, and points
+/// each of those at its vertex's new number. A record already in that order is left as it is.
+fn number_vertices(b: &mut Brep) -> Result<()> {
+    let Brep {
+        vertices,
+        edges,
+        faces,
+        shells,
+        ..
+    } = b;
+    let mut numbers: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut ordered = Vec::new();
+    let mut number = |v: &mut u32| -> Result<()> {
+        let next = u32::try_from(ordered.len()).map_err(|_| Error::Argument)?;
+        *v = match numbers.entry(*v) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(new) => {
+                let old = usize::try_from(*new.key()).map_err(|_| Error::Argument)?;
+                ordered.push(vertices.get(old).ok_or(Error::Argument)?.clone());
+                *new.insert(next)
+            }
+        };
+        Ok(())
+    };
+    for e in edges {
+        for v in &mut e.vertices {
+            number(v)?;
+        }
+    }
+    for l in faces.iter_mut().flat_map(|f| &mut f.loops) {
+        if let Loop::Vertex { vertex } = l {
+            number(vertex)?;
+        }
+    }
+    for s in shells {
+        if let Shell::Vertex { vertex } = s {
+            number(vertex)?;
+        }
+    }
+    if ordered.len() != vertices.len() {
+        return Err(Error::Argument);
+    }
+    *vertices = ordered;
+    Ok(())
 }
 
 /// Refuses `out` where `body` was a closed solid facing out and `out` is not one
@@ -2038,6 +2088,33 @@ impl RecordNet<'_> {
     fn is_rational(self) -> bool {
         matches!(self, Self::Rational(_))
     }
+
+    /// The box (least and greatest corner) of the net's points, which holds the surface; `None`
+    /// for a net with a weight that is not positive, whose surface can leave it.
+    // A homogeneous point read as the point it is.
+    #[allow(clippy::float_arithmetic)]
+    pub(crate) fn hull_box(self) -> Option<[[f64; 3]; 2]> {
+        let mut out = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+        let mut add = |p: [f64; 3]| {
+            let [min, max] = &mut out;
+            for ((lo, hi), x) in min.iter_mut().zip(max).zip(p) {
+                *lo = lo.min(x);
+                *hi = hi.max(x);
+            }
+        };
+        match self {
+            Self::Plain(n) => n.iter().flatten().for_each(|p| add(*p)),
+            Self::Rational(n) => {
+                for &[x, y, z, w] in n.iter().flatten() {
+                    if w.is_nan() || w <= 0.0 {
+                        return None;
+                    }
+                    add([x / w, y / w, z / w]);
+                }
+            }
+        }
+        Some(out)
+    }
 }
 
 /// The kernel's surface of a record net and its knots (degrees from the knot counts).
@@ -2096,7 +2173,7 @@ pub(crate) fn untrimmed(sheet: &Brep) -> Result<((&[f64], &[f64]), RecordNet<'_>
 /// # Errors
 /// As [`untrimmed`].
 #[allow(clippy::type_complexity)]
-fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
+pub(crate) fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
     let (u_knots, v_knots, net) = match (&face.surface, &face.nurbs) {
         (
             Surface::Spline {

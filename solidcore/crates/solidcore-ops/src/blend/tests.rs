@@ -487,3 +487,199 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     );
     assert!(coupled.is_ok(), "{coupled:?}");
 }
+
+/// The ledge's concave foot and a convex edge meet at its end. Even when the
+/// blend is refused, separating them would discard their corner construction.
+#[test]
+fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
+    let slab = crate::make_box([0.0, -10.0, -10.0], [10.0, 20.0, 10.0]).unwrap();
+    let riser = crate::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let body = crate::boolean::boolean(slab, riser, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let picks = measure_body("shared_vertex_picks", &body, |k, b| {
+        let edges = b.edge_list().to_vec();
+        for (i, &a) in edges.iter().enumerate() {
+            let ca = is_concave_edge(k, b, a)?;
+            let (a0, a1) = edge::start_end_vertices(b, a)?;
+            for (j, &z) in edges.iter().enumerate().skip(i + 1) {
+                let (z0, z1) = edge::start_end_vertices(b, z)?;
+                if ca != is_concave_edge(k, b, z)?
+                    && [a0, a1]
+                        .iter()
+                        .flatten()
+                        .any(|v| [z0, z1].contains(&Some(*v)))
+                {
+                    return Ok(Ok::<_, Error>(Some([i, j])));
+                }
+            }
+        }
+        Ok(Ok(None))
+    })
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let before = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
+    for edges in [picks, [picks[1], picks[0]]] {
+        let asked = Asked {
+            order: None,
+            edges: &edges,
+            each: &[100.0; 2],
+            edge_turns: &[],
+            split: SplitEnds::No,
+        };
+        for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
+            for alone in [false, true] {
+                let made = sides_in_turns(&body, asked, BlendOptions::default(), sides, alone);
+                assert!(made.unwrap().is_none());
+            }
+        }
+    }
+    let after = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
+    assert_eq!(before, after);
+}
+
+/// #40031: `sides_in_turns` with `[Side::Concave, Side::Convex]` must refuse whenever the second
+/// (convex) turn rolls onto or touches a non-planar round face made by the first (concave) turn,
+/// preventing a low step from silently shifting outward when convex-first is unavailable. When the
+/// two rounds stay apart on a tall step, both orders succeed with the same volume.
+#[test]
+fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round() {
+    let find_edge = |body: &Body, q: Vec3| -> usize {
+        measure_body("find_step_edge", body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    };
+
+    // Low step (h = 5.402, r = 4.767 -> 2 r > h): concave-first must return None (body untouched),
+    // while convex-first succeeds with the true convex-first S-curve volume.
+    let base = crate::make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+    let step = crate::make_box([0.0, 6.141, 10.0], [30.0, 13.859, 5.402]).unwrap();
+    let low = crate::boolean::boolean(base, step, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let hole = crate::make_cylinder([17.0, 10.59, -20.0], 0.321, 60.0).unwrap();
+    let low = crate::boolean::boolean(low, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let low_picks = [
+        find_edge(&low, Vec3::new(5.0, 6.141, 10.0)),
+        find_edge(&low, Vec3::new(5.0, 6.141, 15.402)),
+    ];
+    let low_asked = Asked {
+        order: None,
+        edges: &low_picks,
+        each: &[4.767; 2],
+        edge_turns: &[],
+        split: SplitEnds::No,
+    };
+    let opts = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+
+    let low_cc = low.copy().unwrap();
+    let v_before = low_cc.volume(1e-9).unwrap();
+    assert!(sides_in_turns(
+        &low_cc,
+        low_asked,
+        opts,
+        [Side::Concave, Side::Convex],
+        true
+    )
+    .unwrap()
+    .is_none());
+    assert!((low_cc.volume(1e-9).unwrap() - v_before).abs() < 1e-9);
+
+    let low_cx = low.copy().unwrap();
+    assert!(sides_in_turns(
+        &low_cx,
+        low_asked,
+        opts,
+        [Side::Convex, Side::Concave],
+        true
+    )
+    .unwrap()
+    .is_some());
+    assert!((low_cx.volume(1e-9).unwrap() - 8164.683751).abs() < 1e-3);
+
+    // Tall step (h = 12.0, r = 3.0 -> 2 r < h): the two rounds do not touch, so both orders build
+    // the exact same volume.
+    let base = crate::make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+    let step = crate::make_box([0.0, 8.0, 10.0], [30.0, 12.0, 12.0]).unwrap();
+    let tall = crate::boolean::boolean(base, step, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let tall_picks = [
+        find_edge(&tall, Vec3::new(5.0, 8.0, 10.0)),
+        find_edge(&tall, Vec3::new(5.0, 8.0, 22.0)),
+    ];
+    let tall_asked = Asked {
+        order: None,
+        edges: &tall_picks,
+        each: &[3.0; 2],
+        edge_turns: &[],
+        split: SplitEnds::No,
+    };
+    let tall_cc = tall.copy().unwrap();
+    let tall_cx = tall.copy().unwrap();
+    assert!(sides_in_turns(
+        &tall_cc,
+        tall_asked,
+        opts,
+        [Side::Concave, Side::Convex],
+        true
+    )
+    .unwrap()
+    .is_some());
+    assert!(sides_in_turns(
+        &tall_cx,
+        tall_asked,
+        opts,
+        [Side::Convex, Side::Concave],
+        true
+    )
+    .unwrap()
+    .is_some());
+    assert!((tall_cc.volume(1e-9).unwrap() - tall_cx.volume(1e-9).unwrap()).abs() < 1e-6);
+}
+
+/// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
+/// crease, the top edge is gone.
+#[test]
+fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
+    let plate = crate::make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 5.0]).unwrap();
+    let boss = crate::make_cylinder([0.0; 3], 12.0, 6.0).unwrap();
+    let part = crate::boolean::boolean(plate, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let [top, foot] = [6.0, 5.0].map(|z| {
+        measure_body("boss_rim", &part, |k, b| {
+            let q = Vec3::new(0.0, -12.0, z);
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    for r in [0.5, 1.0] {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &[top], &[r], &[], Corners::Filled).unwrap();
+        assert!(left_sharp(&part, &[foot], &out).unwrap(), "{r}");
+        assert!(left_sharp(&part, &[top, foot], &out).unwrap(), "{r}");
+        assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
+    }
+}
