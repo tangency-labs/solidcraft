@@ -19902,6 +19902,45 @@ fn trusted_edge_name(f: &Feature, i: usize, p: Vec3) -> Option<&str> {
     }
 }
 
+/// The refusal for a blend edge that is gone: it keeps the saved name, and also describes the edge
+/// by the features its faces came from.
+fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
+    use crate::lost_edge::{LostEdge, LostFace};
+    use crate::persistent_name::{Base, EdgeName, Role};
+    let bare = crate::naming::legacy_name(name).unwrap_or(name);
+    let faces = EdgeName::parse(bare).ok().and_then(|edge| {
+        edge.faces
+            .iter()
+            .map(|face| {
+                let Base::Made { feature, role } = &face.base else { return None };
+                let role = match role {
+                    Role::Top => "top",
+                    Role::Bottom => "bottom",
+                    Role::Start => "start",
+                    Role::End => "end",
+                    Role::Base => "base",
+                    Role::Wall | Role::Side { .. } => "side",
+                    _ => return None,
+                };
+                let feature = doc.feature(feature.0)?;
+                Some(LostFace { role, feature: feature.name.clone() })
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let lost = if let Some([first, second]) = faces.as_deref() {
+        LostEdge::Between(first.clone(), second.clone())
+    } else {
+        let ids = edge_maker_ids(name);
+        let names: Vec<String> = ids.iter().filter_map(|id| doc.feature(*id).map(|f| f.name.clone())).collect();
+        match (ids.is_empty(), names.is_empty()) {
+            (true, _) => LostEdge::Picked,
+            (false, true) => LostEdge::DeletedSource,
+            (false, false) => LostEdge::MadeBy(names),
+        }
+    };
+    DocError::reselect_described(name, lost.to_string())
+}
+
 /// The upstream feature ids that directly made the faces of edge name `name`: each face's base
 /// maker, nested blend/inner makers, and copy feature (`@F<n>.<k>`), excluding piece qualifiers
 /// (`#[...]`) which only name neighbouring splitters rather than the face's own makers.
@@ -20203,7 +20242,7 @@ fn blend_bodies(
     for (i, &p) in pts.iter().enumerate() {
         if let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) {
             let Some(name) = trusted_edge_name(f, i, p) else {
-                return Err(DocError::reselect(stored.as_str()));
+                return Err(lost_blend_edge(doc, stored.as_str()));
             };
             if let Some(ti) = named_body(st, name, p, &names) {
                 out.push(BlendPickTarget::Body(ti));
@@ -20212,7 +20251,7 @@ fn blend_bodies(
                 if !makers.is_empty() {
                     out.push(BlendPickTarget::Suppressed(makers.into_iter().map(str::to_string).collect()));
                 } else {
-                    return Err(DocError::reselect(stored.as_str()));
+                    return Err(lost_blend_edge(doc, stored.as_str()));
                 }
             }
         } else {
@@ -20376,7 +20415,7 @@ pub(crate) fn blend_edges_on(
                     lost.push(i);
                     continue;
                 }
-                return Err(DocError::reselect(stored.as_str()));
+                return Err(lost_blend_edge(doc, stored.as_str()));
             };
             out.extend(pieces.iter().map(|hit| (i, off_the_ends(mb, hit.edge, hit.point))));
             notes.push(format!("the saved edge `{stored}` now exists as {} pieces; every piece is blended", pieces.len()));
