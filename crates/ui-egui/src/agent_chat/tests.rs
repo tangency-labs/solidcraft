@@ -877,20 +877,115 @@ fn a_stopped_script_cannot_forget_another_tabs_checkpoint() {
     }
 }
 
-/// A new design started by the script takes its checkpoint along: Stop goes back to the design
-/// before it.
+/// A new design in the place of one with nothing to lose takes the script's checkpoint along: Stop
+/// goes back to the design before it.
 #[test]
 fn a_stopped_script_goes_back_over_a_new_design() {
     let (mut app, tx, _, taken) = app_in_a_script(1);
     let ctx = crate::fonts::test_context();
+    app.session.mark_saved();
     let new = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}));
     assert_eq!(new["ok"], true, "{new}");
-    assert!(app.session.doc.features.is_empty());
+    assert!(app.docs.count() == 1 && app.session.doc.features.is_empty());
     cancel(&mut app);
     let back = chat_tool(&mut app, &tx, &ctx, "engine.execute", restore(&taken));
     assert_eq!(back["ok"], true, "{back}");
     assert!(app.session.doc.features.is_empty(), "as when the script began");
     assert_eq!(notices(&app), ["Stopped, 2 steps undone"]);
+}
+
+/// The answer to `command`, over as many frames as another tab takes for it.
+fn answered_in_time(app: &mut SolveApp, tx: &Sender<ControlRequest>, command: Value) -> Value {
+    let reply = ask(tx, "engine.execute", command);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        frame(app);
+        app.poll_control_jobs(&crate::fonts::test_context());
+        if let Ok(answer) = reply.try_recv() {
+            return answer;
+        }
+        assert!(std::time::Instant::now() < deadline, "no answer");
+    }
+}
+
+/// The features of the open designs, in the order of their tabs.
+fn features_by_tab(app: &SolveApp) -> Vec<usize> {
+    crate::documents::open_sessions(app).iter().map(|s| s.doc.features.len()).collect()
+}
+
+/// The design the script began in has unsaved changes, so its new design opens in a tab of its own
+/// and the script works on there. Stop undoes the steps in the first one, wherever the user is
+/// looking, and the new one stays open: nothing in it is lost, and the chat counts only what went.
+#[test]
+fn a_stopped_script_goes_back_in_the_tab_it_began_in() {
+    for shared in [false, true] {
+        for follow in [false, true] {
+            for look_back in [false, true] {
+                let case = format!("shared {shared}, follow {follow}, look back {look_back}");
+                let (mut app, tx, _, taken) = app_in_a_script(2);
+                app.preferences.agent_shared_session = shared;
+                app.preferences.agent_follow_opened_tabs = follow;
+                let new = answered_in_time(&mut app, &tx, json!({"command": "file.new", "params": {}}));
+                assert_eq!(new["ok"], true, "{case}: {new}");
+                assert_eq!(answered_in_time(&mut app, &tx, boxed(0.0))["ok"], true, "{case}");
+                assert_eq!(features_by_tab(&app), [2, 1], "{case}");
+                cancel(&mut app);
+                if look_back {
+                    crate::documents::switch(&mut app, 0);
+                }
+                let back = answered_in_time(&mut app, &tx, restore(&taken));
+                assert_eq!(back["ok"], true, "{case}: {back}");
+                assert_eq!(features_by_tab(&app), [0, 1], "{case}");
+                frame(&mut app);
+                crate::documents::switch(&mut app, usize::from(follow));
+                end_turn(&mut app);
+                assert_eq!(notices(&app), ["Stopped, 2 steps undone", "The new design stays open in its own tab."], "{case}");
+            }
+        }
+    }
+}
+
+/// The user's own change to the design the script began in, while the script works in another tab,
+/// keeps the steps there, and so does an edit of a Form.
+#[test]
+fn a_stopped_script_leaves_a_design_the_user_changed_in_another_tab() {
+    for (command, params) in [("solid.box", boxed(80.0)["params"].clone()), ("form.prototype.create", json!({"primitive": "box", "size": 4}))] {
+        let (mut app, tx, _, taken) = app_in_a_script(1);
+        let new = answered_in_time(&mut app, &tx, json!({"command": "file.new", "params": {}}));
+        assert_eq!(new["ok"], true, "{new}");
+        let first = &mut app.docs.slot_mut(0).unwrap().session;
+        first.execute(command, &params).unwrap();
+        let (design, form) = (first.doc.clone(), first.form_revision());
+        cancel(&mut app);
+        let refused = answered_in_time(&mut app, &tx, restore(&taken));
+        assert!(refused["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{command}: {refused}");
+        let first = &app.docs.slot_mut(0).unwrap().session;
+        assert!(Arc::ptr_eq(&first.doc, &design) && first.form_revision() == form, "{command}");
+        end_turn(&mut app);
+        assert_eq!(
+            notices(&app),
+            ["Stopped. You changed the design in the meantime, so the steps already done stay in it.", "The new design stays open in its own tab."],
+            "{command}"
+        );
+    }
+}
+
+/// A script that ends by itself in its new tab forgets its checkpoint in the design it began in:
+/// nothing is said, and a later Stop doesn't speak of it.
+#[test]
+fn a_script_that_ends_in_a_new_tab_forgets_its_checkpoint() {
+    let (mut app, tx, _, taken) = app_in_a_script(1);
+    let new = answered_in_time(&mut app, &tx, json!({"command": "file.new", "params": {}}));
+    assert_eq!(new["ok"], true, "{new}");
+    let mut forget = restore(&taken);
+    forget["params"]["forget"] = json!(true);
+    assert_eq!(answered_in_time(&mut app, &tx, forget)["ok"], true);
+    assert!(held(&app.docs.slot_mut(0).unwrap().session).is_empty());
+    frame(&mut app);
+    cancel(&mut app);
+    end_turn(&mut app);
+    assert_eq!(notices(&app), Vec::<&str>::new());
+    assert_eq!(features_by_tab(&app), [1, 0]);
 }
 
 /// A Form is no part of the design's revision, but going back puts it back too: one the user

@@ -374,6 +374,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     }
     let mut r = app.run(id, params);
     if opened_beside && let Ok(Value::Object(reply)) = &mut r {
+        crate::agent_chat::opened_beside(app);
         reply.insert("note".into(), json!(OPENED_BESIDE));
     }
     // Update Links in a part edited in place reads the assembly around it too, as its button does.
