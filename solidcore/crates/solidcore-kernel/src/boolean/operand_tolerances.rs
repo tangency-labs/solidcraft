@@ -26,6 +26,7 @@ use crate::geom::tol::{
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -37,7 +38,7 @@ use crate::topology::brep::validation::{
     check_brep, tolerance_too_wide, update_tolerances_after_boolean, CheckLevel,
 };
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
-use crate::topology::{edge, vertex, Brep, EdgeId};
+use crate::topology::{edge, face, vertex, Brep, EdgeId};
 
 /// How far the rounding of the stored coordinates of `p` and `q` can move `(p - q)` along
 /// `direction`, times the length of `direction`. A body moved or turned into place stores each
@@ -330,12 +331,91 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
+/// A straight edge parallel to a planar wall stays a fixed distance from it.
+/// A drop inside the trimmed wall can be in the intersection search band
+/// without being a contact. Imprinting it as a contact can erase the entire
+/// wedge between the two adjacent faces and the wall.
+fn distinct_edge_plane(k: &Kernel, stock: &Brep, tool: &mut Brep) -> Result<f64> {
+    // Index the line midpoints once. A midpoint projected inside the trim
+    // witnesses an overlap of the two supports there, even when the ends
+    // of the edge extend beyond the wall.
+    let mut lines = Vec::new();
+    let mut widest = 0.0_f64;
+    for e in stock.edges().ids() {
+        let ed = stock.edge(e)?;
+        if let Some(CurveKind::Line(line)) = ed.curve.as_ref().map(Curve::kind) {
+            let mid = line.evaluate_point(ed.interval.mid());
+            lines.push((mid, line, ed.tolerance));
+            widest = widest.max(ed.tolerance);
+        }
+    }
+    let mut smallest = f64::INFINITY;
+    if lines.is_empty() {
+        return Ok(smallest);
+    }
+    let index = SpatialIndex::new(lines.iter().map(|(p, _, _)| Some(Extent3d::from_point(*p))));
+    for f in tool.faces().ids().collect::<Vec<_>>() {
+        k.check_cancelled("boolean::operand_tolerances::distinct_edge_plane")?;
+        let face = tool.face(f)?;
+        let Some(SurfaceKind::Plane(plane)) = face.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let origin = plane.position().origin();
+        // Only a corner on the empty side can be left standing. On the
+        // material side the cut shaves the corner. Refining that shave
+        // can split one edge into two and change a later fillet.
+        let Some(fu) = face::p2::outer_faceuse(tool, f)? else {
+            continue;
+        };
+        let normal = match tool.faceuse(fu)?.orientation {
+            OrientType::Same => plane.position().z_axis(),
+            OrientType::Opposite => -plane.position().z_axis(),
+            OrientType::Unknown => continue,
+        };
+        let len = normal.length();
+        let zone = face.tolerance;
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        let unit = normal / len;
+        let nearby = index.select(|bounds| {
+            let size = origin.length() + bounds.min().length() + bounds.max().length();
+            bounds.distance_to_plane(origin, unit).abs()
+                <= zone + widest + gamma(32) * size + UNDERFLOW_ROOT
+        });
+        for i in nearby {
+            let Some(&(mid, line, tol)) = lines.get(i) else {
+                continue;
+            };
+            if line.line_vector().dot(normal) != 0.0 {
+                continue;
+            }
+            let p = line.line_point();
+            let gap = (p - origin).dot(normal) / len;
+            let size = p.length() + origin.length();
+            let separation = gap - (gamma(12) * size + UNDERFLOW_ROOT);
+            let reach = tol + zone;
+            if !(separation > coincidence_reach_3d(k, tol, zone, size)
+                && separation <= reach
+                && separation < smallest)
+            {
+                continue;
+            }
+            if crate::query::face::p1::point_inside_face(k, tool, f, mid, reach)? {
+                smallest = separation;
+            }
+        }
+    }
+    Ok(smallest)
+}
+
 fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
     let planes = distinct_parallel_planes(k, a, b)?;
-    tighten_for_clearance(k, a, b, first.min(second).min(planes))
+    let walls = distinct_edge_plane(k, a, b)?.min(distinct_edge_plane(k, b, a)?);
+    tighten_for_clearance(k, a, b, first.min(second).min(planes).min(walls))
 }
 
 /// Both operands must validate at their resulting zones before either is changed.
@@ -885,6 +965,27 @@ mod tests {
             .cover(&k, &mut own)
             .unwrap();
         assert!(own.tolerance() > before, "{}", own.tolerance());
+    }
+
+    #[test]
+    fn only_a_distinct_edge_over_the_trim_needs_a_finer_zone() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let stock = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let zone = stock.tolerance();
+        for (gap, y, resolves) in [
+            (0.0, -0.5, false),
+            (zone, -0.5, false),
+            (1.5 * zone, -0.5, true),
+            (-1.5 * zone, -0.5, false),
+            (1.5 * zone, 2.0, false),
+            (3.0 * zone, -0.5, false),
+        ] {
+            let mut wall = create_box(&mut k, Point3::new(gap, y, -0.5), 2.0, 2.0, 2.0).unwrap();
+            let clearance = distinct_edge_plane(&k, &stock, &mut wall).unwrap();
+            assert_eq!(clearance.is_finite(), resolves, "gap {gap}, y {y}");
+        }
     }
 
     /// Parallel supports inside the native coincidence reach must not shrink
