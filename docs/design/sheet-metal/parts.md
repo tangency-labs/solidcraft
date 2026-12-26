@@ -8,7 +8,7 @@ If a line does not say something else:
 - The metal is on the inside of the surface.
 - Sizes are in mm. Volumes are in mm³. A volume is correct if it agrees to 0.001 %.
 
-"By hand" is calculated from the contract alone. "Main" is what version 0.70.0 gave on 2026-12-25.
+"By hand" is calculated from the contract alone. "Main" is what version 0.73.0 gave on 2026-12-26.
 
 ## Parts main's engine has to fail
 
@@ -18,9 +18,9 @@ If main's engine passes one of these, the test is wrong.
 |---|---|---|---|
 | Closed tube, radius 30, 100 long | Rule 7 | 36,442.47 | 36,249.14: it slits the tube, and nobody asked for that |
 | Same tube, stored from its inside face | 4.6 | 36,442.47 | 36,235.33 |
-| Same tube, a 16 x 16 window at every 15° around it | 4.1 | 35,904.70 each | 35,711.36 at 90, 180 and 270°, refused at 0°, the others not run |
-| Same tube, a slanted slit 2 wide through one side. Its middle line goes from 20 left and 30 below the tube to 20 right and 110 up. Tool at any angle (`tubediagonalslice.sc`) | 4.1 | 35,891.13 | refused |
-| Same tube and slit, then a 16 x 16 window straight through that side, centered 50 up. Then the same in the other order | 4.3 | 35,426.84 | refused with a smaller window. This one was not run |
+| Same tube, a 16 x 16 window at every 15° around it | 4.1 | 35,904.70 each | 35,711.36 from 30° to 330°, refused at 345°, 0° and 15° |
+| Same tube, a slanted slit 2 wide through one side. Its middle line goes from 20 left and 30 below the tube to 20 right and 110 up. Tool at any angle | 4.1 | 35,891.13 | refused |
+| Same tube and slit, then a 16 x 16 window straight through that side, centered 50 up. Then the same in the other order | 4.3 | 35,426.84 | refused, in both orders |
 | Cube corner: three 100 x 100 panels, all three edges are bends | Rules 3, 7 | 57,746.58 | refused: it cannot unroll |
 | Cone, radius 30 to 20, 100 high | Rule 1 | 30,315.98 | 30,123.31 |
 | Cone, radius 30 to 29.999 | 4.8 | 36,441.85 | refused |
@@ -38,7 +38,7 @@ If main's engine passes one of these, the test is wrong.
 | Plate 100 x 60 with a 20 mm flange on a 100 edge, with three different bend curves | 4.7 | 15,256.64 each | right, with K 0.25, 0.44 and 0.5 |
 | Angle 100 x 50, 60 wide | Rule 2 | 17,553.98 | right |
 
-## Parts that nobody has run yet
+## Parts that main's engine was not run on
 
 | Part | Rule | By hand |
 |---|---|---|
@@ -68,7 +68,7 @@ If main's engine passes one of these, the test is wrong.
 | A flange 30 long in the middle of a 100 mm edge, no relief in the sheet rule | Rule 4 | nothing is cut: the bend and the plate stay connected at both ends |
 | Same, a relief 1.5 wide and 0.5 deep | 3.3 | a slot 1.5 wide beside each end. It goes 0.5 past the start line |
 | Strip of a tube, radius 30 outside, 20 high. It goes around three times and climbs 25 for each turn. The same going down | 7.8, Rule 7 | 21,865.48. Each side is one cylinder. The flat covers 10,932.74. Its long sides are 551.76 |
-| Closed tube, radius 30, 100 long, cut 1 wide along a line that climbs 40 for each turn, from one end to the other. The same going down | 7.8, Rule 5 | 35,531.41. One strip is left. Each side is one cylinder |
+| Closed tube, radius 30, 100 long, cut 1 wide, measured along the tube, on a line that climbs 40 for each turn, from one end to the other. The same going down | 7.8, Rule 5 | 35,531.41. One strip is left. Each side is one cylinder |
 | Rip between a tube of radius 20 and a lid at 45° | Rule 3 | 6.13 back on one side, 1.37 on the other |
 | Rip between a tube of radius 6 and a lid at 45° | Rule 3 | no metal is nearer than 1.00. The widest gap is 1.10 |
 | Tray corner, one bend of radius 3 and one of radius 8 | Rule 3 | between the two bends, no metal is nearer than 1.00. The widest gap is 1.04 |
@@ -95,7 +95,7 @@ If main's engine passes one of these, the test is wrong.
 | Tray 100 x 26 x 30 with round reliefs, fixed diameter 28 | 9.7 | refused: the reliefs take the full edge of the bends at the short sides |
 | Saddle z = k · x · y, with k = tan 5° / 50, x from -90 to 90, y from -50 to 50, metal on either side. The slot is in the surface: x from -5 to 5, y from -10 to 50 | Rule 7 | 34,992.50. On the flat, the slot is 9.350 wide at its open end and 9.996 at its closed end. The long edge with the slot is 179.876, and the other one is 180.549. The average stretch is 0.050 % (two separate programs) |
 | A ball's shell of 58 to 60, a rod of radius 10 through both sides | Rule 5 | 86,185.17 left |
-| The pumpkin, one slice, 1.2192 thick. Its drawn face is in `contract/pumpkin` | Rules 1, 7 | 11,100.83. The flat covers 9,105.02. The average stretch is 0.030 % and the largest is 0.19 % (two separate programs) |
+| The pumpkin, one slice, 1.2192 thick. Its drawn face is not in this folder yet | Rules 1, 7 | 11,100.83. The flat covers 9,105.02. The average stretch is 0.030 % and the largest is 0.19 % (two separate programs) |
 | Half of a ball, radius 30 | Rule 7 | no flat: it must stretch much more than 2 % |
 | Closed hoop, radius 1000, 30 wide | Rule 7 | no flat until somebody cuts it. A flat ring is wrong, also if it stretches only 1.5 % |
 | Belt around the middle of a ball of radius 200, 6 wide, then the same belt 1° higher | Rule 7, 4.8 | no flat until somebody cuts it, both times. The rims turn 0° and 6.3° |
