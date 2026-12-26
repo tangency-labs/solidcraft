@@ -38,6 +38,19 @@ fn press(h: &mut Harness, handle: &str) {
     h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
 }
 
+/// A click in three frames that waits for nothing, as [`press`] does for a check that runs; what it
+/// copied.
+fn tap(h: &mut Harness, handle: &str) -> Vec<String> {
+    let pos = scenario::rect_of(handle).unwrap_or_else(|| panic!("{handle} is drawn")).center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut copied = Vec::new();
+    for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
+        h.frame_with(vec![event]);
+        copied.extend(h.output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None }));
+    }
+    copied
+}
+
 const CHECK: &str = "dialog:action:check_body_check";
 const COPY: &str = "dialog:action:check_body_copy";
 
@@ -70,6 +83,7 @@ fn a_click_on_a_row_shows_what_it_names() {
     assert_eq!(report(&h).answer(), Answer::Usable(8), "{:?}", report(&h));
     assert!(says(&h, "Usable, 8 notes"));
     assert!(says(&h, "11 faces, 24 edges"), "what was checked is counted");
+    assert!(scenario::rect_of(CHECK).is_none(), "there is nothing to check again until something changes");
 
     let tiny = &report(&h).groups[Group::Tiny as usize];
     assert_eq!(tiny.len(), 8);
@@ -104,19 +118,19 @@ fn a_click_on_a_row_shows_what_it_names() {
 /// others as not checked; it never says Sound.
 #[test]
 fn a_cancelled_check_is_not_fully_checked() {
-    // More bodies than a click takes frames: without a worker the window checks one per frame.
-    const BODIES: usize = 24;
+    // Without a worker the window checks one per frame: more than the clicks take.
+    const BODIES: usize = 12;
     let mut h = Harness::new();
     let names: Vec<String> = (0..BODIES).map(|i| format!("Post {i}")).collect();
     for (i, name) in names.iter().enumerate() {
         plain(&mut h, name, 20.0 * i as f64);
     }
     open(&mut h, &[]);
-    press(&mut h, CHECK);
+    tap(&mut h, CHECK);
     while report(&h).answered == 0 {
         h.frame();
     }
-    press(&mut h, CHECK);
+    tap(&mut h, CHECK);
     ended(&mut h);
     let r = report(&h);
     assert_eq!(r.answer(), Answer::NotFullyChecked);
@@ -126,12 +140,14 @@ fn a_cancelled_check_is_not_fully_checked() {
         "{missing:?}"
     );
     assert_eq!(r.whole[0] + missing.len(), BODIES);
-    assert!(says(&h, "Not fully checked: the check was canceled") && !says(&h, "Sound"));
+    assert!(says(&h, "Not fully checked: the check was canceled") && !says(&h, "Sound") && says(&h, "Check again"));
 
     // On a thread, cancelled at once: whatever the worker got done, nothing it left out is sound.
     h.app.apply_off_thread = Some(std::time::Duration::ZERO);
-    press(&mut h, CHECK);
-    report(&h).run.as_ref().unwrap().progress.cancel();
+    tap(&mut h, CHECK);
+    if let Some(run) = &report(&h).run {
+        run.progress.cancel();
+    }
     ended(&mut h);
     let r = report(&h);
     assert_eq!(r.answered, BODIES);
@@ -284,15 +300,12 @@ fn errors_come_first_and_a_long_list_is_cut() {
     // 0.42 µm is not shown as nothing.
     let shown = shown_row(&h.app, &report(&h).groups[Group::Tiny as usize][0], true);
     assert_eq!((shown.label.as_str(), shown.value.as_str()), ("Edge 0, Block", "0.00042 mm long"));
+    let shown = shown_row(&h.app, &report(&h).groups[Group::Errors as usize][0], true);
+    assert_eq!((shown.value.as_str(), shown.help.as_str()), ("Open edge", "Has a face on one side only"));
 
-    let at = scenario::rect_of(COPY).unwrap().center();
-    let (click, _) = crate::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
-    crate::control::handle(&mut h.app, &h.ctx, &click);
-    let mut copied = Vec::new();
-    for _ in 0..8 {
-        h.frame();
-        copied.extend(h.output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None }));
-    }
+    // The first click scrolls to the button.
+    press(&mut h, COPY);
+    let mut copied = tap(&mut h, COPY);
     assert_eq!(copied.len(), 1, "one click copies once");
     let table = copied.remove(0);
     let lines: Vec<&str> = table.lines().collect();

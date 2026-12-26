@@ -240,7 +240,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, c: &mut CheckBody, inp
     };
     let ready = if running.is_some() { !cancelling } else { tiny.is_some() && !names.is_empty() };
     let mut action = false;
-    host.show([Field::action("check_body_check", label, ready, &mut action)]);
+    // An answer about everything asked stands until something changes: the list has its room.
+    if !c.report.as_ref().is_some_and(Report::is_whole) {
+        host.show([Field::action("check_body_check", label, ready, &mut action)]);
+    }
     if let Some(run) = running.as_ref().filter(|_| action) {
         run.progress.cancel();
         host.request_frame_after(std::time::Duration::ZERO);
@@ -253,6 +256,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, c: &mut CheckBody, inp
     if let Some(report) = &mut c.report {
         answer_rows(host, report);
         list(app, host, report);
+        checked_row(host, report);
+        actions(app, host, report);
         if report.run.is_some() {
             host.request_frame_after(std::time::Duration::from_millis(100));
         }
@@ -425,15 +430,25 @@ impl Report {
         self.groups[Group::NotChecked as usize].extend(skipped.into_iter().map(|n| Row { body: n.body, found: None, why: n.why }));
     }
 
+    /// How many rows there are to list, also those past what the command and the list show.
+    fn total(&self) -> usize {
+        self.errors + self.notes + self.not_checked().len()
+    }
+
     fn not_checked(&self) -> &[Row] {
         &self.groups[Group::NotChecked as usize]
+    }
+
+    /// The check has ended and left nothing out.
+    fn is_whole(&self) -> bool {
+        self.run.is_none() && self.not_checked().is_empty() && self.answered >= self.names.len()
     }
 
     /// The answer, once the check has ended.
     fn answer(&self) -> Answer {
         if self.errors > 0 {
             Answer::Errors(self.errors)
-        } else if self.run.is_some() || !self.not_checked().is_empty() || self.answered < self.names.len() {
+        } else if !self.is_whole() {
             Answer::NotFullyChecked
         } else if self.notes > 0 {
             Answer::Usable(self.notes)
@@ -462,7 +477,7 @@ fn reason(why: &str) -> String {
     }
 }
 
-/// The answer in one line, or how far the check is, and what it covered.
+/// The answer in one line, or how far the check is.
 fn answer_rows(host: &mut impl ToolBody, report: &Report) {
     if let Some(run) = &report.run {
         let seconds = format!("{:.0}", ((crate::now_ms() - run.started) / 1000.0).floor().max(0.0));
@@ -503,8 +518,12 @@ fn answer_rows(host: &mut impl ToolBody, report: &Report) {
             host.show([Field::status("check_body_answer", tr!("check_body.sound"))]);
         }
     }
+}
+
+/// How much an ended check covered.
+fn checked_row(host: &mut impl ToolBody, report: &Report) {
     let [bodies, faces, edges] = report.whole;
-    if bodies > 0 {
+    if bodies > 0 && report.run.is_none() {
         let mut parts = Vec::new();
         if report.names.len() > 1 {
             parts.push(counted("ui.browser_bodies_one", "ui.browser_bodies_other", bodies));
@@ -515,9 +534,9 @@ fn answer_rows(host: &mut impl ToolBody, report: &Report) {
     }
 }
 
-/// What was found, errors first, with Copy as table and, where it is made for that, Repair Part.
+/// What was found, errors first.
 fn list(app: &mut SolveApp, host: &mut impl ToolBody, report: &mut Report) {
-    let total = report.errors + report.notes + report.not_checked().len();
+    let total = report.total();
     if total == 0 {
         return;
     }
@@ -551,7 +570,13 @@ fn list(app: &mut SolveApp, host: &mut impl ToolBody, report: &mut Report) {
         }
         host.request_frame_after(std::time::Duration::ZERO);
     }
+}
 
+/// Copy as table and, where it is made for what was found, Repair Part.
+fn actions(app: &mut SolveApp, host: &mut impl ToolBody, report: &Report) {
+    if report.total() == 0 {
+        return;
+    }
     let mut copy = false;
     host.show([Field::action("check_body_copy", tr!("check_body.copy"), true, &mut copy)]);
     if copy {
@@ -600,16 +625,25 @@ fn shown_row(app: &SolveApp, row: &Row, several: bool) -> ResultRow {
         None => row.body.clone(),
     };
     let length = |mm: Option<f64>| small_length(app, mm.unwrap_or_default());
-    let value = match found.kind {
-        FindingKind::Invalid => tr!("check_body.found_invalid").to_owned(),
-        FindingKind::Crossing => tr!("check_body.found_crossing").to_owned(),
-        FindingKind::OpenEdge => tr!("check_body.found_open").to_owned(),
-        FindingKind::CrowdedEdge => tr!("check_body.found_crowded").to_owned(),
-        FindingKind::ShortEdge => tr!("check_body.found_short", length = &length(found.length_mm)),
-        FindingKind::NarrowFace => tr!("check_body.found_narrow", width = &length(found.width_mm), length = &length(found.length_mm)),
-        FindingKind::LooseEdge => tr!("check_body.found_loose", gap = &length(found.gap_mm)),
+    // The column is narrow: the whole sentence is the row's tooltip.
+    let (value, help) = match found.kind {
+        FindingKind::Invalid => (tr!("check_body.brief_invalid").to_owned(), format!("{}\n{}", tr!("check_body.found_invalid"), found.why)),
+        FindingKind::Crossing => (tr!("check_body.brief_crossing").to_owned(), tr!("check_body.found_crossing").to_owned()),
+        FindingKind::OpenEdge => (tr!("check_body.brief_open").to_owned(), tr!("check_body.found_open").to_owned()),
+        FindingKind::CrowdedEdge => (tr!("check_body.brief_crowded").to_owned(), tr!("check_body.found_crowded").to_owned()),
+        FindingKind::ShortEdge => {
+            let text = tr!("check_body.found_short", length = &length(found.length_mm));
+            (text.clone(), text)
+        }
+        FindingKind::NarrowFace => {
+            let (width, long) = (length(found.width_mm), length(found.length_mm));
+            (format!("{width} × {long}"), tr!("check_body.found_narrow", width = &width, length = &long))
+        }
+        FindingKind::LooseEdge => {
+            let gap = length(found.gap_mm);
+            (tr!("check_body.brief_loose", gap = &gap), tr!("check_body.found_loose", gap = &gap))
+        }
     };
-    let help = if found.kind == FindingKind::Invalid { format!("{value}\n{}", found.why) } else { value.clone() };
     ResultRow { label, value, help }
 }
 

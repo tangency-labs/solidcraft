@@ -1,5 +1,10 @@
 {
   "en": {
+    "check_body.brief_crossing": "Crosses a face",
+    "check_body.brief_crowded": "Crowded edge",
+    "check_body.brief_invalid": "Not valid",
+    "check_body.brief_loose": "{gap} off",
+    "check_body.brief_open": "Open edge",
     "check_body.changed": "The design changed. Check again.",
     "check_body.check": "Check",
     "check_body.check_again": "Check again",
@@ -45,6 +50,11 @@
     "check_body.why_cancelled": "the check was cancelled"
   },
   "ar": {
+    "check_body.brief_crossing": "تعبر وجهًا",
+    "check_body.brief_crowded": "أكثر من وجهين",
+    "check_body.brief_invalid": "غير صالح",
+    "check_body.brief_loose": "تبعد {gap}",
+    "check_body.brief_open": "حافة مفتوحة",
     "check_body.changed": "تغيّر التصميم. أعد الفحص.",
     "check_body.check": "فحص",
     "check_body.check_again": "أعد الفحص",
@@ -87,6 +97,11 @@
     "help.inspect.check_body": "يوضح هل الأجسام سليمة، ويسرد الحواف المفتوحة والأوجه المتقاطعة والحواف والأوجه الدقيقة والحواف البعيدة عن أوجهها. استخدمه مع قطعة مستوردة أو عند فشل عملية على جسم."
   },
   "de": {
+    "check_body.brief_crossing": "Schneidet eine Fläche",
+    "check_body.brief_crowded": "Mehrfach genutzt",
+    "check_body.brief_invalid": "Ungültig",
+    "check_body.brief_loose": "{gap} daneben",
+    "check_body.brief_open": "Offene Kante",
     "check_body.changed": "Die Konstruktion wurde geändert. Erneut prüfen.",
     "check_body.check": "Prüfen",
     "check_body.check_again": "Erneut prüfen",
@@ -129,6 +144,11 @@
     "help.inspect.check_body": "Zeigt, ob Körper in Ordnung sind, und listet offene Kanten, sich schneidende Flächen, winzige Kanten und Flächen sowie Kanten auf, die neben ihren Flächen liegen. Verwenden Sie es bei einem importierten Teil oder wenn eine Operation an einem Körper fehlschlägt."
   },
   "he": {
+    "check_body.brief_crossing": "חוצה פאה",
+    "check_body.brief_crowded": "יותר משתי פאות",
+    "check_body.brief_invalid": "לא תקין",
+    "check_body.brief_loose": "במרחק {gap}",
+    "check_body.brief_open": "קצה פתוח",
     "check_body.changed": "התכנון השתנה. יש לבדוק שוב.",
     "check_body.check": "בדיקה",
     "check_body.check_again": "בדיקה חוזרת",
@@ -171,6 +191,11 @@
     "help.inspect.check_body": "מראה אם הגופים תקינים, ומפרט קצוות פתוחים, פאות שחוצות זו את זו, קצוות ופאות זעירים וקצוות שאינם מונחים על הפאות שלהם. מתאים לחלק מיובא או כשפעולה על גוף נכשלת."
   },
   "ja": {
+    "check_body.brief_crossing": "面と交差",
+    "check_body.brief_crowded": "3 面以上が共有",
+    "check_body.brief_invalid": "無効",
+    "check_body.brief_loose": "{gap} のずれ",
+    "check_body.brief_open": "開いたエッジ",
     "check_body.changed": "デザインが変更されました。もう一度チェックしてください。",
     "check_body.check": "チェック",
     "check_body.check_again": "再チェック",
@@ -213,6 +238,11 @@
     "help.inspect.check_body": "ボディに問題がないかを示し、開いたエッジ、交差する面、微小なエッジと面、面からずれたエッジを一覧にします。読み込んだパーツや、ボディへの操作が失敗したときに使います。"
   },
   "ko": {
+    "check_body.brief_crossing": "면과 교차",
+    "check_body.brief_crowded": "셋 이상이 공유",
+    "check_body.brief_invalid": "유효하지 않음",
+    "check_body.brief_loose": "{gap} 벗어남",
+    "check_body.brief_open": "열린 모서리",
     "check_body.changed": "디자인이 변경되었습니다. 다시 검사하세요.",
     "check_body.check": "검사",
     "check_body.check_again": "다시 검사",
@@ -255,6 +285,11 @@
     "help.inspect.check_body": "바디에 문제가 없는지 보여 주고 열린 모서리, 교차하는 면, 미세한 모서리와 면, 면에서 벗어난 모서리를 나열합니다. 가져온 부품을 확인하거나 바디 작업이 실패할 때 사용합니다."
   },
   "vi": {
+    "check_body.brief_crossing": "Cắt qua mặt",
+    "check_body.brief_crowded": "Hơn hai mặt",
+    "check_body.brief_invalid": "Không hợp lệ",
+    "check_body.brief_loose": "Lệch {gap}",
+    "check_body.brief_open": "Cạnh hở",
     "check_body.changed": "Thiết kế đã thay đổi. Hãy kiểm tra lại.",
     "check_body.check": "Kiểm tra",
     "check_body.check_again": "Kiểm tra lại",
@@ -297,6 +332,11 @@
     "help.inspect.check_body": "Cho biết các thân khối có tốt không và liệt kê cạnh hở, các mặt cắt nhau, cạnh và mặt rất nhỏ, cùng các cạnh lệch khỏi mặt của chúng. Dùng cho chi tiết đã nhập hoặc khi một thao tác trên thân khối bị lỗi."
   },
   "zh": {
+    "check_body.brief_crossing": "穿过面",
+    "check_body.brief_crowded": "多面共用",
+    "check_body.brief_invalid": "无效",
+    "check_body.brief_loose": "偏离 {gap}",
+    "check_body.brief_open": "开放边",
     "check_body.changed": "设计已更改。请重新检查。",
     "check_body.check": "检查",
     "check_body.check_again": "重新检查",
