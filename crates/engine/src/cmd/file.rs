@@ -5371,8 +5371,17 @@ fn export_step_assembly(
 /// The STEP of `bodies`, chosen in a design with components: they keep the components they are
 /// placed in, by name, as the whole design's assembly does (#31156). The poses are those the view
 /// shows (a previewed motion's), as the bodies of a design without components are written; an
-/// occurrence moved and not captured stays where it was, with a warning.
-fn export_chosen_step(s: &Session, cmd: &str, path: &str, stamp: bool, bodies: &[String], options: StepAssemblyOptions) -> Result<Value> {
+/// occurrence moved and not captured stays where it was, with a warning. `curves` are at the
+/// placements they are asked for at, in the product of their component there.
+fn export_chosen_step(
+    s: &Session,
+    cmd: &str,
+    path: &str,
+    stamp: bool,
+    bodies: &[String],
+    options: StepAssemblyOptions,
+    curves: Option<&export_curves::Request>,
+) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, bodies)?;
     let posed;
@@ -5384,8 +5393,19 @@ fn export_chosen_step(s: &Session, cmd: &str, path: &str, stamp: bool, bodies: &
     } else {
         &s.doc
     };
-    let (bytes, mut warnings) =
-        solidcraft_io::step_assembly_of(doc, &s.doc.painted(&s.model.state()), &name, &chosen_placements(s, bodies), options)?;
+    let chosen = chosen_placements(s, bodies);
+    let mut said = Vec::new();
+    let sets = match curves {
+        Some(asked) => {
+            let found = asked.by_placement(s, cmd, doc)?;
+            said = found.warnings;
+            some_curves(cmd, found.sets.is_empty(), chosen.is_empty(), &mut said)?;
+            found.sets
+        }
+        None => solidcraft_io::PlacedCurves::default(),
+    };
+    let (bytes, mut warnings) = solidcraft_io::step_assembly_of(doc, &s.doc.painted(&s.model.state()), &name, &chosen, &sets, options)?;
+    warnings.extend(said);
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
@@ -5421,13 +5441,10 @@ fn export_to_stamped(
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
     if format == Format::STEP && !s.doc.occurrences.is_empty() && !written.only_curves {
         let options = StepAssemblyOptions { instance_suffix, ..Default::default() };
-        if bodies.is_empty() {
-            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options, written.curves.as_ref());
+        if !bodies.is_empty() {
+            return export_chosen_step(s, cmd, path, stamp, bodies, options, written.curves.as_ref());
         }
-        // With curves, chosen bodies are a flat file, which has the curves where they are placed.
-        if written.curves.is_none() {
-            return export_chosen_step(s, cmd, path, stamp, bodies, options);
-        }
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options, written.curves.as_ref());
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
@@ -6254,13 +6271,10 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
     if !products && names.is_empty() && !persistent && !only_curves && !s.doc.occurrences.is_empty() {
         let options = StepAssemblyOptions { instance_suffix, edition };
-        if bodies.is_empty() {
-            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options, written.curves.as_ref());
+        if !bodies.is_empty() {
+            return export_chosen_step(s, cmd, path, stamp, &bodies, options, written.curves.as_ref());
         }
-        // With curves, chosen bodies are a flat file, which has the curves where they are placed.
-        if written.curves.is_none() {
-            return export_chosen_step(s, cmd, path, stamp, &bodies, options);
-        }
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options, written.curves.as_ref());
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;

@@ -1,13 +1,14 @@
 //! The curves of sketches in an exact export (`sketch_curves`, #40200): which sketches the file
 //! holds, and their curves where the file has its bodies. A flat file has each sketch at every
 //! placement of its component, in the world; a STEP assembly has it once, in its component's
-//! product. What a sketch's curves are is [`solidcraft_doc::export_curves`]'s.
+//! product, and one of chosen bodies in the products of the placements it is asked for at. What a
+//! sketch's curves are is [`solidcraft_doc::export_curves`]'s.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcraft_doc::SolvedSketch;
-use solidcraft_doc::export_curves::{FittedCurve, SketchCurveSet, sketch_at_copy, sketch_curve_set, sketch_in_component};
-use solidcraft_io::{ComponentCurves, StepAssemblyRoot};
+use solidcraft_doc::export_curves::{FittedCurve, SketchCurveSet, sketch_at_copy, sketch_curve_set, sketch_in_component, sketch_in_placement};
+use solidcraft_doc::{Document, SolvedSketch};
+use solidcraft_io::{ComponentCurves, PlacedCurves, StepAssemblyRoot};
 use solidcraft_kernel::CurveSet;
 use solidcraft_sketch::WireSpace;
 
@@ -103,13 +104,56 @@ impl Request {
                 ));
             }
             let placed_again = wanted.hidden_elsewhere || wanted.at.len() > 1;
-            if placed_again && ss.sketch.wires.iter().any(|w| w.space == WireSpace::World && w.pts.len() > 1) {
+            if placed_again && stays_in_the_world(ss) {
                 out.warnings.push(format!(
                     "{}: an assembly has a component's curves at each of its placements, so the 3D curves of this sketch that do not move with the component are at each of them too; `structure: products` writes them once",
                     ss.name
                 ));
             }
             out.sets.entry(component).or_default().push(drawn.set);
+        }
+        Ok(out)
+    }
+
+    /// The curves for a STEP assembly of chosen bodies, at the placements each sketch is asked for
+    /// at and in its component's frame. `doc` is the design as that assembly places it.
+    ///
+    /// # Errors
+    /// As [`Self::placed`].
+    pub fn by_placement(&self, s: &Session, cmd: &str, doc: &Document) -> Result<Curves<PlacedCurves>> {
+        let state = s.model.state();
+        let mut out = Curves { sets: PlacedCurves::default(), warnings: Vec::new() };
+        for wanted in self.wanted(s, cmd)? {
+            let ss = state.sketch(wanted.id).ok_or_else(|| not_built(s, cmd, wanted.id))?;
+            if !stays_in_the_world(ss) {
+                if let Some(drawn) = self.drawn(cmd, ss, &mut out.warnings)? {
+                    out.sets.add(drawn.set, wanted.at);
+                }
+                continue;
+            }
+            // The 3D curves that stay where they are in the world are at the one placement the
+            // sketch is drawn at, as in a flat file; the others have the rest of the sketch.
+            let shown = s.feature_path(component_of(s, wanted.id));
+            let (here, others): (Vec<_>, Vec<_>) = wanted.at.into_iter().partition(|path| *path == shown);
+            let mut moving = ss.clone();
+            moving.sketch.wires.retain(|w| w.space == WireSpace::Component);
+            let moving = sketch_curve_set(&moving)?;
+            if let Some((_, placed)) = here.first().and_then(|path| doc.path_placement(path)) {
+                let Some(drawn) = self.drawn(cmd, &sketch_in_placement(ss, &placed)?, &mut out.warnings)? else { continue };
+                out.sets.add(drawn.set, here);
+            } else {
+                let why = format!(
+                    "{}: the 3D curves of this sketch that do not move with the component are at `{}` alone, where this file has no curves of it, so they are left out",
+                    ss.name,
+                    occurrence_names(s, &shown)
+                );
+                if self.named() {
+                    return Err(bad(cmd, why));
+                }
+                out.warnings.push(why);
+                out.warnings.extend(moving.fitted.iter().map(|fitted| fit_note(&ss.name, fitted)));
+            }
+            out.sets.add(moving.set, others);
         }
         Ok(out)
     }
@@ -198,6 +242,11 @@ impl Request {
 /// The component a sketch is in (0: the design itself).
 fn component_of(s: &Session, id: u64) -> u64 {
     s.doc.feature(id).map_or(0, |f| f.component)
+}
+
+/// Whether `ss` draws 3D curves that stay where they are when its component moves.
+fn stays_in_the_world(ss: &SolvedSketch) -> bool {
+    ss.sketch.wires.iter().any(|w| w.space == WireSpace::World && w.pts.len() > 1)
 }
 
 fn occurrence_names(s: &Session, path: &[u64]) -> String {

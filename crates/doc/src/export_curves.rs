@@ -19,7 +19,7 @@ use solidcraft_kernel::api::record::curve_set::{CurveSet, SetCurve};
 use solidcraft_sketch::{LinkGeom, WireCurve, WireSpace};
 
 use crate::eval::SolvedSketch;
-use crate::{Document, Mat, Result};
+use crate::{DocError, Document, Mat, Result};
 
 /// How far (mm) taking the joints out of a spline drawn in pieces may move it, and how far off a
 /// spline through points needs no word: rounding.
@@ -86,6 +86,17 @@ pub fn sketch_curve_set(ss: &SolvedSketch) -> Result<SketchCurveSet> {
 pub fn sketch_in_component(doc: &Document, ss: &SolvedSketch) -> Result<SolvedSketch> {
     let component = doc.feature(ss.feature).map_or(0, |f| f.component);
     Ok(crate::eval::path_in_frame(doc, ss, component)?.into_owned())
+}
+
+/// `ss`, a sketch as the model has it before occurrences place it, in the frame of the placement
+/// of its component that has the world transform `placed`: its 3D curves that stay where they are
+/// in the world are taken into it from there.
+///
+/// # Errors
+/// A placement that has no inverse.
+pub fn sketch_in_placement(ss: &SolvedSketch, placed: &Mat) -> Result<SolvedSketch> {
+    let inverse = crate::mat_inverse(placed).ok_or_else(|| DocError::Invalid("the sketch's placement is not invertible".into()))?;
+    Ok(crate::eval::path_with_frame(ss, &crate::IDENTITY, &inverse)?.into_owned())
 }
 
 /// `ss`, a sketch where the world state draws it, at another placement of its component `delta`

@@ -196,6 +196,42 @@ impl StepFile {
         let set = |p: &Vec<String>| (p[0].trim_matches('\'').to_string(), list(&p[1]).iter().map(|id| self.curve(id)).collect());
         self.of_kind("GEOMETRIC_CURVE_SET").into_iter().map(set).collect()
     }
+
+    /// Every place a curve set has in the design, in order: the occurrences it is under, how far
+    /// they move it along X (none of them turns it), and its name.
+    fn placed_sets(&self) -> Vec<(String, f64, String)> {
+        let mut out = Vec::new();
+        for (id, (_, set)) in self.0.iter().filter(|(_, (kind, _))| kind == "GEOMETRIC_CURVE_SET") {
+            let holds = |p: &&Vec<String>| list(&p[1]).contains(id);
+            let wireframes = self.0.iter().filter(|(_, (kind, _))| kind == "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION");
+            let (wireframe, _) = wireframes.map(|(id, (_, p))| (id, p)).find(|(_, p)| holds(p)).unwrap();
+            let link = self.of_kind("SHAPE_REPRESENTATION_RELATIONSHIP").into_iter().find(|p| p[3] == *wireframe).unwrap();
+            let shape = self.of_kind("SHAPE_DEFINITION_REPRESENTATION").into_iter().find(|p| p[1] == link[2]).unwrap();
+            let product = &self.params(&shape[0]).1[2];
+            out.extend(self.places(product).into_iter().map(|(under, x)| (under, x, set[0].trim_matches('\'').to_string())));
+        }
+        out.sort_by(|a, b| (&a.0, &a.2).cmp(&(&b.0, &b.2)));
+        out
+    }
+
+    /// The places of a product (its definition's id): the occurrences above it and their way in X.
+    fn places(&self, product: &str) -> Vec<(String, f64)> {
+        let mut out = Vec::new();
+        for placed in self.of_kind("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION") {
+            let link = &self.params(&self.params(&placed[1]).1[2]).1;
+            if link[4] != product {
+                continue;
+            }
+            let (_, moved) = self.params(&placed[0]).1[0].split_once("WITH_TRANSFORMATION(").unwrap();
+            let moved = &self.params(moved.split_once(')').unwrap().0).1;
+            let (from, to) = (self.origin(&moved[2]), self.origin(&moved[3]));
+            assert_eq!([from[1], from[2]], [to[1], to[2]]);
+            for (under, x) in self.places(&link[3]) {
+                out.push((format!("{under}/{}", link[0].trim_matches('\'')), x + to[0] - from[0]));
+            }
+        }
+        if out.is_empty() { vec![(String::new(), 0.0)] } else { out }
+    }
 }
 
 /// The items of a list in parentheses.
@@ -318,6 +354,82 @@ fn sketch_curves_are_where_the_component_is_placed() {
     let sets = StepFile::read(&path).sets();
     let names: Vec<&str> = sets.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["Rim line", "Rim line (Rim:2)"]);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// #40200 with #31156: bodies chosen for a STEP file keep their components, and a sketch is in the
+/// part of its own, at the placements it is written at and at no other. `Rim` holds a plate and the
+/// rim line and is placed twice in `Wheel`, the second time 100 mm along X; `Pin` holds a body
+/// alone, and the design itself a sketch.
+#[test]
+fn sketch_curves_beside_chosen_bodies_are_in_the_parts_placed_there() {
+    let mut s = crate::session();
+    let solid = |name: &str| json!({"command":"solid.box","params":{"length":40,"width":30,"height":5,"body_name":name}});
+    run(
+        &mut s,
+        json!([{"command":"component.create","params":{"name":"Wheel"}}, {"command":"component.create","params":{"name":"Rim"}}, solid("Plate")]),
+    );
+    rim_line(&mut s, "Rim line");
+    run(
+        &mut s,
+        json!([
+            {"command":"component.activate","params":{"component":"Wheel"}},
+            {"command":"occurrence.copy","params":{"component":"Rim","translate":[100,0,0]}},
+            {"command":"component.activate","params":{"component":"root"}},
+            {"command":"component.create","params":{"name":"Pin"}},
+            solid("Bolt"),
+            {"command":"component.activate","params":{"component":"root"}}
+        ]),
+    );
+    rim_line(&mut s, "Own line");
+    let of = |name: &str| s.doc.occurrences.iter().find(|o| o.name == name).unwrap().id;
+    let second = json!([of("Wheel:1"), of("Rim:2")]);
+    let (first_rim, second_rim, own) = (("/Wheel:1/Rim:1", 0.0, "Rim line"), ("/Wheel:1/Rim:2", 100.0, "Rim line"), ("", 0.0, "Own line"));
+    let path = export_path("chosen.step");
+    // The places of the curves, the solids and the products of `Rim` in the file, and the reply.
+    let written = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["path"] = json!(path);
+        let [a, b] = ["file.export", "file.export_step"].map(|command| {
+            let reply = s.execute(command, &p).unwrap_or_else(|e| panic!("{command} {p}: {e}"));
+            let file = StepFile::read(&path);
+            for (_, curves) in file.sets() {
+                assert_rim_line(&curves, 0.0);
+            }
+            let rims = file.of_kind("PRODUCT").iter().filter(|p| p[1] == "'Rim'").count();
+            (file.placed_sets(), file.of_kind("MANIFOLD_SOLID_BREP").len(), rims, reply["warnings"].to_string())
+        });
+        assert_eq!(a, b, "{p}");
+        a
+    };
+    let check = |s: &mut Session, p: Value, places: &[(&str, f64, &str)], solids: usize, rims: usize| {
+        let (sets, bodies, products, warnings) = written(s, p.clone());
+        let places: Vec<(String, f64, String)> = places.iter().map(|(under, x, name)| (under.to_string(), *x, name.to_string())).collect();
+        assert_eq!((sets, bodies, products, warnings.as_str()), (places, solids, rims, "null"), "{p}");
+    };
+    let (plate, copy) = ("Plate", "Plate (Wheel:1/Rim:2)");
+    // Shown sketches are beside the chosen body only: at the placement it was chosen at.
+    check(&mut s, json!({"bodies": [copy], "sketch_curves": true}), &[second_rim], 1, 1);
+    check(&mut s, json!({"bodies": [plate], "sketch_curves": true}), &[first_rim], 1, 1);
+    // A named one is at each of its placements, also at those without a chosen body. The two differ
+    // where one has the body, and are one part where neither has.
+    check(&mut s, json!({"bodies": [plate], "sketch_curves": ["Rim line"]}), &[first_rim, second_rim], 1, 2);
+    check(&mut s, json!({"bodies": ["Bolt"], "sketch_curves": ["Rim line"]}), &[first_rim, second_rim], 1, 1);
+    // Every body named is the whole design, the design's own sketch with it.
+    check(&mut s, json!({"bodies": [plate, copy, "Bolt"], "sketch_curves": true}), &[own, first_rim, second_rim], 2, 1);
+    // Beside a body with no sketch there is none, and the reply says so.
+    let (sets, solids, rims, warnings) = written(&mut s, json!({"bodies": ["Bolt"], "sketch_curves": true}));
+    assert_eq!((sets.len(), solids, rims), (0, 1, 0));
+    assert!(warnings.contains("no visible sketch has curves"), "{warnings}");
+
+    // A body hidden alone is left out of its part. The sketch beside it is still shown, so it stays.
+    run(&mut s, json!([{"command":"browser.visibility","params":{"items":[copy],"visible":false}}]));
+    check(&mut s, json!({"visible_only": true, "sketch_curves": true}), &[own, first_rim, second_rim], 2, 2);
+    // With the placement hidden, so is its sketch. Both plates chosen by name are then two parts
+    // that differ by the curves alone.
+    run(&mut s, json!([{"command":"browser.visibility","params":{"paths":[second],"visible":false}}]));
+    check(&mut s, json!({"visible_only": true, "sketch_curves": true}), &[own, first_rim], 2, 1);
+    check(&mut s, json!({"bodies": [plate, copy], "sketch_curves": true}), &[first_rim], 2, 2);
     let _ = std::fs::remove_file(&path);
 }
 

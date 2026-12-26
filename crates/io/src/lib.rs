@@ -3286,6 +3286,33 @@ fn framed_bodies(doc: &Document, local: &ModelState) -> Result<Vec<Option<solidc
 /// before placing occurrences.
 pub type ChosenBody = (Vec<u64>, usize);
 
+/// The curves of sketches a STEP of chosen bodies writes beside them ([`step_assembly_of`]).
+#[derive(Clone, Debug, Default)]
+pub struct PlacedCurves {
+    /// Each sketch's curves, in the frame of its component.
+    sets: Vec<CurveSet>,
+    /// Which of `sets` each placement has, by its occurrence ids as in [`ChosenBody`].
+    at: std::collections::BTreeMap<Vec<u64>, Vec<usize>>,
+}
+
+impl PlacedCurves {
+    /// Adds a sketch's curves, in the frame of its component, at the placements `at`.
+    pub fn add(&mut self, set: CurveSet, at: Vec<Vec<u64>>) {
+        if set.curves.is_empty() || at.is_empty() {
+            return;
+        }
+        for path in at {
+            self.at.entry(path).or_default().push(self.sets.len());
+        }
+        self.sets.push(set);
+    }
+
+    /// Whether no placement has curves.
+    pub fn is_empty(&self) -> bool {
+        self.sets.is_empty()
+    }
+}
+
 /// STEP assembly of the bodies `chosen` in a design with components (#31156): as
 /// [`step_assembly`], with only the chosen bodies, and only the occurrences that hold one at
 /// some depth, each with the name `options` gives it ([`StepAssemblyOptions`]). Placements that keep the same bodies
@@ -3294,14 +3321,18 @@ pub type ChosenBody = (Vec<u64>, usize);
 /// does gets a product of its own, with the component's name. Each occurrence is placed where
 /// the world shows it ([`Document::posed_local`]).
 ///
+/// `curves` go into the products of their placements alone. A placement with curves and no chosen
+/// body is written as well, and placements share a product only where their curves are the same.
+///
 /// `chosen` gives each chosen body's name in the design (its world name). Mesh bodies are left
 /// out with a note each, by that name, one for each placement chosen, as in [`step_assembly`].
-/// Nothing chosen is [`IoError::Empty`], as for a STEP of bodies.
+/// Nothing chosen and no curves is [`IoError::Empty`], as for a STEP of bodies.
 pub fn step_assembly_of(
     doc: &Document,
     local: &ModelState,
     name: &str,
     chosen: &std::collections::HashMap<ChosenBody, String>,
+    curves: &PlacedCurves,
     options: StepAssemblyOptions,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly_of");
@@ -3310,10 +3341,10 @@ pub fn step_assembly_of(
     let mut picked: Vec<(&solidcraft_doc::ModelBody, &str)> =
         chosen.iter().filter_map(|((_, i), world)| Some((local.bodies.get(*i)?, world.as_str()))).collect();
     picked.sort_by(|a, b| a.1.cmp(b.1));
-    if picked.is_empty() {
+    if picked.is_empty() && curves.is_empty() {
         return Err(IoError::Empty);
     }
-    let (_, notes) = exact_bodies_named(&picked, "STEP", false)?;
+    let (_, notes) = exact_bodies_named(&picked, "STEP", !curves.is_empty())?;
     let framed = framed_bodies(doc, local)?;
     let owners = doc.model_body_components(local);
     let mut children: std::collections::HashMap<u64, Vec<&solidcraft_doc::Occurrence>> = std::collections::HashMap::new();
@@ -3327,6 +3358,7 @@ pub fn step_assembly_of(
         framed: &framed,
         owners: &owners,
         chosen,
+        curves,
         children: &children,
         names: &names,
         products: vec![ExportProduct {
@@ -3336,18 +3368,21 @@ pub fn step_assembly_of(
             bodies: Vec::new(),
             children: Vec::new(),
         }],
+        sets: vec![Vec::new()],
         made: std::collections::HashMap::new(),
         placements: 0,
         instance_suffix: options.instance_suffix,
     };
-    let (bodies, inner) = chosen_tree.content(0, &mut Vec::new(), 0)?;
-    let mut products = chosen_tree.products;
-    if let Some(root) = products.first_mut() {
-        root.bodies = bodies.iter().filter_map(|i| chosen_tree_body(local, &framed, *i)).collect::<Vec<ExportBody<'_>>>();
-        root.children = inner;
+    let content = chosen_tree.content(0, &mut Vec::new(), 0)?;
+    let own = chosen_tree.curve_sets(&content.curves);
+    let (mut products, mut sets) = (chosen_tree.products, chosen_tree.sets);
+    if let (Some(root), Some(set)) = (products.first_mut(), sets.first_mut()) {
+        root.bodies = content.bodies.iter().filter_map(|i| chosen_tree_body(local, &framed, *i)).collect::<Vec<ExportBody<'_>>>();
+        root.children = content.children;
+        *set = own;
     }
     let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
-    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
+    Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, 0, &header)?.into_bytes(), notes))
 }
 
 /// A body of the model before placing occurrences as the STEP writer takes it: in its
@@ -3361,9 +3396,19 @@ fn chosen_tree_body<'a>(local: &'a ModelState, framed: &'a [Option<solidcraft_ke
     Some(solidcraft_kernel::ExportBody { name: b.name.clone(), body, color: b.body.color() })
 }
 
-/// A product's chosen bodies (indices in the model before placing) and its children, as
-/// [`solidcraft_kernel::ExportProduct::children`] lists them.
-type ChosenContent = (Vec<usize>, Vec<(usize, solidcraft_doc::Mat, String)>);
+/// What a placement keeps of its component.
+struct ChosenContent {
+    /// The chosen bodies, as indices in the model before placing.
+    bodies: Vec<usize>,
+    /// The curves, as indices in [`PlacedCurves::sets`].
+    curves: Vec<usize>,
+    /// The occurrences, as [`solidcraft_kernel::ExportProduct::children`] lists them.
+    children: Vec<(usize, solidcraft_doc::Mat, String)>,
+}
+
+/// What makes two placements one product: the component, the bodies, the curves and the children,
+/// each child's placement by its bits ([`mat_bits`]).
+type ChosenKey = (u64, Vec<usize>, Vec<usize>, Vec<(usize, [u64; 16], String)>);
 
 /// The walk [`step_assembly_of`] makes of a design's placements, keeping what was chosen.
 struct ChosenTree<'d, 'a> {
@@ -3372,13 +3417,16 @@ struct ChosenTree<'d, 'a> {
     framed: &'a [Option<solidcraft_kernel::Body>],
     owners: &'d [u64],
     chosen: &'d std::collections::HashMap<ChosenBody, String>,
+    curves: &'d PlacedCurves,
     /// The active occurrences placed in each component.
     children: &'d std::collections::HashMap<u64, Vec<&'d solidcraft_doc::Occurrence>>,
     names: &'d std::collections::HashMap<u64, &'d str>,
     products: Vec<solidcraft_kernel::ExportProduct<'a>>,
+    /// The curves of each of `products`.
+    sets: Vec<Vec<CurveSet>>,
     /// The product made for each component with the same content, so placements that keep the
-    /// same bodies and children share it. A child's placement is keyed by its bits.
-    made: std::collections::HashMap<(u64, Vec<usize>, Vec<(usize, [u64; 16], String)>), usize>,
+    /// same bodies, curves and children share it.
+    made: std::collections::HashMap<ChosenKey, usize>,
     /// The placements walked so far, against [`solidcraft_doc::MAX_PLACEMENTS`].
     placements: usize,
     /// Whether exported occurrence names keep their `:n` instance suffix.
@@ -3386,8 +3434,9 @@ struct ChosenTree<'d, 'a> {
 }
 
 impl<'a> ChosenTree<'_, 'a> {
-    /// What the placement `path` of `component` keeps: its chosen bodies, and each occurrence in
-    /// it that keeps something, with the product made for that occurrence's component there.
+    /// What the placement `path` of `component` keeps: its chosen bodies, its curves, and each
+    /// occurrence in it that keeps something, with the product made for that occurrence's
+    /// component there.
     fn content(&mut self, component: u64, path: &mut Vec<u64>, depth: usize) -> Result<ChosenContent> {
         let bodies: Vec<usize> = self
             .owners
@@ -3396,7 +3445,8 @@ impl<'a> ChosenTree<'_, 'a> {
             .filter(|(i, owner)| **owner == component && self.chosen.contains_key(&(path.clone(), *i)))
             .map(|(i, _)| i)
             .collect();
-        let mut inner = Vec::new();
+        let curves = self.curves.at.get(path.as_slice()).cloned().unwrap_or_default();
+        let mut children = Vec::new();
         // (a leaf at the deepest placement the design allows is written: only deeper is refused)
         if depth > solidcraft_doc::MAX_PLACEMENT_DEPTH {
             return Err(IoError::Invalid("the design's components are placed too deep to write as a STEP assembly".into()));
@@ -3415,23 +3465,29 @@ impl<'a> ChosenTree<'_, 'a> {
             let placement = step_placement(&self.doc.posed_local(path, o));
             let kept = self.content(o.component, path, depth + 1)?;
             path.pop();
-            if kept.0.is_empty() && kept.1.is_empty() {
+            if kept.bodies.is_empty() && kept.curves.is_empty() && kept.children.is_empty() {
                 continue;
             }
             let child = self.product(o.component, kept);
-            inner.push((child, placement, step_occurrence_name(self.doc, o, self.instance_suffix)));
+            children.push((child, placement, step_occurrence_name(self.doc, o, self.instance_suffix)));
         }
-        Ok((bodies, inner))
+        Ok(ChosenContent { bodies, curves, children })
+    }
+
+    /// The curves a product keeps, as the writer takes them.
+    fn curve_sets(&self, kept: &[usize]) -> Vec<CurveSet> {
+        kept.iter().filter_map(|i| self.curves.sets.get(*i).cloned()).collect()
     }
 
     /// The product for `component` keeping `content`: one already made with the same content,
     /// else a new one with the component's name.
-    fn product(&mut self, component: u64, (bodies, children): ChosenContent) -> usize {
+    fn product(&mut self, component: u64, ChosenContent { bodies, curves, children }: ChosenContent) -> usize {
         let key_children = children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect();
-        let key = (component, bodies.clone(), key_children);
+        let key = (component, bodies.clone(), curves, key_children);
         if let Some(made) = self.made.get(&key) {
             return *made;
         }
+        let sets = self.curve_sets(&key.2);
         let at = self.products.len();
         let name = self.names.get(&component).map(|n| n.to_string()).unwrap_or_default();
         // The component's part number and revision, as the whole design's export writes them.
@@ -3440,6 +3496,7 @@ impl<'a> ChosenTree<'_, 'a> {
         let revision = meta.and_then(|m| m.revision()).unwrap_or_default().into();
         let bodies = bodies.iter().filter_map(|i| chosen_tree_body(self.local, self.framed, *i)).collect();
         self.products.push(solidcraft_kernel::ExportProduct { name, part_number, revision, bodies, children });
+        self.sets.push(sets);
         self.made.insert(key, at);
         at
     }
