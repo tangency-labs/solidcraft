@@ -67,6 +67,7 @@ pub use crate::primitive::primitive_creation::p3::skin_sources::{NotTraced, Skin
 use crate::primitive::primitive_creation::p3::RepeatedSweepOptions;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
+use crate::sweep::loft_bend_walls;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::skin_flat_walls::wall_flatness;
 use crate::topology::{Brep, FaceId};
@@ -272,12 +273,47 @@ pub fn create_loft_primitive(
     }
     crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
     let near = skin.brep.tolerance();
-    // Flat walls too: a wall lying in one plane still reverses where its ends pass each other.
-    for net in &nets {
-        refuse_crossing_walls(k, net, &nets, near)?;
+    // Between sections whose planes turn, only the walls themselves tell: a station's points lie in
+    // no plane there, so an outline that crosses itself at one says nothing of how far the walls
+    // pass each other.
+    if loft_bend_walls::sections_turn(k, curves_in_each_profile, curves_3d)? {
+        refuse_crossing_round_a_bend(k, &nets, near)?;
+    } else {
+        // Flat walls too: a wall lying in one plane still reverses where its ends pass each other.
+        for net in &nets {
+            refuse_crossing_walls(k, net, &nets, near)?;
+        }
     }
     refuse_folded_wall(k, &skin, curves_3d)?;
     Ok(skin)
+}
+
+/// Refuse the skin when the walls on either side of another pass through each other, between
+/// sections whose planes turn ([`loft_bend_walls`]).
+fn refuse_crossing_round_a_bend(k: &Kernel, nets: &[BSplineSurface], near: f64) -> Result<()> {
+    let walls = walls_of(nets)?;
+    for (net, span) in &walls {
+        // The walls beside it are found at the first section, where all have their drawn width.
+        let Some((own, _)) = station_row(net, *span, 0) else {
+            continue;
+        };
+        let beside = |corner: Option<&Vec3>| {
+            let corner = *corner?;
+            let (net, span) = wall_beside(&walls, &own, 0, corner, near)?;
+            let first = *station_row(net, span, 0)?.0.first()?;
+            Some(loft_bend_walls::Wall {
+                net,
+                span,
+                shared_first: (first - corner).length() <= near,
+            })
+        };
+        if let Some((a, b)) = beside(own.first()).zip(beside(own.last())) {
+            if loft_bend_walls::pass_through(k, &a, &b, near)? {
+                return Err(walls_cross());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a Loft's skin whose only side wall is proved to fold or cross itself (#33629). A wall
