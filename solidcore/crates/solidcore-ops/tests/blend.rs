@@ -5194,6 +5194,150 @@ fn chamfers_by_sides_take_the_face_facing_a_direction() {
     assert!(rel(volume(&b), ABC) < 1e-12);
 }
 
+/// A sealed pocket, a cavity, built two ways (solidcore#3715): one cut inside a 100 x 60 x 60
+/// block, or the cut open at the top of a 100 x 60 x 50 block closed by joining a 10 mm slab on
+/// it. The pocket's cavity is x 20..80, y 15..45, z 10..50 in both. On its ceiling's edge at
+/// y = 45 the wall (vertical, lean 0) faces up more than the ceiling (facing down into the
+/// cavity, lean -1), however the body was built, so a Distance and Angle chamfer facing up
+/// runs its 5 down the wall and 5 tan 20° along the ceiling, and a round of the edge is the
+/// same on both. The faces of a cavity bound no infinite region; their outward normals are
+/// read by which side is void.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_cavity_chamfers_by_sides_alike_however_it_was_built() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let pocket = || make_box([20.0, 15.0, 10.0], [60.0, 30.0, 40.0]).unwrap();
+    let one_cut = || {
+        let block = make_box([0.0; 3], [100.0, 60.0, 60.0]).unwrap();
+        boolean(block, pocket(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let joined = || {
+        let block = make_box([0.0; 3], [100.0, 60.0, 50.0]).unwrap();
+        let cut = boolean(block, pocket(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let slab = make_box([0.0, 0.0, 50.0], [100.0, 60.0, 10.0]).unwrap();
+        boolean(cut, slab, BooleanOp::Union).unwrap().unwrap()
+    };
+    let (d, angle) = (5.0, 20.0_f64.to_radians());
+    let leg = d * det::tan(angle);
+    // the block less the cavity, and the chamfer's triangle filled along the edge's 60
+    let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + d * leg / 2.0 * 60.0;
+    for (name, make) in [
+        ("one cut", &one_cut as &dyn Fn() -> Body),
+        ("joined", &joined),
+    ] {
+        let b = make();
+        let e = edge_at(&b, [50.0, 45.0, 50.0]);
+        let mut leans = edge_faces_along(&b, e, [0.0, 0.0, 1.0])
+            .unwrap()
+            .map(|(_, l)| l);
+        leans.sort_by(f64::total_cmp);
+        assert!(
+            (leans[0] + 1.0).abs() < 1e-12 && leans[1].abs() < 1e-12,
+            "{name}: leans {leans:?}"
+        );
+        chamfer_sides_facing(&b, &[e], d, ChamferSecond::Angle(angle), [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{name}: {} vs {want}",
+            volume(&b)
+        );
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{name}: valid"
+        );
+        // the chamfer's corners: 5 down the wall, 5 tan 20° along the ceiling
+        let (_, made) = kernel_copy(&b);
+        let near = |p: [f64; 3]| {
+            made.vertex_list().iter().any(|&v| {
+                let q = solidcore::query::api_queries::vertex_get_point(&made, v).unwrap();
+                (q.x - p[0]).abs() + (q.y - p[1]).abs() + (q.z - p[2]).abs() < 1e-6
+            })
+        };
+        for x in [20.0, 80.0] {
+            assert!(near([x, 45.0, 50.0 - d]), "{name}: x {x} on the wall");
+            assert!(near([x, 45.0 - leg, 50.0]), "{name}: x {x} on the ceiling");
+        }
+        // a 3 mm round of the same concave edge fills r^2 (1 - pi / 4) along its 60 either way
+        let r = 3.0;
+        let b = make();
+        let e = edge_at(&b, [50.0, 45.0, 50.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name}: round: {e:?}"));
+        let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + r * r * (1.0 - PI / 4.0) * 60.0;
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{name}: round: {} vs {want}",
+            volume(&b)
+        );
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{name}: round valid"
+        );
+    }
+}
+
+/// The one-cut cavity of [`a_cavity_chamfers_by_sides_alike_however_it_was_built`] with its
+/// region marked as one the kernel is unsure of: its faces' outward normals then come from the
+/// side each face was built with, as before solidcore#3715, so the chamfer and the round build
+/// as they do with the region known, to the same closed-form volumes, instead of being refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_cavity_whose_region_is_unsure_still_chamfers_and_rounds() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let unsure_cut = || {
+        let block = make_box([0.0; 3], [100.0, 60.0, 60.0]).unwrap();
+        let pocket = make_box([20.0, 15.0, 10.0], [60.0, 30.0, 40.0]).unwrap();
+        let b = boolean(block, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        {
+            let mut brep = b.kernel();
+            let infinite = brep.infinite_region();
+            let regions = solidcore::topology::brep::p1::regions(&brep, None).unwrap();
+            let void = regions
+                .into_iter()
+                .find(|&r| Some(r) != infinite && brep.region(r).unwrap().is_void() == 1)
+                .expect("the cavity's region");
+            brep.region_mut(void).unwrap().set_is_void(2);
+        }
+        b
+    };
+    let (d, angle) = (5.0, 20.0_f64.to_radians());
+    let leg = d * det::tan(angle);
+    let b = unsure_cut();
+    let e = edge_at(&b, [50.0, 45.0, 50.0]);
+    chamfer_sides_facing(&b, &[e], d, ChamferSecond::Angle(angle), [0.0, 0.0, 1.0])
+        .unwrap_or_else(|e| panic!("chamfer: {e:?}"));
+    let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + d * leg / 2.0 * 60.0;
+    assert!(
+        rel(volume(&b), want) < 1e-9,
+        "chamfer: {} vs {want}",
+        volume(&b)
+    );
+    let r = 3.0;
+    let b = unsure_cut();
+    let e = edge_at(&b, [50.0, 45.0, 50.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("round: {e:?}"));
+    let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + r * r * (1.0 - PI / 4.0) * 60.0;
+    assert!(
+        rel(volume(&b), want) < 1e-9,
+        "round: {} vs {want}",
+        volume(&b)
+    );
+}
+
 /// The slot bar with a post on its rounded end of the kernel case
 /// `24060-chamfer-slot-rim-running-into-post-foot` (its operand body `b8`), and its four top
 /// edges: the rims y = 10 and y = -10, the left arc and the post's foot (the half circle

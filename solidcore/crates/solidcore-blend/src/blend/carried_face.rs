@@ -32,7 +32,7 @@ use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::face::p2::outer_faceuse;
+use crate::topology::face::p2::outward_faceuse;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
@@ -1049,7 +1049,7 @@ pub(crate) fn face_normal_at(
     let Some(surface) = b.face(face)?.surface.as_ref() else {
         return Ok(None);
     };
-    let Some(fu) = outer_faceuse(b, face)? else {
+    let Some(fu) = outward_faceuse(b, face)? else {
         return Ok(None);
     };
     let sign = if b.faceuse(fu)?.orientation == OrientType::Same {
@@ -1110,7 +1110,7 @@ pub fn plane_face_survives(
         let Some(nat) = plane_normal(k, b, f, tol)? else {
             continue;
         };
-        let Some(fu) = outer_faceuse(b, f)? else {
+        let Some(fu) = outward_faceuse(b, f)? else {
             continue;
         };
         let sign = if b.faceuse(fu)?.orientation == OrientType::Same {

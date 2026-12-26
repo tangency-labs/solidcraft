@@ -1,0 +1,1 @@
+offset: Move and Offset Faces' put-back of a round or chamfer on an edge of an internal cavity reads each face's outward normal by which side is void, as the blend now does, where a face built by a join could lean the wrong way (solidcore#3715)

@@ -13,6 +13,7 @@
 //! | [`set_uv_domain`], [`set_faceuse`]      | `SmFace::SetUVDomain`, `SetFaceuse`               |
 //! | [`faceuses`], [`upward_faceuse`]        | `SmFace::GetFaceuses`, `GetUpwardFaceuse`         |
 //! | [`outer_faceuse`]                       | `sm_OuterFaceuse` (static in the fork's `SmOffsetFaces.cpp`) |
+//! | [`void_side_faceuse`], [`outward_faceuse`] | not upstream (the use facing into void, a cavity's too) |
 //! | [`loops`], [`outer_loops`]              | `SmFace::GetLoops`, `GetOuterLoops`               |
 //! | [`check_seam_crossing`]                 | `sm_CheckSeamCrossing` (static)                   |
 //! | [`calculate_an_internal_point`]         | `SmFace::CalculateAnInternalPoint`                |
@@ -389,6 +390,49 @@ pub fn face_side_regions(b: &Brep, f: FaceId) -> Result<[Option<RegionId>; 2]> {
     };
     let (x, y) = faceuses(b, f)?;
     Ok([side(x)?, side(y)?])
+}
+
+/// The use of face `f` that faces out of its material, into void: the use on the side whose
+/// region is void where the other side's region is material, an internal cavity's face
+/// included. [`outer_faceuse`] tells the outside only by the infinite region, so on a
+/// cavity's face (neither side the infinite region) it gives the mate of the primary use,
+/// whichever side that is (solidcore#3715). Not upstream. `None` for material on both sides
+/// or on neither (a partition, a sheet), or a side without use or region.
+///
+/// # Errors
+///
+/// [`SolidError::UnsureRegion`] for a side's region the kernel is unsure of
+/// ([`crate::mass::integrator::properties::region_material`]); [`SolidError::NotFound`] for a
+/// dangling id.
+pub fn void_side_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
+    use crate::mass::integrator::properties::region_material;
+    let (fu0, fu1) = faceuses(b, f)?;
+    let [Some(r0), Some(r1)] = face_side_regions(b, f)? else {
+        return Ok(None);
+    };
+    let (m0, m1) = (region_material(b, r0)?, region_material(b, r1)?);
+    if m0 == m1 {
+        return Ok(None);
+    }
+    Ok(if m0 { fu1 } else { fu0 })
+}
+
+/// The use of face `f` whose orientation signs its outward normal: [`void_side_faceuse`], and
+/// [`outer_faceuse`] where the materials do not tell (a sheet, a partition, a side without use
+/// or region) and where a side's region is one the kernel is unsure of. There a cavity's face
+/// (neither side the infinite region) gets [`outer_faceuse`]'s use, the side it was built with,
+/// as before solidcore#3715: its sign is then the built one, never a refusal of a result that
+/// built. Not upstream. `None` without face use.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn outward_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
+    match void_side_faceuse(b, f) {
+        Ok(Some(fu)) => Ok(Some(fu)),
+        Ok(None) | Err(SolidError::UnsureRegion { .. }) => outer_faceuse(b, f),
+        Err(e) => Err(e),
+    }
 }
 
 /// `GetLoops`: the loops of the primary face use's loop uses selected as
@@ -4744,6 +4788,54 @@ mod tests {
         set_uv_domain(&mut b, f, &d).unwrap();
         assert_eq!(uv_domain(&b, f).unwrap(), d);
         assert!(uv_domain(&b, FaceId::from_index(9)).is_err());
+    }
+
+    /// A 20 mm block less a 10 mm cube inside it: 6 outer faces, 6 of the cavity. Every face's
+    /// outward use is on its void side, the cavity's faces too (solidcore#3715). With the
+    /// cavity's region unsure, a cavity face gets [`outer_faceuse`]'s use, the side it was built
+    /// with (nothing else tells its outside, and a built result is not refused), and an outer
+    /// face still has its outer use.
+    #[test]
+    fn outward_faceuse_faces_the_void_on_a_cavity_and_keeps_the_built_side_where_unsure() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p1;
+        use crate::topology::edgeuse::p1 as eu1;
+
+        let mut k = Kernel::default();
+        let outer = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let cavity = create_box(&mut k, Point3::new(5.0, 5.0, 5.0), 10.0, 10.0, 10.0).unwrap();
+        let mut b = boolean_difference(&mut k, outer, cavity).unwrap();
+        let infinite = b.infinite_region();
+        let void = p1::regions(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&r| Some(r) != infinite && b.region(r).unwrap().is_void() == 1)
+            .unwrap();
+        let faces = p1::faces(&b, None).unwrap();
+        assert_eq!(faces.len(), 12);
+        let on_cavity =
+            |b: &Brep, f: FaceId| face_side_regions(b, f).unwrap().contains(&Some(void));
+        assert_eq!(faces.iter().filter(|&&f| on_cavity(&b, f)).count(), 6);
+        for &f in &faces {
+            let fu = outward_faceuse(&b, f).unwrap().unwrap();
+            let r = eu1::faceuse_region(&b, fu).unwrap().unwrap();
+            assert_eq!(b.region(r).unwrap().is_void(), 1, "face {f:?}");
+        }
+        b.region_mut(void).unwrap().set_is_void(2);
+        for &f in &faces {
+            if on_cavity(&b, f) {
+                assert_eq!(
+                    outward_faceuse(&b, f).unwrap(),
+                    outer_faceuse(&b, f).unwrap(),
+                    "face {f:?}"
+                );
+            } else {
+                let fu = outward_faceuse(&b, f).unwrap().unwrap();
+                assert_eq!(eu1::faceuse_region(&b, fu).unwrap(), infinite, "face {f:?}");
+            }
+        }
     }
 
     #[test]

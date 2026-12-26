@@ -28,8 +28,8 @@ use crate::query::api_queries::{face_bounding_box, face_normal_at_edge};
 use crate::query::brep::BrepClassifier;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::face::p2::{face_side_regions, faceuses};
-use crate::topology::{loopuse, Brep, EdgeId, FaceId, FaceuseId};
+use crate::topology::face::p2::void_side_faceuse;
+use crate::topology::{loopuse, Brep, EdgeId, FaceId};
 use crate::{EntityRef, Result};
 
 /// Operation name used for cancellation checks.
@@ -395,22 +395,6 @@ fn extract_planar_faces(
         out.push(pf);
     }
     Ok(Some(out))
-}
-
-/// Finds the void-side faceuse of a solid boundary face `f` (pointing from material into
-/// void, including internal cavities). Returns `None` for a partition or degenerate face.
-fn void_side_faceuse(brep: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
-    let (fu0, fu1) = faceuses(brep, f)?;
-    let [r0, r1] = face_side_regions(brep, f)?;
-    let (Some(r0), Some(r1)) = (r0, r1) else {
-        return Ok(None);
-    };
-    let m0 = region_material(brep, r0)?;
-    let m1 = region_material(brep, r1)?;
-    if m0 == m1 {
-        return Ok(None);
-    }
-    Ok(if m0 { fu1 } else { fu0 })
 }
 
 /// Extracts one planar face with straight line edges inside `other_region` and a verified
