@@ -28,6 +28,18 @@ pub enum CarryOnBool {
     Intersect,
 }
 
+/// What becomes of a blend's section where its contact passes the end of a flat face that turns back
+/// smoothly there ([`CarriedFace::turn`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PastTurn {
+    /// It stays as it is over the slab, but for what lies past that end: a round of one radius, a
+    /// chamfer. Cut off there it lacks no more than the ledge.
+    SameSection,
+    /// It is another one right from the wall: a curvature round takes the curvature of the face it
+    /// touches, which jumps there, and a chord round needs another radius for its width.
+    OtherSection,
+}
+
 /// The operations [`carry_on`] and [`fill_past_rim`] run on an application's bodies. `body` in
 /// each step is the body the blend was asked on.
 pub trait CarryOnOps {
@@ -457,9 +469,9 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// over what the face turns into, and the one kept over the face stops short (solidcraft#38792). So
 /// where the body runs on past the edge's ends, the blend is built between them ([`between_ends`]).
 /// Where that doesn't build, something else is in the blend's way, a hole or a tall pin for one, and
-/// the face gives way, unless the blend is thinner past the end than a hair, so that the cut leaves no
-/// ledge ([`CarriedFace::ledge_at_turn`]). `Ok(None)` where no face builds and none failed at a later
-/// step.
+/// the face gives way, unless the blend has the same section there (`past_turn`) and is thinner past
+/// the end than a hair, so that the cut leaves no ledge ([`CarriedFace::ledge_at_turn`]). `Ok(None)`
+/// where no face builds and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -468,6 +480,7 @@ pub fn carry_on<O: CarryOnOps>(
     body: &O::Body,
     found: &[CarriedFace],
     size: f64,
+    past_turn: PastTurn,
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
     let filled = RefCell::new(None::<FilledBehind<O::Body>>);
@@ -522,7 +535,9 @@ pub fn carry_on<O: CarryOnOps>(
             if let Some(made) = between_ends(ops, body, c, (&fill, room.room), &blend) {
                 return Ok(made);
             }
-            if runs_past_turn(ops, c, &fill, c.ledge_at_turn(room.room)) {
+            if past_turn == PastTurn::OtherSection
+                || runs_past_turn(ops, c, &fill, c.ledge_at_turn(room.room))
+            {
                 return Err(None);
             }
         }

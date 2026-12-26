@@ -145,7 +145,7 @@ mod wall_carried_down;
 pub use band_features::BandFeatureKind;
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
-    carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
+    carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, PastTurn, StepCause,
     StepFailure,
 };
 pub use past_voids::with_voids_kept;

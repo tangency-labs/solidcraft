@@ -252,6 +252,7 @@ pub use blend::FitRefusal;
 pub use blend::FitSearch;
 pub use blend::Hole;
 pub use blend::HoleEdge;
+pub use blend::PastTurn;
 pub use blend::Raised;
 pub use blend::RimBound;
 pub use blend::Room;

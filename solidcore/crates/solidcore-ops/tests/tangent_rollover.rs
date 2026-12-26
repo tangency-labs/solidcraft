@@ -36,7 +36,7 @@ use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
     blend_with, carried_faces, carry_on, edge_rides_left, make_box, make_cylinder, session,
     BlendOptions, Body, BooleanOp, CarriedFace, CarryOnBool, CarryOnOps, CheckLevel, Contract,
-    EdgeOverflow, Error, FitKind, Raised, RoomReason,
+    EdgeOverflow, Error, FitKind, PastTurn, Raised, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -471,6 +471,14 @@ impl CarryOnOps for Steps {
     }
 }
 
+/// Whether a blend of `kind` keeps its section where its contact passes the strip's flat.
+fn section(kind: Blend) -> PastTurn {
+    match kind {
+        Blend::Round | Blend::Chamfer => PastTurn::SameSection,
+        Blend::Curvature | Blend::Chord => PastTurn::OtherSection,
+    }
+}
+
 /// The strip of width `w` beside a wall `LENGTH` long, with its rim rounded `r1`: it runs on past the
 /// wall's ends by `ends`, with nothing beside it there.
 fn longer_strip(w: f64, r1: f64, [low, high]: [f64; 2]) -> Body {
@@ -511,7 +519,7 @@ fn blends_past_the_flat_on_a_strip_longer_than_the_wall_roll_onto_the_rim_s_roun
                 };
                 assert!(build(&b).is_err(), "{what}: built without carrying on");
                 let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
-                let made = carry_on(&Steps, &b, &found, 30.0, build)
+                let made = carry_on(&Steps, &b, &found, 30.0, section(kind), build)
                     .unwrap_or_else(|err| panic!("{what}: {err:?}"))
                     .unwrap_or_else(|| panic!("{what}: refused"))
                     .body;
@@ -546,7 +554,7 @@ fn a_blend_past_the_flat_is_not_built_over_a_slot_in_a_strip_longer_than_the_wal
             Ok(b)
         };
         let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
-        let made = carry_on(&Steps, &b, &found, 30.0, build);
+        let made = carry_on(&Steps, &b, &found, 30.0, section(kind), build);
         assert!(
             !matches!(made, Ok(Some(_))),
             "{kind:?}: built over the slot"
@@ -610,7 +618,7 @@ fn a_blend_past_the_flat_that_a_hole_stops_gives_way_whichever_face_comes_first(
                     if tried.iter().all(|c| c.turn.is_none()) {
                         continue;
                     }
-                    let made = carry_on(&Steps, &b, tried, 30.0, build);
+                    let made = carry_on(&Steps, &b, tried, 30.0, section(kind), build);
                     assert!(
                         matches!(made, Ok(None)),
                         "{kind:?}, the strip {ends:?} longer, the wall made first: {wall_first}, \
@@ -620,6 +628,123 @@ fn a_blend_past_the_flat_that_a_hole_stops_gives_way_whichever_face_comes_first(
                 }
             }
         }
+    }
+}
+
+/// #38792: a hole of radius 0.4 down into the strip, 3 off the wall, stops each blend of the foot, so
+/// that only the one cut off at the end of the strip's flat, 5 off, is left. For a round that is right
+/// as long as it is thinner there than a hair, 1e-5 of the 30 or so it is kept within: at `past` times 5
+/// it stands `(5 past - 5)^2 / (10 past)` over the flat's end, 6e-5 at 1.005 and 1e-3 at 1.02. It is never
+/// right for a curvature round, whose section jumps by 1.72 where the contact passes on to the rim's
+/// round (on the flat its area is the ball's; the one kept was 52 short on a wall 30 long), nor for a
+/// chord round, whose radius changes at once.
+#[test]
+fn only_a_blend_that_keeps_its_section_is_cut_off_just_past_the_flat() {
+    fixes();
+    let (w, r1) = (8.0, 3.0);
+    let a = w - r1;
+    let foot = [0.0, 0.0, LENGTH / 2.0];
+    let near = a * 1.0003;
+    let jump = curvature_added_area(a, r1, near) - near * near * (1.0 - PI / 4.0);
+    assert!((jump - 1.72).abs() < 0.01, "{jump}");
+    let hole = {
+        let plane = Plane {
+            origin: Vec3::new(3.0, 0.0, 5.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 0.0, -1.0),
+        };
+        let circle = Region2 {
+            outer: Loop2::circle(Vec2::new(0.0, 0.0), 0.4),
+            holes: vec![],
+        };
+        extrude_planar_regions(&plane, &[circle], -20.0, 2.0).unwrap()
+    };
+    let b = longer_strip(w, r1, [0.0, 0.0]);
+    let b = boolean(b, hole.copy().unwrap(), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for (past, thin) in [(1.0003, true), (1.005, true), (1.02, false), (1.05, false)] {
+        let r = a * past;
+        for kind in [Blend::Round, Blend::Curvature, Blend::Chord] {
+            let size = if kind == Blend::Chord {
+                chord_of(a, r1, r)
+            } else {
+                r
+            };
+            let build = |b: &Body| {
+                let b = b.copy()?;
+                let e = edge_at(&b, foot);
+                blend(&b, kind, &[e], &[size], &[], Corners::Filled)?;
+                Ok(b)
+            };
+            let mut found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
+            // the wall is carried on too, which `Steps` can't
+            found.retain(|c| c.turn.is_some());
+            assert_eq!(found.len(), 1);
+            let made = carry_on(&Steps, &b, &found, 30.0, section(kind), build);
+            let what = format!("{kind:?}, {past} times the flat");
+            if kind == Blend::Round && thin {
+                // kept as far as the flat, which goes on to the step that `Steps` hasn't
+                assert!(
+                    matches!(&made, Err(e) if e.what == "thickening the flat face's sheet"),
+                    "{what}: gave way"
+                );
+            } else {
+                assert!(matches!(made, Ok(None)), "{what}: cut off at the flat");
+            }
+        }
+    }
+}
+
+/// #38792: the wall leans 15 degrees over a strip as long as it and made with it in one piece, and
+/// a curvature round 2 % past the flat, 5.1 * cos 15 / (1 + sin 15), doesn't build on it by itself,
+/// though it does at 1 % and 5 %. Nor does it between the wall's ends, which are the body's. The one cut
+/// off at the end of the flat was 43.15 mm^3 short on a wall 30 long: it gives way.
+#[test]
+fn a_curvature_round_past_the_flat_beside_a_leaning_wall_is_not_cut_off() {
+    fixes();
+    let (sin, cos) = (det::sin(PI / 12.0), det::cos(PI / 12.0));
+    // the wall's top corner, 5 + 3 tan(half the turn there) up it, and the round of 3 on it
+    let tall = 5.0 + 3.0 * (cos / (1.0 - sin));
+    let top = [tall * sin, tall * cos];
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let corners = [
+        [14.0, -10.0],
+        [14.0, 0.0],
+        [0.0, 0.0],
+        top,
+        [-16.0, top[1]],
+        [-16.0, -10.0],
+    ];
+    let profile = Region2 {
+        outer: Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y))),
+        holes: vec![],
+    };
+    let b = extrude_planar_regions(&plane, &[profile], 0.0, 30.0).unwrap();
+    let e = edge_at(&b, [top[0], top[1], 15.0]);
+    blend(&b, Blend::Round, &[e], &[3.0], &[], Corners::Filled).unwrap();
+    let foot = [0.0, 0.0, 15.0];
+    for past in [1.01, 1.02, 1.05] {
+        let r = 5.0 * past * cos / (1.0 + sin);
+        let build = |b: &Body| {
+            let b = b.copy()?;
+            let e = edge_at(&b, foot);
+            blend(&b, Blend::Curvature, &[e], &[r], &[], Corners::Filled)?;
+            Ok(b)
+        };
+        let mut found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
+        found.retain(|c| c.turn.is_some());
+        assert_eq!(found.len(), 1);
+        let made = carry_on(&Steps, &b, &found, 60.0, PastTurn::OtherSection, build);
+        assert!(
+            matches!(made, Ok(None)),
+            "{past}: {}",
+            made.map_or_else(|e| format!("{e:?}"), |_| "built".to_owned())
+        );
     }
 }
 
@@ -663,7 +788,10 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
                 Ok(b)
             };
             let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
-            match (carry_on(&Steps, &b, &found, 30.0, build), buried) {
+            match (
+                carry_on(&Steps, &b, &found, 30.0, section(kind), build),
+                buried,
+            ) {
                 (Ok(Some(made)), Some(buried)) => {
                     let added = made.body.volume(1e-9).unwrap() - before;
                     let expected = LENGTH * blend_added_area(kind, 5.0, r1, r) - buried;

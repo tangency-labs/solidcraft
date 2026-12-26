@@ -573,6 +573,41 @@ fn a_foot_s_blend_a_hole_stops_is_refused_however_the_part_was_made() {
     }
 }
 
+/// A low step, its wall flat up to 5, with a hole of radius 0.4 through it 3 up, which no blend of the foot
+/// rolls on over the top round past. A round of 5.025 cut off at the end of the flat wall is right: it
+/// is 6e-5 thick there. By hand it adds the integral over the 5 up of `r - sqrt(r^2 - (r - z)^2)` times
+/// the 30 along the foot less the hole's width. The curvature round and the chord round just past the
+/// flat are other rounds from the foot on, as they are without the hole (the curvature one adds 52 mm^3
+/// more), but came out as that same one, with no message.
+#[test]
+fn only_a_plain_fillet_is_cut_off_just_past_a_low_step_s_flat() {
+    let r = 5.025_f64;
+    let n = 200_000;
+    let by_hand: f64 = (0..n)
+        .map(|i| {
+            let z = 5.0 * (f64::from(i) + 0.5) / f64::from(n);
+            let wide = 30.0 - 2.0 * (0.16 - (z - 3.0) * (z - 3.0)).max(0.0).sqrt();
+            (r - (r * r - (r - z) * (r - z)).sqrt()) * wide * 5.0 / f64::from(n)
+        })
+        .sum();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -14, -10], "length": 30, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 16, "height": 8, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 8]], "radius": 3}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.4, "height": 30, "base": [17, -2, 3], "axis": [0, 1, 0], "operation": "cut", "targets": ["A"]}));
+    let before = volume(&mut s);
+    for past in [5.0015, 5.025, 5.1] {
+        for (kind, size) in [("curvature", past), ("chord", past * 2.0_f64.sqrt())] {
+            let refused = s.execute("solid.fillet", &json!({"edges": [[5, 0, 0]], "radius": size, "type": kind})).is_err();
+            assert!(refused, "{kind} {size}: adds {}", volume(&mut s) - before);
+            assert!((volume(&mut s) - before).abs() < 1e-9, "{kind} {size}: the part is as it was");
+        }
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 0]], "radius": r}));
+    let added = volume(&mut s) - before;
+    assert!((added - by_hand).abs() < 1e-3, "adds {added} against {by_hand}");
+}
+
 /// The same step longer than the plate, and a pin or a block 20 high on the floor beside it. A chamfer
 /// that rolls on over the top round takes away what stands out of it: the pin was gone from the part,
 /// with no message, where the chamfer cut off at the end of the flat wall had kept it. It is refused, as
