@@ -3720,7 +3720,7 @@ fn has_facet_line(text: &[u8]) -> bool {
 
 /// An ASCII STL's keyword in the lower case the format writes it, whatever case the file uses.
 fn stl_keyword(word: &str) -> &str {
-    ["vertex", "endfacet"].into_iter().find(|keyword| word.eq_ignore_ascii_case(keyword)).unwrap_or(word)
+    ["facet", "vertex", "endfacet"].into_iter().find(|keyword| word.eq_ignore_ascii_case(keyword)).unwrap_or(word)
 }
 
 /// Most triangles we read from one STL file.
@@ -4004,6 +4004,50 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].starts_with("1 STL triangle(s)"), "{w:?}");
         assert_eq!(read_stl(unread.as_bytes()).unwrap().len(), 1, "the facet after it imports as before");
+    }
+
+    /// Uppercase and mixed-case ASCII STL facets (`FACET NORMAL`, `Facet Normal`) count truncated,
+    /// unreadable-vertex, and run-on facets into `StlLeftOut::unusable` identically to lowercase,
+    /// while complete uppercase facets report no left-out triangles.
+    #[test]
+    fn uppercase_and_mixed_case_ascii_stl_facets_are_accounted_like_lowercase() {
+        let facet = |last: &str| format!("facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex {last}\n endloop\nendfacet\n");
+        let clean = format!("solid t\n{}{}endsolid t\n", facet("0 1 0"), facet("1 1 0"));
+        let cut = format!("solid t\n{}facet normal 0 0 1\n outer loop\n", facet("0 1 0"));
+        let unread = format!("solid t\nfacet normal 0 0 1\n outer loop\n  vertex a b c\n{}", facet("0 1 0"));
+        let run_on = format!("solid t\n{}facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n{}", facet("0 1 0"), facet("0 1 0"));
+
+        for (label, lower, want_tris, want_unusable) in
+            [("clean", clean, 2, 0), ("cut", cut, 1, 1), ("unread", unread, 1, 1), ("run_on", run_on, 1, 2)]
+        {
+            let (lower_tris, lower_left_out) = read_stl_counting(lower.as_bytes()).unwrap();
+            assert_eq!(lower_tris.len(), want_tris, "{label} lower tris");
+            assert_eq!(lower_left_out, StlLeftOut { unusable: want_unusable, missing: 0 }, "{label} lower left_out");
+            let lower_warnings = mesh_import_feature(lower.as_bytes(), "x.stl").unwrap().warnings;
+
+            let upper = lower.to_uppercase();
+            let mixed = lower
+                .replace("solid", "Solid")
+                .replace("facet normal", "Facet Normal")
+                .replace("outer loop", "Outer Loop")
+                .replace("vertex", "Vertex")
+                .replace("endloop", "EndLoop")
+                .replace("endfacet", "EndFacet");
+
+            for (case, text) in [("upper", upper), ("mixed", mixed)] {
+                let (tris, left_out) = read_stl_counting(text.as_bytes()).unwrap();
+                assert_eq!(tris, lower_tris, "{label} {case} tris");
+                assert_eq!(left_out, lower_left_out, "{label} {case} left_out");
+                let warnings = mesh_import_feature(text.as_bytes(), "x.stl").unwrap().warnings;
+                assert_eq!(warnings, lower_warnings, "{label} {case} warnings");
+                if want_unusable == 0 {
+                    assert!(warnings.is_empty(), "{label} {case}: {warnings:?}");
+                } else {
+                    assert_eq!(warnings.len(), 1, "{label} {case}: {warnings:?}");
+                    assert!(warnings[0].starts_with(&format!("{want_unusable} STL triangle(s) were left out")), "{label} {case}: {warnings:?}");
+                }
+            }
+        }
     }
 
     /// The warning names every reason a triangle is left out, not only the coordinates.
