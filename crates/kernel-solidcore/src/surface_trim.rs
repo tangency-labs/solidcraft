@@ -361,6 +361,29 @@ pub(crate) fn faces_met_first(long: &Body, original: &Body, inside: &[Vec3], tar
     Ok(met.into_iter().map(|m| (m.face, m.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect())).collect())
 }
 
+/// Whether `out`, `original` extended past some of its edges and stopped at `target`, runs on behind
+/// the target or through it, told from the edges it left ([`solidcore_ops::stop::runs_behind`]:
+/// sampled along each edge that lies on the target).
+pub(crate) fn runs_behind(out: &Body, original: &Body, target: &Body) -> Result<bool> {
+    const NAME: &str = "which side of the body the extension stops on";
+    let no_form = || KernelError::Failed(format!("{NAME}: a body has no solidcore form"));
+    let (form, before, tool) =
+        (out.ops_body().ok_or_else(no_form)?, original.ops_body().ok_or_else(no_form)?, target.ops_body().ok_or_else(no_form)?);
+    stopped(NAME, || solidcore_ops::stop::runs_behind(&form.0, &before.0, &tool.0, &tool.1))
+}
+
+/// Points where `long`, `original` extended past some of its edges, first meets `target`, told from
+/// the edges it left ([`solidcore_ops::stop::met_in_front`]). `inside` as [`faces_met_first`] takes it.
+pub(crate) fn met_in_front(long: &Body, original: &Body, inside: &[Vec3], target: &Body) -> Result<Vec<Vec3>> {
+    const NAME: &str = "where the extension first meets the body";
+    let no_form = || KernelError::Failed(format!("{NAME}: a body has no solidcore form"));
+    let (form, before, tool) =
+        (long.ops_body().ok_or_else(no_form)?, original.ops_body().ok_or_else(no_form)?, target.ops_body().ok_or_else(no_form)?);
+    let inside: Vec<[f64; 3]> = inside.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let met = stopped(NAME, || solidcore_ops::stop::met_in_front(&form.0, &before.0, &inside, &tool.0))?;
+    Ok(met.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect())
+}
+
 /// What an extrude To Next found ([`extrude_to_next`]), over solidcore's body: kernel-api's value.
 pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
 

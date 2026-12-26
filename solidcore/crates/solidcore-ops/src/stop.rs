@@ -11,7 +11,10 @@
 //! return; it computes nothing itself.
 //!
 //! An extension of a surface up to a whole body ([`stop_extension`]) stops the same way: its start
-//! is the surface it extends, and on past a cut edge is away from that surface.
+//! is the surface it extends, and on past a cut edge is away from that surface. That way is told from
+//! the surface's nearest point, which on a surface that comes round beside its own extension is not
+//! where the extension came from: [`runs_behind`] and [`met_in_front`] tell it from the edges the
+//! extension left, for a caller that refuses what they find.
 //!
 //! Upstream: none (a SolidCraft workflow over `SmApiBooleanWithOptions(SM_BO_IMPRINT)`,
 //! `SmEdgeuse::EvaluateBinormal` and `SmBrep::RemoveFaces`).
@@ -20,14 +23,15 @@
 
 use std::collections::BTreeSet;
 
+use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::{
     edgeuse_binormal_away_from, unit_direction, vertex_match_tolerance,
 };
 use solidcore::query::tangent_edge::{side_along, SideAlong};
 use solidcore::topology::edgeuse::p1 as eu1;
-use solidcore::topology::{edge, face, EdgeId};
-use solidcore::{EntityRef, Point3, Vec3};
+use solidcore::topology::{edge, face, EdgeId, FaceId};
+use solidcore::{Brep, EntityRef, Point3, Vec3};
 use solidcore_record::brep::Brep as Record;
 
 use crate::body::Body;
@@ -364,37 +368,240 @@ fn facing_back(cur: &Body, order: &Order, kept: &[usize], feet: &[Feet]) -> Resu
                 let Some((_, at)) = feet.iter().find(|(c, _)| *c == e) else {
                     continue;
                 };
-                let mut on_face = Vec::new();
-                for eu in edge::edgeuses(b, e, None, None)? {
-                    if eu1::face(b, eu)? == Some(f) {
-                        on_face.push((eu, eu1::orientation(b, eu)? == OrientType::Same));
-                    }
-                }
-                let any_same = on_face.iter().any(|(_, same)| *same);
-                let mut back = false;
-                for (eu, same) in on_face {
-                    if any_same && !same {
-                        continue;
-                    }
-                    for (s, foot) in SIDE_SAMPLES.into_iter().zip(at) {
-                        let Some([x, y, z]) = *foot else {
-                            continue;
-                        };
-                        let Some(part) =
-                            edgeuse_binormal_away_from(k, b, eu, s, Point3::new(x, y, z))?
-                        else {
-                            continue;
-                        };
-                        back |= part < BACK_PAST;
-                    }
-                }
-                if back {
+                if parts_away(k, b, f, e, at)?
+                    .iter()
+                    .any(|part| *part < BACK_PAST)
+                {
                     out.push(e);
                 }
             }
         }
         Ok(Ok(out))
     })?
+}
+
+/// How far kernel face `f` leads away from the feet `at` of its edge `e` ([`Feet`]), at each sample
+/// with one and for each use of the edge on the face: the part of the use's binormal, pointing into
+/// the face, along the way from the foot. A slit has a use on either side; the same-oriented ones are
+/// read where the face has any, else every one.
+fn parts_away(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    e: EdgeId,
+    at: &[Option<[f64; 3]>],
+) -> solidcore::Result<Vec<f64>> {
+    let mut on_face = Vec::new();
+    for eu in edge::edgeuses(b, e, None, None)? {
+        if eu1::face(b, eu)? == Some(f) {
+            on_face.push((eu, eu1::orientation(b, eu)? == OrientType::Same));
+        }
+    }
+    let any_same = on_face.iter().any(|(_, same)| *same);
+    let mut parts = Vec::new();
+    for (eu, same) in on_face {
+        if any_same && !same {
+            continue;
+        }
+        for (s, foot) in SIDE_SAMPLES.into_iter().zip(at) {
+            let Some([x, y, z]) = *foot else {
+                continue;
+            };
+            parts.extend(edgeuse_binormal_away_from(
+                k,
+                b,
+                eu,
+                s,
+                Point3::new(x, y, z),
+            )?);
+        }
+    }
+    Ok(parts)
+}
+
+/// Whether `out`, the surface `original` extended past some of its edges and stopped at `body`
+/// (whose record order is `body_order`), runs on behind the body or through it: an edge of `out`
+/// that lies on the body, a face of `out` leading away across it from the nearest point of the
+/// edges the extension left ([`left_edges`]). A far side of a block the extension went round is
+/// such an edge, and so is a slit where it runs on past a sheet that ends inside it. A side of the
+/// body the extension runs along is not: the way into the face there is square to the way out.
+///
+/// [`stop_extension`] asks the same of the whole surface's nearest point. Where the surface comes
+/// round beside its own extension that point can lie past the body, and the far side then passes for
+/// a near one; the edges the extension left are where it came from. This is asked as well as that,
+/// never in place of it: it changes nothing and keeps nothing, so a caller can only refuse with it.
+///
+/// Sampled, not proved: each edge at [`SIDE_SAMPLES`]. A far side is missed where no sample lies on
+/// the body within its tolerance, or where another part of the edges left is nearer than the part
+/// this stretch came from. Then `out` stands as the stop kept it, no worse than without the question.
+///
+/// # Errors
+/// The kernel's.
+pub fn runs_behind(out: &Body, original: &Body, body: &Body, body_order: &Order) -> Result<bool> {
+    let left = Left::by(out, original)?;
+    let (record, order) = out.to_record()?;
+    let (lo, hi) = out.bounds()?;
+    let reach = vertex_match_tolerance(
+        largest_tolerance(&record),
+        box_max_distance_to_point(lo, hi, lo)?,
+    );
+    let mut feet: Vec<Feet> = Vec::new();
+    for i in 0..record.edges.len() {
+        let points = out.edge_points(&order, i, SIDE_SAMPLES.len())?;
+        let near = body.face_distances_within(body_order, &points, reach)?;
+        let mut at = Vec::with_capacity(SIDE_SAMPLES.len());
+        for (j, p) in points.into_iter().enumerate() {
+            let on = near
+                .iter()
+                .filter_map(|face| face.get(j).copied().flatten())
+                .any(|d| d <= reach);
+            at.push(if on { left.foot(p)? } else { None });
+        }
+        if at.iter().any(Option::is_some) {
+            feet.push((order::edge(&order, i)?, at));
+        }
+    }
+    with_body("runs_behind", out, |k, b| {
+        for &f in &order.faces {
+            for e in face::edges(b, f, None, false, None)? {
+                let Some((_, at)) = feet.iter().find(|(c, _)| *c == e) else {
+                    continue;
+                };
+                if parts_away(k, b, f, e, at)?
+                    .iter()
+                    .any(|part| *part > ON_PAST)
+                {
+                    return Ok(Ok(true));
+                }
+            }
+        }
+        Ok(Ok(false))
+    })?
+}
+
+/// Points where the extension `long` of `original` first meets `body`, told from the edges it left
+/// ([`left_edges`]): as [`faces_met_first`], which tells it from the whole surface's nearest point and
+/// so can take a front face for a far one where the surface comes round beside its own extension.
+/// [`MET_POINTS`] inside each edge the body places there, whatever face of the body it lies on. An
+/// extension kept with one of them inside it, not on its boundary, runs through the body.
+///
+/// Sampled as [`runs_behind`] is, and like it only ever a reason to refuse.
+///
+/// # Errors
+/// As [`faces_met_first`].
+pub fn met_in_front(
+    long: &Body,
+    original: &Body,
+    inside: &[[f64; 3]],
+    body: &Body,
+) -> Result<Vec<[f64; 3]>> {
+    if inside.is_empty()
+        || inside.len() > MAX_STARTS
+        || !inside.iter().flatten().all(|x| x.is_finite())
+    {
+        return Err(Error::Argument);
+    }
+    let left = Left::by(long, original)?;
+    provenance::take::<Piece>()?;
+    let (_, order) = long.to_record()?;
+    let (cur, mapped) = long.copy_with_order(&order)?;
+    tag(&cur, &mapped, &[])?;
+    let Some(cur) = imprinted_by(cur, &[body], imprint_edges)? else {
+        return Ok(Vec::new());
+    };
+    let (record, rorder) = cur.to_record()?;
+    let Edges { cut, .. } = Edges::of(&cur, &rorder);
+    let kept = regions_at(&cur, &record, &rorder, &cut, inside, left.accept)?;
+    let mut feet: Vec<Feet> = Vec::new();
+    for i in listed(&cut, true) {
+        let at = cur
+            .edge_points(&rorder, i, SIDE_SAMPLES.len())?
+            .into_iter()
+            .map(|p| left.foot(p))
+            .collect::<Result<Vec<_>>>()?;
+        feet.push((order::edge(&rorder, i)?, at));
+    }
+    let mut met = Vec::new();
+    for e in facing_back(&cur, &rorder, &listed(&kept, true), &feet)? {
+        if let Some(i) = rorder.edges.iter().position(|x| *x == e) {
+            met.extend(cur.edge_points(&rorder, i, MET_POINTS)?);
+        }
+    }
+    Ok(met)
+}
+
+/// The edges of a surface that an extension of it left ([`left_edges`]), to measure from.
+struct Left<'a> {
+    original: &'a Body,
+    border: Order,
+    edges: Vec<usize>,
+    /// How near a point must be to lie on the surface.
+    accept: f64,
+}
+
+impl<'a> Left<'a> {
+    /// Those of `original` that `long`, an extension of it (stopped or not), left.
+    fn by(long: &Body, original: &'a Body) -> Result<Left<'a>> {
+        let (before, border) = original.to_record()?;
+        let (lo, hi) = original.bounds()?;
+        let accept = vertex_match_tolerance(
+            largest_tolerance(&before),
+            box_max_distance_to_point(lo, hi, lo)?,
+        );
+        let edges = left_edges(long, original, &before, &border, accept)?;
+        Ok(Left {
+            original,
+            border,
+            edges,
+            accept,
+        })
+    }
+
+    /// The point of the edges nearest `p`; `None` where there is none, or `p` lies on them.
+    fn foot(&self, p: [f64; 3]) -> Result<Option<[f64; 3]>> {
+        let near = self
+            .original
+            .closest_to_point(&self.border, &[], &self.edges, p)?;
+        Ok(near.filter(|n| n.distance > self.accept).map(|n| n.to))
+    }
+}
+
+/// The boundary edges of `original` (record `before`, order `border`) that its extension `long` runs
+/// on from: those whose middle lies on no boundary edge of `long` (within `accept`). An edge kept,
+/// lengthened or not, holds that middle, as [`far_edges`] reads it from the other end.
+fn left_edges(
+    long: &Body,
+    original: &Body,
+    before: &Record,
+    border: &Order,
+    accept: f64,
+) -> Result<Vec<usize>> {
+    let (record, order) = long.to_record()?;
+    let open = |r: &Record| -> Vec<usize> {
+        let once = r
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.uses.len() == 1);
+        once.map(|(i, _)| i).collect()
+    };
+    let now = open(&record);
+    let mut left = Vec::new();
+    for i in open(before) {
+        let middle = original.edge_middle(border, i)?;
+        let mut kept = false;
+        for &j in &now {
+            let nearest = long.edge_closest_point(&order, j, middle)?;
+            if nearest.is_some_and(|n| n.distance <= accept) {
+                kept = true;
+                break;
+            }
+        }
+        if !kept {
+            left.push(i);
+        }
+    }
+    Ok(left)
 }
 
 /// The largest tolerance in `record`: its own or an edge's.
@@ -1582,6 +1789,149 @@ mod tests {
                 "{p:?}"
             );
         }
+    }
+
+    /// The sheet through `points` (in the plane z = `z0`), swept `height` up.
+    fn upright(points: &[[f64; 2]], z0: f64, height: f64) -> Body {
+        let at = |p: &[f64; 2]| [p[0], p[1], z0];
+        let lines: Vec<Curve> = points
+            .windows(2)
+            .map(|w| Curve::Line {
+                start: at(&w[0]),
+                end: at(&w[1]),
+            })
+            .collect();
+        extrude(
+            &lines,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap()
+    }
+
+    /// A sheet 20 wide that hooks round from (16, 3) by (16, 20), (-10, 20) and (-10, 0) to `end`
+    /// on the x axis.
+    fn hook(end: f64) -> Body {
+        let points = [
+            [16.0, 3.0],
+            [16.0, 20.0],
+            [-10.0, 20.0],
+            [-10.0, 0.0],
+            [end, 0.0],
+        ];
+        upright(&points, 0.0, 20.0)
+    }
+
+    /// Which side of a body an extension ends on, told from the edge it left. The hook of [`hook`]
+    /// (73 long, 1460), extended from (0, 0) along +x, passes 3 under its other end, which is the
+    /// surface's nearest point from x = 8.3 on. [`stop_extension`] takes the far side x = 9 of a
+    /// block x 7..9 over half the width for a near one, goes round it and keeps the strip on to the
+    /// wall x = 20: 20 * 20 less the block's 10 * 2, 380 more. That is told as behind; the block
+    /// over the whole width (140 more), a stair at x = 5 and 8 (130) and the wall alone (400) are not.
+    #[test]
+    fn an_extension_kept_behind_a_block_is_told_from_the_edge_it_left() {
+        all_fixes();
+        let (short, long) = (hook(0.0), hook(100.0));
+        let (_, order) = long.to_record().unwrap();
+        let block = |x: [f64; 2], z: [f64; 2]| {
+            make_box([x[0], -5.0, z[0]], [x[1] - x[0], 7.9, z[1] - z[0]]).unwrap()
+        };
+        let whole = [-5.0, 25.0];
+        let wall = || block([20.0, 22.0], whole);
+        let round = union_all(vec![
+            block([7.0, 9.0], [-5.0, 10.0]),
+            block([9.0, 20.0], [-5.0, -1.0]),
+            wall(),
+        ])
+        .unwrap();
+        let stair = union_all(vec![
+            block([5.0, 9.0], [-5.0, 10.0]),
+            block([8.0, 9.0], whole),
+        ])
+        .unwrap();
+        for (body, more, behind) in [
+            (&round, 380.0, true),
+            (&block([7.0, 9.0], whole), 140.0, false),
+            (&stair, 130.0, false),
+            (&wall(), 400.0, false),
+        ] {
+            let s = stop_extension(&long, &order, &short, &[[-5.0, 0.0, 10.0]], body)
+                .unwrap()
+                .unwrap();
+            let (out, _) = Body::from_record(&s.record, true).unwrap();
+            let area = out.area(1e-9).unwrap();
+            assert!((area - 1460.0 - more).abs() < 1e-6, "{area} vs {more} more");
+            let (_, body_order) = body.to_record().unwrap();
+            assert_eq!(
+                runs_behind(&out, &short, body, &body_order).unwrap(),
+                behind,
+                "{more}"
+            );
+        }
+    }
+
+    /// The flat sheet 0..20 x 0..20 extended to x = 100 up to a sheet wall x = 40 whose fin x = 30,
+    /// joined to it round the outside, ends inside the extension at y = 15. The stop cuts a slit
+    /// there and keeps both its sides, 800 in all: it runs on past the fin. Without the fin the same
+    /// 800 ends at the wall.
+    #[test]
+    fn an_extension_kept_past_a_sheet_ending_inside_it_is_told() {
+        all_fixes();
+        let across = [1.0, 0.0, 0.0];
+        let short = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 20.0);
+        let long = sheet([0.0; 3], [0.0, 20.0, 0.0], across, 100.0);
+        let (_, order) = long.to_record().unwrap();
+        let fin = [[30.0, 15.0], [30.0, 22.0], [40.0, 22.0], [40.0, -2.0]];
+        for (points, behind) in [(&fin[..], true), (&fin[2..], false)] {
+            let body = upright(points, -2.0, 4.0);
+            let s = stop_extension(&long, &order, &short, &[[10.0, 10.0, 0.0]], &body)
+                .unwrap()
+                .unwrap();
+            let (out, _) = Body::from_record(&s.record, true).unwrap();
+            let area = out.area(1e-9).unwrap();
+            assert!((area - 800.0).abs() < 1e-6, "{area}");
+            let (_, body_order) = body.to_record().unwrap();
+            assert_eq!(
+                runs_behind(&out, &short, &body, &body_order).unwrap(),
+                behind
+            );
+        }
+    }
+
+    /// Where the hook's extension first meets a block x 12..14, z 2..15, beside its other end: on
+    /// the front x = 12, told from the edge it left. By the surface's nearest point, (16, 3), the
+    /// front leads away and the back x = 14 is met first. On a flat sheet the two agree.
+    #[test]
+    fn the_front_an_extension_meets_is_told_from_the_edge_it_left() {
+        all_fixes();
+        let (short, long) = (hook(0.0), hook(100.0));
+        let (_, order) = long.to_record().unwrap();
+        let inside = [[-5.0, 0.0, 10.0]];
+        let block = make_box([12.0, -5.0, 2.0], [2.0, 7.9, 13.0]).unwrap();
+        let (_, block_order) = block.to_record().unwrap();
+        let at_x = |points: &[[f64; 3]], x: f64| {
+            !points.is_empty() && points.iter().all(|p| (p[0] - x).abs() < 1e-9)
+        };
+        let front = met_in_front(&long, &short, &inside, &block).unwrap();
+        assert!(at_x(&front, 12.0), "{front:?}");
+        let met = faces_met_first(&long, &order, &short, &inside, &block, &block_order).unwrap();
+        let met: Vec<[f64; 3]> = met.into_iter().flat_map(|m| m.points).collect();
+        assert!(at_x(&met, 14.0), "{met:?}");
+        let across = [1.0, 0.0, 0.0];
+        let flat = |d: f64| sheet([0.0; 3], [0.0, 20.0, 0.0], across, d);
+        let small = make_box([30.0, 5.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
+        let front = met_in_front(&flat(100.0), &flat(20.0), &[[10.0, 10.0, 0.0]], &small).unwrap();
+        assert!(at_x(&front, 30.0), "{front:?}");
+        let aside = make_box([30.0, 40.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
+        let none = met_in_front(&flat(100.0), &flat(20.0), &[[10.0, 10.0, 0.0]], &aside).unwrap();
+        assert!(none.is_empty(), "{none:?}");
+        assert_eq!(
+            met_in_front(&long, &short, &[], &block).unwrap_err(),
+            Error::Argument
+        );
     }
 
     /// Hostile input is refused, not a crash.
