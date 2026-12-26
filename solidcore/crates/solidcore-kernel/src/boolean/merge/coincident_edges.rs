@@ -347,6 +347,50 @@ fn joins(e: Option<(VertexId, VertexId)>, (a, z): (VertexId, VertexId)) -> bool 
     e == Some((a, z)) || e == Some((z, a))
 }
 
+/// How far the convex hull of `hull` (each point with its coordinate error) reaches from the
+/// segment between two points (likewise), every rounding included; `None` for a segment of
+/// zero length and for numbers not finite. The distance to a segment is convex, so its largest
+/// value over the hull is at one of the points.
+fn hull_from_segment(hull: &[(Point3, f64)], segment: [(Point3, f64); 2]) -> Option<f64> {
+    let [(s0, e0), (s1, e1)] = segment;
+    let size = |p: Point3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+    let e_seg = e0.max(e1);
+    let v = s1 - s0;
+    let vv = v.dot(v);
+    if vv.is_nan() || vv <= 0.0 {
+        return None;
+    }
+    let mut d1 = 0.0_f64;
+    for &(h, e) in hull {
+        let t = ((h - s0).dot(v) / vv).clamp(0.0, 1.0);
+        let foot = s0 + v * t;
+        // the computed foot is a point of the true segment to within the segment's error and
+        // the rounding of its four operations on coordinates of size `m`
+        let m = size(s0).max(size(s1)).max(size(h));
+        let d = (h.distance(foot) + 2.0 * (e + e_seg) + 2.0 * gamma(8) * m) * (1.0 + gamma(4));
+        if !d.is_finite() {
+            return None;
+        }
+        d1 = d1.max(d);
+    }
+    Some(d1)
+}
+
+/// A bound on how far `a` over `ia` parts from `b` over `ib`, every rounding included: every point
+/// of the one that is not a line lies within it of the other. `None` for a pair with no bound
+/// ([`certified_line_gap`] for a line, [`coincidence_bound`] for two curves).
+///
+/// [`coincidence_bound`]: crate::boolean::api_brep::coincidence_bound
+pub(crate) fn certified_parting(a: &Curve, ia: &Extent1d, b: &Curve, ib: &Extent1d) -> Option<f64> {
+    let ((line, il), (curve, ic)) = match (a.kind(), b.kind()) {
+        (CurveKind::Line(_), _) => ((a, ia), (b, ib)),
+        (_, CurveKind::Line(_)) => ((b, ib), (a, ia)),
+        _ => return crate::boolean::api_brep::coincidence_bound(a, ia, b, ib),
+    };
+    let segment = <[(Point3, f64); 2]>::try_from(line.piece_hull_points(il)?).ok()?;
+    hull_from_segment(&curve.piece_hull_points(ic)?, segment)
+}
+
 /// A bound `d` on the Hausdorff distance between `a` over `ia` and `b` over `ib`, every
 /// rounding included, when one of them is a line; `reversed` when `a`'s start meets `b`'s
 /// end. `None` when neither is a line, when the other has no certain hull
@@ -378,29 +422,11 @@ pub fn certified_line_gap(
     } else {
         return None;
     };
-    let [(s0, e0), (s1, e1)] = <[(Point3, f64); 2]>::try_from(line.piece_hull_points(il)?).ok()?;
+    let segment = <[(Point3, f64); 2]>::try_from(line.piece_hull_points(il)?).ok()?;
+    let [(s0, e0), (s1, e1)] = segment;
     let hull = curve.piece_hull_points(ic)?;
     let (first, last) = (hull.first()?, hull.last()?);
-    let size = |p: Point3| p.x.abs().max(p.y.abs()).max(p.z.abs());
-    let e_seg = e0.max(e1);
-    let v = s1 - s0;
-    let vv = v.dot(v);
-    if vv.is_nan() || vv <= 0.0 {
-        return None;
-    }
-    let mut d1 = 0.0_f64;
-    for &(h, e) in &hull {
-        let t = ((h - s0).dot(v) / vv).clamp(0.0, 1.0);
-        let foot = s0 + v * t;
-        // the computed foot is a point of the true segment to within the segment's error and
-        // the rounding of its four operations on coordinates of size `m`
-        let m = size(s0).max(size(s1)).max(size(h));
-        let d = (h.distance(foot) + 2.0 * (e + e_seg) + 2.0 * gamma(8) * m) * (1.0 + gamma(4));
-        if !d.is_finite() {
-            return None;
-        }
-        d1 = d1.max(d);
-    }
+    let d1 = hull_from_segment(&hull, segment)?;
     // a line's own start meets the curve's start unless reversed (whichever of a, b it is)
     let (near0, near1) = if reversed {
         (last, first)
@@ -408,7 +434,7 @@ pub fn certified_line_gap(
         (first, last)
     };
     let gap = |p: &(Point3, f64), s: Point3, es: f64| {
-        let m = size(p.0).max(size(s));
+        let m = p.0.max_dimension().max(s.max_dimension());
         (p.0.distance(s) + 2.0 * (p.1 + es) + 2.0 * gamma(2) * m) * (1.0 + gamma(4))
     };
     let g = gap(near0, s0, e0).max(gap(near1, s1, e1));
