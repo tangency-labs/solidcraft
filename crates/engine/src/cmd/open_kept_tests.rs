@@ -1632,11 +1632,7 @@ fn a_kept_body_that_contains_others_is_there_once_when_it_builds_again() {
             assert_eq!(placed(&mut s), shown, "{what}: {said}");
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {said}");
             assert_eq!(said.matches("again, which").count(), pairs, "{what}, each is said: {said}");
-            s.execute("edit.undo", &json!({})).unwrap();
-            assert!(volumes(&s).len() == shown.len() + pairs && s.undo.is_empty(), "{what}, one undo step gives both back: {:?}", volumes(&s));
-            assert!(super::kept_body::holds_both(&s.doc, &s.model.saved(&s.doc).unwrap()), "{what}");
-            s.execute("edit.redo", &json!({})).unwrap();
-            assert_eq!(placed(&mut s), shown, "{what}, redone");
+            assert!(s.undo.is_empty(), "{what}, part of opening the design: nothing to undo");
             if !joined && copies == 0 {
                 s.execute("timeline.use_rebuilt", &json!({})).unwrap();
                 assert_eq!(volumes(&s).len(), 2 * pairs, "{what}: {:?}", volumes(&s));
