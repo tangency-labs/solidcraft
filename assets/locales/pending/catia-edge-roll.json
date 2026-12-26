@@ -1,0 +1,37 @@
+{
+  "en": {
+    "nav.catia_edge_roll.help": "Start a two-button turn near the edge to roll. Move into the center circle to orbit for the rest of the turn.",
+    "nav.catia_edge_roll.label": "Roll at the edge of the view"
+  },
+  "en-GB": {
+    "nav.catia_edge_roll.help": "Start a two-button turn near the edge to roll. Move into the centre circle to orbit for the rest of the turn."
+  },
+  "ar": {
+    "nav.catia_edge_roll.help": "ابدأ السحب بزرين قرب الحافة لتدوير العرض حول محور النظر. حرّك المؤشر إلى الدائرة الوسطى للدوران المداري حتى نهاية السحب.",
+    "nav.catia_edge_roll.label": "تدوير عند حافة العرض"
+  },
+  "de": {
+    "nav.catia_edge_roll.help": "Beginne die Drehung mit zwei Tasten nahe am Rand, um die Ansicht zu rollen. Bewege den Zeiger in den mittleren Kreis, um bis zum Loslassen zu umkreisen.",
+    "nav.catia_edge_roll.label": "Am Ansichtsrand rollen"
+  },
+  "he": {
+    "nav.catia_edge_roll.help": "התחלת גרירה בשני לחצנים סמוך לשוליים מגלגלת את התצוגה. כניסה לעיגול המרכזי עוברת להקפה עד סוף הגרירה.",
+    "nav.catia_edge_roll.label": "גלגול בשולי התצוגה"
+  },
+  "ja": {
+    "nav.catia_edge_roll.help": "端の近くで 2 つのボタンを押してドラッグするとビューがロールします。中央の円に入ると、ドラッグを終えるまでオービットします。",
+    "nav.catia_edge_roll.label": "ビューの端でロール"
+  },
+  "ko": {
+    "nav.catia_edge_roll.help": "가장자리 근처에서 두 버튼을 누르고 끌면 뷰가 롤 회전합니다. 가운데 원에 들어가면 끌기가 끝날 때까지 궤도 회전합니다.",
+    "nav.catia_edge_roll.label": "뷰 가장자리에서 롤 회전"
+  },
+  "vi": {
+    "nav.catia_edge_roll.help": "Bắt đầu kéo bằng hai nút gần mép để xoay quanh trục nhìn. Đưa con trỏ vào vòng tròn giữa để xoay quỹ đạo cho đến khi thả.",
+    "nav.catia_edge_roll.label": "Xoay quanh trục nhìn ở mép khung nhìn"
+  },
+  "zh": {
+    "nav.catia_edge_roll.help": "在边缘附近按住两个按钮拖动可滚转视图。指针进入中央圆后，将保持环绕旋转直到拖动结束。",
+    "nav.catia_edge_roll.label": "在视图边缘滚转"
+  }
+}
