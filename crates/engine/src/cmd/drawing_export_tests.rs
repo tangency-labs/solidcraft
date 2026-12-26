@@ -150,6 +150,39 @@ fn a_title_blocks_text_is_written_as_filled_outlines() {
     assert_eq!(png, scene_png(&s, sheet, PngOptions { dpi: 50.0, colour: PngColour::Grey }));
 }
 
+/// A drawing held until it is updated is read as the sheet page shows it, but an export never goes
+/// without a text whose font the window is still searching for. The character is this test's alone.
+#[test]
+fn a_held_drawings_export_waits_for_a_texts_font() {
+    let (mut s, sheet, _) = front_and_top();
+    let block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block}));
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let hold = solidcraft_sketch::fallback::gate::hold('\u{31f0}');
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block_overrides": {"title": "Plate \u{31f0}"}}));
+    // Its views are drawn: only the text is left to wait for.
+    run(&mut s, "drawing.update", json!({}));
+    let svg = exported(&mut s, json!({"sheet": ids::encode(sheet)}));
+    drop(hold);
+    assert_eq!(String::from_utf8(svg).unwrap(), String::from_utf8(scene_svg(&s, sheet)).unwrap());
+}
+
+/// The same for a dimension's text in such a drawing.
+#[test]
+fn a_held_drawings_export_waits_for_a_dimensions_font() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let hold = solidcraft_sketch::fallback::gate::hold('\u{31f1}');
+    let p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}});
+    let added = run(&mut s, "drawing.dimension.add", p)["dimension"].clone();
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": added, "set": {"override_text": "\u{31f1} 100"}}));
+    // Its views are drawn: only the text is left to wait for.
+    run(&mut s, "drawing.update", json!({}));
+    let svg = exported(&mut s, json!({"sheet": ids::encode(sheet)}));
+    drop(hold);
+    assert_eq!(String::from_utf8(svg).unwrap(), String::from_utf8(scene_svg(&s, sheet)).unwrap());
+}
+
 /// With a path the file holds the same SVG and the reply names it instead.
 #[test]
 fn a_path_gets_the_svg_written_to_it() {
@@ -2699,6 +2732,56 @@ fn a_pdf_of_a_sheet_drawn_to_the_record_limit_is_written_unstamped_not_refused()
     assert!(note.starts_with("not stamped: ") && note.contains("100000"), "{note}");
     // The same sheet as an SVG, which is stamped only when asked, is written whole.
     assert!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}))["svg"].is_string());
+}
+
+/// The provenance line keeps clear of a sheet's tables as it does of its title block (#40404): a
+/// revision table in its default place, the drawing border's bottom left corner, is where the line
+/// starts, so the line moves above the table instead of printing through its last row.
+#[test]
+fn the_provenance_line_stands_above_a_revision_table_in_its_corner() {
+    use solidcraft_geom::Aabb2;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Vec2;
+    let (mut s, sheet, _) = front_and_top();
+    run(&mut s, "drawing.revision.add", json!({"set": {"description": "First issue"}}));
+    run(&mut s, "drawing.revision_table", json!({"sheet": ids::encode(sheet)}));
+    let d = s.drawing("test").unwrap().clone();
+    let mut drawn = vec![drawn_sheet(&mut s, &d, sheet).unwrap()];
+    let table = drawn[0].objects.iter().find(|o| o.kind == ObjectKind::RevisionTable).map(|o| o.bounds_mm).expect("the revision table is drawn");
+    let space = d.resolved_sheet(d.sheets.iter().find(|one| one.id == sheet).unwrap()).unwrap().drawing_space().unwrap();
+    // The table stands in the corner the line starts from: without a check the two meet.
+    assert!(table.min.x - space.min.x < 1e-6 && table.min.y - space.min.y < 1e-6, "{table:?} in {space:?}");
+
+    let (_, line) = stamp_sheets(&s, &d, &[sheet], &mut drawn).unwrap();
+    assert!(line.contains("Rev 1"), "{line}");
+    let group = drawn[0].scene.groups.iter().find(|g| g.kind == ObjectKind::Provenance).expect("the line is drawn");
+    let runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
+    assert!(!runs.is_empty(), "{group:?}");
+    // The line's box: along each run's baseline, from a descender's depth to above its capitals.
+    let along = runs
+        .iter()
+        .fold(Aabb2::EMPTY, |b, run| b.union(&Aabb2 { min: run.origin - Vec2::new(0.0, 0.6), max: run.origin + Vec2::new(run.reach(), 2.4) }));
+    assert!(!along.overlaps(&table), "the line {along:?} runs into the revision table {table:?}");
+    if let Some(block) = d.resolved_sheet(d.sheets.iter().find(|one| one.id == sheet).unwrap()).unwrap().title_block_outline().unwrap() {
+        assert!(!along.overlaps(&block), "the line {along:?} runs into the title block {block:?}");
+    }
+    assert!(along.max.y <= space.max.y, "the line {along:?} stays inside the drawing space {space:?}");
+
+    // A table as tall as the sheet leaves no room above it: the line stays in its corner, on the
+    // paper, and the export says it is stamped (the review on #40461).
+    let table_id = s.drawing("test").unwrap().tables[0].id;
+    run(&mut s, "drawing.table.edit", json!({"table": ids::encode(table_id), "set": {"row_height_mm": 1000.0}}));
+    let d = s.drawing("test").unwrap().clone();
+    let mut drawn = vec![drawn_sheet(&mut s, &d, sheet).unwrap()];
+    let table = drawn[0].objects.iter().find(|o| o.kind == ObjectKind::RevisionTable).map(|o| o.bounds_mm).expect("the revision table is drawn");
+    assert!(table.max.y > space.max.y, "the table {table:?} runs past the drawing space {space:?}");
+    stamp_sheets(&s, &d, &[sheet], &mut drawn).unwrap();
+    let group = drawn[0].scene.groups.iter().find(|g| g.kind == ObjectKind::Provenance).expect("the line is drawn");
+    let origins: Vec<Vec2> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.origin) } else { None }).collect();
+    assert!(!origins.is_empty(), "{group:?}");
+    for origin in origins {
+        assert!(space.contains(origin) && origin.y < space.min.y + 3.0, "the line at {origin:?} stays in the corner of {space:?}");
+    }
 }
 
 /// The provenance stamp (owner request 2026-12-04): a drawing PDF is stamped unless asked not to,

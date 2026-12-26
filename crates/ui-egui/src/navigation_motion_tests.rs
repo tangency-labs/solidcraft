@@ -12,7 +12,7 @@ fn camera_motion_before(app: &mut SolveApp, rect: Rect, mut params: Value) {
     let stored_fov = app.cam.fov;
     params["camera"] = json!(projection(app, rect).cam);
     params["viewport"] = json!([rect.width().max(1.0), rect.height().max(1.0)]);
-    params["free_orbit"] = json!(app.preferences.free_orbit);
+    params["free_orbit"] = json!(app.preferences.navigation.free_orbit);
     let _ = app.run("view.navigate", params);
     app.cam.fov = stored_fov;
 }
@@ -203,7 +203,7 @@ fn camera_motion_moves_the_view_as_before_frame_by_frame() {
         let reset = i.is_multiple_of(50).then(|| random_camera(&mut rng));
         for app in [&mut before, &mut after] {
             app.ui.perspective = perspective;
-            app.preferences.free_orbit = free_orbit;
+            app.preferences.navigation.free_orbit = free_orbit;
             app.ui.auto_ortho_faces = auto_ortho;
             app.viewport.rect = rect_is_the_view.then_some(rect);
             if let Some(cam) = reset {

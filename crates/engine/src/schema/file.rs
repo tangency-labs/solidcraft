@@ -104,6 +104,22 @@ pub(crate) fn usd_purpose(value: Option<&Value>, format: Format) -> Result<Optio
     Ok(Some(purpose))
 }
 
+/// How an OpenUSD physics export writes motion links ([`ExportParams::couplings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsdCouplings {
+    Mimic,
+    Joints,
+}
+
+/// How an OpenUSD export names placements ([`ExportParams::link_names`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsdLinkNames {
+    Occurrence,
+    Component,
+}
+
 /// `writer` as `file.export` reads it for `format`: `None` when left out (SolidCraft's own writer);
 /// refused for a format other than STEP and IGES, and for any other word.
 pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Option<ExportWriter>, String> {
@@ -132,8 +148,9 @@ pub enum StepStructureParam {
     Products,
 }
 
-/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
-/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
+/// Export bodies as a STEP file. By default a design with components exports as an assembly, with
+/// `bodies` only of the components those are in, and a design without as one product. The file is
+/// STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -660,8 +677,9 @@ pub struct ExportParams {
     /// complete design, so they refuse a list.
     #[serde(default)]
     pub bodies: Option<StringList>,
-    /// True writes only the bodies the view shows, leaving hidden bodies out; when a body is
-    /// hidden, a design with components is written flat, as with `bodies`. Refused with a
+    /// True writes only the bodies the view shows, leaving hidden bodies out. When a body is
+    /// hidden, STEP by SolidCraft's own writer keeps the components of the bodies shown, and the
+    /// other formats write those bodies as they write a list of `bodies`. Refused with a
     /// non-empty `bodies`, when no body is visible, for an exporter plugin, and for design JSON,
     /// URDF, MJCF and SDF. Default: false, every body.
     #[serde(default)]
@@ -743,6 +761,34 @@ pub struct ExportParams {
     /// `purpose` (true for interchange, false for distribution).
     #[serde(default)]
     pub exact_brep: Option<bool>,
+    /// OpenUSD physics only: leave each grounded placement free rather than fixed to the world, so
+    /// a robot floats; its articulation stays rooted there. Default: false.
+    #[serde(default)]
+    pub floating_base: Option<bool>,
+    /// OpenUSD physics only: write a `PhysicsScene` (gravity) into the file. An asset loaded into
+    /// a simulator's own scene leaves it out (false). Default: true.
+    #[serde(default)]
+    pub physics_scene: Option<bool>,
+    /// OpenUSD physics only: how motion links are written. `joints`: PhysX gear and
+    /// rack-and-pinion joints beside the articulation, which Newton does not read; `mimic`: a mimic
+    /// constraint on the follower joint (`PhysxMimicJointAPI`), inside the articulation, read by
+    /// Newton and PhysX (a link whose driver has no limits, or whose joints are in different
+    /// articulations, stays a joint, with a warning). Default: joints.
+    #[serde(default)]
+    pub couplings: Option<UsdCouplings>,
+    /// OpenUSD physics only: how far past its leader's range a follower without limits of its own
+    /// may move (degrees for a revolute follower, mm for a slider), so that the leader's limit
+    /// stops the pair first. Default: 0.
+    #[serde(default)]
+    pub follower_margin: Option<f64>,
+    /// OpenUSD physics only: whether an articulation's links collide with each other
+    /// (`physxArticulation:enabledSelfCollisions`). Default: not written, the simulator decides.
+    #[serde(default)]
+    pub self_collision: Option<bool>,
+    /// OpenUSD only: `occurrence` names each placement as the design does (`Arm_1`); `component`
+    /// names a component placed once after the component (`Arm`). Default: occurrence.
+    #[serde(default)]
+    pub link_names: Option<UsdLinkNames>,
     /// OpenUSD only: the saved render setup whose image textures a `.usdz` package holds.
     /// Default: none, each body written with its look.
     #[serde(default)]
@@ -753,7 +799,8 @@ pub struct ExportParams {
     /// it leaves out. Refused for the other formats.
     #[serde(default)]
     pub writer: Option<ExportWriter>,
-    /// SDF only: the model's name. Default: the folder's name.
+    /// SDF and OpenUSD only: the model's name (OpenUSD: the root prim's). Default: the folder's
+    /// name (SDF); the design's name (OpenUSD).
     #[serde(default)]
     pub name: Option<String>,
     /// SDF only: true for scenery Gazebo never moves, false gives the link its mass. Default: true.
@@ -1003,6 +1050,12 @@ impl<'de> Deserialize<'de> for ExportParams {
             render_setup: None,
             purpose: None,
             exact_brep: None,
+            floating_base: None,
+            physics_scene: None,
+            couplings: None,
+            follower_margin: None,
+            link_names: None,
+            self_collision: None,
             writer: None,
             name: None,
             is_static: None,
@@ -1088,6 +1141,31 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(Value::Bool(_)) => return Err(refuse("`exact_brep` is for OpenUSD: other formats written here choose their own")),
             Some(_) => return Err(refuse("`exact_brep` must be true or false")),
         };
+        // OpenUSD's simulation keys, which the handler checks against `physics` and the format.
+        let usd_key = |key: &str| {
+            m.get(key)
+                .filter(|v| !v.is_null())
+                .map(|v| format.takes(key).then_some(v).ok_or_else(|| refuse::<D::Error>(format!("`{key}` is for OpenUSD"))))
+                .transpose()
+        };
+        let usd_flag = |key: &str| -> Result<Option<bool>, D::Error> {
+            usd_key(key)?.map(|v| v.as_bool().ok_or_else(|| refuse(format!("`{key}` must be true or false")))).transpose()
+        };
+        out.floating_base = usd_flag("floating_base")?;
+        out.physics_scene = usd_flag("physics_scene")?;
+        out.self_collision = usd_flag("self_collision")?;
+        out.couplings =
+            usd_key("couplings")?.map(|v| UsdCouplings::deserialize(v).map_err(|_| refuse("`couplings` must be mimic or joints"))).transpose()?;
+        out.follower_margin = usd_key("follower_margin")?
+            .map(|v| {
+                v.as_f64()
+                    .filter(|m| m.is_finite() && (0.0..=360.0).contains(m))
+                    .ok_or_else(|| refuse("`follower_margin` must be a number from 0 to 360"))
+            })
+            .transpose()?;
+        out.link_names = usd_key("link_names")?
+            .map(|v| UsdLinkNames::deserialize(v).map_err(|_| refuse("`link_names` must be occurrence or component")))
+            .transpose()?;
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
         out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
         // Read before MJCF, URDF and SDF return, so none of them takes `chord` silently, as the
@@ -1170,6 +1248,10 @@ impl<'de> Deserialize<'de> for ExportParams {
                 _ => return Err(refuse(format!("`objects` must be body or component, not {v}"))),
             },
         };
+        if format.takes("name") {
+            // The root prim's name.
+            out.name = text::<D::Error>(&m, "name")?;
+        }
         if format.takes("images") {
             out.images = match m.get("images") {
                 None | Some(Value::Null) => None,

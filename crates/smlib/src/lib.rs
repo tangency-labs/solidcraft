@@ -205,6 +205,12 @@ impl Error {
         matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use"))
     }
 
+    /// Whether a union left one of its solids open to the outside
+    /// (`BooleanFailure::SolidLeaks`), for which it is tried once more in reverse order.
+    pub(crate) fn is_solid_leak(&self) -> bool {
+        matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p4::manifold_boolean") && msg.contains("merged into the outside"))
+    }
+
     /// Whether `holds` is true of the solidcore-ops error this one stands for: the refusal it
     /// carries, or a status passed on, as solidcore-ops' own. What a status means is
     /// solidcore-ops' to say; nothing here reads the number (RFC 0024 §7.3).
