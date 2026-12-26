@@ -454,6 +454,129 @@ impl Radical {
         Some(vec![plane(m - half, true), plane(m + half, true)])
     }
 
+    /// (solidcraft#35366: two ribs with round tops that cross) The two planes that hold the meeting
+    /// of two cylinders of one radius whose axis lines meet, where the radii are equal and the
+    /// lines meet only to rounding: each plane as a slab, its height an interval, so that every
+    /// common point of the two cylinders is in one slab or the other. `None` for any other pair,
+    /// and where the slabs come out thicker than `tolerance`.
+    ///
+    /// For exactly equal radii `r` and axes `a₁`, `a₂` through one point `c`, with
+    /// `v = x − c`: `|v|² − (a₁·v)² = r² = |v|² − (a₂·v)²` gives
+    /// `((a₁ − a₂)·v) ((a₁ + a₂)·v) = 0`, the two planes through `c` across `a₁ ∓ a₂`, each
+    /// cutting either cylinder in the same ellipse. Two full rounds drafted apart are never
+    /// that exactly: their radii come out a rounding apart, their axes pass a rounding from
+    /// each other, and an axis is of unit length only to rounding, so no exact test finds
+    /// them, and their true meeting is a quartic within a hair of the two ellipses that
+    /// [`meet`] cannot follow (where a section holds no meeting it proves nothing, and at the
+    /// ellipses' crossing the two gradients are parallel).
+    ///
+    /// The slabs, for the polynomials [`Radical::of`] and [`super::along_line`] take
+    /// (`Qᵢ = |Pᵢ (x − oᵢ)|² − rᵢ²`, `Pᵢ v = v − aᵢ (aᵢ·v)`, `|Pᵢ v|² = v·v − kᵢ (aᵢ·v)²`,
+    /// `kᵢ = 2 − aᵢ·aᵢ`): take any point `c` (here the middle of the axis lines' nearest
+    /// points, in floating point: the proof holds for any `c`, a poor one only widens the
+    /// slabs) and `eᵢ = Pᵢ (c − oᵢ)`, how far `c` is off axis `i`. Then
+    /// `Qᵢ = v·v − kᵢ (aᵢ·v)² + 2 (Pᵢ v)·eᵢ + |eᵢ|² − rᵢ²`, and at a common point
+    /// (`Q₁ = Q₂ = 0`)
+    ///
+    /// ```text
+    /// k₁ (a₁·v)² − k₂ (a₂·v)² = E,
+    /// E = 2 (P₁ v)·e₁ − 2 (P₂ v)·e₂ + |e₁|² − |e₂|² − (r₁² − r₂²).
+    /// ```
+    ///
+    /// On cylinder `i`, `|Pᵢ (x − oᵢ)| = rᵢ` and `Pᵢ v = Pᵢ (x − oᵢ) − eᵢ`, so
+    /// `|(Pᵢ v)·eᵢ| ≤ (rᵢ + |eᵢ|) |eᵢ|` and
+    /// `|E| ≤ 2 r₁ |e₁| + 2 r₂ |e₂| + 3 |e₁|² + 3 |e₂|² + |r₁² − r₂²| = E⁺`. The left side
+    /// is `(n₋·v) (n₊·v)` with `n∓ = √k₁ a₁ ∓ √k₂ a₂`, and a product no larger than `E⁺` has a
+    /// factor no larger than `s = √E⁺`: every common point has `|n₋·(x − c)| ≤ s` or
+    /// `|n₊·(x − c)| ≤ s`. `E⁺`, `s` and the normals are enclosed in rounded interval
+    /// arithmetic; the height of each plane over `c` is the interval `[−s, s]`, as a skewed
+    /// plane's is widened by its allowance ([`Radical::widened`]).
+    ///
+    /// So the two cylinders meet only where the first meets one of the slabs, and the meeting
+    /// in an edge's normal section is among those of the slab's traces with that cylinder:
+    /// [`super::trace_quadric_piece`] takes an enclosed height as it stands, so its roots
+    /// hold every common point of the section in that slab. The reading of two planes is
+    /// [`super::radical_piece`]'s: either may hold the edge that is built, so the larger of
+    /// the two nearest meetings bounds the reach; a section neither slab's trace meets the
+    /// cylinder in holds no common point.
+    ///
+    /// The slabs are kept only where each is within `tolerance` of its middle plane
+    /// (`s ≤ tolerance |n∓|`): cylinders of unequal radii, on axes that pass each other or
+    /// near parallel (`|n₋|` or `|n₊|` small) are not two planes' to that, and
+    /// [`meet`] decides them as before.
+    pub fn crossing_cylinders(a: &Implicit, b: &Implicit, tolerance: f64) -> Option<Vec<Self>> {
+        let (
+            Implicit::Cone {
+                origin: oa,
+                axis: aa,
+                radius: ra,
+                tan_angle: ta,
+            },
+            Implicit::Cone {
+                origin: ob,
+                axis: ab,
+                radius: rb,
+                tan_angle: tb,
+            },
+        ) = (*a, *b)
+        else {
+            return None;
+        };
+        let sized = |x: f64| x > 0.0 && x.is_finite();
+        if !(ta == 0.0 && tb == 0.0 && sized(ra) && sized(rb) && sized(tolerance)) {
+            return None;
+        }
+        let centre = between_lines(oa, aa, ob, ab)?;
+        let (va, vb) = (Dv::constant(aa), Dv::constant(ab));
+        let two = Di::constant(2.0);
+        let (ka, kb) = (two - va.dot(va), two - vb.dot(vb));
+        if !(ka.v.is_positive() && kb.v.is_positive()) {
+            return None;
+        }
+        // how far `c` (`centre`) is off each axis: from 0 to an upper bound of `|P (c − o)|`
+        let off = |origin: Vec3, axis: Dv| {
+            let from = Dv::constant(centre).sub(Dv::constant(origin));
+            let across = from.sub(axis.scale(from.dot(axis)));
+            let most = across.dot(across).v.hi;
+            (most.is_finite() && most >= 0.0).then(|| Ivl::new(0.0, Ivl::from(most).sqrt().hi))
+        };
+        let (ea, eb) = (off(oa, va)?, off(ob, vb)?);
+        let (ra, rb) = (Ivl::from(ra), Ivl::from(rb));
+        let radii = (ra - rb) * (ra + rb);
+        let (twice, thrice) = (Ivl::from(2.0), Ivl::from(3.0));
+        let most = twice * ra * ea
+            + twice * rb * eb
+            + thrice * ea.square()
+            + thrice * eb.square()
+            + Ivl::from(radii.mag());
+        if !(most.hi.is_finite() && most.hi >= 0.0) {
+            return None;
+        }
+        let half = round_up(Ivl::from(most.hi).sqrt().hi);
+        if !half.is_finite() {
+            return None;
+        }
+        let (na, nb) = (va.scale(ka.sqrt()), vb.scale(kb.sqrt()));
+        let height = Di {
+            v: Ivl::new(-half, half),
+            d: Ivl::from(0.0),
+        };
+        let within = Ivl::from(tolerance).square();
+        let plane = |normal: Dv| {
+            // no thicker than the tolerance: `s² ≤ tolerance² |n|²` (`s` is `half`), certified
+            let thin = Ivl::from(half).square().hi <= (within * normal.dot(normal).v).lo;
+            thin.then_some(Self {
+                origin: centre,
+                normal,
+                height,
+                on: *a,
+                crossing: false,
+                skew: None,
+            })
+        };
+        Some(vec![plane(na.sub(nb))?, plane(na.add(nb))?])
+    }
+
     /// Whether the two quadrics are proved to cross at an angle wherever they meet on this
     /// plane, whatever the enclosures of one edge piece decide: a sphere and a cylinder on
     /// two circles apart, where the sphere's normal leans `√(r_s² − r_c²) / r_s` along the
@@ -587,6 +710,23 @@ pub(super) fn near_one_line(oa: Vec3, a: Vec3, ob: Vec3, b: Vec3, radius: f64) -
     [b, -b]
         .into_iter()
         .find(|&c| near && length(less(a, c)) <= NEAR)
+}
+
+/// The middle of the points of the lines `(oa, a)` and `(ob, b)` nearest each other, in
+/// floating point (a place to measure from, not a proved point: [`Radical::crossing_cylinders`]).
+/// `None` for parallel lines, a direction of no length or a number not finite.
+fn between_lines(oa: Vec3, a: Vec3, ob: Vec3, b: Vec3) -> Option<Vec3> {
+    let gap = oa - ob;
+    let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
+    let (ga, gb) = (a.dot(gap), b.dot(gap));
+    let det = aa * bb - ab * ab;
+    if !(det > 0.0 && det.is_finite()) {
+        return None;
+    }
+    // the parameters of the nearest points: `a·(gap + a ta − b tb) = 0`, and `b·` the same
+    let (ta, tb) = ((ab * gb - bb * ga) / det, (aa * gb - ab * ga) / det);
+    let middle = ((oa + a * ta) + (ob + b * tb)) * 0.5;
+    (middle.x.is_finite() && middle.y.is_finite() && middle.z.is_finite()).then_some(middle)
 }
 
 /// Whether `n = w − a (a·w)`, `w = ob − oa`, is zero exactly: computed in error-free
