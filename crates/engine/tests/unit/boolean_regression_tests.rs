@@ -9017,13 +9017,14 @@ fn ball_parts_whose_growth_reaches_a_pole_still_join() {
 /// The joins of #38360: balls of one size and centre, turned against each other, each with a
 /// wedge cut out through the poles, the wedges with nothing in common, so together they are the
 /// whole ball, 4/3 pi r^3. The joined body passed every check and held almost nothing (1e-8 mm3).
-/// A join can't hold less than its largest piece, so it is the whole ball, or it is refused.
+/// A join can't hold less than its largest piece, so it is the whole ball, or it is refused. The
+/// two of two pieces build since #38250; the one of three may still be refused.
 #[test]
 fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
-    for (case, script, r) in [
-        ("two pieces", include_str!("../../../../examples/regressions/ball_pieces_join_1.json"), 120.0_f64),
-        ("two pieces turned otherwise", include_str!("../../../../examples/regressions/ball_pieces_join_2.json"), 120.0),
-        ("three pieces", include_str!("../../../../examples/regressions/ball_pieces_join_3.json"), 6.0),
+    for (case, script, r, builds) in [
+        ("two pieces", include_str!("../../../../examples/regressions/ball_pieces_join_1.json"), 120.0_f64, true),
+        ("two pieces turned otherwise", include_str!("../../../../examples/regressions/ball_pieces_join_2.json"), 120.0, true),
+        ("three pieces", include_str!("../../../../examples/regressions/ball_pieces_join_3.json"), 6.0, false),
     ] {
         let script: Value = serde_json::from_str(script).unwrap();
         let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
@@ -9032,6 +9033,7 @@ fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
             s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{case}: {e}"));
         }
         if let Err(e) = s.execute(join["command"].as_str().unwrap(), &join["params"]) {
+            assert!(!builds, "{case}: refused: {e}");
             println!("{case}: refused: {e}");
             continue;
         }
@@ -9206,6 +9208,50 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
 
+/// #37500: the walls of the test above, with the check after each step and with the check at the
+/// feature's end. 1063.1332 mm³ is the integral of the region under both walls, and 7643.8668 mm³
+/// is the rest of the part's 8707 mm³.
+#[test]
+fn two_imported_walls_crossing_at_their_knots_are_cut_with_the_check_after_each_step_too() {
+    let dir = std::env::temp_dir().join(format!("sc-walls-crossing-each-step-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (part, tool) = (dir.join("part.step"), dir.join("tool.step"));
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_part.step");
+    std::fs::write(&part, text).unwrap();
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_tool.step");
+    std::fs::write(&tool, text).unwrap();
+    let volume = |mode: solidcraft_kernel::Validation, operation: &str| {
+        let mut s = crate::session();
+        s.set_validation(mode);
+        s.execute("doc.open", &json!({"path": part.to_string_lossy()})).unwrap();
+        s.execute("file.insert_step", &json!({"path": tool.to_string_lossy()})).unwrap();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let [target, tool] = &names[..] else { panic!("{names:?}") };
+        s.execute(
+            "solid.move",
+            &json!({
+                "bodies": [tool],
+                "axis": [0.9927123834179058, 0.05192531932538789, 0.10874688511262008],
+                "angle": "148.05858093884638 deg",
+                "origin": [20.25, 20.25, 5.0],
+                "translate": [-5.512120440225117e-07, 1.332567921166006e-06, 2.7117897395651046e-06],
+            }),
+        )
+        .unwrap();
+        s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": operation})).unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume
+    };
+    for mode in [solidcraft_kernel::Validation::EachFeature, solidcraft_kernel::Validation::EachStep] {
+        let (left, off) = (volume(mode, "cut"), volume(mode, "intersect"));
+        assert!((left - 7643.8668).abs() < 1e-3, "{mode:?}: {left} left");
+        assert!((off - 1063.1332).abs() < 1e-3, "{mode:?}: {off} cut off");
+        assert!((left + off - 8707.0).abs() < 1e-3, "{mode:?}: {left} + {off}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #37969: two parallel cylinders of radius 450 and height 1390 that overlap by 1e-6 mm. Joined, one
 /// of them was lost without a word, as its only two vertices, its seam's, lie where the two touch. The
 /// common part is under 1e-6 * 0.06 * 1390 mm³, so the join holds twice pi * 450² * 1390 mm³, or it
@@ -9375,4 +9421,50 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.len() == expected.len(), "{what}: {got:?} for {expected:?}");
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
+}
+
+/// A Draft that 0.72.0 builds and that #39690 refused until #40736 took it out. Two L-shaped floors,
+/// the upper one over all but the quarter x, y > 0 and the lower one over all but the quarter
+/// x, y < 0, have a stepped channel along y between them. The channel's floor z = 0 over x < 0,
+/// y > 0 ends at (0, 0, 0) in a corner of two inside and two outside edges. Drafted 2 degrees about
+/// x = 0 it rises by `-x tan(2)`, which adds the integral of -x over its 6.4 x 10.
+#[test]
+fn a_channels_floor_beside_a_stepped_corner_is_drafted() {
+    let mut s = crate::session();
+    let mut run = |name: &str, params: Value| {
+        s.execute(name, &params).unwrap_or_else(|e| panic!("{name} {params}: {e}"));
+    };
+    let upright = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    for (name, plane, points, extrude) in [
+        (
+            "Upper",
+            json!("XY"),
+            json!([[0, 0], [10, 0], [10, -10], [-10, -10], [-10, 10], [0, 10]]),
+            json!({"sketch": "Upper", "distance": 10, "operation": "new", "body_name": "B"}),
+        ),
+        (
+            "Lower",
+            json!("XY"),
+            json!([[0, 0], [-10, 0], [-10, 10], [10, 10], [10, -10], [0, -10]]),
+            json!({"sketch": "Lower", "distance": -10, "operation": "join", "targets": ["B"]}),
+        ),
+        (
+            "Channel",
+            upright,
+            json!([[0, -2.6], [7.4, -2.6], [7.4, 2.6], [-6.4, 2.6], [-6.4, 0], [0, 0]]),
+            json!({"sketch": "Channel", "distance": 40, "direction": "symmetric", "operation": "cut", "targets": ["B"]}),
+        ),
+    ] {
+        run("sketch.create", json!({"plane": plane, "name": name}));
+        run("sketch.line", json!({"points": points, "closed": true}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", extrude);
+    }
+    run("solid.draft", json!({"angle": "2 deg", "faces": [[-3, 5, 0]], "neutral": {"normal": [1, 0, 0], "origin": [0, 5, -1]}}));
+    // the channel's section over x < 0 is 6.4 x 2.6, over x > 0 7.4 x 5.2; on y > 0 its 7.4 x 2.6
+    // above z = 0 is empty already
+    let channel = 10.0 * 2.6 * (6.4 + 7.4) + 10.0 * 2.6 * (6.4 + 2.0 * 7.4);
+    let want = 6000.0 - channel + 2.0_f64.to_radians().det_tan() * 10.0 * 6.4 * 6.4 / 2.0;
+    let got = volume(&s, "B");
+    assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
 }

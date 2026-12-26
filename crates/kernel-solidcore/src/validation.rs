@@ -512,7 +512,7 @@ fn test_names(text: &str) -> Option<Vec<&str>> {
 /// The tests of how a curve is stored, not of what the solid is: a part from another system can carry
 /// them as it is (repeated control points, polar angles that do not run one way) and no step on it makes or fixes them.
 /// Whole test names: other tests of the same classes (a cusp, a kink) say something about the shape.
-const STORAGE_TESTS: &[&str] = &["SmBSplineCurve::Test #15 Bad Repeated CPts", "SmPolarConversion::Test #3 Angles"];
+const STORAGE_TESTS: &[&str] = &[REPEATED_CPTS_TEST, "SmPolarConversion::Test #3 Angles"];
 
 /// Imported STEP/IGES solids frequently carry a tight fillet/trim spline that trips SMLib's
 /// curvature-cusp warning (`Test #13` / `Test #14 Bad CurveCusp`) on untouched faces far from
@@ -536,6 +536,47 @@ fn matches_named_test(name: &str, list: &[&str]) -> bool {
 /// seam) is one a modelling operation on the body is refused for.
 pub(crate) fn fails_beyond_warnings(failure: &CheckFailure) -> bool {
     failure.tests.iter().any(|t| !matches_named_test(&t.name, WARNING_TESTS) && !matches_named_test(&t.name, STORAGE_TESTS))
+}
+
+/// SMLib's test of a curve or trim with a span whose control points coincide.
+const REPEATED_CPTS_TEST: &str = "SmBSplineCurve::Test #15 Bad Repeated CPts";
+
+/// An operand of a step as [`operand_check`] takes it.
+pub(crate) enum Judged<'a> {
+    /// Open in SMLib. A check edits the body it is given, and this one may be shared with later
+    /// operations, so a copy is checked.
+    Open(&'a solidcraft_smlib::Brep),
+    /// Its record, imported for the check.
+    Record(&'a Record),
+}
+
+/// The check of one operand of a step refused with `detail`, as [`inherited`] and the other
+/// waivers read it.
+///
+/// (#37500) The check used to measure a UV trim's span by the surface's derivatives at the
+/// middle of the whole trim, and now also asks that the span is one point on the surface. The
+/// old reading is still counted for an operand: a result can keep a really short piece that only
+/// an operand's trim, failing by that reading, excused (two walls whose breaks cross, cut).
+/// Without it such a step is refused. So the operand is reported as failing the test too, with
+/// the result's own line.
+pub(crate) fn operand_check(operand: Judged<'_>, detail: &str) -> solidcraft_smlib::Result<solidcraft_smlib::CheckReport> {
+    let brep = match operand {
+        Judged::Open(brep) => brep.try_clone()?,
+        Judged::Record(record) => solidcraft_smlib::Brep::from_record(record, true)?,
+    };
+    let line = detail.lines().find(|l| l.contains(REPEATED_CPTS_TEST));
+    // (a reading that cannot be made excuses nothing)
+    let line = line.filter(|_| matches!(brep.has_trim_pole_at_middle(), Ok(true)));
+    let mut report = brep.check_owned(CheckLevel::All)?;
+    if let Some(line) = line.filter(|_| !report.text.contains(REPEATED_CPTS_TEST)) {
+        if !report.text.is_empty() && !report.text.ends_with('\n') {
+            report.text.push('\n');
+        }
+        report.text.push_str(line.trim());
+        report.text.push('\n');
+        report.failures += 1;
+    }
+    Ok(report)
 }
 
 /// Whether `detail`, the check of a step's result, fails only [`STORAGE_TESTS`] an operand's check
@@ -877,7 +918,7 @@ pub(crate) fn carried_curve_faults_of_stitch(
     detail: &str,
 ) -> std::result::Result<bool, solidcraft_smlib::Error> {
     let checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> =
-        operands.iter().map(|r| solidcraft_smlib::Brep::from_record(r, true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
+        operands.iter().map(|r| operand_check(Judged::Record(r), detail)).collect();
     if !carried_curve_faults(detail, &checks) {
         return Ok(false);
     }
@@ -974,8 +1015,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
-            let checks: Vec<_> =
-                operands.iter().map(|o| solidcraft_smlib::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
+            let checks: Vec<_> = operands.iter().map(|o| operand_check(Judged::Record(o.record()), &detail)).collect();
             // The operands as bodies, made only for a result that fails no more than warnings.
             let bodies = || operands.iter().filter_map(|o| Body::from_record((**o.record()).clone()).ok()).collect::<Vec<_>>();
             let accepted = inherited(&detail, &checks)

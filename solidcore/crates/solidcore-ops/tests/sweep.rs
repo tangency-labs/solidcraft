@@ -8285,6 +8285,146 @@ fn loft_strip_without_area_finds_curves_on_one_line() {
     assert_eq!(loft_strip_without_area(&[arc(), arc()], 1, 1e-6), None);
 }
 
+/// A loft sheet between two opposite-running coplanar lines forms a self-crossing
+/// bowtie ruled surface (`S(u, v) = (1 - u) * L0(v) + u * L1(v)` with `S_u × S_v = 0`
+/// along `u = 0.5`) and must be refused rather than returning an invalid zero-area face (#33629).
+#[test]
+fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
+    let assert_fold_refused = |label: &str, sections: &[Vec<Curve>], degree: u32| {
+        let err = loft_sheet(sections, degree)
+            .expect_err(&format!("{label}: folded loft_sheet must be refused"));
+        assert!(
+            matches!(
+                err,
+                Error::Refused {
+                    operation: "loft",
+                    reason: "the loft's walls fold",
+                }
+            ),
+            "{label}: expected loft fold refusal, got {err:?}"
+        );
+    };
+
+    let a = vec![line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])];
+    let b_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert_fold_refused("opposite coplanar lines", &[a.clone(), b_opposite], 1);
+
+    // Parallel opposite lines shifted out of plane still pinch along u = 0.5.
+    let b_shifted_opposite = vec![line([10.0, 1.0, 5.0], [0.0, 1.0, 5.0])];
+    assert_fold_refused(
+        "opposite parallel lines shifted in Y",
+        &[a.clone(), b_shifted_opposite],
+        1,
+    );
+
+    // Angled coplanar crossing lines fold along 80u + 20v = 50 inside (0,1)^2.
+    let b_angled_crossing = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 3.0])];
+    assert_fold_refused(
+        "angled coplanar crossing lines",
+        &[a.clone(), b_angled_crossing],
+        1,
+    );
+
+    // Asymmetric opposite lines where both profiles exceed body tolerance (~1e-5) while
+    // the pinch lies very near the u = 0 boundary (u = 1e-3 / (1e-3 + 1e3) ~= 1e-6).
+    let a_short = vec![line([0.0, 0.0, 0.0], [1e-3, 0.0, 0.0])];
+    let b_wide_opposite = vec![line([1000.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert_fold_refused(
+        "asymmetric opposite lines folding near u=0",
+        &[a_short, b_wide_opposite],
+        1,
+    );
+
+    // 3-section degree-2 loft folding across opposite middle section.
+    let c_same = vec![line([0.0, 0.0, 10.0], [10.0, 0.0, 10.0])];
+    let b_mid_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert_fold_refused(
+        "degree-2 loft folding through opposite middle section",
+        &[a.clone(), b_mid_opposite, c_same],
+        2,
+    );
+
+    // Non-planar ruled loft between opposite-running parabolas folds along v = 0.5.
+    let para_a = vec![Curve::Nurbs {
+        degree: 2,
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [5.0, 2.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+        ],
+    }];
+    let para_b_opp = vec![Curve::Nurbs {
+        degree: 2,
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [10.0, 0.0, 5.0, 1.0],
+            [5.0, 2.0, 5.0, 1.0],
+            [0.0, 0.0, 5.0, 1.0],
+        ],
+    }];
+    assert_fold_refused(
+        "non-planar opposite parabolas folding at midpoint",
+        &[para_a, para_b_opp],
+        1,
+    );
+
+    // Positive control 1: parallel same-direction lines build a valid 10 x 5 = 50 rectangle.
+    let b_same = vec![line([0.0, 0.0, 5.0], [10.0, 0.0, 5.0])];
+    let (rect, _) = loft_sheet(&[a.clone(), b_same], 1).expect("parallel lines should loft");
+    let chk = rect.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "parallel sheet invalid:\n{}", chk.text);
+    let area = rect.area(1e-9).unwrap();
+    assert!((area - 50.0).abs() < 1e-6, "expected area 50.0, got {area}");
+
+    // Positive control 2: 90-degree skew lines build a valid regular hyperbolic paraboloid saddle.
+    let b_skew = vec![line([0.0, 0.0, 5.0], [0.0, 10.0, 5.0])];
+    let (saddle, _) = loft_sheet(&[a.clone(), b_skew], 1).expect("90-deg skew lines should loft");
+    let chk = saddle.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "skew saddle invalid:\n{}", chk.text);
+
+    // Positive control 3: two lines sharing a start corner build a valid right triangle (area 50).
+    let b_tri = vec![line([0.0, 0.0, 0.0], [0.0, 10.0, 0.0])];
+    let (tri, _) = loft_sheet(&[a, b_tri], 1).expect("shared-corner triangle should loft");
+    let chk = tri.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "triangle sheet invalid:\n{}", chk.text);
+    let tri_area = tri.area(1e-9).unwrap();
+    assert!(
+        (tri_area - 50.0).abs() < 1e-6,
+        "expected triangle area 50.0, got {tri_area}"
+    );
+
+    // Positive control 4: closed Ends::Joined rectangular ring whose top/bottom planar
+    // annulus faces use a legitimate seam bridge edge twice in opposite directions.
+    let ring = vec![
+        line([26.0, 0.0, -4.0], [34.0, 0.0, -4.0]),
+        line([34.0, 0.0, -4.0], [34.0, 0.0, 4.0]),
+        line([34.0, 0.0, 4.0], [26.0, 0.0, 4.0]),
+        line([26.0, 0.0, 4.0], [26.0, 0.0, -4.0]),
+    ];
+    let m = 97_usize;
+    let stations: Vec<Affine> = (0..m)
+        .map(|i| {
+            let a = TAU * (i as f64) / ((m - 1) as f64);
+            let (s, c) = a.sin_cos();
+            Affine {
+                m: [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]],
+                t: [0.0, 0.0, 0.0],
+            }
+        })
+        .collect();
+    let ring_body = sweep_stations(&ring, &stations, Ends::Joined)
+        .expect("closed Ends::Joined planar annulus ring should build");
+    let chk = ring_body.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "joined ring invalid:\n{}", chk.text);
+    let ring_vol = ring_body.volume(1e-9).unwrap();
+    let want_vol = 64.0 * TAU * 30.0;
+    assert!(
+        ((ring_vol - want_vol) / want_vol).abs() < 1e-5,
+        "expected joined ring volume {want_vol}, got {ring_vol}"
+    );
+}
+
 /// brep-bench's bars screwed through a rod, built as its runner builds them: a rod of radius 5
 /// from z = 0 to 20 less the screw sweeps (6 a turn about z) of the bar's section by y = 0 and of
 /// its faces z = ±1, and the bar where it stops, the bar 4 ≤ x ≤ 12, −1 ≤ z ≤ 1 and `y0` ≤ y ≤ `y1`. The faces' walls of the
@@ -8606,4 +8746,71 @@ fn a_narrow_bump_in_a_straight_spline_side_is_extruded() {
         let got = b.volume(1e-10).unwrap();
         assert!((got - want).abs() < 1e-7, "{h}: {got}, not {want}");
     }
+}
+
+/// #38068: a box lofted between two 8 by 8 squares 5 apart, one side of each a cubic along its
+/// straight line that runs evenly to 3/4 of its parameter and then up to `0.2 * 4 / 9` ahead
+/// (control points at 8 times the means of three neighbouring knots, the fifth moved on by 0.2,
+/// whose basis function reaches 4/9). Its trims on the flat ends were even all along, 0.089 mm
+/// off it, and a fine mesh was refused. The volume is `8 * 8 * 5`, whatever the pace.
+#[test]
+fn a_loft_s_flat_ends_are_trimmed_at_their_edges_parameters() {
+    use solidcore_ops::pcurve::{eval, surface_points, EdgePointEval};
+    use solidcore_record::brep::Loop;
+    rig_fixes();
+    let section = |z: f64| {
+        let xs = [0.0, 2.0, 4.0, 20.0 / 3.0, 22.0 / 3.0 + 0.2, 8.0];
+        vec![
+            Curve::Nurbs {
+                degree: 3,
+                points: xs.map(|x| [x, 0.0, z, 1.0]).to_vec(),
+                knots: vec![0.0, 0.0, 0.0, 0.0, 0.75, 0.75, 1.0, 1.0, 1.0, 1.0],
+            },
+            line([8.0, 0.0, z], [8.0, 8.0, z]),
+            line([8.0, 8.0, z], [0.0, 8.0, z]),
+            line([0.0, 8.0, z], [0.0, 0.0, z]),
+        ]
+    };
+    let b = loft(&[section(0.0), section(5.0)], 1, true).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let volume = b.volume(1e-10).unwrap();
+    assert!((volume - 320.0).abs() < 1e-7, "{volume}");
+    let (record, _) = b.to_record().unwrap();
+    let apart = |a: [f64; 3], b: [f64; 3]| {
+        (0..3)
+            .map(|i| (a[i] - b[i]) * (a[i] - b[i]))
+            .sum::<f64>()
+            .sqrt()
+    };
+    // how far the edges run from an even pace: the loft must have kept it for this to test it
+    let mut uneven = 0.0_f64;
+    for (f, face) in record.faces.iter().enumerate() {
+        for ring in &face.loops {
+            let Loop::Edges { edges } = ring else {
+                panic!("face {f}: a vertex loop");
+            };
+            for u in edges {
+                let edge = &record.edges[u.edge as usize];
+                let curve = EdgePointEval::new(edge.parameters()).unwrap();
+                let [t0, t1] = edge.interval;
+                let (a, z) = (curve.point(t0).unwrap(), curve.point(t1).unwrap());
+                for i in 0..=96 {
+                    let along = f64::from(i) / 96.0;
+                    let t = (t0 + (t1 - t0) * along).min(t1);
+                    let on_edge = curve.point(t).unwrap();
+                    let uv = eval(&u.pcurve, t).unwrap();
+                    let lifted = surface_points(face.parameters(), &[uv]).unwrap()[0];
+                    let gap = apart(lifted, on_edge);
+                    assert!(
+                        gap <= record.tolerance,
+                        "face {f}, edge {}, t = {t}: {gap} mm",
+                        u.edge
+                    );
+                    let even = [0, 1, 2].map(|i| a[i] + (z[i] - a[i]) * along);
+                    uneven = uneven.max(apart(on_edge, even));
+                }
+            }
+        }
+    }
+    assert!((uneven - 0.2 * 4.0 / 9.0).abs() < 1e-4, "{uneven}");
 }
