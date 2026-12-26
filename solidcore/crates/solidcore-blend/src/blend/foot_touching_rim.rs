@@ -30,9 +30,10 @@
 //!
 //! **What is planned.** A vertex where exactly four edge ends meet, all of picked edges: two
 //! convex that run on into each other, and two concave that each leave along one of the convex
-//! ones, on a face both bound; a wall's seam ending there is no edge of the touch. The first turn takes the convex edges of every run of picked
-//! edges (joined at their vertices) that holds such a vertex; every other picked edge goes
-//! second. Anything else is not planned and is blended as before.
+//! ones, on a face both bound; a wall's seam ending there is no edge of the touch. The first
+//! turn takes the convex edges of every run of picked edges (joined at their vertices) that
+//! holds such a vertex; every other picked edge goes second. Anything else is not planned and
+//! is blended as before.
 //!
 //! Deviations: not a port. No recursion: the runs are joined by passes over the picked edges, at
 //! most one per edge.
