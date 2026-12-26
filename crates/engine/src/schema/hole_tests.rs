@@ -24,6 +24,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<HoleParams>(),
         &[
+            "allowance",
             "body",
             "body_name",
             "body_names",
@@ -139,7 +140,8 @@ fn every_key_drills_and_replies_with_feature_result() {
                "targets": ["Plate"], "body": "Plate", "old_surface_start": false, "mirror_outward": false}),
         json!({"position": ["5 mm", "5", "20"], "direction": [0, 0, -1], "diameter": "3 mm", "depth": "", "measure_from": "entry_face",
                "participants": ["Plate"]}),
-        json!({"position": {"x": 30, "y": 20, "z": 20}, "clearance": "M4", "fit": "close", "head": "ISO 4762", "head_gap": "0.5 mm"}),
+        json!({"position": {"x": 30, "y": 20, "z": 20}, "clearance": "M4", "fit": "close", "head": "ISO 4762", "head_gap": "0.5 mm",
+               "allowance": "0.2 mm"}),
         json!({"position": [50, 10, 20], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": 2, "bridge": 0.2, "depth": 8,
                "body_name": "Plate"}),
         json!({"position": [50, 30, 20], "diameter": 3, "type": "countersink", "cs_diameter": 6, "cs_angle": "", "head_clearance": 1,

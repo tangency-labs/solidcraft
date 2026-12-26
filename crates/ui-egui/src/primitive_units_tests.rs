@@ -646,7 +646,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
+        // The last field is the Allowance, blank until the user gives one (#36051).
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3", ""]),
         ("solid.rib", &["2", ""]),
         ("solid.web", &["2", ""]),
         ("solid.emboss", &["1", "", ""]),

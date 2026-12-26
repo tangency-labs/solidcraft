@@ -1411,6 +1411,9 @@ fn build_to(
         let frozen_info = frozen_info_at_feat.get(feat_index).unwrap_or(&empty_frozen_info);
         let frozen_body_imports: BTreeMap<String, u64> = frozen_info.iter().map(|(body, info)| (body.clone(), info.import_id)).collect();
         let mut f = old.clone();
+        if origin.other_design {
+            super::clipboard_foreign::freeze_bolt(source, &mut f);
+        }
         if let Some((units, values)) = &other_units {
             super::clipboard_foreign::keep_length_units(&mut f.kind, units, values);
         }

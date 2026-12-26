@@ -2178,11 +2178,24 @@ pub enum FeatureKind {
         far: Option<HoleSeat>,
         /// The bolt a clearance hole was made for (#17948): the size, fit and screw head
         /// `solid.hole` sized it from, so Edit Hole reopens it as a clearance hole and a new size
-        /// sizes it again. A record only: the hole is drilled from its `diameter` and `hole`, and
-        /// a rebuild never changes them from this. None: a hole made from its numbers (every
-        /// hole of an older design).
+        /// sizes it again. A bolt written out (`M3`) is a record only: the hole is drilled from
+        /// its `diameter` and `hole`, and a rebuild never changes them from this. Sizes the table
+        /// or the head gave follow while their fields stand as they were given (#36051,
+        /// [`HoleClearance`]): the hole the size a bolt given as a text parameter comes to now,
+        /// and a recess the head sized grows by the allowance. None: a hole made from its numbers
+        /// (every hole of an older design).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clearance: Option<HoleClearance>,
+        /// A print allowance on the hole's diameter (#36051), a length expression, negative to drill
+        /// it smaller: the hole is drilled at the size it has without it (its `diameter`, the ISO
+        /// 273 size of a bolt given as a text parameter, or its thread's drill) plus the allowance,
+        /// so one parameter can set every hole's allowance for a printer while each keeps its
+        /// standard (its `clearance` record, its `thread`). A counterbore or countersink the screw
+        /// head sized grows by it too ([`HoleClearance::head_diameter`]). Not with a modelled
+        /// thread, which sets its own wall. None: none, as on every hole of an older design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Allowance")]
+        allowance: Option<Expr>,
     },
     /// A thread on a cylindrical face. Cosmetic by default (no geometry change; drawn and
     /// exported as an annotation); `modeled` cuts the groove between its teeth into the face,
@@ -6192,13 +6205,28 @@ pub enum HoleSeat {
 /// size (`M4`, whatever way `solid.hole` was given it), the ISO 273 fit (`close`, `normal` or
 /// `loose`) and the standard of the screw head its counterbore or countersink was sized to
 /// (`ISO 4762`), if any. A tapped hole has none. The diameter and the recess the hole has are
-/// its own fields; these say only what they were made from.
+/// its own fields; these say what they were made from. A size from the table or the head follows
+/// the bolt and the allowance while its field stands as it was given (#36051): a size given is
+/// the hole's own, and a field given back the text it had follows again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct HoleClearance {
     pub size: String,
     pub fit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The `diameter` the table gave for a `size` given as a text parameter or words expression
+    /// (`screw`): while the hole's `diameter` is this text, it is drilled at ISO 273's hole for the
+    /// size the parameter comes to now. None: the size is written out, or the diameter was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_diameter: Option<String>,
+    /// The counterbore's or countersink's diameter `head` gave: while the near recess's diameter is
+    /// this text, it grows by the hole's allowance as the hole does. None: no head, or the recess's
+    /// diameter was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_diameter: Option<String>,
+    /// The same for the far seat, the head's recess again (`far: "same"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_head_diameter: Option<String>,
 }
 
 /// The press-in hardware a sheet metal hole is for (#17752), kept so that a drawing's hole

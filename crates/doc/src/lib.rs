@@ -77,6 +77,7 @@ pub mod gpu_plan;
 pub mod gusset;
 pub mod hardware_catalog;
 mod history_names;
+pub mod hole_clearance;
 pub mod hole_reference;
 pub mod ids;
 pub mod import_defects;
@@ -380,6 +381,7 @@ pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
+pub use eval::{HOLE_ALLOWANCE_MODELLED, HoleDrilled, hole_bolt_follows, hole_recess_text};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};

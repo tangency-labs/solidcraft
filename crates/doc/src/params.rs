@@ -39,11 +39,32 @@ fn is_literal_thread_size(source: &str) -> bool {
     crate::read_thread(source).is_ok()
 }
 
+/// References in a clearance hole's bolt size (#36051): none in a size written out
+/// ([`crate::hole_clearance::is_written_size`]), as the hole reads it.
+pub(crate) fn bolt_size_references(source: &str) -> Vec<String> {
+    if crate::hole_clearance::is_written_size(source) { Vec::new() } else { crate::text_params::references(source) }
+}
+
 impl FeatureKind {
+    /// The texts a clearance hole's record keeps of its own length fields (#36051,
+    /// [`crate::HoleClearance`]): the table's diameter and the head's recess diameters. Whatever
+    /// rewrites those fields' texts (a parameter renamed, a paste, a unit written in) rewrites
+    /// these the same way, so a size still stands as it was given.
+    pub fn hole_record_texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let bolt = match self {
+            Self::Hole { clearance: Some(bolt), .. } => Some(bolt),
+            _ => None,
+        };
+        bolt.into_iter().flat_map(|b| [&mut b.table_diameter, &mut b.head_diameter, &mut b.far_head_diameter]).flatten()
+    }
+
+    /// The size a feature's words give: a Thread's or tapped hole's designation, or a clearance
+    /// hole's bolt size (#36051), which reads text parameters as a thread's size does.
     fn thread_size(&self) -> Option<&str> {
         match self {
             Self::Thread { designation, .. } => designation.as_deref(),
-            Self::Hole { thread, .. } => thread.as_deref(),
+            Self::Hole { thread: Some(thread), .. } => Some(thread),
+            Self::Hole { clearance, .. } => clearance.as_ref().map(|bolt| bolt.size.as_str()),
             _ => None,
         }
     }
@@ -51,9 +72,34 @@ impl FeatureKind {
     fn thread_size_mut(&mut self) -> Option<&mut String> {
         match self {
             Self::Thread { designation, .. } => designation.as_mut(),
-            Self::Hole { thread, .. } => thread.as_mut(),
+            Self::Hole { thread: Some(thread), .. } => Some(thread),
+            Self::Hole { clearance, .. } => clearance.as_mut().map(|bolt| &mut bolt.size),
             _ => None,
         }
+    }
+
+    /// What [`FeatureKind::thread_size`] is called where a parameter's users are listed.
+    fn size_label(&self) -> &'static str {
+        if self.size_is_bolt() { "Bolt size" } else { "Thread size" }
+    }
+
+    /// Whether [`FeatureKind::thread_size`] is a clearance hole's bolt, which is read by its own
+    /// rule ([`bolt_size_references`]), not a thread's.
+    fn size_is_bolt(&self) -> bool {
+        matches!(self, Self::Hole { thread: None, clearance: Some(_), .. })
+    }
+
+    /// The parameters [`FeatureKind::thread_size`] reads, each by its own rule: a thread's
+    /// designation as the thread service reads it, a bolt as the clearance hole reads it.
+    pub(crate) fn size_references(&self) -> Vec<String> {
+        let Some(source) = self.thread_size() else { return Vec::new() };
+        if self.size_is_bolt() { bolt_size_references(source) } else { thread_size_references(source) }
+    }
+
+    /// Whether `size` is a literal size where [`FeatureKind::thread_size`] stands, by the rule of
+    /// [`FeatureKind::size_references`].
+    fn size_is_literal(&self, size: &str) -> bool {
+        if self.size_is_bolt() { crate::hole_clearance::is_written_size(size) } else { is_literal_thread_size(size) }
     }
 
     /// The feature's numeric inputs: (label, expression, kind), in a fixed order.
@@ -946,7 +992,7 @@ impl Document {
                 if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                     names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
                 }
-                names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
+                names.extend(f.kind.size_references());
                 for n in names {
                     text_readers.entry(n).or_default().push(format!("Feature:{}", f.name));
                 }
@@ -2454,8 +2500,8 @@ impl Document {
                     }
                 }
             }
-            if f.kind.thread_size().is_some_and(|e| thread_size_references(e).iter().any(|r| r == name)) {
-                out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: "Thread size".into() });
+            if f.kind.size_references().iter().any(|r| r == name) {
+                out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: f.kind.size_label().into() });
             }
             // A placement expression is a point that places the feature (a length), or a
             // primitive's axis (unitless, #18822).
@@ -2744,10 +2790,10 @@ impl Document {
         // Check before mutating any parameter, expression or feature.
         for f in &self.features {
             if let Some(source) = f.kind.thread_size()
-                && thread_size_references(source).iter().any(|r| r == old)
+                && f.kind.size_references().iter().any(|r| r == old)
             {
                 let rewritten = crate::text_params::rename_reference(source, old, new);
-                if is_literal_thread_size(&rewritten) {
+                if f.kind.size_is_literal(&rewritten) {
                     return Err(DocError::Invalid(format!(
                         "renaming `{old}` to `{new}` would make {}'s size the literal {rewritten}; pick another name",
                         f.name
@@ -2825,13 +2871,22 @@ impl Document {
                     n += 1;
                 }
             }
-            if let Some(e) = f.kind.thread_size_mut()
-                && thread_size_references(e).iter().any(|r| lookup(r).is_some())
-            {
+            let reads = f.kind.size_references().iter().any(|r| lookup(r).is_some());
+            if reads && let Some(e) = f.kind.thread_size_mut() {
                 let r = crate::text_params::rename_references(e, lookup);
                 check_rewritten_len(old, new, e, &r, &format!("feature `{}` thread size", f.name))?;
                 *e = r;
                 n += 1;
+            }
+            // A clearance hole's record of the texts its fields were given (#36051) follows the
+            // rename with them, so they still match.
+            for e in f.kind.hole_record_texts_mut() {
+                let r = numeric(e);
+                check_rewritten_len(old, new, e, &r, &format!("feature `{}` expression", f.name))?;
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
             }
             // A Coil's sizing record (#31021) keeps the height as typed; its parameter follows
             // the rename, as the coil's own inputs do.
@@ -3091,7 +3146,7 @@ impl Document {
         // Placement coordinates get no parameter name, so no named input reads them for the
         // feature: a parameter only a hole's position read looked unused.
         names.extend(f.kind.placement_exprs().into_iter().flat_map(expr::references));
-        names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
+        names.extend(f.kind.size_references());
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
             names.extend(sketch.patterns.iter().flat_map(|p| p.kind.row_expressions()).flat_map(|e| expr::references(e)));
@@ -3132,6 +3187,13 @@ impl Document {
                 readers.entry(r).or_default().push(&d.name);
             }
         }
+        // A text parameter built from others (`'M' + number(n / (1 mm), 0)`) reads them too, and
+        // a thread or bolt size names it.
+        for t in self.text_params.iter().filter(|t| t.built) {
+            for r in crate::text_params::references(&t.text) {
+                readers.entry(r).or_default().push(&t.name);
+            }
+        }
         let propagate = |affected: &mut BTreeSet<String>, mut pending: Vec<String>| {
             while let Some(changed) = pending.pop() {
                 for reader in readers.get(&changed).into_iter().flatten() {
@@ -3152,7 +3214,7 @@ impl Document {
             let mut hit = f.param_names.iter().any(|n| affected.contains(n));
             hit |= sheet || plastic;
             hit |= f.kind.expressions().iter().any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
-            hit |= f.kind.thread_size().is_some_and(|e| thread_size_references(e).iter().any(|r| affected.contains(r)));
+            hit |= f.kind.size_references().iter().any(|r| affected.contains(r));
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 hit |= sketch.dimension_params().into_iter().any(|p| affected.contains(p));
                 hit |= sketch.patterns.iter().flat_map(|p| p.expressions.values()).any(|e| expr::references(e).iter().any(|r| affected.contains(r)));

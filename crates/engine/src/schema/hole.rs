@@ -64,7 +64,8 @@ pub struct HoleParams {
     #[schemars(schema_with = "blank_or_length_schema")]
     pub diameter: Option<LengthExpr>,
     /// A clearance hole for a metric bolt size, `M1.6` to `M64` (or with its pitch, `M4x0.7`), its
-    /// diameter from ISO 273 for `fit`. Ignored for the size when `diameter` is given.
+    /// diameter from ISO 273 for `fit`; or a text parameter or words expression that comes to one,
+    /// which the hole follows. Ignored for the size when `diameter` is given.
     #[serde(default)]
     pub clearance: Option<String>,
     /// With `clearance`: close, normal or loose (ISO 273; fine, medium and coarse are older names
@@ -83,6 +84,14 @@ pub struct HoleParams {
     /// An expression with parameters is kept, so the recess follows them. Default: 0.5 mm.
     #[serde(default)]
     pub head_gap: Option<LengthExpr>,
+    /// A print allowance added to the diameter the hole has without it (`diameter`, the
+    /// `clearance` bolt's ISO 273 size or the `thread`'s drill), negative to drill smaller; kept as
+    /// given, so the hole follows its parameters while it keeps its standard. A recess `head` sizes
+    /// grows by it too; one given keeps its size. Not with `modeled`. Blank text is the same as
+    /// left out. Default: none.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub allowance: Option<LengthExpr>,
     /// How deep, measured from the face the hole enters (for a sketch point inside a body, from
     /// the sketch plane), or with `measure_from: "position"` from `position` along the axis.
     /// Default: through all. Blank text is the same as left out.

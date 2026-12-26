@@ -1170,6 +1170,7 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
     "ease_out",
     "references",
     "clearance",
+    "allowance",
 ];
 
 fn hardware(s: &mut Session, p: &Value) -> Result<Value> {

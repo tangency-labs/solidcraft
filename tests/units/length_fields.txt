@@ -1399,6 +1399,7 @@ solid.fillet .setbacks[]<SetbackParam>.vertex Point3
 solid.fillet .start Point3
 solid.finger_joint .clearance LengthExpr
 solid.finger_joint .edge_offset LengthExpr
+solid.hole .allowance LengthExpr
 solid.hole .bridge LengthExpr
 solid.hole .cb_depth LengthExpr
 solid.hole .cb_diameter LengthExpr

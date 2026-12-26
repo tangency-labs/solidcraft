@@ -1095,6 +1095,9 @@ impl crate::FeatureKind {
         for e in self.placement_exprs_mut() {
             *e = clone_expression(e, parameters).into();
         }
+        for e in self.hole_record_texts_mut() {
+            *e = clone_expression(e, parameters);
+        }
         if let Self::Sketch { sketch, .. } = self {
             for e in sketch.text_exprs_mut() {
                 *e = clone_expression(e, parameters);

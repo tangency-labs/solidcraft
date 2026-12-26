@@ -11,7 +11,9 @@
 //!   item that is not a feature, is an error. A point the feature doesn't drill is lost, since a
 //!   callout can't tell a deleted point from one that was never there.
 //! - The numbers (diameter, depth, thread, form) come from the feature record, evaluated with
-//!   the design's parameters as the model evaluates it, so the callout follows edits. Only
+//!   the design's parameters as the model evaluates it, so the callout follows edits. A print
+//!   allowance (#36051) is in the diameters, as the hole is drilled and its bore checked; a thread
+//!   is named by its designation all the same. Only
 //!   through or blind is read from the model as it is now, from the hole's own named faces
 //!   (`F<id>:bore:…`, or `F<id>:point:<point>:bore:…` at a sketch point): a hole with a depth
 //!   is blind while its bore keeps a floor on its axis, and through when the depth reaches past
@@ -532,10 +534,12 @@ fn measure(
         }
         Ok(v)
     };
-    let diameter = length(diameter, "diameter")?;
+    // The sizes it is drilled at, as the bore it is checked against (#36051): with a print
+    // allowance, or a bolt given as a text parameter, they are not the saved ones.
+    let diameter = length(&crate::eval::hole_diameter(doc, vals, f, diameter)?, "diameter")?;
     // A hole measured from its position (#21556) is called out from the face it enters.
     let shift = crate::eval::hole_measure_shifts(doc, vals, before, f, &holes, dir)?.get(index).copied().unwrap_or(0.0);
-    let hole = &crate::eval::hole_kind_shifted(vals, hole, shift)?;
+    let hole = &crate::eval::hole_kind_shifted(vals, &crate::eval::hole_recess(vals, f, hole)?, shift)?;
     let (form, head_clearance) = match hole {
         HoleKind::Simple => (Form::Simple, 0.0),
         HoleKind::Drilled { tip_angle } => (Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? }, 0.0),
