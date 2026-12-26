@@ -218,7 +218,7 @@ fn set_detail(h: &mut crate::scenario::Harness, id: &str, to: f64) {
     let details = crate::viewport_details::description(&h.app, &effect);
     let mut typed = details.settings.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no {id}")).value.clone();
     match &mut typed {
-        DetailValue::Length { value, .. } | DetailValue::Number { value, .. } => *value = to,
+        DetailValue::Length { value, .. } | DetailValue::Number { value, .. } | DetailValue::Angle(value) => *value = to,
         _ => panic!("{id} is no number"),
     }
     let owner = crate::viewport_status::identity(&effect);
@@ -304,6 +304,67 @@ fn a_piece_open_beside_two_bodies_is_two_records() {
     }
     assert_eq!(edited.len(), 2, "{edited:?}");
     assert!(edited.contains(&json!(["Side", "Top"])) && edited.contains(&json!(["Side", "Rib"])), "{edited:?}");
+}
+
+/// What the next change in the Continuity details measures again: two bodies, or one body's edges.
+fn edited_next(h: &crate::scenario::Harness) -> serde_json::Value {
+    let effect = h.app.session.status_items().into_iter().find(|item| item.command == "inspect.continuity").unwrap();
+    let details = crate::viewport_details::description(&h.app, &effect);
+    let samples = &details.settings.iter().find(|s| s.id == "samples").expect("the stations").value;
+    let params = crate::viewport_details::edit_params(&h.app, &effect, "samples", samples).unwrap();
+    if params["between"].is_null() { params["edges"].clone() } else { params["between"].clone() }
+}
+
+/// With two measurements shown, a change in the details stays with the one it was made to
+/// (#40234). Measured again its records come last, and a gap tolerance of 0.5 drops the 0.3 mm that
+/// Side goes on past Top: the details then took the first record there was, of the other two bodies.
+#[test]
+fn a_change_in_the_details_stays_with_its_measurement() {
+    let mut h = crate::scenario::Harness::new();
+    sheet(&mut h, "Side", [0.0, 0.0], [20.0, 0.0], 8.0);
+    sheet(&mut h, "Top", [20.0, 0.0], [32.0, 0.0], 7.7);
+    sheet(&mut h, "Far", [0.0, 30.0], [20.0, 30.0], 8.0);
+    sheet(&mut h, "Next", [20.0, 30.0], [32.0, 30.0], 8.0);
+    h.settle();
+    let (near, far) = (json!(["Side", "Top"]), json!(["Far", "Next"]));
+    let measure = |h: &mut crate::scenario::Harness, order: [&serde_json::Value; 2]| {
+        h.app.run("inspect.continuity", json!({"clear": true})).unwrap();
+        h.app.viewport_status.selected_record = None;
+        for between in order {
+            h.app.run("inspect.continuity", json!({"between": between, "add": true})).unwrap();
+        }
+        assert_eq!((h.app.session.continuity.len(), h.app.session.continuity_open.len()), (2, 1), "{:?}", h.app.status);
+    };
+
+    // The open piece of the second measurement, chosen in the list, is gone.
+    measure(&mut h, [&far, &near]);
+    let effect = h.app.session.status_items().into_iter().find(|item| item.command == "inspect.continuity").unwrap();
+    let piece = crate::viewport_details::description(&h.app, &effect).findings.swap_remove(0);
+    assert!(piece.value.starts_with("Open 0.3"), "{:?}", piece.value);
+    h.app.viewport_status.selected_record = Some(piece.id);
+    assert_eq!(edited_next(&h), near);
+    set_detail(&mut h, "gap", 0.5);
+    assert_eq!((h.app.session.continuity.len(), h.app.session.continuity_open.len()), (2, 0), "{:?}", h.app.status);
+    let after_gap = edited_next(&h);
+
+    // The first record, chosen by nobody, comes last after any change.
+    let settings = [("gap", 0.002), ("angle", 1.0), ("curvature", 0.02), ("samples", 9.0), ("search", 0.4)];
+    let after = settings.map(|(id, to)| {
+        measure(&mut h, [&near, &far]);
+        assert_eq!(edited_next(&h), near);
+        set_detail(&mut h, id, to);
+        (id, edited_next(&h))
+    });
+    assert_eq!((after_gap, after), (near.clone(), settings.map(|(id, _)| (id, near.clone()))));
+
+    // A seam inside one body the same.
+    h.app.run("inspect.continuity", json!({"clear": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "origin": [0, 60, 0], "body_name": "Block"})).unwrap();
+    h.app.run("inspect.continuity", json!({"body": "Block"})).unwrap();
+    h.app.viewport_status.selected_record = None;
+    let seam = edited_next(&h);
+    set_detail(&mut h, "samples", 9.0);
+    assert_eq!(edited_next(&h), seam);
 }
 
 /// The fields and the numbers pinned belong to the design they were made in: another one starts

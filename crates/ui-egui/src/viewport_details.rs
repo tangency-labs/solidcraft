@@ -135,6 +135,18 @@ fn selected<'a>(app: &SolveApp, rows: &'a [Record]) -> Option<&'a Record> {
     app.viewport_status.selected_record.as_ref().and_then(|id| rows.iter().find(|row| row.id() == *id)).or_else(|| rows.first())
 }
 
+/// The record `id`, found by `search`, was measured again: the details stay on it, though it now
+/// comes last in the list. Where it is gone (an open piece within a wider gap tolerance, another
+/// search distance), they go to the first record of the same two bodies, so that the next change is
+/// to the same measurement.
+fn keep_selected(app: &mut SolveApp, id: &str, search: Option<&ContinuitySearch>) {
+    let records = Record::all(app);
+    let same_bodies = |record: &&Record| record.search().zip(search).is_some_and(|(now, before)| now.same_bodies(before));
+    if let Some(record) = records.iter().find(|record| record.id() == id).or_else(|| records.iter().find(same_bodies)) {
+        app.viewport_status.selected_record = Some(record.id());
+    }
+}
+
 pub(crate) fn primary(effect: &StatusItem) -> &'static str {
     match effect.setting {
         StatusSetting::Draft { .. } | StatusSetting::Overhang { .. } => "angle",
@@ -621,19 +633,16 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
             }
         }
         DetailEvent::Change(id, value) => {
-            // A changed search distance finds other pieces: the measurement stays the one edited.
-            let searched = (id == "search").then(|| selected(app, &Record::all(app)).and_then(|record| record.search().cloned())).flatten();
+            let edited = selected(app, &Record::all(app)).map(|record| (record.id(), record.search().cloned()));
             let Some(params) = edit_params(app, &effect, &id, &value) else { return };
             match app.run(&effect.command, params.clone()) {
                 Err(error) => app.set_status(error, true),
                 Ok(reply) => {
                     if effect.command == "inspect.continuity" {
                         crate::sketch_tools::between_edited(app, &params, &reply);
-                    }
-                    if let Some(old) = searched
-                        && let Some(record) = Record::all(app).iter().find(|record| record.search().is_some_and(|search| search.same_bodies(&old)))
-                    {
-                        app.viewport_status.selected_record = Some(record.id());
+                        if let Some((record, search)) = edited {
+                            keep_selected(app, &record, search.as_ref());
+                        }
                     }
                 }
             }
