@@ -41285,15 +41285,23 @@ fn eval_feature_kind(
                             made.surface_faces, made.facet_faces, made.tolerance
                         ));
                     }
-                    if made.also_round > 0 {
-                        let note = format!(
-                            "bands read as cylinders or cones in {} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both",
-                            made.also_round
-                        );
+                    let mut also = |note: String| {
                         *warning = Some(match warning.take() {
                             Some(other) => format!("{other}; {note}"),
                             None => note,
                         });
+                    };
+                    if made.also_round > 0 {
+                        also(format!(
+                            "bands read as cylinders or cones in {} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both",
+                            made.also_round
+                        ));
+                    }
+                    if made.also_bands > 0 {
+                        also(format!(
+                            "{} round face(s) of a ring could also be two bands of cylinders or cones, as the mesh's corners fit both; the middles of the sides of the mesh's facets are up to {:.3} mm from the round face",
+                            made.also_bands, made.also_bands_off
+                        ));
                     }
                     let converted = made.body.with_color(source.body.color());
                     crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
