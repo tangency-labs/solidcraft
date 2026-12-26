@@ -343,8 +343,13 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     let titles: [String; 3] =
         [msg!("forms.prototype.translation"), msg!("forms.prototype.rotation"), msg!("forms.prototype.scale")].map(|s| app.tr(s).to_owned());
     let apply = tr!(app, "forms.prototype.transform").to_owned();
+    let edit_face = combine_preview::edit_face(app);
+    let kept_help = tr!(app, "forms.edit_face.kept_help").to_owned();
     let fields = &mut app.forms_prototype.controls;
-    ui.label(&titles[0]);
+    let title = ui.label(&titles[0]);
+    if edit_face {
+        title.backing_on_hover_text(kept_help);
+    }
     inputs(ui, &labels, &mut fields.translation);
     ui.label(&titles[1]);
     inputs(ui, &labels, &mut fields.rotation);
@@ -355,6 +360,66 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     if response.clicked() {
         transform(app, ui.ctx());
     }
+    kept_moves(app, ui);
+}
+/// The moves of an open Edit Face that keep their expressions, one line each.
+fn kept_moves(app: &SolveApp, ui: &mut egui::Ui) {
+    let Some(form) = app.session.forms_prototype.as_ref().filter(|form| !form.driven.is_empty()) else { return };
+    ui.label(tr!(app, "forms.edit_face.kept_moves"));
+    let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let axes = labels(app);
+    for shift in &form.driven {
+        let count = shift.shares.len();
+        let key = if count == 1 { "forms.selection.point_one" } else { "forms.selection.points" };
+        let points = locale.format(key, &[("count", &count.to_string())]);
+        let offsets: Vec<String> =
+            axes.iter().zip(&shift.by).filter(|(_, by)| by.as_str().trim() != "0").map(|(axis, by)| format!("{axis} {by}")).collect();
+        let line = tr!(locale, "forms.edit_face.kept_move", points = &points, offsets = &offsets.join(locale.text("forms.selection.separator")));
+        let shown = ui.add(egui::Label::new(line).wrap());
+        crate::scenario::publish_target("forms_kept_move", shown.rect);
+    }
+}
+/// Whether the exact move is one an open Edit Face keeps as typed: a distance names a parameter.
+fn keeps_expressions(app: &SolveApp) -> bool {
+    combine_preview::edit_face(app)
+        && app.forms_prototype.controls.translation.iter().any(|text| !solidcraft_engine::doc::expr::references(text).is_empty())
+}
+/// A distance typed for a move that keeps its expressions. A number without a unit is in mm here,
+/// as the field says and as it is in the field's other uses; a kept expression reads one in the
+/// design's unit, so in a design of another unit `lean + 1` is kept as `lean + 1 mm`. `None` when
+/// the unit can't be written in (`max(lean, 1)`).
+fn distance_in_mm(app: &SolveApp, text: &str) -> Option<serde_json::Value> {
+    use solidcraft_engine::doc::{DocError, expr};
+    if expr::references(text).is_empty() {
+        return number(app, text, Kind::Length).map(|mm| json!(mm));
+    }
+    let doc = &app.session.doc;
+    if matches!(doc.units.trim(), "" | "mm") {
+        return Some(json!(text));
+    }
+    let (values, _) = doc.param_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
+    // Whatever its parameters come to, no number may be left to the design's unit.
+    let given = |text: String| expr::eval_with_units_given(&text, &look).map(|value| (text, value));
+    let (written, value) = expr::with_unit_on_added_numbers(text, "mm", 1.0, &look).and_then(given).or_else(|| given(text.to_owned()))?;
+    if value.unitless() {
+        // A count is that many mm, as a number is.
+        let count = expr::definition(&written).map_or(written.as_str(), |(_, value)| value).trim().trim_start_matches('=');
+        return Some(json!(format!("({count}) * 1 mm")));
+    }
+    Some(json!(written))
+}
+/// The exact move of an open Edit Face, kept as the expressions typed, with the points put at
+/// `first` before it (the turn or scale beside it) in the same step.
+fn move_by_expressions(app: &mut SolveApp, targets: soft_selection::Targets, dirs: [Vec3; 3], first: Option<Vec<[f64; 3]>>) {
+    let texts = app.forms_prototype.controls.translation.clone();
+    let Some(by) = texts.iter().map(|text| distance_in_mm(app, text)).collect::<Option<Vec<_>>>() else {
+        app.set_status(tr!(app, "forms.edit_face.needs_unit").to_owned(), true);
+        return;
+    };
+    let points = if targets.control { "control" } else { "surface" };
+    let params = json!({"vertices": targets.indices, "weights": targets.weights, "by": by, "axes": dirs.map(|d| [d.x, d.y, d.z]), "points": points, "positions": first});
+    run(app, "form.edit_face.move", params);
 }
 pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Edit Face in Form mode makes an Edit Face, not a Form: no fit tolerance or boolean.
@@ -460,6 +525,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
             ("delete_faces", "forms.prototype.delete_faces"),
             ("delete_edges", "forms.prototype.delete_edges"),
             ("delete_points", "forms.prototype.delete_points"),
+            ("add_face", "forms.prototype.add_face"),
             ("dissolve", "forms.prototype.dissolve"),
             ("fill_hole", "forms.prototype.fill_hole"),
             ("erase_and_fill", "forms.prototype.erase_and_fill"),
@@ -532,7 +598,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
                     app,
                     ui.ctx(),
                     "form.prototype.extrude_drag",
-                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":true,"checkpoint":true}),
+                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":!cage::on(app),"checkpoint":true}),
                 );
                 return;
             }
@@ -579,11 +645,18 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     });
-    let r = crate::ui_kit::button(ui, tr!(app, "forms.pull.pull_button"), crate::ui_kit::Button::Normal);
-    crate::scenario::publish_handle("forms_pull", r.rect.center());
-    if r.clicked() {
-        action = Some(tool_panel::Mode::Pull);
-    }
+    ui.horizontal(|ui| {
+        for (label, handle, mode) in [
+            (tr!(app, "forms.pull.pull_button"), "forms_pull", tool_panel::Mode::Pull),
+            (tr!(app, "forms.interpolate.interpolate"), "forms_interpolate", tool_panel::Mode::Interpolate),
+        ] {
+            let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+            crate::scenario::publish_handle(handle, r.rect.center());
+            if r.clicked() {
+                action = Some(mode);
+            }
+        }
+    });
     if let Some(mode) = action {
         tool_panel::start(app, mode);
     }
@@ -661,6 +734,14 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
     };
+    // A distance that names a parameter is kept. Any turn or scale beside it is made first, about
+    // the same centre, as one transform makes them.
+    let kept = keeps_expressions(app);
+    if kept && r.iter().all(|v| *v == 0.0) && s.iter().all(|v| *v == 1.0) {
+        move_by_expressions(app, targets, dirs, None);
+        return;
+    }
+    let t = if kept { [0.0; 3] } else { t };
     let positions: Option<Vec<_>> = targets
         .points
         .iter()
@@ -671,6 +752,10 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
         app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
         return;
     };
+    if kept {
+        move_by_expressions(app, targets, dirs, Some(positions));
+        return;
+    }
     let command = if targets.control { "form.prototype.set_vertices" } else { "form.prototype.set_surface_vertices" };
     let params = json!({"vertices":targets.indices,"positions":positions});
     if app.session.forms_prototype.as_ref().is_some_and(|form| form.needs_fitted_transform()) {
@@ -790,6 +875,206 @@ mod tests {
             assert_eq!(app.forms_prototype.elements, BTreeSet::from([Element::Face(cap)]));
             app.run("form.prototype.undo", json!({})).unwrap();
             assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source);
+        }
+    }
+
+    /// The Translation fields say mm, in an inch design too: beside a parameter of 1 in, a number
+    /// without a unit is that many mm, in the field that names it and in the others. Where the unit
+    /// can't be written in, the move is refused and nothing moves.
+    #[test]
+    fn a_number_beside_a_parameter_is_in_mm_in_an_inch_design() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "en".into();
+        app.run("document.units", json!({"units": "in"})).unwrap();
+        app.run("parameters.add", json!({"name": "lean", "expression": "1 in"})).unwrap();
+        app.run("parameters.add", json!({"name": "limit", "expression": "5 mm"})).unwrap();
+        app.run("parameters.add", json!({"name": "n", "expression": "4", "unit": ""})).unwrap();
+        app.run("solid.cylinder", json!({"radius": "10 mm", "height": "20 mm", "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        app.forms_prototype.selected = (0..points.len()).filter(|&id| (points[id].z - 20.0).abs() < 1e-9).collect();
+        app.forms_prototype.elements = app.forms_prototype.selected.iter().copied().map(Element::Vertex).collect();
+        let ctx = egui::Context::default();
+        // Both read the same in mm and in inches while `lean` is 1 in, but not at every length.
+        for unclear in ["max(lean, 1)", "if(gt(lean, 3), lean, 0 mm)", "if(gt(lean, limit), lean, if(gt(limit, 3), 0 mm, lean))"] {
+            app.forms_prototype.controls.translation = [unclear.into(), "0".into(), "0".into()];
+            transform(&mut app, &ctx);
+            assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Write a unit after each number, such as 1 mm."), "{unclear}");
+            assert!(app.session.forms_prototype.as_ref().unwrap().driven.is_empty());
+        }
+        for (x, y, z) in [("lean + 1", "1 + 1", "0"), ("2 * lean", "3", "0"), ("max(lean, 1 mm)", "pow(2, 2) * lean", "n + 1")] {
+            app.forms_prototype.controls.translation = [x.into(), y.into(), z.into()];
+            transform(&mut app, &ctx);
+            assert!(app.status.is_none(), "{x}: {:?}", app.status);
+        }
+        let moved: Vec<[f64; 3]> = app.session.forms_prototype.as_ref().unwrap().driven.iter().map(|d| d.value.into()).collect();
+        for (got, want) in moved.iter().zip([[26.4, 2.0, 0.0], [50.8, 3.0, 0.0], [25.4, 101.6, 5.0]]) {
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?}, want {want:?}");
+        }
+        assert_eq!(moved.len(), 3);
+    }
+
+    /// Edit Face's card, a cylinder's side (radius 10, height 20) with the points round its top
+    /// picked: a plain distance moves them and keeps nothing; a distance that names a parameter goes
+    /// on as typed, with a scale made first in the same click, and is listed. Finish makes the
+    /// frustum with its top of radius 15 pushed over by 1 mm and the parameter, and it follows.
+    #[test]
+    fn an_exact_move_of_edit_face_keeps_a_distance_that_names_a_parameter() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "en".into();
+        app.run("parameters.add", json!({"name": "lean", "expression": "2 mm"})).unwrap();
+        app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        let top: Vec<usize> = points.iter().enumerate().filter(|(_, p)| (p.z - 20.0).abs() < 1e-9).map(|(id, _)| id).collect();
+        let ctx = egui::Context::default();
+        let apply = |app: &mut SolveApp, by: &str, scale: &str| {
+            app.forms_prototype.selected = top.iter().copied().collect();
+            app.forms_prototype.elements = top.iter().copied().map(Element::Vertex).collect();
+            app.forms_prototype.controls.translation[0] = by.into();
+            app.forms_prototype.controls.scale = [scale.into(), scale.into(), "1".into()];
+            let mut draw = |events| {
+                let _ = crate::test_support::frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| numeric(app, ui),
+                );
+            };
+            draw(Vec::new());
+            let at = crate::scenario::handle_at("forms_apply_transform").unwrap();
+            draw(crate::test_support::pointer(at, true));
+            draw(crate::test_support::pointer(at, false));
+            draw(Vec::new());
+        };
+        apply(&mut app, "1", "1");
+        assert!(app.status.is_none(), "{:?}", app.status);
+        assert!(app.session.forms_prototype.as_ref().unwrap().driven.is_empty(), "a plain distance keeps no expression");
+        // Past the cage's reach: the scale beside the distance is refused with it.
+        app.run("parameters.change", json!({"name": "lean", "expression": "200000 mm"})).unwrap();
+        let before = app.session.forms_prototype.as_ref().unwrap().cage.clone();
+        apply(&mut app, "lean", "1.5");
+        assert!(app.status.is_some(), "a move out of reach is refused");
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().cage, before);
+        app.run("parameters.change", json!({"name": "lean", "expression": "2 mm"})).unwrap();
+        apply(&mut app, "lean", "1.5");
+        assert!(app.status.is_none(), "{:?}", app.status);
+        let driven = app.session.forms_prototype.as_ref().unwrap().driven.clone();
+        assert_eq!(driven.iter().map(|d| d.by[0].as_str()).collect::<Vec<_>>(), ["lean"]);
+        assert!(crate::scenario::handle_at("forms_kept_move").is_some(), "the kept move is listed");
+        app.run("form.prototype.commit", json!({})).unwrap();
+        let leans = |app: &SolveApp, lean: f64| {
+            let state = app.session.model.state();
+            let body = state.body("Can").unwrap();
+            let mass = solidcraft_kernel::measure(&body.body).unwrap();
+            // The height part t up is a circle of radius 10 + 5t, over by t times the push, whatever
+            // the push: the volume is pi h (r^2 + r R + R^2) / 3, and the centroid is over by the
+            // push times (the integral of t (10 + 5t)^2) / (that of (10 + 5t)^2) = 43 / 76.
+            let frustum = std::f64::consts::PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
+            let over = (1.0 + lean) * 43.0 / 76.0;
+            assert!((mass.centroid.x - over).abs() < 1e-5, "lean {lean}: centroid x = {}, want {over}", mass.centroid.x);
+            let volume = mass.volume;
+            assert!((volume - frustum).abs() <= 1e-6 * frustum, "{volume}, want {frustum}");
+        };
+        leans(&app, 2.0);
+        app.run("parameters.change", json!({"name": "lean", "expression": "5 mm"})).unwrap();
+        leans(&app, 5.0);
+    }
+
+    /// Soft selection and a kept expression together: the points round a cylinder's top (radius 10,
+    /// height 20) are pushed over by `lean`, those round its base, 20 mm of a 40 mm radius away, by
+    /// half of it. Every section stays the circle, so the volume stays pi r^2 h and the centroid is
+    /// over by three quarters of `lean`, also after `lean` changes.
+    #[test]
+    fn an_expression_with_soft_selection_keeps_each_points_share() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("parameters.add", json!({"name": "lean", "expression": "2 mm"})).unwrap();
+        app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        app.forms_prototype.selected = (0..points.len()).filter(|&id| (points[id].z - 20.0).abs() < 1e-9).collect();
+        app.forms_prototype.elements = app.forms_prototype.selected.iter().copied().map(Element::Vertex).collect();
+        app.forms_prototype.soft.enabled = true;
+        app.forms_prototype.soft.radius = "40 mm".into();
+        app.forms_prototype.soft.falloff = 1;
+        app.forms_prototype.controls.translation[0] = "lean".into();
+        transform(&mut app, &egui::Context::default());
+        assert!(app.status.is_none(), "{:?}", app.status);
+        let shares = app.session.forms_prototype.as_ref().unwrap().driven[0].shares.clone();
+        assert_eq!(shares.len(), points.len());
+        for (id, share) in shares {
+            let want = if points[id].z > 10.0 { 1.0 } else { 0.5 };
+            assert!((share - want).abs() < 1e-9, "point {id}: {share}, want {want}");
+        }
+        app.run("form.prototype.commit", json!({})).unwrap();
+        for lean in [2.0, 6.0] {
+            app.run("parameters.change", json!({"name": "lean", "expression": format!("{lean} mm")})).unwrap();
+            let state = app.session.model.state();
+            let mass = solidcraft_kernel::measure(&state.body("Can").unwrap().body).unwrap();
+            let cylinder = std::f64::consts::PI * 100.0 * 20.0;
+            assert!((mass.volume - cylinder).abs() <= 1e-6 * cylinder, "lean {lean}: {}", mass.volume);
+            assert!((mass.centroid.x - 0.75 * lean).abs() < 1e-5, "lean {lean}: {}", mass.centroid.x);
+        }
+    }
+
+    /// Edit Face on a cylinder's side: from one point of its top, growing to one of Row and Column
+    /// picks the 8 points round the top, to the other the 2 points of the line down the side. Region
+    /// needs two points, and picks the block between them.
+    #[test]
+    fn edit_face_points_grow_to_a_row_a_column_and_a_region() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "en".into();
+        app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        // The points of each end in order round the axis, and the point below another.
+        let ring = |z: f64| {
+            let mut ids: Vec<usize> = (0..points.len()).filter(|&id| (points[id].z - z).abs() < 1e-9).collect();
+            ids.sort_by(|&a, &b| points[a].y.det_atan2(points[a].x).total_cmp(&points[b].y.det_atan2(points[b].x)));
+            ids
+        };
+        let (top, base) = (ring(20.0), ring(0.0));
+        assert_eq!((top.len(), base.len()), (8, 8));
+        let ctx = egui::Context::default();
+        let grown = |app: &mut SolveApp, from: &[usize], button: &str| {
+            app.forms_prototype.elements = from.iter().copied().map(Element::Vertex).collect();
+            app.forms_prototype.selected = from.iter().copied().collect();
+            let mut draw = |events| {
+                let _ = crate::test_support::frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(260.0, 700.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| super::super::panel::net_lines(app, ui),
+                );
+            };
+            draw(Vec::new());
+            let pos = crate::scenario::handle_at(button).unwrap();
+            draw(crate::test_support::pointer(pos, true));
+            draw(crate::test_support::pointer(pos, false));
+            app.forms_prototype.selected.clone()
+        };
+        let set = |ids: &[usize]| ids.iter().copied().collect::<BTreeSet<usize>>();
+        for k in 0..8 {
+            let one = [top[k]];
+            let (row, column) = (grown(&mut app, &one, "forms_select_row"), grown(&mut app, &one, "forms_select_column"));
+            let side = set(&[top[k], base[k]]);
+            assert!((row == set(&top) && column == side) || (row == side && column == set(&top)), "{k}: {row:?} {column:?}");
+            assert_eq!(grown(&mut app, &one, "forms_select_region"), set(&one), "one point has no region");
+            // A point of the top and one of the base two places on: the three lines from one to the
+            // other, on both ends, never the long way round.
+            let (next, last) = ((k + 1) % 8, (k + 2) % 8);
+            let block = grown(&mut app, &[top[k], base[last]], "forms_select_region");
+            assert_eq!(block, set(&[top[k], top[next], top[last], base[k], base[next], base[last]]), "{k}");
         }
     }
 
@@ -919,7 +1204,7 @@ mod tests {
         let opened = draw(&mut app, Vec::new());
         assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the card's width");
         let actions: std::collections::BTreeMap<_, _> = crate::scenario::rects("forms_topology_").into_iter().collect();
-        assert_eq!(actions.len(), 17);
+        assert_eq!(actions.len(), 18);
         assert!(actions.values().all(|rect| rect.left() >= opened.right() - 1.0 && rect.right() <= 1600.0));
         let first_row = actions.values().next().unwrap().top();
         assert!(actions.values().any(|rect| (rect.top() - first_row).abs() > 1.0));

@@ -323,6 +323,89 @@ fn positioned_shared_buttons_center_text_and_respect_disabled_clicks_in_both_the
     solidcraft_theme::set_dark(previous);
 }
 
+/// Regression for #35481: a placing tool card with Apply and Finish (no OK label) must enable
+/// Apply whenever `valid` is true (unless `nothing_to_apply`), in both the bottom footer and the
+/// top header bar, while keeping `dialog:ok:enabled` false and Enter non-submitting.
+#[test]
+fn apply_without_ok_button_follows_valid_in_footer_and_header() {
+    for (valid, nothing_to_apply) in [(false, false), (true, false), (true, true)] {
+        let expect_apply = valid && !nothing_to_apply;
+        let ctx = crate::test_support::context();
+        let action = std::cell::Cell::new(Action::None);
+        let run = |events: Vec<egui::Event>| {
+            registry::clear_handles();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            crate::test_support::raw_frame(&ctx, input, |ui| {
+                ui.set_width(280.0);
+                scope(ui, |ui| {
+                    let options = Footer { apply: Some("Apply"), nothing_to_apply, ..Default::default() };
+                    action.set(footer(ui, "", "Finish", valid, options));
+                });
+            })
+        };
+        let case = format!("footer valid={valid} nothing_to_apply={nothing_to_apply}");
+        run(vec![]);
+        assert_eq!(registry::count_of("dialog:ok:enabled"), Some(0.0), "{case}: no OK button");
+        assert_eq!(registry::count_of("dialog:apply:enabled"), Some(f64::from(expect_apply)), "{case}");
+        let apply = registry::handle_at("dialog:apply").unwrap_or_else(|| panic!("{case}: Apply handle"));
+        run(vec![egui::Event::PointerMoved(apply)]);
+        let cursor = run(vec![egui::Event::PointerMoved(apply)]).platform_output.cursor_icon;
+        assert_eq!(cursor, if expect_apply { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default }, "{case}");
+        run(pointer(apply, true));
+        run(pointer(apply, false));
+        assert_eq!(action.get(), if expect_apply { Action::Apply } else { Action::None }, "{case}: click");
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        run(key(egui::Key::Enter));
+        assert_eq!(action.get(), Action::None, "{case}: Enter does not emit Ok without an OK button");
+    }
+
+    for valid in [false, true] {
+        let ctx = crate::test_support::context();
+        let action = std::cell::Cell::new(Action::None);
+        let run = |events: Vec<egui::Event>| {
+            registry::clear_handles();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            crate::test_support::raw_frame(&ctx, input, |ui| {
+                ui.set_width(280.0);
+                scope(ui, |ui| {
+                    let (band, _) = ui.allocate_exact_size(egui::vec2(280.0, 32.0), egui::Sense::hover());
+                    let header = HeaderActions::new(ui, band, band.right(), "", Some("Apply"), "Finish");
+                    action.set(header.show(ui, valid));
+                });
+            })
+        };
+        let case = format!("header valid={valid}");
+        run(vec![]);
+        assert_eq!(registry::count_of("dialog:ok:enabled"), Some(0.0), "{case}: no OK button");
+        assert_eq!(registry::count_of("dialog:apply:enabled"), Some(f64::from(valid)), "{case}");
+        let apply = registry::handle_at("dialog:apply").unwrap_or_else(|| panic!("{case}: Apply handle"));
+        run(pointer(apply, true));
+        run(pointer(apply, false));
+        assert_eq!(action.get(), if valid { Action::Apply } else { Action::None }, "{case}: click");
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        run(key(egui::Key::Enter));
+        assert_eq!(action.get(), Action::None, "{case}: Enter does not emit Ok without an OK button");
+    }
+}
+
 #[test]
 fn icon_toggle_paints_and_reports_its_on_state() {
     let t = solidcraft_theme::Tokens::get();

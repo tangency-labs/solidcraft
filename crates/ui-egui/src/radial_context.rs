@@ -85,29 +85,29 @@ pub(crate) fn show_editor(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let mut sketch = app.menu.radial_editor_sketch;
     let mut config = app.preferences.radial_tools.clone();
-    let title = app.tr("radial.title").to_owned();
+    let title = tr!(app, "radial.title").to_owned();
     let tokens = solidcraft_theme::Tokens::get();
     let closed = ui_kit::Window::new(egui::Id::unique("sc_radial_editor"), "settings", &title).cards(3.0).show_body(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(app.tr("radial.context"));
+            ui.label(tr!(app, "radial.context"));
             let mut selected = usize::from(sketch);
             ui_kit::segmented(
                 ui,
                 &mut selected,
-                &[app.tr("radial.model"), app.tr("radial.sketch")],
+                &[tr!(app, "radial.model"), tr!(app, "radial.sketch")],
                 ui_kit::Segments { intrinsic: true, targets: &["radial:context:model", "radial:context:sketch"], ..Default::default() },
             );
             sketch = selected == 1;
         });
-        ui.label(app.tr("radial.limit"));
-        let restore = ui_kit::button(ui, app.tr("radial.restore"), ui_kit::Button::Normal);
+        ui.label(tr!(app, "radial.limit"));
+        let restore = ui_kit::button(ui, tr!(app, "radial.restore"), ui_kit::Button::Normal);
         crate::scenario::publish_target("radial:restore", restore.rect);
         if restore.clicked() {
             config.reset(sketch);
         }
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(app.tr("radial.tools"));
+            ui.label(tr!(app, "radial.tools"));
             ui.label(format!("{}/{}", config.tools(sketch).len(), MAX_TOOLS));
         });
         let mut list = config.tools(sketch);
@@ -120,7 +120,7 @@ pub(crate) fn show_editor(app: &mut SolveApp, ctx: &egui::Context) {
                 ui.set_width(tokens.space_24 * 16.0);
 
                 if list.is_empty() {
-                    ui.label(app.tr("radial.empty"));
+                    ui.label(tr!(app, "radial.empty"));
                 }
                 for index in 0..list.len() {
                     ui.push_id(index, |ui| {
@@ -138,7 +138,7 @@ pub(crate) fn show_editor(app: &mut SolveApp, ctx: &egui::Context) {
                                     |ui| {
                                         let filter_id = ui.scope_id().with("filter");
                                         let mut filter: String = ui.data_mut(|d| d.get_temp(filter_id).unwrap_or_default());
-                                        ui_kit::text_field(ui, &mut filter, app.tr("radial.filter"));
+                                        ui_kit::text_field(ui, &mut filter, tr!(app, "radial.filter"));
                                         ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
                                         let needle = filter.trim().to_lowercase();
 
@@ -182,7 +182,7 @@ pub(crate) fn show_editor(app: &mut SolveApp, ctx: &egui::Context) {
                                     swap = Some((index, next));
                                 }
                             }
-                            let response = ui_kit::button(ui, "×", ui_kit::Button::Normal).backing_on_hover_text(app.tr("radial.remove"));
+                            let response = ui_kit::button(ui, "×", ui_kit::Button::Normal).backing_on_hover_text(tr!(app, "radial.remove"));
                             crate::scenario::publish_target(&format!("radial:remove:{index}"), response.rect);
                             if response.clicked() {
                                 remove = Some(index);
@@ -198,7 +198,7 @@ pub(crate) fn show_editor(app: &mut SolveApp, ctx: &egui::Context) {
                     list.swap(from, to);
                     changed = true;
                 }
-                let add = ui_kit::button(ui, app.tr("radial.add"), ui_kit::Button::Enabled(list.len() < MAX_TOOLS));
+                let add = ui_kit::button(ui, tr!(app, "radial.add"), ui_kit::Button::Enabled(list.len() < MAX_TOOLS));
                 crate::scenario::publish_target("radial:add", add.rect);
                 if add.clicked()
                     && list.len() < MAX_TOOLS

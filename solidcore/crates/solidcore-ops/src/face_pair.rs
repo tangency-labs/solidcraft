@@ -76,6 +76,66 @@ pub fn facing_planes(
     })
 }
 
+/// Two points on the side edges of a prismatic end, and the radius tangent
+/// to the two opposite walls. The end may slope across the wall spacing.
+pub struct FullRoundSection {
+    /// Edge midpoints in wall order.
+    pub points: [[f64; 3]; 2],
+    /// Half the wall spacing.
+    pub radius: f64,
+}
+
+impl crate::Body {
+    /// Check the two selected walls, their straight edges on the end, and the
+    /// caps at either end of the edges. Each wall gives its face, edge index
+    /// and edge direction. Indices are in `order`. A non-prismatic section
+    /// or walls that do not face each other give no result.
+    ///
+    /// # Errors
+    /// Invalid indices or a kernel failure querying the faces or edges.
+    pub fn full_round_section(
+        &self,
+        order: &crate::Order,
+        walls: [(usize, usize, [f64; 3]); 2],
+        caps: [usize; 2],
+    ) -> Result<Option<FullRoundSection>> {
+        let wall = |(face, edge, direction)| -> Result<Option<OutwardPlane>> {
+            let Some(normal) = self.face_plane_normal(order, face)? else {
+                return Ok(None);
+            };
+            let point = self.edge_middle(order, edge)?;
+            for cap in caps {
+                if self
+                    .face_square_level(order, cap, direction, point)?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(OutwardPlane {
+                point,
+                outward: normal.value,
+            }))
+        };
+        let [first, second] = walls;
+        let (Some(a), Some(b)) = (wall(first)?, wall(second)?) else {
+            return Ok(None);
+        };
+        let (lo, hi) = self.bounds()?;
+        run("face_pair::full_round_section", |k| {
+            let radius = solidcore::surface::face_pair::full_round_radius(
+                k,
+                [&plane(&a), &plane(&b)],
+                [vec(lo), vec(hi)],
+            )?;
+            Ok(radius.map(|radius| FullRoundSection {
+                points: [a.point, b.point],
+                radius,
+            }))
+        })
+    }
+}
+
 /// Two planes whose outward normals point apart, leaning apart past the kernel's zone tolerance
 /// over the faces' reach: a drafted wall's two sides, and the plane halfway between them (their bisector).
 #[derive(Clone, Copy, Debug, PartialEq)]
