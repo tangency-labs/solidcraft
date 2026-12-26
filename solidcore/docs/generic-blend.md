@@ -92,6 +92,13 @@ or a law r(t).
   the distance's is 0; past it that offset is negative (the normals at the two feet meet behind the
   distance's face). The solver's radius is therefore the other offset, positive wherever the angle
   fits, and each rail's offset is a signed multiple of it (`StationSize::scale`).
+  A held chamfer's offset grows where the wedge opens, and where it passes the radius a face bends at
+  toward the centre the band folds (1 - r k < 0): round the slanted end of a shaft of radius R, cut
+  at the angle a, past the setback R / tan((90 + a) / 2). The size that folds is found before the
+  trace and refused, naming one that fits. Each station's section is solved there for the foot on the
+  face that bends, not for the centre in the plane square to the edge: past a fold the centres' line
+  loops through such a plane three times, and a solve can end on a part that runs forward
+  (`ball_regular::held_fold`).
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is

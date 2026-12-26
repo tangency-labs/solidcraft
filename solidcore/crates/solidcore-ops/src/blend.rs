@@ -4942,7 +4942,8 @@ fn estimated_sizes() -> bool {
 /// before any size is tried: for a caller that searches the sizes itself and reads the
 /// refusals only for where to look next, which would otherwise pay a blend more for each size
 /// it tries. Rounds that overrun each other are not tried one side first there either: that is
-/// for the size asked.
+/// for the size asked. And a chamfer that folds just above the size tried is refused at once
+/// (`with_sizes_searched`).
 pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -4952,7 +4953,7 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(ESTIMATED_SIZES.with(|c| c.replace(true)));
-    f()
+    solidcore::blend::fillet_executive::session::with_sizes_searched(f)
 }
 
 /// `size` rounded down to the six decimals a refusal shows it with: the largest number of six
@@ -13398,15 +13399,22 @@ fn chamfer_sides_impl_in(
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
 /// gives nothing or fails, the rest goes as if neither had run. [`with_rim_chamfers`] leaves out
 /// `round_the_rim` or all the others.
+///
+/// None of that where the held chamfer of an edge folds at the size asked (`folded_chamfers`; a
+/// shaft's slanted end, whole or cut open): that refusal stands. With the seams cleared the fold
+/// was not seen and nothing cut, and one offset cuts less than asked or more (solidcraft#40576).
+/// Nor is one offset tried where it folds so little above that size that it does not build.
 fn held_or_one_offset<T>(
     body: &Body,
     attempt: impl Fn() -> Result<T>,
     round_the_rim: impl Fn() -> Result<Option<T>>,
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
+        folded_chamfers, noting_narrow_rims, open_chains_held_stationwise,
+        with_open_chains_one_offset,
     };
     let before = open_chains_held_stationwise();
+    let folded = folded_chamfers();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -13425,6 +13433,7 @@ fn held_or_one_offset<T>(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
+        Err(e) if folded_chamfers().at_size != folded.at_size => return Err(e),
         Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
@@ -13433,8 +13442,10 @@ fn held_or_one_offset<T>(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
+        Err(e) if folded_chamfers().at_size != folded.at_size => return Err(e),
         Err(_) => {}
     }
+    let folds_just_above = folded_chamfers() != folded;
     let note = crate::session::note();
     let code = crate::session::code_now();
     match crate::attempts::run_opt("ops.blend.chamfer_round_the_rim", || {
@@ -13452,12 +13463,15 @@ fn held_or_one_offset<T>(
             crate::session::code_back(code);
         }
     }
+    if folds_just_above {
+        return Err(refused);
+    }
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
-        // refusal, naming its own fit, is the answer. So for an angle past the other face
-        // somewhere along a round
+        // is refused too: a size main builds is never refused here, but one the edge folds at
+        // (above). Then the held chamfer's refusal, naming its own fit, is the answer. So for an
+        // angle past the other face somewhere along a round
         Error::TooLarge { .. } | Error::ChamferAngleTooLarge { .. } => match again() {
             Ok(built) => Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {

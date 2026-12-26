@@ -110,6 +110,7 @@ mod edge_refusals;
 mod end_rib_knees;
 pub(crate) mod finish;
 pub mod fit_size;
+mod folded_chamfer;
 mod keep_features;
 mod law_corners;
 mod original_merge;
@@ -135,6 +136,11 @@ thread_local! {
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The chamfers this thread has refused because they fold ([`folded_chamfers`]).
+    static FOLDED_CHAMFERS: std::cell::Cell<FoldedChamfers> =
+        const { std::cell::Cell::new(FoldedChamfers { at_size: 0, just_above: 0 }) };
+    /// [`with_sizes_searched`] is running on this thread.
+    static SIZES_SEARCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`with_features_kept_in_fills`] is running on this thread.
     static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
@@ -236,6 +242,54 @@ pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_open_chains_one_offset`] is running on this thread.
 fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
+}
+
+/// How many chamfers held at every station of one edge a thread has refused because they fold
+/// ([`folded_chamfers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldedChamfers {
+    /// At the size asked: there is no chamfer of that size.
+    pub at_size: u64,
+    /// So little above the size asked that it did not build.
+    pub just_above: u64,
+}
+
+/// The chamfers this thread has refused because they fold (#40576), counts that only grow. One
+/// offset does not stand in for such a chamfer: it would leave the edge at another size.
+#[must_use]
+pub fn folded_chamfers() -> FoldedChamfers {
+    FOLDED_CHAMFERS.with(std::cell::Cell::get)
+}
+
+/// `f`, a search that tries sizes for the largest that fits: a chamfer of one edge that folds at
+/// most a hundredth above the size tried is refused at once, naming the size it names above the
+/// fold. So near it one can build, but each takes a minute and more, and a search would end on
+/// several (#40576).
+pub fn with_sizes_searched<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SIZES_SEARCHED.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SIZES_SEARCHED.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_sizes_searched`] is running on this thread.
+fn sizes_searched() -> bool {
+    SIZES_SEARCHED.with(std::cell::Cell::get)
+}
+
+/// Count one refused because it folds ([`folded_chamfers`]).
+fn note_folded_chamfer(at_size: bool) {
+    FOLDED_CHAMFERS.with(|c| {
+        let mut n = c.get();
+        let count = if at_size { &mut n.at_size } else { &mut n.just_above };
+        *count = count.wrapping_add(1);
+        c.set(n);
+    });
 }
 
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).
@@ -688,6 +742,9 @@ struct SessionObjects<'target> {
     /// station, which main keeps on one offset: the held chamfer's room checks
     /// (`check_station_room`) are theirs alone.
     open_held_chamfers: Vec<EdgeId>,
+    /// (not upstream, #40576) A chamfer held at every station that folds just above the size asked,
+    /// for the refusal should it not build ([`folded_chamfer`]).
+    near_fold: Option<folded_chamfer::Fold>,
     /// (not upstream, #36730) The edges beside a curved face that keep their own offset where
     /// their chain's edges between planes have another (`steady_beside_planes`).
     own_offset_chamfers: Vec<EdgeId>,
@@ -2481,6 +2538,7 @@ impl<'target> FilletSession<'target> {
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
                 open_held_chamfers: Vec::new(),
+                near_fold: None,
                 own_offset_chamfers: Vec::new(),
                 measure: ChamferMeasure::Exact,
                 bands_crossing_past_ends: Vec::new(),

@@ -1392,6 +1392,7 @@ impl FilletSession<'_> {
         } else {
             None
         };
+        let mut held = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
             let edgeuse = self.blendable_edgeuse(k, id)?;
             let approx_tol =
@@ -1468,12 +1469,19 @@ impl FilletSession<'_> {
             // (T-7073) a chamfer held at every station is checked before its trace: its band
             // holds its setback right up to a face's boundary, where a trace with one offset
             // would have failed, so the room on its faces is measured by the setback it holds
-            if chamfer.and_then(ChamferDefinition::station_size).is_some()
-                && self.objects.open_held_chamfers.contains(&id)
-            {
-                self.check_station_room(k, id, solver)?;
+            if let Some(size) = chamfer.and_then(ChamferDefinition::station_size) {
+                if self.objects.open_held_chamfers.contains(&id) {
+                    if let Err(room) = self.check_station_room(k, id, solver) {
+                        return Err(self.folded_or_no_room(k, edges, (id, solver), room));
+                    }
+                }
+                // an angle's fold is `held_strip_folds`' to find
+                if !matches!(size, StationSize::Angle(_)) {
+                    held.push((id, solver));
+                }
             }
         }
+        self.refuse_folded_chamfers(k, edges, &held)?;
         self.executive.initialized = true;
         Ok(())
     }

@@ -1,0 +1,1 @@
+offset: a chamfer put back by Move or Offset Faces that is too large for its slanted rim is refused from the size it folds at, where it came back uncut or at another size (#40576)
