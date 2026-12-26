@@ -384,7 +384,12 @@ fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
 /// leaves a gap"); with its own it builds. Where a side's inset is refused even so, the
 /// construction declines and the ordinary offset runs. The turned faces are the side's, from
 /// which only the cavity is made, so nothing is turned back.
-fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Option<Brep>> {
+fn side_cavity(
+    k: &mut Kernel,
+    side: Side,
+    options: ShellOptions,
+    mated: &mut bool,
+) -> Result<Option<Brep>> {
     let Side { mut part, open } = side;
     k.check_cancelled(OP)?;
     // privately, as the cut that made the side: a turn is an edit (`p3::edit_brep`), and no
@@ -407,7 +412,7 @@ fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Opti
             false,
             &Splits::default(),
             LoopGaps::default(),
-            &mut false,
+            mated,
         )
     }))
 }
@@ -426,6 +431,7 @@ pub(super) fn cavity(
     source: &Brep,
     open: &[FaceId],
     options: ShellOptions,
+    mated: &mut bool,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
     let wall = -options.offset.distance;
@@ -443,7 +449,7 @@ pub(super) fn cavity(
     };
     let mut united: Option<Brep> = None;
     for side in parts {
-        let Some(mut made) = side_cavity(k, side, options)? else {
+        let Some(mut made) = side_cavity(k, side, options, mated)? else {
             return Ok(None);
         };
         made.refresh_cached_topology();

@@ -329,13 +329,6 @@ pub(crate) fn records_keep_numbering_for_tests(body: &solidcore_record::brep::Br
     records_keep_numbering(body, made)
 }
 
-/// (#34749) Whether SMLib's check refused a result for an edge or vertex tolerance past what the
-/// B-rep allows (`SmBrep` tests #59 and #82), what a stitch across parted tangent copies leaves.
-fn edges_too_wide(e: &KernelError) -> bool {
-    let text = e.to_string();
-    text.contains("SmBrep::Test #59 ") || text.contains("SmBrep::Test #82 ")
-}
-
 /// SMLib's check of `body`, the result of `name` on `b` with `history`: an error with its
 /// reason unless it passes, or fails only as `sb`, the input, already does.
 fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>) -> Result<()> {
@@ -501,13 +494,6 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         };
         solidcore_ops::session::settling_node_ends(draw, stands)
     };
-    // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
-    // and #82), or whose offset walls do not close into a solid (copies parted too far for the
-    // stitch to join), is tried once more with the offset mating the tangent edges whose copies
-    // part ([`solidcore_ops::session::mating_parted_tangent_edges`]); a wall that builds or is
-    // refused for anything else stands as upstream's construction makes it. A body with no
-    // such edge offsets the same way twice, only where the first wall was refused.
-    //
     // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
     // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
     // that what builds without them keeps its body. A fast run leaves them to the certified run,
@@ -529,17 +515,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         }
     };
     let attempt = |t: f64| {
-        let without_touching_rules = match settled(t, ShellRules::Usual) {
-            Err(first) if edges_too_wide(&first.0) || first.1.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
-                match retried(first, &|| solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t, ShellRules::Usual))) {
-                    // the answer, before any other rules are tried (#39522 review)
-                    Err(end) if ends_the_search(&end.0) => return Err(end),
-                    stands => stands,
-                }
-            }
-            stands => stands,
-        };
-        let first = match without_touching_rules {
+        let first = match settled(t, ShellRules::Usual) {
             Err(first)
                 if !crate::smlib_boolean::stopped(&first.0)
                     && first.1.as_ref().is_some_and(rules_may_cure)

@@ -483,6 +483,9 @@ pub struct ShellOutcome {
     pub result: Result<Brep>,
     /// Input still owned separately by the caller, including on early errors.
     pub retained_input: Option<Brep>,
+    /// (not upstream, #34749) Whether a tangent edge whose offset copies part was mated: its
+    /// trims may turn too sharply for the check (`mend_sharp_trims`).
+    pub parted_edge_mated: bool,
 }
 
 impl ShellOutcome {
@@ -2185,6 +2188,7 @@ impl OffsetExecutive {
         let original_key = original.key();
         // the input while the shell holds it: put in place first, so no step finds it gone
         let mut input: Option<Brep> = None;
+        let mut mated = false;
         // (not upstream) the Boolean difference leaves `doing_boolean` set on its error
         // exits (SmMerge.cpp:2551, 3114, 4148); a refused shell hands the kernel back as
         // it came, as `with_doing_boolean` does, so a reused kernel carries no stale flag.
@@ -2244,8 +2248,15 @@ impl OffsetExecutive {
                 Some(copy) => copy,
                 None => &mut *original,
             };
-            let mut shell =
-                run_shell_offset(kernel, source, options, faces, notifications, splits)?;
+            let mut shell = run_shell_offset(
+                kernel,
+                source,
+                options,
+                faces,
+                notifications,
+                splits,
+                &mut mated,
+            )?;
             // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
             // where a neck narrower than two walls joins two heads (the neck's faces' insets
             // run back over the heads' faces): the cavity is made again from the body with
@@ -2257,7 +2268,7 @@ impl OffsetExecutive {
                 && !brep_is_manifold_solid(&shell)?
             {
                 if let Some(again) =
-                    shell_cutting_necks(kernel, source, options, faces, notifications)?
+                    shell_cutting_necks(kernel, source, options, faces, notifications, &mut mated)?
                 {
                     shell = again;
                 }
@@ -2458,6 +2469,7 @@ impl OffsetExecutive {
         ShellOutcome {
             result,
             retained_input: input,
+            parted_edge_mated: mated,
         }
     }
 
@@ -5838,6 +5850,7 @@ fn api_shell_brep_full_as(
         &mut working_notifications,
         splits,
     );
+    let mated = outcome.parted_edge_mated;
     let mut result = outcome.result?;
     // `shell_brep` already rewrote the port's cached topology at its hand-back, after
     // the Boolean, the stitch and the exact-edge pass; the only later step is the
@@ -5845,6 +5858,11 @@ fn api_shell_brep_full_as(
     // from (`offset_brep`, unlike the shell, does not refresh its own result, so its
     // wrapper keeps its refresh).
     update_result_tolerances(kernel, &mut result)?;
+    // (not upstream, #34749) two walls that meet at a thousandth of a radian cross in an edge
+    // whose trims can turn too sharply for the check
+    if mated {
+        super::step_gaps::mend_sharp_trims(kernel, &mut result)?;
+    }
     // (not upstream, #2136 / #2372: a cancel a status-ignoring helper absorbed still
     // ends the shell as `Cancelled`, never `Ok`)
     kernel.check_cancelled(OP_API_SHELL)?;
@@ -6074,24 +6092,18 @@ pub(crate) fn copy_local_sweep_attributes(
 
 /// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report of the seam
 /// turns that failed: such a turn moves no point of the body (`shell_seams`), so a caller
-/// that only takes the body loses nothing of it. Where the parted tangent edges are mated
-/// ([`Kernel::mate_parted_tangent_edges`]), the shell's sharp trims are mended too
-/// (`mend_sharp_trims`).
+/// that only takes the body loses nothing of it.
 ///
 /// # Errors
 ///
-/// Those of [`shell_brep_simple_reporting`]; a cancellation of the mending.
+/// Those of [`shell_brep_simple_reporting`].
 pub fn shell_brep_simple(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<Brep> {
-    let mut made = shell_brep_simple_reporting(kernel, original, options, faces)?.shell;
-    if kernel.mate_parted_tangent_edges {
-        super::step_gaps::mend_sharp_trims(kernel, &mut made)?;
-    }
-    Ok(made)
+    Ok(shell_brep_simple_reporting(kernel, original, options, faces)?.shell)
 }
 
 /// A shell of [`shell_brep_simple_reporting`]: the body, and the seam turns that failed.
@@ -6288,34 +6300,13 @@ fn shell_trying_splits(
             });
         }
     }
-    let mut refused =
+    let refused =
         match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
             Err(e) if !e.is_cancelled() => e,
             r => return r,
         };
     if options.offset.distance >= 0.0 {
         return Err(refused);
-    }
-    // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length is
-    // split there (`closing_strips`), and the shell tried again; where that is refused too, as it is
-    // where its cavity is not proved to keep the wall (`keeps_wall`), the first refusal stands
-    // ([`refused_beside_retry`])
-    if options.offset.extend_convex_edges {
-        let tan_tol = tangency_tol_of(kernel, original, options, faces);
-        let wall = -options.offset.distance;
-        let closes = super::closing_strips::any(kernel, original, faces, wall, tan_tol);
-        let retried = closes.and_then(|closes| {
-            let splits = OpenSplits::JoinedStripsSplit;
-            if !closes {
-                return Ok(None);
-            }
-            shell_trying_clearances(kernel, original, options, faces, splits).map(Some)
-        });
-        match retried {
-            Ok(Some(shell)) => return Ok(shell),
-            Err(e) => refused = refused_beside_retry(refused, e)?,
-            Ok(None) => {}
-        }
     }
     match super::open_splits::any(kernel, original, faces) {
         Ok(false) => return Err(refused),
@@ -6329,34 +6320,18 @@ fn shell_trying_splits(
     }
 }
 
-/// (#34749 review) What is left of the refusal `refused` of a shell once its try with the closing
-/// strips split has failed with `retry`: a retry refused too says nothing about the shell that was
-/// asked for, so the first refusal stands as it is; a fault of the kernel in it is said beside
-/// that refusal, so it is reported and not lost.
+/// The strips of the working copy `b` split where their inset by `wall` closes along a part of
+/// their length ([`super::closing_strips::split`]); none where no strip closes so, or where finding
+/// them fails, and the shell is then made of the strips as they are. Worked out from the body before
+/// anything is offset (solidcraft#40644): such a strip has two rails that run together, whatever is
+/// built beside it, so nothing has to be refused first to tell. The copy is private and its shell
+/// may still be refused, so the caller's observer hears nothing of the split
+/// ([`super::cancel::privately`], #34749 review).
 ///
 /// # Errors
 ///
-/// `retry` itself where it is no answer about the body: a cancellation, or a call that is not
-/// ported or asks its caller to prepare geometry ([`SolidError::is_port_failure`]).
-fn refused_beside_retry(refused: SolidError, retry: SolidError) -> Result<SolidError> {
-    if retry.is_cancelled() || retry.is_port_failure() {
-        return Err(retry);
-    }
-    Ok(if retry.is_defect() {
-        refused.with_retry("with its closing strips split", retry)
-    } else {
-        refused
-    })
-}
-
-/// The strips of the working copy `b` split where their inset by `wall` closes
-/// ([`super::closing_strips::split`]). The copy is private and its shell may still be refused, so
-/// the caller's observer hears nothing of the split ([`super::cancel::privately`], #34749 review).
-///
-/// # Errors
-///
-/// Those of the split; [`OffsetFailure::LoopGapUncertified`] where nothing is split: the shell
-/// would be refused as it was at first, and that refusal is the one shown.
+/// A cancellation, a call that is not ported or asks its caller to prepare geometry, and a fault of
+/// the kernel, which is no answer about the strips.
 fn split_closing_strips(
     kernel: &mut Kernel,
     b: &mut Brep,
@@ -6364,11 +6339,22 @@ fn split_closing_strips(
     wall: f64,
     tan_tol: f64,
 ) -> Result<super::closing_strips::Splits> {
-    let nothing = OffsetFailure::LoopGapUncertified { face: None };
-    super::cancel::privately(kernel, |kernel| {
-        super::closing_strips::split(kernel, b, open, wall, tan_tol)
-    })?
-    .ok_or_else(|| Failure::new(OP_SHELL, nothing).into_error())
+    let closes = super::closing_strips::any(kernel, b, open, wall, tan_tol);
+    if !super::p1::ignored_unless_defect(closes)?.unwrap_or(false) {
+        return Ok(super::closing_strips::Splits::default());
+    }
+    // on a copy of its own: a split that fails half way leaves `b` as it was
+    let mut trial = b.clone_standing_for_self_keeping_definitions()?;
+    let split = super::cancel::privately(kernel, |kernel| {
+        super::closing_strips::split(kernel, &mut trial, open, wall, tan_tol)
+    });
+    Ok(match super::p1::ignored_unless_defect(split)?.flatten() {
+        Some(strips) => {
+            *b = trial;
+            strips
+        }
+        None => super::closing_strips::Splits::default(),
+    })
 }
 
 /// The tangency tolerance, in degrees, the offset that shells `original` works with
@@ -6743,6 +6729,7 @@ fn shell_cutting_necks(
     options: ShellOptions,
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
+    mated: &mut bool,
 ) -> Result<Option<Brep>> {
     let t = -options.offset.distance;
     let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
@@ -6764,7 +6751,7 @@ fn shell_cutting_necks(
         false,
         &super::closing_strips::Splits::default(),
         LoopGaps::default(),
-        &mut false,
+        mated,
         notifications,
     ) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
@@ -6776,10 +6763,7 @@ fn shell_cutting_necks(
 /// The offset of a shell ([`run_shell_offset_closing`]). (Not upstream, solidcraft#37182) A
 /// sharp inward shell of a solid whose offset faces do not merge, a corner needing a tolerance
 /// that reaches another one, is offset again with the narrow gaps in their loops closed too
-/// ([`LoopGaps::PastTolerance`]). (#34749) Where a corner was grown over a gap in the first run,
-/// it is offset first with that gap bridged ([`LoopGaps::BridgedPastTenTolerances`]): the grown
-/// corner can be the one that reaches another, as at a wall of 1.01 mm of
-/// `a_block_lofted_to_a_cylinder_about_its_middle_shells_closed` (solidcore-ops), which pins this.
+/// ([`LoopGaps::PastTolerance`]). `mated` is set where a parted tangent edge was mated.
 /// Where no run makes a solid, the first refusal stands.
 ///
 /// # Errors
@@ -6792,8 +6776,8 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
+    mated: &mut bool,
 ) -> Result<Brep> {
-    let mut grown = false;
     let refused = match run_shell_offset_closing(
         kernel,
         original,
@@ -6802,7 +6786,7 @@ fn run_shell_offset(
         notifications,
         splits,
         LoopGaps::default(),
-        &mut grown,
+        mated,
     ) {
         Err(e)
             if options.offset.distance < 0.0
@@ -6817,28 +6801,24 @@ fn run_shell_offset(
         }
         made => return made,
     };
-    let bridged = grown.then_some(LoopGaps::BridgedPastTenTolerances);
-    for gaps in bridged.into_iter().chain([LoopGaps::PastTolerance]) {
-        match run_shell_offset_closing(
-            kernel,
-            original,
-            options,
-            faces,
-            notifications,
-            splits,
-            gaps,
-            &mut false,
-        ) {
-            Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
-            Err(e) if e.is_cancelled() => return Err(e),
-            _ => {}
-        }
+    match run_shell_offset_closing(
+        kernel,
+        original,
+        options,
+        faces,
+        notifications,
+        splits,
+        LoopGaps::PastTolerance,
+        mated,
+    ) {
+        Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
+        Err(e) if e.is_cancelled() => return Err(e),
+        _ => {}
     }
     Err(refused)
 }
 
-/// One run of [`run_shell_offset`], closing the `gaps` in the offset faces' loops; `grown` is set
-/// where a corner was grown over one of them.
+/// One run of [`run_shell_offset`], closing the `gaps` in the offset faces' loops.
 #[allow(clippy::too_many_arguments)]
 fn run_shell_offset_closing(
     kernel: &mut Kernel,
@@ -6848,7 +6828,7 @@ fn run_shell_offset_closing(
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
     gaps: LoopGaps,
-    grown: &mut bool,
+    mated: &mut bool,
 ) -> Result<Brep> {
     // Both a consumed protrusion and a chart seam crossed by an expanding bore
     // change the cavity's boundary, not the skin shell_difference subtracts from.
@@ -6866,7 +6846,7 @@ fn run_shell_offset_closing(
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
         if let Some(cavity) =
-            super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
+            super::past_opening::cavity(kernel, &attributed, faces, options, mated, notifications)?
         {
             return Ok(cavity);
         }
@@ -6896,7 +6876,7 @@ fn run_shell_offset_closing(
         let rim_triangles = triangles && !open.is_empty();
         // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length
         // is split there, and its closed pieces are taken out
-        let strips = if splits == OpenSplits::JoinedStripsSplit {
+        let strips = if splits == OpenSplits::Joined {
             let tan_tol = tangency_tol_of(kernel, &source, options, &open);
             split_closing_strips(kernel, &mut source, &open, t, tan_tol)?
         } else {
@@ -6930,7 +6910,7 @@ fn run_shell_offset_closing(
             SolidOffsetOptions::default(),
             notifications,
         );
-        *grown |= executive.corner_grown_over_gap;
+        *mated |= executive.parted_edge_mated;
         return made;
     };
     super::isolated::shell_offset(
@@ -6941,7 +6921,7 @@ fn run_shell_offset_closing(
         rim_triangles,
         &strips,
         gaps,
-        grown,
+        mated,
         notifications,
     )
 }
@@ -8765,6 +8745,7 @@ mod tests {
                     &[],
                     &mut notifications.context(),
                     OpenSplits::Joined,
+                    &mut false,
                 )
             },
             SM_ERR_NULL_POINTER,
@@ -10910,7 +10891,8 @@ mod tests {
     /// 36,000 less the chamfer's `(4^3 - 2^3) / 0.3`. With the wide end open, 5 mm (closed up to
     /// `x = 18.49`); with the narrow end open, 3.6 mm (up to `x = 2.11`).
     ///
-    /// The split is asked for here; a shell of planes builds without it, to the same volume.
+    /// [`OpenSplits::Joined`] splits the strip; [`OpenSplits::Apart`] does not, and a shell of planes
+    /// builds without it, to the same volume.
     #[test]
     fn a_shell_with_a_strip_split_has_the_volume_of_its_planes() {
         use super::super::closing_strips::tests::{closes_at, end_face, widening_chamfer};
@@ -10933,7 +10915,7 @@ mod tests {
             let open_part = x1 - closes_at(t);
             let cavity = (x1 - x0) * left * left - open_part * open_part * open_part / 2400.0;
             let want = 36_000.0 - (64.0 - 8.0) / 0.3 - cavity;
-            for splits in [OpenSplits::JoinedStripsSplit, OpenSplits::Joined] {
+            for splits in [OpenSplits::Joined, OpenSplits::Apart] {
                 let mut made = shell_trying_clearances(&mut k, &b, options, &open, splits)
                     .unwrap_or_else(|e| panic!("{t} {splits:?}: {e}"))
                     .shell;
@@ -10945,32 +10927,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// (#34749 review) What a shell's try with its closing strips split leaves of the first
-    /// refusal: a cancellation and an unported call come back themselves, a fault of the kernel is
-    /// said beside the refusal, and a refusal of the try changes nothing. Before, all but the
-    /// cancellation were dropped without a word.
-    #[test]
-    fn a_fault_in_the_try_with_strips_split_is_not_lost() {
-        let failure = |cause: OffsetFailure| Failure::new(OP_SHELL, cause).into_error();
-        let refused = || failure(OffsetFailure::LoopGapUncertified { face: None });
-        for stops in [
-            SolidError::cancelled(OP_SHELL),
-            SolidError::unported("a_call", "not ported"),
-        ] {
-            let left = refused_beside_retry(refused(), stops.clone());
-            assert_eq!(left, Err(stops));
-        }
-        let why = "a face lost its loop";
-        let fault = failure(OffsetFailure::Defect { why });
-        assert!(fault.is_defect() && !fault.is_port_failure());
-        let left = refused_beside_retry(refused(), fault).unwrap();
-        let (left, first) = (left.to_string(), refused().to_string());
-        assert!(left.starts_with(&first) && left.contains(why), "{left}");
-        let retry = failure(OffsetFailure::ShellTangentCurveUncertified);
-        assert!(!retry.is_defect());
-        assert_eq!(refused_beside_retry(refused(), retry), Ok(refused()));
     }
 
     /// (#34749 review) The observer of a shell hears nothing of the strips split on its working

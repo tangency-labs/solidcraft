@@ -29,7 +29,7 @@ pub(super) fn shell_offset(
     recharted_shell_triangles: bool,
     splits: &super::closing_strips::Splits,
     loop_gaps: LoopGaps,
-    grown: &mut bool,
+    mated: &mut bool,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
     let cavity = private_cavity(
@@ -40,16 +40,15 @@ pub(super) fn shell_offset(
         recharted_shell_triangles,
         splits,
         loop_gaps,
-        grown,
+        mated,
     )?;
     adopt(cavity, caller)
 }
 
 /// The cavity of `source` (`open` kept) under private notifications: it carries the
 /// source's attributes and names its geometry by its own private identities, and is not
-/// yet registered with any caller ([`adopt`]). `grown` is set where a corner was grown over a
-/// short gap ([`OffsetExecutive::corner_grown_over_gap`](super::OffsetExecutive)), also where the
-/// offset is then refused.
+/// yet registered with any caller ([`adopt`]). `mated` is set where a parted tangent edge was
+/// mated ([`OffsetExecutive::parted_edge_mated`](super::OffsetExecutive)).
 ///
 /// # Errors
 ///
@@ -63,7 +62,7 @@ pub(super) fn private_cavity(
     recharted_shell_triangles: bool,
     splits: &super::closing_strips::Splits,
     loop_gaps: LoopGaps,
-    grown: &mut bool,
+    mated: &mut bool,
 ) -> Result<Brep> {
     let wall = -options.offset.distance;
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
@@ -114,7 +113,7 @@ pub(super) fn private_cavity(
             SolidOffsetOptions::default(),
             &mut private,
         );
-        *grown |= executive.corner_grown_over_gap;
+        *mated |= executive.parted_edge_mated;
         made
     })();
     source.set_key(saved_key);

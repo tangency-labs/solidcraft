@@ -995,6 +995,9 @@ pub trait OffsetExecutive<O> {
     fn note_inverted_face(&mut self, offset_face: O) {
         let _ = offset_face;
     }
+    /// Not upstream (#34749): notes that a tangent edge whose offset copies part was mated;
+    /// nothing unless the adapter keeps it.
+    fn note_parted_edge_mated(&mut self) {}
     /// Not upstream: notes original edge use `original`, whose mated offset reached no
     /// neighbour's offset at either end (see `TrimmedEdge::unreached`); nothing unless
     /// the adapter keeps it.
@@ -11750,12 +11753,13 @@ impl OffsetGeometryCreation {
     }
 
     /// Whether the edges of offset edge uses `a` and `b`, one tangent edge offset by each of its
-    /// faces, part by more than half the B-rep's tolerance somewhere ([`curve_lies_on`] at a
-    /// quarter, half and three quarters, and each curve's two ends, both ways round) (not
-    /// upstream, #34749; the ends, #34749 review). The stitch
-    /// joins two such copies by widening the kept edge's tolerance to twice their gap, so
-    /// beyond half the B-rep's tolerance the joined edge would no longer fit it; nearer
-    /// copies are left to extend and trim as before.
+    /// faces, part somewhere by more than the stitch can join ([`curve_lies_on`] at a quarter,
+    /// half and three quarters, and each curve's two ends, both ways round) (not upstream,
+    /// #34749; the ends, #34749 review). The stitch joins two such copies by widening the kept
+    /// edge's tolerance to up to twice their gap, and the check refuses an edge as wide as
+    /// [`LARGE_SMALL_SIZE_RATIO`](crate::geom::tol::LARGE_SMALL_SIZE_RATIO) times the B-rep's
+    /// tolerance (SMLib's tests #59 and #82). So half of that is the widest gap left to it: over
+    /// 755 shells of three lofted bodies none was refused under 0.0074 mm, against 0.005 here.
     fn copies_part<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &impl OffsetBrep<O>,
@@ -11770,7 +11774,7 @@ impl OffsetGeometryCreation {
             .ok_or(dangling("edge use without edge"))?;
         let ca = brep.edge_curve(ea)?.ok_or(dangling("edge without curve"))?;
         let cb = brep.edge_curve(eb)?.ok_or(dangling("edge without curve"))?;
-        let half = brep.brep_tolerance(ea)? / 2.0;
+        let half = brep.brep_tolerance(ea)? * crate::geom::tol::LARGE_SMALL_SIZE_RATIO / 2.0;
         let (ia, ib) = (brep.edge_interval(ea)?, brep.edge_interval(eb)?);
         let (ca, cb) = (curve_of(brep, ca)?, curve_of(brep, cb)?);
         // the ends too: copies that agree between their ends may part at one
@@ -12345,18 +12349,16 @@ impl OffsetGeometryCreation {
                 }
             }
 
-            // Not upstream (#34749), asked for by `Kernel::mate_parted_tangent_edges`: faces
-            // tangent only within the tangency tolerance (0.18 degrees apart along the long
-            // side edges of #20595's lofted body) offset their edge to two copies that part by
-            // up to `d * angle` (0.0063 at 2 mm, 0.0078 at 2.5). Extended and trimmed apart,
-            // the stitch joins them by widening the edge's tolerance past what the B-rep allows
-            // (SMLib's tests #59 and #82) from 2.5 on. Their offset surfaces still cross along
-            // the edge: such an edge is mated as one whose faces meet at an angle, and is
-            // extended and trimmed as before where the copies lie within half the B-rep's
-            // tolerance of each other ([`Self::copies_part`]) or the mate finds no curve. Off
-            // by default: where the stitch's edge fits, upstream's construction stands (near
-            // tangent surfaces cross at a shallow angle, and their crossing can bend sharply).
-            if k.mate_parted_tangent_edges && tan_sec && !lamina {
+            // Not upstream (#34749, #40644): faces tangent only within the tangency tolerance
+            // (0.18 degrees apart along the long side edges of #20595's lofted body) offset their
+            // edge to two copies that part by up to `d * angle` (0.0063 at 2 mm, 0.0078 at 2.5).
+            // Extended and trimmed apart, the stitch joins them by widening the edge's tolerance,
+            // from 2.25 mm on past what the B-rep allows (SMLib's tests #59 and #82). Their offset
+            // surfaces still cross along the edge, so where the copies part that far
+            // ([`Self::copies_part`]) the edge is mated as one whose faces meet at an angle. Nearer
+            // copies, and an edge whose mate finds no curve, are extended and trimmed as upstream.
+            // Only for an inset of whole faces, a shell's cavity: the other offsets keep their edges.
+            if tan_sec && !lamina && executive.inset() && !executive.is_local_operation() {
                 if let (Some(other), Some(off), Some(other_off)) =
                     (other_original_edgeuse, offset_edgeuse, other_offset_edgeuse)
                 {
@@ -12373,6 +12375,7 @@ impl OffsetGeometryCreation {
                         ))?
                         .is_some()
                     {
+                        executive.note_parted_edge_mated();
                         return Ok(out);
                     }
                 }

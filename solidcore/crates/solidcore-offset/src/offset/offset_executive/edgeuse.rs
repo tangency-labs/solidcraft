@@ -1630,6 +1630,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn note_parted_edge_mated(&mut self) {
+        self.inner.parted_edge_mated = true;
+    }
+
     fn note_unreached_edgeuse(&mut self, original: Handle) {
         if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
             self.inner.unreached_edgeuses.insert(u);

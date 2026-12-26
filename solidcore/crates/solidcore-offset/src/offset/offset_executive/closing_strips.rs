@@ -1476,9 +1476,9 @@ pub(super) mod tests {
     /// `SLOPE^2 200^3 / 3`. With a bulge of 0.55 mm at `x = 131.5`, 3.09 mm from the next section on
     /// each side, the strip is 4.72 mm from the edge `y = z = 5` there: leaving it out makes the
     /// wall 4.72 mm and the cavity 0.183 mm3 too large (the square of what the bulge's own offset
-    /// takes from the corner, along it). So the shell is built with the bulge, or refused as it is
-    /// without the split: the bulge curves with a radius of 3.3 mm, and its inset folds. No other
-    /// failure passes, so a fault of the kernel does not count as the refusal.
+    /// takes from the corner, along it). So the shell is built with the bulge, or refused: the bulge
+    /// curves with a radius of 3.3 mm, so its inset folds, and with the strip split the loops there
+    /// leave a gap. No other failure passes, so a fault of the kernel does not count as the refusal.
     #[test]
     fn a_strip_that_opens_between_two_sections_is_not_left_out() {
         use crate::error::offset::OffsetFailure;
@@ -1509,8 +1509,16 @@ pub(super) mod tests {
                     assert!((got - want).abs() < 0.02, "{high}: {got} against {want}");
                 }
                 Err(e) => {
-                    let folds = matches!(e.offset_failure(), Some(OffsetFailure::Folds { .. }));
-                    assert!(high > 0.0 && folds, "{high}: not the bulge's fold: {e}");
+                    let of_the_bulge = matches!(
+                        e.offset_failure(),
+                        Some(
+                            OffsetFailure::Folds { .. } | OffsetFailure::LoopGapUncertified { .. }
+                        )
+                    );
+                    assert!(
+                        high > 0.0 && of_the_bulge,
+                        "{high}: not the bulge's fold: {e}"
+                    );
                 }
             }
             // the strip against the edge its neighbours' insets meet in, where it is closed

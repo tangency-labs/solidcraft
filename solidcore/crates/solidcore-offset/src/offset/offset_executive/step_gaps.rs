@@ -81,18 +81,13 @@ pub(super) enum LoopGaps {
     /// has the short edge between them. A corner grown over both of them on the round's inset
     /// reaches that edge's other end, and the two faces do not merge.
     PastTolerance,
-    /// (not upstream, #34749) The same as [`Self::PastTenTolerances`], each with a bridge however
-    /// short, none by its vertex's grown tolerance: for a shell whose faces did not merge with a
-    /// corner grown so. That is the closing of every gap without #34749, so a shell that builds
-    /// with it is not lost to the growing.
-    BridgedPastTenTolerances,
 }
 
 impl LoopGaps {
     /// The widest gap left open beside edges of tolerance `edge_tolerance`.
     fn left_open(self, edge_tolerance: f64) -> f64 {
         match self {
-            Self::PastTenTolerances | Self::BridgedPastTenTolerances => 10.0 * edge_tolerance,
+            Self::PastTenTolerances => 10.0 * edge_tolerance,
             Self::PastTolerance => edge_tolerance,
         }
     }
@@ -1478,15 +1473,13 @@ impl OffsetExecutive {
                         // both ends within the vertex's tolerance: the joint is covered, as a gap
                         // of a few tolerances is closed in `close_loop_gap` (#34749). In the run
                         // that closes the narrow gaps too (#37182), one with an end at the vertex
-                        // is bridged instead, as there, and in the run that grows no corner
-                        // every one is
+                        // is bridged instead, as there
                         let vt = b.vertex(v)?.tolerance.min(tolerance_gap(b));
                         let bridged = match self.loop_gaps {
                             LoopGaps::PastTenTolerances => false,
                             LoopGaps::PastTolerance => {
                                 (end.distance(sv) <= tol) != (start.distance(sv) <= tol)
                             }
-                            LoopGaps::BridgedPastTenTolerances => true,
                         };
                         if !bridged && end.distance(sv) <= vt && start.distance(sv) <= vt {
                             continue;
@@ -2197,16 +2190,16 @@ impl OffsetExecutive {
         // body's vertex/edge gaps must (docs/validity-and-tolerances.md, #34749 review).
         // Not in the run that closes the narrow gaps too (#37182): it is made because a corner
         // grown over both ends did not merge, so there every gap past the tolerance is bridged.
-        // Where a corner grown here did not merge, the shell is made again with the bridge
-        // ([`LoopGaps::BridgedPastTenTolerances`]).
+        // The corner's offsets on the other faces are closed the same way, or none is
+        // ([`Self::corner_grows`], #40644).
         let gap_length = vertex_point.distance(gap_end);
         let grown = max2(2.0 * gap_length, b.tolerance());
         if self.loop_gaps == LoopGaps::PastTenTolerances
             && gap_length <= tolerance_gap(b)
+            && self.corner_grows(kernel, original, b, original_vertex)?
             && ball_is_clear(kernel, b, v, grown, |w| self.are_copies(original, b, v, w))?
         {
             crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
-            self.corner_grown_over_gap = true;
             return Ok(None);
         }
 
@@ -4663,8 +4656,8 @@ fn tolerance_gap(b: &Brep) -> f64 {
     TOLERANCE_GAP_FACTOR * b.tolerance()
 }
 
-/// Not upstream (#34749), asked for by [`Kernel::mate_parted_tangent_edges`]: mends the trims of a
-/// shell that turn too sharply for the check (`SmBSplineCurve::Test #13`) or kink at a knot
+/// Not upstream (#34749), for a shell with a parted tangent edge mated
+/// ([`OffsetExecutive::parted_edge_mated`]): mends the trims of a shell that turn too sharply for the check (`SmBSplineCurve::Test #13`) or kink at a knot
 /// (`Test #7`), and the curves of their edges with them.
 ///
 /// Two offset walls that meet at a thousandth of a radian cross where the error of their fits
@@ -6601,6 +6594,65 @@ impl OffsetExecutive {
             }
         }
         Ok(found)
+    }
+
+    /// Not upstream (#40644): whether the short gaps in the loops at the offsets of `corner`, a
+    /// vertex of `original`, are closed by their tolerance ([`ball_is_clear`]), and not each by a
+    /// bridge. `true` where `corner` is not known: the caller's own ball then decides alone.
+    ///
+    /// Each face round the corner has an offset of it of its own until the faces are merged, and
+    /// the merge makes one vertex of them, whose tolerance covers them all. A bridge in one face
+    /// is an edge that ends at that vertex, a gap's length away: where the vertex is grown over a
+    /// gap in another face it reaches the bridge's far end, and the merge refuses it
+    /// (`certified_vertex_gaps`). So the corner is decided once and for all of its offsets, by the
+    /// widest gap among them: every gap is within [`tolerance_gap`], and the ball of twice that gap
+    /// about each offset is clear; or each gap is bridged.
+    ///
+    /// Pinned by `a_block_lofted_to_a_cylinder_about_its_middle_shells_closed` (solidcore-ops): with
+    /// each face deciding for itself, its wall of 1.01 mm built only in a second run without grown
+    /// corners. Bridged everywhere, eight walls of the #25995 dome were refused.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ball_is_clear`] and of the topology queries.
+    fn corner_grows(
+        &mut self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        corner: Option<VertexId>,
+    ) -> Result<bool> {
+        let Some(corner) = corner else {
+            return Ok(true);
+        };
+        if let Some(&grows) = self.corner_grows.get(&corner) {
+            return Ok(grows);
+        }
+        let mut offsets = Vec::new();
+        for &w in b.vertex_list() {
+            kernel.check_cancelled(OP)?;
+            if self.original_vertex(original, b, w)? == Some(corner) {
+                offsets.push(w);
+            }
+        }
+        let mut widest = 0.0_f64;
+        for &w in &offsets {
+            let at = b.vertex(w)?.point;
+            for e in crate::topology::vertex::edges(b, w, None)? {
+                for u in edge::edgeuses(b, e, None, None)? {
+                    if edgeuse_vertex(b, u)? == w {
+                        widest = max2(widest, point_at(kernel, b, u, 0.0)?.distance(at));
+                    }
+                }
+            }
+        }
+        let grown = max2(2.0 * widest, b.tolerance());
+        let mut grows = widest <= tolerance_gap(b);
+        for &w in &offsets {
+            grows = grows && ball_is_clear(kernel, b, w, grown, |o| Ok(offsets.contains(&o)))?;
+        }
+        self.corner_grows.insert(corner, grows);
+        Ok(grows)
     }
 
     /// Whether offset vertices `v` and `w` are copies of one another on neighbouring offset faces
