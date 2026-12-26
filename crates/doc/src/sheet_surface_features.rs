@@ -2112,11 +2112,33 @@ impl SurfaceSheet {
     }
 
     /// Where a fold along the line from `a` to `b` lies when the side `stays` stays (see
-    /// [`SurfaceSheet::add_fold`]): where the panel it folds lies in space, and the unit vector
-    /// across the line toward the side that moves, in that panel's chart.
-    pub(crate) fn fold_toward(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, flip: bool, stays: FoldSide) -> Result<(Rigid3, Vec2)> {
+    /// [`SurfaceSheet::add_fold`]): where the panel it folds lies in space, the unit vector across
+    /// the line toward the side that moves, in that panel's chart, and how far the panel reaches
+    /// from the line on the side that stays and on the side that moves. In place of `stays`, the
+    /// fixed point, if any, that [`Self::fold_side`] picks a side by: the side it tries first.
+    pub(crate) fn fold_toward(
+        &self,
+        (a, b): (Vec3, Vec3),
+        angle: f64,
+        radius: f64,
+        flip: bool,
+        stays: std::result::Result<FoldSide, Option<Vec3>>,
+    ) -> Result<(Rigid3, Vec2, [f64; 2])> {
         let f = self.fold_setup(a, b, angle, radius, flip)?;
-        Ok((f.place, if stays == FoldSide::Left { f.across } else { -f.across }))
+        let moves_across = match stays {
+            Ok(side) => side == FoldSide::Left,
+            Err(Some(fixed)) => {
+                let q = f.place.inverse().point(fixed);
+                cad_geom::sketch::width_across(f.line[0], f.line[1], Vec2::new(q.x, q.y)) < 0.0
+            }
+            Err(None) => {
+                let (along, against) = self.held_beside(&f, cad_geom::sketch::along(f.line[0], f.across), false)?;
+                along <= against
+            }
+        };
+        let n = if moves_across { f.across } else { -f.across };
+        let (from, (lo, hi)) = (cad_geom::sketch::along(f.line[0], n), extent(&f.region, n));
+        Ok((f.place, n, [from - lo, hi - from]))
     }
 
     /// What a fold works on, whichever side stays (see [`SurfaceSheet::add_fold`]).
@@ -5030,7 +5052,7 @@ fn band(region: &Region2, n: Vec2, from: f64, to: f64) -> Result<Vec<Region2>> {
 /// curves furthest along `w` and against it (see [`crate::sheet_surface_cuts::extremes`]): the
 /// outline's own where it is made of lines and arcs, and reaching at least as far where it has
 /// any other curve.
-fn extent(r: &Region2, w: Vec2) -> (f64, f64) {
+pub(crate) fn extent(r: &Region2, w: Vec2) -> (f64, f64) {
     let pts = r.outer.segs.iter().flat_map(|s| crate::sheet_surface_cuts::extremes(s, &[w]));
     pts.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.dot(w)), hi.max(q.dot(w))))
 }
