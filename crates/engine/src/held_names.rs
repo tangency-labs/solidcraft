@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use solidcraft_doc::{Feature, FeatureKind, FeatureResult};
 
-use crate::Session;
+use crate::{MadeBodies, Session, made_in};
 
 /// A body made anew can be the source of another one made anew, whose name follows: as many times as
 /// names are looked at again.
@@ -43,8 +43,12 @@ impl Session {
             if held.is_empty() {
                 break;
             }
+            // What was read here is not read again as the names are pinned.
+            let mut known = std::mem::take(&mut self.made_bodies);
             let features = self.doc.features.iter().enumerate().filter(|(_, f)| made.is_none_or(|id| f.id == id));
-            let renumbered: Vec<Feature> = features.filter_map(|(at, f)| self.renumbered(f, self.result_at(at, f)?, &held, made.is_some())).collect();
+            let renumbered: Vec<Feature> =
+                features.filter_map(|(at, f)| self.renumbered(f, self.result_at(at, f)?, &mut known, &held, made.is_some())).collect();
+            self.made_bodies = known;
             if renumbered.is_empty() {
                 break;
             }
@@ -64,8 +68,9 @@ impl Session {
     }
 
     /// `f` with other names stored for its new bodies, where one of them has a name in `held`; `None`
-    /// where none has. `just_made`: all its bodies are new.
-    fn renumbered(&self, f: &Feature, r: &FeatureResult, held: &BTreeSet<String>, just_made: bool) -> Option<Feature> {
+    /// where none has. `just_made`: all its bodies are new. The names of its bodies are taken from `known`
+    /// ([`Session::made_bodies`]) while it was read from the same state.
+    fn renumbered(&self, f: &Feature, r: &FeatureResult, known: &mut MadeBodies, held: &BTreeSet<String>, just_made: bool) -> Option<Feature> {
         // Frame Members keep their names by line. An import's bodies are put in their components by name
         // as they are read, and are numbered there.
         if r.skipped
@@ -74,13 +79,15 @@ impl Session {
         {
             return None;
         }
-        let (left_out, layout) = (r.state.pattern_left_out(f.id), r.state.pattern_body_layout(f.id));
-        let of = |kept: bool| -> Vec<String> {
-            r.state.bodies.iter().filter(|b| b.feature == f.id && b.kept_removed == kept).map(|b| b.name.clone()).collect()
-        };
-        let (mut bodies, mut kept) = (of(false), of(true));
+        let made = made_in(known.remove(&f.id), f.id, &r.state);
+        let (_, bodies, kept) = known.entry(f.id).or_insert(made);
         // The pieces of a join are only looked at as it is made: until then they have no name stored.
         let mut pieces = if just_made { r.state.split_off(f.id).to_vec() } else { Vec::new() };
+        if !bodies.iter().chain(kept.iter()).chain(&pieces).any(|name| held.contains(name)) {
+            return None;
+        }
+        let (mut bodies, mut kept) = (bodies.clone(), kept.clone());
+        let (left_out, layout) = (r.state.pattern_left_out(f.id), r.state.pattern_body_layout(f.id));
         // The copies of a joined pattern that touch leave their names waiting in their places.
         if f.pieces_touch(bodies.len(), layout) {
             return None;

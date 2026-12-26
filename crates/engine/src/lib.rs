@@ -1718,7 +1718,20 @@ pub type EasyPrintUpload = Arc<dyn Fn(&str, Vec<u8>) -> std::result::Result<(), 
 /// See [`Session::made_bodies`].
 /// Per feature: the state read, the names of the bodies it made there, and apart from them the
 /// names of the bodies of material its cut kept (#29393), which are stored in their own list.
-type MadeBodies = std::collections::HashMap<u64, (std::sync::Weak<ModelState>, Vec<String>, Vec<String>)>;
+type MadeBodies = std::collections::HashMap<u64, MadeIn>;
+type MadeIn = (std::sync::Weak<ModelState>, Vec<String>, Vec<String>);
+
+/// The entry of [`MadeBodies`] for feature `id`, whose result is `state`: `known` while it was read
+/// from this very state, else read from it.
+fn made_in(known: Option<MadeIn>, id: u64, state: &Arc<ModelState>) -> MadeIn {
+    known.filter(|(read, _, _)| std::sync::Weak::as_ptr(read) == Arc::as_ptr(state)).unwrap_or_else(|| {
+        #[cfg(test)]
+        tests::made_bodies_read::record();
+        let (kept, made): (Vec<&solidcraft_doc::ModelBody>, Vec<_>) = state.bodies.iter().filter(|b| b.feature == id).partition(|b| b.kept_removed);
+        let names = |bodies: Vec<&solidcraft_doc::ModelBody>| bodies.into_iter().map(|b| b.name.clone()).collect();
+        (Arc::downgrade(state), names(made), names(kept))
+    })
+}
 
 /// What the joints' last solve after a change to the design said of the joints it could not apply
 /// and of those in conflict, each joint's why by its id (#27039). The Browser and the History mark
@@ -5464,15 +5477,7 @@ impl Session {
             let r = self.model.results.get(i).filter(|r| r.id == f.id).or_else(|| self.model.result(f.id));
             let Some(r) = r.filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
             let layout = r.state.pattern_body_layout(f.id);
-            let made = match known.remove(&f.id).filter(|(state, _, _)| std::sync::Weak::as_ptr(state) == Arc::as_ptr(&r.state)) {
-                Some(entry) => made_bodies.entry(f.id).or_insert(entry),
-                None => made_bodies.entry(f.id).or_insert_with(|| {
-                    let (kept, made): (Vec<&solidcraft_doc::ModelBody>, Vec<_>) =
-                        r.state.bodies.iter().filter(|b| b.feature == f.id).partition(|b| b.kept_removed);
-                    let names = |bodies: Vec<&solidcraft_doc::ModelBody>| bodies.into_iter().map(|b| b.name.clone()).collect();
-                    (Arc::downgrade(&r.state), names(made), names(kept))
-                }),
-            };
+            let made = made_bodies.entry(f.id).or_insert_with(|| made_in(known.remove(&f.id), f.id, &r.state));
             let kept: Vec<&str> = made.2.iter().map(String::as_str).collect();
             let made: Vec<&str> = made.1.iter().map(String::as_str).collect();
             reserve.extend(
