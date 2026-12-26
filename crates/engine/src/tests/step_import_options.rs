@@ -7,6 +7,7 @@ use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_bodies, step_export_products};
 
 use super::run;
+use crate::schema::output_schema_for;
 use crate::*;
 
 /// A frame as a Y-up file has it, in a STEP file in a fresh temp directory: a plate 40 wide,
@@ -941,4 +942,295 @@ fn a_bar_with_tiny_rounds_saved_open_by_0_70_0_becomes_a_solid() {
     let volume = 8.0 + 3.5 * u - u * u - 2.0 * r * r * (t - std::f64::consts::FRAC_PI_8);
     let got = bar["volume_mm3"].as_f64().unwrap();
     assert!((got - volume).abs() < 1e-8, "{got} against {volume}");
+}
+
+/// `text` with a box of 12 triangles, between the corners `min` and `max`, as a shape `LOD_1` of
+/// the part whose exact shape it holds; with `named`, the file names it an alternative of that shape.
+fn with_box_mesh(text: &str, min: [f64; 3], max: [f64; 3], named: bool) -> String {
+    with_part_mesh(text, 0, min, max, named)
+}
+
+/// [`with_box_mesh`] for the part whose exact shape is number `part` in the file, from 0: the
+/// mesh is #9002 for the first, #9102 for the second and so on.
+fn with_part_mesh(text: &str, part: usize, [x, y, z]: [f64; 3], [u, v, w]: [f64; 3], named: bool) -> String {
+    let ids = |line: &str| -> Vec<u64> {
+        line.split('#').skip(1).map(|t| t.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()).collect()
+    };
+    let all = |start: &str| -> Vec<Vec<u64>> { text.lines().filter(|l| l.contains(start)).map(ids).collect() };
+    let exact = all("=ADVANCED_BREP_SHAPE_REPRESENTATION(").remove(part);
+    // The part's representation, which the exact one is linked to, and the shape it is given.
+    let given_shape = all("=SHAPE_REPRESENTATION_RELATIONSHIP(").iter().find(|link| link[2] == exact[0]).unwrap()[1];
+    let shape = all("=SHAPE_DEFINITION_REPRESENTATION(").iter().find(|given| given[2] == given_shape).unwrap()[1];
+    let context = exact.last().unwrap();
+    let corners = [[x, y, z], [u, y, z], [u, v, z], [x, v, z], [x, y, w], [u, y, w], [u, v, w], [x, v, w]];
+    let points = corners.map(|[a, b, c]| format!("({a:?},{b:?},{c:?})")).join(",");
+    let triangles = "(1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)";
+    let id = |n: usize| 9000 + 100 * part + n;
+    let name = if named { format!("#{}=NAME_ATTRIBUTE('alternative shape representation',#{});\n", id(5), id(4)) } else { String::new() };
+    let mesh = format!(
+        "#{0}=COORDINATES_LIST('',8,({points}));\n#{1}=TRIANGULATED_FACE('',#{0},8,(),$,(),({triangles}));\n#{2}=TESSELLATED_SOLID('',(#{1}),$);\n\
+         #{3}=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#{2}),#{context});\n#{4}=SHAPE_DEFINITION_REPRESENTATION(#{shape},#{3});\n{name}",
+        id(0),
+        id(1),
+        id(2),
+        id(3),
+        id(4)
+    );
+    let end = text.rfind("ENDSEC;").unwrap();
+    format!("{}{mesh}{}", &text[..end], &text[end..])
+}
+
+fn with_cube_mesh(text: &str, named: bool) -> String {
+    with_box_mesh(text, [0.0; 3], [10.0; 3], named)
+}
+
+/// The bodies' number, their volume in mm³ and their mass in g.
+fn weighed(s: &mut Session) -> (usize, f64, f64) {
+    let m = run(s, "inspect.measure", json!({}));
+    (m["bodies"].as_array().unwrap().len(), m["total"]["volume_mm3"].as_f64().unwrap(), m["total"]["mass_g"].as_f64().unwrap())
+}
+
+/// #36644: a 10 mm cube given as an exact solid and as a mesh the file names an alternative of it
+/// weighs what the cube alone weighs, and the reply lists both shapes. Without the name both come
+/// in and a warning says that both count.
+#[test]
+fn a_part_with_an_alternative_mesh_weighs_once() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-shapes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], &StepHeader::default()).unwrap();
+    let listed = json!([{"part": "Part", "name": "Part", "kind": "exact", "status": "used"}, {"part": "Part", "name": "LOD_1", "kind": "tessellated", "status": "left_out"}]);
+    let path = dir.join("cube.step").to_string_lossy().to_string();
+    for (text, bodies, representations) in
+        [(exact.clone(), 1, Value::Null), (with_cube_mesh(&exact, true), 1, listed), (with_cube_mesh(&exact, false), 2, Value::Null)]
+    {
+        std::fs::write(&path, text).unwrap();
+        let schemas = [
+            ("file.insert_step", output_schema_for::<crate::schema::insert_step::StepInserted>()),
+            ("doc.open", output_schema_for::<crate::schema::file::OpenResult>()),
+        ];
+        for (command, schema) in &schemas {
+            let mut s = Session::default();
+            let reply = run(&mut s, command, json!({"path": path}));
+            assert_eq!(reply["representations"], representations, "{command}: {reply}");
+            assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &reply), "{command}: {reply}");
+            let warned = reply["warnings"].to_string().contains("came in as an exact body and a mesh body, and both count towards its mass");
+            assert_eq!(warned, bodies == 2, "{command}: {reply}");
+            let (count, volume, mass) = weighed(&mut s);
+            assert_eq!(count, bodies, "{command}: {reply}");
+            assert!(
+                (volume - 1000.0 * bodies as f64).abs() < 1e-6 && (mass - 1.29 * bodies as f64).abs() < 1e-9,
+                "{command}: {volume} mm3, {mass} g"
+            );
+        }
+        // Split into files, which takes no mesh body, the reply says the same.
+        if bodies == 1 {
+            let split = json!({"path": path, "split_to_files": true, "split_folder": dir.to_string_lossy(), "overwrite": true});
+            let reply = run(&mut Session::default(), "file.insert_step", split);
+            assert_eq!(reply["representations"], representations, "{reply}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A pin of diameter 20 mm and height 30 mm given as an exact solid and as a coarse mesh, placed
+/// twice: one component with two occurrences of one body, and one row of two in the bill of
+/// materials. A pin is pi 10^2 30 = 9424.778 mm³.
+#[test]
+fn a_part_with_an_alternative_mesh_is_placed_twice_and_listed_once() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-pins-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pin = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+    let product =
+        |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+    let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+    let products = [
+        product("Pair", Vec::new(), vec![(1, at(0.0), "Pin-1".into()), (1, at(50.0), "Pin-2".into())]),
+        product("Pin", vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], Vec::new()),
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("pins.step").to_string_lossy().to_string();
+    std::fs::write(&path, with_box_mesh(&text, [-7.0, -7.0, 0.0], [7.0, 7.0, 30.0], true)).unwrap();
+    let mut s = Session::default();
+    let reply = run(&mut s, "file.insert_step", json!({"path": path}));
+    let shapes = json!([{"part": "Pin", "name": "Pin", "kind": "exact", "status": "used"}, {"part": "Pin", "name": "LOD_1", "kind": "tessellated", "status": "left_out"}]);
+    assert_eq!((&reply["representations"], &reply["warnings"]), (&shapes, &json!([])), "{reply}");
+    assert_eq!(body_names(&s), ["Pin"]);
+    let (min, max) = extent(&s);
+    assert!((min[0] + 10.0).abs() < 0.1 && (max[0] - 60.0).abs() < 0.1, "{min:?} {max:?}");
+    let volume = total_volume(&mut s);
+    assert!((volume - 2.0 * std::f64::consts::PI * 3000.0).abs() < 1e-3, "{volume}");
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    let rows: Vec<_> = bom["rows"].as_array().unwrap().iter().map(|r| (r["definition"].to_string(), r["count"].as_u64())).collect();
+    assert!(matches!(rows.as_slice(), [(name, Some(2))] if name.contains("Pin")), "{bom}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A design made of such a file when each shape came in as a body keeps both when it is opened and
+/// rebuilt; the file inserted again, or read again by Update Links once it changed, gives one.
+#[test]
+fn a_design_with_both_shapes_of_a_part_keeps_them() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-both-shapes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], &StepHeader::default()).unwrap();
+    // The file without the name is read as it was read with the name before the reader knew it:
+    // the design then holds the bodies, tree and names an older one has.
+    let path = dir.join("cube.step");
+    std::fs::write(&path, with_cube_mesh(&exact, false)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let named = with_cube_mesh(&exact, true);
+    let feature = s.doc.features[0].id;
+    let Some(solidcraft_doc::FeatureKind::Import { step, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) else { panic!("an import") };
+    *step = named.as_str().into();
+    let design = dir.join("older.sc").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": design, "cache": false}));
+    std::fs::remove_file(&path).unwrap();
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": design}));
+    opened.settle_recheck(true);
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let before = weighed(&mut opened);
+    assert_eq!(before.0, 2);
+    assert!((before.1 - 2000.0).abs() < 1e-6, "{before:?}");
+    run(&mut opened, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [50, 0, 0]}));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(weighed(&mut opened), before);
+
+    let warning = opened.model.results[0].warning.clone().unwrap_or_default();
+    assert!(warning.contains("both count towards its mass"), "{warning}");
+
+    // The same file inserted into the open design is read by today's rule.
+    std::fs::write(&path, named).unwrap();
+    let reply = run(&mut opened, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(reply["bodies"].as_array().map(Vec::len), Some(1), "{reply}");
+    let after = weighed(&mut opened);
+    assert!(after.0 == 3 && (after.1 - 3000.0).abs() < 1e-6, "{after:?}");
+
+    // So is a linked file that changed: one that names the mesh now leaves one body.
+    std::fs::write(&path, with_cube_mesh(&exact, false)).unwrap();
+    let mut linked = Session::default();
+    run(&mut linked, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(weighed(&mut linked).0, 2);
+    std::fs::write(&path, with_cube_mesh(&exact, true)).unwrap();
+    let updated = run(&mut linked, "component.update_links", json!({}));
+    assert_eq!(updated["failed"], json!([]), "{updated}");
+    assert_eq!(weighed(&mut linked).0, 1, "{updated}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #36644: a design whose part came in as its mesh, because its exact shape could not be read then,
+/// keeps the mesh once the exact shape reads: later steps work on its faces. A design that holds
+/// the exact shape and gets the mesh in its place for a time has one body all along, with the name
+/// it had, and its exact shape again after it.
+#[test]
+fn a_design_keeps_the_shape_it_holds_of_a_part() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-kept-shape-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], &StepHeader::default()).unwrap();
+    let readable = with_cube_mesh(&exact, true);
+    // The same file for a reader that cannot make a body of its exact shape.
+    let brep = readable.lines().find(|l| l.contains("=MANIFOLD_SOLID_BREP(")).unwrap();
+    let (head, shell) = brep.rsplit_once('#').unwrap();
+    let unread =
+        readable.replace(brep, &format!("{head}#9010{}\n#9010=CLOSED_SHELL('',());", shell.trim_start_matches(|c: char| c.is_ascii_digit())));
+    let path = dir.join("cube.step");
+    let design = dir.join("cube.sc").to_string_lossy().to_string();
+    // The design saved holding `text` for its file, as another version's reader sees it, and opened.
+    let reopened = |s: &mut Session, text: &str| -> (Session, Vec<String>, bool) {
+        let feature = s.doc.features[0].id;
+        let Some(solidcraft_doc::FeatureKind::Import { step, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) else {
+            panic!("an import")
+        };
+        *step = text.into();
+        run(s, "file.save_as", json!({"path": design, "cache": false}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": design}));
+        opened.settle_recheck(true);
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+        let (count, volume, _) = weighed(&mut opened);
+        assert!(count == 1 && (volume - 1000.0).abs() < 1e-6, "{count} bodies, {volume} mm3");
+        let (names, mesh) = (body_names(&opened), opened.model.state().bodies[0].body.is_mesh());
+        (opened, names, mesh)
+    };
+    for (first, second, mesh) in [(&unread, &readable, [true; 3]), (&readable, &unread, [false, true, false])] {
+        std::fs::write(&path, first).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let names = body_names(&s);
+        assert_eq!((names.len(), s.model.state().bodies[0].body.is_mesh()), (1, mesh[0]));
+        std::fs::remove_file(&path).unwrap();
+        let (mut once, once_names, once_mesh) = reopened(&mut s, second);
+        let (_, twice_names, twice_mesh) = reopened(&mut once, first);
+        assert_eq!((once_names, once_mesh, twice_names, twice_mesh), (names.clone(), mesh[1], names, mesh[2]));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #36644: where a mesh stands in for an exact shape that cannot be read, it takes the number and the
+/// name of the stored body it is the shape of, and of no other. Two parts can share an exact solid
+/// and have meshes of their own. Of several bodies of one part nothing says which mesh shows which,
+/// so none takes a name: the names stay with the bodies they are of, for when these are read again.
+#[test]
+fn a_mesh_takes_the_name_of_the_body_it_stands_in_for_only() {
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let body = |name: &str| ExportBody { name: name.into(), body: &cube, color: None };
+    let product =
+        |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+    let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+    let solids =
+        |text: &str| -> Vec<String> { text.lines().filter_map(|l| l.split_once("=MANIFOLD_SOLID_BREP(")).map(|(id, _)| id.to_string()).collect() };
+    let export = |products: &[ExportProduct]| step_export_products(products, 0, &StepHeader::default()).unwrap();
+    let ends = ([0.0; 3], [10.0; 3]);
+    // Two parts, the second one's exact shape made of the first one's solid.
+    let pair = export(&[
+        product("Pair", Vec::new(), vec![(1, at(0.0), "Block-1".into()), (2, at(50.0), "Cover-1".into())]),
+        product("Block", vec![body("Block")], Vec::new()),
+        product("Cover", vec![body("Cover")], Vec::new()),
+    ]);
+    let [block, cover] = solids(&pair).try_into().unwrap();
+    let own = pair.lines().find(|l| l.contains("=ADVANCED_BREP_SHAPE_REPRESENTATION(") && l.contains(&format!("{cover},"))).unwrap();
+    let pair = pair.replace(own, &own.replace(&format!("{cover},"), &format!("{block},")));
+    let pair = with_part_mesh(&with_part_mesh(&pair, 0, ends.0, ends.1, true), 1, ends.0, ends.1, true);
+    // One part of two solids, and its mesh of two, the other way round.
+    let halves = export(&[product("Halves", vec![body("Left"), body("Right")], Vec::new())]);
+    let halves = with_part_mesh(&halves, 0, ends.0, ends.1, true);
+    let halves = halves.replace("'LOD_1',(#9002)", "'LOD_1',(#9010,#9002)");
+    let halves = halves.replace("#9002=", "#9010=TESSELLATED_SOLID('',(#9001),$);\n#9002=");
+    for (text, meshes, realigned) in [(pair, vec![9002, 9102], vec!["First", "Second"]), (halves, vec![9010, 9002], vec!["", "", "First", "Second"])]
+    {
+        let mut unread = text.clone();
+        for solid in solids(&text) {
+            let line = text.lines().find(|l| l.starts_with(&format!("{solid}="))).unwrap();
+            unread = unread.replace(line, &format!("{solid}=MANIFOLD_SOLID_BREP('',#9999);"));
+        }
+        let end = unread.rfind("ENDSEC;").unwrap();
+        unread.insert_str(end, "#9999=CLOSED_SHELL('',());\n");
+        let path = std::env::temp_dir().join(format!("solidcraft-step-stand-in-{}.step", std::process::id()));
+        std::fs::write(&path, &text).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        std::fs::remove_file(&path).unwrap();
+        let mut read = |text: &str, names: Option<[&str; 2]>| -> (Vec<String>, Vec<u64>) {
+            let feature = s.doc.features[0].id;
+            let f = s.doc_mut().feature_mut(feature).unwrap();
+            if let Some(names) = names {
+                f.body_names = names.map(String::from).to_vec();
+            }
+            let solidcraft_doc::FeatureKind::Import { step, .. } = &mut f.kind else { panic!("an import") };
+            *step = text.into();
+            let imp = crate::cmd::realign_imports(s.doc_mut()).remove(0);
+            (s.doc.features[0].body_names.clone(), imp.bodies.iter().map(|b| b.source_item).collect())
+        };
+        let exact = read(&text, Some(["First", "Second"]));
+        assert_eq!((exact.0.as_slice(), exact.1.len()), (&["First", "Second"].map(String::from)[..], 2));
+        let stood_in = (realigned.into_iter().map(String::from).collect(), meshes);
+        for _ in 0..2 {
+            assert_eq!(read(&unread, None), stood_in);
+        }
+        assert_eq!(read(&text, None), exact, "the exact bodies alone, with their names");
+    }
 }
