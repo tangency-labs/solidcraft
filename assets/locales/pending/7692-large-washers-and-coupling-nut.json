@@ -1,0 +1,142 @@
+{
+  "en": {
+    "parts.family.coupling_nut": "Coupling nut",
+    "parts.family.washer_extra_large": "Plain washer, extra large series",
+    "parts.family.washer_large": "Plain washer, large series"
+  },
+  "ar": {
+    "parts.family.coupling_nut": "صامولة وصل",
+    "parts.family.washer_extra_large": "حلقة مسطحة، سلسلة كبيرة جدًا",
+    "parts.family.washer_large": "حلقة مسطحة، سلسلة كبيرة"
+  },
+  "ca": {
+    "parts.family.coupling_nut": "Femella d'acoblament",
+    "parts.family.washer_extra_large": "Volandera plana, sèrie extra ampla",
+    "parts.family.washer_large": "Volandera plana, sèrie ampla"
+  },
+  "cs": {
+    "parts.family.coupling_nut": "Prodlužovací matice",
+    "parts.family.washer_extra_large": "Podložka plochá, zvlášť velká řada",
+    "parts.family.washer_large": "Podložka plochá, velká řada"
+  },
+  "da": {
+    "parts.family.coupling_nut": "Samlemøtrik",
+    "parts.family.washer_extra_large": "Planskive, ekstra stor serie",
+    "parts.family.washer_large": "Planskive, stor serie"
+  },
+  "de": {
+    "parts.family.coupling_nut": "Verbindungsmutter",
+    "parts.family.washer_extra_large": "Unterlegscheibe, extra große Reihe",
+    "parts.family.washer_large": "Unterlegscheibe, große Reihe"
+  },
+  "es": {
+    "parts.family.coupling_nut": "Tuerca de acoplamiento",
+    "parts.family.washer_extra_large": "Arandela plana, serie extra ancha",
+    "parts.family.washer_large": "Arandela plana, serie ancha"
+  },
+  "fi": {
+    "parts.family.coupling_nut": "Jatkomutteri",
+    "parts.family.washer_extra_large": "Tasoaluslevy, erittäin suuri sarja",
+    "parts.family.washer_large": "Tasoaluslevy, suuri sarja"
+  },
+  "fr": {
+    "parts.family.coupling_nut": "Écrou long",
+    "parts.family.washer_extra_large": "Rondelle plate, série extra large",
+    "parts.family.washer_large": "Rondelle plate, série large"
+  },
+  "he": {
+    "parts.family.coupling_nut": "אום חיבור",
+    "parts.family.washer_extra_large": "דסקית שטוחה, סדרה גדולה במיוחד",
+    "parts.family.washer_large": "דסקית שטוחה, סדרה גדולה"
+  },
+  "hu": {
+    "parts.family.coupling_nut": "Toldóanya",
+    "parts.family.washer_extra_large": "Sima alátét, extra nagy sorozat",
+    "parts.family.washer_large": "Sima alátét, nagy sorozat"
+  },
+  "it": {
+    "parts.family.coupling_nut": "Dado di giunzione",
+    "parts.family.washer_extra_large": "Rondella piana, serie extra larga",
+    "parts.family.washer_large": "Rondella piana, serie larga"
+  },
+  "ja": {
+    "parts.family.coupling_nut": "高ナット",
+    "parts.family.washer_extra_large": "平座金、特大形",
+    "parts.family.washer_large": "平座金、大形"
+  },
+  "ka": {
+    "parts.family.coupling_nut": "შემაერთებელი ქანჩი",
+    "parts.family.washer_extra_large": "ბრტყელი საყელური, ძალიან დიდი სერია",
+    "parts.family.washer_large": "ბრტყელი საყელური, დიდი სერია"
+  },
+  "ko": {
+    "parts.family.coupling_nut": "연결 너트",
+    "parts.family.washer_extra_large": "평와셔, 특대형",
+    "parts.family.washer_large": "평와셔, 대형"
+  },
+  "lv": {
+    "parts.family.coupling_nut": "Savienojuma uzgrieznis",
+    "parts.family.washer_extra_large": "Plakanā paplāksne, īpaši lielā sērija",
+    "parts.family.washer_large": "Plakanā paplāksne, lielā sērija"
+  },
+  "nb": {
+    "parts.family.coupling_nut": "Skjøtemutter",
+    "parts.family.washer_extra_large": "Underlagsskive, ekstra stor serie",
+    "parts.family.washer_large": "Underlagsskive, stor serie"
+  },
+  "nl": {
+    "parts.family.coupling_nut": "Koppelmoer",
+    "parts.family.washer_extra_large": "Vlakke onderlegring, extra grote serie",
+    "parts.family.washer_large": "Vlakke onderlegring, grote serie"
+  },
+  "pl": {
+    "parts.family.coupling_nut": "Nakrętka łącząca",
+    "parts.family.washer_extra_large": "Podkładka zwykła, seria bardzo duża",
+    "parts.family.washer_large": "Podkładka zwykła, seria duża"
+  },
+  "pt-BR": {
+    "parts.family.coupling_nut": "Porca prolongadora",
+    "parts.family.washer_extra_large": "Arruela lisa, série extra larga",
+    "parts.family.washer_large": "Arruela lisa, série larga"
+  },
+  "ru": {
+    "parts.family.coupling_nut": "Соединительная гайка",
+    "parts.family.washer_extra_large": "Плоская шайба, особо увеличенная серия",
+    "parts.family.washer_large": "Плоская шайба, увеличенная серия"
+  },
+  "sr": {
+    "parts.family.coupling_nut": "Спојна навртка",
+    "parts.family.washer_extra_large": "Обична подлошка, посебно велика серија",
+    "parts.family.washer_large": "Обична подлошка, велика серија"
+  },
+  "sv": {
+    "parts.family.coupling_nut": "Skarvmutter",
+    "parts.family.washer_extra_large": "Plan bricka, extra stor serie",
+    "parts.family.washer_large": "Plan bricka, stor serie"
+  },
+  "tr": {
+    "parts.family.coupling_nut": "Uzatma somunu",
+    "parts.family.washer_extra_large": "Düz rondela, ekstra geniş seri",
+    "parts.family.washer_large": "Düz rondela, geniş seri"
+  },
+  "uk": {
+    "parts.family.coupling_nut": "З'єднувальна гайка",
+    "parts.family.washer_extra_large": "Плоска шайба, особливо збільшена серія",
+    "parts.family.washer_large": "Плоска шайба, збільшена серія"
+  },
+  "vi": {
+    "parts.family.coupling_nut": "Đai ốc nối",
+    "parts.family.washer_extra_large": "Vòng đệm phẳng, loạt rất lớn",
+    "parts.family.washer_large": "Vòng đệm phẳng, loạt lớn"
+  },
+  "zh": {
+    "parts.family.coupling_nut": "连接螺母",
+    "parts.family.washer_extra_large": "平垫圈，特大系列",
+    "parts.family.washer_large": "平垫圈，大系列"
+  },
+  "zh-TW": {
+    "parts.family.coupling_nut": "連接螺母",
+    "parts.family.washer_extra_large": "平墊圈，特大系列",
+    "parts.family.washer_large": "平墊圈，大系列"
+  }
+}
