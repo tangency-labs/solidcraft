@@ -35,7 +35,9 @@ impl Document {
         }
         let mut active = self.clone();
         if !inactive.is_empty() {
-            active.remove_occurrences(&inactive);
+            // A temporary copy used only to read the pose. Do not write follower values here:
+            // that read calls back into this function.
+            active.remove_occurrences_now(&inactive, false);
         }
         for j in active.assembly.joints.iter_mut().filter(|j| waiting.contains(&j.id)) {
             j.suppressed = true;
@@ -374,7 +376,18 @@ impl Document {
     /// either side on one (with those joints' motion links and motion keys), the joint origins
     /// on them, their places in contact sets and their exploded moves. Returns the joints removed.
     pub fn remove_occurrences(&mut self, occurrences: &BTreeSet<u64>) -> BTreeSet<u64> {
+        self.remove_occurrences_now(occurrences, true)
+    }
+
+    /// [`Self::remove_occurrences`]. `keep_followers` stores the value a link was showing on a
+    /// joint that stays. The temporary assembly used to read the current pose leaves that off,
+    /// because reading the pose removes inactive occurrences on a copy.
+    fn remove_occurrences_now(&mut self, occurrences: &BTreeSet<u64>, keep_followers: bool) -> BTreeSet<u64> {
         let joints: BTreeSet<u64> = self.assembly.joints.iter().filter(|j| j.uses_any_occurrence(occurrences)).map(|j| j.id).collect();
+        // A joint that stays keeps the value a link was showing when the joint that drove it goes (#41613).
+        if keep_followers {
+            self.keep_shown_link_values(|link| (joints.contains(&link.a) || joints.contains(&link.b)) && !joints.contains(&link.b));
+        }
         for group in &mut self.timeline_groups {
             group.joints.retain(|id| !joints.contains(id));
         }

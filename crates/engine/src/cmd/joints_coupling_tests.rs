@@ -691,6 +691,42 @@ fn a_motion_link_offset_follows_its_parameter() {
     assert_eq!(listed_offset(&mut old), (20.0, Value::Null));
 }
 
+/// Deleting a motion link, the joint that drives it, the driving part, or a gear leaves the
+/// driven joint at the value the link was showing (#41613). Before, the driven joint fell back
+/// to the value it stored before the link, and the part jumped with no message.
+#[test]
+fn deleting_a_motion_link_leaves_the_driven_joint_where_it_is() {
+    // Phase 10 mm and the driver at 5 mm: the follower is shown at 15 mm.
+    let mut linked = phased_sliders();
+    assert!(close_to(shown(&mut linked, "FollowerSlide"), 15.0), "{}", run(&mut linked, "joint.list", json!({})));
+    run(&mut linked, "joint.delete", json!({"link": 0}));
+    assert!(close_to(shown(&mut linked, "FollowerSlide"), 15.0), "{}", run(&mut linked, "joint.list", json!({})));
+
+    let mut driver_gone = phased_sliders();
+    run(&mut driver_gone, "joint.delete", json!({"joint": "DriverSlide"}));
+    assert!(close_to(shown(&mut driver_gone, "FollowerSlide"), 15.0), "{}", run(&mut driver_gone, "joint.list", json!({})));
+
+    let mut part_gone = phased_sliders();
+    run(&mut part_gone, "component.delete", json!({"component": "Driver"}));
+    assert!(close_to(shown(&mut part_gone, "FollowerSlide"), 15.0), "{}", run(&mut part_gone, "joint.list", json!({})));
+
+    // G1 at 40° turns G2 to −20° and G3 to 80°/3. Deleting the first gear leaves both where they are:
+    // G2 keeps −20°, and G3 still follows G2.
+    let mut gears = gear_train();
+    run(&mut gears, "joint.drive", json!({"joint": "G1", "value": 40}));
+    assert!(
+        close_to(shown(&mut gears, "G2"), -20.0) && close_to(shown(&mut gears, "G3"), 80.0 / 3.0),
+        "{}",
+        run(&mut gears, "joint.list", json!({}))
+    );
+    run(&mut gears, "joint.delete", json!({"link": 0}));
+    assert!(
+        close_to(shown(&mut gears, "G2"), -20.0) && close_to(shown(&mut gears, "G3"), 80.0 / 3.0),
+        "{}",
+        run(&mut gears, "joint.list", json!({}))
+    );
+}
+
 /// Renaming the parameter a motion link's offset follows carries into the link, which then
 /// follows the new name, and deleting it is refused as in use (#34095).
 #[test]
