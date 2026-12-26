@@ -281,36 +281,36 @@ pub struct StepImport<B, C> {
     pub authorization: String,
 }
 
+/// Every node of the product tree `tree`, level by level.
+pub fn nodes(tree: &[StepNode]) -> Vec<&StepNode> {
+    let mut out: Vec<&StepNode> = tree.iter().collect();
+    let mut at = 0;
+    while let Some(node) = out.get(at) {
+        out.extend(&node.children);
+        at += 1;
+    }
+    out
+}
+
 impl<B, C> StepImport<B, C> {
-    /// Whether `saved`, the product tree a design kept of an earlier import of this file, holds a
-    /// shape this import leaves out beside the one it reads for the same part: a design made
-    /// before alternatives were read has a body for each shape, and keeps them. A tree from before
-    /// [`StepNode::items`] tells only by its number of bodies, and a design that kept no tree is
-    /// older still.
-    pub fn leaves_out_a_shape_of(&self, saved: &[StepNode]) -> bool {
-        fn nodes(tree: &[StepNode]) -> Vec<&StepNode> {
-            let mut out: Vec<&StepNode> = tree.iter().collect();
-            let mut at = 0;
-            while let Some(node) = out.get(at) {
-                out.extend(&node.children);
-                at += 1;
-            }
-            out
-        }
+    /// Whether a design that kept the product tree `saved` of its import of the same file holds the
+    /// parts the file gives several shapes of in other shapes than this import: a body for each
+    /// shape, as before alternatives were read, or a mesh whose exact shape could not be read then.
+    /// A tree from before [`StepNode::items`] does not say, and a design that kept no tree is older
+    /// still, so both count as other shapes.
+    pub fn chose_other_shapes_than(&self, saved: &[StepNode]) -> bool {
         if self.representations.iter().all(|s| s.used) {
             return false;
         }
-        let saved = nodes(saved);
-        if saved.iter().any(|n| n.items.len() != n.bodies.len()) {
-            let count = |nodes: &[&StepNode]| nodes.iter().map(|n| n.bodies.len()).sum::<usize>();
-            return count(&saved) > count(&nodes(&self.tree));
-        }
-        let held: BTreeSet<u64> = saved.iter().flat_map(|n| n.items.iter().copied()).collect();
-        let parts = |used: bool| -> BTreeSet<u64> {
-            let shapes = self.representations.iter().filter(|s| s.used == used);
-            shapes.filter(|s| s.items.iter().any(|item| held.contains(item))).map(|s| s.definition).collect()
+        let shown: BTreeSet<u64> = self.representations.iter().flat_map(|s| s.items.iter().copied()).collect();
+        let held = |tree: &[StepNode]| -> Vec<Vec<u64>> {
+            let mut held: Vec<Vec<u64>> = nodes(tree).iter().map(|n| n.items.iter().copied().filter(|item| shown.contains(item)).collect()).collect();
+            held.iter_mut().for_each(|items| items.sort_unstable());
+            held.retain(|items| !items.is_empty());
+            held
         };
-        saved.is_empty() || !parts(true).is_disjoint(&parts(false))
+        let unlisted = saved.is_empty() || nodes(saved).iter().any(|n| n.items.len() != n.bodies.len());
+        unlisted || held(saved) != held(&self.tree)
     }
 }
 

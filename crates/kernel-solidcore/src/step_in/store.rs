@@ -63,7 +63,7 @@ pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) 
 
 /// The installed store, with the key of `text` read selecting `body_index`, healing or not
 /// (`heal`), and reading closed-shell surface models as surfaces or solids and each part's best
-/// shape or every one (`mode`), under this thread's rigor.
+/// shape or those a design holds (`mode`), under this thread's rigor.
 pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode) -> Option<(Arc<dyn ImportStore>, String)> {
     let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
     let key = key(store.identity(), text, body_index, heal, mode, &format!("{:?}", crate::rigor::rigor()));
@@ -78,8 +78,8 @@ const MAGIC: &[u8; 8] = b"SCSTEPI5";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
-    let what =
-        serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor, mode.closed_surface_models, mode.every_shape]);
+    let saved = mode.saved.map(super::outline);
+    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor, mode.closed_surface_models, saved]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
 
