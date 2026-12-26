@@ -228,6 +228,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Builds the design again for each other configuration that a drawing's view draws.
+    "document.standards",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.

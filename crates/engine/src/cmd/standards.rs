@@ -7,12 +7,12 @@
 //! [`Drawing::gdt_standard_in_use`]: solidcraft_doc::drawing::Drawing::gdt_standard_in_use
 //! [`Drawing::drafting_profile`]: solidcraft_doc::drawing::Drawing::drafting_profile
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use solidcraft_doc::annotations::AnnotationPlane;
 use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_doc::drawing::weld::{AWS_PROFILE, drawn_convention};
 use solidcraft_doc::weld_tolerance::Family;
 use solidcraft_doc::{Document, ids};
@@ -21,7 +21,7 @@ use solidcraft_geom::gdt::Standard;
 
 use super::CommandSpec;
 use super::drawing_manual_weld::standard_word as convention_word;
-use crate::drawing_view::{DrawnView, Filter};
+use crate::drawing_view::{Choice, DrawnView, Filter, ViewSessions, copy_for};
 use crate::schema::drawing_gdt::standard_word;
 use crate::schema::standards::{StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsParams, StandardsResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -35,10 +35,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(STANDARDS, "Standards",
     .icon("settings")
     .noundo()
     .read_only()
-    .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<StandardsResult>)
-    .params("→ {standards: [{area, value, edition, source, component?, drawing?, welds?}], findings: [{kind, drawing, value, against, components?, weld_symbols?, why, fix}]}: which standard each part of the design reads by. area is one of model_tolerances, weld_symbols, weld_limits, then for each drawing drawing_tolerances, drawing_numbers, drawing_projection and, when it has any, drawing_weld_symbols. source says where the value comes from: chosen (saved with the design, the weld or the drawing), units (the design's units), paper (the size of the drawing's first sheet), tolerances (the drawing's tolerances), numbers (the drawing's numbers), symbols (the welds' symbols) or preference (the design has none, value is null: a new weld takes the person's preference). A model_tolerances row with no component applies to every component that has no row of its own. findings lists what doesn't match: drawing_differs_from_model (the model has tolerances or dimensions that read by another standard than the drawing that draws them; a component that the drawing's views leave out isn't compared, and a drawing with no view yet is compared with every one), numbers_differ_from_tolerances (a drawing writes its numbers by one standard and its tolerances by another) and weld_symbols_differ_from_model (a drawing draws weld symbols, listed in weld_symbols, to another standard than the design's welds). To change one: annotation.standard, weld.standard, drawing.gdt.standard, drawing.set. Read-only.")];
+    .params("→ {standards: [{area, value, edition, source, component?, drawing?, welds?}], findings: [{kind, drawing, value, against, components?, weld_symbols?, why, fix}]}: which standard each part of the design reads by. area is one of model_tolerances, weld_symbols, weld_limits, then for each drawing drawing_tolerances, drawing_numbers, drawing_projection and, when it has any, drawing_weld_symbols. source says where the value comes from: chosen (saved with the design, the weld or the drawing), units (the design's units), paper (the size of the drawing's first sheet), tolerances (the drawing's tolerances), numbers (the drawing's numbers), symbols (the welds' symbols) or preference (the design has none, value is null: a new weld takes the person's preference). A model_tolerances row with no component applies to every component that has no row of its own. findings lists what doesn't match: drawing_differs_from_model (the model has tolerances or dimensions that read by another standard than the drawing that draws them; a component that the drawing's views leave out isn't compared, a view of another configuration is compared with that configuration's parts, and a drawing with no view yet is compared with every component), numbers_differ_from_tolerances (a drawing writes its numbers by one standard and its tolerances by another) and weld_symbols_differ_from_model (a drawing draws weld symbols, listed in weld_symbols, to another standard than the design's welds). To change one: annotation.standard, weld.standard, drawing.gdt.standard, drawing.set. Read-only.")];
 
 fn standards(s: &mut Session, p: &Value) -> Result<Value> {
     let StandardsParams {} = crate::schema::read(STANDARDS, p)?;
@@ -47,18 +46,14 @@ fn standards(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn read(s: &Session) -> StandardsResult {
     let doc = &*s.doc;
-    // The components whose annotations a drawing can be compared with, and their bodies where the
-    // design places them: one walk however many drawings and views there are, and none before a
-    // drawing reads by another standard.
-    let annotated: BTreeSet<u64> = doc.annotations.planes.iter().filter(|p| AnnotationPlane::has_pmi(p)).map(|p| p.component).collect();
-    let bodies = OnceCell::new();
-    let bodies = || bodies.get_or_init(|| placed_bodies(s, &annotated)).as_slice();
+    let annotated = doc.annotations.planes.iter().filter(|p| AnnotationPlane::has_pmi(p)).map(|p| p.component).collect();
+    let mut parts = Parts { design: s, annotated, sessions: ViewSessions::new(s), placed: BTreeMap::new() };
     let mut standards = model_tolerances(doc);
     standards.extend(welds(doc));
     let mut findings = Vec::new();
     for d in &doc.drawings {
         standards.extend(drawing(d));
-        findings.extend(differs_from_model(s, d, &annotated, bodies));
+        findings.extend(differs_from_model(&mut parts, d));
         findings.extend(numbers_differ(d));
         findings.extend(weld_symbols_differ(doc, d));
     }
@@ -197,7 +192,41 @@ struct Placed {
     body: String,
 }
 
-/// The bodies of `components` where the design places them, as last evaluated.
+/// The parts that the drawings' views can draw of the components with annotations, in each state of
+/// the design that a view draws. Each state is worked out once, however many drawings and views draw
+/// it, and only when a drawing reads by another standard than one of these components.
+struct Parts<'a> {
+    design: &'a Session,
+    /// The components whose annotations a drawing can be compared with.
+    annotated: BTreeSet<u64>,
+    sessions: ViewSessions<'a>,
+    placed: BTreeMap<Choice, Vec<Placed>>,
+}
+
+impl Parts<'_> {
+    /// The state of the design whose parts `view` draws. A position or an exploded view only moves the
+    /// design's own parts; another configuration, or a study step that sets one, has other parts.
+    fn state(&self, view: &ResolvedView) -> Choice {
+        let choice = self.sessions.choice(view);
+        if choice.evaluates() { choice } else { Choice::default() }
+    }
+
+    /// The parts in `state`: the design's own, or those of the copy that a view of that state is drawn
+    /// from ([`copy_for`]), let go once they are read. None when the copy can't be made, as such a
+    /// view draws only its placeholder.
+    fn of(&mut self, state: Choice) -> &[Placed] {
+        let (design, annotated) = (self.design, &self.annotated);
+        self.placed.entry(state).or_insert_with_key(|state| {
+            if state.is_placed() {
+                placed_bodies(design, annotated)
+            } else {
+                copy_for(design, state).map_or_else(|_| Vec::new(), |copy| placed_bodies(&copy.session, annotated))
+            }
+        })
+    }
+}
+
+/// The bodies of `components` where `s` places them.
 fn placed_bodies(s: &Session, components: &BTreeSet<u64>) -> Vec<Placed> {
     let placed = s.doc.body_frames_with_source(&s.model.state()).into_iter();
     placed
@@ -208,13 +237,20 @@ fn placed_bodies(s: &Session, components: &BTreeSet<u64>) -> Vec<Placed> {
 
 /// Which of `components` the views of `d` draw, by the [`Filter`] each view is drawn with: one with
 /// a body that a view keeps. A drawing with no view yet will draw every one.
-fn drawn_components(s: &Session, d: &Drawing, components: BTreeSet<u64>, bodies: &[Placed]) -> BTreeSet<u64> {
+fn drawn_components(parts: &mut Parts, d: &Drawing, components: BTreeSet<u64>) -> BTreeSet<u64> {
     if d.views.is_empty() {
         return components;
     }
-    let own = d.own_source();
+    let (s, own) = (parts.design, d.own_source());
+    let views = d.views.iter().filter_map(|view| d.resolve_view(view.id).ok()).filter(|view| Some(view.source) == own);
+    let mut views: Vec<(Choice, ResolvedView)> = views.map(|view| (parts.state(&view), view)).collect();
+    // The design is built in another configuration only for what no other view already draws.
+    views.sort_by_key(|(state, _)| state.evaluates());
     let mut drawn = BTreeSet::new();
-    for view in d.views.iter().filter_map(|view| d.resolve_view(view.id).ok()).filter(|view| Some(view.source) == own) {
+    for (state, view) in views {
+        if drawn.len() == components.len() {
+            break;
+        }
         if let Some(flat) = &view.flat {
             // It draws one body's flat pattern, whatever its settings leave out.
             let state = s.model.state();
@@ -223,30 +259,23 @@ fn drawn_components(s: &Session, d: &Drawing, components: BTreeSet<u64>, bodies:
         }
         let view = DrawnView::new(s, view);
         let filter = Filter::of_view(&view);
-        for b in bodies {
-            if components.contains(&b.component) && !drawn.contains(&b.component) && filter.keeps(&b.path, &b.body) {
-                drawn.insert(b.component);
-            }
-        }
-        if drawn.len() == components.len() {
-            break;
-        }
+        let kept = parts.of(state).iter().filter(|b| components.contains(&b.component) && filter.keeps(&b.path, &b.body));
+        drawn.extend(kept.map(|b| b.component));
     }
     drawn
 }
 
 /// The model has annotations that read by another standard than the drawing that draws them.
-/// `annotated` are the components that have any, `bodies` gives theirs.
-fn differs_from_model<'a>(s: &Session, d: &Drawing, annotated: &BTreeSet<u64>, bodies: impl Fn() -> &'a [Placed]) -> Option<StandardFinding> {
+fn differs_from_model(parts: &mut Parts, d: &Drawing) -> Option<StandardFinding> {
     d.own_source()?;
-    let doc = &*s.doc;
+    let doc = &*parts.design.doc;
     let standard = d.gdt_standard_in_use();
-    let mut components = annotated.clone();
+    let mut components = parts.annotated.clone();
     components.retain(|&c| doc.annotations.standard_in_use(c, &doc.units) != standard);
     if components.is_empty() {
         return None;
     }
-    let components = drawn_components(s, d, components, bodies());
+    let components = drawn_components(parts, d, components);
     let model = doc.annotations.standard_in_use(*components.first()?, &doc.units);
     let (value, against) = (standard_word(standard), standard_word(model));
     Some(StandardFinding {

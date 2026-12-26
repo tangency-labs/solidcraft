@@ -3,12 +3,16 @@
 //! where it comes from under it. It only shows them: a drawing's button opens the drawing.
 //! `ui.start` of `document.standards` (its row under Document Settings) opens it;
 //! `engine.execute` still only returns the JSON. The window follows edits, undo and a switch to
-//! another design.
+//! another design. A drawing's view of another configuration has the design built in it to say what
+//! it draws, which can take long, so each reading runs on a copy beside the window.
 
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use solidcraft_engine::doc::ids;
+use solidcraft_engine::doc::progress::Progress;
 use solidcraft_engine::occurrences::DesignHidden;
 use solidcraft_engine::schema::standards::{StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsResult};
 
@@ -19,10 +23,31 @@ use crate::{SolveApp, documents};
 const OPEN_DRAWINGS: usize = 3;
 
 /// The open window: the last `document.standards` result, or why there is none.
+#[derive(Default)]
 pub struct StandardsWindow {
     /// What the result was read from.
-    read: State,
-    pub result: Result<StandardsResult, String>,
+    read: Option<State>,
+    /// `None` until the design's first reading ends.
+    pub result: Option<Result<StandardsResult, String>>,
+    reading: Option<Reading>,
+}
+
+/// A reading that runs beside the window. The last result stays shown until it ends, and a design
+/// changed meanwhile is read again then: one runs at a time.
+struct Reading {
+    of: State,
+    /// Since when (ms).
+    started: f64,
+    reply: Receiver<Result<Value, String>>,
+    progress: Arc<Progress>,
+}
+
+impl Drop for Reading {
+    /// The window closed or another design is shown: building a configuration stops at its next
+    /// feature.
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
 }
 
 /// The design, its revision and what the browser hides, which a drawing's view may leave out too.
@@ -32,15 +57,68 @@ fn state(app: &SolveApp) -> State {
     (app.session.uid, app.session.revision, app.session.design_hidden())
 }
 
-fn read(app: &mut SolveApp) -> StandardsWindow {
-    let reply = app.session.execute("document.standards", &json!({})).map_err(|e| e.to_string());
-    let result = reply.and_then(|reply| serde_json::from_value(reply).map_err(|e| e.to_string()));
-    StandardsWindow { read: state(app), result }
+impl StandardsWindow {
+    fn ended(&mut self, of: State, reply: Result<Value, String>) {
+        self.reading = None;
+        self.read = Some(of);
+        self.result = Some(reply.and_then(|reply| serde_json::from_value(reply).map_err(|e| e.to_string())));
+    }
+
+    /// Read the design as it is now: beside the window, or here in an app without workers. Only a
+    /// window with nothing to show waits for the reply, as long as the app waits for any.
+    fn start(&mut self, app: &mut SolveApp) {
+        const STANDARDS: &str = "document.standards";
+        let of = state(app);
+        let progress = Arc::new(Progress::default());
+        if let Some(wait) = app.apply_off_thread
+            && let Some(reply) = crate::design_properties::measure_beside(app.session.scratch(), STANDARDS, &json!({}), progress.clone(), || ())
+        {
+            let wait = if self.result.is_none() { wait } else { Duration::ZERO };
+            match crate::deferred::reply_within(&reply, wait) {
+                Some(reply) => self.ended(of, reply),
+                None => self.reading = Some(Reading { of, started: crate::now_ms(), reply, progress }),
+            }
+            return;
+        }
+        let reply = app.session.execute(STANDARDS, &json!({})).map_err(|e| e.to_string());
+        self.ended(of, reply);
+    }
+
+    /// Take a reading that ended, and start the next when the design is no longer as it was read.
+    fn follow(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        let shown = self.reading.as_ref().map(|r| &r.of).or(self.read.as_ref());
+        if shown.is_some_and(|(design, ..)| *design != app.session.uid) {
+            *self = StandardsWindow::default();
+        }
+        if let Some(reading) = &self.reading {
+            let reply = match reading.reply.try_recv() {
+                Err(TryRecvError::Empty) => return ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(TryRecvError::Disconnected) => Err(tr!("ui.standards.stopped").to_string()),
+                Ok(reply) => reply,
+            };
+            let of = reading.of.clone();
+            self.ended(of, reply);
+        }
+        // A drag changes the design with each frame, and none of its standards: read when it ends.
+        if self.read.as_ref() != Some(&state(app)) && !app.session.live_drag_open() {
+            self.start(app);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Whether to say that a reading runs: with nothing to show yet, or once it takes longer than
+    /// the app waits for a reply, so that a quick one doesn't flash by.
+    fn says_reading(&self, app: &SolveApp) -> bool {
+        let wait = app.apply_off_thread.unwrap_or_default().as_secs_f64() * 1000.0;
+        self.reading.as_ref().is_some_and(|r| self.result.is_none() || crate::now_ms() - r.started >= wait)
+    }
 }
 
 /// Open the window on the design.
 pub fn open(app: &mut SolveApp) {
-    app.standards_window = Some(read(app));
+    let mut w = StandardsWindow::default();
+    w.start(app);
+    app.standards_window = Some(w);
 }
 
 /// A standard as the window names it: its edition with the weld symbols' system, or its word when
@@ -174,18 +252,26 @@ fn body(app: &SolveApp, ui: &mut egui::Ui, r: &StandardsResult) -> Option<u64> {
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut w) = app.standards_window.take() else { return };
-    if w.read != state(app) {
-        w = read(app);
-    }
+    w.follow(app, ctx);
+    let reading = w.says_reading(app);
     let mut clicked = None;
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_standards"), "settings", tr!("cmd.document_standards"))
         .fields()
         .actions("", tr!("ui.close"), None)
-        .show(ctx, true, |ui| match &w.result {
-            Err(e) => {
-                ui_kit::text(ui, e, ui_kit::Text::Error("error"));
+        .show(ctx, true, |ui| {
+            if reading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui_kit::text(ui, tr!("ui.standards.reading"), ui_kit::Text::Note("standards_reading"));
+                });
             }
-            Ok(r) => clicked = body(app, ui, r),
+            match &w.result {
+                Some(Err(e)) => {
+                    ui_kit::text(ui, e, ui_kit::Text::Error("error"));
+                }
+                Some(Ok(r)) => clicked = body(app, ui, r),
+                None => {}
+            }
         });
     if closed || action != ui_kit::Action::None {
         return;
@@ -198,7 +284,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
+    use solidcraft_engine::doc::ids;
     use solidcraft_engine::schema::standards::{StandardFindingKind, StandardsResult};
 
     use crate::scenario::{Harness, handle_at, rect_of};
@@ -218,7 +307,7 @@ mod tests {
     }
 
     fn listed(h: &Harness) -> &StandardsResult {
-        h.app.standards_window.as_ref().expect("the window is open").result.as_ref().unwrap()
+        h.app.standards_window.as_ref().expect("the window is open").result.as_ref().expect("the design is read").as_ref().unwrap()
     }
 
     /// The window shows the command's list with the finding on top, changes nothing in the design,
@@ -294,6 +383,64 @@ mod tests {
             h.frames(2);
             assert_eq!(listed(&h).findings.len(), found, "the box is shown: {visible}");
         }
+    }
+
+    /// A drawing's view of another configuration has the design built to say what it draws, so the
+    /// window reads beside itself: the last list stays shown, saying that a reading runs, until the
+    /// next is in, and an edit made meanwhile is read after it.
+    #[test]
+    fn a_view_of_another_configuration_is_read_beside_the_window() {
+        let mut h = design();
+        let feature = h.app.session.doc.features[0].name.clone();
+        h.app.run("config.configure", json!({"features": [feature]})).unwrap();
+        h.app.run("config.row", json!({"name": "Empty", "values": {format!("suppress:{feature}"): true}})).unwrap();
+        let drawing = ids::encode(h.app.session.doc.drawings[0].id);
+        h.app.run("drawing.open", json!({"drawing": drawing})).unwrap();
+        let view = json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [150, 150]});
+        let view = h.app.run("drawing.view.base", view).unwrap()["view"].clone();
+        h.app.run("drawing.close", json!({})).unwrap();
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        let settle = |h: &mut Harness| {
+            for _ in 0..3000 {
+                h.frames(1);
+                let w = h.app.standards_window.as_ref().unwrap();
+                if w.reading.is_none() && w.read == Some(super::state(&h.app)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("the reading never came in");
+        };
+        super::open(&mut h.app);
+        let w = h.app.standards_window.as_ref().unwrap();
+        assert!(w.result.is_none() && w.reading.is_some(), "the window opens at once, the design still being read");
+        settle(&mut h);
+        assert_eq!(listed(&h).findings.len(), 1, "the view draws the box, which reads by ASME");
+
+        // A reading held until the test answers it.
+        let (answer, reply) = std::sync::mpsc::channel();
+        let of = super::state(&h.app);
+        let held = super::Reading { of, started: 0.0, reply, progress: Default::default() };
+        h.app.standards_window.as_mut().unwrap().reading = Some(held);
+        h.app.run("drawing.open", json!({"drawing": drawing})).unwrap();
+        h.app.run("drawing.view.edit", json!({"view": view, "set": {"configuration": "Empty"}})).unwrap();
+        h.app.run("drawing.close", json!({})).unwrap();
+        h.frames(3);
+        assert!(rect_of("dialog:note:standards_reading").is_some(), "it says that it reads");
+        assert_eq!(listed(&h).findings.len(), 1, "the last list stays until the next is in");
+        answer.send(Ok(serde_json::to_value(listed(&h)).unwrap())).unwrap();
+        settle(&mut h);
+        h.frames(1);
+        assert!(listed(&h).findings.is_empty(), "the edit is read next: the view's configuration has no box");
+        assert!(rect_of("dialog:note:standards_reading").is_none());
+        // A worker that ends without an answer says so; the design as it is stays unread by it.
+        let (answer, reply) = std::sync::mpsc::channel();
+        let of = super::state(&h.app);
+        h.app.standards_window.as_mut().unwrap().reading = Some(super::Reading { of, started: 0.0, reply, progress: Default::default() });
+        drop(answer);
+        h.frames(1);
+        let why = h.app.standards_window.as_ref().unwrap().result.clone();
+        assert_eq!(why.unwrap().unwrap_err(), "Reading the standards stopped before it finished.");
     }
 
     /// In a small window its card stays inside the screen, its list scrolls and Close is in reach.

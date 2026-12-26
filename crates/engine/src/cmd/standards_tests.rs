@@ -126,11 +126,9 @@ fn a_components_own_standard_is_listed_apart() {
     );
 }
 
-/// A component that the drawing's views leave out isn't compared with the drawing: hidden with its
-/// occurrence, body by body, in the browser for a view that follows it, or not the one a flat or a
-/// chosen source draws. Each view here draws the design's own box, which reads as the drawing does.
-#[test]
-fn a_component_the_views_leave_out_is_not_compared() {
+/// The design's own box, and a component "Plate" with one body, whose datum reads by ASME while a new
+/// drawing reads by ISO: the session, the component and its occurrence.
+fn box_and_an_asme_plate() -> (Session, u64, u64) {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
     let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
@@ -140,6 +138,15 @@ fn a_component_the_views_leave_out_is_not_compared() {
     run(&mut s, "annotation.standard", json!({"component": plate, "standard": "asme"}));
     run(&mut s, "component.activate", json!({"component": 0}));
     let occurrence = s.doc.occurrences.iter().find(|o| o.component == plate).unwrap().id;
+    (s, plate, occurrence)
+}
+
+/// A component that the drawing's views leave out isn't compared with the drawing: hidden with its
+/// occurrence, body by body, in the browser for a view that follows it, or not the one a flat or a
+/// chosen source draws. Each view here draws the design's own box, which reads as the drawing does.
+#[test]
+fn a_component_the_views_leave_out_is_not_compared() {
+    let (mut s, plate, occurrence) = box_and_an_asme_plate();
     run(&mut s, "drawing.create", json!({}));
     let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
     let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
@@ -161,6 +168,39 @@ fn a_component_the_views_leave_out_is_not_compared() {
     assert_eq!(kinds(&read_all(&mut s)), [], "the browser hides the plate, and the view follows it");
     run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"shows": "all"}}));
     assert_eq!(kinds(&read_all(&mut s)), [StandardFindingKind::DrawingDiffersFromModel], "this view draws what the browser hides");
+}
+
+/// A view that keeps a row of the configuration table is compared with the parts that row builds,
+/// whichever row the design is in: not with a component the row suppresses, by its occurrence or by
+/// the feature that makes its only body, and with one that only the design's own row suppresses.
+#[test]
+fn a_view_of_a_configuration_is_compared_with_that_configurations_parts() {
+    let (mut s, plate, occurrence) = box_and_an_asme_plate();
+    let feature = s.doc.features.iter().find(|f| f.component == plate).unwrap().name.clone();
+    run(&mut s, "config.configure", json!({"occurrences": [occurrence], "features": [feature]}));
+    run(&mut s, "config.row", json!({"name": "No plate", "from": "Default", "values": {format!("suppress_occurrence:{occurrence}"): true}}));
+    run(&mut s, "config.row", json!({"name": "No sheet", "from": "Default", "values": {format!("suppress:{feature}"): true}}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:1", "position_mm": [150, 150]}))["view"].clone();
+    let drawing = s.open_drawing;
+    for (design, drawn, compared) in [
+        ("Default", "active", true),
+        ("Default", "Default", true),
+        ("Default", "No plate", false),
+        ("Default", "No sheet", false),
+        ("No plate", "active", false),
+        ("No plate", "Default", true),
+        ("No sheet", "active", false),
+        ("No sheet", "Default", true),
+    ] {
+        s.open_drawing = None;
+        run(&mut s, "config.activate", json!({"row": design}));
+        s.open_drawing = drawing;
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": drawn}}));
+        let found: Vec<_> = read_all(&mut s).findings.iter().map(|f| f.components.clone()).collect();
+        assert_eq!(found, if compared { vec![vec![plate]] } else { vec![] }, "the design is in {design}, the view draws {drawn}");
+    }
 }
 
 /// A drawing whose weld symbols are drawn to another standard than the design's welds names each of
