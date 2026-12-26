@@ -310,6 +310,15 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOpti
     adapter::extend_surface_noted(body, at, opts)
 }
 
+/// Where the sheet `out`, extended from `body`, now runs through another of its own faces
+/// ([`adapter::extension_crossings`]): a point for each pair of faces that did not cross before.
+///
+/// # Errors
+/// The work was stopped.
+pub fn extension_crossings(body: &Body, out: &Body) -> Result<Vec<Vec3>> {
+    adapter::extension_crossings(body, out)
+}
+
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
 /// largest gap left at its boundaries ([`adapter::blend_between`]).
 ///
