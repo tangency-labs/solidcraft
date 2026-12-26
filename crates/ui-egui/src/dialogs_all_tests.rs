@@ -4873,7 +4873,7 @@ fn pattern_skip_uses_the_viewports_selection_shape_modifiers_and_navigation() {
     assert_eq!(skipped(&h), [4], "the toggle modifier can restore a boxed marker");
     h.step(&json!({"click": two})).unwrap();
 
-    h.app.preferences.nav = "alias".into();
+    h.app.preferences.navigation.nav = "alias".into();
     let camera = h.app.cam;
     h.step(&json!({"drag": diagonal, "shift": true, "alt": true})).unwrap();
     assert_ne!(h.app.cam, camera, "Alias's navigation chord still moves the view");
@@ -5768,7 +5768,7 @@ fn coil_revolutions_arrows_step_whole_turns() {
 fn chamfer_paste_fixture() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.nav = "blender".into();
+    h.app.preferences.navigation.nav = "blender".into();
     h.call("ui.view", json!({"view":"front"}));
     h.step(&json!({"start":"solid.chamfer"})).unwrap();
     h.frames(4);

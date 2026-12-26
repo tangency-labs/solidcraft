@@ -419,18 +419,23 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
 
 /// Run a move drag with the caller's snap setting. `None` skips distance and angle snapping.
 pub(crate) fn show_with_snap(ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: Option<f64>) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, step, false, false)
+    show_with(ui, painter, proj, id, t, step, false, 5f64.to_radians())
 }
 
 pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
     // Form can omit distance snapping while keeping the five-degree angle steps.
-    show_with(ui, painter, proj, id, t, Some(step), scale, false)
+    show_with(ui, painter, proj, id, t, Some(step), scale, 5f64.to_radians())
 }
 
 /// As [`show`], with rings that report the turn unsnapped, for the caller to hold its own
 /// angle at the round ones ([`sticky_angle`]).
 pub(crate) fn show_sticky_rings(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, Some(step), false, true)
+    show_with(ui, painter, proj, id, t, Some(step), false, 0.0)
+}
+
+/// The current Move/Copy only. The shared free-drag modifier still bypasses both steps.
+pub(crate) fn show_move(ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, angle_step: f64) -> Option<Drag> {
+    show_with(ui, painter, proj, id, t, Some(step), false, angle_step)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -442,7 +447,7 @@ fn show_with(
     t: &Triad,
     step: Option<f64>,
     scale: bool,
-    sticky: bool,
+    angle_step: f64,
 ) -> Option<Drag> {
     let tk = Tokens::get();
     ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
@@ -609,7 +614,7 @@ fn show_with(
                 st.turned += d;
                 st.last = th;
             }
-            let angle = snap(st.turned, 5f64.to_radians(), free || sticky);
+            let angle = snap(st.turned, angle_step, free);
             Change::Rotate { axis: i, angle }
         }
         h => {

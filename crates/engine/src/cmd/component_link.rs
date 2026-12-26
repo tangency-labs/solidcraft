@@ -2822,7 +2822,8 @@ pub(super) fn forget_file_digests(written: Option<&[(PathBuf, u64)]>) {
     forget_written_digests(written);
 }
 
-/// Only STEP has a source link; other formats accepted by Insert STEP keep their old behaviour.
+/// Only STEP has a source link; other formats accepted by Insert STEP, a packed STEP file
+/// (`.stpZ`, `.step.gz`) among them, come in without one.
 pub(super) fn is_step_source(path: &str) -> bool {
     Path::new(path).extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("step") || x.eq_ignore_ascii_case("stp"))
 }
@@ -3150,14 +3151,14 @@ fn saved_errored_feature(doc: &Document, saved: &solidcraft_doc::SavedModel, val
 }
 
 /// The design in `bytes` as the model cache another build saved for it has it, nothing evaluated
-/// ([`Session::opened_from_another_build`]). `None` when the file keeps no such model, one saved
+/// ([`solidcraft_doc::Model::adopt_for_link_recovery`]). `None` when the file keeps no such model, one saved
 /// while its checks ran, one this build cannot take, or one with a failing feature of its own.
 fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validation) -> Option<Session> {
     let (doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
     if stale.is_unchecked() {
         return None;
     }
-    let mut part = Session::opened_from_another_build(doc, &stale, validation).ok()?;
+    let mut part = Session::from_other_build_cache(doc, &stale, validation, solidcraft_doc::Model::adopt_for_link_recovery).ok()?;
     settle_pending_import_checks(&mut part);
     part.model.results.iter().all(|r| r.error.is_none()).then_some(part)
 }
@@ -5415,7 +5416,7 @@ fn cad_file_refusal(given: &str) -> EngineError {
     let name = Path::new(given).file_name().map_or_else(|| given.to_string(), |n| n.to_string_lossy().into_owned());
     let kind = if solidcraft_io::is_iges_path(given) {
         "an IGES file".to_string()
-    } else if is_step_source(given) {
+    } else if solidcraft_io::is_step_file_path(given) {
         "a STEP file".to_string()
     } else {
         let extension = Path::new(given).extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
