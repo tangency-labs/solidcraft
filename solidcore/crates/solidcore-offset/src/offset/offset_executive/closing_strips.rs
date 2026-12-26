@@ -31,8 +31,10 @@
 //! it meet within the tolerance of the strip's has no face of its own and counts as closed
 //! ([`Shape::is_thin`]). The body the cavity is taken from keeps its strip in one piece.
 //!
-//! **When.** Only for an inward shell refused without it (`shell_brep_simple_reporting`): what
-//! builds today is made as before. The strip is judged by its own two neighbours alone, so what
+//! **When.** For an inward shell of a body with a strip that closes along a part of its length
+//! ([`any`]), told from its faces before anything is offset (#40644). A body whose strips each close
+//! whole or not at all is left alone: the offset has its own ways for a face with no inset
+//! (`eliminated_strip`, `extinct_branches`). The strip is judged by its own two neighbours alone, so what
 //! lies beyond them can still make the shell wrong: a round hole whose wall, moved in, comes back
 //! out past a pocket's next side loses that part of its wall (`short_wall` leaves such a strip to
 //! the refusal). A shell made here is therefore taken only where its cavity keeps the wall's
@@ -1089,8 +1091,13 @@ fn count_once(k: &Kernel, found: &mut [(Shape, Vec<Extent1d>)]) -> Result<()> {
     Ok(())
 }
 
-/// Whether the inset by `wall` of a strip of `original` closes along a part of its length or all
-/// of it (`open`: the shell's open faces).
+/// Whether the inset by `wall` of a strip of `original` closes along a part of its length and not
+/// all of it (`open`: the shell's open faces): the one event that the offset cannot tell in a face.
+/// A strip closed along all of it, as the chamfers of a block are at a wall 1.71 times as wide, has
+/// no inset, and the offset leaves it out itself.
+///
+/// Pinned by `a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity` (solidcore-ops):
+/// split for its whole strips too, that block's shell was refused with a gap in its loops.
 ///
 /// # Errors
 ///
@@ -1106,7 +1113,8 @@ pub(super) fn any(
     for f in b.face_list().to_vec() {
         for strip in strips(k, &mut b, f, open, tan_tol)? {
             k.check_cancelled(OP)?;
-            if closing(k, &mut b, strip, open, wall)?.is_some() {
+            let runs = closing(k, &mut b, strip, open, wall)?.map(|(_, runs)| runs);
+            if runs.is_some_and(|runs| runs.iter().any(|r| r.min() > 0.0 || r.max() < 1.0)) {
                 return Ok(true);
             }
         }
@@ -1462,7 +1470,7 @@ pub(super) mod tests {
         let middle = |x: f64| {
             let off = x - BULGE;
             let part = if off.abs() < 3.0 {
-                crate::math::det::cos(std::f64::consts::PI * off / 6.0)
+                det::cos(std::f64::consts::PI * off / 6.0)
             } else {
                 0.0
             };
@@ -1597,7 +1605,7 @@ pub(super) mod tests {
     }
 
     /// What `split` makes of the chamfered block, and how many faces, edges and vertices the
-    /// block gains; `any` must say beforehand whether it makes anything.
+    /// block gains; `any` must say beforehand whether it splits a strip, which leaves corners.
     fn split_at(wall: f64, open_at: f64) -> (Option<Splits>, Brep, [usize; 3]) {
         let mut k = Kernel::default();
         let b = widening_chamfer(&mut k);
@@ -1615,7 +1623,8 @@ pub(super) mod tests {
         assert_eq!(count(&b), before, "`any` leaves the body alone");
         let mut copy = b.clone_standing_for_self_keeping_definitions().unwrap();
         let made = split(&mut k, &mut copy, &open, wall, SMOOTH).unwrap();
-        assert_eq!(made.is_some(), closes, "wall {wall}");
+        let splits = made.as_ref().is_some_and(|m| !m.corners.is_empty());
+        assert_eq!(splits, closes, "wall {wall}");
         let after = count(&copy);
         let gained = [0, 1, 2].map(|i| after[i] - before[i]);
         (made, copy, gained)
