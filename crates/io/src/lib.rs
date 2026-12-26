@@ -172,6 +172,7 @@ pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;
 mod sketch2d;
+mod step_holes;
 mod step_pmi;
 mod svg;
 mod svg_out;
@@ -267,6 +268,7 @@ pub use safe_write::backup_path;
 pub use safe_write::write_atomic;
 pub use sketch2d::Geom2;
 pub use sketch2d::MAX_DRAWING_BYTES;
+pub use step_holes::{HoleReport, StepHoles};
 pub use step_pmi::PmiReport;
 pub use svg::CurveWarning;
 pub use svg::SVG_DEFAULT_DPI;
@@ -2074,6 +2076,18 @@ pub fn export_step_products(
     meta: &Metadata,
     edition: Ap242Edition,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    export_step_products_with_holes(state, bodies, name, meta, edition, None)
+}
+
+/// [`export_step_products`], each product with its body's `holes` as holes.
+pub fn export_step_products_with_holes(
+    state: &ModelState,
+    bodies: &[String],
+    name: &str,
+    meta: &Metadata,
+    edition: Ap242Edition,
+    holes: Option<&mut StepHoles>,
+) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
@@ -2093,7 +2107,13 @@ pub fn export_step_products(
         children: Vec::new(),
     }));
     let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
-    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
+    // The first product is the one that holds the others.
+    let mut on = vec![Vec::new()];
+    if let Some(holes) = holes {
+        on.extend(bodies.iter().map(|b| holes.on_placed(&[b])));
+        holes.wrote(on.iter().map(Vec::len).sum());
+    }
+    Ok((solidcraft_kernel::step_export_products_with_holes(&products, 0, &header, &on)?.into_bytes(), notes))
 }
 
 /// Names for flat STEP export by placed body name and persistent face reference.
@@ -2112,14 +2132,29 @@ pub fn export_named_step(
     meta: &Metadata,
     edition: Ap242Edition,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    export_named_step_with_holes(state, bodies, names, persistent, name, meta, edition, None)
+}
+
+/// [`export_named_step`] with the bodies' `holes` as holes.
+#[allow(clippy::too_many_arguments)]
+pub fn export_named_step_with_holes(
+    state: &ModelState,
+    bodies: &[String],
+    names: &StepFaceNames,
+    persistent: bool,
+    name: &str,
+    meta: &Metadata,
+    edition: Ap242Edition,
+    holes: Option<&mut StepHoles>,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let names = (persistent || !names.is_empty()).then_some((names, persistent));
-    export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, None).map(|(bytes, notes, _)| (bytes, notes))
+    export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, None, holes).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
 /// datums and geometric tolerances as AP242 semantic PMI (RFC 0025 S3), and face names when
-/// `names` has any or `persistent` asks for them (as [`export_named_step`]). What could not be
-/// written is listed in the report, never dropped silently.
+/// `names` has any or `persistent` asks for them (as [`export_named_step`]), and the bodies'
+/// `holes` as holes. What could not be written is listed in the report, never dropped silently.
 #[allow(clippy::too_many_arguments)]
 pub fn export_step_with_pmi(
     state: &ModelState,
@@ -2131,13 +2166,14 @@ pub fn export_step_with_pmi(
     edition: Ap242Edition,
     annotations: &solidcraft_doc::annotations::Annotations,
     units: &str,
+    holes: Option<&mut StepHoles>,
 ) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
     let none = StepFaceNames::new();
     let names = match names.filter(|n| !n.is_empty()) {
         Some(names) => Some((names, persistent)),
         None => persistent.then_some((&none, true)),
     };
-    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, Some((annotations, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, Some((annotations, units)), holes)?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -2148,6 +2184,7 @@ fn export_step_bodies(
     edition: Ap242Edition,
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
+    holes: Option<&mut StepHoles>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
     let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
@@ -2158,7 +2195,7 @@ fn export_step_bodies(
         .zip(&exchange)
         .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
         .collect();
-    if names.is_none() && pmi.is_none() {
+    if names.is_none() && pmi.is_none() && holes.is_none() {
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
     let persistent = names.is_some_and(|(_, persistent)| persistent);
@@ -2192,7 +2229,15 @@ fn export_step_bodies(
         None => (solidcraft_kernel::StepPmi::default(), None),
     };
     let refs: Vec<_> = if persistent { bodies.iter().map(|b| solidcraft_doc::naming::face_names(b)).collect() } else { Vec::new() };
-    let out = solidcraft_kernel::step_export_bodies_with_pmi(
+    let on = match holes {
+        Some(holes) => {
+            let on = holes.on_placed(&bodies);
+            holes.wrote(on.len());
+            on
+        }
+        None => Vec::new(),
+    };
+    let out = solidcraft_kernel::step_export_part(
         &exported,
         &header,
         |body, face| match resolved.get(&(body, face)) {
@@ -2200,6 +2245,7 @@ fn export_step_bodies(
             None => refs.get(body).and_then(|names| names.get(face)).cloned().unwrap_or_default(),
         },
         &pmi,
+        &on,
     )?;
     for ((body, face), label) in resolved {
         if out.face_ids.get(body).and_then(|ids| ids.get(face)).copied().unwrap_or(0) == 0 {
@@ -3073,18 +3119,19 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
 
 /// [`step_assembly`] with explicit export options.
 pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str, options: StepAssemblyOptions) -> Result<(Vec<u8>, Vec<String>)> {
-    step_assembly_from(doc, local, name, StepAssemblyRoot::Design, options)
+    step_assembly_from(doc, local, name, StepAssemblyRoot::Design, options, None)
 }
 
 /// As [`step_assembly_with_options`], optionally starting at the sole component of an otherwise
 /// empty design. This removes just the wrapper around an inserted STEP file, never a level inside
-/// that file.
+/// that file. The parts' `holes` are written as holes, once for a part however often it is placed.
 pub fn step_assembly_from(
     doc: &Document,
     local: &ModelState,
     name: &str,
     root: StepAssemblyRoot,
     options: StepAssemblyOptions,
+    holes: Option<&mut StepHoles>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly");
     use solidcraft_kernel::{ExportBody, ExportProduct};
@@ -3131,11 +3178,17 @@ pub fn step_assembly_from(
     }
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, notes) = exact_bodies(&all, "STEP")?;
-    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
+    // For each product, its bodies by their place in the model, each with where the file puts it.
+    let mut placed: Vec<Vec<Option<(usize, solidcraft_doc::Mat)>>> = vec![Vec::new(); products.len()];
+    for (at, ((b, framed), comp)) in local.bodies.iter().zip(&framed).zip(owners).enumerate() {
         if b.body.is_mesh() {
             continue;
         }
-        let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
+        let Some(product) = index.get(&comp).copied() else { continue };
+        let Some(p) = products.get_mut(product) else { continue };
+        if let Some(placed) = placed.get_mut(product) {
+            placed.push(Some((at, doc.model_body_offset(b).copied().unwrap_or(solidcraft_doc::IDENTITY))));
+        }
         p.bodies.push(ExportBody { name: b.name.clone(), body: framed.as_ref().unwrap_or(&b.body), color: b.body.color() });
     }
     // An occurrence that has poses (`Assembly::poses`: a flexible occurrence of a linked
@@ -3163,7 +3216,31 @@ pub fn step_assembly_from(
         },
     };
     let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
-    Ok((solidcraft_kernel::step_export_products(&products, start, &header)?.into_bytes(), notes))
+    let mut on = vec![Vec::new(); products.len()];
+    if let Some(holes) = holes {
+        // A product made for a posed occurrence has its component's bodies again, and their holes.
+        let shared: std::collections::HashMap<usize, usize> =
+            posed.made.iter().filter_map(|((component, _), made)| Some((*made, *index.get(component)?))).collect();
+        for product in reached(&products, start) {
+            let bodies = placed.get(shared.get(&product).copied().unwrap_or(product)).map_or(&[][..], Vec::as_slice);
+            if let Some(slot) = on.get_mut(product) {
+                *slot = holes.on(bodies);
+                holes.wrote(slot.len());
+            }
+        }
+    }
+    Ok((solidcraft_kernel::step_export_products_with_holes(&products, start, &header, &on)?.into_bytes(), notes))
+}
+
+/// The products a file whose top one is `root` has, in ascending order: those reached from it.
+fn reached(products: &[solidcraft_kernel::ExportProduct], root: usize) -> std::collections::BTreeSet<usize> {
+    let (mut seen, mut next) = (std::collections::BTreeSet::new(), vec![root]);
+    while let Some(at) = next.pop() {
+        if seen.insert(at) {
+            next.extend(products.get(at).into_iter().flat_map(|p| p.children.iter().map(|(child, _, _)| *child)));
+        }
+    }
+    seen
 }
 
 /// An occurrence's placement as the STEP writer takes it: its rotation made exact
