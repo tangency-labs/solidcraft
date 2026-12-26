@@ -12226,11 +12226,18 @@ fn chamfer_sides_impl_in(
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
 /// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too, the
 /// rest goes as if it had not run.
+///
+/// None of that where the held chamfer of an edge folds at the size asked (`folded_chamfers`; a
+/// shaft's slanted end, whole or cut open): that refusal stands. With the seams cleared the fold
+/// was not seen and nothing cut, and one offset cuts less than asked or more (solidcraft#40576).
+/// Nor is one offset tried where it folds so little above that size that it does not build.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
+        folded_chamfers, noting_narrow_rims, open_chains_held_stationwise,
+        with_open_chains_one_offset,
     };
     let before = open_chains_held_stationwise();
+    let folded = folded_chamfers();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -12245,20 +12252,25 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
+        Err(e) if folded_chamfers().at_size != folded.at_size => return Err(e),
         Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
+    let first_folded = folded_chamfers() != folded;
     match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
+        Err(_) if first_folded => return Err(refused),
+        Err(e) if folded_chamfers() != folded => return Err(e),
         Err(_) => {}
     }
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
+        // is refused too: a size main builds is never refused here, but one the edge folds at
+        // (above), which main built at another size. Then the held chamfer's
         // refusal, naming its own fit, is the answer
         Error::TooLarge { .. } => match again() {
             Ok(built) => Ok(built),

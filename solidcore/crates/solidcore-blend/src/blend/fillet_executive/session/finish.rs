@@ -64,6 +64,13 @@ use std::collections::BTreeSet;
 /// run on along rails.
 type BandLists = (Vec<EdgeId>, Vec<EdgeId>, Vec<EdgeId>);
 
+/// (#40576) an edge blended, its interval and its end vertices.
+type BlendedEdge = (
+    EdgeId,
+    crate::geom::extent1d::Extent1d,
+    Vec<Option<VertexId>>,
+);
+
 mod separate_ends;
 pub(crate) use separate_ends::OP as SEPARATE_ENDS_OP;
 
@@ -1164,21 +1171,31 @@ impl FilletSession<'_> {
             && !stopped(&split)
             && !(self.executive.error.code == FilletErrorType::NoRoom as i32
                 && self.executive.fit_size().is_some_and(|fit| fit.size > 0.0));
-        let status = match self.executive.held_end.take_if(|_| unsized_failure) {
-            Some(held) => {
+        // (#40576) likewise a chamfer held at every station a little short of the size it folds at:
+        // the size that fits is named
+        let near_fold = self.objects.near_fold.take().filter(|_| unsized_failure);
+        let status = match (
+            self.executive.held_end.take_if(|_| unsized_failure),
+            near_fold,
+        ) {
+            (Some(held), _) => {
                 self.restore_band_lists(lists);
                 self.executive.refuse_held_end(held)
             }
+            (None, Some(fold)) => {
+                self.restore_band_lists(lists);
+                self.refuse_fold(fold)
+            }
             // likewise where a blend was run on all the way round to meet itself or those facing
             // it: it is too large for its edge, with no size
-            None if unsized_failure && self.runs_all_round() => {
+            (None, None) if unsized_failure && self.runs_all_round() => {
                 self.restore_band_lists(lists);
                 self.executive.record_no_room(
                     NoRoomReason::CornersTakeWholeEdge,
                     "Fillet Error: a blend run on past both ends of its edge, all the way round, does not build (the blend is larger than its edge allows)",
                 )
             }
-            None => status,
+            (None, None) => status,
         };
         // (not upstream) the blend face log is read after the split, whose faces replace
         // the round's
@@ -1463,6 +1480,7 @@ impl FilletSession<'_> {
         self.mark_target_faces()?;
         // WR-661: the boundary an open result must keep to be kept.
         self.objects.open_input = OpenInput::capture(self.objects.target)?;
+        let blended = self.blended_edges()?;
         self.with_filleting_context(k, |session, k| {
             let made = session.create_fillet_brep(k, error_out.as_deref_mut());
             if let Err(error) = &made {
@@ -1556,7 +1574,55 @@ impl FilletSession<'_> {
                 output.assign(&session.executive.error);
             }
             Ok(())
-        })
+        })?;
+        self.refuse_edges_left(&blended)
+    }
+
+    /// The edges blended, each with its interval and its end vertices.
+    ///
+    /// # Errors
+    /// Those of the topology's reads.
+    fn blended_edges(&self) -> Result<Vec<BlendedEdge>> {
+        let target = &*self.objects.target;
+        let mut edges = Vec::new();
+        for solver in self.objects.solvers.iter().flatten() {
+            let Some(eu) = solver.base().edgeuse(0)? else {
+                continue;
+            };
+            let Some(edge) = crate::topology::edgeuse::p1::edge(target, eu)? else {
+                continue;
+            };
+            let ends = crate::topology::edge::vertices(target, edge, None)?;
+            edges.push((edge, target.edge(edge)?.interval, ends));
+        }
+        Ok(edges)
+    }
+
+    /// Not the fork's (solidcraft #40576): a blend takes its edge away. Where one of `blended` is
+    /// still in the target as it was, the blend's faces cut nothing there (a band folded back over
+    /// itself is put into the body as a closed shell of no volume beside it), and the body is not
+    /// the blend's result.
+    ///
+    /// # Errors
+    /// [`BlendFailure::Defect`] for such an edge; those of the topology's reads.
+    fn refuse_edges_left(&self, blended: &[BlendedEdge]) -> Result<()> {
+        let target = &*self.objects.target;
+        let live = p1::edges(target, None)?;
+        for (edge, interval, ends) in blended {
+            if live.contains(edge)
+                && target.edge(*edge)?.interval == *interval
+                && crate::topology::edge::vertices(target, *edge, None)? == *ends
+            {
+                return Err(SolidError::blend_at(
+                    OP,
+                    BlendFailure::Defect {
+                        why: "a blended edge is still in the body as it was: the blend's faces cut nothing there",
+                    },
+                    EntityRef::Edge(*edge),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn merge_fillet(&mut self, k: &mut Kernel) -> Result<()> {

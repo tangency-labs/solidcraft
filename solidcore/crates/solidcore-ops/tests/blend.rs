@@ -42413,6 +42413,203 @@ fn a_closed_rim_of_one_edge_keeps_its_chamfer_setbacks_everywhere() {
     }
 }
 
+/// A cylinder of radius `r` about z, 8 radii down from the origin, its top cut by the plane through
+/// the origin with the normal (sin, 0, cos) of `tilt` degrees; and the edges of its slanted rim.
+fn slanted_shaft(r: f64, tilt: f64) -> (Body, Vec<usize>) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let shaft = make_cylinder([0.0, 0.0, -8.0 * r], r, 16.0 * r).unwrap();
+    let above = make_box([-40.0 * r, -40.0 * r, 0.0], [80.0 * r, 80.0 * r, 40.0 * r]).unwrap();
+    above.transform(&turn_about(1, tilt)).unwrap();
+    let body = boolean(shaft, above, BooleanOp::Subtract).unwrap().unwrap();
+    let rim = slanted_rim(&body, r, tilt);
+    (body, rim)
+}
+
+/// The edges of `body`, a [`slanted_shaft`] or a part of it, on its slanted rim.
+fn slanted_rim(body: &Body, r: f64, tilt: f64) -> Vec<usize> {
+    let (sin, cos) = tilt.to_radians().sin_cos();
+    let order = body.own_order();
+    let rim: Vec<usize> = body
+        .edge_samples(&order, &[0.0, 0.3, 0.7, 1.0])
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, points)| {
+            points.iter().all(|p| {
+                (p[0] * sin + p[2] * cos).abs() < 1e-7 && (p[0].hypot(p[1]) - r).abs() < 1e-7
+            })
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!rim.is_empty());
+    rim
+}
+
+/// What a chamfer of `a` on the end and `b` on the wall takes off the rim of [`slanted_shaft`]. At
+/// the wall's angle `f` the faces' outward normals `N` = (cos f, sin f, 0) and `n` = (sin, 0, cos)
+/// meet at `cos(f) sin`, at the wedge `w = pi - acos(N.n)`. In the section square to both faces the
+/// feet lie `a` and `b` from the corner, and the point both feet's normals pass through is `q = (a -
+/// b cos w) / sin w` in from the wall and `p = (b - a cos w) / sin w` under the end (both `d tan(w /
+/// 2)` for `d` twice). It lies `r - q` from the axis at the angle `f`, which gives the foot on the
+/// wall, at `-(p + sin (r - q) cos f) / cos` up, and the one on the end. By the divergence theorem, from the origin (on the plane, which adds nothing), the volume
+/// is a third of the flux of the position through the wall between the edge and its foot, `r^2` times
+/// the height there for each radian, and through the band between the feet. The band is quadratic
+/// between them (Gauss), and all is periodic in `f` (the trapezium rule).
+fn slanted_shaft_chamfer_volume(r: f64, tilt: f64, [a, b]: [f64; 2]) -> f64 {
+    let (sin, cos) = tilt.to_radians().sin_cos();
+    let n = Vec3::new(sin, 0.0, cos);
+    let feet = |f: f64| {
+        let wall = Vec3::new(f.cos(), f.sin(), 0.0);
+        let wedge = PI - wall.dot(n).acos();
+        let q = (a - b * wedge.cos()) / wedge.sin();
+        let p = (b - a * wedge.cos()) / wedge.sin();
+        let z = -(p + sin * (r - q) * f.cos()) / cos;
+        let on_wall = wall * r + Vec3::new(0.0, 0.0, z);
+        (on_wall - wall * q + n * p, on_wall)
+    };
+    let count = 2000;
+    let step = 2.0 * PI / f64::from(count);
+    let (mut wall, mut band) = (0.0, 0.0);
+    for i in 0..count {
+        let f = f64::from(i) * step;
+        let (a, b) = feet(f);
+        wall += r * r * (-r * sin / cos * f.cos() - b.z);
+        let h = 1e-5;
+        let ((a1, b1), (a0, b0)) = (feet(f + h), feet(f - h));
+        let (da, db) = ((a1 - a0) / (2.0 * h), (b1 - b0) / (2.0 * h));
+        for t in [0.5 - 0.5 / 3f64.sqrt(), 0.5 + 0.5 / 3f64.sqrt()] {
+            let point = a + (b - a) * t;
+            band += 0.5 * point.dot((da + (db - da) * t).cross(b - a));
+        }
+    }
+    // the band faces the axis: the volume lies outside it
+    (wall - band.abs()) * step / 3.0
+}
+
+/// #40576: on a shaft's slanted end an equal chamfer's offset is greatest where the end leans
+/// outward most, `d tan((90 + tilt) / 2)`, and past the shaft's radius it folds: a chamfer over
+/// `r / tan((90 + tilt) / 2)` is refused with a size that fits. Over it (3.344 for the issue's
+/// shaft) the chamfer of one offset was built, less cut off at 3.65 than by 3; just over it the
+/// application's shaft came back with nothing cut off (3.5).
+#[test]
+fn a_chamfer_round_a_shaft_s_slanted_end_builds_up_to_its_fold_limit() {
+    all_fixes();
+    let r = 6.932_817_006_423_988_5;
+    let asked = |tilt: f64, d: f64| {
+        let (body, rim) = slanted_shaft(r, tilt);
+        let before = volume(&body);
+        let made = blend(&body, Blend::Chamfer, &rim, &[d], &[], Corners::Filled);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        (made, before - volume(&body))
+    };
+    let builds = |tilt: f64, d: f64| {
+        let (made, off) = asked(tilt, d);
+        made.unwrap_or_else(|e| panic!("{d} at {tilt} degrees: {e:?}"));
+        let want = slanted_shaft_chamfer_volume(r, tilt, [d; 2]);
+        assert!(rel(off, want) < 1e-6, "{d} at {tilt} degrees: {off}, not {want}");
+    };
+    // the issue's own numbers, 3 mm at 38.5 degrees
+    let three = slanted_shaft_chamfer_volume(r, 38.5, [3.0; 2]);
+    assert!((three - 169.62).abs() < 0.05, "{three}");
+    builds(38.5, 3.0);
+    builds(20.0, 4.0);
+    let mut named = 0.0;
+    for (tilt, d) in [(20.0, 5.1), (38.5, 3.5), (38.5, 3.65)] {
+        let limit = r / f64::to_radians(0.5 * (90.0 + tilt)).tan();
+        let (made, off) = asked(tilt, d);
+        let Err(Error::TooLarge { size, kind, .. }) = made else {
+            panic!("{d} at {tilt} degrees, over {limit}: {made:?}, {off} cut off");
+        };
+        assert_eq!(off, 0.0, "refused, yet changed");
+        assert_eq!(kind, FitKind::Distance);
+        assert!(size < limit && size > 0.985 * limit, "{size} of {limit}");
+        named = size;
+    }
+    // the size named builds, and right
+    builds(38.5, named);
+}
+
+/// #40576: as [`a_chamfer_round_a_shaft_s_slanted_end_builds_up_to_its_fold_limit`], of the arc
+/// left of the rim where the half of the shaft at `y < 0` is cut away. The end leans outward most
+/// at one end of that arc, so the limit is the same, and the part is one half of a mirrored one, so
+/// half as much is cut off. Over the limit the chamfer of one offset was built (161 cut off at 3.4,
+/// for 106).
+#[test]
+fn a_chamfer_along_half_a_shaft_s_slanted_end_builds_up_to_its_fold_limit() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (r, tilt) = (6.932_817_006_423_988_5, 38.5);
+    let asked = |d: f64| {
+        let (shaft, _) = slanted_shaft(r, tilt);
+        let side = make_box([-10.0 * r, -10.0 * r, -10.0 * r], [20.0 * r, 10.0 * r, 40.0 * r]);
+        let body = boolean(shaft, side.unwrap(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let rim = slanted_rim(&body, r, tilt);
+        let before = volume(&body);
+        let made = blend(&body, Blend::Chamfer, &rim, &[d], &[], Corners::Filled);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        (made, before - volume(&body))
+    };
+    let builds = |d: f64| {
+        let (made, off) = asked(d);
+        made.unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        let want = 0.5 * slanted_shaft_chamfer_volume(r, tilt, [d; 2]);
+        assert!(rel(off, want) < 1e-6, "{d}: {off}, not {want}");
+    };
+    builds(3.0);
+    let limit = r / f64::to_radians(0.5 * (90.0 + tilt)).tan();
+    for d in [3.4, 3.65] {
+        let (made, off) = asked(d);
+        let Err(Error::TooLarge {
+            size, kind, builds, ..
+        }) = made
+        else {
+            panic!("{d}, over {limit}: {made:?}, {off} cut off");
+        };
+        assert_eq!(off, 0.0, "refused, yet changed");
+        assert_eq!(kind, FitKind::Distance);
+        assert!(size < limit && size > 0.985 * limit, "{size} of {limit}");
+        // built once before it was named
+        assert!(builds);
+    }
+}
+
+/// #40576: as [`a_chamfer_round_a_shaft_s_slanted_end_builds_up_to_its_fold_limit`], by two
+/// distances, 1 on the end for 0.9 on the shaft. At the wedge `w` the shaft's offset is `(a - b
+/// cos w) / sin w` for `a` on the end and `b` on the shaft; it reaches the radius first where the
+/// end leans outward most, at `w = 90 + tilt`.
+#[test]
+fn two_distances_round_a_shaft_s_slanted_end_build_up_to_the_fold_limit() {
+    all_fixes();
+    let (r, tilt) = (7.0, 20.0_f64);
+    let widest = (90.0 + tilt).to_radians();
+    let limit = r * widest.sin() / (1.0 - 0.9 * widest.cos());
+    let asked = |a: f64| {
+        let (body, rim) = slanted_shaft(r, tilt);
+        let before = volume(&body);
+        let up = [tilt.to_radians().sin(), 0.0, tilt.to_radians().cos()];
+        let made = chamfer_sides_facing(&body, &rim, a, ChamferSecond::Distance(0.9 * a), up);
+        (made, before - volume(&body))
+    };
+    let (made, off) = asked(0.9 * limit);
+    made.unwrap();
+    let want = slanted_shaft_chamfer_volume(r, tilt, [0.9 * limit, 0.9 * 0.9 * limit]);
+    assert!(rel(off, want) < 1e-6, "{off}, not {want}");
+    for over in [1.01, 1.2] {
+        let (made, off) = asked(over * limit);
+        let Err(Error::TooLarge { size, kind, .. }) = made else {
+            panic!("{over} of {limit}: {made:?}, {off} cut off");
+        };
+        assert_eq!(off, 0.0, "refused, yet changed");
+        // two distances are sized by the factor on both
+        assert_eq!(kind, FitKind::Scale);
+        assert!(rel(size * over, 0.99) < 1e-3, "{size} at {over}");
+    }
+}
+
 /// A cancel while the chamfer through a bore is cut stands: the chamfer returns `Cancelled` and
 /// nothing polls the token after the poll that cancelled it (the executives are not run after
 /// the cone's cut was cancelled). The poll to cancel at is half of those the whole chamfer

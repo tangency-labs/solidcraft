@@ -67,6 +67,9 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep, EdgeId};
 
+mod held_fold;
+pub(super) use held_fold::held_fold;
+
 const OP: &str = "blend::fillet_executive::session::ball_regular";
 
 /// The caller's solver without an offset surface it reads
