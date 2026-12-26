@@ -945,6 +945,100 @@ fn a_chamfered_hole_record_stabilizes_after_one_import() {
     }
 }
 
+/// The bits of every circle and ellipse of a record: centre, axes and radii, sorted.
+fn conic_bits(rec: &b::Brep) -> Vec<Vec<u64>> {
+    let mut all: Vec<Vec<u64>> = rec
+        .edges
+        .iter()
+        .filter_map(|e| {
+            let (f, radii) = match &e.curve {
+                b::Curve::Circle { frame, radius } => (frame, [*radius; 2]),
+                b::Curve::Ellipse { frame, radii } => (frame, *radii),
+                _ => return None,
+            };
+            Some(f.origin.iter().chain(&f.x_axis).chain(&f.y_axis).chain(&radii).map(|v| v.to_bits()).collect())
+        })
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+/// A plate with bored holes, a boss and a slanted pin (circles and an ellipse), plain, turned and
+/// 1 m out. The circles a boolean made came back from every read with the last digits of their
+/// axes moved, some never settling, so all beside them was checked again after each Join (#29354).
+/// They are written back to the bit from the first read on, and a Join elsewhere leaves them so.
+#[test]
+fn circles_and_ellipses_come_back_to_the_bit_from_every_read() {
+    use crate::Brep;
+    let turned = |b: &Brep, a: f64, at: f64| {
+        let (s, c) = a.det_sin_cos();
+        let (t, d) = (0.6 * a).det_sin_cos();
+        b.transformed(&[[c, -s, 0., 0.], [s * d, c * d, -t, 0.], [s * t, c * t, d, 0.], [at, -at, 0.5 * at, 1.]]).unwrap()
+    };
+    for (angle, at) in [(0.0, 0.0), (0.7, 0.0), (0.7, 1000.0), (2.1, 35.3)] {
+        let mut body = Brep::make_box([0.0; 3], [40.0, 20.0, 4.0]).unwrap();
+        for (x, r) in [(5.0, 1.7), (12.0, 0.9), (19.3, 2.3)] {
+            let hole = Brep::make_cylinder([x, 7.0, -1.0], r, 6.0).unwrap();
+            body = body.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let boss = Brep::make_cylinder([27.0, 9.0, 3.0], 2.1, 5.0).unwrap();
+        body = body.boolean(&boss, BooleanOp::Union).unwrap().unwrap();
+        let (s, c) = 0.4_f64.det_sin_cos();
+        let pin = Brep::make_cylinder([0.0, 0.0, -9.0], 1.3, 18.0).unwrap();
+        let pin = pin.transformed(&[[c, 0., s, 0.], [0., 1., 0., 0.], [-s, 0., c, 0.], [34.0, 10.0, 2.0, 1.]]).unwrap();
+        body = turned(&body.boolean(&pin, BooleanOp::Subtract).unwrap().unwrap(), angle, at);
+
+        let (want, volume) = (body.counts().unwrap(), body.volume(1e-9).unwrap());
+        let mut rec = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+        let fixed = conic_bits(&rec);
+        assert!(rec.edges.iter().any(|e| matches!(e.curve, b::Curve::Ellipse { .. })) && fixed.len() >= 10, "{fixed:?}");
+        // the plate is 45 mm across, so its circles are within that of where it was moved to
+        let far = |c: &Vec<u64>| [at, -at, 0.5 * at].iter().zip(c).all(|(t, v)| (f64::from_bits(*v) - t).abs() < 50.0);
+        assert!(fixed.iter().all(far), "{angle} rad: not {at} out");
+        for round in 1..=4 {
+            let back = Brep::from_record(&rec, true).unwrap();
+            assert_eq!(back.counts().unwrap(), want, "{angle} rad, {at} out, round {round}");
+            assert!(rel(back.volume(1e-9).unwrap(), volume) < 1e-9, "{angle} rad, {at} out, round {round}");
+            rec = back.to_native().unwrap();
+            assert!(conic_bits(&rec) == fixed, "{angle} rad, {at} out, round {round}: a circle or ellipse changed");
+        }
+        // a post on the far corner touches none of them
+        let post = turned(&Brep::make_box([1.0, 15.0, 3.0], [2.0, 2.0, 5.0]).unwrap(), angle, at);
+        let joined = Brep::from_record(&rec, true).unwrap().boolean(&post, BooleanOp::Union).unwrap().unwrap();
+        assert!(conic_bits(&joined.to_native().unwrap()) == fixed, "{angle} rad, {at} out: changed by the Join");
+    }
+}
+
+/// A conic's Y axis from the arrays counts only where it squares with the axis and reference
+/// direction given beside it: any other, or none, gives the frame those two make.
+#[test]
+fn a_conic_y_axis_off_its_frame_is_made_again() {
+    use crate::flat::{EDGE_CIRCLE_REF_DIRECTION, EDGE_CIRCLE_Y_AXIS};
+    let plate = make_box([0.0; 3], [20.0, 20.0, 4.0]).unwrap();
+    let hole = make_cylinder([8.0, 7.0, -1.0], 3.0, 6.0).unwrap();
+    let a = to_arrays(&boolean(&plate, &hole, BooleanOp::Subtract).unwrap().unwrap()).unwrap();
+    let y = a.reals[&EDGE_CIRCLE_Y_AXIS].clone();
+    assert!(!y.is_empty() && y.len() == a.reals[&EDGE_CIRCLE_REF_DIRECTION].len());
+    let want = volume(&from_arrays(&a).unwrap(), 1e-9).unwrap();
+    let reversed: Vec<f64> = y.iter().map(|v| -v).collect();
+    let skewed: Vec<f64> = y.iter().map(|v| v + 1e-6).collect();
+    let along_x = a.reals[&EDGE_CIRCLE_REF_DIRECTION].clone();
+    for (name, other) in [("none", Vec::new()), ("zero", vec![0.0; y.len()]), ("reversed", reversed), ("skewed", skewed), ("x", along_x)] {
+        let mut changed = a.clone();
+        changed.reals.insert(EDGE_CIRCLE_Y_AXIS, other);
+        let back = from_arrays(&changed).unwrap();
+        assert!(rel(volume(&back, 1e-9).unwrap(), want) < 1e-12, "{name}");
+        for (i, (got, was)) in to_arrays(&back).unwrap().reals[&EDGE_CIRCLE_Y_AXIS].iter().zip(&y).enumerate() {
+            assert!((got - was).abs() < 1e-12, "{name}: {i}: {got} against {was}");
+        }
+    }
+    for (name, refused) in [("NaN", vec![f64::NAN; y.len()]), ("short", y[..y.len() - 1].to_vec())] {
+        let mut changed = a.clone();
+        changed.reals.insert(EDGE_CIRCLE_Y_AXIS, refused);
+        assert!(from_arrays(&changed).is_err(), "{name}");
+    }
+}
+
 /// The plane map and the modeled rectangle, independently of line-end reconstruction.
 fn plane_record_parameters(record: &b::Brep) -> Vec<Vec<u64>> {
     record

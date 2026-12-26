@@ -42,6 +42,9 @@
 //!   corner is where that edge's curve crosses the other tangent surface
 //!   (`corner_on_touching_side`), not the srf/srf/srf intersection, which is singular there
 //!   and finds no corner.
+//! - **An elliptical side edge running on (not upstream).** A side edge that is an arc of an
+//!   ellipse (a sloping wall's section of the next round) and stops short of the new corner
+//!   runs on along its own ellipse, except in exact-only mode, which refuses it.
 //! - **A circular side edge running on (not upstream).** A side edge that is an arc and
 //!   stops short of the new corner runs on along its own circle where the corner lies on
 //!   it (a bottom round's arc on a wall, cut short by an upright round in a pocket's
@@ -1225,16 +1228,18 @@ impl FilletRemoval {
         }
 
         // Not upstream (WR-606 in exact-only mode, now in every mode): a side edge too short
-        // to reach the new corner runs on along its own geometry where it is a line or a
-        // circle (its end span continued: the same line, or for a rational arc the same
-        // circle), instead of a fitted intersection joined onto it; in exact-only mode any
-        // other curve would need a fitted intersection and is refused.
+        // to reach the new corner runs on along its own geometry where it is a line, a circle
+        // or an ellipse (its end span continued: the same line, or for a rational arc the same
+        // conic), instead of a fitted intersection, which cannot be joined onto a conic. An
+        // ellipse is where a plane leaning along the next round cuts it (a sloping wall across
+        // the round of the wall beside it). In exact-only mode an ellipse is refused, as any
+        // other curve is, so that what Move and Offset Faces make stays as it was.
         let reached = stat_ok && success && crv_dist <= tol;
         let runs_on = match side_edge {
             Some(side) if !reached => {
                 let c = edge_curve(b, side)?;
                 bspline_part(c).is_some()
-                    && (matches!(c.kind(), CurveKind::Ellipse(e) if e.is_circle())
+                    && (matches!(c.kind(), CurveKind::Ellipse(e) if !self.exact_only || e.is_circle())
                         || c.is_linear(k, tol, false)?.linear)
             }
             _ => false,
@@ -2497,8 +2502,16 @@ fn expand_boundary_span(
         SurfaceKind::Torus(s) => s.base_mut().base_mut(),
         SurfaceKind::SurfOfExtrusion(s) => s.base_mut(),
         // (the fork's SmProceduralBlend is an SmBSplineSurface: its net's span, the
-        // definition and its map untouched, as ExpandBoundarySpan is not overridden)
-        SurfaceKind::ProceduralBlend(pb) => pb.net_mut(),
+        // definition and its map untouched, as ExpandBoundarySpan is not overridden; a net
+        // that grew is longer than the one proved, so its reader proves it again)
+        SurfaceKind::ProceduralBlend(pb) => {
+            let proved = pb.net_mut().natural_uv_domain();
+            let grown = pb.net_mut().expand_boundary_span(param, dir);
+            if pb.net_mut().natural_uv_domain() != proved {
+                pb.def.proved_with_room = false;
+            }
+            return grown;
+        }
         // (the fork's SmBallPatch is an SmBSplineSurface too: its net)
         SurfaceKind::BallPatch(pb) => pb.net_mut(),
         _ => {
@@ -3063,6 +3076,28 @@ mod tests {
             .unwrap();
         let end = longer.ends().unwrap().end;
         assert!(end.distance(Point3::new(2.0, 0.0, 0.0)) <= 1e-12, "{end:?}");
+    }
+
+    /// #38239: a blend proved with room whose net a removal grows is longer than the net
+    /// proved, so its reader proves it again; one whose net already reaches keeps its proof.
+    #[test]
+    fn a_grown_blend_net_is_not_proved_with_room() {
+        let face = FaceId::from_index(0);
+        for (param, dir, kept) in [
+            (0.5, SurfParamType::U, true),
+            (1.0, SurfParamType::V, true),
+            (1.25, SurfParamType::U, false),
+            (-0.25, SurfParamType::V, false),
+        ] {
+            let (k, mut pb) = crate::surface::extend::test_support::round_blend(1, true);
+            pb.def.proved_with_room = true;
+            let mut s = Surface::from(pb);
+            expand_boundary_span(&k, face, &mut s, param, dir).unwrap();
+            let SurfaceKind::ProceduralBlend(pb) = s.kind() else {
+                panic!("not a blend: {:?}", s.kind());
+            };
+            assert_eq!(pb.def.proved_with_room, kept, "{param} {dir:?}");
+        }
     }
 
     /// #13790: removing a face while editing is off fails with the topology's typed

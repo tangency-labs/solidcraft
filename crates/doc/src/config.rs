@@ -376,9 +376,17 @@ impl Document {
         Ok((name != DEFAULT_MATERIAL).then_some(name))
     }
 
-    /// Freeze design-unit-sensitive configuration literals when changing display units.
-    /// Explicit units and nonliteral expressions retain their source text.
-    pub fn preserve_configuration_units(&mut self, previous_unit: &str, kept_parameters: &[String]) {
+    /// Freeze design-unit-sensitive configuration lengths when changing display units: a bare
+    /// number names `previous_unit`, and `with_unit` writes it into a sum (`100/2`, `w + 1`). Where
+    /// it gives `None` the text stays: it reads the same in every unit, or has no place for the
+    /// unit (`max(w, 1)`). It is given the parameter values of the cell's own row, its rules
+    /// applied, not those the design has now; a row that can't be applied gives none.
+    pub fn preserve_configuration_units(
+        &mut self,
+        previous_unit: &str,
+        kept_parameters: &[String],
+        with_unit: &dyn Fn(&str, &BTreeMap<String, crate::expr::Value>) -> Option<String>,
+    ) {
         let feature_lengths: std::collections::BTreeSet<String> = self
             .features
             .iter()
@@ -393,11 +401,44 @@ impl Document {
             .collect();
         let kept: std::collections::BTreeSet<String> = kept_parameters.iter().cloned().collect();
         let lengths: std::collections::BTreeSet<&String> = feature_lengths.iter().chain(&kept).collect();
-        for row in &mut self.configs.rows {
+        let mut sums: Vec<(usize, usize)> = Vec::new();
+        for (r, row) in self.configs.rows.iter_mut().enumerate() {
             let row = std::sync::Arc::make_mut(row);
-            for (column, cell) in self.configs.columns.iter().zip(&mut row.cells) {
-                if matches!(column,Column::Param(name) if lengths.contains(name)) && crate::expr::is_bare_number(cell) {
+            for (c, (column, cell)) in self.configs.columns.iter().zip(&mut row.cells).enumerate() {
+                if !matches!(column,Column::Param(name) if lengths.contains(name)) {
+                    continue;
+                }
+                if crate::expr::is_bare_number(cell) {
                     *cell = format!("{} {previous_unit}", cell.trim());
+                } else if !crate::expr::is_literal(cell) {
+                    sums.push((r, c));
+                }
+            }
+        }
+        if !sums.is_empty() {
+            // Each row as it reads before the change of units.
+            let mut before = self.clone();
+            before.units = previous_unit.to_string();
+            let mut values: Option<(usize, BTreeMap<String, crate::expr::Value>)> = None;
+            for (r, c) in sums {
+                let Some(row) = before.configs.rows.get(r) else { continue };
+                let Some(cell) = row.cells.get(c) else { continue };
+                // A cell that names no parameter (`100/2`) needs no values.
+                let none = BTreeMap::new();
+                let read = if crate::expr::references(cell).is_empty() {
+                    &none
+                } else {
+                    if values.as_ref().is_none_or(|(of, _)| *of != r) {
+                        let mut applied = before.clone();
+                        let read = applied.apply_configuration(row.id).map(|()| applied.param_values().0);
+                        values = Some((r, read.unwrap_or_default()));
+                    }
+                    values.as_ref().map_or(&none, |(_, values)| values)
+                };
+                if let Some(written) = with_unit(cell, read)
+                    && let Some(target) = self.configs.rows.get_mut(r).and_then(|row| std::sync::Arc::make_mut(row).cells.get_mut(c))
+                {
+                    *target = written;
                 }
             }
         }

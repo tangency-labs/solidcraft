@@ -51,8 +51,14 @@ pub enum RowCut {
     Crosswise,
 }
 
+/// A cluster of star points by their names across edits ([`TSpline::star_ref`]).
+pub(super) type Cluster = Vec<(usize, usize)>;
+
+/// The picked squares outside every star point's rings, and the clusters picked.
+pub(super) type Picked = (Vec<Pick>, Vec<Cluster>);
+
 /// A picked square: its chart, the parameter point that named it and its rectangle there.
-struct Pick {
+pub(super) struct Pick {
     chart: usize,
     at: [f64; 2],
     rect: [[f64; 2]; 2],
@@ -71,13 +77,24 @@ impl TSpline {
         squares: &[(usize, [f64; 2])],
         cut: RowCut,
     ) -> SplineResult<(TSpline, SplitReport)> {
+        let (picks, clusters) = self.read_picks(squares)?;
+        let ways: Vec<Option<Dir>> = self
+            .cut_lines(&picks, cut, &self.grids())?
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.cut_picks(&picks, &ways)?.ring_split_each(clusters)
+    }
+
+    /// The squares `squares` names, as this cage has them, each once: those in no star point's
+    /// rings, and the clusters whose rings hold the others, by their star points' names.
+    pub(super) fn read_picks(&self, squares: &[(usize, [f64; 2])]) -> SplineResult<Picked> {
         let mut picks: Vec<Pick> = Vec::new();
-        let mut clusters: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut clusters: Vec<Cluster> = Vec::new();
         for &(chart, at) in squares {
             let cluster = self.cluster_at(chart, at)?;
             if !cluster.is_empty() {
-                let refs: Vec<(usize, usize)> =
-                    cluster.iter().filter_map(|&k| self.star_ref(k)).collect();
+                let refs: Cluster = cluster.iter().filter_map(|&k| self.star_ref(k)).collect();
                 if !clusters.contains(&refs) {
                     clusters.push(refs);
                 }
@@ -91,11 +108,16 @@ impl TSpline {
                 picks.push(Pick { chart, at, rect });
             }
         }
-        let mut out = if picks.is_empty() {
-            self.clone()
-        } else {
-            self.cut_in_two(&picks, cut)?
-        };
+        Ok((picks, clusters))
+    }
+
+    /// This cage with the rings of each of `clusters` split once and closed
+    /// ([`TSpline::split_squares_report`]), and the report of it.
+    pub(super) fn ring_split_each(
+        self,
+        clusters: Vec<Cluster>,
+    ) -> SplineResult<(TSpline, SplitReport)> {
+        let mut out = self;
         let mut refs: Vec<(usize, usize)> = Vec::new();
         let mut closed = Vec::new();
         let mut work = 0usize;
@@ -117,22 +139,29 @@ impl TSpline {
         Ok((out, SplitReport { round_star, closed }))
     }
 
-    /// The squares `picks` (none in a star point's rings) cut in two as one edit, carried across
-    /// the joins at the end.
-    fn cut_in_two(&self, picks: &[Pick], cut: RowCut) -> SplineResult<TSpline> {
-        let mut edits = match self.atlas.as_deref() {
+    /// The grids of this cage's charts, to cut in.
+    fn grids(&self) -> AtlasEdges {
+        match self.atlas.as_deref() {
             None => AtlasEdges {
                 degree: self.degree,
                 charts: vec![Edges::of(self)],
                 joins: Vec::new(),
             },
             Some(atlas) => AtlasEdges::of(self, atlas),
-        };
-        let lines = self.cut_lines(picks, cut, &edits)?;
-        for (p, along) in picks.iter().zip(lines) {
+        }
+    }
+
+    /// The squares `picks` (none in a star point's rings) cut as one edit, carried across the joins
+    /// at the end: each in two along its way in `ways`, or in four with none.
+    pub(super) fn cut_picks(&self, picks: &[Pick], ways: &[Option<Dir>]) -> SplineResult<TSpline> {
+        if picks.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut edits = self.grids();
+        for (p, &way) in picks.iter().zip(ways) {
             let mesh = self.chart_mesh(p.chart).ok_or_else(missing_line)?;
             let e = edits.charts.get_mut(p.chart).ok_or_else(missing_line)?;
-            cut_in(e, mesh, p.at[0], p.at[1], Some(along))?;
+            cut_in(e, mesh, p.at[0], p.at[1], way)?;
         }
         if self.atlas.is_none() {
             let one = edits.charts.into_iter().next().ok_or_else(missing_line)?;
@@ -329,9 +358,14 @@ fn other(d: Dir) -> Dir {
 /// The length of `block` (each pick with what the block's first way is in its chart) along its
 /// first way, or `across` it: its longest line of squares inside one chart (module notes).
 fn block_length(picks: &[Pick], block: &[(usize, Dir)], edits: &AtlasEdges, across: bool) -> f64 {
-    let squares: Vec<(&Pick, Dir)> = block
+    // Each square's length is read once: reading it goes through all of its chart's points.
+    let squares: Vec<(&Pick, Dir, f64)> = block
         .iter()
-        .filter_map(|&(k, d)| Some((picks.get(k)?, if across { other(d) } else { d })))
+        .filter_map(|&(k, d)| {
+            let (p, d) = (picks.get(k)?, if across { other(d) } else { d });
+            let long = 0.5 * sides_length(edits.charts.get(p.chart)?, &p.rect, d);
+            Some((p, d, long))
+        })
         .collect();
     let spans = |p: &Pick, d: Dir| match d {
         Dir::S => p.rect[1],
@@ -339,18 +373,16 @@ fn block_length(picks: &[Pick], block: &[(usize, Dir)], edits: &AtlasEdges, acro
     };
     squares
         .iter()
-        .map(|&(line, d)| {
+        .map(|&(line, d, _)| {
             let [lo, hi] = spans(line, d);
             let at = 0.5 * (lo + hi);
             squares
                 .iter()
-                .filter(|&&(p, pd)| {
+                .filter(|&&(p, pd, _)| {
                     let [lo, hi] = spans(p, d);
                     p.chart == line.chart && pd == d && lo < at && at < hi
                 })
-                .filter_map(|&(p, _)| {
-                    Some(0.5 * sides_length(edits.charts.get(p.chart)?, &p.rect, d))
-                })
+                .map(|&(_, _, long)| long)
                 .sum()
         })
         .fold(0.0, f64::max)

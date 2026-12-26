@@ -343,7 +343,7 @@ and their qualification remain separate work.
   checks bind to `drawing.view.inspect`, `drawing.view.edit` and the window host
   once available; Nathan-Dane owns the window's visual integration.
 - **W23a replaces the earlier proposed workshop fixture:** the integrated
-  [100 × 80 × 20 mm plate with two independent Ø10 bores][fixture-contract]
+  [100 × 80 × 20 mm plate with two independent ⌀10 bores][fixture-contract]
   drives width, bore edit/delete, deferred update and per-file undo expectations.
   It does not replace W01a's separate 100 × 60 section fixture. Source-version
   acceptance is already assigned to [#5428 / #5430][version-pr]; do not duplicate it.
@@ -573,11 +573,11 @@ contract][w23a], built by `examples/acceptance/drawing_m2.json`.
 
 | Step | What the run does | What it checks |
 | --- | --- | --- |
-| 1. Made | Exports Sheet 1 as SVG and as PNG at 150 dpi | The SVG is 420 × 297 mm and the PNG 2481 × 1754 pixels. Each dimension's text in the engine equals its text on the sheet: 100.00, 80.00 and Ø10.00 |
+| 1. Made | Exports Sheet 1 as SVG and as PNG at 150 dpi | The SVG is 420 × 297 mm and the PNG 2481 × 1754 pixels. Each dimension's text in the engine equals its text on the sheet: 100.00, 80.00 and ⌀10.00 |
 | 2. Deferred | `drawing.set {updates: deferred}`, then `drawing.update` | Both files have the same bytes as the automatic drawing's |
 | 3. Driving size | `width` 80 → 100 with the drawing closed (case 85) | Held: `drawing.status` says held with 3 waiting, and the files keep their bytes. The export lists 3 views and 3 dimensions out of date. The engine reads 100.00 and the sheet still shows 80.00. Updated: the views are 50 × 50, 50 × 10 and 10 × 50 mm, and the sheet shows 100.00 |
 | 4. Lost reference | `timeline.delete Bore1` (case 87), then an update | `Bore1`'s dimension is lost with its last value 10 and drawn nowhere. The sheet still exports, and the export lists the dimension as lost and not drawn |
-| 5. Repair | A new `Bore3` Ø10 where `Bore1` was, then `drawing.dimension.repair` to its rim | The new hole doesn't take the dimension. The repair is one undo step, and the dimension reads Ø10.00 in the engine and on the sheet again |
+| 5. Repair | A new `Bore3` ⌀10 where `Bore1` was, then `drawing.dimension.repair` to its rim | The new hole doesn't take the dimension. The repair is one undo step, and the dimension reads ⌀10.00 in the engine and on the sheet again |
 | 6. Undo and redo | `edit.undo`, then `edit.redo`, of the repair | The files have the bytes from before the repair, then from after it |
 | 7. Save and reopen | `file.save`, then `doc.open` and `drawing.open` in a new session | The drawing is held with 3 waiting: its setting is saved, its last update isn't. Updated, the files and texts are those of step 6 |
 | 8. Undo everything | `edit.undo` of the repair, the new hole, the delete and the width | Updated, the files have step 1's bytes and the texts are step 1's |
@@ -596,7 +596,7 @@ redo, save and reopen give the same files byte for byte.
   from `drawing.scene`, the scene both writers draw, not from the files.
 - The run is one part. The assembly sheet's recipes are [#11881][w23-assembly],
   and assemblies belong to M3.
-- `Bore1` at Ø12 (case 86) is in the W23-2 test, not in the ordered run.
+- `Bore1` at ⌀12 (case 86) is in the W23-2 test, not in the ordered run.
 
 Its result goes in a dated checkpoint above once the run is on `main`,
 pinning that commit, as the 4 November checkpoint does.

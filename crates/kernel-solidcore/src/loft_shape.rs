@@ -38,7 +38,7 @@ pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
         let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
         if g != Continuity::G0 {
             *end = if angle == 0.0 {
-                OpsEnd::Square { weight: 1.0, order: g.order() }
+                OpsEnd::Square { weight: 1.0, order: g.order(), by_control_points: shape.control_point_ends }
             } else {
                 OpsEnd::Drafted { angle, weight: 1.0, order: g.order() }
             };
@@ -357,7 +357,8 @@ pub fn loft_paired_points(
         k = sections.len().saturating_sub(1).saturating_sub(section);
     }
     let asked = LoftSectionPoint { piece: point.piece, fraction: point.fraction };
-    let paired = solidcore_ops::sweep::loft_paired_points(&given, &flags, &connectors, &guides, k, asked, crate::build::MAX_SEGS)
+    let by_rounding = !shape.steady_halves;
+    let paired = solidcore_ops::sweep::loft_paired_points(&given, &flags, &connectors, &guides, k, asked, crate::build::MAX_SEGS, by_rounding)
         .map_err(|e| query_error("loft pairing", e))?;
     Ok(paired.map(|mut points| {
         if reversed {

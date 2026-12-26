@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
+use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, keep_point_order, keep_sides_at_zero, solve_with};
 
 use super::{CommandSpec, sketch_store};
@@ -20,6 +21,7 @@ use crate::schema::parameters::{
     ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
     ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
 };
+use crate::schema::sketch_modify::LostWithCopy;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -57,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          restored: features whose earlier result for the same inputs was reused (e.g. a value set back), warnings?: [{feature, warning}] (the \
          features whose warning the change gave, changed or ended: the warning now, null when it ended), switched?: [{feature, name, suppressed}] \
          (the configuration rules that switch a feature's suppression and read a parameter whose value changed run in their order, as on \
-         activation; driven parameters and restrictions wait for a configuration edit or activation), mate_warnings?: [one line for each assembly joint that held before and no longer does after the value changed: its name, the occurrences it joins and how far off it is, in the design's length unit; the change is kept; left out when every joint holds]",
+         activation; driven parameters and restrictions wait for a configuration edit or activation), mate_warnings?: [one line for each assembly joint that held before and no longer does after the value changed: its name, the occurrences it joins and how far off it is, in the design's length unit; the change is kept; left out when every joint holds], lost_with_copies?: [{sketch, constraint, type}] (the sketch constraints and dimensions that were on copies a sketch pattern no longer makes: they went with the copies)",
     ),
     CommandSpec::new("parameters.list", "List Parameters", crate::checked!("parameters.list", list))
         .icon("list")
@@ -158,7 +160,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&IMPORT_CONTRACT)
         .output(output_schema_for::<ParamImportResult>)
-        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing"),
+        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing → imported, errors, mate_warnings?: [one line for each assembly joint that held before and no longer does after the import: its name, the occurrences it joins and how far off it is, in the design's length unit; the import is kept; left out when every joint holds]"),
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
@@ -337,7 +339,12 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         let mate_warnings = broken_mates(s, &issues_before);
         return reply(
             cmd,
-            ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new(), mate_warnings },
+            ParamChanged {
+                body: ParamChangedBody::Deleted { deleted: n.trim().to_string() },
+                param_warnings: Vec::new(),
+                mate_warnings,
+                lost_with_copies: Vec::new(),
+            },
         );
     }
     let mut name = param_name(cmd, p)?.to_string();
@@ -376,6 +383,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         e = Some(named.expression);
     }
     let (unit, comment) = (str_(p, "unit"), str_(p, "comment"));
+    let patterned = patterned_sketches(s);
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     if e.is_some() {
@@ -404,6 +412,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if e.is_some() {
         keep_dimension_start(s, &name);
+        keep_lines_at_rounds(s);
     }
     s.settle_value_edit(&solved)?;
     let live_driven = s.model.state().driven_params();
@@ -429,7 +438,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         expression: e,
     };
     let mate_warnings = broken_mates(s, &issues_before);
-    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), mate_warnings })
+    let lost_with_copies = lost_with_pattern_copies(s, &patterned);
+    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), mate_warnings, lost_with_copies })
 }
 
 /// What `name = expression` typed as a parameter's value stands for ([`name_by_definition`]).
@@ -544,7 +554,8 @@ pub(super) fn normalize_negative_dimension(s: &mut Session, name: &str, expr_tex
 
 /// Points a driving dimension keeps when its own parameter changes. A length keeps the first
 /// point it measures from (a line's start, #6070). A point-to-line distance is a construction
-/// offset measured from the reference line, so that line stays and the offset point moves.
+/// offset measured from the reference line, so that line stays and the offset point moves. An angle
+/// is measured from its first line, so that one stays and the second one turns (#40734).
 fn dimension_held_points(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
     match kind {
         ConstraintKind::Distance { p, .. } | ConstraintKind::DistanceX { p, .. } | ConstraintKind::DistanceY { p, .. } => vec![*p],
@@ -552,7 +563,7 @@ fn dimension_held_points(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
             Some(CurveKind::Line { a, .. }) => vec![*a],
             _ => Vec::new(),
         },
-        ConstraintKind::PointLineDistance { l, .. } => reference_line_ends(sk, *l),
+        ConstraintKind::PointLineDistance { l, .. } | ConstraintKind::Angle { a: l, .. } => reference_line_ends(sk, *l),
         _ => Vec::new(),
     }
 }
@@ -675,6 +686,80 @@ pub(super) fn keep_dimension_start(s: &mut Session, name: &str) {
     }
 }
 
+/// A rounded corner whose radius changes keeps the two lines beside it where they are: the arc and
+/// the line ends at it move, and nothing else (#40731). The solve alone shares the change out over
+/// every free point, which moves the lines, or turns them. The new places are stored here, before
+/// the design evaluates from them, and only where they solve the sketch as they are; otherwise (a
+/// dimension on a shortened line, no room for the arc) evaluation solves as before. A sketch with
+/// offset curves is left to that solve too, which moves the offsets with their sources.
+fn keep_lines_at_rounds(s: &mut Session) {
+    let sized: Vec<(u64, Vec<(String, f64)>)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. }
+                if sketch.offsets.is_empty() && sketch.freeform_offsets.is_empty() && sketch.freeform_chain_offsets.is_empty() =>
+            {
+                Some((f.id, arc_radii(sketch)))
+            }
+            _ => None,
+        })
+        .filter(|(_, radii)| !radii.is_empty())
+        .collect();
+    if sized.is_empty() {
+        return;
+    }
+    let vals = s.doc.evaluation_values();
+    let differs = |(param, now): &(String, f64)| vals.get(param).and_then(|v| v.to_kind(Kind::Length).ok()).is_some_and(|v| (v - now).abs() > 1e-9);
+    for (id, _) in sized.iter().filter(|(_, radii)| radii.iter().any(differs)) {
+        let Ok(stored) = sketch_store::read(&s.doc, *id) else { continue };
+        let mut fitted = stored.clone();
+        if s.doc.apply_dimension_values(&vals, &mut fitted).is_err() {
+            continue;
+        }
+        // The same edit may take copies out of a pattern, or add some to another: the places then
+        // belong to other points than the stored ones at their positions in the list.
+        let same = stored.points.len() == fitted.points.len() && stored.points.iter().zip(&fitted.points).all(|(p, q)| p.id == q.id);
+        if !same || !fitted.fit_rounds_to_radii() {
+            continue;
+        }
+        let places: Vec<_> = fitted.points.iter().map(|p| p.pos).collect();
+        let solved = solve_with(&mut fitted, &Hold::default(), Some(&places), Analysis::StatusOnly, None).keeps_orientation();
+        if !solved || fitted.points.iter().zip(&places).any(|(p, at)| p.pos.dist(*at) > 1e-6) {
+            continue;
+        }
+        let mut kept = stored.clone();
+        for (p, at) in kept.points.iter_mut().zip(places) {
+            p.pos = at;
+        }
+        let _ = sketch_store::write(s.doc_mut(), *id, kept);
+    }
+}
+
+/// The parameter of each driving radius or diameter of an arc, or of a curve an arc may take its
+/// radius from through Equal, and the value that curve has now.
+fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
+    let equal: std::collections::BTreeSet<usize> = sketch
+        .constraints
+        .iter()
+        .filter_map(|c| if let (ConstraintKind::Equal { a, b }, false) = (&c.kind, c.driven) { Some([*a, *b]) } else { None })
+        .flatten()
+        .collect();
+    let dimensions = sketch.constraints.iter().filter(|c| !c.driven);
+    dimensions
+        .filter_map(|c| {
+            let (curve, times) = match c.kind {
+                ConstraintKind::Radius { c, .. } => (c, 1.0),
+                ConstraintKind::Diameter { c, .. } => (c, 2.0),
+                _ => return None,
+            };
+            let arc = equal.contains(&curve) || matches!(sketch.curves.get(curve)?.kind, CurveKind::Arc { .. });
+            arc.then(|| Some((c.param.clone()?, times * sketch.radius(curve)?)))?
+        })
+        .collect()
+}
+
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
 /// rebuilt once for all of them instead of once per parameter.
 fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, issues_before: &crate::JointIssues) -> Result<Value> {
@@ -698,6 +783,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
     super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
     let warned = WarnedFeature::before(&s.model.results);
+    let patterned = patterned_sketches(s);
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
@@ -707,6 +793,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         normalize_negative_dimension(s, name, expr);
         keep_dimension_start(s, name);
     }
+    keep_lines_at_rounds(s);
     s.settle_value_edit(solved)?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
@@ -721,7 +808,8 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         switched,
     };
     let mate_warnings = broken_mates(s, issues_before);
-    reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings })
+    let lost_with_copies = lost_with_pattern_copies(s, &patterned);
+    reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings, lost_with_copies })
 }
 
 /// A line for each joint that held before the value edit and does not now: one the solve now
@@ -748,6 +836,30 @@ fn broken_mates(s: &Session, before: &crate::JointIssues) -> Vec<String> {
         ));
     }
     out
+}
+
+/// The sketches with a pattern, as they are before a value edit.
+fn patterned_sketches(s: &Session) -> Vec<(u64, solidcraft_sketch::Sketch)> {
+    let sketch = |f: &solidcraft_doc::Feature| match &f.kind {
+        FeatureKind::Sketch { sketch, .. } if !sketch.patterns.is_empty() => Some((f.id, sketch.clone())),
+        _ => None,
+    };
+    s.doc.features.iter().filter_map(sketch).collect()
+}
+
+/// What was on the copies that the patterns of `before` no longer make, sketch by sketch (#39672).
+fn lost_with_pattern_copies(s: &Session, before: &[(u64, solidcraft_sketch::Sketch)]) -> Vec<LostWithCopy> {
+    let mut lost = Vec::new();
+    for (id, old) in before {
+        let Some(feature) = s.doc.feature(*id) else { continue };
+        let FeatureKind::Sketch { sketch, .. } = &feature.kind else { continue };
+        lost.extend(sketch.lost_with_pattern_copies(old).into_iter().map(|(constraint, kind)| LostWithCopy {
+            sketch: Some(feature.name.clone()),
+            constraint,
+            kind: kind.to_string(),
+        }));
+    }
+    lost
 }
 
 /// A conflict's "off by 6.0000 mm and 0.000° from ..." with its length in the design's unit.
@@ -874,7 +986,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().set_favorite(&name, f)?;
     }
     let live_driven = s.model.state().driven_params();
-    let (vals, _) = s.doc.param_values_with(Some(&live_driven));
+    // A text parameter's text may read any number; a number's reply reads its own value only.
+    let vals = if s.doc.text_param(&name).is_some() {
+        s.doc.param_values_with(Some(&live_driven)).0
+    } else {
+        s.doc.param_values_for(&name, Some(&live_driven))
+    };
     let value = match text_now(s, cmd, &name, &vals)? {
         Some(text) => AddedValue::Text { unit: solidcraft_doc::text_params::TEXT_UNIT.into(), text, value: None },
         None => AddedValue::Number {
@@ -1115,9 +1232,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
     let solved = s.solved_sketches();
+    let issues_before = s.joint_issues().clone();
     let names = s.doc_mut().import_params(&text)?;
     s.settle_value_edit(&solved)?;
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new() })
+    let mate_warnings = broken_mates(s, &issues_before);
+    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
