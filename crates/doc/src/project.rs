@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_sketch::{
-    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, PickedSide, Sketch, SurfaceDirection, WireCurve,
+    CurveKind, FaceOffsetSide, Link, LinkGeom, LinkKind, LinkPlacement, LinkSource, NameNow, PickedSide, Sketch, SurfaceDirection, WireCurve,
 };
 
 use crate::eval::ModelState;
@@ -3038,6 +3038,39 @@ pub fn resolved_vertex_name(st: &ModelState, r: &Resolved) -> Option<String> {
     crate::naming::vertex_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
 }
 
+/// What `name`, saved with a curve that `link` projected, finds on the link's bodies now, for
+/// [`Sketch::find_kept_dimensions`]: an edge, or the face a section's curve lies on. A split or a
+/// merge since then is followed, and so is a name written in an older form, by the faces the name
+/// holds and never by where they lie. A numbered name (`~k`) was one of several edges between its
+/// faces, told apart only by where they lay: the one edge left there may be another of them, so it is
+/// a piece. `None` where nothing has the name any more, and on a mesh body.
+pub fn saved_name_now(st: &ModelState, link: &Link, name: &str) -> Option<NameNow> {
+    use crate::name_lookup::{BodyEdges, EdgeMatch};
+    link.source.bodies().into_iter().find_map(|body| {
+        let body = st.body(body).filter(|body| !body.body.is_mesh())?;
+        let (names, one): (Vec<String>, bool) = if link.kind == LinkKind::Intersect {
+            let (faces, one) = crate::drawing::dimension::faces_named(body, name);
+            let names = crate::naming::face_names(body);
+            (faces.into_iter().filter_map(|f| names.get(f).cloned()).collect(), one)
+        } else {
+            let edges = BodyEdges::new(body);
+            let (found, one) = match edges.matching(name)? {
+                EdgeMatch::Edge(edge) => {
+                    let numbered = crate::piece_names::strip_edge_number(name).len() != name.len();
+                    (vec![edge], !numbered || edges.name(edge) == Some(name))
+                }
+                EdgeMatch::Pieces(pieces) => (pieces, false),
+            };
+            (found.into_iter().filter_map(|e| edges.name(e).map(str::to_owned)).collect(), one)
+        };
+        match names.as_slice() {
+            [] => None,
+            [name] if one => Some(NameNow::One(name.clone())),
+            _ => Some(NameNow::Pieces(names)),
+        }
+    })
+}
+
 fn lost(reference: &str) -> DocError {
     DocError::Unknown(format!("{reference} no longer exists"))
 }
@@ -3745,7 +3778,7 @@ pub(crate) fn relay_path_texts(sk: &mut Sketch) -> Vec<String> {
         .collect();
     let mut warn = Vec::new();
     for (id, source) in texts {
-        match sk.saved_text_source_geometry(&source) {
+        match sk.saved_text_source_geometry_for(&id, &source) {
             Ok((geom, _)) if geom.is_empty() => warn.push(format!("the {} makes no outline", source.describe())),
             Ok((_, Some(note))) if !sk.link_curves(&id).is_empty() => {
                 warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
@@ -4277,7 +4310,7 @@ pub(crate) fn refresh_sketch_links_with(
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
         let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
-            let outlines = sk.saved_text_source_geometry_with_missing(&source);
+            let outlines = sk.saved_text_source_geometry_with_missing_for(&l.id, &source);
             // A static text's stored source describes its stored curves, and so does a text whose
             // only expression is a font parameter resolving to the same saved family. Explicit edits
             // generate new curves before recording a new source. Keep the old curve IDs only when
@@ -4901,7 +4934,7 @@ fn plane_point(plane: Plane, at: Vec3) -> Option<(f64, f64)> {
 /// Signed area of an ordered B-rep loop, evaluated on its exact pcurve geometry.
 /// Homogeneous rational weights are retained: this does not flatten a rational circle to its
 /// control polygon or consult the display tessellation.
-fn loop_area(edges: &[solidcraft_kernel::api::body_values::UsePcurve]) -> Option<f64> {
+pub(crate) fn loop_area(edges: &[solidcraft_kernel::api::body_values::UsePcurve]) -> Option<f64> {
     let mut work = HOLE_MAX_AREA_WORK;
     let mut area = 0.0;
     for used in edges {
@@ -8274,6 +8307,40 @@ mod projection_cache_tests {
             );
             assert_eq!(refresh_links(&doc, &values, &state, &plane, &mut sketch).unwrap(), vec![expected]);
         });
+    }
+
+    /// #36558: what the name saved with a curve finds on a 10 mm cube now, for an edge and for the face
+    /// of a section. A piece of the top told apart by the front, which still bounds the top, is all of
+    /// it now that it is whole; one told apart by a face that is gone may be any part of it. The second
+    /// of two edges between the top and the side may be gone, and the one there now the first.
+    #[test]
+    fn a_saved_curves_name_finds_its_edge_or_face_by_the_faces_it_holds() {
+        let mut doc = Document::new("saved names");
+        doc.add_feature(box_feature(Vec3::ZERO, "10", "10", "10"), Some("Box")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = state.body("Body1").unwrap();
+        let face = |at: Vec3| crate::naming::exact_face_name_at_body(body, at).unwrap();
+        let [top, side, front] = [Vec3::new(5., 5., 10.), Vec3::new(10., 5., 5.), Vec3::new(5., 0., 5.)].map(face);
+        let edges = crate::naming::edge_name_index(body);
+        let edge = edges.names.iter().find(|name| name.contains(&top) && name.contains(&side)).unwrap();
+        let one = |name: &str| Some(NameNow::One(name.to_owned()));
+        for (kind, saved, now) in [
+            (LinkKind::Project, edge.clone(), one(edge)),
+            (LinkKind::Project, format!("{top}#[{front}]|{side}"), one(edge)),
+            (LinkKind::Project, format!("{top}#[F9:side]|{side}"), Some(NameNow::Pieces(vec![edge.clone()]))),
+            (LinkKind::Project, format!("{edge}~2"), Some(NameNow::Pieces(vec![edge.clone()]))),
+            (LinkKind::Project, format!("F9:top|{side}"), None),
+            (LinkKind::Intersect, top.clone(), one(&top)),
+            (LinkKind::Intersect, format!("{top}#[{front}]"), one(&top)),
+            (LinkKind::Intersect, "F9:top".to_owned(), None),
+        ] {
+            let mut sketch = Sketch::new();
+            let across = LinkGeom::Line(Vec2::new(0., 0.), Vec2::new(10., 0.));
+            let link = sketch.add_link(kind, LinkSource::Body { body: "Body1".into() }, &[across]).unwrap();
+            assert_eq!(saved_name_now(&state, sketch.link(&link).unwrap(), &saved), now, "{kind:?}: {saved}");
+        }
     }
 
     #[test]

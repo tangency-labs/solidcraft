@@ -501,6 +501,57 @@ impl Sketch {
             self.prune_patterns();
         }
     }
+    /// The patterns of `before` that this sketch no longer has while some of their copies are still in
+    /// it, now as ordinary geometry (#39672). One whose copies all went with it is not listed.
+    pub fn patterns_released_since(&self, before: &[SketchPattern]) -> Vec<String> {
+        let kept: std::collections::HashSet<_> = self.patterns.iter().map(|p| p.id.as_str()).collect();
+        let curves: std::collections::HashSet<_> = self.curves.iter().map(|c| c.id.as_str()).collect();
+        let points: std::collections::HashSet<_> = self.points.iter().map(|p| p.id.as_str()).collect();
+        let copies_stay = |pattern: &SketchPattern| {
+            pattern.instances.iter().any(|instance| {
+                instance.curves.iter().any(|id| curves.contains(id.as_str()))
+                    || instance.points.iter().any(|(_, copy)| points.contains(copy.as_str()))
+            })
+        };
+        before.iter().filter(|p| !kept.contains(p.id.as_str()) && copies_stay(p)).map(|p| p.id.clone()).collect()
+    }
+
+    /// The constraints and dimensions of `before` that went because the pattern copies they were on
+    /// are no longer made (#39672), each by its id and [`ConstraintKind::name`]. The relations that
+    /// place the copies themselves are left out.
+    pub fn lost_with_pattern_copies(&self, before: &Sketch) -> Vec<(String, &'static str)> {
+        let points: std::collections::HashSet<_> = self.points.iter().map(|p| p.id.as_str()).collect();
+        let curves: std::collections::HashSet<_> = self.curves.iter().map(|c| c.id.as_str()).collect();
+        let copies = || before.patterns.iter().flat_map(|p| &p.instances);
+        let gone_points: std::collections::HashSet<_> =
+            copies().flat_map(|i| &i.points).map(|(_, copy)| copy.as_str()).filter(|id| !points.contains(id)).collect();
+        let gone_curves: std::collections::HashSet<_> =
+            copies().flat_map(|i| &i.curves).map(String::as_str).filter(|id| !curves.contains(id)).collect();
+        if gone_points.is_empty() && gone_curves.is_empty() {
+            return Vec::new();
+        }
+        let kept: std::collections::HashSet<_> = self.constraints.iter().map(|c| c.id.as_str()).collect();
+        let on_a_gone_copy = |kind: &ConstraintKind| {
+            // An offset's distance names no curves by index; it goes with the offset's sources.
+            if let ConstraintKind::OffsetDistance { output, .. } = kind {
+                return before
+                    .freeform_chain_offsets
+                    .iter()
+                    .any(|o| o.outputs.contains(output) && o.sources.iter().any(|(id, _)| gone_curves.contains(id.as_str())));
+            }
+            let (ps, cs) = kind.indices();
+            ps.iter().filter_map(|i| before.points.get(*i)).any(|p| gone_points.contains(p.id.as_str()))
+                || cs.iter().filter_map(|i| before.curves.get(*i)).any(|c| gone_curves.contains(c.id.as_str()))
+        };
+        before
+            .constraints
+            .iter()
+            .filter(|c| !matches!(c.kind, ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. }))
+            .filter(|c| !kept.contains(c.id.as_str()) && on_a_gone_copy(&c.kind))
+            .map(|c| (c.id.clone(), c.kind.name()))
+            .collect()
+    }
+
     /// Deleting a seed, instance or relation breaks that pattern's association. Remaining
     /// geometry stays in the sketch, without stale metadata that could resurrect a deletion.
     pub fn prune_patterns(&mut self) {

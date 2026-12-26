@@ -23,7 +23,7 @@ use solidcraft_engine::cmd::CommandSpec;
 use solidcraft_engine::{Sel, Session};
 
 /// Whatever a method builds from.
-const PICKS: Accept = PLANES | FACES | EDGES | AXES | CURVES | selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
+pub(super) const PICKS: Accept = PLANES | FACES | EDGES | AXES | CURVES | selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
 /// The most references a method takes.
 const MAX: usize = 3;
 const REFERENCES: &str = "ui.construct_auto.refs";

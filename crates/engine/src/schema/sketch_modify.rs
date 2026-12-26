@@ -1966,9 +1966,26 @@ pub struct TransformResult {
     pub param_warnings: Vec<String>,
 }
 
+/// A constraint or dimension that went with a sketch pattern's copy.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LostWithCopy {
+    /// The name of the sketch it was in; left out for the sketch being edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<String>,
+    /// Its id.
+    pub constraint: String,
+    /// What it was, such as `Coincident` or `LinearDimension`.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
 /// What the `sketch.pattern.*` commands return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PatternResult {
+    /// The constraints and dimensions that were on copies the edited pattern no longer makes: they
+    /// went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<LostWithCopy>,
     /// The pattern's id: give it as `pattern` to edit it.
     pub pattern: String,
     /// A circular pattern's centre point id; `null` for a rectangular one.

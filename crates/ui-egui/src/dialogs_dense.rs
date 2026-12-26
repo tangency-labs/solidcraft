@@ -57,7 +57,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Mirror => Some("solid.mirror"),
         Kind::Loft { .. } => Some("solid.loft"),
         Kind::Sweep { .. } => Some("solid.sweep"),
-        Kind::Midplane => Some("construct.plane.midplane"),
+        Kind::Midplane { .. } => Some("construct.plane.midplane"),
         Kind::MeshConvert { .. } => Some("mesh.convert"),
         Kind::MeshReduce { .. } => Some("mesh.reduce"),
         Kind::MeshSectionStack { .. } => Some("mesh.section_stack"),
@@ -1090,7 +1090,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             enter |= render(host, fields)
         }
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
-        Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
+        Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } => {
+            crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin, omit_tangent)
+        }
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, host, p),
         Kind::InsertAirfoil(a) => crate::dialogs_insert_airfoil::rows(host, a),
@@ -1115,19 +1117,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [crate::tool_form::Field::hint("edge_on", &text)]);
             }
             if d.error.is_some() && matches!(d.inputs.first().and_then(|i| i.items.first()), Some(Sel::Face { .. })) {
-                render(
-                    host,
-                    [crate::tool_form::Field::hint(
-                        "attachment",
-                        tr("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."),
-                    )],
-                );
                 // What the button does, said plainly: the sketch is made on the face's plane as it is
                 // now, and does not follow later edits of the face (#16523).
-                render(host, [crate::tool_form::Field::hint("fixed_plane_explanation", tr!("ui.sketch_use_fixed_plane_explained"))]);
-                let mut use_fixed = false;
-                render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
-                if use_fixed {
+                if fixed_plane_offer(host, tr!("ui.sketch_use_fixed_plane_explained")) {
                     d.extra.insert("fixed_plane".into(), json!(true));
                 }
             }
@@ -1284,7 +1276,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
             // choice by hand, so Extrude's automatic operation stops changing it.
-            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation, true);
+            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
@@ -1673,6 +1665,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
             }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
+            // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
+            // finished hole.
+            if let Some(note) = app.preview.hole_past_body.as_deref() {
+                render(host, [Field::hint("hole_past_body", note)]);
+            }
         }
         _ => enter |= additional_rows(app, d, host),
     }
@@ -1776,7 +1773,7 @@ fn names_construction(d: &Dialog) -> bool {
             | Kind::AnglePlane { .. }
             | Kind::TangentPlane { .. }
             | Kind::PathPlane { .. }
-            | Kind::Midplane
+            | Kind::Midplane { .. }
             | Kind::Construct { .. }
     )
 }
@@ -2101,6 +2098,13 @@ fn align_frame_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
 /// components that move besides the From pick's under Options; the snaps under Advanced.
 fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     picks_range(host, d, &app.session, 1..d.inputs.len().min(3), PickLayout::Inline);
+    if crate::dialogs_align::cumulative::rows(app, d, host) {
+        if d.align_matches.as_ref().is_some_and(|s| s.is_empty()) && host.expanded("align_options", "Options", false) {
+            align_object_type_row(d, host);
+            picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+        }
+        return false;
+    }
     let blocked = crate::dialogs_align::flip_blocked(app, d);
     let Kind::Align { flip, components, axes, angle } = &mut d.kind else { return false };
     let (mut on, components, mut xyz, mut turn) = (*flip, *components, *axes, angle.clone());
@@ -2381,39 +2385,43 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            // What the length below is (#32876): the gap from one copy to the next, or the way
-            // from the first copy to the last, which the command takes as `distance` and
-            // divides by the quantity. A pitch is not an extent, so each type keeps the length
-            // typed for it and gets it back on return; the first visit starts at the dialog's
-            // own length (owner, 2026-12-17: a mode switch never relabels a value).
-            let extent = d.extra.contains_key("distance");
-            let mut distance_type = usize::from(extent);
-            render(
-                host,
-                [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
-            );
-            if (distance_type == 1) != extent {
-                d.mode_drafts.path_length_other.get_or_insert_with(|| length_default(&app.session, "20"));
-                if let Some(other) = d.mode_drafts.path_length_other.as_mut() {
-                    std::mem::swap(spacing, other);
+            // An evenly spaced pattern works its step out from the path: no step, extent or
+            // straight measure to type, all of which the command would refuse beside it.
+            if !even_path_spacing(&d.extra) {
+                // What the length below is (#32876): the gap from one copy to the next, or the way
+                // from the first copy to the last, which the command takes as `distance` and
+                // divides by the quantity. A pitch is not an extent, so each type keeps the length
+                // typed for it and gets it back on return; the first visit starts at the dialog's
+                // own length (owner, 2026-12-17: a mode switch never relabels a value).
+                let extent = d.extra.contains_key("distance");
+                let mut distance_type = usize::from(extent);
+                render(
+                    host,
+                    [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
+                );
+                if (distance_type == 1) != extent {
+                    d.mode_drafts.path_length_other.get_or_insert_with(|| length_default(&app.session, "20"));
+                    if let Some(other) = d.mode_drafts.path_length_other.as_mut() {
+                        std::mem::swap(spacing, other);
+                    }
+                    if extent {
+                        d.extra.remove("distance");
+                    } else {
+                        d.extra.insert("distance".into(), json!(spacing));
+                    }
                 }
-                if extent {
-                    d.extra.remove("distance");
-                } else {
-                    d.extra.insert("distance".into(), json!(spacing));
-                }
+                enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
+                // Along the path, or in a straight line from one copy's start on the path to the next
+                // one's: links of a chain on their pins, which stay a pitch apart round a bend.
+                extra_choice(
+                    host,
+                    &mut d.extra,
+                    "pattern.spacing_measured",
+                    "pp_spacing_measured",
+                    "spacing_measured",
+                    &[("pattern.spacing_along_path", "along_path"), ("pattern.spacing_straight", "straight")],
+                );
             }
-            enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
-            // Along the path, or in a straight line from one copy's start on the path to the next
-            // one's: links of a chain on their pins, which stay a pitch apart round a bend.
-            extra_choice(
-                host,
-                &mut d.extra,
-                "pattern.spacing_measured",
-                "pp_spacing_measured",
-                "spacing_measured",
-                &[("pattern.spacing_along_path", "along_path"), ("pattern.spacing_straight", "straight")],
-            );
             // Where along the path the original sits: a distance, or a fraction of the path's
             // length that keeps its place as the path changes. Empty: the path's start.
             let mut mode = usize::from(*fraction);
@@ -2441,13 +2449,21 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             extra_options(host, "feature_options", &mut d.extra, &[("Flip direction", "flip")]);
             pattern_skip_group(app, d, host);
         }
-        Kind::PartingDraft { angle, enlarge, split, pos_name, neg_name } => {
-            enter |= render(host, [Field::expr("pd_angle", "Angle", angle, "").with_help(tr!("ui.parting_draft.angle_tip"))]);
+        Kind::PartingDraft { angle, angle2, enlarge, split, pos_name, neg_name } => {
+            enter |= render(
+                host,
+                [
+                    Field::expr("pd_angle", "Angle", angle, "").with_help(tr!("ui.parting_draft.angle_tip")),
+                    Field::expr("pd_angle2", "ui.parting_draft.other_side", angle2, tr!("ui.parting_draft.same_angle"))
+                        .with_help(tr!("ui.parting_draft.other_side_tip")),
+                ],
+            );
+            let enlarge_tip = if angle2.trim().is_empty() { tr!("ui.parting_draft.enlarge_tip") } else { tr!("ui.parting_draft.enlarge_angles_tip") };
             let method_tip = format!(
                 "{}\n{}: {}\n{}: {}",
                 tr!("ui.parting_draft.method_tip"),
                 tr!("parting_draft.method_enlarge"),
-                tr!("ui.parting_draft.enlarge_tip"),
+                enlarge_tip,
                 tr!("parting_draft.method_shrink"),
                 tr!("ui.parting_draft.shrink_tip")
             );
@@ -2771,19 +2787,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 host.request_repaint();
             }
         }
-        Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
+        Kind::Section { .. } => {
             if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
                 render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
             }
+            enter |= section::rows(app, d, host);
+            let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
             let mut keep = if *slice { 2 } else { usize::from(*flip) };
             let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
-            let mut fields = vec![
-                Field::expr("distance", "Distance", offset, ""),
-                Field::expr("section_rx", "X Angle", rx, ""),
-                Field::expr("section_ry", "Y Angle", ry, ""),
-                Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP),
-            ];
+            let mut fields = vec![Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP)];
             if *slice {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
@@ -2806,6 +2819,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
             saved_section_rows(app, d, host);
+            enter |= section::pivot_rows(app, d, host);
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             enter |=
@@ -2992,6 +3006,60 @@ fn measure_spacing_rows(app: &SolveApp, host: &mut impl ToolBody, sp: &Value, du
     render(host, [Field::content("spacing_results", crate::tool_form::Content::Report(&rows))]);
 }
 
+/// A flat face's second moments of area, folded away at first: the three moments with their copy
+/// buttons, then the centroid and the two axes they are about.
+fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, dual: bool) {
+    if !moments.is_object() || !host.expanded("measure_area_moments", tr!("measure.area_moments"), false) {
+        return;
+    }
+    let rows = [("Ixx", "ixx_mm4"), ("Iyy", "iyy_mm4"), ("Ixy", "ixy_mm4")]
+        .into_iter()
+        .filter_map(|(name, key)| {
+            let value = moments[key].as_f64()?;
+            Some(solidcraft_ui_intent::form::Readout {
+                key: key.to_owned(),
+                name: name.to_owned(),
+                value: crate::prefs::show_mm(app, value, 4),
+                secondary: dual.then(|| crate::prefs::show_measure_secondary(app, value, 4)),
+                copy_text: crate::prefs::show_measure(app, value, 4, dual),
+                selected: None,
+                copy: true,
+                flagged: false,
+            })
+        })
+        .collect();
+    let (mut chosen, mut hovered) = (None, None);
+    render(
+        host,
+        [Field::accessory(
+            "measure_area_moment_values",
+            crate::tool_form::Accessory::Readouts {
+                namespace: "measure_moment",
+                secondary_label: dual.then(|| match crate::prefs::dual_measure_unit(app) {
+                    "mm" => tr!("unit.mm.short"),
+                    _ => tr!("unit.inch.short"),
+                }),
+                wrapped: false,
+                rows,
+                chosen: &mut chosen,
+                hovered: &mut hovered,
+            },
+        )],
+    );
+    let triple = |key: &str, show: &dyn Fn(f64) -> String| {
+        moments[key].as_array().into_iter().flatten().filter_map(Value::as_f64).map(show).collect::<Vec<_>>().join(", ")
+    };
+    // A direction's part that is only rounding reads as 0, never as -0.
+    let direction = |v: f64| format!("{:.4}", if v.abs() < 5e-5 { 0.0 } else { v });
+    let lines = [
+        ("centroid", tr!("measure.area_centroid"), triple("centroid", &|v| crate::prefs::show_mm(app, v, 1))),
+        ("x_axis", tr!("measure.area_x_axis"), triple("x_axis", &direction)),
+        ("y_axis", tr!("measure.area_y_axis"), triple("y_axis", &direction)),
+    ]
+    .map(|(key, name, value)| crate::tool_form::Report::line(&format!("measure_area_{key}"), format!("{name}  {value}")));
+    render(host, [Field::content("measure_area_axes", crate::tool_form::Content::Report(&lines))]);
+}
+
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]).
@@ -3051,6 +3119,7 @@ fn measure_rows(
         }
     }
     render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
+    area_moment_rows(app, host, &r["area_moments"], *dual);
     let distance = shown_distance(r, *show);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
