@@ -7511,6 +7511,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.viewport.woken_centre.hash(&mut h);
     crate::sketch3d::drawing(app).hash(&mut h);
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
+    app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins()).hash(&mut h);
     picking_member_ends(app).hash(&mut h);
     let coplanar_profiles = app.dialog.as_ref().and_then(|d| d.coplanar_face_profiles(d.active));
     coplanar_profiles.is_some().hash(&mut h);
@@ -8041,6 +8042,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let accept = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(0, |i| i.accept);
     let wants_points = accept & crate::selection::POINTS != 0;
     let move_points = accept == crate::dialogs_move::PLACEMENT_POINTS;
+    let refuses_origins = app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins());
     let wire_nodes = picking_3d_curve_points(app);
     // An input that takes only points of other sketches (Project, #13246) is offered those and
     // not the active sketch's own, which it can't take.
@@ -8125,6 +8127,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let (_, selected_handles) =
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
         let locked_points = ss.sketch.locked_points();
+        // An input that refuses a finished sketch's origin is offered a point drawn on it first,
+        // by a head start too small to see: the origin would take its place.
+        let drawn = if refuses_origins && !active { finished_points_drawn(&ss.sketch) } else { Vec::new() };
         for (index, (p, locked)) in ss.sketch.points.iter().zip(locked_points.iter().copied()).enumerate() {
             // A finished sketch does not draw its own origin point.
             if (move_points && p.id == "origin")
@@ -8134,7 +8139,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 continue;
             }
             if let Some(sp) = proj.to_screen(ss.plane.to_world(p.pos)) {
-                let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                let ahead = if drawn.get(index) == Some(&true) { 0.01 } else { 0.0 };
+                let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { ahead };
                 // On a distance tie, grab a movable point before the origin or a linked point.
                 let rank = (dd, prefer_free && locked);
                 let woken = app.viewport.woken_centre.as_ref().is_some_and(|(k, id)| *k == sid && *id == p.id);
@@ -17261,6 +17267,15 @@ fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32, under_poin
     painter.galley(label.min, galley, color);
 }
 
+/// Which of a sketch's points it draws once finished, one flag a point: those no curve uses, but
+/// not its origin or what it hides.
+fn finished_points_drawn(sk: &solidcraft_engine::sketch::Sketch) -> Vec<bool> {
+    let used: std::collections::HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
+    let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
+    let drawn = |i: usize, p| i != 0 && !sk.view.hide_points && !used.contains(&i) && visible.takes(p);
+    sk.points.iter().enumerate().map(|(i, p)| drawn(i, p) && !(p.link.is_some() && sk.view.hide_projected)).collect()
+}
+
 /// The standalone points of the finished sketches shown (placed with Point, not a curve's
 /// ends or centres), in world space: they can still be picked (a hole's centre), so they are
 /// drawn too (#3267). Not the sketch's origin, or its points while it hides them.
@@ -17312,13 +17327,7 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
                     .filter_map(|wire| wire.pts.first().copied()),
             );
         }
-        let used: std::collections::HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
-        let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
-        for (i, p) in sk.points.iter().enumerate().skip(1) {
-            if !used.contains(&i) && !(p.link.is_some() && sk.view.hide_projected) && visible.takes(p) {
-                points.push(ss.plane.to_world(p.pos));
-            }
-        }
+        points.extend(sk.points.iter().zip(finished_points_drawn(sk)).filter(|(_, drawn)| *drawn).map(|(p, _)| ss.plane.to_world(p.pos)));
         out.extend(frames.iter().flat_map(|m| points.iter().map(|p| (sid, solidcraft_engine::doc::apply_point(m, *p)))));
     }
     out

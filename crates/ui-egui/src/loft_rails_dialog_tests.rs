@@ -428,6 +428,63 @@ fn a_loft_to_a_point_keeps_the_point_section_when_reopened_for_editing() {
     assert_eq!(sections(&h), stored);
 }
 
+/// Starts Loft on a circle `Base` (radius 10, z = 0) with what `draw` puts in a sketch `Tip` at
+/// z = 30, clicks inside `Base` and at `at`: the ids of the two sketches.
+fn click_loft_to(h: &mut Harness, draw: (&str, serde_json::Value), at: [f64; 3]) -> (u64, u64) {
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 30, "name": "Tip"})).unwrap();
+    h.app.run(draw.0, draw.1).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.camera", json!({"target": [0, 0, 15], "distance": 150}));
+    h.settle();
+    h.step(&json!({"start": "solid.loft"})).unwrap();
+    h.step(&json!({"click": {"world": [5, -5, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": at}})).unwrap();
+    h.step(&json!({"click": {"world": at}})).unwrap();
+    let id = |n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    (id("Base"), id("Tip"))
+}
+
+/// #40483: a sketch point on its sketch's origin, drawn there or projected, is picked by a click
+/// as one beside it is. The origin itself, which a finished sketch doesn't draw, took its place
+/// and was then refused.
+#[test]
+fn a_click_picks_a_loft_tip_that_lies_on_its_sketchs_origin() {
+    let cases = [
+        ("beside it", ("sketch.point", json!({"point": [3, 0]})), 3.0),
+        ("drawn on it", ("sketch.point", json!({"point": [0, 0]})), 0.0),
+        ("projected onto it", ("sketch.project", json!({"refs": ["origin"]})), 0.0),
+    ];
+    for (case, draw, x) in cases {
+        let mut h = Harness::new();
+        let (base, tip) = click_loft_to(&mut h, draw, [x, 0.0, 30.0]);
+        let point = h.app.session.model.state().sketch(tip).unwrap().sketch.points[1].id.clone();
+        assert_eq!(
+            h.app.dialog.as_ref().unwrap().inputs[0].items,
+            vec![Sel::Profile { sketch: base, index: 0 }, Sel::SketchPoint { id: format!("{tip}:{point}") }],
+            "{case}"
+        );
+        ok(&mut h);
+        // A cone, upright or leaning: a third of its base times its height.
+        let cone = std::f64::consts::PI * 100.0 * 30.0 / 3.0;
+        let volume = solidcraft_kernel::measure(&h.app.session.model.state().bodies[0].body).unwrap().volume;
+        assert!((volume - cone).abs() < 1e-6 * cone, "{case}: {volume}, wanted {cone}");
+    }
+}
+
+/// A click in the middle of a circle drawn around its sketch's origin takes the circle, not its
+/// centre, which a finished sketch doesn't draw (#40483 leaves this as it was).
+#[test]
+fn a_click_in_the_middle_of_a_circle_on_the_origin_lofts_to_the_circle() {
+    let mut h = Harness::new();
+    let (base, top) = click_loft_to(&mut h, ("sketch.circle.center", json!({"center": [0, 0], "radius": 5})), [0.0, 0.0, 30.0]);
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert_eq!(items, &vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }]);
+}
+
 /// #12195: the Loft dialog's Tip row shows once a sketch point is among the profiles. Tangent
 /// reaches the command as the point section's `tip`, is saved on that section, and comes back
 /// when the loft is edited; Pointed, the default, is left out of the design.
