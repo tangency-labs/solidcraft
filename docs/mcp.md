@@ -920,7 +920,10 @@ half circles and two lines, or one half-cylinder end of a slot in a solid) gives
 the top level. With two items:
 
 - `min` (also `distance_mm`, with `from`, `to` and `delta`): the closest distance;
-- `max` (with `max_from`, `max_to`): the farthest distance;
+- `max` (with `max_from`, `max_to`): the farthest distance, from a point to a whole solid body
+  on its exact edges and faces. For a mesh body, a body with a face the exact search can't
+  bound, and every other pair it is read from the display mesh, so it can come out a little
+  short on curved faces;
 - `center_distance` (with `center_from`, `center_to`): when an item is round, from its centre
   or axis: axis to axis for parallel axes, the closest distance between the axes otherwise,
   and axis to plane, line or point;

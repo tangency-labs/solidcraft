@@ -2238,7 +2238,7 @@ fn clear_of_trims(trims: &[[f64; 4]], cell: &Extent2d) -> bool {
 /// How the point at `uv` of the face's surface classifies against the face
 /// (`PointClassType::Unknown` outside it), as [`cell_directed_max`] classifies its
 /// solutions; `None` when the classification fails, which decides nothing.
-fn classify_uv(
+pub(crate) fn classify_uv(
     k: &Kernel,
     lb: &mut LazyBrep<'_>,
     f: FaceId,

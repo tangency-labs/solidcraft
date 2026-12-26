@@ -4,6 +4,7 @@
 
 use std::f64::consts::PI;
 
+use solidcore::math::det::sqrt as root;
 use solidcore_ops::face_surface::FaceSurface;
 use solidcore_ops::session;
 use solidcore_ops::surface::ruled;
@@ -3061,4 +3062,278 @@ fn normals_past_an_angle_on_a_holed_block() {
     assert!(b
         .normals_past(&order, &faces, [0.0, 0.0, 1.0], 4.0)
         .is_err());
+}
+
+/// Turns and moves for [`farthest_as`]: as built; turned by an exact rotation; turned and moved
+/// far out; and the turned one at a hundredth and at a thousand times the size.
+fn farthest_poses() -> Vec<(&'static str, f64, [[f64; 4]; 4])> {
+    let posed = |s: f64, t: [f64; 3]| {
+        let c = s / 3.0;
+        [
+            [c, 2.0 * c, -2.0 * c, 0.0],
+            [2.0 * c, c, 2.0 * c, 0.0],
+            [2.0 * c, -2.0 * c, -c, 0.0],
+            [t[0], t[1], t[2], 1.0],
+        ]
+    };
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    vec![
+        ("as built", 1.0, identity),
+        ("turned", 1.0, posed(1.0, [0.0; 3])),
+        (
+            "far out",
+            1.0,
+            posed(1.0, [100_000.0, -200_000.0, 50_000.0]),
+        ),
+        ("small", 0.01, posed(0.01, [3.0, -7.0, 2.0])),
+        ("large", 1000.0, posed(1000.0, [3.0, -7.0, 2.0])),
+    ]
+}
+
+/// The body `make` builds is farthest from each point at the distance beside it, in every pose
+/// ([`farthest_poses`]), and the point named is that far away.
+fn farthest_as(name: &str, make: &dyn Fn() -> Body, cases: &[([f64; 3], f64)]) {
+    for (pose, scale, m) in farthest_poses() {
+        let body = make();
+        body.transform(&m).unwrap();
+        for &(p, want) in cases {
+            let mut at = [0.0; 3];
+            let [x, y, z, t] = m;
+            for ((((out, x), y), z), t) in at.iter_mut().zip(x).zip(y).zip(z).zip(t) {
+                *out = p[0] * x + p[1] * y + p[2] * z + t;
+            }
+            let found = body.farthest_from_point(at).unwrap().unwrap();
+            // relative rounding, and that of coordinates of 200000 (3e-11 each)
+            let tol = 1e-11 * want * scale + if pose == "far out" { 1e-9 } else { 0.0 };
+            let off = (found.distance - want * scale).abs();
+            assert!(
+                off <= tol,
+                "{name}, {pose}, from {p:?}: {} and not {}",
+                found.distance / scale,
+                want
+            );
+            let [x, y, z] = found.to;
+            let (dx, dy, dz) = (x - at[0], y - at[1], z - at[2]);
+            let away = root(dx * dx + dy * dy + dz * dz);
+            assert!((away - found.distance).abs() <= tol, "{name}, {pose}");
+            assert_eq!(found.from, at);
+        }
+    }
+}
+
+/// #34560: the farthest point of a whole primitive, by hand. A ball: the distance to its centre
+/// and its radius. A cylinder or a cone: the far side of one of its rims. A ring: the distance
+/// from the far side of its core circle and the tube's radius, also from its axis, where a whole
+/// circle is equally far. A box: a corner.
+#[test]
+fn farthest_from_point_of_primitives_is_the_closed_form() {
+    all_fixes();
+    farthest_as(
+        "ball",
+        &|| make_sphere([0.0; 3], 10.0).unwrap(),
+        &[
+            ([20.0, 10.0, 20.0], 40.0),
+            ([0.0; 3], 10.0),
+            ([0.0, 0.0, 7.0], 17.0),
+            ([3.0, 4.0, 0.0], 15.0),
+            ([1e-7, 0.0, 0.0], 10.000_000_1),
+            ([0.0, 0.0, -1000.0], 1010.0),
+        ],
+    );
+    farthest_as(
+        "cylinder",
+        &|| make_cylinder([0.0; 3], 5.0, 20.0).unwrap(),
+        &[
+            ([3.0, 4.0, 10.0], root(200.0)),
+            ([0.0, 0.0, 10.0], root(125.0)),
+            ([30.0, 40.0, -5.0], root(55.0 * 55.0 + 625.0)),
+        ],
+    );
+    farthest_as(
+        "cone",
+        &|| solidcore_ops::make_cone([0.0; 3], 10.0, 4.0, 12.0).unwrap(),
+        &[
+            ([0.0, 0.0, 100.0], root(10_100.0)),
+            ([30.0, 0.0, 6.0], root(1636.0)),
+            ([0.0, 0.0, -20.0], root(32.0 * 32.0 + 16.0)),
+        ],
+    );
+    farthest_as(
+        "ring",
+        &|| make_torus([0.0; 3], 20.0, 5.0).unwrap(),
+        &[
+            ([0.0, 0.0, 15.0], 30.0),
+            ([0.0; 3], 25.0),
+            ([40.0, 0.0, 0.0], 65.0),
+            ([30.0, 40.0, 15.0], root(5125.0) + 5.0),
+            ([1e-6, 0.0, 0.0], 25.000_001),
+        ],
+    );
+    farthest_as(
+        "box",
+        &|| make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap(),
+        &[([1.0, 2.0, 3.0], root(81.0 + 324.0 + 729.0))],
+    );
+}
+
+/// #34560: a spline body, the ball of radius 1 stretched to half-axes 20, 10 and 10 (its faces
+/// are rational splines). From its centre the longest half-axis. From (0, 0, 6) the squared
+/// distance along the ellipse x^2/400 + z^2/100 = 1 is 400 - 4 z^2 + (z - 6)^2, greatest at
+/// z = -2: 384 + 64.
+#[test]
+fn farthest_from_point_of_a_spline_body_is_the_closed_form() {
+    all_fixes();
+    let stretched = || {
+        let b = make_sphere([0.0; 3], 1.0).unwrap();
+        b.transform(&[
+            [20.0, 0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0, 0.0],
+            [0.0, 0.0, 10.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    farthest_as(
+        "stretched ball",
+        &stretched,
+        &[
+            ([0.0; 3], 20.0),
+            ([0.0, 0.0, 6.0], root(448.0)),
+            ([0.0, -6.0, 0.0], root(448.0)),
+            ([50.0, 0.0, 0.0], 70.0),
+        ],
+    );
+}
+
+/// #34560: the farthest place on a round is that of the rolling ball, not of the net the round is
+/// drawn with, which may be 4e-6 off. A cylinder of radius 8 about z cut by a ball of radius 12
+/// about (3, 0, 0), both rims rounded at 1. The rolling ball's centre c is 7 from the axis and 11
+/// from (3, 0, 0), so |c|^2 = 112 + 6 c.x. From p = (x, y, 0) its squared distance is
+/// 112 + 6 c.x - 2 p.c + |p|^2, greatest where c lies away from (x - 3, y): with h the length of
+/// that, 112 + |p|^2 + 14 h. The round reaches 1 further, straight on, as p, the ball's centre and
+/// the ball's far side are in one line that leaves between the round's two rails.
+#[test]
+fn farthest_from_point_of_a_round_is_the_rolling_balls() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let rounded = || {
+        let rod = make_cylinder([0.0, 0.0, -20.0], 8.0, 40.0).unwrap();
+        let ball = make_sphere([3.0, 0.0, 0.0], 12.0).unwrap();
+        let b = boolean(rod, ball, BooleanOp::Intersect).unwrap().unwrap();
+        // every edge but the seams, which the blend names as smooth
+        let mut rims: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
+        loop {
+            let sizes = vec![1.0; rims.len()];
+            match blend(&b, Blend::Round, &rims, &sizes, &[], Corners::Filled) {
+                Err(Error::EdgeNotBlendable { edge, .. }) => rims.retain(|&e| e != edge),
+                done => {
+                    done.unwrap();
+                    break;
+                }
+            }
+        }
+        assert!(!rims.is_empty());
+        b
+    };
+    let far = |x: f64, y: f64, h: f64| ([x, y, 0.0], 1.0 + root(112.0 + x * x + y * y + 14.0 * h));
+    farthest_as(
+        "rounded rod",
+        &rounded,
+        &[
+            far(-9.0, 5.0, 13.0),
+            far(6.0, 4.0, 5.0),
+            far(11.0, -15.0, 17.0),
+            far(3.3, 0.4, 0.5),
+        ],
+    );
+}
+
+/// #34560: a place cut away from a face is not on the body, however far it is. A ball of radius
+/// 10 cut flat at z = -6, its new rim of radius 8 there: from (0, 0, 20) the rim, 26 below and 8
+/// out, not the ball's far end at 30. A ball drilled along z with radius 6: the hole's far rim, 8
+/// below the centre. A ring kept inside its core circle's cylinder: the cut's edges, 5 above and
+/// below the core circle, though the ring's outer half is farther all round.
+#[test]
+fn farthest_from_point_leaves_out_what_is_cut_away() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    farthest_as(
+        "cut ball",
+        &|| {
+            let ball = make_sphere([0.0; 3], 10.0).unwrap();
+            let block = make_box([-20.0, -20.0, -6.0], [40.0, 40.0, 40.0]).unwrap();
+            boolean(ball, block, BooleanOp::Intersect).unwrap().unwrap()
+        },
+        &[
+            ([0.0, 0.0, 20.0], root(740.0)),
+            ([5.0, 0.0, 20.0], root(845.0)),
+            ([0.0, 0.0, -20.0], 30.0),
+            ([30.0, 0.0, 0.0], 40.0),
+        ],
+    );
+    farthest_as(
+        "drilled ball",
+        &|| {
+            let ball = make_sphere([0.0; 3], 10.0).unwrap();
+            let drill = make_cylinder([0.0, 0.0, -20.0], 6.0, 40.0).unwrap();
+            boolean(ball, drill, BooleanOp::Subtract).unwrap().unwrap()
+        },
+        &[
+            ([0.0, 0.0, 20.0], root(820.0)),
+            ([0.0; 3], 10.0),
+            ([20.0, 0.0, 0.0], 30.0),
+        ],
+    );
+    farthest_as(
+        "inner half of a ring",
+        &|| {
+            let ring = make_torus([0.0; 3], 20.0, 5.0).unwrap();
+            let core = make_cylinder([0.0, 0.0, -10.0], 20.0, 20.0).unwrap();
+            boolean(ring, core, BooleanOp::Intersect).unwrap().unwrap()
+        },
+        &[([0.0; 3], root(425.0)), ([0.0, 0.0, 15.0], root(800.0))],
+    );
+}
+
+/// #34560: one edge may have corners: a square sheet of side 20 bounded by one closed spline of
+/// degree 1 through its corners. Its only vertex is (0, 0, 0), and the corner (20, 20, 0) is the
+/// farthest from there, the corner (0, 20, 0) from (20, 0, 0).
+#[test]
+fn farthest_from_point_finds_a_corner_inside_an_edge() {
+    all_fixes();
+    let sheet = || {
+        let corner = |x: f64, y: f64| [x, y, 0.0, 1.0];
+        let outline = SweepCurve::Nurbs {
+            degree: 1,
+            points: vec![
+                corner(0.0, 0.0),
+                corner(20.0, 0.0),
+                corner(20.0, 20.0),
+                corner(0.0, 20.0),
+                corner(0.0, 0.0),
+            ],
+            knots: vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+        };
+        planar_faces(&[outline]).unwrap()
+    };
+    assert_eq!(sheet().counts().unwrap(), [1, 1, 1]);
+    let diagonal = root(800.0);
+    farthest_as(
+        "square of one edge",
+        &sheet,
+        &[
+            ([0.0; 3], diagonal),
+            ([20.0, 0.0, 0.0], diagonal),
+            ([10.0, 10.0, 0.0], root(200.0)),
+        ],
+    );
 }

@@ -2402,6 +2402,14 @@ pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDis
     refused("closest point")
 }
 
+/// The point of `b` farthest from `p`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn point_farthest(_p: Vec3, _b: &Body) -> Result<Option<BodyDistance>> {
+    refused("farthest point")
+}
+
 /// The points of `body`'s members `to` and of the segment closest to each other.
 ///
 /// # Errors

@@ -800,6 +800,20 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
 }
 
+/// The point of `b` farthest from `p`, on its exact vertices, edges and trimmed faces; `from` is
+/// `p`. `None` for a mesh body, and for a body with an edge or a face the kernel can't bound (an
+/// offset surface).
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a B-rep body the kernel can't take or a search it refuses.
+pub fn point_farthest(p: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
+    let Some(form) = exact_body(b)? else { return Ok(None) };
+    let (ops, _) = &*form;
+    let found = ops.farthest_from_point([p.x, p.y, p.z]).map_err(|e| failed(&e))?;
+    Ok(found.map(|c| BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+}
+
 /// For each of `points`, its distance to every face of `b`, in face order, as [`point_closest`]
 /// measures them one by one. All of it is one kernel call, so the body is copied once and not for
 /// each face and point (#38879). `None` for a mesh body.
