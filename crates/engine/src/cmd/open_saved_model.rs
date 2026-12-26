@@ -3210,7 +3210,7 @@ mod tests {
         assert_eq!(volumes(&s), [("A".to_string(), 1000.0), ("B".to_string(), 125.0)]);
 
         let opened = s.doc.clone();
-        let (said, bases) = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None);
+        let (said, bases, _) = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None, &super::NowBuilt::default());
         let said = said.join(" ");
         assert_eq!(bases.len(), 1, "A is kept as saved: {said}");
         assert!(said.contains("B is left out: Combine1 had used it up"), "{said}");
