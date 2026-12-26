@@ -4167,3 +4167,201 @@ fn a_facet_closes_the_three_chamfers_at_a_cylindrical_step_foot() {
         assert!(has_facet, "no planar face through {expected:?}");
     }
 }
+
+/// Three asymmetric chamfers (two distances or distance + angle) at a 10 mm cube's corner:
+/// with `d1` along +Z and `d2` along the side walls (and `d1`, `d2` on the upright edge),
+/// the three rail crossings are `(d1, d1, 0)`, `(0, d2, d2)` and `(d1, 0, d2)` from the corner
+/// and the mitre point is `(h, h, h)` with `h = d1 d2 / (d1 + d2)`. The facet cuts off the
+/// tetrahedron `d1^2 d2^2 / (6 (d1 + d2))`: for `(2, 1)`, `8750 / 9 - 2 / 9 = 972`.
+#[test]
+fn a_box_corner_s_asymmetric_chamfers_mitre_or_take_the_facet() {
+    use solidcore_ops::{chamfer_sides_facing_with_corner, ChamferSecond, Contract};
+
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    let d1 = 2.0_f64;
+    for (second, d2) in [
+        (ChamferSecond::Distance(1.0), 1.0_f64),
+        (
+            ChamferSecond::Angle(30.0_f64.to_radians()),
+            d1 * 30.0_f64.to_radians().tan(),
+        ),
+    ] {
+        let run = |corner| {
+            let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+            let e =
+                [[10.0, 10.0, 5.0], [10.0, 5.0, 10.0], [5.0, 10.0, 10.0]].map(|p| edge_at(&b, p));
+            chamfer_sides_facing_with_corner(&b, &e, d1, second, up, Contract::Proved, corner)
+                .unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{second:?} {corner:?}: {}", report.text);
+            (b.volume(1e-10).unwrap(), b.counts().unwrap()[0])
+        };
+        let (v_mitre, f_mitre) = run(ChamferCorner::Mitre);
+        let (v_facet, f_facet) = run(ChamferCorner::Facet);
+        let tet = (d1 * d1 * d2 * d2) / (6.0 * (d1 + d2));
+        assert_eq!(f_mitre, 9, "{second:?} mitre faces");
+        assert_eq!(f_facet, 10, "{second:?} facet faces");
+        assert!(
+            ((v_mitre - v_facet) - tet).abs() <= 1e-7 * v_mitre,
+            "{second:?}: mitre {v_mitre}, facet {v_facet}, tet {tet}"
+        );
+        if (d2 - 1.0).abs() < 1e-12 {
+            assert!(
+                (v_mitre - 8750.0 / 9.0).abs() <= 1e-7 * (8750.0 / 9.0),
+                "two-distance mitre: {v_mitre}"
+            );
+            assert!(
+                (v_facet - 972.0).abs() <= 1e-7 * 972.0,
+                "two-distance facet: {v_facet}"
+            );
+        }
+    }
+}
+
+/// Three asymmetric chamfers (two convex, one concave) at the L-block's inner step corner
+/// close with a mitre (11 faces) or with a triangular facet (12 faces) that fills the
+/// tetrahedron between the rail crossings and the mitre point.
+#[test]
+fn an_l_block_s_inner_corner_of_asymmetric_chamfers_takes_the_facet() {
+    use solidcore_ops::{chamfer_sides_facing_with_corner, ChamferSecond, Contract};
+
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    let d1 = 2.0_f64;
+    for second in [
+        ChamferSecond::Distance(1.0),
+        ChamferSecond::Angle(30.0_f64.to_radians()),
+    ] {
+        let run = |corner| {
+            let b = l_block();
+            let e = [[20.0, 15.0, 10.0], [30.0, 15.0, 20.0], [20.0, 22.0, 20.0]]
+                .map(|p| edge_at(&b, p));
+            chamfer_sides_facing_with_corner(&b, &e, d1, second, up, Contract::Proved, corner)
+                .unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{second:?} {corner:?}: {}", report.text);
+            (b.volume(1e-10).unwrap(), b.counts().unwrap()[0])
+        };
+        let (v_mitre, f_mitre) = run(ChamferCorner::Mitre);
+        let (v_facet, f_facet) = run(ChamferCorner::Facet);
+        assert_eq!(f_mitre, 11, "{second:?} mitre faces");
+        assert_eq!(f_facet, 12, "{second:?} facet faces");
+        assert!(
+            v_facet > v_mitre,
+            "{second:?}: facet {v_facet} should add the tetrahedron over mitre {v_mitre}"
+        );
+    }
+}
+
+/// Asymmetric chamfers (two distances and distance + angle) at a cylindrical step's top and
+/// foot — including a joined cylindrical wall with a seam under the step (#35976) — close
+/// with a triangular facet.
+#[test]
+fn cylindrical_step_top_and_foot_asymmetric_chamfers_take_the_facet() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::{chamfer_sides_facing_with_corner, ChamferSecond, Contract};
+    use solidcore_record::brep::{Loop, Surface};
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_3, FRAC_PI_6};
+
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    let (sin, cos) = FRAC_PI_6.sin_cos();
+    let world = |x, t, z| [x * cos - t * sin, x * sin + t * cos, z];
+    let top_arc = [20.0 * FRAC_1_SQRT_2, 20.0 * FRAC_1_SQRT_2, 10.0];
+    let top_riser = world(25.0, 0.0, 10.0);
+    let foot = world(25.0, 0.0, 5.0);
+
+    let has_triangular_plane = |b: &Body| {
+        let (record, _) = b.to_record().unwrap();
+        record.faces.iter().any(|face| {
+            let [Loop::Edges { edges }] = face.loops.as_slice() else {
+                return false;
+            };
+            matches!(face.surface, Surface::Plane { .. }) && edges.len() == 3
+        })
+    };
+
+    for second in [
+        ChamferSecond::Distance(0.75),
+        ChamferSecond::Angle(30.0_f64.to_radians()),
+    ] {
+        // Step top (3 convex edges)
+        let top = boolean(
+            annular_sector(0.0, FRAC_PI_3, 0.0, 10.0),
+            annular_sector(0.0, FRAC_PI_6, 5.0, 5.0),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let top_edges = [top_arc, STEP_UPRIGHT, top_riser].map(|p| edge_at(&top, p));
+        chamfer_sides_facing_with_corner(
+            &top,
+            &top_edges,
+            1.5,
+            second,
+            up,
+            Contract::Proved,
+            ChamferCorner::Facet,
+        )
+        .unwrap();
+        let report = top.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "top {second:?}: {}", report.text);
+        assert!(
+            has_triangular_plane(&top),
+            "top {second:?}: no triangular facet"
+        );
+
+        // Step foot (2 convex edges on cylinder + 1 concave edge between planes)
+        let step = boolean(
+            annular_sector(0.0, FRAC_PI_3, 0.0, 10.0),
+            annular_sector(0.0, FRAC_PI_6, 5.0, 5.0),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let foot_edges = [STEP_ARC, STEP_UPRIGHT, foot].map(|p| edge_at(&step, p));
+        chamfer_sides_facing_with_corner(
+            &step,
+            &foot_edges,
+            1.5,
+            second,
+            up,
+            Contract::Proved,
+            ChamferCorner::Facet,
+        )
+        .unwrap();
+        let report = step.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "foot {second:?}: {}", report.text);
+        assert!(
+            has_triangular_plane(&step),
+            "foot {second:?}: no triangular facet"
+        );
+    }
+
+    // Joined cylindrical wall with a seam under the step (#37771 + #39422)
+    let joined = boolean(
+        annular_sector(0.0, FRAC_PI_6, 0.0, 5.0),
+        annular_sector(FRAC_PI_6, FRAC_PI_3, 0.0, 10.0),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let foot_edges = [STEP_ARC, STEP_UPRIGHT, foot].map(|p| edge_at(&joined, p));
+    chamfer_sides_facing_with_corner(
+        &joined,
+        &foot_edges,
+        1.5,
+        ChamferSecond::Distance(0.75),
+        up,
+        Contract::Proved,
+        ChamferCorner::Facet,
+    )
+    .unwrap();
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "joined foot: {}", report.text);
+    assert!(
+        has_triangular_plane(&joined),
+        "joined foot: no triangular facet"
+    );
+}

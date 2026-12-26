@@ -12398,7 +12398,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
-                if let Some(corner) = dense::chamfer_corner_param(&d.extra, *ctype == 0) {
+                if let Some(corner) = dense::chamfer_corner_param(&d.extra) {
                     p["corner"] = json!(corner);
                 }
                 // an edited chamfer's own choice (a new one has none here)
@@ -13893,8 +13893,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
                 continue;
             }
-            // A chamfer's Corners choice is sent as `corner` with its edges, for an equal chamfer
-            // only (`dense::chamfer_corner_param`).
+            // A chamfer's Corners choice is sent as `corner` with its edges
+            // (`dense::chamfer_corner_param`).
             if matches!(d.kind, Kind::Fillet { chamfer: true, .. }) && k == "corner" {
                 continue;
             }

@@ -426,15 +426,12 @@ fn fillet_choice(
 /// A chamfer's Corners row (`corner`, #14244): how the chamfers close a corner where every edge
 /// meeting it is chamfered, the default Mitre or a chamfered corner. Shown, as a fillet's Corners
 /// row is, only while the edges have a corner where three or more chamfered edges meet, or the
-/// chamfer already has a chamfered corner. Greyed for a chamfer of two distances or an angle
-/// (`equal` false), which `solid.chamfer` mitres: the choice is kept in `extra` but not sent
-/// ([`chamfer_corner_param`]).
+/// chamfer already has a chamfered corner.
 fn chamfer_corner_row(
     host: &mut impl ToolBody,
     s: &solidcraft_engine::Session,
     extra: &mut serde_json::Map<String, Value>,
     inputs: &[selection::SelInput],
-    equal: bool,
 ) {
     let previous = extra.get("corner").and_then(Value::as_str).and_then(|v| CHAMFER_CORNERS.iter().position(|(_, k)| *k == v)).unwrap_or(0);
     if previous == 0 && fillet_corners(s, selection::items(inputs, 0)).is_empty() {
@@ -442,8 +439,7 @@ fn chamfer_corner_row(
     }
     let mut selected = previous;
     let labels: Vec<_> = CHAMFER_CORNERS.iter().map(|(label, _)| *label).collect();
-    let help = if equal { tr!("ui.chamfer_corner_tip") } else { tr!("ui.chamfer_corner_equal_only") };
-    render(host, [Field::choice("ch_corner", "ui.corners", &mut selected, &labels).enabled(equal).with_help(help)]);
+    render(host, [Field::choice("ch_corner", "ui.corners", &mut selected, &labels).with_help(tr!("ui.chamfer_corner_tip"))]);
     if selected != previous {
         match CHAMFER_CORNERS.get(selected).filter(|_| selected != 0) {
             Some((_, value)) => {
@@ -456,12 +452,11 @@ fn chamfer_corner_row(
     }
 }
 
-/// The `corner` a chamfer dialog's `extra` sends to `solid.chamfer`: its Corners choice for an
-/// equal-distance chamfer (`equal`), none for the default Mitre or a chamfer of two distances or
-/// an angle.
-pub(super) fn chamfer_corner_param(extra: &serde_json::Map<String, Value>, equal: bool) -> Option<&'static str> {
+/// The `corner` a chamfer dialog's `extra` sends to `solid.chamfer`: its Corners choice, or none
+/// for the default Mitre.
+pub(super) fn chamfer_corner_param(extra: &serde_json::Map<String, Value>) -> Option<&'static str> {
     let word = extra.get("corner").and_then(Value::as_str)?;
-    CHAMFER_CORNERS.iter().skip(1).find(|(_, k)| *k == word).map(|(_, k)| *k).filter(|_| equal)
+    CHAMFER_CORNERS.iter().skip(1).find(|(_, k)| *k == word).map(|(_, k)| *k)
 }
 
 /// A Constant radius fillet's Turns row (`turn`): how two rounds turn where they meet at a sharp
@@ -1478,7 +1473,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::toggle("flip", "Flip", flip)]);
             }
             if *chamfer {
-                chamfer_corner_row(host, &app.session, &mut d.extra, &d.inputs, *ctype == 0);
+                chamfer_corner_row(host, &app.session, &mut d.extra, &d.inputs);
             }
             // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
             // default for a new fillet; off, it rolls past it, as a fillet saved before the
@@ -4745,10 +4740,14 @@ mod tests {
         assert_eq!(chamfer(&h)["corner"], json!("chamfer"));
         set_type(&mut h, 1);
         let p = chamfer(&h);
-        assert!(p.get("corner").is_none() && p.get("distance2").is_some(), "two distances are mitred: {p}");
-        assert_eq!(h.app.dialog.as_ref().unwrap().extra["corner"], "chamfer", "the choice is kept");
+        assert_eq!(p["corner"], json!("chamfer"), "two distances send the chamfered corner: {p}");
+        assert!(p.get("distance2").is_some(), "two distances: {p}");
+        set_type(&mut h, 2);
+        let p = chamfer(&h);
+        assert_eq!(p["corner"], json!("chamfer"), "distance and angle send the chamfered corner: {p}");
+        assert!(p.get("angle").is_some(), "distance and angle: {p}");
         set_type(&mut h, 0);
-        assert_eq!(chamfer(&h)["corner"], json!("chamfer"), "equal again, it is sent again");
+        assert_eq!(chamfer(&h)["corner"], json!("chamfer"), "equal again, it is sent");
         choose(&mut h, "ui.corners", "ui.chamfer_corner_mitre");
         assert!(chamfer(&h).get("corner").is_none());
         h.step(&json!({"widget":"Cancel"})).unwrap();

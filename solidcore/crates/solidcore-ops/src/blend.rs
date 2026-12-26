@@ -8054,9 +8054,9 @@ fn sides_turned_over_in_turns(
     order: Option<&crate::Order>,
     edges: &[usize],
     along: Along<'_>,
-    sides: (f64, ChamferSecond, Contract),
+    sides: (f64, ChamferSecond, Contract, ChamferCorner),
 ) -> Result<bool> {
-    let (distance, second, contract) = sides;
+    let (distance, second, contract, chamfer_corner) = sides;
     let Some(turn) = turned_over_second(body, order, edges)? else {
         return Ok(false);
     };
@@ -8096,6 +8096,7 @@ fn sides_turned_over_in_turns(
             distance,
             second,
             contract,
+            chamfer_corner,
         },
         caps: None,
         whole: false,
@@ -8177,6 +8178,7 @@ enum TurnBuild<'a> {
         distance: f64,
         second: ChamferSecond,
         contract: Contract,
+        chamfer_corner: ChamferCorner,
     },
 }
 
@@ -8461,6 +8463,7 @@ fn in_turns(
                 distance,
                 second,
                 contract,
+                chamfer_corner,
                 ..
             } => chamfer_sides_impl(
                 &out,
@@ -8470,6 +8473,7 @@ fn in_turns(
                 distance,
                 second,
                 contract,
+                chamfer_corner,
                 InTurn::Yes,
             )
             .map(|()| Vec::new()),
@@ -13071,6 +13075,30 @@ pub fn chamfer_sides_with(
     second: ChamferSecond,
     contract: Contract,
 ) -> Result<()> {
+    chamfer_sides_with_corner(
+        body,
+        edges,
+        along,
+        distance,
+        second,
+        contract,
+        ChamferCorner::Mitre,
+    )
+}
+
+/// [`chamfer_sides_with`] closing corners where every edge is chamfered as `chamfer_corner` says.
+///
+/// # Errors
+/// As [`chamfer_sides`].
+pub fn chamfer_sides_with_corner(
+    body: &Body,
+    edges: &[usize],
+    along: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    chamfer_corner: ChamferCorner,
+) -> Result<()> {
     chamfer_sides_impl(
         body,
         None,
@@ -13079,6 +13107,7 @@ pub fn chamfer_sides_with(
         distance,
         second,
         contract,
+        chamfer_corner,
         InTurn::No,
     )
 }
@@ -13128,6 +13157,7 @@ pub fn chamfer_sides_ordered_with(
         distance,
         second,
         contract,
+        ChamferCorner::Mitre,
         InTurn::No,
     )
 }
@@ -13167,6 +13197,31 @@ pub fn chamfer_sides_facing_with(
     facing: [f64; 3],
     contract: Contract,
 ) -> Result<()> {
+    chamfer_sides_facing_with_corner(
+        body,
+        edges,
+        distance,
+        second,
+        facing,
+        contract,
+        ChamferCorner::Mitre,
+    )
+}
+
+/// [`chamfer_sides_facing_with`] closing corners where every edge is chamfered as `chamfer_corner`
+/// says.
+///
+/// # Errors
+/// As [`chamfer_sides_facing`].
+pub fn chamfer_sides_facing_with_corner(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: [f64; 3],
+    contract: Contract,
+    chamfer_corner: ChamferCorner,
+) -> Result<()> {
     if !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0) {
         return Err(Error::Argument);
     }
@@ -13178,6 +13233,7 @@ pub fn chamfer_sides_facing_with(
         distance,
         second,
         contract,
+        chamfer_corner,
         InTurn::No,
     )
 }
@@ -13197,6 +13253,29 @@ pub fn chamfer_sides_facing_each(
     second: ChamferSecond,
     facing: &[[f64; 3]],
 ) -> Result<()> {
+    chamfer_sides_facing_each_with_corner(
+        body,
+        edges,
+        distance,
+        second,
+        facing,
+        ChamferCorner::Mitre,
+    )
+}
+
+/// [`chamfer_sides_facing_each`] closing corners where every edge is chamfered as `chamfer_corner`
+/// says.
+///
+/// # Errors
+/// As [`chamfer_sides_facing_each`].
+pub fn chamfer_sides_facing_each_with_corner(
+    body: &Body,
+    edges: &[usize],
+    distance: f64,
+    second: ChamferSecond,
+    facing: &[[f64; 3]],
+    chamfer_corner: ChamferCorner,
+) -> Result<()> {
     if !facing
         .iter()
         .all(|d| d.iter().all(|x| x.is_finite()) && d.iter().any(|&x| x != 0.0))
@@ -13211,6 +13290,7 @@ pub fn chamfer_sides_facing_each(
         distance,
         second,
         Contract::Closed,
+        chamfer_corner,
         InTurn::No,
     )
 }
@@ -13328,11 +13408,20 @@ fn chamfer_sides_impl(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
     or_with_trace_ends_closed(|| {
         chamfer_sides_tried(
-            body, order, edges, along, distance, second, contract, in_turn,
+            body,
+            order,
+            edges,
+            along,
+            distance,
+            second,
+            contract,
+            chamfer_corner,
+            in_turn,
         )
     })
 }
@@ -13347,13 +13436,22 @@ fn chamfer_sides_tried(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
     let executives = |body: &Body, order: Option<&crate::Order>| {
         or_refused_at_the_wall(|| {
             chamfer_sides_by_executives(
-                body, order, edges, along, distance, second, contract, in_turn,
+                body,
+                order,
+                edges,
+                along,
+                distance,
+                second,
+                contract,
+                chamfer_corner,
+                in_turn,
             )
         })
     };
@@ -13375,7 +13473,17 @@ fn chamfer_sides_tried(
     match made {
         Err(refused) if equal && in_turn == InTurn::No => {
             let each = vec![distance; edges.len()];
-            cut_where_refused(body, order, edges, &each, contract, None, true, refused).map(|_| ())
+            cut_where_refused(
+                body,
+                order,
+                edges,
+                &each,
+                contract,
+                None,
+                chamfer_corner == ChamferCorner::Mitre,
+                refused,
+            )
+            .map(|_| ())
         }
         made => made,
     }
@@ -13468,12 +13576,23 @@ fn chamfer_sides_by_executives(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
-    or_with_swept_walls(body, order, edges, || {
-        chamfer_sides_impl_in(
-            body, order, edges, along, distance, second, contract, in_turn,
-        )
+    or_with_corner_splits_out(body, order, edges, || {
+        or_with_swept_walls(body, order, edges, || {
+            chamfer_sides_impl_in(
+                body,
+                order,
+                edges,
+                along,
+                distance,
+                second,
+                contract,
+                chamfer_corner,
+                in_turn,
+            )
+        })
     })
 }
 
@@ -13488,11 +13607,20 @@ fn chamfer_sides_impl_in(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
     let once = || {
         chamfer_sides_once(
-            body, order, edges, along, distance, second, contract, in_turn,
+            body,
+            order,
+            edges,
+            along,
+            distance,
+            second,
+            contract,
+            chamfer_corner,
+            in_turn,
         )
     };
     match in_turn {
@@ -13632,6 +13760,7 @@ fn chamfer_sides_once(
     distance: f64,
     second: ChamferSecond,
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     in_turn: InTurn,
 ) -> Result<()> {
     if !sides_ok(edges, along, distance, second) {
@@ -13641,7 +13770,13 @@ fn chamfer_sides_once(
     // the chamfers of one distance
     if in_turn == InTurn::No
         && crate::attempts::run("ops.chamfer_sides.turned_over_in_turns", || {
-            sides_turned_over_in_turns(body, order, edges, along, (distance, second, contract))
+            sides_turned_over_in_turns(
+                body,
+                order,
+                edges,
+                along,
+                (distance, second, contract, chamfer_corner),
+            )
         })?
     {
         return Ok(());
@@ -13680,7 +13815,18 @@ fn chamfer_sides_once(
     }
     let size = side_size(distance, second);
     let sized = (distance, second, size);
-    let run = |length| chamfer_sides_session(body, order, edges, along, sized, contract, length);
+    let run = |length| {
+        chamfer_sides_session(
+            body,
+            order,
+            edges,
+            along,
+            sized,
+            contract,
+            chamfer_corner,
+            length,
+        )
+    };
     let reaches = vec![size.right_wedge_reach(); edges.len()];
     let refused = match run(PieceLength::Short) {
         // once more with the edge whole, as in [`blend_session`] (solidcraft#32172)
@@ -13701,6 +13847,7 @@ fn chamfer_sides_once(
 
 /// [`chamfer_sides_impl`]'s kernel session on `body`, the pieces of `length` taken off the seams
 /// that split the chain.
+#[allow(clippy::too_many_arguments)]
 fn chamfer_sides_session(
     body: &Body,
     order: Option<&crate::Order>,
@@ -13708,25 +13855,49 @@ fn chamfer_sides_session(
     along: Along<'_>,
     (distance, second, size): (f64, ChamferSecond, ChamferSize),
     contract: Contract,
+    chamfer_corner: ChamferCorner,
     length: PieceLength,
 ) -> Result<()> {
     ConcaveTrim::run_or_retry(|trim| {
         with_body("chamfer_sides", body, |k, b| {
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
-            let picked = match each_once(edge_order, edges) {
+            let mut picked = match each_once(edge_order, edges) {
                 Ok(p) => p,
                 Err(e) => return Ok(Err(e)),
             };
             if picked.iter().any(|e| !b.edge_list().contains(e)) {
                 return Ok(Err(Error::Argument));
             }
-            let Some(faces) = first_faces(k, b, order, &picked, along)? else {
-                return Ok(Err(Error::Argument));
-            };
             let expect = blend_expect(k, b, contract)?;
             // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
             // the seam moved off the chain first, the pieces joined (#19691)
             let reach = size.right_wedge_reach();
+            let along_each_owned;
+            let along = if !matches!(along, Along::Faces(_)) && corner_splits_out() {
+                let sizes = vec![reach; picked.len()];
+                if let Some(d) = without_splits_with_ends(k, b, &picked, &sizes)? {
+                    *b = d.body;
+                    picked = d.picks;
+                    match along {
+                        Along::FacingEach(each) => {
+                            along_each_owned = d
+                                .kept
+                                .iter()
+                                .filter_map(|&i| each.get(i).copied())
+                                .collect::<Vec<_>>();
+                            Along::FacingEach(&along_each_owned)
+                        }
+                        other => other,
+                    }
+                } else {
+                    along
+                }
+            } else {
+                along
+            };
+            let Some(faces) = first_faces(k, b, order, &picked, along)? else {
+                return Ok(Err(Error::Argument));
+            };
             // each edge's face across from the one the chamfer runs along, for a face a seam
             // split's join takes out (#23833); a face not of its edge is refused by the pass, on
             // the body as it is
@@ -13791,7 +13962,7 @@ fn chamfer_sides_session(
                 // a swept turn is a round's: these are chamfers
                 turn: Turn::Mitre,
                 edge_turns: &[],
-                chamfer_corner: ChamferCorner::Mitre,
+                chamfer_corner,
                 roll_over: RollOverStep::No,
                 contract,
                 trim,
