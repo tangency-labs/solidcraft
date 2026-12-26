@@ -2543,20 +2543,8 @@ impl Line {
         }
 
         // trim the analytic interval
-        // Not upstream (tangency-labs/solidcraft#41119): where the two parameters are one, the
-        // step ends are the trim's as they are. Converted, `min + (t - min) / length * length`
-        // rounded them, and `edit_parameterization` below leaves an interval within the scaled
-        // zero of the asked one: the line kept the rounded interval, and an edge given the trim's
-        // ran past it by up to 2 units in the last place, over the 1e-12 its check allows on a
-        // line a few metres long.
-        let (step_min, step_max) = if !self.inside_out && nat_ivl == self.anal_domain {
-            (trim_interval.min(), trim_interval.max())
-        } else {
-            (
-                self.convert_t_from_nurbs_to_step(trim_interval.min()),
-                self.convert_t_from_nurbs_to_step(trim_interval.max()),
-            )
-        };
+        let step_min = self.convert_t_from_nurbs_to_step(trim_interval.min());
+        let step_max = self.convert_t_from_nurbs_to_step(trim_interval.max());
         let domain_status = if self.inside_out {
             self.anal_domain.set_min_max(step_max, step_min)
         } else {
@@ -2568,8 +2556,16 @@ impl Line {
         let rebuilt = rebuild_status.is_ok();
         ignore_status(rebuild_status)?;
 
-        // Set Nurb Parameterization
-        let parameter_status = self.base.edit_parameterization(trim_interval);
+        // Set Nurb Parameterization. Not upstream (tangency-labs/solidcraft#41119): to the last
+        // bit. `edit_parameterization` leaves an interval within the scaled zero of the asked one,
+        // and the line just rebuilt is on its step parameters, which round: an edge given the
+        // trim's interval then ran past its line's by up to 2 units in the last place, over the
+        // 1e-12 its check allows on a line a few metres long.
+        let parameter_status = if domain_status.is_ok() && rebuilt {
+            self.base.reparam_to(trim_interval)
+        } else {
+            self.base.edit_parameterization(trim_interval)
+        };
         if collect_source
             && domain_status.is_ok()
             && rebuilt
@@ -3175,31 +3171,50 @@ mod tests {
     }
 
     /// tangency-labs/solidcraft#41119: a trimmed line's interval is the one asked for, to the last
-    /// bit, however long the line is, and its ends are the line's own points there: an edge is
-    /// given the same interval and must not run past its curve's.
+    /// bit, however long the line is: an edge is given the same interval and must not run past its
+    /// curve's. So it is on a line whose step parameters are its interval's, on one where they are
+    /// the heights read back off its ends (an iso-line of a cone, here one unit in the last place
+    /// longer), and on one turned inside out. The ends stay on the line's points there.
     #[test]
     fn a_trimmed_line_has_the_interval_asked_for() {
         let step = Vec3::new(0.48, -0.64, 0.6);
         for length in [12.0, 1234.5678, 9891.865483, 18233.50216, 39000.7] {
             let whole = Extent1d::from_min_max(0.1 * length, length);
-            let line = Line::bounded(
-                Point3::new(3.0, -7.0, 11.0),
-                step,
-                &whole,
-                &BoundedLineOptions::default(),
-            );
-            for i in 1..200 {
-                let from = length * (0.1 + 0.004 * f64::from(i));
-                for asked in [
-                    Extent1d::from_min_max(from, length),
-                    Extent1d::from_min_max(whole.min(), from),
-                ] {
-                    let mut l = line.copy();
-                    l.trim(&asked, TrimMode::Notify).unwrap();
-                    assert_eq!(l.natural_interval(), asked, "length {length}, step {i}");
-                    assert_eq!(l.step_interval(), asked, "length {length}, step {i}");
-                    for t in [asked.min(), asked.max()] {
-                        assert_eq!(l.evaluate_step_point(t), line.evaluate_step_point(t));
+            let origin = Point3::new(3.0, -7.0, 11.0);
+            let made = |inside_out: bool| {
+                let options = BoundedLineOptions {
+                    inside_out,
+                    ..BoundedLineOptions::default()
+                };
+                let mut line = Line::bounded(origin, step, &whole, &options);
+                line.make_nurb().unwrap();
+                line
+            };
+            let mut read_back = made(false);
+            let longer = f64::from_bits(whole.max().to_bits() + 1);
+            read_back.set_analytic_domain(Extent1d::from_min_max(whole.min(), longer));
+            for (what, line) in [
+                ("made", made(false)),
+                ("read back", read_back),
+                ("inside out", made(true)),
+            ] {
+                for i in 1..200 {
+                    let from = length * (0.1 + 0.0045 * f64::from(i));
+                    for asked in [
+                        Extent1d::from_min_max(from, whole.max()),
+                        Extent1d::from_min_max(whole.min(), from),
+                    ] {
+                        let mut l = line.copy();
+                        l.trim(&asked, TrimMode::Notify).unwrap();
+                        assert_eq!(
+                            l.natural_interval(),
+                            asked,
+                            "{what}, length {length}, step {i}"
+                        );
+                        for t in [asked.min(), asked.max()] {
+                            let off = l.evaluate_point(t).distance(line.evaluate_point(t));
+                            assert!(off <= 1e-15 * length, "{what}, length {length}: {off:e}");
+                        }
                     }
                 }
             }
