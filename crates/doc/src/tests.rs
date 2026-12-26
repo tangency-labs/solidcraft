@@ -11022,6 +11022,8 @@ fn a_copy_of_a_knife_chamfer_saved_before_is_by_the_ball() {
     let kind = FeatureKind::Mirror {
         features: doc.features.iter().map(|f| FeatureId(f.id)).collect(),
         plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "-10 mm".into() },
+        faces: Vec::new(),
+        faces_body: None,
         bodies: Vec::new(),
         combine: false,
         placements: Vec::new(),
