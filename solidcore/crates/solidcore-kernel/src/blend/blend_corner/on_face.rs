@@ -23,6 +23,8 @@
 //! rounding is Higham's `gamma` of the operations each point has been through, as
 //! `blend_setback::containment` bounds its patches.
 //!
+//! The same pieces are held against a surface by [`crate::query::curve_clear`].
+//!
 //! Deviations: no recursion: the pairs are kept on an explicit stack, each piece halved at
 //! most [`DEPTH`] times, at most [`PAIRS`] pairs per curve and piece list.
 
@@ -201,10 +203,10 @@ fn spline_base<'a>(k: &Kernel, curve: &'a Curve) -> Result<Option<Cow<'a, BSplin
 /// A piece on the stack: its homogeneous points, how many more times it may be halved, and
 /// the rounding bound of its Euclidean points (that of the piece it was halved from).
 #[derive(Clone)]
-struct Piece {
+pub(crate) struct Piece {
     points: Vec<Hom>,
-    pub depth: usize,
-    rounding: f64,
+    pub(crate) depth: usize,
+    pub(crate) rounding: f64,
 }
 
 impl Piece {
@@ -214,7 +216,7 @@ impl Piece {
     /// by the weights' own rounding), `ops = 8 + DEPTH degree` (the 8 for the knot insertions
     /// that cut a B-spline into its pieces and the division). `None` where a weight is not
     /// positive or a coordinate not finite.
-    fn new(points: &[Hom]) -> Option<Self> {
+    pub(crate) fn new(points: &[Hom]) -> Option<Self> {
         let degree = points.len().checked_sub(1)?;
         let (mut most, mut w_min) = (0.0f64, f64::INFINITY);
         for h in points {
@@ -237,7 +239,7 @@ impl Piece {
     }
 
     /// Its Euclidean points; `None` where a weight is not positive.
-    fn euclidean(&self) -> Option<Vec<Vec3>> {
+    pub(crate) fn euclidean(&self) -> Option<Vec<Vec3>> {
         let mut out = Vec::new();
         for h in &self.points {
             if h[3].is_nan() || h[3] <= 0.0 {
@@ -249,7 +251,7 @@ impl Piece {
     }
 
     /// Its two halves at the middle of its parameter (de Casteljau), each halvable once less.
-    fn halves(&self) -> (Self, Self) {
+    pub(crate) fn halves(&self) -> (Self, Self) {
         let d = self.points.len().saturating_sub(1);
         let mut work = self.points.clone();
         let mut left = Vec::new();

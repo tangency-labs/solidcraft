@@ -941,6 +941,7 @@ fn extruded(plane: &Plane, pts: &[Vec2], w: &[f64], v_knots: Vec<f64>, sweep: Ve
 
 /// One patch ready to measure points against: its surface prepared once.
 struct Measured {
+    surface: Surface,
     eval: ExactSurface,
     starts: Starts,
     domain: [[f64; 2]; 2],
@@ -950,7 +951,7 @@ struct Measured {
 impl Measured {
     fn new(p: &Patch) -> Result<Measured> {
         let eval = ExactSurface::new(&p.surface).map_err(|e| invalid(format!("the split tool's surface: {e}")))?;
-        Ok(Measured { eval, starts: Starts::default(), domain: p.domain, sign: if p.flip { -1.0 } else { 1.0 } })
+        Ok(Measured { surface: p.surface.clone(), eval, starts: Starts::default(), domain: p.domain, sign: if p.flip { -1.0 } else { 1.0 } })
     }
 
     /// The nearest point of the patch to `p` (its parameters kept in the patch's box, a
@@ -1010,6 +1011,23 @@ impl ToolSide {
     /// How far `p` is from the tool, and its side ([`ToolSide::at`]); `None` where it can't be told.
     pub(crate) fn near(&self, p: Vec3) -> Option<(f64, f64)> {
         self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// Whether every point of `curves` (each over its interval) inside `bounds` is proved to be farther than
+    /// `gap` from the tool ([`solidcore_ops::curve_clear::curves_clear_of_surface`]): `Some(false)` where one
+    /// comes that near or isn't proved not to; `None` where the kernel has no bound for a curve or a patch.
+    pub(crate) fn clear_of(&self, curves: &[(brep::Curve, [f64; 2])], bounds: &Aabb3, gap: f64) -> Result<Option<bool>> {
+        let within = [a3(bounds.min), a3(bounds.max)];
+        let mut bounded = true;
+        for m in &self.0 {
+            match solidcore_ops::curve_clear::curves_clear_of_surface(curves, &m.surface, m.domain, within, gap) {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => return Ok(Some(false)),
+                Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("how near a curve comes to a surface", e)),
+                Ok(None) | Err(_) => bounded = false,
+            }
+        }
+        Ok(bounded.then_some(true))
     }
 }
 

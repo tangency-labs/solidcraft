@@ -119,9 +119,22 @@ pub(crate) fn beside<R: Send>(of: impl Fn(bool) -> Result<R> + Sync) -> [Result<
 pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>, chord: f64) -> Result<Vec<MeetingEdge>> {
     let mut out = Vec::new();
     for met in met(a, a_face, b, b_face)? {
-        out.extend(drawn(&met.cut, &met.edges, chord, met.on_own_edge)?);
+        let more = drawn(&met.cut, &met.edges, chord, met.on_own_edge);
+        out.extend(if_found(more, !out.is_empty())?.unwrap_or_default());
     }
     Ok(out)
+}
+
+/// What the second imprint adds (`more`); `None`, and a warning, where it failed and the first already
+/// `found` edges, which are the answer then. A stop is passed on.
+fn if_found<T>(more: Result<T>, found: bool) -> Result<Option<T>> {
+    match more {
+        Err(e) if found && !stopped(&e) => {
+            log::warn!("intersection curve: parts along the first body's own edges are not looked for: {e}");
+            Ok(None)
+        }
+        more => more.map(Some),
+    }
 }
 
 /// Edges two bodies meet along ([`met`]), as an imprint made them: the imprinted body and the edges'
@@ -137,14 +150,7 @@ pub(crate) struct Met {
 /// `b`'s shows. None is empty.
 pub(crate) fn met(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>) -> Result<Vec<Met>> {
     let first = imprinted_edges(a, a_face, b, b_face)?;
-    let more = match along_own_edges(a, a_face, b, b_face, first.as_ref()) {
-        Ok(more) => more,
-        Err(e) if first.is_none() || stopped(&e) => return Err(e),
-        Err(e) => {
-            log::warn!("intersection curve: parts along the first body's own edges are not looked for: {e}");
-            None
-        }
-    };
+    let more = if_found(along_own_edges(a, a_face, b, b_face, first.as_ref()), first.is_some())?.flatten();
     let first = first.map(|(cut, edges)| Met { cut, edges, on_own_edge: false });
     let more = more.map(|(cut, edges)| Met { cut, edges, on_own_edge: true });
     Ok(first.into_iter().chain(more).filter(|met| !met.edges.is_empty()).collect())
@@ -187,6 +193,11 @@ fn along_own_edges(
 /// interval. Edges whose box is out of reach of its own are not asked: the kernel cuts a pair it
 /// can't prove into many pieces before it gives up, as it does for two parallel lines far apart.
 pub(crate) fn lies_on(cut: &Body, at: usize, body: &Body, edges: &[usize], tol: f64) -> Result<bool> {
+    part_lies_on(cut, at, None, body, edges, tol)
+}
+
+/// [`lies_on`] of the part `over` of the edge, in its curve's parameter; all of it with `None`.
+pub(crate) fn part_lies_on(cut: &Body, at: usize, over: Option<[f64; 2]>, body: &Body, edges: &[usize], tol: f64) -> Result<bool> {
     let e = cut.record().edges.get(at).ok_or_else(|| failed("history", format!("edge {at} is not in the imprinted body")))?;
     let hold = edge_box(e);
     // Twice the tolerance: room for rounding, so no edge the kernel would accept is left out.
@@ -197,7 +208,8 @@ pub(crate) fn lies_on(cut: &Body, at: usize, body: &Body, edges: &[usize], tol: 
     }
     let form = body.ops_body_result("SMLib intersection curve", || failed("edges", "the body has no solidcore form"))?;
     let (ops, order) = &*form;
-    ops.curve_on_edges(order, &near, e.parameters(), e.interval, tol).map_err(|e| crate::body::ops_failure("SMLib intersection curve: edges", e))
+    ops.curve_on_edges(order, &near, e.parameters(), over.unwrap_or(e.interval), tol)
+        .map_err(|e| crate::body::ops_failure("SMLib intersection curve: edges", e))
 }
 
 /// A box holding edge `e`; `None` where none is proved (an intersection curve, solved off its
@@ -225,4 +237,20 @@ pub(crate) fn drawn(body: &Body, indices: &[usize], chord: f64, on_own_edge: boo
         out.push(MeetingEdge { curve: e.parameters().clone(), interval: e.interval, points, on_own_edge });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What only the second imprint shows and can't be drawn is left out where the first gave a curve, as
+    /// before the two were drawn alike; with nothing found it is the refusal.
+    #[test]
+    fn a_failed_second_imprint_leaves_the_first_ones_edges() {
+        let failed = || Err::<usize, _>(KernelError::Failed("not drawn".into()));
+        assert!(matches!(if_found(failed(), true), Ok(None)));
+        assert!(matches!(if_found(failed(), false), Err(KernelError::Failed(_))));
+        assert!(matches!(if_found(Err::<usize, _>(KernelError::Stopped("stopped".into())), true), Err(KernelError::Stopped(_))));
+        assert!(matches!(if_found(Ok(3), true), Ok(Some(3))));
+    }
 }

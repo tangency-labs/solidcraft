@@ -250,6 +250,53 @@ fn a_curve_that_ends_where_the_other_does_is_not_cut_short() {
     meets_along("a shared end", &slanted, &wall([-20.0, 0.0], [-6.0, 24.0]), &[along_y(-20.0, 0.0)]);
 }
 
+/// A wall that flares, through a floor: its sides cross it at y = ±13, atan(25/15) = 59 degrees off the line,
+/// and are where the wall ends. The curve is the one without the option, -13 to 13, over a floor that
+/// ends at ±20 and over one that ends at ±200; no more of it is looked for, so none is told as missing.
+/// Nor where a side is in two pieces, the upper one, atan(10/8) = 51 degrees off, being above the floor.
+#[test]
+fn a_flaring_wall_through_a_floor_ends_the_curve_at_its_sides() {
+    let flare = upright(&[[-10.0, -5.0], [10.0, -5.0], [25.0, 20.0], [-25.0, 20.0]]);
+    let twice = upright(&[[-10.0, -5.0], [10.0, -5.0], [16.0, 5.0], [24.0, 15.0], [-24.0, 15.0], [-16.0, 5.0]]);
+    for half in [20.0, 200.0] {
+        let ground = level([-half, -half], [half, half]);
+        for (what, sheet) in [("one piece", &flare), ("two pieces", &twice)] {
+            meets_along(&format!("{what}, a floor to {half}"), &ground, sheet, &[along_y(-13.0, 13.0)]);
+        }
+    }
+}
+
+/// A floor 40 wide about (-12, 0), turned by 30 degrees, under a wall on x = 0. In the floor's own directions
+/// a point (0, y) of the line is (12 c + y s, -12 s + y c), c and s of 30 degrees: it leaves the floor through the
+/// sides at -20 and 20 of the second, 60 degrees off it, at y = -14/c and 26/c, 40/c = 46.19 apart. Where the
+/// floor is 40 long too, the line ends before that, at y = (20 - 12 c)/s = 19.2 on the side at 20 of the
+/// first, 30 degrees off it, which is continued; the other end stays, though that side heads for the wall.
+#[test]
+fn a_turned_floor_is_continued_only_at_the_side_the_line_runs_along() {
+    let (s, c) = (0.5, 0.75f64.sqrt());
+    let turned =
+        |half: f64| floor(&[[-half, -20.0], [half, -20.0], [half, 20.0], [-half, 20.0]].map(|[u, v]| [-12.0 + u * c - v * s, u * s + v * c]));
+    let across = wall([-60.0, 60.0], [-5.0, 20.0]);
+    let as_is = spans(&meeting_edges(&turned(20.0), None, &across, None, 1e-3).unwrap());
+    assert!(as_is.len() == 1 && (as_is[0][1].y - (20.0 - 12.0 * c) / s).abs() < OFF, "{as_is:?}");
+    for half in [20.0, 40.0] {
+        meets_along(&format!("{half} long either way"), &turned(half), &across, &[along_y(-14.0 / c, 26.0 / c)]);
+    }
+}
+
+/// A wall 20 wide at the floor that spreads above it, from y = ±10 at z = 10 to ±30 at 20: the undersides, 27
+/// degrees off the line, face the floor. Each continued alone gives the line from its end of the floor to the
+/// other side of the stem, -10 to 20 and -20 to 10; those lie on each other in part, and are one, -20 to 20.
+#[test]
+fn two_sides_that_give_parts_of_one_line_give_it_once() {
+    let spread = upright(&[[-10.0, -60.0], [10.0, -60.0], [10.0, 10.0], [30.0, 20.0], [-30.0, 20.0], [-10.0, 10.0]]);
+    meets_along("a stem that spreads", &level([-20.0, -20.0], [20.0, 20.0]), &spread, &[along_y(-20.0, 20.0)]);
+    for edges in past("a stem that spreads", &level([-20.0, -20.0], [20.0, 20.0]), &spread) {
+        let long: f64 = spans(&edges).iter().map(|[p, q]| p.dist(*q)).sum();
+        assert!((long - 40.0).abs() < 1e-4, "{long}: part of it twice");
+    }
+}
+
 /// Two sheets that meet as they are give the curve they give without the option, whether they cross
 /// or one ends on the other.
 #[test]

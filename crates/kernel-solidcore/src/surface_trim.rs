@@ -1288,12 +1288,13 @@ pub(crate) fn runs_along(off: f64, way: f64) -> bool {
 
 /// The sides of `x` that face the surface of `y`: of those that head toward it ([`sides_toward`]), the
 /// ones the line the two would meet along runs beside, within [`FACING_SLOPE`]; where all lean more, those
-/// that lean least. So a side that stands across that line, such as a leaning side of a wall over a
+/// that lean least, if `leaning` asks for them: only while the two don't meet at all, as a leaning side
+/// may be where one of two that do meet ends beside the other. So a side that stands across that line, such as a leaning side of a wall over a
 /// floor, isn't one while the wall has a foot. Sides that share a corner are one: a foot in two halves
 /// comes down whole, where each half alone leaves a gap between them. Each side by its runs of edges
 /// ([`run_from`]), each run by its edges' middles. None where none heads toward `y`, or `x` has no
 /// boundary (a solid, a closed surface).
-pub(crate) fn sides_facing(x: &Body, y: &Body, one: bool) -> Result<Vec<Vec<Vec<Vec3>>>> {
+pub(crate) fn sides_facing(x: &Body, y: &Body, one: bool, leaning: bool) -> Result<Vec<Vec<Vec<Vec3>>>> {
     let toward = Toward::of(x, y, one)?;
     let edges = &toward.rim.edges;
     let mut slopes: Vec<(usize, f64)> = Vec::new();
@@ -1307,7 +1308,7 @@ pub(crate) fn sides_facing(x: &Body, y: &Body, one: bool) -> Result<Vec<Vec<Vec<
         }
     }
     let least = slopes.iter().map(|(_, slope)| *slope).fold(f64::INFINITY, f64::min);
-    let most = FACING_SLOPE.max(SAME_SLOPE * least);
+    let most = if leaning { FACING_SLOPE.max(SAME_SLOPE * least) } else { FACING_SLOPE };
     let mut runs: Vec<Vec<Vec3>> = Vec::new();
     for (k, slope) in slopes {
         if slope <= most && edges.get(k).is_some_and(|(mid, _)| !runs.iter().any(|run| run.contains(mid))) {
