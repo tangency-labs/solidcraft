@@ -10237,6 +10237,103 @@ fn a_vertex_gap_the_stated_tolerance_covers_stays_covered_when_read_finer() {
     }
 }
 
+/// A plate extruded `h` mm whose outline is the origin, the point at angle `alpha` on the circle
+/// of radius `r` about the origin, the arc of length 0.06 mm on toward larger angle, and the
+/// horizontal back to the y axis. The arc is a cylindrical face. With `axis_down` that cylinder's
+/// axis is −z and the edge circles stay about +z: the same surface, the axis turned round.
+fn plate_with_a_narrow_cylinder_strip(axis_down: bool, uncertainty: f64) -> p21::Exchange {
+    let (r, h, alpha, width) = (10.0, 3.0, 0.4, 0.06);
+    let delta = width / r;
+    let beta = alpha + delta;
+    let (sa, ca) = (det::sin(alpha), det::cos(alpha));
+    let (sb, cb) = (det::sin(beta), det::cos(beta));
+    let at = |x: f64, y: f64, z: f64| [x, y, z];
+    let (o, a, b, c) = ([0.0, 0.0], [r * ca, r * sa], [r * cb, r * sb], [0.0, r * sb]);
+    let mut w = W::default();
+    let vz = |w: &mut W, p: [f64; 2], z: f64| w.vertex(at(p[0], p[1], z));
+    let (o0, a0, b0, c0) = (vz(&mut w, o, 0.0), vz(&mut w, a, 0.0), vz(&mut w, b, 0.0), vz(&mut w, c, 0.0));
+    let (o1, a1, b1, c1) = (vz(&mut w, o, h), vz(&mut w, a, h), vz(&mut w, b, h), vz(&mut w, c, h));
+    let up = [0.0, 0.0, 1.0];
+    let edge = |w: &mut W, from: (u64, V), to: (u64, V)| w.line_edge(from, to, true, 1.0);
+    let oa0 = edge(&mut w, (o0, at(o[0], o[1], 0.0)), (a0, at(a[0], a[1], 0.0)));
+    let bc0 = edge(&mut w, (b0, at(b[0], b[1], 0.0)), (c0, at(c[0], c[1], 0.0)));
+    let co0 = edge(&mut w, (c0, at(c[0], c[1], 0.0)), (o0, at(o[0], o[1], 0.0)));
+    let oa1 = edge(&mut w, (o1, at(o[0], o[1], h)), (a1, at(a[0], a[1], h)));
+    let bc1 = edge(&mut w, (b1, at(b[0], b[1], h)), (c1, at(c[0], c[1], h)));
+    let co1 = edge(&mut w, (c1, at(c[0], c[1], h)), (o1, at(o[0], o[1], h)));
+    let (vo, va, vb, vc) = (
+        edge(&mut w, (o0, at(o[0], o[1], 0.0)), (o1, at(o[0], o[1], h))),
+        edge(&mut w, (a0, at(a[0], a[1], 0.0)), (a1, at(a[0], a[1], h))),
+        edge(&mut w, (b0, at(b[0], b[1], 0.0)), (b1, at(b[0], b[1], h))),
+        edge(&mut w, (c0, at(c[0], c[1], 0.0)), (c1, at(c[0], c[1], h))),
+    );
+    // The circles and the cylinder share the direction of A as their reference, so the short arc
+    // starts at parameter 0. With the axis turned round, that frame's +u runs the other way and
+    // the far end of the arc lies across the seam.
+    let reference = [ca, sa, 0.0];
+    let arc = |w: &mut W, z: f64, from: u64, to: u64| {
+        let k = w.circle(at(0.0, 0.0, z), up, reference, r);
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{k},.T.)"))
+    };
+    let (arc0, arc1) = (arc(&mut w, 0.0, a0, b0), arc(&mut w, h, a1, b1));
+    let axis = if axis_down { [0.0, 0.0, -1.0] } else { up };
+    let place = w.axis([0.0; 3], axis, reference);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{place},{})", real(r)));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64, same_sense: bool| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, same_sense)
+    };
+    // Bottom outward −z is the outline reversed; top outward +z follows it.
+    let bottom = w.plane([0.0; 3], neg(up), [1.0, 0.0, 0.0]);
+    let bottom = face(&mut w, &[(co0, false), (bc0, false), (arc0, false), (oa0, false)], bottom, true);
+    let top = w.plane(at(0.0, 0.0, h), up, [1.0, 0.0, 0.0]);
+    let top = face(&mut w, &[(oa1, true), (arc1, true), (bc1, true), (co1, true)], top, true);
+    // Each wall's bottom use follows the outline, so the outward normal is to its right.
+    let radial = w.plane([0.0; 3], [sa, -ca, 0.0], [ca, sa, 0.0]);
+    let radial = face(&mut w, &[(oa0, true), (va, true), (oa1, false), (vo, false)], radial, true);
+    let back = w.plane(at(0.0, c[1], 0.0), [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+    let back = face(&mut w, &[(bc0, true), (vc, true), (bc1, false), (vb, false)], back, true);
+    let left = w.plane([0.0; 3], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    let left = face(&mut w, &[(co0, true), (vo, true), (co1, false), (vc, false)], left, true);
+    let side = face(&mut w, &[(arc0, true), (vb, true), (arc1, false), (va, false)], cylinder, true);
+    let shell = closed_shell(&mut w, &[bottom, top, radial, back, left, side]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('narrow cylinder strip',#{shell})"));
+    w.file_with_uncertainty(&[solid], uncertainty)
+}
+
+/// The plate's volume: the polygon of the chord plus the circular segment outside it, times the
+/// extrusion. The polygon's shoelace is `½ r² (sin Δ + sin β cos β)` and the segment is
+/// `½ r² (Δ − sin Δ)`, so the area is `½ r² (Δ + sin β cos β)`.
+fn narrow_strip_plate_volume(r: f64, h: f64, alpha: f64, width: f64) -> f64 {
+    let beta = alpha + width / r;
+    0.5 * r * r * (width / r + det::sin(beta) * det::cos(beta)) * h
+}
+
+/// A 0.06 mm strip of a radius-10 cylinder, in a file stating 0.07 mm, is kept whether the
+/// cylinder axis agrees with its edge circles or points the other way. The stated tolerance is
+/// wider than the strip, so the read is the one the shortest edge asks for (a quarter of that
+/// edge). Turning the axis round must not invent an edge gap, and must not leave the strip out.
+#[test]
+fn a_narrow_cylinder_strip_keeps_its_face_when_its_axis_opposes_its_circles() {
+    let (r, h, alpha, width, uncertainty) = (10.0, 3.0, 0.4, 0.06, 0.07);
+    let volume = narrow_strip_plate_volume(r, h, alpha, width);
+    // The short edge joins the arc's ends, so it is the chord 2 r sin(Δ/2), Δ = width / r.
+    // r sin(Δ) is that chord times cos(Δ/2), not the edge.
+    let shortest = 2.0 * r * det::sin(0.5 * width / r);
+    let fine = 0.25 * shortest;
+    let note = format!("edges as short as {shortest:.3e} mm: read at {fine:.3e} mm");
+    for axis_down in [false, true] {
+        let s = one_solid(&plate_with_a_narrow_cylinder_strip(axis_down, uncertainty));
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8], "{axis_down}: {:?}", s.notes);
+        assert!(s.brep.faces.iter().any(|f| matches!(f.surface, BSurface::Cylinder { .. })), "{axis_down}");
+        assert!(s.notes.iter().any(|n| n.ends_with(&note)), "{axis_down}: {:?} vs {note}", s.notes);
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let got = body.mass_properties(1e-9).unwrap().volume;
+        assert!((got - volume).abs() < 1e-6, "{axis_down}: {got} vs {volume}");
+    }
+}
+
 /// Two cylinders, one on the other: the lower of radius `r` about the z axis from z = 0 to `h`,
 /// the upper of radius `r2` about (`d`, 0) from `h` to 2`h`, as a file stating `uncertainty`
 /// (`d` > |`r2` - `r`|). At z = `h` their circles cross and leave two strips, each between an

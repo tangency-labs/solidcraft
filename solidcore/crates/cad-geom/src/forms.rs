@@ -160,17 +160,26 @@ pub fn angle(s: f64) -> f64 {
 
 /// The quarters an angle interval needs: the first one and how many. An end within `reach` (an
 /// angle) of a quarter's end is on it: a face whose boundary lies within its tolerance of a
-/// quarter's end needs no part of the quarter past it. `None` for an interval that is not finite,
-/// not increasing or more than one turn.
+/// quarter's end needs no part of the quarter past it. When that puts both ends on the same
+/// line, the one quarter kept is the one the interval lies in. The quarter that starts on the
+/// line contains none of an interval that only runs up to the line (a narrow cylinder strip
+/// whose axis is turned round, so its angles sit just before the seam), and a form of that
+/// quarter misses the strip by its whole width. `None` for an interval that is not finite, not
+/// increasing or more than one turn.
 #[must_use]
 pub fn quarters([a0, a1]: [f64; 2], reach: f64) -> Option<(f64, usize)> {
     if !(a0.is_finite() && a1.is_finite() && a1 > a0 && a1 - a0 <= TAU * (1.0 + 1e-9)) {
         return None;
     }
-    let (a0, a1) = (on_quarter_line(a0, reach), on_quarter_line(a1, reach));
-    let q0 = quarter_of(a0);
-    let q1 = (a1 / FRAC_PI_2 - SLACK).ceil();
-    let n = (q1 - q0).max(1.0) as usize;
+    let (s0, s1) = (on_quarter_line(a0, reach), on_quarter_line(a1, reach));
+    let mut q0 = quarter_of(s0);
+    let q1 = (s1 / FRAC_PI_2 - SLACK).ceil();
+    let mut n = (q1 - q0).max(1.0);
+    if s0 == s1 && 0.5 * (a0 + a1) < s0 {
+        q0 -= 1.0;
+        n = 1.0;
+    }
+    let n = n as usize;
     (n <= 5).then_some((q0, n))
 }
 
@@ -1047,6 +1056,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A strip narrower than the tolerance's reach that ends on a quarter line stays in the
+    /// quarter that holds it. Reach 0.007 rad is a 0.07 mm tolerance on a radius-10 cylinder;
+    /// the strip [-0.006, 0] is the 0.06 mm arc just before the seam. Both ends snap onto the
+    /// line, and the quarter that starts there contains none of the arc. A strip just after the
+    /// line stays in the quarter that starts there, and a start within reach of the line still
+    /// begins on it when the interval runs on past the reach.
+    #[test]
+    fn a_sliver_before_a_quarter_line_keeps_the_quarter_that_holds_it() {
+        let reach = 0.007;
+        assert_eq!(quarters([-0.006, 0.0], reach), Some((-1.0, 1)));
+        assert_eq!(quarters([0.0, 0.006], reach), Some((0.0, 1)));
+        assert_eq!(quarters([-0.01, 0.0], reach), Some((-1.0, 1)));
+        assert_eq!(quarters([-0.001, 1.0], reach), Some((0.0, 1)));
     }
 
     /// A ball of radius 10 stretched 1.25 times along its axis (1, 2, 2) / 3 and centred at
