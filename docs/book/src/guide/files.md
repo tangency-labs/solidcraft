@@ -822,6 +822,25 @@ Files a plugin keeps in the design (`storage@0.1`, see the plugins guide) work d
 As and Package with history keep the assembly's own, Package without history leaves them out and
 says so in its reply, and a linked design's files stay in that design's file.
 
+## Standards
+
+**Document Settings → Standards** in the Browser lists by which standards the design is read, before
+you send it to somebody: the tolerances on the model, the weld symbols and the limits that follow
+them, and for each drawing its tolerances, number style, projection and weld symbols. Under each
+standard it says where it comes from: set in the design or the drawing, or taken from the design's
+units, from the paper size of a drawing's first sheet, or from another line of the list. A component
+with a standard of its own has its own line.
+
+What doesn't match stands at the top. A new inch design reads its model by ASME, but a new drawing
+starts on ISO A3 paper and reads by ISO: with a dimension, a datum or a tolerance on the model, the
+window says so. It also says when a drawing's number style and its tolerances follow different
+standards, and when a drawing's weld symbols differ from the design's welds.
+
+The window only shows the standards. **Open Drawing** goes to a drawing; `annotation.standard`,
+`weld.standard`, `drawing.gdt.standard` and `drawing.set` change them. Scripts and agents read the
+same list with `document.standards`. The names and editions say which rules SolidCraft follows; they
+don't certify that a design meets a standard.
+
 ## Designs in shared or synced folders
 
 A design kept on a network share or in a synced folder (Dropbox, OneDrive, Syncthing, Google

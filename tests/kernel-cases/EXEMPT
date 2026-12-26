@@ -146,6 +146,7 @@ document.metadata                 document metadata and revisions
 document.metadata.remove          document metadata and revisions
 document.metadata.set             document metadata and revisions
 document.revision                 document metadata and revisions
+document.standards                lists the standards in use: no geometry, tested in the engine's standards tests
 drawing.auto_center_mark.exclude  a drawing: tested in crates/engine/tests/unit/drawing_dimension_tests.rs
 drawing.auto_center_mark.include  a drawing: tested in crates/engine/tests/unit/drawing_dimension_tests.rs
 drawing.auto_center_mark.inspect  a drawing: tested in crates/engine/tests/unit/drawing_dimension_tests.rs

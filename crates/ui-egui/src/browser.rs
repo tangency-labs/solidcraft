@@ -3637,6 +3637,15 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
             app.start("document.metadata");
         }
     }
+    let row =
+        Row { depth: depth + 1, icon: "settings", label: tr!("cmd.document_standards"), tip: Some(tr!("ui.standards.tip")), ..Default::default() };
+    if node_row(rows, Spec { key: "standards", ..Default::default() }, row).clicked {
+        if app.standards_window.is_some() {
+            app.standards_window = None;
+        } else {
+            app.start("document.standards");
+        }
+    }
 }
 
 /// The origin point, axes and planes, as `(key, icon, thing lit for it)`.

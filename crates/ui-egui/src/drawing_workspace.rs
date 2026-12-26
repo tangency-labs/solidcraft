@@ -458,10 +458,11 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
 }
 
 /// Whether a command works on a drawing's sheet: the drawing's own commands, and the design
-/// windows its ribbon also opens (Bill of Materials, Flat Pattern, Design Properties). The command
-/// search offers these on a sheet, and their shortcut keys run there.
+/// windows its ribbon also opens (Bill of Materials, Flat Pattern, Design Properties), and
+/// Standards, which lists the drawing's too. The command search offers these on a sheet, and their
+/// shortcut keys run there.
 pub(crate) fn runs_on_sheet(id: &str) -> bool {
-    id.starts_with("drawing.") || matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata")
+    id.starts_with("drawing.") || matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata" | "document.standards")
 }
 
 /// The Drawing tool that does on a sheet what the sketch tool `command` does in a sketch, if

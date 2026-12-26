@@ -200,6 +200,7 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("inspect.minimum_radius", json!({})),
         ("inspect.silhouette", json!({"rows": 32})),
         ("inspect.section.measure", json!({"plane": "XY", "at": 5})),
+        ("document.standards", json!({})),
     ];
     for (id, params) in readings {
         let here = h.app.run(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));

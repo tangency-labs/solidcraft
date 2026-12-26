@@ -534,6 +534,7 @@ pub mod family_support {
 mod socket_reach;
 mod solid_sweep;
 mod split_files;
+mod standards;
 pub mod state;
 mod surface;
 mod surface_analysis;
@@ -1108,6 +1109,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(board_import::COMMANDS.iter());
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
+    v.extend(standards::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
