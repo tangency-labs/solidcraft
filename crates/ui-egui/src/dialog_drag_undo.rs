@@ -123,6 +123,11 @@ impl DragUndo {
         }
     }
 
+    /// A size arrow is held after a pull, or rests after Esc took that back.
+    pub(crate) fn pulled(&self) -> bool {
+        self.pull != Pull::None
+    }
+
     /// Esc took back the pull under the press that still lasts: no arrow moves until it ends.
     pub(crate) fn rests(&self) -> bool {
         self.pull == Pull::TakenBack
