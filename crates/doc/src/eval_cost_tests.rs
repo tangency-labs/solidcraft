@@ -6350,6 +6350,33 @@ fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
     }
 }
 
+/// Only the boxes outside the crossing group can be cut together (#40521).
+#[test]
+fn split_apart_stops_when_crossing_tools_cannot_be_grouped() {
+    let piece = |x: f64| kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 30.0, 4.0, 4.0)).unwrap();
+    let tools: Vec<_> = (0..24).map(|i| piece(f64::from(i))).collect();
+    // Four unions settle all eight crossing tools, even beside two isolated tools.
+    let (split, small) = measure(|| super::split_apart(&tools[..8]));
+    assert!(split.is_none());
+    assert_eq!(small.apart_unions, 4);
+    let mut mixed = tools[..8].to_vec();
+    mixed.extend([piece(100.0), piece(200.0)]);
+    let (split, work) = measure(|| super::split_apart(&mixed));
+    let (apart, meeting) = split.unwrap();
+    assert_eq!(apart, [8, 9]);
+    assert_eq!(meeting, (0..8).collect::<Vec<_>>());
+    assert_eq!(work.apart_unions, 4);
+    // An odd group needs a deferred pair to identify the last crossing tool.
+    mixed.remove(0);
+    let (split, odd) = measure(|| super::split_apart(&mixed));
+    assert_eq!(split.unwrap().0, [7, 8]);
+    assert_eq!(odd.apart_unions, 4);
+    // For 24 tools the boxes alone exceed the budget (276 pairs against a limit of 192).
+    let (split, dense) = measure(|| super::split_apart(&tools));
+    assert!(split.is_none());
+    assert_eq!(dense.apart_unions, 0);
+}
+
 /// A tool of two pieces whose second piece crosses another tool is not apart from it, though
 /// their union also comes out in two pieces: the apart tests count the tools' pieces, both the
 /// pair test and the union of a whole group. Apart from every other tool, a tool of two pieces
@@ -7599,6 +7626,32 @@ fn multi_target_join_keeps_a_target_when_contact_is_undecided() {
     assert_eq!((body.lumps().unwrap().len(), body.face_count(), body.edge_count()), (2, 12, 24));
     assert!((kernel::measure(body).unwrap().volume - 72.0).abs() < 1e-9);
     assert_eq!(state.body("Distant").unwrap().body.face_count(), 6);
+}
+
+/// Contact proved for one target and undecided for another: the tool goes into the proved one,
+/// and the other stays its own body, whichever comes first (#35653).
+#[test]
+fn multi_target_join_merges_no_target_over_an_undecided_contact() {
+    let size = Vec3::new(2.0, 3.0, 6.0);
+    let block_at = |x: f64| {
+        let corner = Vec3::new(x, 0.0, 0.0);
+        kernel::box_solid(corner, corner + size).unwrap()
+    };
+    // As above, the gap from `near` to the tool equals the contact reach to rounding.
+    let (near, proved, tool) = (block_at(0.0), block_at(3.0), block_at(2.0014));
+    assert!(near.meets(&tool).unwrap_err().to_string().contains("is undecided"));
+    assert!(proved.meets(&tool).unwrap());
+
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Near".into(), near, 1));
+    state.bodies.push(ModelBody::new("Proved".into(), proved, 2));
+    let joined = super::join(&mut state, vec![crate::lineage::Traced::unnamed(tool)], &[0, 1]).unwrap();
+    assert_eq!(joined.names, ["Proved"]);
+    assert_eq!(state.bodies.len(), 2);
+    assert_eq!(state.body("Near").unwrap().body.face_count(), 6);
+    // x from 2.0014 to 5: the tool and the block it overlaps.
+    let volume = kernel::measure(&state.body("Proved").unwrap().body).unwrap().volume;
+    assert!((volume - 2.9986 * 18.0).abs() < 1e-9, "{volume}");
 }
 
 /// A tool that touches only a newly joined bridge must meet the remade target. This checks
@@ -13763,6 +13816,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 measured_spacing: true,
                 omit_construction: false,
                 measured_ends: true,
+                steady_halves: true,
             },
             None,
         )
