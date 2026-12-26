@@ -519,6 +519,10 @@ pub fn dim_reach(sk: &Sketch, k: &ConstraintKind) -> [Option<(Vec2, Vec2)>; 2] {
         LinearDiameter { p, l, .. } => (p, l, false),
         LineCircleDistance { l, .. } => return [line_ends(sk, l), None],
         Angle { a, b, .. } => return [line_ends(sk, a), line_ends(sk, b)],
+        LineAngle { l, value } => {
+            let seg = line_ends(sk, l);
+            return if value < 0.0 { [seg, None] } else { [None, seg] };
+        }
         _ => return [None, None],
     };
     let Some((a, b)) = line_ends(sk, l) else { return [None, None] };
@@ -601,17 +605,16 @@ fn nearest_on(s: (Vec2, Vec2), q: Vec2) -> Vec2 {
     s.0 + d * ((q - s.0).dot(d) / l2).clamp(0.0, 1.0)
 }
 
-/// How far the ray from `vertex` along `u` reaches the segment `s`: the distance to the point
-/// of `s` on the ray's line, negative when that point lies behind the vertex. Zero when the
-/// segment does not lie on the ray's line, as when the two lines are parallel and have no
-/// vertex to meet at.
-fn ray_reach(vertex: Vec2, u: Vec2, s: (Vec2, Vec2)) -> f64 {
-    let d = nearest_on(s, vertex) - vertex;
+/// Signed distance along the unit ray `(vertex, u)` to the point of segment `s` nearest to
+/// `vertex + u * r`, or `None` when `s` does not lie on the ray's line (as when two lines are
+/// parallel and have no vertex to meet at) or the projection is not finite.
+fn ray_reach(vertex: Vec2, u: Vec2, r: f64, s: (Vec2, Vec2)) -> Option<f64> {
+    let d = nearest_on(s, vertex + u * r) - vertex;
     let along = d.dot(u);
-    if (d - u * along).len() > 1e-6 * (1.0 + along.abs()) {
-        return 0.0;
+    if !along.is_finite() || (d - u * along).len() > 1e-6 * (1.0 + along.abs()) {
+        return None;
     }
-    along
+    Some(along)
 }
 
 /// How far a line from the centre of an upright text box of half size `half` runs along the
@@ -806,15 +809,25 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             let t = place(default_text_offset(&DimFrame::Angular { vertex, d0, sweep }, px, half));
             let r = t.len().max(arrow);
             out.text = vertex + t;
-            // Extension rays from the vertex out past the arc, reaching the lines they measure
-            // (#15610): two lines that do not meet have their vertex where their extensions
-            // cross, far from them, and the rays are what keeps the dimension attached.
+            // Extension rays from the closest measured geometry line out past the arc (#15610):
+            // each gap sits at the nearest geometry endpoint rather than at the intersection
+            // vertex, and no extension line is drawn when the arc lands directly on the segment.
+            // Without a collinear segment, fall back to a ray starting near the vertex.
             for (a, seg) in [a0, a0 + sweep].into_iter().zip(reach) {
                 let u = Vec2::from_angle(a);
-                let along = seg.map_or(0.0, |s| ray_reach(vertex, u, s));
-                let from = if along < 0.0 { along } else { (r * 0.15).min(gap * 3.0) };
-                let to = if along > r + over { along } else { r + over };
-                out.lines.push(vec![vertex + u * from, vertex + u * to]);
+                if let Some(along) = seg.and_then(|s| ray_reach(vertex, u, r, s)) {
+                    let dist = r - along;
+                    if dist > 1e-9 {
+                        let from = along + gap.min(dist);
+                        out.lines.push(vec![vertex + u * from, vertex + u * (r + over)]);
+                    } else if dist < -1e-9 {
+                        let from = along - gap.min(-dist);
+                        out.lines.push(vec![vertex + u * from, vertex + u * (r - over).max(0.0)]);
+                    }
+                } else {
+                    let from = (r * 0.15).min(gap * 3.0);
+                    out.lines.push(vec![vertex + u * from, vertex + u * (r + over)]);
+                }
             }
             out.extensions = out.lines.len();
             let arc_len = r * sweep;
@@ -1041,32 +1054,78 @@ mod tests {
     #[test]
     fn an_angle_dimension_reaches_the_lines_it_measures() {
         // #15610: two lines joined by an arc do not meet, so the angle's vertex is where their
-        // extensions cross, far from the geometry; its rays have to reach the lines it measures.
+        // extensions cross, far from the geometry; its extension lines start a gap from the
+        // closest geometry ends and run past the arc rather than leaving the gap at the vertex.
         let mut sk = Sketch::new();
         let a = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), None, None, None).unwrap_or(0);
         let b = sk.add_line(Vec2::new(0.0, 10.0), Vec2::new(100.0, 20.0), None, None, None).unwrap_or(0);
         let k = ConstraintKind::Angle { a, b, value: 0.1, flip: false };
         let f = dim_frame(&sk, &k).unwrap_or(DimFrame::Radial { center: Vec2::ZERO, radius: 1.0, diameter: false, arc: None });
-        let DimFrame::Angular { vertex, .. } = f else { panic!("an angle is drawn as an angle: {f:?}") };
+        let DimFrame::Angular { vertex, d0, sweep } = f else { panic!("an angle is drawn as an angle: {f:?}") };
         assert!(vertex.dist(Vec2::new(-100.0, 0.0)) < 1e-6, "the vertex is where the extensions cross: {vertex:?}");
         let reach = dim_reach(&sk, &k);
         assert!(reach[0].is_some() && reach[1].is_some(), "{reach:?}");
-        let ray_ends = |lay: &DimLayout| -> Vec<Vec2> { lay.lines.iter().filter(|l| l.len() == 2).map(|l| l[l.len() - 1]).collect() };
-        let lay = dim_layout_reaching(&f, None, 0.1, Vec2::new(2.0, 1.0), reach);
-        let ends = ray_ends(&lay);
-        assert!(ends.iter().any(|p| p.dist(Vec2::new(0.0, 0.0)) < 1e-6), "the first ray reaches the lower line: {ends:?}");
-        assert!(ends.iter().any(|p| p.dist(Vec2::new(0.0, 10.0)) < 1e-6), "the second ray reaches the upper line: {ends:?}");
-        // Without the lines the rays stop at the arc, short of the lines.
-        let plain = ray_ends(&dim_layout(&f, None, 0.1, Vec2::new(2.0, 1.0)));
-        assert!(plain.iter().all(|p| p.dist(vertex) < 20.0), "{plain:?}");
-        // Two lines that meet keep their rays at the arc: there is nothing to reach.
+        let px = 0.1;
+        let (gap, over) = (3.0 * px, 4.0 * px);
+        let lay = dim_layout_reaching(&f, None, px, Vec2::new(2.0, 1.0), reach);
+        assert_eq!(lay.extensions, 2, "{lay:?}");
+        let u0 = d0;
+        let u1 = Vec2::from_angle(d0.angle() + sweep);
+        let r = 48.0 * px;
+        assert!(
+            close(lay.lines[0][0], Vec2::new(0.0, 0.0) - u0 * gap) && close(lay.lines[0][1], vertex + u0 * (r - over)),
+            "first extension gaps at lower line end and overshoots arc: {:?}",
+            lay.lines[0]
+        );
+        assert!(
+            close(lay.lines[1][0], Vec2::new(0.0, 10.0) - u1 * gap) && close(lay.lines[1][1], vertex + u1 * (r - over)),
+            "second extension gaps at upper line end and overshoots arc: {:?}",
+            lay.lines[1]
+        );
+        // Without the lines the rays fall back to the vertex.
+        let plain = dim_layout(&f, None, px, Vec2::new(2.0, 1.0));
+        assert!(plain.lines.iter().take(plain.extensions).all(|l| l[1].dist(vertex) < 20.0), "{plain:?}");
+
+        // Two lines that meet at the vertex: an arc sitting on both lines needs no extension lines;
+        // an arc placed beyond their far ends starts a gap past those ends, not at the vertex.
         let mut sk = Sketch::new();
         let a = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, None).unwrap_or(0);
         let b = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0), Some(1), None, None).unwrap_or(0);
         let k = ConstraintKind::Angle { a, b, value: std::f64::consts::FRAC_PI_2, flip: false };
         let f = dim_frame(&sk, &k).unwrap_or(DimFrame::Radial { center: Vec2::ZERO, radius: 1.0, diameter: false, arc: None });
-        let ends = ray_ends(&dim_layout_reaching(&f, None, 0.1, Vec2::new(2.0, 1.0), dim_reach(&sk, &k)));
-        assert!(ends.iter().all(|p| p.dist(Vec2::ZERO) < 20.0), "{ends:?}");
+        let reach = dim_reach(&sk, &k);
+        let on_lines = dim_layout_reaching(&f, None, px, Vec2::new(2.0, 1.0), reach);
+        assert_eq!(on_lines.extensions, 0, "no extension lines when arc lands on both segments: {on_lines:?}");
+        let outside = dim_layout_reaching(&f, Some(Vec2::from_angle(std::f64::consts::FRAC_PI_4) * 15.0), px, Vec2::new(2.0, 1.0), reach);
+        assert_eq!(outside.extensions, 2, "{outside:?}");
+        assert!(
+            close(outside.lines[0][0], Vec2::new(10.0 + gap, 0.0)) && close(outside.lines[0][1], Vec2::new(15.0 + over, 0.0)),
+            "{:?}",
+            outside.lines[0]
+        );
+        assert!(
+            close(outside.lines[1][0], Vec2::new(0.0, 10.0 + gap)) && close(outside.lines[1][1], Vec2::new(0.0, 15.0 + over)),
+            "{:?}",
+            outside.lines[1]
+        );
+
+        // A line behind the vertex: the extension line starts a gap past its nearest end and crosses
+        // the vertex to the arc.
+        let behind = DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::X, sweep: std::f64::consts::FRAC_PI_2 };
+        let reach_behind = [Some((Vec2::new(-50.0, 0.0), Vec2::new(-10.0, 0.0))), Some((Vec2::new(0.0, 10.0), Vec2::new(0.0, 50.0)))];
+        let lay_behind = dim_layout_reaching(&behind, Some(Vec2::from_angle(std::f64::consts::FRAC_PI_4) * 20.0), px, Vec2::ZERO, reach_behind);
+        assert_eq!(lay_behind.extensions, 1, "only the ray behind the vertex needs an extension: {lay_behind:?}");
+        assert!(
+            close(lay_behind.lines[0][0], Vec2::new(-10.0 + gap, 0.0)) && close(lay_behind.lines[0][1], Vec2::new(20.0 + over, 0.0)),
+            "{:?}",
+            lay_behind.lines[0]
+        );
+
+        // LineAngle supplies its line segment on the matching ray and None on the horizontal reference.
+        let pos = dim_reach(&sk, &ConstraintKind::LineAngle { l: b, value: std::f64::consts::FRAC_PI_2 });
+        assert!(pos[0].is_none() && pos[1].is_some(), "{pos:?}");
+        let neg = dim_reach(&sk, &ConstraintKind::LineAngle { l: b, value: -std::f64::consts::FRAC_PI_2 });
+        assert!(neg[0].is_some() && neg[1].is_none(), "{neg:?}");
     }
 
     #[test]
