@@ -170,6 +170,7 @@ pub mod sheet_library;
 mod sheet_plain_threads;
 mod sheet_surface;
 mod sheet_surface_bead;
+mod sheet_surface_clear;
 mod sheet_surface_convert;
 mod sheet_surface_cuts;
 mod sheet_surface_features;

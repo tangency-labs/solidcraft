@@ -5497,6 +5497,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
         // And where that cut's inner corner is rounded by about the bend's size.
         "sheet-bend-end-beside-a-rounded-cut-38093".hash(&mut h);
+        // And edge flanges that ran through a wall past the panel beside them (#41347).
+        "sheet-flange-clears-walls-41347".hash(&mut h);
     }
     let tears = |shape: &str| crate::sheet::BendReliefShape::parse(shape) == Some(crate::sheet::BendReliefShape::Tear);
     let slit = match &f.kind {

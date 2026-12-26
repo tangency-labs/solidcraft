@@ -3117,6 +3117,10 @@ pub(super) fn sheet_eval(
                 }
                 sk.parts = prev;
             }
+            // Last, on the flanges as they stand: what they reach past the panels beside them.
+            for note in sk.clear_of_walls(&made)? {
+                append_warning(warning, note);
+            }
             front.warn_hem_overruns(warning);
             front.build(st)?;
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
