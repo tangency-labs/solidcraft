@@ -1510,11 +1510,142 @@ fn with_mate() -> Harness {
     h
 }
 
+/// A name may have one or more copy numbers. The rule (including Center) takes priority over
+/// the type of joint it is stored as. A similar name, or a name from another type, stays as typed.
+#[test]
+fn browser_names_follow_the_actual_joint_and_rule() {
+    use crate::dialogs_assembly::{TYPES, browser_joint_name, joint_look, kind_label};
+    use solidcraft_engine::doc::joints::{Constraint, JointKind};
+    crate::i18n::install();
+    let _ja = solidcraft_ui_text::scope("ja");
+    let doc = solidcraft_engine::doc::Document::default();
+    for ty in TYPES {
+        let kind = JointKind::parse(ty).unwrap();
+        let name = solidcraft_engine::cmd::automatic_joint_name(&doc, kind);
+        let label = solidcraft_ui_text::locale().label(kind_label(kind));
+        assert_ne!(label, kind_label(kind));
+        assert_eq!(browser_joint_name(&name, kind, None), Some(format!("{label}ジョイント1")));
+        assert_eq!(joint_look(kind, None).1, format!("{label}ジョイント"));
+    }
+    for (rule, name) in [
+        (Constraint::Mate, "Mate"),
+        (Constraint::Flush, "Flush"),
+        (Constraint::Distance, "Distance"),
+        (Constraint::Concentric, "Concentric"),
+        (Constraint::Insert, "Insert"),
+        (Constraint::Parallel, "Parallel"),
+        (Constraint::Perpendicular, "Perpendicular"),
+        (Constraint::Angle, "Angle"),
+        (Constraint::Tangent, "Tangent"),
+        (Constraint::PointOnAxis, "Point on axis"),
+        (Constraint::Center, "Center"),
+    ] {
+        let shown = browser_joint_name(&format!("{name}12 (2)(3)"), JointKind::Planar, Some(rule));
+        assert_eq!(shown, Some(format!("{}12 (2)(3)", crate::dialogs_constrain::label(rule))));
+    }
+    for name in ["Mate", "Mate0", "Mate01", "Mate１", "Mate 2", "Mate1(2)", "Mate1 (0)", "Mate1 (2) extra", "My Mate1", "Flush1"] {
+        assert_eq!(browser_joint_name(name, JointKind::Planar, Some(Constraint::Mate)), None, "{name}");
+    }
+    assert_eq!(browser_joint_name("Hinge", JointKind::Revolute, None), None);
+    assert_eq!(browser_joint_name("Rigid Joint1", JointKind::Revolute, None), None);
+    let _en = solidcraft_ui_text::scope("en");
+    assert_eq!(browser_joint_name("Mate1", JointKind::Planar, Some(Constraint::Mate)), None);
+}
+
+/// Changing the language changes what is painted, without renaming the joint or its automation handle.
+#[test]
+fn japanese_browser_shows_the_rule_and_joint_names_without_renaming_them() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30), ("C", 60)], |id, p| h.app.run(id, p).unwrap());
+    h.app
+        .run(
+            "joint.create",
+            json!({"type": "revolute", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
+        )
+        .unwrap();
+    h.app
+        .run(
+            "assembly.constraint.create",
+            json!({"type": "mate", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "C:1", "face": [70, 10, 0]}}),
+        )
+        .unwrap();
+    let mate = id(&h, "Mate1");
+    let hinge = id(&h, "Revolute Joint1");
+    let painted = |h: &Harness, label: &str| {
+        let mut found = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                found |= matches!(shape, egui::Shape::Text(t) if t.galley.text() == label);
+            });
+        }
+        found
+    };
+    h.app.preferences.language = "ja".into();
+    let evidence = std::env::var_os("SOLIDCRAFT_BROWSER_JOINT_NAMES_EVIDENCE");
+    if evidence.is_some() {
+        // The offscreen harness normally installs bundled fonts only. Include the desktop CJK fallback.
+        crate::fonts::setup_fonts_for(&h.ctx, "ja", "");
+    }
+    h.app.preferences.browser_width = 350.0;
+    for (width, height) in [(1280, 720), (900, 600)] {
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.frames(3);
+        h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        h.step(&json!({"move":{"handle":"row:Mate1"}})).unwrap();
+        h.frames(6);
+        if let Some(dir) = &evidence {
+            h.picture().save(std::path::Path::new(dir).join(format!("browser-{width}.png"))).unwrap();
+        }
+        assert!(painted(&h, "合致1"), "missing the Mate label at {width}");
+        assert!(painted(&h, "回転ジョイント1"), "missing the Revolute label at {width}");
+        assert!(crate::scenario::handle_at("row:Mate1").is_some());
+    }
+    assert_eq!(id(&h, "Mate1"), mate);
+    assert_eq!(id(&h, "Revolute Joint1"), hinge);
+    h.app.preferences.language = "en".into();
+    h.frames(3);
+    assert!(painted(&h, "Mate1") && painted(&h, "Revolute Joint1"));
+}
+
+/// The Browser highlights the matching text in the name it paints. A number matches both
+/// spellings, so it can stay highlighted in Japanese. Wildcards have no highlighted span.
+#[test]
+fn a_joint_search_shows_the_stored_match_only_when_the_translation_lacks_it() {
+    use egui::epaint::text::ByteRangeExt;
+
+    let mut h = with_mate();
+    let mate = id(&h, "Mate1");
+    h.app.preferences.language = "ja".into();
+    for (query, label, expected) in
+        [("mAtE", "Mate1", Some("Mate")), ("1", "合致1", Some("1")), ("ing", "Hinge", Some("ing")), ("Mate*", "合致1", None), ("", "合致1", None)]
+    {
+        h.app.tree.search.show();
+        h.app.tree.search.text = query.to_owned();
+        h.frames(3);
+        let mut painted = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(t) = shape
+                    && t.galley.text() == label
+                {
+                    let strong = t.galley.job.sections.iter().find(|s| s.format.font_id == crate::ui_kit::type_face::semibold(s.format.font_id.size));
+                    painted |= strong.map(|s| s.byte_range.slice(label)) == expected;
+                }
+            });
+        }
+        assert!(painted, "{query:?} should show {label} with {expected:?} emphasized");
+        assert_eq!(id(&h, "Mate1"), mate);
+    }
+}
+
 /// Every rule has its own icon (two of them aliases of the sketch constraints' masters) and its own
 /// tooltip; a plain joint keeps the joint icon and names its kind.
 #[test]
 fn a_constraint_row_shows_its_rule() {
     use solidcraft_engine::doc::joints::{Constraint, JointKind};
+    crate::i18n::install();
     let (icon, tip) = crate::dialogs_assembly::joint_look(JointKind::Planar, Some(Constraint::Mate));
     assert_eq!(icon, "constraint_mate");
     assert_eq!(tip, tr!("constrain.row_tip", rule = crate::dialogs_constrain::label(Constraint::Mate)));

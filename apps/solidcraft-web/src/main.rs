@@ -140,21 +140,20 @@ fn linked_open_error(reply: &serde_json::Value, path: &str) -> Option<String> {
     Some(format!("Could not open design link: {message}"))
 }
 
-/// Choose the display name and loader extension from the URL path, never its query.
+/// Choose the display name and loader extension from the URL path, never its query. The extension
+/// is the one Open goes by, so `part.step.gz` keeps both its endings.
 #[cfg(any(target_arch = "wasm32", test))]
 fn linked_file(url: &url::Url) -> (String, String) {
     let filename = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
     let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
-    let (stem, extension) = match decoded.rsplit_once('.') {
-        Some((stem, ext))
-            if !stem.is_empty()
-                && (solidcraft_engine::io::is_design_ext(ext)
-                    || solidcraft_engine::io::formats::open_extensions(true).iter().any(|known| ext.eq_ignore_ascii_case(known))) =>
-        {
-            (stem, ext.to_ascii_lowercase())
-        }
-        _ => (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()),
-    };
+    let known = solidcraft_engine::io::cad_extension(&decoded)
+        .filter(|ext| solidcraft_engine::io::is_design_ext(ext) || solidcraft_engine::io::formats::open_extensions(true).contains(&ext.as_str()));
+    // A name that goes on after its extension (`part.prt.3`) is not split.
+    let split = known.and_then(|ext| {
+        let (stem, ending) = decoded.split_at_checked(decoded.len().checked_sub(ext.len() + 1)?)?;
+        (!stem.is_empty() && ending.strip_prefix('.')?.eq_ignore_ascii_case(&ext)).then_some((stem, ext))
+    });
+    let (stem, extension) = split.unwrap_or_else(|| (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()));
     (stem.chars().take(255).collect(), extension)
 }
 
@@ -597,8 +596,9 @@ mod web {
     const CHINESE_SC_FONT_PATH: &str = "./fonts/CraftUI-SC.otf";
     const CHINESE_TC_FONT_PATH: &str = "./fonts/CraftUI-TC.otf";
     const KOREAN_FONT_PATH: &str = "./fonts/CraftUI-KR.otf";
+    const PERSIAN_FONT_PATH: &str = "./fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf";
 
-    type FontLoadResult = Rc<std::cell::RefCell<Option<Result<(String, Vec<u8>), String>>>>;
+    type FontLoadResult = Rc<std::cell::RefCell<Vec<(&'static str, Result<(String, Vec<u8>), String>)>>>;
     /// The fetches of drawing fonts that have finished, for the next frame to hand on.
     type DrawingFontsDone = Rc<std::cell::RefCell<Vec<(solidcraft_engine::sketch::fallback::WebFont, Result<Vec<u8>, String>)>>>;
 
@@ -640,7 +640,7 @@ mod web {
         recents_synced: bool,
         /// The recent designs last checked for one file on the computer listed twice.
         recents_checked: Vec<String>,
-        /// On-demand script fonts: fetched only when a CJK language is selected.
+        /// On-demand interface fonts, including the Arabic-script face for Persian.
         font: solidcraft_ui_egui::ui_kit::type_face::CjkFontLoader,
         font_result: FontLoadResult,
         /// The fetched Japanese font's bytes: kept so a language change can re-order the fallbacks.
@@ -651,8 +651,8 @@ mod web {
         chinese_kind: Option<&'static str>,
         /// The fetched Korean font's bytes: kept so a language change can re-order the fallbacks.
         korean_bytes: Option<Vec<u8>>,
-        /// Kind requested by the in-flight fetch (`"ja"`, `"zh"`, `"zh-TW"` or `"ko"`).
-        font_fetch_kind: Option<&'static str>,
+        /// The existing Arabic-script face, fetched when Persian is selected.
+        persian_bytes: Option<Vec<u8>>,
         /// The language the fonts were last set up for (a CJK UI leads with the CJK face).
         font_language: String,
         /// The fonts a drawing's text asked for, other than Japanese, each fetched once a session.
@@ -1544,60 +1544,69 @@ mod web {
                 Some("zh-TW") => self.chinese_bytes.is_some() && self.chinese_kind == Some("zh-TW"),
                 Some("ja") => self.cjk_bytes.is_some(),
                 Some("ko") => self.korean_bytes.is_some(),
+                Some("fa") => self.persian_bytes.is_some(),
                 _ => true,
             }
         }
 
-        /// Fetch and install a script font when a CJK language is selected. If that fails, this
+        /// Fetch and install a script font when a language needs one. If that fails, this
         /// session falls back to English (no tofu); the saved language preference is kept.
         fn tick_font(&mut self, ctx: &egui::Context) {
-            let done = self.font_result.borrow_mut().take();
-            if let Some(res) = done {
-                let kind = self.font_fetch_kind.take();
+            let done = std::mem::take(&mut *self.font_result.borrow_mut());
+            for (kind, res) in done {
                 let installed = match res {
                     Ok((path, bytes)) => {
-                        match kind {
-                            Some("zh") => {
+                        let installed = match kind {
+                            "zh" | "zh-TW" => {
                                 self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh");
+                                self.chinese_kind = Some(kind);
+                                true
                             }
-                            Some("zh-TW") => {
-                                self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh-TW");
-                            }
-                            Some("ko") => {
+                            "ko" => {
                                 self.korean_bytes = Some(bytes);
+                                true
                             }
-                            _ => {
+                            "fa" => {
+                                let language = solidcraft_ui_text::effective_language(&self.app.preferences.language);
+                                if solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes.clone(), language) {
+                                    self.persian_bytes = Some(bytes);
+                                    true
+                                } else {
+                                    log::warn!("Persian interface font does not cover Persian letters: {path}");
+                                    false
+                                }
+                            }
+                            "ja" => {
                                 solidcraft_engine::sketch::fallback::provide_web_font(
                                     solidcraft_engine::sketch::fallback::WebFont::Japanese,
                                     bytes.clone(),
                                 );
                                 self.cjk_bytes = Some(bytes);
+                                true
                             }
+                            _ => {
+                                log::warn!("unrecognized script font kind: {kind}");
+                                false
+                            }
+                        };
+                        if installed {
+                            log::info!("loaded web script font from {path}");
                         }
-                        log::info!("loaded web script font from {path}");
-                        true
+                        installed
                     }
                     Err(err) => {
-                        let path = match kind {
-                            Some("zh") => CHINESE_SC_FONT_PATH,
-                            Some("zh-TW") => CHINESE_TC_FONT_PATH,
-                            Some("ko") => KOREAN_FONT_PATH,
-                            _ => JAPANESE_FONT_PATH,
-                        };
-                        log::warn!("failed to fetch script font from {path}: {err}");
-                        if !matches!(kind, Some("zh" | "zh-TW")) {
+                        log::warn!("failed to fetch script font {kind}: {err}");
+                        if kind == "ja" {
                             solidcraft_engine::sketch::fallback::web_font_failed(solidcraft_engine::sketch::fallback::WebFont::Japanese);
                         }
                         false
                     }
                 };
                 let effective = solidcraft_ui_text::effective_language(&self.app.preferences.language);
-                if !installed && solidcraft_ui_egui::ui_kit::type_face::needs_cjk_font(effective) {
+                if !installed && effective == kind {
                     log::warn!("script font unavailable; showing English for this session");
                 }
-                self.font.finished(installed, &mut self.app.preferences.language);
+                self.font.finished_for(kind, installed, &mut self.app.preferences.language);
                 self.apply_fonts(ctx);
                 ctx.request_repaint();
             }
@@ -1629,6 +1638,9 @@ mod web {
                     effective,
                 );
             }
+            if let Some(bytes) = self.persian_bytes.clone() {
+                solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes, effective);
+            }
             self.font_language = effective.to_owned();
         }
 
@@ -1647,15 +1659,15 @@ mod web {
                 "zh" => CHINESE_SC_FONT_PATH,
                 "zh-TW" => CHINESE_TC_FONT_PATH,
                 "ko" => KOREAN_FONT_PATH,
+                "fa" => PERSIAN_FONT_PATH,
                 _ => JAPANESE_FONT_PATH,
             };
-            self.font_fetch_kind = Some(kind);
             let slot = self.font_result.clone();
             let ctx = ctx.clone();
             let path = path.to_owned();
             wasm_bindgen_futures::spawn_local(async move {
                 let res = fetch_font_bytes(&path).await.map(|bytes| (path, bytes));
-                *slot.borrow_mut() = Some(res);
+                slot.borrow_mut().push((kind, res));
                 ctx.request_repaint();
             });
         }
@@ -2050,12 +2062,12 @@ mod web {
                             recents_synced: false,
                             recents_checked: Vec::new(),
                             font: Default::default(),
-                            font_result: Rc::new(std::cell::RefCell::new(None)),
+                            font_result: Default::default(),
                             cjk_bytes: None,
                             chinese_bytes: None,
                             chinese_kind: None,
                             korean_bytes: None,
-                            font_fetch_kind: None,
+                            persian_bytes: None,
                             font_language,
                             drawing_fonts_asked: Default::default(),
                             drawing_fonts_done: Default::default(),
@@ -2112,6 +2124,10 @@ fn main() {
     if compute_worker::start() {
         return;
     }
+    // The page shows an import once its parts are read, as the desktop does, and the window runs
+    // SMLib's check of them and their heal between frames (the desktop runs them on a thread).
+    // Not in a worker: it has no frames to run them in.
+    solidcraft_engine::kernel::ImportChecks::defer_on_this_thread(true);
     web::start();
 }
 
@@ -2133,6 +2149,12 @@ mod tests {
             ("https://x/part.igs#frag", "part", "igs"),
             ("https://x/part", "part", "sc"),
             ("https://x/part.unknown?name=part.step", "part.unknown", "sc"),
+            ("https://x/part.stpZ", "part", "stpz"),
+            ("https://x/part.step.gz", "part", "step.gz"),
+            ("https://x/y/Part.v2.STP.GZ?raw=1", "Part.v2", "stp.gz"),
+            ("https://x/archiv.gz", "archiv.gz", "sc"),
+            ("https://x/.step.gz", ".step.gz", "sc"),
+            ("https://x/part.prt.3", "part.prt.3", "sc"),
         ] {
             assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
         }

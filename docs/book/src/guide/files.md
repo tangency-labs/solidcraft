@@ -16,6 +16,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
 | STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
+| Packed STEP (`.stpZ`, `.step.gz`) | as STEP: the one STEP file inside, packed with ZIP or GZip | |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
 | FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
@@ -64,10 +65,32 @@ rigid, revolute, slider, cylindrical, planar and ball joints (revolute and slide
 the others are written without them, with a warning), each grounded placement fixed to the world, each
 placement of a component as a rigid body, each component's mass, centre of mass and principal inertia from
 its bodies' materials, and a physics scene. Gears between two revolute joints and a rack and pinion become
-PhysX gear and rack-and-pinion joints that couple the two joints. PhysX's gears turn opposite ways and its
-rack moves with the pinion's turn, so gears that turn the same way (an internal gear, or reversed
-gears), a rack that moves against the pinion's turn, other joint kinds, suppressed joints, screws, cams
-and other motion links are left out with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
+PhysX gear and rack-and-pinion joints beside the articulation, which Newton does not read. With
+`couplings: mimic`, each motion link between revolute or slider joints (gears, a rack and pinion, a screw)
+becomes instead a mimic constraint on the joint it drives, inside the articulation, which Newton and Isaac
+Sim both read: the driven joint's value is the ratio times its driver's, with the ratio's sign. Between two
+joints of one kind it is written both as PhysX's mimic and as Newton's (`NewtonMimicAPI`), with MuJoCo's
+equality parameters (`MjcEqualityJointAPI`'s `solref` 0.005 s, critically damped, and a nearly hard
+`solimp`), so a coupling carrying load holds in Newton's MuJoCo solver. A chain of
+links is coupled to its farthest written driver. A driven joint without limits gets its driver's range
+through the link, which PhysX needs before it applies a mimic; `follower_margin` (degrees, or mm for a
+slider) widens it so the driver's own limit stops the pair first. A link whose driver has no limits, or
+whose joints are not in one articulation (PhysX applies a mimic only within one), stays a PhysX coupling
+joint, with a warning. Cams, suppressed joints and links of other joint kinds are left out with a warning.
+For a robot a simulator loads as it is: `floating_base: true` leaves the grounded placements free instead
+of fixed to the world (the articulation stays rooted there); `physics_scene: false` leaves the scene out,
+for an asset loaded into a simulator's own scene; `name` names the root prim; and
+`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). The joints
+keep their names. Each revolute or slider joint's saved dynamics (`joint.dynamics`) go with it: a
+position drive as a `UsdPhysics` drive limited by the effort, the armature and speed limit as
+PhysX joint attributes, and the friction as PhysX's per-axis friction effort; Newton, which reads its own
+attributes, gets the armature, passive damping, friction and speed limit as `NewtonJointAPI`'s;
+`self_collision: false` (or `true`) turns an articulation's
+self-collision off (or on). Each body collides as `body.collision` says: `auto` and `mesh` as its
+mesh's convex hull, `box` and `sphere` as its bounding box or sphere (`cylinder` as the hull, with a
+warning) and `none` not at all. An open surface has no collision unless `box`, `sphere` or `cylinder` is
+chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
+drive and dynamics, with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
@@ -78,7 +101,6 @@ written; a `.usda` or `.usdc` file, or an export of chosen bodies, leaves the pi
 With `render_setup`, a body the setup gives optics is written as glass, in every encoding: the setup's
 index of refraction, and full transmission on the MaterialX OpenPBR shader with the colour 1 mm of the
 absorption leaves (a reader of the preview surface alone shows it opaque, and a warning says so).
-Collision shapes are not written yet.
 
 **File → Export Rhino…** (`file.export` with a `.3dm` path) writes a Rhino 8 file through cadmpeg, from
 the design directly. cadmpeg's Rhino writer does not write assemblies yet, so every body is written where
@@ -152,6 +174,17 @@ as before. Preferences › General › Import with cadmpeg (off
 by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into B-rep instead of
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.
+
+A **packed STEP file** (`.stpZ`, `.stepZ`, `.step.gz` or `.stp.gz`) opens and inserts like the
+STEP file inside it, with the same bodies, names, colours and PMI. SolidCraft tells ZIP, GZip and
+plain STEP text apart by the file's first bytes, so a file with the wrong one of these endings, or a
+packed file named `.step`, opens too. A ZIP archive must hold exactly one STEP file. One with
+several is refused with their names: unpack it and open the one you need. An archive with a password,
+or with a path that leads out of its folder, is refused as well. The file is unpacked in memory and
+never changed, and nothing keeps a link to it. As with any STEP file, opening it makes a new,
+unsaved design, and inserting it adds its bodies to the current design. With **Save as separate
+files**, the parts are written as `.sc` designs, and the top one of these is opened or inserted.
+STEP packages (`.stpA`) and STEP XML (`.stpx`, `.stpxZ`) are not read.
 
 A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
 made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
@@ -615,7 +648,8 @@ SolidCraft opens STEP, IGES and the other CAD files it imports up to **512 MB**,
 up to **256 MB**. Mesh files (3MF, STL, OBJ, PLY) and point cloud files (PLY, PCD, E57, XYZ, PTS,
 ASC) follow the limit for import files: a point cloud file is read up to 1 GB, and more when that
 limit is raised.
-A larger file is refused before it is read, and the message says how to raise the limit. In the
+A larger file is refused before it is read, and the message says how to raise the limit. For a
+packed STEP file (`.stpZ`, `.step.gz`) the limit counts what it unpacks to. In the
 desktop app you can raise both:
 
 - **Preferences › General › File size limits** sets each limit in MB, from its default up to

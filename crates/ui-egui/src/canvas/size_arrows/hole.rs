@@ -361,6 +361,7 @@ impl Grip {
             0.0,
             (low, high),
             SIDES,
+            crate::dialogs_move::Increments::Automatic,
             &mut turned,
             ink,
         );
