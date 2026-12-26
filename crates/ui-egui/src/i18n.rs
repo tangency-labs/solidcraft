@@ -236,6 +236,15 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+/// Only the hint after the body's name is translated. The name itself may be
+/// identical to the English hint, and the kernel's explanation follows it.
+fn tessellation_hint(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.body_tessellation_failed";
+    let english = Locale::new(&ENGLISH).text(id);
+    let (body, reason) = text.split_once(&format!(" — {english}"))?;
+    Some(format!("{} — {}{reason}", locale.given_name(body), locale.text(id)))
+}
+
 /// An airfoil error ends in the hint. The filename may itself contain the same words.
 fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     let id = "diagnostic.airfoil_binary_file";
@@ -577,6 +586,9 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = tessellation_hint(self, text) {
+            return message;
+        }
         if let Some(message) = airfoil_binary_hint(self, text) {
             return message;
         }
@@ -767,6 +779,9 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
+    if let Some(message) = tessellation_hint(locale, text) {
+        return message;
+    }
     if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
         return message;
     }
@@ -1035,6 +1050,42 @@ mod tests {
             let translated = format!("invalid input: {german}{after}");
             assert_eq!(super::tr_engine_error(&message), translated);
             assert_eq!(Locale::for_language("de").diagnostic(&format!("Fillet1: {message}")), format!("Fillet1: {translated}"));
+        }
+    }
+
+    #[test]
+    fn body_tessellation_failure_translates_the_hint_and_keeps_the_name_and_reason() {
+        use solidcraft_engine::{doc::ModelBody, kernel, kernel::api::record::Vec3, view};
+
+        install();
+        let _scope = scope("de");
+        let id = "diagnostic.body_tessellation_failed";
+        let english = Locale::for_language("en").text(id);
+        let body = ModelBody::new("Bob's plate".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1);
+        let error = kernel::KernelError::Invalid("can't mesh\nthis face".into());
+        let message = view::tessellation_error(&body, &error);
+        let expected = |hint: &str| format!("Bob's plate — {hint} {}", error.to_string().replace('\n', " "));
+        assert_eq!(message, expected(english));
+        for language in ["de", "ja", "zh", "ko", "vi", "ar", "he"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.text(id);
+            assert_ne!(english, translated, "{language}");
+            assert_eq!(locale.diagnostic(&message), expected(translated));
+        }
+        assert_eq!(super::tr_engine_error(&message), expected(Locale::for_language("de").text(id)));
+    }
+
+    #[test]
+    fn body_tessellation_shows_the_name_in_display_order_even_when_it_matches_the_hint() {
+        install();
+        let id = "diagnostic.body_tessellation_failed";
+        let english = Locale::for_language("en").text(id);
+        for (language, name, displayed) in [("he", "לוח עליון קטן", "קטן עליון לוח"), ("de", english, english)] {
+            let _scope = scope(language);
+            let message = format!("{name} — {english} missing boss boundary");
+            let expected = format!("{displayed} — {} missing boss boundary", Locale::for_language(language).text(id));
+            assert_eq!(super::tr_diagnostic(&message), expected);
+            assert_eq!(super::tr_engine_error(&message), expected);
         }
     }
 

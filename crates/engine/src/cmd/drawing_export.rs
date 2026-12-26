@@ -21,7 +21,7 @@ use solidcraft_io::paper::{DPI, Lines, MAX_PICTURE_DPI, PaperColour, PdfMetadata
 
 use super::CommandSpec;
 use crate::drawing_pictures::SheetPictures;
-use crate::drawing_scene::{FillStatus, SheetScene, SketchStatus, Status, sheet_id};
+use crate::drawing_scene::{FillStatus, SheetScene, SketchStatus, Status, ViewOmission, sheet_id};
 use crate::params::bad;
 use crate::schema::drawing_check::Finding;
 use crate::schema::drawing_export::{ExportColour, ExportFormat, ExportParams, ExportReport, ExportResult, PrintParams};
@@ -82,8 +82,8 @@ fn drawn_sheet(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> {
     let failed: Vec<String> = built
         .views
         .iter()
-        .filter_map(|v| match &v.status {
-            Status::Failed(why) => Some(format!("{} ({why})", ids::encode(v.view))),
+        .filter_map(|v| match (&v.status, &v.left_out) {
+            (Status::Failed(why), _) | (_, Some(ViewOmission::Tessellation(why))) => Some(format!("{} ({why})", ids::encode(v.view))),
             _ => None,
         })
         .collect();

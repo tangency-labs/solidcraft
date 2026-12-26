@@ -329,6 +329,24 @@ fn snapshot_under(dir: &Scratch, script: &Path, out: &str, policy: &str) -> Outp
         .unwrap()
 }
 
+#[test]
+fn cpu_snapshot_allows_empty_and_hidden_scenes() {
+    let dir = Scratch::new();
+    let script = dir.0.join("scene.json");
+    let take = |commands: Value| {
+        std::fs::write(&script, json!({"commands":commands}).to_string()).unwrap();
+        let output = snapshot_under(&dir, &script, "scene.png", "cpu");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::read(dir.0.join("scene.png")).unwrap()
+    };
+    let empty = take(json!([]));
+    let part = json!({"command":"solid.box","params":{"body_name":"Plate","length":10,"width":10,"height":10}});
+    let visible = take(json!([part]));
+    let hidden = take(json!([part, {"command":"browser.visibility","params":{"items":["Plate"],"visible":false}}]));
+    assert_ne!(visible, empty);
+    assert_eq!(hidden, empty);
+}
+
 /// The last tier: `SOLIDCRAFT_GPU=cpu` draws with the CPU rasterizer whatever adapters there are,
 /// says so (`renderer: cpu` and a warning that overlays are not drawn), and the picture is the
 /// rasterizer's own.

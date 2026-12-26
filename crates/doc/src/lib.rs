@@ -273,6 +273,7 @@ pub use eval::KeptResults;
 pub use eval::KeptSeparate;
 pub use eval::MAX_PATTERN_INSTANCES;
 pub use eval::MissingBody;
+pub use eval::MissingReference;
 pub use eval::Model;
 pub use eval::ModelBody;
 pub use eval::ModelState;

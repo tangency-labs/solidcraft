@@ -5991,7 +5991,6 @@ mod tests {
 
     #[test]
     fn round_origin_ends_ignore_reference_tessellation() {
-        use std::sync::Arc;
         let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 8.0)).unwrap();
         let tool = solidcraft_kernel::cylinder(Vec3::new(20.0, 20.0, -1.0), Vec3::Z, 3.0, 10.0).unwrap();
         let shape = solidcraft_kernel::boolean(&plate, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
@@ -6002,7 +6001,7 @@ mod tests {
         for chord in [0.5, 0.01, 0.001] {
             let b = crate::ModelBody::new("Plate".into(), shape.clone(), 1);
             let mesh = shape.mesh(&solidcraft_kernel::MeshTolerance { chord, angle: Some(0.4) }).unwrap();
-            b.mesh_cell().upgrade().unwrap().set(Arc::new(mesh)).unwrap();
+            let b = b.with_reference_mesh_for_test(mesh);
             for (z, expected, axis) in [(4.0, Vec3::new(20.0, 20.0, 0.0), -Vec3::Z), (7.0, Vec3::new(20.0, 20.0, 8.0), Vec3::Z)] {
                 let pick = Vec3::new(23.0, 20.0, z);
                 let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false };

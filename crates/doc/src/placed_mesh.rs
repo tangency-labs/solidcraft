@@ -11,6 +11,73 @@ use solidcraft_kernel::{self as kernel, Body};
 
 use super::ModelBody;
 
+/// Pick indices use the mesh address as a key. Keep it stable across failed
+/// display reads without publishing a successful mesh in the definition.
+pub(super) fn empty_mesh() -> Arc<Mesh> {
+    static EMPTY: OnceLock<Arc<Mesh>> = OnceLock::new();
+    EMPTY.get_or_init(Arc::default).clone()
+}
+
+/// Display reads share a failure just as they share a mesh. Only an explicit
+/// request for a fallible result may try the same definition again.
+#[derive(Clone, Copy)]
+pub(super) enum MeshRead {
+    Display,
+    Retry,
+}
+
+/// Only successful meshes are published. Serialize cold attempts (including retries)
+/// per definition, keeping the last error available to the viewport without meshing
+/// again. Reading a warm mesh still takes no lock.
+#[derive(Debug, Default)]
+pub(crate) struct MeshCell {
+    pub(super) ready: OnceLock<Arc<Mesh>>,
+    failure: std::sync::Mutex<Option<Box<kernel::KernelError>>>,
+}
+
+impl MeshCell {
+    pub(super) fn get(&self) -> Option<&Arc<Mesh>> {
+        self.ready.get()
+    }
+
+    fn make(&self, read: MeshRead, build: impl FnOnce() -> kernel::Result<Mesh>) -> kernel::Result<Arc<Mesh>> {
+        if let Some(mesh) = self.get() {
+            return Ok(mesh.clone());
+        }
+        let mut failure = self.failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mesh) = self.get() {
+            return Ok(mesh.clone());
+        }
+        if let (MeshRead::Display, Some(error)) = (read, failure.as_deref()) {
+            return Err(error.clone());
+        }
+        match build() {
+            Ok(mesh) => {
+                *failure = None;
+                Ok(self.ready.get_or_init(|| Arc::new(mesh)).clone())
+            }
+            Err(error) => {
+                if failure.as_deref() != Some(&error) {
+                    log::warn!("Display tessellation failed: {error}");
+                    *failure = Some(Box::new(error.clone()));
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+/// A cache that left a body out can notice a successful retry without retaining
+/// the definition or asking the kernel to mesh it again.
+#[derive(Clone, Debug)]
+pub struct MissingReference(std::sync::Weak<MeshCell>);
+
+impl MissingReference {
+    pub fn recovered(&self) -> bool {
+        self.0.upgrade().is_some_and(|cell| cell.get().is_some())
+    }
+}
+
 impl ModelBody {
     /// The immutable definition the browser mesher receives. Its reference tolerance
     /// is `display_tol`, independent of placement and of the viewport's display quality.
@@ -18,13 +85,27 @@ impl ModelBody {
         self.mesh_placement.as_deref().map_or(&self.body, PlacedMesh::body)
     }
 
-    fn reference_cell(&self) -> &OnceLock<Arc<Mesh>> {
+    fn reference_cell(&self) -> &Arc<MeshCell> {
         self.mesh_placement.as_deref().map_or(&self.mesh, |placed| &placed.mesh)
+    }
+
+    /// Watch the source shared by all placements, even if a retry races the failed read.
+    pub fn missing_reference(&self) -> MissingReference {
+        MissingReference(Arc::downgrade(self.reference_cell()))
     }
 
     /// Has this placement's source already been meshed? Does not make a moved copy.
     pub fn reference_ready(&self) -> bool {
         self.reference_cell().get().is_some()
+    }
+
+    /// The last failure of this definition, if any. Never wait for a worker here.
+    pub fn reference_error(&self) -> Option<kernel::KernelError> {
+        let cell = self.reference_cell();
+        if cell.get().is_some() {
+            return None;
+        }
+        cell.failure.try_lock().ok()?.as_deref().cloned()
     }
 
     /// Publish the reference tessellation returned by the browser's worker. Never
@@ -44,16 +125,16 @@ impl ModelBody {
         {
             return false;
         }
-        let _ = self.reference_cell().set(Arc::new(mesh));
+        let _ = self.reference_cell().ready.set(Arc::new(mesh));
         true
     }
 
     /// [`ModelBody::mesh`] without keeping a placement's moved copy with the body: for a one-off
     /// reader (a thumbnail), which must not leave every placed part's triangles in memory.
-    pub fn mesh_uncached(&self) -> Arc<Mesh> {
+    pub fn mesh_uncached(&self) -> kernel::Result<Arc<Mesh>> {
         match (self.mesh.get(), self.mesh_placement.as_deref()) {
             (None, Some(placed)) => placed.mesh(),
-            _ => self.mesh(),
+            _ => self.try_mesh(),
         }
     }
 }
@@ -63,7 +144,7 @@ pub(super) type RunningOnCell = Arc<std::sync::Mutex<Option<(Body, Arc<kernel::R
 #[derive(Debug)]
 pub(super) struct PlacedMesh {
     body: Body,
-    mesh: Arc<OnceLock<Arc<Mesh>>>,
+    mesh: Arc<MeshCell>,
     /// The definition's display plans and their meshes by display quality (its own cells):
     /// each placement draws them moved, so a part is planned once however often it is placed.
     plans: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
@@ -147,7 +228,7 @@ impl PlacedMesh {
     }
 
     /// The definition's display cells, whose address is [`PlacedMesh::definition_id`].
-    pub(super) fn definition_cell(&self) -> Arc<OnceLock<Arc<Mesh>>> {
+    pub(super) fn definition_cell(&self) -> Arc<MeshCell> {
         self.mesh.clone()
     }
 
@@ -166,8 +247,9 @@ impl PlacedMesh {
         &self.transform
     }
 
-    pub(super) fn mesh(&self) -> Arc<Mesh> {
-        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance)))
+    pub(super) fn mesh(&self) -> kernel::Result<Arc<Mesh>> {
+        let (source, _) = self.source_mesh(MeshRead::Retry)?;
+        Ok(Arc::new(self.moved(&source)))
     }
 
     /// The definition's display plan at quality `q` (made once, in its own cell), moved here.
@@ -191,8 +273,8 @@ impl PlacedMesh {
     }
 
     /// The definition's reference mesh (shared by every placement of it) and this placement.
-    pub(super) fn source_mesh(&self) -> (Arc<Mesh>, crate::Mat) {
-        (reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance), self.transform)
+    pub(super) fn source_mesh(&self, read: MeshRead) -> kernel::Result<(Arc<Mesh>, crate::Mat)> {
+        Ok((reference_mesh(&self.body, &self.mesh, &self.plans, read, || self.tolerance)?, self.transform))
     }
 
     /// The definition's display plan mesh at quality `q` (shared by every placement of it) and
@@ -291,7 +373,7 @@ impl ModelBody {
 #[derive(Clone, Debug)]
 pub(super) enum DisplayUnit {
     Own {
-        mesh: Arc<OnceLock<Arc<Mesh>>>,
+        mesh: Arc<MeshCell>,
         plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
         plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
         /// The body's opposite hand, which may be made after the unit is held
@@ -383,7 +465,7 @@ impl UnitOf<'_> {
 
 /// The bytes the filled cells of one unit hold: a plan mesh that is the reference mesh itself
 /// (Normal quality's) holds none of its own.
-fn filled_bytes(mesh: &OnceLock<Arc<Mesh>>, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], plan_meshes: &[OnceLock<Option<Arc<Mesh>>>; 4]) -> usize {
+fn filled_bytes(mesh: &MeshCell, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], plan_meshes: &[OnceLock<Option<Arc<Mesh>>>; 4]) -> usize {
     let reference = mesh.get();
     let mut bytes = reference.map_or(0, |m| m.heap_bytes());
     for cell in plans {
@@ -467,28 +549,32 @@ pub(super) fn definition_plan(
 /// The reference mesh of a definition `body`, made once in `mesh`. Where its display plan is made
 /// already (in `plans`) at this very tolerance, as Normal quality's is, the mesh is that plan's,
 /// to the bit the one planning the body again gives.
-pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], tolerance: f64) -> Arc<Mesh> {
-    mesh.get_or_init(|| {
-        let t = solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) };
+pub(super) fn reference_mesh(
+    body: &Body,
+    mesh: &MeshCell,
+    plans: &[OnceLock<Option<Arc<TessPlan>>>; 4],
+    read: MeshRead,
+    tolerance: impl FnOnce() -> f64,
+) -> kernel::Result<Arc<Mesh>> {
+    mesh.make(read, || {
+        let t = solidcraft_kernel::MeshTolerance { chord: tolerance(), angle: Some(kernel::DISPLAY_ANGLE) };
         let q = crate::display_quality::DisplayQuality::Normal;
         let planned_at = || solidcraft_kernel::MeshTolerance { chord: q.chord(body.size()), angle: Some(q.angle()) };
         let plan = plans.get(q.index()).and_then(OnceLock::get).and_then(Option::as_ref).filter(|_| planned_at().key() == t.key());
-        let made = match plan {
+        let mut mesh = match plan {
             Some(plan) => {
                 #[cfg(test)]
                 super::cost_tests::count_planned_mesh();
                 body.mesh_with_plan(&t, plan)
             }
             None => body.mesh(&t),
-        };
-        let mut mesh = made.unwrap_or_default();
+        }?;
         if let Some((positions, triangles)) = body.triangle_mesh() {
             mesh.edges = mesh_outlines(positions, triangles, body.fan_diagonals().unwrap_or_default());
             mesh.display_only_edges = true;
         }
-        Arc::new(mesh)
+        Ok(mesh)
     })
-    .clone()
 }
 
 /// Display lines for an imported triangle mesh: open boundaries, non-manifold sides and
@@ -770,6 +856,8 @@ mod tests {
     struct HeldBox {
         record: solidcraft_kernel::api::record::brep::Brep,
         mesh: kernel::api::HeldMesh,
+        failing: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
         bounds: [[f64; 3]; 2],
         counts: (usize, usize),
     }
@@ -794,6 +882,10 @@ mod tests {
             Some(false)
         }
         fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<kernel::api::HeldMesh, kernel::api::BackendError>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.failing.load(std::sync::atomic::Ordering::Relaxed) {
+                return Some(Err(kernel::api::BackendError::Failed("missing boss boundary".into())));
+            }
             Some(Ok(self.mesh.clone()))
         }
     }
@@ -814,7 +906,102 @@ mod tests {
             ..Default::default()
         };
         let counts = (solid.face_count(), solid.edge_count());
-        Body::held(Arc::new(HeldBox { record: solid.try_record().unwrap().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))
+        Body::held(Arc::new(HeldBox {
+            record: solid.try_record().unwrap().clone(),
+            mesh,
+            bounds: [[0.0; 3], p(hi)],
+            counts,
+            failing: false.into(),
+            calls: 0.into(),
+        }))
+    }
+
+    #[test]
+    fn a_successfully_empty_reference_is_still_cached() {
+        let cell = MeshCell::default();
+        let empty = cell.make(MeshRead::Display, || Ok(Mesh::default())).unwrap();
+        assert!(Arc::ptr_eq(&empty, cell.get().unwrap()));
+        assert!(Arc::ptr_eq(&empty, &cell.make(MeshRead::Display, || panic!("already cached")).unwrap()));
+    }
+
+    #[test]
+    fn display_reads_share_one_failure_until_an_explicit_retry() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let part = ModelBody::new("Plate".into(), held_box(Vec3::new(2., 3., 4.)), 1);
+        let backend = part.body.held_body().unwrap().as_any().downcast_ref::<HeldBox>().unwrap();
+        backend.failing.store(true, Relaxed);
+        let empty = part.mesh();
+        let read = |body: &ModelBody| {
+            assert!(Arc::ptr_eq(&empty, &body.mesh()));
+            assert!(Arc::ptr_eq(&empty, &body.mesh_in_place().0));
+            assert_eq!(body.mesh().triangle_count(), 0);
+            assert_eq!(body.mesh_in_place().0.triangle_count(), 0);
+            assert_eq!(body.mesh_bounds(), body.outline_bounds());
+            assert!(!body.mesh_bounds_made());
+        };
+        for i in 1..=20 {
+            read(&part);
+            let mut copy = ModelBody::new("Copy".into(), part.body.clone(), 1);
+            let transform = super::super::translation(Vec3::X * f64::from(i));
+            copy.mesh_placement = Some(Arc::new(PlacedMesh::new(&part, &transform).unwrap()));
+            read(&copy);
+            assert_eq!(copy.mesh_in_place().1, transform);
+        }
+        assert_eq!(backend.calls.load(Relaxed), 1);
+        assert!(part.try_mesh().is_err());
+        read(&part);
+        assert_eq!(backend.calls.load(Relaxed), 2);
+        backend.failing.store(false, Relaxed);
+        assert_eq!(part.try_mesh_in_place().unwrap().0.triangle_count(), 12);
+        assert!(part.reference_error().is_none());
+        assert_eq!(part.mesh().triangle_count(), 12);
+        assert_eq!(backend.calls.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn failed_reference_mesh_never_becomes_a_cached_body_or_placement() {
+        use crate::display_quality::DisplayQuality;
+        use std::sync::atomic::Ordering;
+        let hi = Vec3::new(2., 3., 4.);
+        let original = ModelBody::new("Plate".into(), kernel::box_solid(Vec3::ZERO, hi).unwrap(), 1);
+        let good = original.mesh();
+        assert_eq!(good.triangle_count(), 12);
+        for planned in [false, true] {
+            let edited = ModelBody::new("Plate".into(), held_box(hi), 2);
+            let backend = edited.body.held_body().unwrap().as_any().downcast_ref::<HeldBox>().unwrap();
+            backend.failing.store(true, Ordering::Relaxed);
+            assert_eq!(edited.body.exact_bounds().unwrap().max, hi);
+            assert!((edited.measure().unwrap().volume - 24.).abs() < 1e-9);
+            if planned {
+                // Held bodies normally have no host plan. Supply the matching box plan to
+                // exercise mesh_with_plan, which delegates to the holding backend.
+                let q = DisplayQuality::Normal;
+                edited.plan[q.index()].set(original.display_plan_at(q)).unwrap();
+            }
+            let mut copy = ModelBody::new("Copy".into(), edited.body.clone(), 2);
+            copy.mesh_placement = Some(Arc::new(PlacedMesh::new(&edited, &crate::IDENTITY).unwrap()));
+            let (_, calls) = super::super::cost_tests::planned_meshes(|| {
+                let error = edited.try_mesh().unwrap_err();
+                assert!(error.to_string().contains("missing boss boundary"));
+                assert_eq!(edited.reference_error().as_ref(), Some(&error));
+                assert!(edited.cached_mesh().is_none() && !edited.reference_ready());
+                assert_eq!(copy.try_mesh_in_place().unwrap_err(), error);
+                assert_eq!(copy.try_mesh().unwrap_err(), error);
+                assert_eq!(copy.mesh_uncached().unwrap_err(), error);
+                assert_eq!(copy.reference_error(), Some(error));
+                let _ = copy.mesh_bounds();
+                assert!(!copy.mesh_bounds_made());
+                assert!(copy.cached_mesh().is_none() && !copy.reference_ready());
+            });
+            assert_eq!(calls > 0, planned);
+            assert!(Arc::ptr_eq(&good, &original.mesh()));
+            backend.failing.store(false, Ordering::Relaxed);
+            assert_eq!(copy.try_mesh().unwrap().triangle_count(), 12);
+            assert!(edited.reference_error().is_none() && copy.reference_ready());
+            assert_eq!(copy.mesh_bounds().max, hi);
+            assert!(Arc::ptr_eq(&edited.mesh(), &copy.mesh_in_place().0));
+        }
     }
 
     /// A body another kernel holds is drawn and picked as a window draws and picks a body: its

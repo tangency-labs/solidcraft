@@ -86,6 +86,8 @@ pub enum Unmeasured {
     NotPlaced,
     /// The view's `source` and `hide` leave nothing, as when the occurrences it drew were deleted.
     NothingChosen,
+    /// A shaded view chose bodies, but none supplied a mesh.
+    TessellationFailed,
     /// The exploded view it draws is no longer in the design.
     NoExplodedView,
     /// Its joints can't be driven to the position it draws.
@@ -112,6 +114,7 @@ impl Unmeasured {
             Unmeasured::NoBodies => "no_bodies",
             Unmeasured::NotPlaced => "not_placed",
             Unmeasured::NothingChosen => "nothing_chosen",
+            Unmeasured::TessellationFailed => "tessellation_failed",
             Unmeasured::NoExplodedView => "no_exploded_view",
             Unmeasured::NotPosed => "not_posed",
             Unmeasured::NoConfiguration => "no_configuration",
@@ -132,6 +135,7 @@ impl fmt::Display for Unmeasured {
             Unmeasured::NoBodies => f.write_str("the view's source has no bodies"),
             Unmeasured::NotPlaced => f.write_str("the assembly's bodies can't be placed"),
             Unmeasured::NothingChosen => write!(f, "{NOTHING_CHOSEN}: the occurrences it chose may have been deleted"),
+            Unmeasured::TessellationFailed => f.write_str("tessellation failed for every chosen body"),
             Unmeasured::NoExplodedView => f.write_str("the exploded view it draws is no longer in the design"),
             Unmeasured::NotPosed => f.write_str("its position can't be placed"),
             Unmeasured::NoConfiguration => f.write_str("the configuration it draws is no longer in the design"),
@@ -402,6 +406,11 @@ impl std::ops::Deref for DrawnView {
 }
 
 impl DrawnView {
+    /// Shaded pictures use the placed bodies. Section and flat views only draw lines.
+    pub(crate) fn uses_picture_meshes(&self) -> bool {
+        self.flat.is_none() && self.cut.is_none() && (self.visual_style.value.is_shaded() || self.reference_style.value.is_shaded())
+    }
+
     /// `view` as it draws from `s`, the design as it places its parts on the window's thread: a view
     /// that shows only what the design shows takes what `s`'s browser hides.
     pub fn new(s: &Session, view: ResolvedView) -> DrawnView {
@@ -1014,7 +1023,7 @@ pub fn measured<'a>(
     shown: &'a std::result::Result<ShownSet, Unmeasured>,
     view: &DrawnView,
 ) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
-    measured_with_section(shown, view, None)
+    measured_with_section(shown, view, None, |_| {})
 }
 
 /// A section already cut from one world state and one selection of visible bodies, with what each
@@ -1050,10 +1059,28 @@ pub(crate) fn measured_with_section<'a>(
     shown: &'a std::result::Result<ShownSet, Unmeasured>,
     view: &DrawnView,
     section: Option<&'a mut Option<MeasuredSection>>,
+    mut omitted: impl FnMut(&ModelBody),
 ) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
-    let set = shown.as_ref().map_err(|why| *why)?.of_view(view);
+    let mut set = shown.as_ref().map_err(|why| *why)?.of_view(view);
     if set.bodies.is_empty() {
         return Err(Unmeasured::NothingChosen);
+    }
+    // A shaded view prepares lines before its picture. Give both the same drawable
+    // parts, so line projection cannot retry a failed part at another tolerance
+    // and refuse the whole view. Keep each remaining part's original world index.
+    if view.uses_picture_meshes() && !warm_mesh_in_place(set.bodies.iter().filter_map(|b| set.body(b))) {
+        let set = set.to_mut();
+        set.bodies.retain(|part| {
+            let Some(body) = set.state.bodies.get(part.index) else { return false };
+            if body.reference_ready() {
+                return true;
+            }
+            omitted(body);
+            false
+        });
+        if set.bodies.is_empty() {
+            return Err(Unmeasured::TessellationFailed);
+        }
     }
     let set = match &view.cut {
         Some(cut) if not_cut_yet_kind(cut.line.kind()).is_none() => match section {
@@ -1104,21 +1131,22 @@ fn clear_of_plane(body: &ModelBody, plane: &Plane) -> Option<SectionCut> {
 /// Pre-warms the display meshes of unmeshed bodies in parallel so measuring extents across
 /// many-body assemblies does not tessellate serially on one thread. Rigid placements of one
 /// definition share one lazy source mesh, so each definition is warmed once.
-fn warm_mesh_in_place(bodies: &[&ModelBody]) {
+/// Returns whether every definition supplied its mesh.
+fn warm_mesh_in_place<'a>(bodies: impl Iterator<Item = &'a ModelBody>) -> bool {
     let mut seen = HashSet::new();
     let cold: Vec<&ModelBody> = bodies
-        .iter()
-        .copied()
         .filter(|b| {
-            b.cached_mesh().is_none()
-                && seen.insert(b.placed_definition().unwrap_or_else(|| Arc::as_ptr(&b.display_identity()) as *const () as usize))
+            !b.reference_ready() && seen.insert(b.placed_definition().unwrap_or_else(|| Arc::as_ptr(&b.display_identity()) as *const () as usize))
         })
         .collect();
-    if cold.len() > 1 {
+    if let [body] = cold.as_slice() {
+        let _ = body.mesh_in_place();
+    } else if cold.len() > 1 {
         solidcraft_kernel::map_on_threads(&cold, 16, |&b| {
             let _ = b.mesh_in_place();
         });
     }
+    cold.iter().all(|b| b.reference_ready())
 }
 
 /// What a section view along `cut` shows of `set`: each model body cut along the line (by its plane
@@ -1285,7 +1313,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
 pub fn measure(shown: &ShownSet, basis: &Plane) -> std::result::Result<Extents, Unmeasured> {
     let has_model = shown.bodies.iter().any(|b| !b.reference);
     let bodies: Vec<&ModelBody> = shown.bodies.iter().filter(|b| !(has_model && b.reference)).filter_map(|b| shown.body(b)).collect();
-    warm_mesh_in_place(&bodies);
+    warm_mesh_in_place(bodies.iter().copied());
     let extents = bodies.into_iter().fold(Extents { model: Aabb2::EMPTY, error_mm: 0.0, bodies: 0 }, |e, body| Extents {
         model: e.model.union(&body.mesh_bounds_in(basis)),
         error_mm: e.error_mm.max(body.display_tol()),
@@ -1302,7 +1330,7 @@ pub fn shows(shown: &ShownSet, basis: &Plane, extents: &Extents, percent: f64) -
         return extents.model;
     }
     let references: Vec<&ModelBody> = shown.bodies.iter().filter(|b| b.reference).filter_map(|b| shown.body(b)).collect();
-    warm_mesh_in_place(&references);
+    warm_mesh_in_place(references.iter().copied());
     let all = references.into_iter().fold(extents.model, |all, body| all.union(&body.mesh_bounds_in(basis)));
     let part = percent / 100.0;
     let side = |from: f64, to: f64| if from == to { from } else { from * (1.0 - part) + to * part };
