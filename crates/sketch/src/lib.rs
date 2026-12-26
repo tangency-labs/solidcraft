@@ -44,6 +44,7 @@ mod profiles3d;
 #[cfg(feature = "solver-profiling")]
 pub mod profiling;
 mod region_offset;
+mod rounds;
 mod shape;
 mod solver;
 mod sparse;
