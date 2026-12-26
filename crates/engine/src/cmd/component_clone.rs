@@ -1361,6 +1361,9 @@ fn build_to(
                 c.metadata.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).map(solidcraft_doc::text_params::references).unwrap_or_default();
             quantity.into_iter().chain(number)
         });
+        // A design copied into a component (Break Link) brings its joints and motion studies, which
+        // follow its parameters, not this design's parameters of the same names.
+        let part_expressions = part_expressions.chain(into.map(|_| motion_expressions(source)).unwrap_or_default());
         copy_user_parameters(
             &mut scratch,
             source,
@@ -1412,7 +1415,7 @@ fn build_to(
         let frozen_body_imports: BTreeMap<String, u64> = frozen_info.iter().map(|(body, info)| (body.clone(), info.import_id)).collect();
         let mut f = old.clone();
         if let Some((units, values)) = &other_units {
-            super::clipboard_foreign::keep_length_units(&mut f.kind, units, values);
+            super::clipboard_foreign::keep_foreign_units(&mut f.kind, units, values);
         }
         if let Some(info) = brought.get(&old.id) {
             external::prepare_brought_feature(&mut f, old, info, source, &origin.model.state_before(old.id), &features, &brought)?;
@@ -1828,9 +1831,13 @@ fn build_to(
     } else {
         Vec::new()
     };
-    let links_before = scratch.doc.assembly.links.len();
+    let a = &scratch.doc.assembly;
+    let (joints_before, links_before, studies_before) = (a.joints.len(), a.links.len(), a.studies.len());
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
+    if into.is_some() {
+        rename_motion_parameters(scratch.doc_mut(), (joints_before, links_before, studies_before), &parameters);
+    }
     if !origin.other_design {
         scratch.doc_mut().clone_joint_configs(&joint_map)?;
     } else {
@@ -2610,6 +2617,67 @@ fn moves_params_come(m: &solidcraft_doc::ExpressedMove, come: impl Fn(&str) -> b
     m.exprs().into_iter().all(|(_, e)| solidcraft_doc::expr::references(e).iter().all(|name| come(name)))
 }
 
+/// The expressions a design's joints, couplings, motion studies and Capture Position features read
+/// parameters with. Traces, motion link offsets and studies that key no joint are left out: a copy
+/// keeps none of them.
+fn motion_expressions(source: &Document) -> Vec<String> {
+    let mut a = source.assembly.clone();
+    a.traces.clear();
+    a.studies.retain(|study| !study.keys.is_empty());
+    a.links.iter_mut().for_each(|l| l.offset_expr = None);
+    let mut out: Vec<String> = a.exprs().into_iter().map(|(_, _, e)| e.to_string()).collect();
+    let curves = a.study_curve_exprs().into_iter().flat_map(solidcraft_doc::expr::references);
+    out.extend(curves.filter(|name| name != "step" && name != "t"));
+    for key in a.studies.iter().flat_map(|study| &study.params) {
+        out.push(key.name.clone());
+        if solidcraft_doc::text_params::is_built(&key.value) {
+            out.extend(solidcraft_doc::text_params::references(&key.value));
+        } else {
+            out.push(key.value.clone());
+        }
+    }
+    for f in &source.features {
+        if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
+            out.extend(joints.iter().flat_map(|j| j.exprs.iter().flatten()).cloned());
+        }
+    }
+    out
+}
+
+/// Give the joints, motion links and motion studies just copied into `doc` (those after the counts
+/// in `before`) the names their parameters have here. Capture Position features are renamed with
+/// the other features.
+fn rename_motion_parameters(doc: &mut Document, before: (usize, usize, usize), parameters: &BTreeMap<String, String>) {
+    let a = &mut doc.assembly;
+    let mut copied = solidcraft_doc::joints::Assembly {
+        joints: a.joints.split_off(before.0.min(a.joints.len())),
+        links: a.links.split_off(before.1.min(a.links.len())),
+        studies: a.studies.split_off(before.2.min(a.studies.len())),
+        ..Default::default()
+    };
+    let rename = |e: &mut String| *e = solidcraft_doc::clone_expression(e, parameters);
+    copied.exprs_mut().into_iter().for_each(rename);
+    // `step` and `t` in a curve are its own variables.
+    let mut others = parameters.clone();
+    others.retain(|old, _| old != "step" && old != "t");
+    for e in copied.study_curve_exprs_mut() {
+        *e = solidcraft_doc::clone_expression(e, &others);
+    }
+    for key in copied.studies.iter_mut().flat_map(|study| &mut study.params) {
+        if let Some(new) = parameters.get(&key.name) {
+            key.name = new.clone();
+        }
+        if solidcraft_doc::text_params::is_built(&key.value) {
+            key.value = renamed_words(&key.value, parameters);
+        } else {
+            rename(&mut key.value);
+        }
+    }
+    a.joints.append(&mut copied.joints);
+    a.links.append(&mut copied.links);
+    a.studies.append(&mut copied.studies);
+}
+
 /// The user parameters copied features use (their expressions, their dimensions' and those placing
 /// 3D sketch points), and the ones those use, copied from `source` into `scratch`: named as they
 /// were where that name is free, else `w_2`, `w_3`…; `parameters` maps each to its copy.
@@ -2624,7 +2692,7 @@ fn copy_user_parameters(
     let mut pending: Vec<String> = feats.iter().flat_map(|f| f.kind.expressions()).map(str::to_string).collect();
     // The expressions a sketch keeps outside its dimensions: those placing its points (#33452), in
     // 3D too (#10608), and its texts' and equation curves', which `remap_clone` renames with the
-    // rest. An equation curve's own variable hides a parameter of its name, so it names none.
+    // rest. An equation curve's own variable hides a parameter of its name in x, y and z.
     for sketch in feats.iter().filter_map(|f| match &f.kind {
         FeatureKind::Sketch { sketch, .. } => Some(sketch),
         _ => None,
@@ -2633,9 +2701,10 @@ fn copy_user_parameters(
         let others = sketch.text_exprs().into_iter().map(|(_, e)| e).filter(|e| !formulas.iter().any(|f| std::ptr::eq(*f, *e)));
         pending.extend(others.cloned());
         for eq in &sketch.equations {
-            let variable = eq.variable();
             // A name alone is an expression that refers to it.
-            pending.extend(eq.list().into_iter().flat_map(|(_, e)| solidcraft_doc::expr::references(e)).filter(|name| name != variable));
+            for (what, e) in eq.list() {
+                pending.extend(solidcraft_doc::expr::references(e).into_iter().filter(|name| !eq.hides(what, name)));
+            }
         }
     }
     pending.extend(parameters.keys().filter_map(|old| source.params.iter().find(|p| p.model && p.name == *old)).map(|p| p.expr.clone()));
