@@ -5471,6 +5471,177 @@ mod tests {
         );
     }
 
+    /// The same surface and plane: a trace whose start is a thousandth from the line where the
+    /// first surface's parameter changes speed. Leaving out the span from the start to the line
+    /// would put the replacement span, from the start with the tangents of the departing side, a
+    /// quarter-thousandth off both trims at its middle, 25 times what the trace allows: it must
+    /// stay, and every point of the curve must agree with both trims.
+    fn trace_from_a_start_beside_a_smooth_surface_knot(from_x: f64, knot_v: f64) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+
+        let k = Kernel::default();
+        let net = [0.0, 1.0].map(|x| {
+            [0.0, 0.25, 1.0]
+                .map(|y| CPoint::new(x, y, 0.0, NOW))
+                .to_vec()
+        });
+        let surface = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                2,
+                1,
+                1,
+                3,
+                4,
+                &net,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, knot_v, 1.0, 1.0],
+            )
+            .expect("surface"),
+        );
+        let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+        let cutter = plane([0.0, 0.0, -0.5], [diagonal, diagonal, 0.0], [0.0, 0.0, 1.0]);
+        let mut si = intersector(&k, &surface, &cutter);
+        si.this_approx_tol_3d = 1e-5;
+        // the line x = y: v is twice y up to the knot at y = 1/4, then 1/2 + (y - 1/4) / 1.5
+        let uvs = |x: f64| {
+            let v = if x <= 0.25 {
+                knot_v * x / 0.25
+            } else {
+                knot_v + (x - 0.25) * (1.0 - knot_v) / 0.75
+            };
+            [Point2::new(x, v), Point2::new(x / diagonal, 0.5)]
+        };
+        let mut direction = TsectPnt::new();
+        direction.curve_pv[1] = Vec3::new(1.0, 1.0, 0.0);
+        let point_at = |si: &SurfaceIntersector<'_>, x: f64| {
+            let mut p = TsectPnt::new();
+            si.compute_point_values(&k, uvs(x), &mut p, Some(&direction), None)
+                .expect("point");
+            p.curve_parameter = (x - from_x) / diagonal;
+            p
+        };
+        let start = point_at(&si, from_x);
+        let after = point_at(&si, 0.30);
+        let (mut arrival, mut departure) = si
+            .crossing_at_smooth_knot(&k, &start, uvs(0.30))
+            .expect("step")
+            .expect("across the line");
+        for p in [&mut arrival, &mut departure] {
+            p.curve_parameter = (0.25 - from_x) / diagonal;
+        }
+        assert!(departure.corner);
+        for p in [start, arrival, departure, after] {
+            let id = si.alloc_point(p);
+            si.add_point_to_curve(id).expect("add");
+        }
+        let mut curves = TsectCurves::default();
+        si.flush_curve(&k, &mut curves).expect("flush the trace");
+        assert_eq!(curves.curves_3d.len(), 1);
+        let (t0, t1) = (0.0, (0.30 - from_x) / diagonal);
+        for step in 1..40 {
+            let t = t0 + (t1 - t0) * f64::from(step) / 40.0;
+            let spatial = curves.curves_3d[0].evaluate_point(&k, t).unwrap();
+            for (support, trims) in [&surface, &cutter].into_iter().zip(&curves.uv_curves) {
+                let trim = trims[0].evaluate_point(&k, t).unwrap();
+                let image = support
+                    .evaluate_point(&k, Point2::new(trim.x, trim.y))
+                    .unwrap();
+                let error = image.distance(spatial);
+                assert!(
+                    error <= si.this_approx_tol_3d,
+                    "trim error {error} at {t} of {t1}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_a_thousandth_from_a_smooth_surface_knot_keeps_its_span() {
+        trace_from_a_start_beside_a_smooth_surface_knot(0.249, 0.5);
+    }
+
+    /// A start five millionths from the line: its short span is within tolerance at five
+    /// sample points, but the replacement is not within tolerance between them.
+    #[test]
+    fn a_start_a_hair_from_a_smooth_surface_knot_keeps_its_span() {
+        trace_from_a_start_beside_a_smooth_surface_knot(0.249_994_75, 0.5);
+    }
+
+    /// The same start where the surface's parameter runs three times as fast up to the line: the
+    /// dropped span is a chord of under two millionths, yet the replacement misses the trims by
+    /// more than the tolerance, so a limit on the chord is no bound.
+    #[test]
+    fn a_start_with_a_short_chord_beside_a_fast_smooth_surface_knot_keeps_its_span() {
+        trace_from_a_start_beside_a_smooth_surface_knot(0.249_998_687_5, 0.75);
+    }
+
+    /// A trim whose parameter runs three trillion times as fast as the curve's: the tangent
+    /// handle of its UV span is a third of three trillion, which the vector type's division
+    /// leaves undivided, so a span that is proved with the handle divided is not the one that is
+    /// emitted. The short start span beside the corner stays, and the trim keeps its place.
+    #[test]
+    fn a_trim_running_a_trillion_times_the_curve_keeps_its_place_across_a_corner() {
+        let k = Kernel::default();
+        let fast = 3.125e12;
+        let a = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Point2::new(1.0 / fast, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, fast, 1.0),
+        ));
+        let b = plane([0.0, 0.5, -0.5], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (da, db) = (
+            Extent2d::from_bounds(0.0, 0.0, fast, 1.0),
+            Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        );
+        let mut si = SurfaceIntersector::new(&k, &a, &da, &b, &db, false).expect("intersector");
+        si.this_approx_tol_3d = 1e-5;
+        let mut direction = TsectPnt::new();
+        direction.curve_pv[1] = Vec3::new(1.0, 0.0, 0.0);
+        let point_at = |si: &SurfaceIntersector<'_>, t: f64| {
+            let mut p = TsectPnt::new();
+            si.compute_point_values(
+                &k,
+                [Point2::new(fast * t, 0.5), Point2::new(t, 0.5)],
+                &mut p,
+                Some(&direction),
+                None,
+            )
+            .expect("point");
+            p.curve_parameter = t;
+            // the tangents a trace of this line has (the point solve leaves them zero at this scale)
+            *p.uv_deriv_mut(SrfIndex::First) = Vec2::new(fast, 0.0);
+            *p.uv_deriv_mut(SrfIndex::Second) = Vec2::new(1.0, 0.0);
+            p
+        };
+        let start = point_at(&si, 0.0);
+        let arrival = point_at(&si, 1.0 / 16.0);
+        let mut departure = arrival.clone();
+        departure.corner = true;
+        let end = point_at(&si, 1.0);
+        for p in [start, arrival, departure, end] {
+            let id = si.alloc_point(p);
+            si.add_point_to_curve(id).expect("add");
+        }
+        let mut curves = TsectCurves::default();
+        si.flush_curve(&k, &mut curves).expect("flush the trace");
+        assert_eq!(curves.curves_3d.len(), 1);
+        for step in 1..32 {
+            let t = f64::from(step) / 32.0;
+            let spatial = curves.curves_3d[0].evaluate_point(&k, t).unwrap();
+            for (support, trims) in [&a, &b].into_iter().zip(&curves.uv_curves) {
+                let trim = trims[0].evaluate_point(&k, t).unwrap();
+                let image = support
+                    .evaluate_point(&k, Point2::new(trim.x, trim.y))
+                    .unwrap();
+                let error = image.distance(spatial);
+                assert!(error <= si.this_approx_tol_3d, "trim error {error} at {t}");
+            }
+        }
+    }
+
     #[test]
     fn next_point_from_a_tangent_point_type_is_not_refined() {
         let k = &Kernel::default();

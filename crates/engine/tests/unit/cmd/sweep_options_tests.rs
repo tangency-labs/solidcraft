@@ -1208,3 +1208,40 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert!(ok(&s), "the fillet still finds its edge");
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
+
+/// A cylinder (diameter 40, height 10) cut by a twisted periodic wavy spline sweep whose wave
+/// crosses the cylinder's radius exactly at fit points. The twist turns the tool about the axis the
+/// cylinder is round about, so the cut leaves the same volume whatever the twist, and a cut that the
+/// kernel refuses at some twists but builds at others has lost a knot line's step at the end of an
+/// intersection curve.
+#[test]
+fn a_wavy_twisted_sweep_cuts_a_cylinder_at_every_twist() {
+    let mut volumes = Vec::new();
+    for degrees in [0, 10, 42, 45, 59, 60, 75, 120] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": 40, "height": 10, "body_name": "Pot"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wavy"}));
+        let points: Vec<Value> = (0..12)
+            .map(|i| {
+                let t = 2.0 * PI * f64::from(i) / 12.0;
+                let r = 20.0 + 2.0 * (3.0 * t).det_sin();
+                json!([r * t.det_cos(), r * t.det_sin()])
+            })
+            .collect();
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true, "ids": ["w"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Up"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -30]], "ids": ["up"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let cut = s.execute(
+            "solid.sweep",
+            &json!({"sketch": "Wavy", "path_sketch": "Up", "path": ["up"], "twist": format!("{degrees} deg"), "operation": "cut", "targets": ["Pot"]}),
+        );
+        cut.unwrap_or_else(|e| panic!("twist {degrees}: {e}"));
+        volumes.push((degrees, measure(&s, "Pot").volume));
+    }
+    let (_, first) = volumes[0];
+    for (degrees, volume) in &volumes {
+        assert!((volume - first).abs() < 1e-3 * first, "twist {degrees}: volume {volume} against {first} untwisted");
+    }
+}

@@ -243,6 +243,24 @@ fn a_twisted_sweep_cut_passes_the_decoded_body_check() {
         crate::validation::DecodedCheck::Refused(detail) => panic!("{detail}"),
     }
     assert_eq!(cut.shell_count(), 1);
+    // Every edge of the cut, the trace of the twisted walls on the stock included, lies on the
+    // surface of each face it bounds: at the exact points of its curve, the distance to the
+    // untrimmed surface of each of its faces (not to the face, which an edge point is on whatever
+    // the surface does) is within the intersect tolerance (1e-5, what a trace is built to).
+    let (ops, order) = &*cut.ops_body().expect("a form of the cut");
+    let mut checked = 0;
+    for (e, (faces, points)) in cut.edge_faces_and_points().into_iter().enumerate() {
+        let raw: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        for f in &faces {
+            let gaps = ops.face_surface_gaps(order, *f as usize, &raw).unwrap();
+            for (p, gap) in points.iter().zip(gaps) {
+                let gap = gap.unwrap_or_else(|| panic!("edge {e} at {p:?} has no foot on the surface of face {f}"));
+                assert!(gap <= 1e-5, "edge {e} at {p:?} is {gap} from the surface of its face {f}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 100, "only {checked} edge points were checked");
     // At every z of the stock, its side x = 0 bisects the square by symmetry.
     let expected = 3.0 * 6.0 * 8.0 - 2.0 * 8.0;
     let measured = volume(&cut);

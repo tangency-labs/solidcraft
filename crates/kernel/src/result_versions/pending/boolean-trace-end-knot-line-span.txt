@@ -1,0 +1,1 @@
+boolean: an intersection curve whose trace starts or ends where a smooth knot line passes no longer keeps a span of next to no length (a short end span merges into the one before it, a short start span is left out), so a curve that was refused or built with such a span comes out another (#31571)

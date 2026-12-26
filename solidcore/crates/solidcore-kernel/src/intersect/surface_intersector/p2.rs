@@ -82,6 +82,7 @@ use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Result, SolidError};
+use crate::geom::certified::sum_bounds;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -98,6 +99,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::surface::p2::{drop_vectors, TsectCurveType, B_SPLINE_SURFACE_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
@@ -1103,125 +1105,205 @@ impl SurfaceIntersector<'_> {
             return Ok(());
         };
 
-        // knot and control point arrays
-        let mut knots = vec![first.curve_parameter];
-        let mut ctrl_3d = vec![first.crv_pos()];
-        let mut ctrl_uv = [
-            vec![Vec3::from(first.uv_pos(SrfIndex::First))],
-            vec![Vec3::from(first.uv_pos(SrfIndex::Second))],
-        ];
+        // Not upstream (#31571): the controls are built, and the sphere fit run, once for the
+        // trace with the short start span left out. When that span was left out, the controls
+        // that result are proved as they stand (the first span's 3D and UV controls, after the
+        // fit): when they are not, the controls are built again with the span kept
+        let mut allow_start_skip = true;
+        let (knots, ctrl_3d, ctrl_uv, max_deviation, max_angle, mut curve_type) = 'build: loop {
+            let mut skipped_start = false;
+            // knot and control point arrays
+            let mut knots = vec![first.curve_parameter];
+            let mut ctrl_3d = vec![first.crv_pos()];
+            let mut ctrl_uv = [
+                vec![Vec3::from(first.uv_pos(SrfIndex::First))],
+                vec![Vec3::from(first.uv_pos(SrfIndex::Second))],
+            ];
 
-        // init curve statistics
-        let mut max_deviation = first.deviation.max(run_deviation).max(pole_deviation);
-        let mut max_angle = first.tangent_plane_angle_rad.max(run_angle).max(pole_angle);
-        let mut curve_type = if first.point_type == IntersectionPointType::TangentCurve {
-            TsectCurveType::Tangent
-        } else {
-            TsectCurveType::Crossing
-        };
+            // init curve statistics
+            let mut max_deviation = first.deviation.max(run_deviation).max(pole_deviation);
+            let mut max_angle = first.tangent_plane_angle_rad.max(run_angle).max(pole_angle);
+            let curve_type = if first.point_type == IntersectionPointType::TangentCurve {
+                TsectCurveType::Tangent
+            } else {
+                TsectCurveType::Crossing
+            };
 
-        // for every point to flush: each point after the first ends a segment that
-        // starts at the point before it
-        let mut prev = first;
-        let mut rest = pnts.iter();
-        rest.next();
-        while let Some(mut curr) = rest.next() {
-            // merge a very short end segment into its neighbour (at the next to last
-            // point, when exactly one point follows)
-            if let [fin] = rest.as_slice() {
-                let t_delta = curr.curve_parameter - prev.curve_parameter;
-                let t_delta_final = fin.curve_parameter - curr.curve_parameter;
-                // Not upstream (WR-697 addendum, solidcore-native): only when the merged
-                // span keeps the trace's accuracy. The trace tested the two spans it made,
-                // not the one the merge makes, which can leave the 3D curve and a UV curve
-                // further apart than the tolerance
-                // (not the second point of a corner, #18488, which ends no span)
-                if !fin.corner
-                    && t_delta_final / t_delta < 0.1
-                    && self.span_keeps_accuracy(k, prev, fin)?
-                {
-                    // skip next to last xsect point
-                    curr = fin;
-                    rest.next();
+            // for every point to flush: each point after the first ends a segment that
+            // starts at the point before it
+            let mut prev = first;
+            let replaced_start = std::cell::OnceCell::new();
+            let mut rest = pnts.iter();
+            rest.next();
+            while let Some(mut curr) = rest.next() {
+                // merge a very short end segment into its neighbour (at the next to last
+                // point, when exactly one point follows)
+                if let [fin] = rest.as_slice() {
+                    let t_delta = curr.curve_parameter - prev.curve_parameter;
+                    let t_delta_final = fin.curve_parameter - curr.curve_parameter;
+                    // Not upstream (WR-697 addendum, solidcore-native): only when the merged
+                    // span keeps the trace's accuracy. The trace tested the two spans it made,
+                    // not the one the merge makes, which can leave the 3D curve and a UV curve
+                    // further apart than the tolerance
+                    // (not the second point of a corner, #18488, which ends no span)
+                    if !fin.corner
+                        && t_delta_final / t_delta < 0.1
+                        && self.span_keeps_accuracy(k, prev, fin)?
+                    {
+                        // skip next to last xsect point
+                        curr = fin;
+                        rest.next();
+                    }
                 }
-            }
 
-            // Not upstream (#18488): the two points of a corner on a C0 knot line share
-            // their curve parameter; the span after it starts at the second, with the
-            // tangents of the line's other side
-            if curr.corner {
+                // Not upstream (#31571): a trace that ends where a smooth knot line passes ends in
+                // the point before the step across the line, the departing point (a corner) and the
+                // end. The span from the departing point to the end is a very short end segment, in
+                // the worst case none at all, which the test of the curve's control points refuses
+                // ("Bad Repeated CPts"): merge it, as above, into the span that arrived at the line
+                if let [departure, fin] = rest.as_slice() {
+                    let t_delta = curr.curve_parameter - prev.curve_parameter;
+                    let t_delta_final = fin.curve_parameter - departure.curve_parameter;
+                    if departure.corner
+                        && !fin.corner
+                        && !curr.corner
+                        && t_delta_final / t_delta < 0.1
+                        && self.span_keeps_accuracy(k, prev, fin)?
+                    {
+                        curr = fin;
+                        rest.next();
+                        rest.next();
+                    }
+                }
+
+                // Not upstream (#31571): a trace that starts where a smooth knot line passes
+                // begins with its start, the point before the step across the line and the
+                // departing point (a corner). The span from the start to the point before the
+                // step is a very short start segment, which the test of the curve's control
+                // points refuses ("Bad Repeated CPts"). It is left out when the span that
+                // replaces it, from the trace's start with the tangents of the departing point
+                // to the point after it, passes the trace's accuracy test as the end merge
+                // above requires, and is that span: the curve still starts at the trace's start
+                if allow_start_skip && knots.len() == 1 && !curr.corner {
+                    if let [departure, after, ..] = rest.as_slice() {
+                        let t_delta = curr.curve_parameter - prev.curve_parameter;
+                        let t_delta_next = after.curve_parameter - departure.curve_parameter;
+                        if departure.corner && !after.corner && t_delta / t_delta_next < 0.1 {
+                            let mut from = (*departure).clone();
+                            from.curve_parameter = prev.curve_parameter;
+                            *from.crv_pos_mut() = prev.crv_pos();
+                            for srf in [SrfIndex::First, SrfIndex::Second] {
+                                *from.uv_pos_mut(srf) = prev.uv_pos(srf);
+                            }
+                            // five samples do not bound the error between them: the replacement
+                            // span must be proved within the tolerance over its whole length
+                            if self.span_keeps_accuracy(k, &from, after)? {
+                                skipped_start = true;
+                                prev = replaced_start.get_or_init(|| from);
+                                curr = after;
+                                rest.next();
+                                rest.next();
+                            }
+                        }
+                    }
+                }
+
+                // Not upstream (#18488): the two points of a corner on a C0 knot line share
+                // their curve parameter; the span after it starts at the second, with the
+                // tangents of the line's other side
+                if curr.corner {
+                    prev = curr;
+                    continue;
+                }
+
+                // Collect maximum tangent plane angle and deviation
+                if curr.tangent_plane_angle_rad > max_angle {
+                    max_angle = curr.tangent_plane_angle_rad;
+                }
+                if curr.deviation > max_deviation {
+                    max_deviation = curr.deviation;
+                }
+
+                // 1. add the curve's next knot
+                knots.push(curr.curve_parameter);
+
+                // 2. the segment's Hermite end points and tangents (scaled by the span)
+                let p1 = prev.crv_pos();
+                let p4 = curr.crv_pos();
+                let scale = curr.curve_parameter - prev.curve_parameter;
+                let d1 = prev.crv_deriv() * scale;
+                let d2 = curr.crv_deriv() * scale;
+
+                // 3. cubic Hermite to cubic Bezier
+                let p2 = p1 + d1 / 3.0;
+                let p3 = p4 - d2 / 3.0;
+
+                // 4. add the points (don't duplicate segment end points)
+                ctrl_3d.extend([p2, p3, p4]);
+
+                // the uv curves
+                for (s, ctrl) in [SrfIndex::First, SrfIndex::Second]
+                    .into_iter()
+                    .zip(&mut ctrl_uv)
+                {
+                    let pt1 = prev.uv_pos(s);
+                    let pt4 = curr.uv_pos(s);
+                    let drv1 = prev.uv_deriv(s) * scale;
+                    let drv2 = curr.uv_deriv(s) * scale;
+                    let pt2 = pt1 + drv1 / 3.0;
+                    let pt3 = pt4 - drv2 / 3.0;
+                    ctrl.extend([Vec3::from(pt2), Vec3::from(pt3), Vec3::from(pt4)]);
+                }
                 prev = curr;
-                continue;
             }
 
-            // Collect maximum tangent plane angle and deviation
-            if curr.tangent_plane_angle_rad > max_angle {
-                max_angle = curr.tangent_plane_angle_rad;
-            }
-            if curr.deviation > max_deviation {
-                max_deviation = curr.deviation;
-            }
-
-            // 1. add the curve's next knot
-            knots.push(curr.curve_parameter);
-
-            // 2. the segment's Hermite end points and tangents (scaled by the span)
-            let p1 = prev.crv_pos();
-            let p4 = curr.crv_pos();
-            let scale = curr.curve_parameter - prev.curve_parameter;
-            let d1 = prev.crv_deriv() * scale;
-            let d2 = curr.crv_deriv() * scale;
-
-            // 3. cubic Hermite to cubic Bezier
-            let p2 = p1 + d1 / 3.0;
-            let p3 = p4 - d2 / 3.0;
-
-            // 4. add the points (don't duplicate segment end points)
-            ctrl_3d.extend([p2, p3, p4]);
-
-            // the uv curves
-            for (s, ctrl) in [SrfIndex::First, SrfIndex::Second]
+            // Not upstream (#17110): each span of a UV trim on a sphere is made monotone in
+            // its sweep coordinate wherever its 3D span is monotone in longitude, certified, or
+            // the whole intersection is refused (IntersectFailed); the trace's points stay.
+            // Cancellation is polled inside the fit
+            for (srf, ctrl) in [SrfIndex::First, SrfIndex::Second]
                 .into_iter()
                 .zip(&mut ctrl_uv)
             {
-                let pt1 = prev.uv_pos(s);
-                let pt4 = curr.uv_pos(s);
-                let drv1 = prev.uv_deriv(s) * scale;
-                let drv2 = curr.uv_deriv(s) * scale;
-                let pt2 = pt1 + drv1 / 3.0;
-                let pt3 = pt4 - drv2 / 3.0;
-                ctrl.extend([Vec3::from(pt2), Vec3::from(pt3), Vec3::from(pt4)]);
-            }
-            prev = curr;
-        }
-
-        // Not upstream (#17110): each span of a UV trim on a sphere is made monotone in
-        // its sweep coordinate wherever its 3D span is monotone in longitude, certified, or
-        // the whole intersection is refused (IntersectFailed); the trace's points stay.
-        // Cancellation is polled inside the fit
-        for (srf, ctrl) in [SrfIndex::First, SrfIndex::Second]
-            .into_iter()
-            .zip(&mut ctrl_uv)
-        {
-            let fitted = sphere_span::fit_monotone_sweep(
-                k,
-                self.surface(srf),
-                ctrl,
-                &ctrl_3d,
-                self.this_approx_tol_3d,
-            )?;
-            match fitted {
-                // the refitted trim's certified distance from the 3D curve joins the
-                // published deviation
-                Ok(fit) => max_deviation = max_deviation.max(fit.bound),
-                Err(why) => {
-                    return Err(SolidError::intersect(
-                        OP_FLUSH,
-                        IntersectFailure::SphereTrimNotCertified { why },
-                    ));
+                let fitted = sphere_span::fit_monotone_sweep(
+                    k,
+                    self.surface(srf),
+                    ctrl,
+                    &ctrl_3d,
+                    self.this_approx_tol_3d,
+                )?;
+                match fitted {
+                    // the refitted trim's certified distance from the 3D curve joins the
+                    // published deviation
+                    Ok(fit) => max_deviation = max_deviation.max(fit.bound),
+                    // a refit refused with the start span left out is built again with it
+                    // kept, as for a proof that fails, before the trace is refused
+                    Err(_) if skipped_start => {
+                        allow_start_skip = false;
+                        continue 'build;
+                    }
+                    Err(why) => {
+                        return Err(SolidError::intersect(
+                            OP_FLUSH,
+                            IntersectFailure::SphereTrimNotCertified { why },
+                        ));
+                    }
                 }
             }
-        }
+
+            if skipped_start && !self.first_span_proved(k, &ctrl_3d, &ctrl_uv, &knots)? {
+                allow_start_skip = false;
+                continue;
+            }
+            break (
+                knots,
+                ctrl_3d,
+                ctrl_uv,
+                max_deviation,
+                max_angle,
+                curve_type,
+            );
+        };
 
         // build the B-spline curves
         flush_crv(3, &ctrl_3d, &knots, &mut out.curves_3d)?;
@@ -1243,6 +1325,59 @@ impl SurfaceIntersector<'_> {
         }
         out.curve_types.push(curve_type);
         Ok(())
+    }
+
+    /// Not upstream (#31571): whether the first span of the controls `flush_curve` has built (the
+    /// controls as they will be emitted, after the sphere fit) is proved, over its whole length
+    /// and not at sample points, to keep each trim within the trace's 3D tolerance of the curve at
+    /// equal parameters: the two proved bounds, summed outward, are at most `this_approx_tol_3d`.
+    /// A bound that is missing or not finite is a refusal.
+    fn first_span_proved(
+        &self,
+        k: &Kernel,
+        ctrl_3d: &[Vec3],
+        ctrl_uv: &[Vec<Vec3>; 2],
+        knots: &[f64],
+    ) -> Result<bool> {
+        let (Some(&t0), Some(&t1)) = (knots.first(), knots.get(1)) else {
+            return Ok(false);
+        };
+        let mut curve = Vec::new();
+        flush_crv(
+            3,
+            ctrl_3d.get(..4).unwrap_or_default(),
+            &[t0, t1],
+            &mut curve,
+        )?;
+        let mut bounds = [0.0; 2];
+        for ((srf, uv), bound) in [SrfIndex::First, SrfIndex::Second]
+            .into_iter()
+            .zip(ctrl_uv)
+            .zip(&mut bounds)
+        {
+            let mut trim = Vec::new();
+            flush_crv(2, uv.get(..4).unwrap_or_default(), &[t0, t1], &mut trim)?;
+            let (Some(curve), Some(trim)) = (curve.first(), trim.first()) else {
+                return Ok(false);
+            };
+            let tol = self.this_approx_tol_3d;
+            let proved = trim_same_parameter_gap_bound_within(
+                k,
+                self.surface(srf),
+                curve,
+                trim,
+                [t0, t1],
+                1e-12,
+                [tol, tol],
+                None,
+            )?;
+            match proved {
+                Some(g) if g.is_finite() => *bound = g,
+                _ => return Ok(false),
+            }
+        }
+        let [g0, g1] = bounds;
+        Ok(sum_bounds(g0, g1).1 <= self.this_approx_tol_3d)
     }
 
     /// Not upstream: the points of `pnts` with each run of two or more points that lie within
