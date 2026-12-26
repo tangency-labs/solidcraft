@@ -674,6 +674,14 @@ fn held_by_definition(surface: &Surface) -> bool {
     matches!(surface, Surface::Blend { .. } | Surface::Sweep { .. } | Surface::BallPatch { .. })
 }
 
+/// Whether the surface of face `face` of `sheet`, as a tool cuts by it ([`face_patch`]), is all of
+/// it, however little of it the face covers: a plane, a cylinder, a cone, a sphere or a torus. Any
+/// other ends where its net does.
+pub(crate) fn tool_runs_on(sheet: &Body, face: usize) -> bool {
+    let surface = sheet.record().faces.get(face).map(|f| &f.surface);
+    matches!(surface, Some(Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }))
+}
+
 /// [`solidcore_ops::split::face_tool`], `None` where the question itself fails: the tool is then
 /// taken as it reaches, as before continuing was asked, so a tool that cut needs no answer to
 /// cut still (a cut that stops short is refused as stopping short). Cancelling is passed on.

@@ -7736,6 +7736,31 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
     Ok(())
 }
 
+/// [`check_kept`] of a Surface Fillet or Chamfer extended at further sides, before the feature
+/// ends, so that a refusal can still be answered with the nearest side alone. A body that passes
+/// is not checked again at the end ([`remember_checked_thread_output`]). A stop is passed on as
+/// it is. Nothing where each step made its own check; with the checks off, the build is no longer
+/// the one [`kernel::Validation::EachFeature`] would keep ([`kernel::not_recordable`]).
+fn check_every_side(before: &ModelState, after: &ModelState) -> Result<()> {
+    match EVAL_VALIDATION.get() {
+        kernel::Validation::EachFeature => {}
+        kernel::Validation::Off => {
+            kernel::not_recordable();
+            return Ok(());
+        }
+        kernel::Validation::EachStep => return Ok(()),
+    }
+    let prior = ShapeIndex::new(&before.bodies);
+    for b in after.bodies.iter().filter(|b| !prior.contains(&b.body)) {
+        match check_feature_body(&b.body) {
+            Ok(()) => remember_checked_thread_output(&b.name, &b.body),
+            Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+            Err(e) => return Err(kept_refused_with_faces(&b.name, e, &replaced(before, after)).into()),
+        }
+    }
+    Ok(())
+}
+
 /// [`check_kept`] of bodies whose checks were detached from them ([`kernel::detach_kept`]), by
 /// body name, in order: the first that fails is the feature's error, as there. `inputs` are the
 /// bodies the feature replaced ([`replaced`]), for that error.
@@ -28192,7 +28217,7 @@ fn grown_cut_tools(
 /// copy is named as a copy of what `f` built ([`crate::lineage::Operand::CopiedTool`]).
 fn surface_sheet_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
     let mut scratch = st.clone();
-    surface::eval(doc, vals, f, &mut scratch, &mut None)?;
+    surface::eval(doc, vals, f, &mut scratch, &mut None, &surface::SeamSides::new(kernel::ShortSides::Every))?;
     let made = scratch.bodies.split_off(st.bodies.len().min(scratch.bodies.len()));
     Ok(made
         .into_iter()
@@ -38629,10 +38654,35 @@ fn eval_feature(
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
+    // A Surface Fillet or Chamfer extends a surface that stops short of the other at every side the
+    // other is cut along. Whether the seams of them all can be blended is known only once they
+    // are, so where that is refused the feature is evaluated with the side nearest the other
+    // alone, as it was before it took them all, saying which it left short and why: what built
+    // then still builds, and what is refused is refused as it was (#36215). Where the nearest side
+    // comes down beside the other, it alone never built, and the refusal stands. (The snapshot is
+    // shallow, as the one above.)
+    let extending = matches!(&f.kind, FeatureKind::SurfaceFillet { extend: true, .. } | FeatureKind::SurfaceChamfer { extend: true, .. });
+    let before_every_side = extending.then(|| (st.clone(), warning.clone()));
+    let sides = surface::SeamSides::new(kernel::ShortSides::Every);
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
-        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
+        eval_feature_kind(
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+            &sides,
+        )
     };
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
@@ -38661,6 +38711,7 @@ fn eval_feature(
                 previous_import,
                 history,
                 sources,
+                &sides,
             );
             made.ok().map(|()| (again_st, again_warning))
         };
@@ -38689,6 +38740,40 @@ fn eval_feature(
                 result = Ok(());
             }
         }
+    }
+    // The check of the finished body is part of the blend's answer: left to the feature's end, it
+    // would refuse the seams of every side with nothing left to try.
+    if let (Ok(()), Some((before, _))) = (&result, before_every_side.as_ref().filter(|_| sides.extended_further())) {
+        result = check_every_side(before, st);
+    }
+    let mut left_short = sides.notes();
+    if let (Err(refused), Some((st0, warning0))) = (&result, before_every_side)
+        && let Some(short) = sides.left_short_for(refused)
+    {
+        (*st, *warning) = (st0, warning0);
+        kernel::failure::clear();
+        let nearest = surface::SeamSides::new(kernel::ShortSides::Nearest);
+        result = eval_feature_kind(
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+            &nearest,
+        );
+        left_short = short;
+        left_short.extend(nearest.notes());
+    }
+    if result.is_ok() {
+        left_short.into_iter().for_each(|note| append_warning(warning, note));
     }
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
@@ -38798,6 +38883,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
                 None,
                 &ReplayHistory { doc, results: &[], empty: st },
                 None,
+                &surface::SeamSides::new(kernel::ShortSides::Every),
             )
         });
         if result.is_err() {
@@ -38959,6 +39045,7 @@ fn eval_feature_kind(
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
+    sides: &surface::SeamSides,
 ) -> Result<()> {
     let resolved_feature: std::borrow::Cow<'_, Feature> = if !f.participant_features.is_empty()
         && !matches!(
@@ -39123,7 +39210,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceOffset { .. }
         | FeatureKind::SurfaceMidsurface { .. }
         | FeatureKind::SurfaceRuled { .. }
-        | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
+        | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning, sides),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
         FeatureKind::SurfaceFromNet { .. } => net_edit::eval_from_net(f, st),
         FeatureKind::EditFace { .. } => edit_face::eval(vals, f, st, warning),

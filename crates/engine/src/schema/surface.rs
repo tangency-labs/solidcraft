@@ -807,8 +807,9 @@ pub struct SurfaceTrimParams {
     /// Mutual trim only (with `with`), default false: the side of a surface that stops short of
     /// the other, nearest the other, is continued naturally up to the other's surface, or up to
     /// its sheet as it is where its faces lie on several surfaces (refused where part of the
-    /// extension would pass beside that sheet). Without it, a surface short of the other is
-    /// refused.
+    /// extension would pass beside that sheet). Where both stop short and neither reaches the
+    /// other as it is, both are continued until they meet. Without it, a surface short of the
+    /// other is refused.
     #[serde(default)]
     pub extend: Option<bool>,
     /// Mutual trim only (with `with`), default false: the kept pieces are sewn into `body`, and

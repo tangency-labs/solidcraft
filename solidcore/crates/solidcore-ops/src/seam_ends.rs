@@ -19,6 +19,8 @@ const RUNS_BACK: f64 = -1e-6;
 pub struct RunsOn {
     /// The face's index in the record.
     pub face: usize,
+    /// The seam edge that ends there, by its index in the record.
+    pub edge: usize,
     /// The plane through the seam's end, square to the seam there.
     pub square: Plane,
 }
@@ -98,6 +100,7 @@ pub fn faces_running_on(r: &Brep, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
                 if let Some(square) = Plane::from_normal(end, along) {
                     found.push(RunsOn {
                         face: f as usize,
+                        edge: e,
                         square,
                     });
                 }
@@ -184,7 +187,7 @@ mod tests {
         };
         let found = faces_running_on(&r, &BTreeSet::from([0]));
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].face, 1);
+        assert_eq!((found[0].face, found[0].edge), (1, 0));
         let (o, n) = (found[0].square.origin, found[0].square.normal());
         assert!((o - Vec3::new(20.0, 0.0, 0.0)).len() < 1e-12, "{o:?}");
         assert!(n.cross(Vec3::X).len() < 1e-12, "{n:?}");
