@@ -937,6 +937,28 @@ fn templated_file(dir: &std::path::Path, xs: &[u32]) -> String {
     path
 }
 
+/// Adds the product `name` to the file [`templated_file`] wrote at `path`, its entities from `#n`
+/// on: the cube once more, at (200, 60). `inside`: it is placed in the product "row", and has a
+/// second solid that can't be read; else it is a root.
+fn add_product(path: &str, n: usize, name: &str, inside: bool) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let id = |kind: &str| text.lines().find(|l| l.contains(&format!("={kind}("))).and_then(|l| l.split('=').next()).unwrap().to_string();
+    let (context, definition) = (id("PRODUCT_CONTEXT"), id("PRODUCT_DEFINITION_CONTEXT"));
+    let mut add = format!("#{n}=PRODUCT('{name}','{name}','',({context}));\n#{}=PRODUCT_DEFINITION_FORMATION('','',#{n});\n", n + 1);
+    add += &format!("#{}=PRODUCT_DEFINITION('design','',#{},{definition});\n", n + 2, n + 1);
+    add += &format!("#{}=CARTESIAN_POINT('',(200.,60.,0.));\n#{}=AXIS2_PLACEMENT_3D('',#{},$,$);\n", n + 3, n + 4, n + 3);
+    add += &format!("#{}=MAPPED_ITEM('',#9002,#{});\n", n + 5, n + 4);
+    add += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{});\n", n + 6, n + 2);
+    let lost = if inside { format!("#{},", n + 9) } else { String::new() };
+    add += &format!("#{}=SHAPE_REPRESENTATION('{name}',(#{},{lost}#9001),$);\n", n + 7, n + 5);
+    add += &format!("#{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{});\n", n + 8, n + 6, n + 7);
+    if inside {
+        add += &format!("#{}=MANIFOLD_SOLID_BREP('lost',#{});\n#{}=CLOSED_SHELL('',());\n", n + 9, n + 10, n + 10);
+        add += &format!("#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','{name}:1','',#9012,#{},$);\n", n + 11, n + 2);
+    }
+    std::fs::write(path, text.replace("ENDSEC;\nEND-ISO", &format!("{add}ENDSEC;\nEND-ISO"))).unwrap();
+}
+
 /// The boxes of the 10 mm cubes [`templated_file`] places at `xs`, `y` along Y, sorted.
 fn cubes_at(places: &[(i64, i64)]) -> Vec<[i64; 6]> {
     let mut out: Vec<_> = places.iter().map(|(x, y)| [x * 1000, y * 1000, 0, (x + 10) * 1000, (y + 10) * 1000, 10_000]).collect();
@@ -1015,6 +1037,55 @@ fn a_design_saved_with_a_step_template_keeps_its_body() {
     let r = run(&mut opened, "component.update_links", json!({}));
     assert_eq!(shown_boxes(&opened), cubes_at(&[(0, 0), (0, 20), (30, 20), (90, 20)]), "{r}");
     assert_eq!((&opened.doc.components, &opened.doc.occurrences), (&components, &occurrences), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The template such a design holds stays whatever else of the import the design deleted: here
+/// another root product, "spare". The changed file is read by Update Links, and as a design saved
+/// without its linked bodies is opened. A template whose own body the design deleted stays away.
+#[test]
+fn a_saved_step_template_stays_when_the_design_deleted_another_root() {
+    let dir = temp_dir("template-other-deleted");
+    let path = templated_file(&dir, &[0, 30, 60]);
+    add_product(&path, 9040, "spare", false);
+    // As 0.73.0 makes it: "cube", "machine" and "spare" below the import's own component, and
+    // nothing skipped.
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let top = s.doc.links.keys().next().copied().unwrap();
+    let mut older = (*s.doc).clone();
+    let cube = older.add_component(Some("cube"), top).unwrap();
+    let f = older.features.iter_mut().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })).unwrap();
+    let solidcraft_doc::FeatureKind::Import { skip, .. } = &mut f.kind else { panic!("no Import") };
+    let [template] = skip[..] else { panic!("the template alone is skipped: {skip:?}") };
+    skip.clear();
+    let name = "cube (template)".to_string();
+    f.body_names[template as usize] = name.clone();
+    older.body_components.insert(name, cube);
+    let mut older = Session::opened(older, None);
+    assert_eq!(shown_boxes(&older), cubes_at(&[(0, 0), (0, 20), (30, 20), (60, 20), (200, 60)]));
+
+    for (deleted, kept) in [("spare", true), ("cube", false)] {
+        run(&mut older, "component.delete", json!({"component": deleted}));
+        let design = |name: &str| dir.join(format!("{deleted}-{name}.sc")).to_string_lossy().to_string();
+        run(&mut older, "file.save_as", json!({"path": design("whole"), "linked_bodies": true}));
+        run(&mut older, "file.save_as", json!({"path": design("without"), "linked_bodies": false}));
+        let mut whole = Session::default();
+        run(&mut whole, "doc.open", json!({"path": design("whole")}));
+
+        templated_file(&dir, &[0, 30, 90]);
+        add_product(&path, 9040, "spare", false);
+        let r = run(&mut whole, "component.update_links", json!({}));
+        let mut without = Session::default();
+        run(&mut without, "doc.open", json!({"path": design("without")}));
+        for (s, how) in [(&whole, "updated"), (&without, "opened")] {
+            let shown = shown_boxes(s);
+            assert!(shown.contains(&cubes_at(&[(90, 20)])[0]), "{how} without {deleted}: the file is read again: {shown:?} {r}");
+            assert_eq!(shown.contains(&cubes_at(&[(0, 0)])[0]), kept, "{how} without {deleted}: {shown:?} {r}");
+        }
+        templated_file(&dir, &[0, 30, 60]);
+        add_product(&path, 9040, "spare", false);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

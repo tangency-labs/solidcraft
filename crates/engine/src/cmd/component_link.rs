@@ -346,10 +346,6 @@ struct StepImportMode {
     body_index: Option<usize>,
     /// Read by cadmpeg (`reader: cadmpeg`): the only reader whose STEP import holds records.
     cadmpeg: bool,
-    /// Build the file's templates too ([`solidcraft_kernel::StepImport::template_bodies`]), as
-    /// releases that did not know them did: the import holds bodies of every one of its several root
-    /// products. The design may use those bodies, and its components sit below one of those roots.
-    templates: bool,
 }
 
 fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportMode {
@@ -360,14 +356,11 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
     // show a later placement of a part (#37184).
     let flat_skip = step_import_flat(doc, link) && !step_import_nested(doc, comp, link);
     let flat_names = flat_skip && !doc.components.iter().any(|c| c.parent == comp);
-    let (body_index, cadmpeg, templates) = match doc.feature(link.feature).map(|f| &f.kind) {
-        Some(FeatureKind::Import { body_index, records, components, skip, .. }) => {
-            let every_root = components.len() > 1 && components.iter().all(|root| root.builds_any(skip) || !root.builds_any(&[]));
-            (*body_index, records.is_some(), every_root)
-        }
-        _ => (None, false, false),
+    let (body_index, cadmpeg) = match doc.feature(link.feature).map(|f| &f.kind) {
+        Some(FeatureKind::Import { body_index, records, .. }) => (*body_index, records.is_some()),
+        _ => (None, false),
     };
-    StepImportMode { flat_skip, flat_names, body_index, cadmpeg, templates }
+    StepImportMode { flat_skip, flat_names, body_index, cadmpeg }
 }
 
 /// `design`, the copy of `doc` a save writes, without the bodies of its linked designs and
@@ -1363,6 +1356,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
             });
             feature
         };
+        let mut feature = feature;
         let step_file = link.step_names.is_some();
         // Repairs affect the bodies on every open; ordinary read warnings only repeat
         // when the source changed. Shared reads retain the two lists separately.
@@ -1393,7 +1387,9 @@ pub(super) fn read_left_out_bodies_with_repairs(
         let mut update_source_names = false;
         // A STEP file that changed: what it made before, for its components to follow.
         let old_step = match doc.feature(link.feature).map(|f| &f.kind) {
-            Some(FeatureKind::Import { components, skip, .. }) if step_file && changed => {
+            Some(stored @ FeatureKind::Import { components, skip, .. }) if step_file && changed => {
+                let flat = step_import_mode(doc, comp, &link).flat_skip;
+                feature.import = super::file::import::keep_built_templates(&mut feature.kind, &feature.import, stored, flat);
                 Some(super::file::import::OldStep { tree: components.clone(), names: names_before.clone(), skip: skip.clone() })
             }
             _ => None,
@@ -2870,18 +2866,11 @@ fn source_bodies(
     let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
     let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index)
         .map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
-    if mode.templates && !feature.import.template_bodies.is_empty() {
-        // A copy, so the shared import other reads of the same file find is not changed.
-        let mut import = (*feature.import).clone();
-        import.template_bodies.clear();
-        feature.import = std::sync::Arc::new(import);
-    }
     // Assembly body slots and offsets are retained by the Import feature, like body names.
     // Repeated placements must remain skipped rather than being imported a second time, where
     // components below the link's show them; a flattened import has none, and builds them all.
     if let FeatureKind::Import { skip, .. } = &mut feature.kind {
-        let import = &feature.import;
-        *skip = if mode.flat_skip { super::file::import::template_skip(import) } else { super::file::import::step_skip(import) };
+        *skip = super::file::import::linked_step_skip(&feature.import, mode.flat_skip);
     }
     if mode.flat_names {
         feature.body_names = solidcraft_io::flat_body_names(&feature.import, &feature.body_names);
@@ -5957,13 +5946,19 @@ fn apply_evaluated_link(
     old: &ImportSource,
     file: &Path,
     before: Option<std::sync::Arc<solidcraft_doc::ModelState>>,
-    eval: EvaluatedLink,
+    mut eval: EvaluatedLink,
     keep: tree::Keep,
 ) -> Result<()> {
     // The model before the link's bodies are replaced: a joint that stays where it is when the
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = keep.structure().then(|| ctx.s.model.state());
-    let import = eval.import.clone();
+    let step_mode = step_import_mode(&ctx.s.doc, comp, link);
+    let import = match ctx.s.doc.feature(link.feature).map(|f| &f.kind) {
+        Some(stored) if link.step_names.is_some() => {
+            super::file::import::keep_built_templates(&mut eval.kind, &eval.import, stored, step_mode.flat_skip)
+        }
+        _ => eval.import.clone(),
+    };
     ctx.kept_imports.push(eval.import);
     ctx.link_warnings[slot].extend(eval.warnings);
     ctx.link_warnings[slot].extend(eval.repair_notes);
@@ -6031,7 +6026,7 @@ fn apply_evaluated_link(
     let mut realigned = None;
     // The old names are read as the new ones were: a STEP link's own naming (source_bodies).
     let naming = link.step_names.as_deref().and_then(solidcraft_io::StepNames::parse).unwrap_or_default();
-    let flat_names = step_import_mode(&ctx.s.doc, comp, link).flat_names;
+    let flat_names = step_mode.flat_names;
     let (old_names, other_bodies) = feature_body_context_excluding(ctx.s, link.feature, ctx.realigned_features);
     let mut unpinned_inherited = if old_names.is_empty() && link.step_names.is_none() {
         realign_unpinned_inherited(&ctx.s.doc, &link.inherited, &eval.body_names)

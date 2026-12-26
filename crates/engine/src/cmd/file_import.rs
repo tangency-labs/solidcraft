@@ -254,6 +254,60 @@ pub(crate) fn template_skip(imp: &StepImport) -> Vec<u64> {
     imp.template_bodies.iter().map(|b| *b as u64).collect()
 }
 
+/// The bodies a linked STEP file's Import feature skips. `flat`: it shows every placement itself.
+pub(crate) fn linked_step_skip(imp: &StepImport, flat: bool) -> Vec<u64> {
+    if flat { template_skip(imp) } else { step_skip(imp) }
+}
+
+/// Each root product with what finds it in another read of its file: its name, and its place among
+/// the roots of that name. The names an exporting program makes up count as one, for it may number
+/// them anew.
+fn keyed_roots(tree: &[StepNode]) -> Vec<((&str, usize), &StepNode)> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    tree.iter()
+        .map(|root| {
+            let name = if solidcraft_io::translator_name(&root.name) { "" } else { root.name.trim() };
+            let nth = seen.entry(name).or_default();
+            *nth += 1;
+            ((name, *nth), root)
+        })
+        .collect()
+}
+
+/// Keep a linked STEP file's templates that its Import feature `stored` built, as releases that did
+/// not know templates did: the design may use their bodies. Each template goes by its own root
+/// product alone, whatever the design deleted of the others. `kind` is the feature the file gives
+/// now, `imp` the file as read and `flat` as in [`linked_step_skip`]. Returns the file with the
+/// templates still left out.
+pub(crate) fn keep_built_templates(
+    kind: &mut FeatureKind,
+    imp: &std::sync::Arc<StepImport>,
+    stored: &FeatureKind,
+    flat: bool,
+) -> std::sync::Arc<StepImport> {
+    let (FeatureKind::Import { skip, .. }, FeatureKind::Import { components: was, skip: was_skipped, .. }) = (kind, stored) else {
+        return imp.clone();
+    };
+    if imp.template_bodies.is_empty() {
+        return imp.clone();
+    }
+    let was: HashMap<(&str, usize), &StepNode> = keyed_roots(was).into_iter().collect();
+    let kept: BTreeSet<usize> = keyed_roots(&imp.tree)
+        .into_iter()
+        .filter(|(_, root)| root.bodies.iter().any(|b| imp.template_bodies.binary_search(b).is_ok()))
+        .filter(|(key, _)| was.get(key).is_some_and(|root| root.builds_any(was_skipped)))
+        .flat_map(|(_, root)| root.bodies.iter().copied())
+        .collect();
+    if kept.is_empty() {
+        return imp.clone();
+    }
+    // A copy, so the shared import other reads of the same file find is not changed.
+    let mut import = (**imp).clone();
+    import.template_bodies.retain(|b| !kept.contains(b));
+    *skip = linked_step_skip(&import, flat);
+    std::sync::Arc::new(import)
+}
+
 fn has_bodies(node: &StepNode, depth: usize) -> bool {
     !node.bodies.is_empty() || (depth < 64 && node.children.iter().any(|c| has_bodies(c, depth + 1)))
 }
