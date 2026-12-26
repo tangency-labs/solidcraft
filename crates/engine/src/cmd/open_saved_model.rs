@@ -1272,11 +1272,300 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     }
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
     let mut said = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
+    let steps = s.undo.len();
+    let displaced = restore_shifted_body_names(s, saved, &saved_state);
     let (opened, built, rebuilt) = (s.doc.clone(), saved.built_features(), s.model.state());
     let new = new_bodies(&opened, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
     said.extend(keep_bodies(s, (saved, &opened), &saved_state, &built, None).0);
+    said.extend(leave_out_displaced(s, &displaced, &saved_state, &rebuilt));
     said.extend(shown_new(&new, &rebuilt, s, str::to_string));
+    // One undo step for all of it (after `settle_built_again`, which is part of the open).
+    if s.undo.len() > steps {
+        s.undo.truncate(steps + 1);
+    }
     said
+}
+
+/// A free name for a newly built body that had taken `stolen`, a saved body's name.
+fn allocate_fresh_body_name(stolen: &str, taken: impl Fn(&str) -> bool) -> String {
+    if solidcraft_doc::is_counted_body_name(stolen) {
+        return (1..100_002usize).map(|i| format!("Body{i}")).find(|c| !taken(c)).unwrap_or_else(|| "Body1".into());
+    }
+    let base = solidcraft_doc::disambiguated_body_name_base(stolen).unwrap_or(stolen);
+    solidcraft_doc::copy_name(base, taken)
+}
+
+/// Give rebuilt bodies that came out the same shape and place as saved ones, under other names
+/// (for instance because a step now makes an extra body, #40742), their saved names back on the
+/// feature that makes them so they stay parametric instead of being frozen as fixed copies.
+/// Returns the newly built bodies that had taken a saved body's name and were moved to a fresh
+/// name (`(name, feature)`), so [`leave_out_displaced`] can leave them out while Undo restores the
+/// raw rebuild.
+fn restore_shifted_body_names(s: &mut Session, saved: &SavedModel, saved_state: &ModelState) -> Vec<(String, u64)> {
+    if differing(saved_state, &s.model, &s.doc).is_empty() {
+        return Vec::new();
+    }
+    let built = saved.built_features();
+    let states = saved.states_after().ok().unwrap_or_default();
+    let mut saved_after: BTreeMap<u64, Arc<ModelState>> = BTreeMap::new();
+    if let Some(records) = saved.records.get("features").and_then(serde_json::Value::as_array) {
+        for (record, state) in records.iter().zip(states) {
+            if let (Some(id), Some(state)) = (record.get("id").and_then(serde_json::Value::as_u64), state) {
+                saved_after.insert(id, state);
+            }
+        }
+    }
+    let mut all_saved_names: BTreeSet<String> = saved_state.bodies.iter().map(|b| b.name.clone()).collect();
+    for state in saved_after.values() {
+        all_saved_names.extend(state.bodies.iter().map(|b| b.name.clone()));
+    }
+    let mut used_names: BTreeSet<String> = all_saved_names.clone();
+    used_names.extend(saved_state.reserved_body_names.iter().cloned());
+
+    let clean = !s.document_differs();
+    let working_before_all = super::working_features(s);
+    let mut before_snap: Option<Snapshot> = None;
+    let mut any_changed = false;
+    let mut displaced_new: Vec<(String, u64)> = Vec::new();
+    let feature_ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+
+    for f_id in feature_ids {
+        if !built.contains(&f_id) {
+            continue;
+        }
+        let Some(f) = s.doc.feature(f_id) else { continue };
+        if matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::FrameMember { .. }) {
+            continue;
+        }
+        let Some(r) = s.model.result(f_id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else {
+            continue;
+        };
+        let state_after = r.state.clone();
+        let layout = state_after.pattern_body_layout(f_id).cloned();
+        let left_out = state_after.pattern_left_out(f_id).to_vec();
+        let now_made: Vec<&ModelBody> = state_after.bodies.iter().filter(|b| b.feature == f_id && !b.kept_removed).collect();
+        if now_made.is_empty()
+            || now_made.iter().any(|b| b.split_from.is_some() || linked_component(&s.doc, b).is_some())
+            || f.pieces_touch(now_made.len(), layout.as_ref())
+        {
+            continue;
+        }
+        let was_state = saved_after.get(&f_id).map_or(saved_state, Arc::as_ref);
+        let was_made: Vec<&ModelBody> = was_state.bodies.iter().filter(|b| b.feature == f_id && !b.kept_removed && b.split_from.is_none()).collect();
+        // Only restore shifted names when this step built at least as many bodies as saved (an
+        // extra body moved names on, or pieces changed order). When a step builds fewer bodies,
+        // the missing saved bodies must stay paired with a rebuilt one for `timeline.use_rebuilt`.
+        if was_made.is_empty() || now_made.len() < was_made.len() {
+            continue;
+        }
+
+        // Pass 1: exact name and geometry match.
+        let mut matched_was: Vec<Option<usize>> = vec![None; now_made.len()];
+        let mut was_used = vec![false; was_made.len()];
+        for (slot, nb) in matched_was.iter_mut().zip(&now_made) {
+            if let Some(wi) = was_made.iter().zip(&was_used).position(|(wb, &used)| !used && wb.name == nb.name && difference(wb, Some(nb)).is_none())
+            {
+                *slot = Some(wi);
+                if let Some(flag) = was_used.get_mut(wi) {
+                    *flag = true;
+                }
+            }
+        }
+        // Pass 2: same geometry under another name (shifted or reordered).
+        let mut shifted_any = false;
+        for (slot, nb) in matched_was.iter_mut().zip(&now_made) {
+            if slot.is_some() {
+                continue;
+            }
+            if let Some(wi) = was_made.iter().zip(&was_used).position(|(wb, &used)| !used && difference(wb, Some(nb)).is_none()) {
+                *slot = Some(wi);
+                if let Some(flag) = was_used.get_mut(wi) {
+                    *flag = true;
+                }
+                shifted_any = true;
+            }
+        }
+        // Saved bodies of this feature that did not match (for instance, one whose shape changed).
+        let unmatched_was_names: BTreeSet<&str> =
+            was_made.iter().zip(&was_used).filter(|&(_, &used)| !used).map(|(wb, _)| wb.name.as_str()).collect();
+        // A newly made body of this feature may have taken the saved name of a later feature's body
+        // (for instance Extrude taking the name of a mirrored, patterned or moved copy).
+        let stole_later = matched_was
+            .iter()
+            .zip(&now_made)
+            .any(|(matched, nb)| matched.is_none() && !unmatched_was_names.contains(nb.name.as_str()) && all_saved_names.contains(&nb.name));
+        if !shifted_any && !stole_later {
+            continue;
+        }
+
+        // Pass 3: build the desired name for every output slot of this feature.
+        let mut desired: Vec<String> = vec![String::new(); now_made.len()];
+        let mut chosen: BTreeSet<String> = BTreeSet::new();
+        for (slot, matched) in desired.iter_mut().zip(&matched_was) {
+            if let Some(wi) = *matched
+                && let Some(wb) = was_made.get(wi)
+            {
+                *slot = wb.name.clone();
+                chosen.insert(wb.name.clone());
+            }
+        }
+        let before_state = s.model.state_before(f_id);
+        // Reserve non-conflicting unmatched outputs before allocating fresh names for displaced
+        // ones, so a displaced body never steals a sibling output's free name.
+        for ((slot, matched), nb) in desired.iter_mut().zip(&matched_was).zip(&now_made) {
+            if matched.is_some() {
+                continue;
+            }
+            let keep_own = (unmatched_was_names.contains(nb.name.as_str()) || !all_saved_names.contains(&nb.name))
+                && !chosen.contains(&nb.name)
+                && before_state.body(&nb.name).is_none();
+            if keep_own {
+                chosen.insert(nb.name.clone());
+                *slot = nb.name.clone();
+            }
+        }
+        let mut feature_displaced: Vec<String> = Vec::new();
+        for ((slot, matched), nb) in desired.iter_mut().zip(&matched_was).zip(&now_made) {
+            if matched.is_some() || !slot.is_empty() {
+                continue;
+            }
+            let taken = |c: &str| used_names.contains(c) || chosen.contains(c) || before_state.body(c).is_some();
+            let fresh = allocate_fresh_body_name(&nb.name, taken);
+            feature_displaced.push(fresh.clone());
+            chosen.insert(fresh.clone());
+            *slot = fresh;
+        }
+        if now_made.iter().zip(&desired).all(|(nb, want)| nb.name == *want) {
+            continue;
+        }
+
+        let prev_doc = s.doc.clone();
+        let mut doc: Document = (*s.doc).clone();
+        let Some(f_mut) = doc.feature_mut(f_id) else { continue };
+        let old_requested = f_mut.requested_body_names.clone();
+        f_mut.pin_body_names(&desired, &left_out, layout.as_ref());
+        if !old_requested.is_empty() {
+            let slots = f_mut
+                .pattern_pins(&desired, &left_out, layout.as_ref())
+                .map_or_else(|| f_mut.body_name_slots_left_out(desired.len(), &left_out), |(_, slots)| slots);
+            let old_req_set: BTreeSet<&str> = old_requested.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
+            for (((slot, name), matched), nb) in slots.iter().zip(&desired).zip(&matched_was).zip(&now_made) {
+                if matched.is_some() {
+                    if old_req_set.contains(name.as_str()) {
+                        f_mut.set_requested_body_name(*slot, name);
+                    } else if nb.name != *name {
+                        f_mut.set_requested_body_name(*slot, "");
+                    }
+                } else if feature_displaced.iter().any(|d| d == name) {
+                    f_mut.set_requested_body_name(*slot, "");
+                }
+            }
+        }
+
+        before_snap.get_or_insert_with(|| Snapshot::of(s, LABEL));
+        s.set_doc(doc);
+        s.refresh();
+
+        let ok = s.model.result(f_id).filter(|r| r.error.is_none() && !r.skipped).is_some_and(|r| {
+            matched_was.iter().zip(&desired).all(|(matched, want)| match *matched {
+                Some(wi) => was_made.get(wi).is_some_and(|wb| difference(wb, r.state.body(want)).is_none()),
+                None => true,
+            })
+        });
+        if ok {
+            any_changed = true;
+            used_names.extend(feature_displaced.iter().cloned());
+            displaced_new.extend(feature_displaced.into_iter().map(|name| (name, f_id)));
+        } else {
+            s.set_doc((*prev_doc).clone());
+            s.refresh();
+        }
+    }
+
+    let Some(before) = before_snap.filter(|_| any_changed) else {
+        return Vec::new();
+    };
+    if !super::newly_failing_features(s, &working_before_all).is_empty() {
+        s.set_doc((*before.doc).clone());
+        s.refresh();
+        return Vec::new();
+    }
+    if s.read_only && clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+    s.undo.push(before);
+    s.trim_undo_history();
+    displaced_new
+}
+
+/// The measured volume of `name` in `rebuilt`, formatted for open warnings.
+fn body_size(rebuilt: &ModelState, name: &str) -> String {
+    let volume = rebuilt.body(name).and_then(|body| solidcraft_kernel::measure(&body.body).ok()).map(|m| m.volume).filter(|v| *v > 0.0);
+    volume.map_or_else(String::new, |v| if v < 0.001 { " (less than 0.001 mm³)".into() } else { format!(" ({v:.3} mm³)") })
+}
+
+/// Leave out the newly built bodies in `displaced` that had taken a saved body's name and are still
+/// present after [`keep_bodies`]: each is hidden by a Remove feature so the design opens as saved,
+/// while Undo shows the raw rebuild. If removing a group fails or breaks a later feature, it is
+/// rolled back so [`shown_new`] reports it as shown instead.
+fn leave_out_displaced(s: &mut Session, displaced: &[(String, u64)], saved_state: &ModelState, rebuilt: &ModelState) -> Vec<String> {
+    if displaced.is_empty() {
+        return Vec::new();
+    }
+    let clean = !s.document_differs();
+    let mut by_feature: Vec<(u64, Vec<String>)> = Vec::new();
+    for (name, f_id) in displaced {
+        if saved_state.body(name).is_some() || s.model.state().body(name).is_none() {
+            continue;
+        }
+        if let Some((_, list)) = by_feature.iter_mut().find(|(id, _)| id == f_id) {
+            if !list.iter().any(|n| n == name) {
+                list.push(name.clone());
+            }
+        } else {
+            by_feature.push((*f_id, vec![name.clone()]));
+        }
+    }
+    let mut warnings = Vec::new();
+    let mut changed = false;
+    for (f_id, bodies) in by_feature {
+        let state = s.model.state();
+        let bodies: Vec<String> = bodies.into_iter().filter(|b| state.body(b).is_some()).collect();
+        if bodies.is_empty() {
+            continue;
+        }
+        let working = super::working_features(s);
+        let prev_doc = s.doc.clone();
+        let mut doc: Document = (*s.doc).clone();
+        let name = free_name(&doc, format!("Remove {}", bodies.join(", ")));
+        let remove = FeatureKind::Remove { bodies: bodies.iter().cloned().map(BodyName).collect(), body_features: Vec::new() };
+        let component = doc.feature(f_id).map(|f| f.component);
+        let Ok(id) = doc.add_feature(remove, Some(&name)) else { continue };
+        if let (Some(f), Some(component)) = (doc.feature_mut(id), component) {
+            f.component = component;
+        }
+        s.set_doc(doc);
+        s.refresh();
+        let now = s.model.state();
+        if bodies.iter().all(|b| now.body(b).is_none()) && super::newly_failing_features(s, &working).is_empty() {
+            changed = true;
+            for body in &bodies {
+                let size = body_size(rebuilt, body);
+                warnings.push(format!(
+                    "{body}{size} was not in the design when it was saved: this version of SolidCraft builds it from the same steps. It is left out; Undo shows it"
+                ));
+            }
+        } else {
+            s.set_doc((*prev_doc).clone());
+            s.refresh();
+        }
+    }
+    if changed && s.read_only && clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+    warnings
 }
 
 /// The bodies of `rebuilt`, the rebuild of `doc`, that the saved model `saved` does not have. One that
@@ -1294,8 +1583,7 @@ fn shown_new(new: &[String], rebuilt: &ModelState, s: &Session, now_called: impl
     new.iter()
         .filter(|name| now.body(&now_called(name)).is_some())
         .map(|name| {
-            let volume = rebuilt.body(name).and_then(|body| solidcraft_kernel::measure(&body.body).ok()).map(|m| m.volume).filter(|v| *v > 0.0);
-            let size = volume.map_or_else(String::new, |v| if v < 0.001 { " (less than 0.001 mm³)".into() } else { format!(" ({v:.3} mm³)") });
+            let size = body_size(rebuilt, name);
             format!(
                 "{}{size} was not in the design when it was saved: this version of SolidCraft builds it from the same steps. It is shown; if it should not be there, remove it",
                 now_called(name)

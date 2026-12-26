@@ -2164,3 +2164,234 @@ fn a_linked_design_with_two_equal_bodies_keeps_both() {
     s.execute("component.insert_design", &json!({"path": part})).unwrap();
     assert_eq!(volumes(&s).len(), 2);
 }
+
+/// #40742: when a rebuild makes an extra body in a feature and shifts later bodies on by one name,
+/// the matching bodies keep their saved names on their parametric feature instead of being frozen
+/// as static `Saved Model` copies, so edits to earlier features still update them, the new piece is
+/// left out so the design opens as saved, and Undo right after opening restores the raw rebuild.
+#[test]
+fn a_rebuilt_body_that_only_shifted_by_name_stays_parametric() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Extrude of two plates (40x40x1 = 1600 mm³, 30x40x1 = 1200 mm³) where the rebuild inserts
+    //    a 5x5x1 = 25 mm³ middle piece, shifting `A (2)` to `A (3)`.
+    let mut old = Session::default();
+    old.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    old.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    old.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    old.execute("sketch.finish", &json!({})).unwrap();
+    old.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let saved = old.model.saved(&old.doc).unwrap();
+    assert_eq!(volumes(&old), [("A".to_string(), 1600.0), ("A (2)".to_string(), 1200.0)]);
+
+    let mut rebuilt_doc_s = Session::default();
+    rebuilt_doc_s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    rebuilt_doc_s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    rebuilt_doc_s.execute("sketch.rectangle.two_point", &json!({"p0": [45, 0], "p1": [50, 5]})).unwrap();
+    rebuilt_doc_s.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    rebuilt_doc_s.execute("sketch.finish", &json!({})).unwrap();
+    rebuilt_doc_s.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let mut doc = (*rebuilt_doc_s.doc).clone();
+    doc.features[1].body_names = old.doc.features[1].body_names.clone();
+    let path = with_stale_model(dir.path(), "shifted.sc", &doc, &saved);
+
+    for (mut s, said) in opened_both_ways(&path) {
+        assert!(!said.contains("Saved Model"), "A (2) must not be frozen as a fixed copy: {said}");
+        assert!(said.contains("A (3)") && said.contains("was not in the design when it was saved") && said.contains("left out"), "{said}");
+        assert!(s.kept_as_saved().is_empty(), "no body kept as fixed copy: {:?}", s.kept_as_saved());
+        assert_eq!(volumes(&s).len(), 2, "opens with saved bodies only: {:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1200.0).abs() < 1e-6);
+
+        // Editing the Extrude from 1 mm to 2 mm must update BOTH A and A (2).
+        let extrude = s.doc.features[1].name.clone();
+        s.execute("timeline.edit", &json!({"feature": extrude, "set": {"extent.distance": 2}})).unwrap();
+        assert_eq!(volumes(&s).len(), 2, "new piece stays left out after edit: {:?}", volumes(&s));
+        assert!((volume(&s, "A") - 3200.0).abs() < 1e-6, "A after edit: {}", volume(&s, "A"));
+        assert!((volume(&s, "A (2)") - 2400.0).abs() < 1e-6, "A (2) after edit: {}", volume(&s, "A (2)"));
+
+        // Save and reopen: still parametric, no warnings, same volumes.
+        let again = dir.path().join("shifted_again.sc");
+        s.execute("file.save", &json!({"path": again})).unwrap();
+        for (reopened, resaid) in opened_both_ways(&again) {
+            assert!(resaid.is_empty(), "no warnings on reopen: {resaid}");
+            assert!((volume(&reopened, "A") - 3200.0).abs() < 1e-6);
+            assert!((volume(&reopened, "A (2)") - 2400.0).abs() < 1e-6);
+        }
+
+        // Undo the edit, then Undo the open adjustment -> raw rebuilt design (A (2) = 25, A (3) = 1200).
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), 3, "raw rebuild after undo: {:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 25.0).abs() < 1e-6);
+        assert!((volume(&s, "A (3)") - 1200.0).abs() < 1e-6);
+    }
+
+    // 2. Three plates where the extra piece shifts two saved plates (`A (2)` -> `A (3)`, `A (3)` -> `A (4)`).
+    let mut old3 = Session::default();
+    old3.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    old3.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    old3.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    old3.execute("sketch.rectangle.two_point", &json!({"p0": [100, 0], "p1": [120, 40]})).unwrap();
+    old3.execute("sketch.finish", &json!({})).unwrap();
+    old3.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let saved3 = old3.model.saved(&old3.doc).unwrap();
+    assert_eq!(volumes(&old3), [("A".to_string(), 1600.0), ("A (2)".to_string(), 1200.0), ("A (3)".to_string(), 800.0)]);
+
+    let mut new3 = Session::default();
+    new3.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    new3.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    new3.execute("sketch.rectangle.two_point", &json!({"p0": [45, 0], "p1": [50, 5]})).unwrap();
+    new3.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    new3.execute("sketch.rectangle.two_point", &json!({"p0": [100, 0], "p1": [120, 40]})).unwrap();
+    new3.execute("sketch.finish", &json!({})).unwrap();
+    new3.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let mut doc3 = (*new3.doc).clone();
+    doc3.features[1].body_names = old3.doc.features[1].body_names.clone();
+    let path3 = with_stale_model(dir.path(), "shifted_three.sc", &doc3, &saved3);
+
+    for (mut s, said) in opened_both_ways(&path3) {
+        assert!(!said.contains("Saved Model"), "{said}");
+        assert!(said.contains("A (4)") && said.contains("left out"), "{said}");
+        assert_eq!(volumes(&s).len(), 3, "{:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1200.0).abs() < 1e-6);
+        assert!((volume(&s, "A (3)") - 800.0).abs() < 1e-6);
+        let extrude = s.doc.features[1].name.clone();
+        s.execute("timeline.edit", &json!({"feature": extrude, "set": {"extent.distance": 2}})).unwrap();
+        assert!((volume(&s, "A") - 3200.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 2400.0).abs() < 1e-6);
+        assert!((volume(&s, "A (3)") - 1600.0).abs() < 1e-6);
+    }
+
+    // 3. Mirrored, patterned, and moved copies whose saved name (`A (2)`) was taken by an extra
+    //    piece from Extrude, with a downstream in-place Move on `A (2)`.
+    let copy_cases: [(&str, &str, serde_json::Value); 3] = [
+        ("shifted_mirror.sc", "solid.mirror", json!({"bodies": ["A"], "plane": "YZ"})),
+        ("shifted_pattern.sc", "solid.pattern.rectangular", json!({"bodies": ["A"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 80})),
+        ("shifted_move.sc", "solid.move", json!({"bodies": ["A"], "translate": [80, 0, 0], "copy": true})),
+    ];
+    for (file, cmd, params) in copy_cases {
+        let mut old_c = Session::default();
+        old_c.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        old_c.execute("sketch.rectangle.two_point", &json!({"p0": [10, 0], "p1": [50, 40]})).unwrap();
+        old_c.execute("sketch.finish", &json!({})).unwrap();
+        old_c.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+        old_c.execute(cmd, &params).unwrap();
+        old_c.execute("solid.move", &json!({"bodies": ["A (2)"], "translate": [0, 0, 5]})).unwrap();
+        let saved_c = old_c.model.saved(&old_c.doc).unwrap();
+        assert_eq!(volumes(&old_c), [("A".to_string(), 1600.0), ("A (2)".to_string(), 1600.0)], "{file}");
+
+        let mut new_c = Session::default();
+        new_c.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        new_c.execute("sketch.rectangle.two_point", &json!({"p0": [10, 0], "p1": [50, 40]})).unwrap();
+        new_c.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [65, 5]})).unwrap();
+        new_c.execute("sketch.finish", &json!({})).unwrap();
+        new_c.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+        new_c.execute(cmd, &params).unwrap();
+        new_c.execute("solid.move", &json!({"bodies": ["A (2)"], "translate": [0, 0, 5]})).unwrap();
+        let mut doc_c = (*new_c.doc).clone();
+        doc_c.features[1].body_names = old_c.doc.features[1].body_names.clone();
+        doc_c.features[2].body_names = old_c.doc.features[2].body_names.clone();
+        let path_c = with_stale_model(dir.path(), file, &doc_c, &saved_c);
+
+        for (mut s, said) in opened_both_ways(&path_c) {
+            assert!(!said.contains("Saved Model"), "{file}: copy must not be frozen: {said}");
+            assert!(said.contains("A (3)") && said.contains("left out"), "{file}: {said}");
+            assert_eq!(volumes(&s).len(), 2, "{file}: {:?}", volumes(&s));
+            assert!((volume(&s, "A") - 1600.0).abs() < 1e-6, "{file}");
+            assert!((volume(&s, "A (2)") - 1600.0).abs() < 1e-6, "{file}");
+            let extrude = s.doc.features[1].name.clone();
+            s.execute("timeline.edit", &json!({"feature": extrude, "set": {"extent.distance": 2}})).unwrap();
+            assert!((volume(&s, "A") - 3200.0).abs() < 1e-6, "{file}");
+            assert!((volume(&s, "A (2)") - 3200.0).abs() < 1e-6, "{file}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(volumes(&s).len(), 3, "{file}: raw rebuild after undo: {:?}", volumes(&s));
+        }
+    }
+
+    // 4. Mixed case: `A` genuinely changed shape (1600 -> 1520 mm³) while `A (2)` (1200 mm³) only
+    //    shifted because of a 25 mm³ extra piece. `A` is kept as saved, `A (2)` stays parametric,
+    //    and the new 25 mm³ `A (3)` is left out.
+    let mut mixed_new = Session::default();
+    mixed_new.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    mixed_new.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [38, 40]})).unwrap();
+    mixed_new.execute("sketch.rectangle.two_point", &json!({"p0": [45, 0], "p1": [50, 5]})).unwrap();
+    mixed_new.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    mixed_new.execute("sketch.finish", &json!({})).unwrap();
+    mixed_new.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let mut doc_mixed = (*mixed_new.doc).clone();
+    doc_mixed.features[1].body_names = old.doc.features[1].body_names.clone();
+    let path_mixed = with_stale_model(dir.path(), "shifted_mixed.sc", &doc_mixed, &saved);
+
+    for (mut s, said) in opened_both_ways(&path_mixed) {
+        assert!(said.contains("A Saved Model") && !said.contains("A (2) Saved Model"), "{said}");
+        assert!(said.contains("A (3)") && said.contains("left out"), "{said}");
+        assert_eq!(volumes(&s).len(), 2, "{:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1200.0).abs() < 1e-6);
+        let extrude = s.doc.features[1].name.clone();
+        s.execute("timeline.edit", &json!({"feature": extrude, "set": {"extent.distance": 2}})).unwrap();
+        // `A` stays frozen at 1600 mm³, while `A (2)` updates parametrically to 2400 mm³.
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 2400.0).abs() < 1e-6);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), 3, "raw rebuild after undo: {:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1520.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 25.0).abs() < 1e-6);
+        assert!((volume(&s, "A (3)") - 1200.0).abs() < 1e-6);
+    }
+
+    // 5. Non-conflicting extra output (`A (3)`) stays shown when a displaced sibling (`A (2)` that
+    //    stole a mirrored copy's name) gets a fresh name (`A (4)`), and reordered outputs move
+    //    `requested_body_names` without duplicating requests across slots.
+    let mut old_m2 = Session::default();
+    old_m2.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    old_m2.execute("sketch.rectangle.two_point", &json!({"p0": [10, 0], "p1": [50, 40]})).unwrap();
+    old_m2.execute("sketch.finish", &json!({})).unwrap();
+    old_m2.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    old_m2.execute("solid.mirror", &json!({"bodies": ["A"], "plane": "YZ"})).unwrap();
+    let saved_m2 = old_m2.model.saved(&old_m2.doc).unwrap();
+
+    let mut new_m2 = Session::default();
+    new_m2.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    new_m2.execute("sketch.rectangle.two_point", &json!({"p0": [10, 0], "p1": [50, 40]})).unwrap();
+    new_m2.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [65, 5]})).unwrap();
+    new_m2.execute("sketch.rectangle.two_point", &json!({"p0": [70, 0], "p1": [76, 6]})).unwrap();
+    new_m2.execute("sketch.finish", &json!({})).unwrap();
+    new_m2.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    new_m2.execute("solid.mirror", &json!({"bodies": ["A"], "plane": "YZ"})).unwrap();
+    let mut doc_m2 = (*new_m2.doc).clone();
+    doc_m2.features[1].body_names = old_m2.doc.features[1].body_names.clone();
+    doc_m2.features[2].body_names = old_m2.doc.features[2].body_names.clone();
+    let path_m2 = with_stale_model(dir.path(), "shifted_two_extra.sc", &doc_m2, &saved_m2);
+    for (s, said) in opened_both_ways(&path_m2) {
+        assert!(!said.contains("Saved Model"), "{said}");
+        assert!(said.contains("A (4)") && said.contains("left out"), "{said}");
+        assert!(said.contains("A (3)") && said.contains("It is shown"), "{said}");
+        assert_eq!(volumes(&s).len(), 3, "{:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (3)") - 36.0).abs() < 1e-6);
+    }
+
+    let mut swapped = Session::default();
+    swapped.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    swapped.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    swapped.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    swapped.execute("sketch.finish", &json!({})).unwrap();
+    swapped.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let mut doc_swapped = (*swapped.doc).clone();
+    doc_swapped.features[1].body_names = vec!["A".into(), "A (2)".into()];
+    doc_swapped.features[1].requested_body_names = vec!["A".into()];
+    let path_swapped = with_stale_model(dir.path(), "swapped_requests.sc", &doc_swapped, &saved);
+    for (s, said) in opened_both_ways(&path_swapped) {
+        assert!(!said.contains("Saved Model"), "{said}");
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1200.0).abs() < 1e-6);
+        assert_eq!(s.doc.features[1].requested_body_names, vec!["", "A"]);
+    }
+    crate::wait_for_kept_designs();
+}
