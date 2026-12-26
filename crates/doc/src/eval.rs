@@ -2011,10 +2011,14 @@ fn overrun_thread(depth: f64, first: f64, end: f64, walls: &[(f64, f64, Vec3)], 
 /// ends are the sketch's own report ([`SolvedSketch::ends`]).
 pub(crate) fn no_closed_profiles(ss: &SolvedSketch) -> DocError {
     const NAMED: usize = 4;
-    // (a coordinate a hair below zero reads 0, not -0)
-    let coordinate = |v: f64| if v.abs() < 5e-7 { "0".to_string() } else { show_mm(v) };
-    let named: Vec<String> =
-        ss.ends.open.iter().filter_map(|&p| ss.sketch.point(p)).take(NAMED).map(|v| format!("({}, {})", coordinate(v.x), coordinate(v.y))).collect();
+    let named: Vec<String> = ss
+        .ends
+        .open
+        .iter()
+        .filter_map(|&p| ss.sketch.point(p))
+        .take(NAMED)
+        .map(|v| format!("({}, {})", show_coordinate(v.x), show_coordinate(v.y)))
+        .collect();
     let count = ss.ends.open.len();
     let at = match named.as_slice() {
         [] => String::new(),
@@ -2041,6 +2045,11 @@ fn length_shown(doc: &Document, v: f64, as_mm: impl FnOnce() -> String) -> Strin
         (unit, text) if unit != "mm" => text,
         _ => as_mm(),
     }
+}
+
+/// A sketch coordinate for a message: one a hair below zero reads 0, not -0.
+pub(crate) fn show_coordinate(v: f64) -> String {
+    if v.abs() < 5e-7 { "0".to_string() } else { show_mm(v) }
 }
 
 /// A length in mm, without trailing zeros.
@@ -6217,7 +6226,7 @@ fn kept_import_note(name: &str, part: &str, was: &Body, why: &str) -> kernel::Im
         paths: Vec::new(),
         faces: 0,
         times: 1,
-        detail: format!("`{name}` keeps the shape it had: read again, the file gave a body nothing can use ({why})"),
+        detail: format!("`{name}` {}: read again, the file gave a body nothing can use ({why})", crate::import_defects::KEPT_SHAPE),
     }
 }
 
@@ -42015,7 +42024,7 @@ fn eval_feature_kind(
             if doc.model_body_component(source) != f.component {
                 return Err(DocError::Invalid("activate the mesh body's component before reducing it".into()));
             }
-            let (_, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
+            let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
             let original = triangles.len();
             let target = match (triangle_count, percentage) {
                 (Some(n), None) if *n > 0 => *n,
@@ -42025,7 +42034,16 @@ fn eval_feature_kind(
             if target >= original {
                 return Err(DocError::Invalid(format!("target {target} must be less than the original {original} triangles")));
             }
-            let (result, achieved, removed_degenerate) = kernel::reduce_mesh_with_cleanup(&source.body, target)?;
+            let (result, achieved, removed_degenerate) = kernel::reduce_mesh_with_cleanup(&source.body, target).map_err(|error| match error {
+                // The kernel says only that there is a bad edge: say how many, and where to look (#36617).
+                kernel::KernelError::Invalid(why) if why.contains("inconsistently wound edge") => {
+                    match solidcraft_feature_mesh_fit::bad_edges::bad_edges(positions, triangles) {
+                        Some(bad) => DocError::Invalid(format!("the mesh can't be reduced: {bad}")),
+                        None => kernel::KernelError::Invalid(why).into(),
+                    }
+                }
+                other => other.into(),
+            })?;
             if achieved >= original {
                 return Err(DocError::Invalid("mesh reduction could not remove any triangles under its geometric and topology constraints".into()));
             }
