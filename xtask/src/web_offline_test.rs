@@ -1306,6 +1306,10 @@ const STATE_JS: &str = "(async () => {
 const LOADING_STATE_JS: &str = "({ search: location.search, whole: window.wholeWasm ?? null,
     text: document.getElementById('solidcraft_progress_text').textContent, retry: !document.getElementById('solidcraft_retry').hidden })";
 
+/// The wasm of [`loading_page`]: named `app-` so that the browser keeps no copy of it (see `answer`),
+/// and every launch downloads it.
+const BREAKING_WASM: &str = "app-0123456789abcdef_bg.wasm";
+
 /// A page with the loading screen and scripts of the web app's own index.html, whose wasm is long
 /// enough to break off in the middle: an empty module with a custom section of known bytes.
 fn loading_page(root: &Path, dir: &Path) -> Result<(), String> {
@@ -1316,7 +1320,7 @@ fn loading_page(root: &Path, dir: &Path) -> Result<(), String> {
     let (screen, _) = screen.ok_or("apps/solidcraft-web/index.html has no loading screen")?;
     let app = format!(
         "<script type=\"module\">
-          const bytes = new Uint8Array(await (await fetch('{STAND_IN_WASM}')).arrayBuffer());
+          const bytes = new Uint8Array(await (await fetch('{BREAKING_WASM}')).arrayBuffer());
           await WebAssembly.instantiate(bytes);
           window.wholeWasm = bytes.length === {} && bytes.subarray(15).every((b, i) => b === i % 251);
         </script>",
@@ -1331,7 +1335,7 @@ fn loading_page(root: &Path, dir: &Path) -> Result<(), String> {
     wasm.extend((0..4).map(|i| ((length >> (7 * i)) & 0x7f) as u8 | if i < 3 { 0x80 } else { 0 }));
     wasm.extend([1, b'x']);
     wasm.extend((0..LENGTH).map(|i| (i % 251) as u8));
-    std::fs::write(dir.join(STAND_IN_WASM), wasm).map_err(|e| format!("{STAND_IN_WASM}: {e}"))
+    std::fs::write(dir.join(BREAKING_WASM), wasm).map_err(|e| format!("{BREAKING_WASM}: {e}"))
 }
 
 /// How many files of `build` `next` changes: has with other bytes, or doesn't have.
@@ -1677,8 +1681,7 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     let (dir, flaky, slow_check) = match mode {
         Mode::Serve(dir) => (dir, false, false),
         Mode::Breaks(dir, left) => {
-            breaks =
-                file.is_some_and(|f| f.ends_with(".wasm")) && left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+            breaks = file.is_some_and(|f| f.ends_with(".wasm")) && left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
             (dir, false, false)
         }
         Mode::Flaky(dir) => (dir, true, false),
