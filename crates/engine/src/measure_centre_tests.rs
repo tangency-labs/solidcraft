@@ -275,6 +275,9 @@ fn two_holes_measure_centre_to_centre_with_min_and_max() {
     let (ea, eb) = (edge(&s, rim(15.0, 3.0)), edge(&s, rim(45.0, 4.0)));
     let r = measure(&mut s, vec![ea.clone(), eb]);
     assert!(close(&r["center_distance"], 30.0, 1e-9) && close(&r["min"], 23.0, 1e-9) && close(&r["max"], 37.0, 1e-9), "{r}");
+    // The far sides of the two, on the line through their centres (#41441).
+    let (from, to) = (at(&r, "max_from"), at(&r, "max_to"));
+    assert!(from.dist(Vec3::new(12.0, 20.0, 10.0)) < 1e-9 && to.dist(Vec3::new(49.0, 20.0, 10.0)) < 1e-9, "{r}");
     // One rim: Ø, R and circumference first-class.
     let r = measure(&mut s, vec![ea]);
     assert!(close(&r["diameter"], 6.0, 1e-9) && close(&r["radius"], 3.0, 1e-9) && close(&r["circumference"], TAU * 3.0, 1e-9), "{r}");

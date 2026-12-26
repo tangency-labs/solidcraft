@@ -173,12 +173,11 @@ pub fn between_rounds(a: Round, b: Round) -> [Reach; 2] {
     let along = apart.dot(a.axis);
     let across = apart - a.axis * along;
     let first = if ra == rb { along > 0.0 } else { ra < rb };
-    let (d, way) = match across.normalized() {
-        Some(way) => (across.len(), way),
-        None => {
-            let way = a.axis.any_perp();
-            (0.0, if first { way } else { way * -1.0 })
-        }
+    let (d, way) = if let Some(way) = across.normalized() {
+        (across.len(), way)
+    } else {
+        let way = a.axis.any_perp();
+        (0.0, if first { way } else { way * -1.0 })
     };
 
     // Levels along the axis from `a`'s centre.
