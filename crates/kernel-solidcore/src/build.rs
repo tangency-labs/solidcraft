@@ -624,6 +624,18 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
     crate::smlib_sweeps::torus(center, major, minor)
 }
 
+/// `ring`, a [`torus`] about the origin, moved to `frame`: its axis along the normal, through the
+/// frame's origin. Every face is still swept from the circle a torus revolves.
+pub fn stand_torus(ring: &Body, frame: &Plane) -> Result<Body> {
+    if !frame_ok(frame) || !frame.origin.is_finite() {
+        return Err(KernelError::Invalid("torus frame is not finite and orthonormal".into()));
+    }
+    let [x, y] = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)].map(|d| frame.dir_to_world(d));
+    let (n, at) = (frame.normal(), frame.origin);
+    let to = [[x.x, x.y, x.z, 0.0], [y.x, y.y, y.z, 0.0], [n.x, n.y, n.z, 0.0], [at.x, at.y, at.z, 1.0]];
+    crate::smlib_sweeps::name_revolved_primitive(crate::ops::transform_matrix(ring, to)?)
+}
+
 /// Offset every segment of a loop to its right by `d` (outward for a region's outer loop and
 /// holes alike), each segment as one of the same kind (`None`: a line the offset swallows, whose
 /// neighbours now meet at one point). Loops of arcs on one circle, and loops of lines, arcs and

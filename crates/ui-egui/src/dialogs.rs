@@ -16453,7 +16453,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d.extra.insert("center".into(), pt_expr(center));
             d
         }
-        FeatureKind::Torus { center, major, minor, operation } => {
+        FeatureKind::Torus { center, axis, major, minor, operation } => {
             let mut d = start("solid.torus")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.torus",
@@ -16463,6 +16463,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 refs: Default::default(),
             };
             d.extra.insert("center".into(), pt_expr(center));
+            d.extra.insert("axis".into(), pt_expr(axis));
             d
         }
         FeatureKind::Coil {

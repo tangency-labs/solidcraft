@@ -83,7 +83,13 @@ fn a_hole_is_a_cylinder_face_with_its_axis_and_radius() {
 fn a_torus_and_a_cone_are_their_analytic_surfaces() {
     let mut doc = Document::new("torus");
     doc.add_feature(
-        FeatureKind::Torus { center: point_expr(Vec3::new(0.0, 0.0, 0.0)), major: "20".into(), minor: "5".into(), operation: Operation::NewBody },
+        FeatureKind::Torus {
+            center: point_expr(Vec3::new(0.0, 0.0, 0.0)),
+            axis: dir_expr(Vec3::Z),
+            major: "20".into(),
+            minor: "5".into(),
+            operation: Operation::NewBody,
+        },
         None,
     )
     .unwrap();

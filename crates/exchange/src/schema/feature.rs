@@ -98,6 +98,7 @@ pub enum FeatureKind {
     Torus {
         operation: Operation,
         center: Option<Point>,
+        axis: Option<Direction>,
     },
     /// A hole drilled at `position` along `direction`.
     Hole {
