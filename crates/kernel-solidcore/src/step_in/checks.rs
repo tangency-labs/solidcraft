@@ -104,7 +104,8 @@ pub(super) enum Outcome {
 
 /// What the warning adds for a part refused for its edges' tolerances: no repair here puts faces
 /// that do not meet right.
-const REBUILD_FACES: &str = "; its edges lie too far off their faces: in the program that made the file, rebuild the faces at those edges so that they meet, then export it again";
+const REBUILD_FACES: &str =
+    "; its edges lie too far off their faces: in the program that made the file, rebuild the faces there so that they meet, then export it again";
 
 impl Outcome {
     /// Why the part needs repair, worded for the warning; `None` when it passes or was stopped.

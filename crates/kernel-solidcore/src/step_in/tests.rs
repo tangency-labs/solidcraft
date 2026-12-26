@@ -3315,7 +3315,8 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
 }
 
 /// What the import's warning ends with for a part refused for its edges' tolerances.
-const REBUILD_FACES: &str = "; its edges lie too far off their faces: in the program that made the file, rebuild the faces at those edges so that they meet, then export it again";
+const REBUILD_FACES: &str =
+    "; its edges lie too far off their faces: in the program that made the file, rebuild the faces there so that they meet, then export it again";
 
 /// [`bezier_block`] (split at 1 µm) with the top's edge from (0, 0, 10) to (20, 0, 10) bowed `bow`
 /// mm above the flat top at its middle, its ends on it: a cubic with control heights (0, h, h, 0)
@@ -3359,8 +3360,10 @@ fn cylinder_off_its_rims(wall: f64, top: f64) -> String {
 /// #37379: the advice for edges too far off their faces comes with the refusal, and only with it.
 /// The check takes edge tolerances under 1000 times the part's accuracy (1e-6 mm here), and what
 /// an edge has for its gap depends on the edge and its face:
-/// - a straight edge or a circle off a plane four times, once it is trimmed: from 1000 / 4 on, 2.5e-4
-///   mm, the part is given the coarser accuracy that takes (#38418), up to 1000 / 3, 3.33e-4 mm;
+/// - a straight edge off a plane four times, once it is trimmed: from 1000 / 4 on, 2.5e-4 mm, the
+///   part is given the coarser accuracy that takes (#38418), up to 1000 / 3, 3.33e-4 mm;
+/// - a circle off a plane four times too, but from 2.5e-4 mm on the reader's upper bound on its gap
+///   is past 3.33e-4 mm already, so the part keeps its accuracy and is refused;
 /// - a circle off a cylinder's wall three times: 1000 / 3, 3.33e-4 mm;
 /// - a spline bowed off a plane twice: 1000 / 2, 5e-4 mm (a fillet or shell trims this edge and is
 ///   refused from 2.5e-4 mm, which the import's check doesn't see).
@@ -3385,7 +3388,7 @@ fn a_part_refused_for_its_gaps_says_what_to_change_in_the_file() {
         (wall(3.34e-4), true),
         (top(2e-4), false),
         (top(2.49e-4), false),
-        (top(2.51e-4), false),
+        (top(2.51e-4), true),
         (top(3.4e-4), true),
         (bowed(2.4e-4), false),
         (bowed(5.2e-4), true),

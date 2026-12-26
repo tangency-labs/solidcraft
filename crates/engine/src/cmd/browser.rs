@@ -4987,7 +4987,7 @@ mod tests {
             let said = said(&r);
             assert_eq!(said.len(), 1, "said once: {r}");
             assert!(said[0].starts_with("solid 'BlocoNamed': needs repair before it can be modelled: SMLib's check fails it: "), "{r}");
-            assert!(said[0].ends_with("rebuild the faces at those edges so that they meet, then export it again"), "{r}");
+            assert!(said[0].ends_with("rebuild the faces there so that they meet, then export it again"), "{r}");
             assert_eq!(r["bodies"], json!(["BlocoNamed"]), "it is opened all the same");
             assert!(!s.model.checking_imports());
         }
