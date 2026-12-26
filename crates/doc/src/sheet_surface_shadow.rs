@@ -1680,6 +1680,9 @@ mod tests {
                 let (closest, untested) = self.0.closest_in_ball_known(v(center), radius, accept);
                 (closest.map(|(d, f, p)| (d, f as u64, arr(p))), untested.into_iter().map(|f| f as u64).collect())
             }
+            fn sharp_edge_side(&self, edge: u64, min_angle_rad: f64, accept: f64) -> Option<bool> {
+                self.0.sharp_edge_side(ix(edge)?, min_angle_rad, accept)
+            }
             fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])> {
                 self.0.sharp_convex_edges(min_angle_rad, accept).into_iter().map(|(e, span)| (e as u64, span)).collect()
             }
