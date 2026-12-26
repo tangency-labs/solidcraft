@@ -5532,6 +5532,8 @@ fn repeatable(d: &Dialog) -> bool {
         Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) => true,
         // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
         Kind::Section { add, .. } => *add,
+        // A text just placed: Apply keeps it, and the next click places another (#36875).
+        Kind::Text(k) => k.placed(),
         _ => false,
     }
 }
@@ -8848,6 +8850,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let has_ok = !matches!(d.kind, Kind::Sketch | Kind::Measure { .. });
     let valid = match &d.kind {
         Kind::Sketch => false,
+        // The last text is kept and the next is not placed yet: nothing to apply.
+        Kind::Text(k) if k.waiting() => false,
         // Nothing picked is an answer too: OK adds no pill.
         Kind::ChatContext => true,
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
@@ -9403,6 +9407,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         d.other_hole_placement = None;
         if let Kind::Weld(state) = &mut d.kind {
             crate::dialogs_weld::applied_again(app, state);
+        }
+        if let Kind::Text(k) = &mut d.kind {
+            crate::sketch_text::place_next(app, k);
         }
         for input in &mut d.inputs {
             input.items.clear();

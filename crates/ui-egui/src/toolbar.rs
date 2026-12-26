@@ -3581,8 +3581,12 @@ pub(crate) fn finish_tool(app: &mut SolveApp) {
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
     let held = if !crate::workspace::tool_receives_input(app) { app.tool.take() } else { None };
+    // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
+    // closed the dialog.
+    let waiting = crate::sketch_text::waiting(app);
     shortcuts_focused(app, ctx);
     if let Some(tool) = held
+        && (!waiting || crate::sketch_text::waiting(app))
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
         && app.tool.is_none()
     {

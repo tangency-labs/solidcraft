@@ -1171,6 +1171,8 @@ pub struct SolveApp {
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
     pub(crate) last_fillet_radius: String,
+    /// Font and height of the last text the Text tool placed this session, for the next one.
+    pub(crate) last_text: Option<sketch_text::LastText>,
     /// The Flange window's last Profile Sketch choice for a new edge flange, read once from
     /// egui's persisted memory (where it is kept across sessions) when the window first draws.
     pub(crate) flange_profile_sketch: Option<bool>,
@@ -1765,6 +1767,7 @@ impl SolveApp {
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
+            last_text: None,
             flange_profile_sketch: None,
             params: None,
             design_properties: None,
