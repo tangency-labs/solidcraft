@@ -3655,6 +3655,7 @@ fn end_inset_clear_of(
     target: &mut Brep,
     ctx: &RailEndCheck<'_>,
     other: FaceId,
+    seam: Option<StraightSeam>,
     at_start: bool,
 ) -> Result<Option<f64>> {
     const FRACTIONS: [f64; 7] = [1e-5, 1e-4, 1e-3, 5e-3, 1e-2, 2.5e-2, 5e-2];
@@ -3667,8 +3668,8 @@ fn end_inset_clear_of(
     }
     let clear_want = END_CLEARANCE * ctx.gap;
     let bound_want = 2.0 * ctx.gap;
-    let seam: &[f64] = if ctx.seam_split { &SEAM_FRACTIONS } else { &[] };
-    for &frac in FRACTIONS.iter().chain(seam) {
+    let seam_fracs: &[f64] = if ctx.seam_split { &SEAM_FRACTIONS } else { &[] };
+    for &frac in FRACTIONS.iter().chain(seam_fracs) {
         let delta = frac * span;
         let t_in = if at_start {
             ctx.lo + delta
@@ -3676,15 +3677,15 @@ fn end_inset_clear_of(
             ctx.hi - delta
         };
         let q = ctx.curve.evaluate_point(k, t_in)?;
-        // The old plane continues under a transferred rail. Measure
-        // clearance from its trimmed boundary, as for the interior.
-        if let Some(seam) = ctx.transferred.filter(|_| ctx.orig_face == Some(other)) {
+        // The old tangent surface continues under a transferred or seam-split rolled rail.
+        // Measure clearance from its trimmed boundary, as for the interior.
+        if let Some(seam) = seam {
             let point = RailPiece {
                 h: vec![[q.x, q.y, q.z, 1.]],
                 err: 0.,
                 depth: 0,
             };
-            if !clear_of_seam(k, target, seam, &[point], clear_want)? {
+            if !clear_of_seam(k, target, seam.edge, &[point], clear_want)? {
                 continue;
             }
         } else {
@@ -3709,21 +3710,9 @@ fn end_inset_clear_of(
         )? {
             continue;
         }
-        if let Some(seam) = ctx.transferred.filter(|_| ctx.orig_face == Some(other)) {
-            let Some(curve) = edge::curve(target, seam)? else {
-                return Ok(None);
-            };
-            let Some((a, b)) =
-                super::straight_seam(k, curve, &edge::interval(target, seam)?, CURVE_TOL)?
-            else {
-                return Ok(None);
-            };
-            let Some(normal) =
-                crate::blend::carried_face::plane_normal(k, target, other, ctx.tolerance)?
-            else {
-                return Ok(None);
-            };
-            let Ok(mut inward) = normal.cross(b - a).unitize() else {
+        if let Some(seam) = seam {
+            let [a, b] = seam.ends;
+            let Ok(mut inward) = seam.normal.cross(b - a).unitize() else {
                 return Ok(None);
             };
             // Orient the seam's transverse direction by the classified interior point.
@@ -3742,7 +3731,7 @@ fn end_inset_clear_of(
             let Some(stub) = rail_pieces_with_kernel(Some(k), ctx.curve, lo, hi)? else {
                 return Ok(None);
             };
-            if !stub_on_inward_side(&stub, [a, b], inward, ctx.gap) {
+            if !stub_on_inward_side(&stub, seam.ends, inward, ctx.gap) {
                 return Ok(None);
             }
         }
@@ -3806,11 +3795,232 @@ fn stub_on_inward_side(stub: &[RailPiece], ends: [Point3; 2], inward: Vec3, gap:
         })
 }
 
+/// A straight tangent seam edge with its trimmed chord endpoints and constant unit surface
+/// normal along the chord.
+#[derive(Clone, Copy)]
+struct StraightSeam {
+    edge: EdgeId,
+    ends: [Point3; 2],
+    normal: Vec3,
+}
+
+/// Certified unit normal and angular-spread upper bound `(n_ref, spread)` for `face` over the
+/// straight segment `[a, b]`: for every `p(t) = (1 - t) a + t b`, `t ∈ [0, 1]`, the surface
+/// normal `n(t)` is proved to lie within angle `spread` of `±n_ref`.
+///
+/// Restricted to exact analytic geometry whose normal variation along a line segment is known
+/// without sampling:
+/// - `SurfaceKind::Plane`: constant normal everywhere (`spread = gamma(16)` for unitization).
+/// - `SurfaceKind::Cone` (cylinder) and circular `SurfaceKind::SurfOfExtrusion`: with circle
+///   plane normal `axis` and unit extrusion direction `sweep` tilted by angle
+///   `phi = atan2(|sweep × axis|, |sweep · axis|)` from `axis`, the exact radial vector in the
+///   circle plane is affine along `[a, b]`:
+///   `r(p) = (p - origin) - ((p - origin) · axis / (sweep · axis)) * sweep`.
+///   When `r(a) · r(b) > 0`, `u(t) = r(p(t)) / |r(p(t))|` sweeps monotonically between `u_a` and
+///   `u_b` within `0.5 * ∠(u_a, u_b)` of `u_mid = (u_a + u_b).unitize()`, and the exact surface
+///   normal `(axis × u) × sweep` deviates from `±u` by at most `phi` everywhere. Adding `phi`
+///   and the floating-point rounding enclosure therefore certifies the whole chord.
+fn certified_normal_along_line(
+    target: &Brep,
+    face: FaceId,
+    a: Point3,
+    b: Point3,
+    tolerance: f64,
+) -> Result<Option<(Vec3, f64)>> {
+    use crate::math::det;
+    use crate::nurbs::math::gamma;
+
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Ok(None);
+    }
+    let Some(surface) = target.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let (origin, axis, sweep, radius, extrusion_tilt) = match surface.kind() {
+        SurfaceKind::Plane(plane) => {
+            let Ok(n) = plane.position().z_axis().unitize() else {
+                return Ok(None);
+            };
+            return Ok(Some((n, gamma(16))));
+        }
+        SurfaceKind::Cone(cone) if cone.is_cylinder() => {
+            let canonical = cone.canonical();
+            let Ok(axis) = canonical.origin.z_axis().unitize() else {
+                return Ok(None);
+            };
+            (canonical.origin.origin(), axis, axis, canonical.radius, 0.0)
+        }
+        SurfaceKind::SurfOfExtrusion(ext) => {
+            let Some((centre, circle_normal, radius)) = ext.gen_curve.as_ref().and_then(circle_of)
+            else {
+                return Ok(None);
+            };
+            let Ok(axis) = circle_normal.unitize() else {
+                return Ok(None);
+            };
+            let Ok(sweep) = ext.extrusion_vector().unitize() else {
+                return Ok(None);
+            };
+            let cos_phi = sweep.dot(axis).abs();
+            let sin_phi = sweep.cross(axis).length();
+            if !(cos_phi.is_finite() && sin_phi.is_finite() && cos_phi > 0.5 && sin_phi <= EFF_ZERO)
+            {
+                return Ok(None);
+            }
+            let phi = det::atan2(sin_phi, cos_phi) + gamma(16);
+            (centre, axis, sweep, radius, phi)
+        }
+        _ => return Ok(None),
+    };
+    if !(radius.is_finite() && radius > tolerance) {
+        return Ok(None);
+    }
+    let sweep_dot_axis = sweep.dot(axis);
+    if !(sweep_dot_axis.is_finite() && sweep_dot_axis.abs() > 0.5) {
+        return Ok(None);
+    }
+    let radial = |p: Point3| {
+        let d = p - origin;
+        d - sweep * (d.dot(axis) / sweep_dot_axis)
+    };
+    let ra = radial(a);
+    let rb = radial(b);
+    let r_min = radius - tolerance;
+    if !(r_min > 0.0
+        && (ra.length() - radius).abs() <= tolerance
+        && (rb.length() - radius).abs() <= tolerance
+        && (rb - ra).length() <= tolerance
+        && ra.dot(rb) > 0.0)
+    {
+        return Ok(None);
+    }
+    let (Ok(na), Ok(nb)) = (ra.unitize(), rb.unitize()) else {
+        return Ok(None);
+    };
+    let dot_ab = na.dot(nb);
+    if !(dot_ab.is_finite() && dot_ab > 0.0) {
+        return Ok(None);
+    }
+    let Ok(n_mid) = (na + nb).unitize() else {
+        return Ok(None);
+    };
+    let theta_ab = det::atan2(na.cross(nb).length(), dot_ab);
+    let scale = a.length() + b.length() + origin.length();
+    let eps_r = gamma(16) * scale;
+    let spread = 0.5 * theta_ab + extrusion_tilt + 2.0 * eps_r / r_min + gamma(16);
+    if !spread.is_finite() || spread > ANG_TOL_RAD {
+        return Ok(None);
+    }
+    Ok(Some((n_mid, spread)))
+}
+
+/// The endpoints and constant tangent normal along a straight edge `seam` shared by `face` and
+/// `other` for an explicitly transferred contact, when either face is planar (within `tolerance`)
+/// or a circular cylinder whose generator `seam` is.
+fn straight_seam_normal(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    other: FaceId,
+    seam: EdgeId,
+    tolerance: f64,
+) -> Result<Option<StraightSeam>> {
+    let Some(curve) = edge::curve(target, seam)? else {
+        return Ok(None);
+    };
+    let Some((a, b)) = super::straight_seam(k, curve, &edge::interval(target, seam)?, CURVE_TOL)?
+    else {
+        return Ok(None);
+    };
+    let edge_tol = edge::tolerance(target, seam)?;
+    if !edge_tol.is_finite() || !tolerance.is_finite() {
+        return Ok(None);
+    }
+    let tol = tolerance.max(edge_tol);
+    let normal = match crate::blend::carried_face::plane_normal(k, target, other, tol)? {
+        Some(n) => Some(n),
+        None => match certified_normal_along_line(target, other, a, b, tol)? {
+            Some((n, _)) => Some(n),
+            None => match crate::blend::carried_face::plane_normal(k, target, face, tol)? {
+                Some(n) => Some(n),
+                None => certified_normal_along_line(target, face, a, b, tol)?.map(|(n, _)| n),
+            },
+        },
+    };
+    Ok(normal.map(|normal| StraightSeam {
+        edge: seam,
+        ends: [a, b],
+        normal,
+    }))
+}
+
+/// The unique straight tangent edge shared by `face` and `other` when both faces have certified
+/// normal bounds along the whole chord (`SurfaceKind::Plane` or `Support::Cylinder`) and their
+/// worst-case normal angle over the entire chord (including each cylinder's normal spread and
+/// floating-point rounding) stays within [`ANG_TOL_RAD`], ignoring any `Kernel::rolled_creases`
+/// overrides. This certifies whole-chord tangency without sampling, so a short seam-split rail
+/// that rolled off `other` onto `face` can certify clearance from its trimmed tangent seam
+/// instead of `other`'s tangent-continued surface (#35695).
+fn unique_straight_tangent_seam(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    other: FaceId,
+    tolerance: f64,
+) -> Result<Option<StraightSeam>> {
+    use crate::math::det;
+    use crate::nurbs::math::gamma;
+
+    let mut found = None;
+    for e in face_p4::edges(target, face, None, false, None)? {
+        if edge::faces(target, e, None)?.contains(&other) {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(e);
+        }
+    }
+    let Some(seam) = found else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(target, seam)? else {
+        return Ok(None);
+    };
+    let Some((a, b)) = super::straight_seam(k, curve, &edge::interval(target, seam)?, CURVE_TOL)?
+    else {
+        return Ok(None);
+    };
+    let edge_tol = edge::tolerance(target, seam)?;
+    if !edge_tol.is_finite() || !tolerance.is_finite() {
+        return Ok(None);
+    }
+    let tol = tolerance.max(edge_tol);
+    let (Some((n_face, spread_face)), Some((n_other, spread_other))) = (
+        certified_normal_along_line(target, face, a, b, tol)?,
+        certified_normal_along_line(target, other, a, b, tol)?,
+    ) else {
+        return Ok(None);
+    };
+    let base_angle = det::atan2(n_face.cross(n_other).length(), n_face.dot(n_other).abs());
+    let total_angle = base_angle + spread_face + spread_other + gamma(16);
+    if !total_angle.is_finite() || total_angle > ANG_TOL_RAD {
+        return Ok(None);
+    }
+    Ok(Some(StraightSeam {
+        edge: seam,
+        ends: [a, b],
+        normal: n_face,
+    }))
+}
+
 /// Certifies that `ctx.rail` stays clear of `other` everywhere except at trimmed end(s) that
 /// explicitly terminate on `other` (an End face, Join seam neighbour, or Turn side face).
 /// A rail can touch the face it rolled off at a shared section of a split edge
-/// ([`seam_section_end`]) or at the seam of a transferred contact. For the latter
-/// the trimmed seam bounds the departure and the interior of the rail.
+/// ([`seam_section_end`]) or at the seam of a transferred contact. When `other` is `orig_face`
+/// and both faces have constant normals along a unique straight seam agreeing within
+/// [`ANG_TOL_RAD`] (planes or cylinder generators), clearance is measured from that trimmed seam
+/// (as for a transferred contact) because `other`'s tangent surface continues underneath
+/// `ctx.face` within `O(s^2)` of the seam.
 ///
 /// # Errors
 /// Those of the topology lookups, evaluations, distance bounds and curve decomposition.
@@ -3825,6 +4035,17 @@ fn rail_clear_with_end_touches(
     if own && !ctx.seam_split && ctx.transferred.is_none() {
         return Ok(false);
     }
+    let seam = if let Some(seam) = ctx.transferred.filter(|_| own) {
+        let Some(frame) = straight_seam_normal(k, target, ctx.face, other, seam, ctx.tolerance)?
+        else {
+            return Ok(false);
+        };
+        Some(frame)
+    } else if own && ctx.seam_split {
+        unique_straight_tangent_seam(k, target, ctx.face, other, ctx.tolerance)?
+    } else {
+        None
+    };
     let p_lo = ctx.curve.evaluate_point(k, ctx.lo)?;
     let p_hi = ctx.curve.evaluate_point(k, ctx.hi)?;
     for pt in [p_lo, p_hi] {
@@ -3858,6 +4079,20 @@ fn rail_clear_with_end_touches(
         other_pair => other_pair,
     };
     let near_other = |target: &Brep, pt: Point3| -> Result<bool> {
+        if let Some(seam) = seam {
+            let point = RailPiece {
+                h: vec![[pt.x, pt.y, pt.z, 1.]],
+                err: 0.,
+                depth: 0,
+            };
+            return Ok(!clear_of_seam(
+                k,
+                target,
+                seam.edge,
+                &[point],
+                2.0 * ctx.gap,
+            )?);
+        }
         let lower = crate::query::distance_bound::face_distance_lower_bound(
             k,
             target,
@@ -3887,7 +4122,7 @@ fn rail_clear_with_end_touches(
         return Ok(false);
     }
     let lo_in = if touch_lo {
-        let Some(t) = end_inset_clear_of(k, target, ctx, other, true)? else {
+        let Some(t) = end_inset_clear_of(k, target, ctx, other, seam, true)? else {
             return Ok(false);
         };
         t
@@ -3895,7 +4130,7 @@ fn rail_clear_with_end_touches(
         ctx.lo
     };
     let hi_in = if touch_hi {
-        let Some(t) = end_inset_clear_of(k, target, ctx, other, false)? else {
+        let Some(t) = end_inset_clear_of(k, target, ctx, other, seam, false)? else {
             return Ok(false);
         };
         t
@@ -3908,13 +4143,13 @@ fn rail_clear_with_end_touches(
     let Some(interior) = rail_pieces_with_kernel(Some(k), ctx.curve, lo_in, hi_in)? else {
         return Ok(false);
     };
-    if let Some(seam) = ctx.transferred.filter(|_| ctx.orig_face == Some(other)) {
+    if let Some(seam) = seam {
         for e in face_p4::edges(target, ctx.face, None, false, None)? {
-            if e != seam && edge::faces(target, e, None)?.contains(&other) {
+            if e != seam.edge && edge::faces(target, e, None)?.contains(&other) {
                 return Ok(false);
             }
         }
-        return clear_of_seam(k, target, seam, &interior, ctx.gap);
+        return clear_of_seam(k, target, seam.edge, &interior, ctx.gap);
     }
     rail_clear_of(k, target, other, &interior, ctx.gap)
 }
@@ -4958,6 +5193,717 @@ mod tests {
         assert_eq!(
             coaxial_ellipse_distance_lower_bound(&shifted, &seam).unwrap(),
             0.0
+        );
+    }
+
+    /// `constant_normal_along_line` returns the exact constant normal along a plane or a circular
+    /// cylinder's straight generator, and rejects non-generator chords, off-cylinder chords, NaN
+    /// tolerances, and sharp box edges (`unique_straight_tangent_seam`).
+    #[test]
+    fn constant_normal_along_line_handles_planes_cylinders_and_rejects_bad_inputs() {
+        let mut k = Kernel::default();
+        let cyl = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            5.0,
+            10.0,
+        )
+        .unwrap();
+        let cyl_face = cyl
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&cyl, f)
+                        .unwrap()
+                        .unwrap()
+                        .kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .unwrap();
+        let (n, spread) = certified_normal_along_line(
+            &cyl,
+            cyl_face,
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(5.0, 0.0, 10.0),
+            1e-6,
+        )
+        .unwrap()
+        .unwrap();
+        assert!((n - Vec3::X).length() < 1e-12, "got {n:?}");
+        assert!(spread < 1e-10, "spread {spread}");
+        // Tilted chord (not parallel to cylinder axis) is rejected.
+        assert!(certified_normal_along_line(
+            &cyl,
+            cyl_face,
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(0.0, 5.0, 10.0),
+            1e-6,
+        )
+        .unwrap()
+        .is_none());
+        // Off-cylinder straight line is rejected.
+        assert!(certified_normal_along_line(
+            &cyl,
+            cyl_face,
+            Point3::new(4.0, 0.0, 0.0),
+            Point3::new(4.0, 0.0, 10.0),
+            1e-6,
+        )
+        .unwrap()
+        .is_none());
+        // NaN tolerance is rejected.
+        assert!(certified_normal_along_line(
+            &cyl,
+            cyl_face,
+            Point3::new(5.0, 0.0, 0.0),
+            Point3::new(5.0, 0.0, 10.0),
+            f64::NAN,
+        )
+        .unwrap()
+        .is_none());
+
+        // Two orthogonal faces of a box meet at a sharp straight edge: `unique_straight_tangent_seam`
+        // must reject them even though both faces are planar and even if `rolled_creases` carries
+        // an override for that edge.
+        let bx = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let faces: Vec<FaceId> = bx.faces().ids().collect();
+        let mut checked_sharp = false;
+        'outer: for &f1 in &faces {
+            for &f2 in &faces {
+                if f1 == f2 {
+                    continue;
+                }
+                let shared = face_p4::edges(&bx, f1, None, false, None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|&e| edge::faces(&bx, e, None).unwrap().contains(&f2));
+                if let Some(shared_edge) = shared {
+                    assert!(
+                        unique_straight_tangent_seam(&k, &bx, f1, f2, 1e-6)
+                            .unwrap()
+                            .is_none(),
+                        "sharp box edge between {f1:?} and {f2:?} must not qualify as tangent seam"
+                    );
+                    k.rolled_creases
+                        .push((shared_edge, std::f64::consts::FRAC_PI_2));
+                    assert!(
+                        unique_straight_tangent_seam(&k, &bx, f1, f2, 1e-6)
+                            .unwrap()
+                            .is_none(),
+                        "rolled_creases override must not qualify a sharp edge as a tangent seam"
+                    );
+                    k.rolled_creases.clear();
+                    checked_sharp = true;
+                    break 'outer;
+                }
+            }
+        }
+        assert!(checked_sharp);
+    }
+
+    /// Builds a single-rail `FilletBrep` whose vertices are `JoinSection` vertices classified on
+    /// `face` (touching the shared tangent seam with `orig_face` at `lo`).
+    fn make_seam_split_test_rail(
+        k: &Kernel,
+        curve: Curve,
+        lo: f64,
+        hi: f64,
+        face: FaceId,
+    ) -> (FilletBrep, EdgeId) {
+        let mut pseudo = FilletBrep::new();
+        let p0 = curve.evaluate_point(k, lo).unwrap();
+        let p1 = curve.evaluate_point(k, hi).unwrap();
+        let v0 = pseudo.brep_mut().add_vertex(p0).unwrap();
+        let v1 = pseudo.brep_mut().add_vertex(p1).unwrap();
+        let mut fv0 = crate::blend::fillet_geom::p1::FilletVertex::new(k, None);
+        fv0.set_fillet_vertex_type(FilletVertexType::JoinSection);
+        fv0.set_point_class(PointClassType::Face, Some(EntityRef::Face(face)));
+        pseudo.insert_fillet_vertex(v0, fv0);
+        let mut fv1 = crate::blend::fillet_geom::p1::FilletVertex::new(k, None);
+        fv1.set_fillet_vertex_type(FilletVertexType::JoinSection);
+        fv1.set_point_class(PointClassType::Face, Some(EntityRef::Face(face)));
+        pseudo.insert_fillet_vertex(v1, fv1);
+        let rail = pseudo.new_fillet_edge(v0, v1, None).unwrap();
+        let mut eus = Vec::new();
+        for (idx, v) in [v0, v1].into_iter().enumerate() {
+            let vu = pseudo
+                .brep_mut()
+                .add_vertexuse_record(crate::topology::Vertexuse {
+                    vertex: Some(v),
+                    ..crate::topology::Vertexuse::default()
+                })
+                .unwrap();
+            pseudo.brep_mut().vertex_mut(v).unwrap().vertexuses.push(vu);
+            let eu = pseudo
+                .brep_mut()
+                .add_edgeuse_record(crate::topology::Edgeuse {
+                    edge: Some(rail),
+                    vertexuse: Some(vu),
+                    orientation: if idx == 0 {
+                        crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same
+                    } else {
+                        crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Opposite
+                    },
+                    ..crate::topology::Edgeuse::default()
+                })
+                .unwrap();
+            pseudo.brep_mut().vertexuse_mut(vu).unwrap().owner =
+                crate::topology::VertexuseOwner::Edgeuse(Some(eu));
+            eus.push(eu);
+        }
+        let e = pseudo.brep_mut().edge_mut(rail).unwrap();
+        e.edgeuses = eus;
+        e.curve = Some(curve);
+        e.interval = crate::geom::extent1d::Extent1d::from_min_max(lo, hi);
+        (pseudo, rail)
+    }
+
+    /// Replaces `face`'s surface and UV domain and drops its old UV trim curves so trim bounds
+    /// are recomputed against the new surface.
+    fn replace_face_surface(target: &mut Brep, face: FaceId, surface: Surface, domain: Extent2d) {
+        let edges = face_p4::edges(target, face, None, false, None).unwrap();
+        let mut eus = Vec::new();
+        for e in edges {
+            for eu in edge::edgeuses(target, e, None, None).unwrap() {
+                if eu1::face(target, eu).unwrap() == Some(face) {
+                    eus.push(eu);
+                }
+            }
+        }
+        for eu in eus {
+            target.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        let f = target.face_mut(face).unwrap();
+        f.surface = Some(surface);
+        f.uv_domain = domain;
+    }
+
+    /// Regression test for `#35695` (`1c`): a short seam-split rail rolling from a planar face
+    /// onto a tangent `R = 0.5` circular cylinder across a straight seam whose plane UV domain
+    /// continues underneath the cylinder. At `s = 0.03 mm`, the quadratic separation from the
+    /// tangent plane (`s^2 / (2 R) = 9e-4 mm`) stays below `1.5 * gap` (`1.2e-3 mm`), so
+    /// `face_distance_lower_bound` alone refuses it, while clearance from the trimmed straight
+    /// seam (`30e-3 mm`) certifies it — and still rejects `seam_split = false` or a rail that
+    /// doubles back across the seam.
+    #[test]
+    fn seam_split_short_rail_across_plane_cylinder_straight_seam_is_certified() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::eval::Frame;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::prism::extrude::extrude_region;
+        use crate::prism::profile::{Loop2, Region2, Seg2};
+        use std::f64::consts::PI;
+
+        let mut k = Kernel::default();
+        let frame = Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let r_cyl = 0.5_f64;
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: Point2::new(-5.0, 0.0),
+                        b: Point2::new(0.0, 0.0),
+                    },
+                    Seg2::Arc {
+                        center: Point2::new(0.0, r_cyl),
+                        radius: r_cyl,
+                        start: -0.5 * PI,
+                        sweep: 0.5 * PI,
+                    },
+                    Seg2::Line {
+                        a: Point2::new(r_cyl, r_cyl),
+                        b: Point2::new(r_cyl, 5.0),
+                    },
+                    Seg2::Line {
+                        a: Point2::new(r_cyl, 5.0),
+                        b: Point2::new(-5.0, 5.0),
+                    },
+                    Seg2::Line {
+                        a: Point2::new(-5.0, 5.0),
+                        b: Point2::new(-5.0, 0.0),
+                    },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let mut target = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
+        let cyl_face = target
+            .faces()
+            .ids()
+            .find(|&f| matches!(support_of(&target, f).unwrap(), Some(Support::Cylinder(..))))
+            .unwrap();
+        let plane_face = face_p4::edges(&target, cyl_face, None, false, None)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| {
+                let (Some(a), Some(b)) = edge::start_end_vertices(&target, e).unwrap() else {
+                    return None;
+                };
+                let (pa, pb) = (
+                    target.vertex(a).unwrap().point,
+                    target.vertex(b).unwrap().point,
+                );
+                if pa.x.abs() < 1e-6 && pa.y.abs() < 1e-6 && (pb.z - pa.z).abs() > 9.0 {
+                    edge::faces(&target, e, None)
+                        .unwrap()
+                        .into_iter()
+                        .find(|&f| f != cyl_face)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        // Give the plane face a wider canonical plane patch extending past x = 0 underneath the
+        // R = 0.5 cylinder (just as a filleted box face retains its pre-fillet UV domain).
+        let plane_frame = Axis2Placement::new(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Z);
+        let mut wide_plane = crate::surface::plane::Plane::create_canonical(&plane_frame).unwrap();
+        wide_plane
+            .adjust_step_uv_domain(&Extent2d::from_bounds(-6.0, 0.0, 2.0, 10.0))
+            .unwrap();
+        let wide_plane_surf = Surface::from(wide_plane);
+        let wide_plane_dom = wide_plane_surf.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target, plane_face, wide_plane_surf, wide_plane_dom);
+
+        let fit = 8e-4;
+        let circle_frame = Axis2Placement::new(Point3::new(0.0, r_cyl, 5.0), Vec3::X, Vec3::Y);
+        let arc: Curve = Ellipse::create_canonical_circle(&k, &circle_frame, r_cyl, None, None)
+            .unwrap()
+            .into();
+        let ivl = arc.natural_interval();
+        let t_at = |frac: f64| ivl.min() + frac * (ivl.max() - ivl.min());
+        let lo = t_at(0.75); // exact seam (0, 0, 5)
+        let hi = t_at(0.75 + 0.06 / (2.0 * PI)); // s = 0.03 mm; normal sep ~ 9e-4 < 1.5 * fit
+        let p_lo = arc.evaluate_point(&k, lo).unwrap();
+        assert!((p_lo - Point3::new(0.0, 0.0, 5.0)).length() < 1e-12);
+        let p_hi = arc.evaluate_point(&k, hi).unwrap();
+        let lower_to_plane = crate::query::distance_bound::face_distance_lower_bound(
+            &k,
+            &target,
+            plane_face,
+            p_hi,
+            2.0 * fit,
+        )
+        .unwrap();
+        assert!(
+            lower_to_plane < END_CLEARANCE * fit,
+            "premise: plane distance {lower_to_plane} must be below 1.5 * fit"
+        );
+
+        let (pseudo, rail) = make_seam_split_test_rail(&k, arc.clone(), lo, hi, cyl_face);
+        assert!(rail_within_face(
+            &k,
+            &mut target,
+            &pseudo,
+            rail,
+            cyl_face,
+            Some(plane_face),
+            None,
+            fit,
+            true,
+        )
+        .unwrap());
+        assert!(!rail_within_face(
+            &k,
+            &mut target,
+            &pseudo,
+            rail,
+            cyl_face,
+            Some(plane_face),
+            None,
+            fit,
+            false,
+        )
+        .unwrap());
+
+        // A rail that starts across the seam on the plane side must still be refused.
+        let (bad_pseudo, bad_rail) =
+            make_seam_split_test_rail(&k, arc, t_at(0.75 - 0.04 / (2.0 * PI)), hi, cyl_face);
+        assert!(!rail_within_face(
+            &k,
+            &mut target,
+            &bad_pseudo,
+            bad_rail,
+            cyl_face,
+            Some(plane_face),
+            None,
+            fit,
+            true,
+        )
+        .unwrap());
+    }
+
+    /// Regression test for `#35695` (`1c`): a short seam-split rail rolling from a `R = 20`
+    /// circular cylinder onto a tangent `R = 6` circular cylinder across their shared straight
+    /// generator. At `s = 0.12 mm`, the quadratic surface separation `|1/12 - 1/40| s^2 = 8.4e-4`
+    /// stays below `1.5 * gap` (`1.2e-3`), so `face_distance_lower_bound` alone refuses it, while
+    /// clearance from the trimmed straight generator certifies it — and still rejects
+    /// `seam_split = false` or a rail that crosses back onto the `R = 20` cylinder.
+    #[test]
+    fn seam_split_short_rail_across_cylinder_cylinder_straight_seam_is_certified() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::eval::Frame;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::prism::extrude::extrude_region;
+        use crate::prism::profile::{Loop2, Region2, Seg2};
+        use std::f64::consts::PI;
+
+        let mut k = Kernel::default();
+        let frame = Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let (r_left, a_left) = (20.0_f64, 0.25);
+        let (r_right, a_right) = (6.0_f64, 0.5);
+        let left_end = Point2::new(
+            -r_left * crate::math::det::sin(a_left),
+            r_left * (1.0 - crate::math::det::cos(a_left)),
+        );
+        let right_end = Point2::new(
+            r_right * crate::math::det::sin(a_right),
+            r_right * (1.0 - crate::math::det::cos(a_right)),
+        );
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Arc {
+                        center: Point2::new(0.0, r_left),
+                        radius: r_left,
+                        start: -0.5 * PI - a_left,
+                        sweep: a_left,
+                    },
+                    Seg2::Arc {
+                        center: Point2::new(0.0, r_right),
+                        radius: r_right,
+                        start: -0.5 * PI,
+                        sweep: a_right,
+                    },
+                    Seg2::Line {
+                        a: right_end,
+                        b: Point2::new(right_end.x, 6.0),
+                    },
+                    Seg2::Line {
+                        a: Point2::new(right_end.x, 6.0),
+                        b: Point2::new(left_end.x, 6.0),
+                    },
+                    Seg2::Line {
+                        a: Point2::new(left_end.x, 6.0),
+                        b: left_end,
+                    },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let mut target = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
+        let mut cyl20_face = None;
+        let mut cyl6_face = None;
+        for f in target.faces().ids() {
+            if let Some(Support::Cylinder(_, _, rad)) = support_of(&target, f).unwrap() {
+                if (rad - r_left).abs() < 1e-3 {
+                    cyl20_face = Some(f);
+                } else if (rad - r_right).abs() < 1e-3 {
+                    cyl6_face = Some(f);
+                }
+            }
+        }
+        let cyl20_face = cyl20_face.unwrap();
+        let cyl6_face = cyl6_face.unwrap();
+        // Give the R = 20 cylinder face a full-period Cone surface (as produced by fillet/STEP
+        // cylinders), so its UV domain continues tangentially past the straight generator seam.
+        let full_cyl20 = Surface::from(
+            crate::primitive::api_primitives::create_cylinder_surface(
+                &k,
+                Point3::new(0.0, r_left, 0.0),
+                r_left,
+                10.0,
+            )
+            .unwrap(),
+        );
+        let full_cyl20_dom = full_cyl20.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target, cyl20_face, full_cyl20, full_cyl20_dom);
+
+        let fit = 8e-4;
+        let circle_frame = Axis2Placement::new(Point3::new(0.0, r_right, 5.0), Vec3::X, Vec3::Y);
+        let arc: Curve = Ellipse::create_canonical_circle(&k, &circle_frame, r_right, None, None)
+            .unwrap()
+            .into();
+        let ivl = arc.natural_interval();
+        let t_at = |frac: f64| ivl.min() + frac * (ivl.max() - ivl.min());
+        let lo = t_at(0.75); // exact seam (0, 0, 5)
+        let hi = t_at(0.75 + 0.02 / (2.0 * PI)); // s = 0.12 mm; |1/12 - 1/40| s^2 = 8.4e-4 < 1.5 * fit
+        let p_lo = arc.evaluate_point(&k, lo).unwrap();
+        assert!((p_lo - Point3::new(0.0, 0.0, 5.0)).length() < 1e-12);
+        let p_hi = arc.evaluate_point(&k, hi).unwrap();
+        let lower_to_cyl20 = crate::query::distance_bound::face_distance_lower_bound(
+            &k,
+            &target,
+            cyl20_face,
+            p_hi,
+            2.0 * fit,
+        )
+        .unwrap();
+        assert!(
+            lower_to_cyl20 < END_CLEARANCE * fit,
+            "premise: cyl20 distance {lower_to_cyl20} must be below 1.5 * fit"
+        );
+
+        let (pseudo, rail) = make_seam_split_test_rail(&k, arc.clone(), lo, hi, cyl6_face);
+        assert!(rail_within_face(
+            &k,
+            &mut target,
+            &pseudo,
+            rail,
+            cyl6_face,
+            Some(cyl20_face),
+            None,
+            fit,
+            true,
+        )
+        .unwrap());
+        assert!(!rail_within_face(
+            &k,
+            &mut target,
+            &pseudo,
+            rail,
+            cyl6_face,
+            Some(cyl20_face),
+            None,
+            fit,
+            false,
+        )
+        .unwrap());
+
+        let (bad_pseudo, bad_rail) =
+            make_seam_split_test_rail(&k, arc, t_at(0.75 - 0.01 / (2.0 * PI)), hi, cyl6_face);
+        assert!(!rail_within_face(
+            &k,
+            &mut target,
+            &bad_pseudo,
+            bad_rail,
+            cyl6_face,
+            Some(cyl20_face),
+            None,
+            fit,
+            true,
+        )
+        .unwrap());
+    }
+
+    /// Regression test for `#35695` review: `unique_straight_tangent_seam` rejects (1) a
+    /// near-planar non-planar B-spline face (within distance tolerance of a plane, but not
+    /// `SurfaceKind::Plane`), and (2) a slightly tilted cylinder whose normal matches the plane
+    /// within `ANG_TOL_RAD` at one end of the seam while rotating past `ANG_TOL_RAD` at the other.
+    #[test]
+    fn unique_straight_tangent_seam_rejects_near_planar_bspline_and_tilted_cylinder_chord() {
+        use crate::eval::Frame;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::prism::extrude::extrude_region;
+        use crate::prism::profile::{Loop2, Region2, Seg2};
+        use crate::surface::cone::Cone;
+        use std::f64::consts::PI;
+
+        let mut k = Kernel::default();
+        let frame = Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let radius = 10.0_f64;
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: Point2::new(-10.0, 0.0),
+                        b: Point2::new(0.0, 0.0),
+                    },
+                    Seg2::Arc {
+                        center: Point2::new(0.0, radius),
+                        radius,
+                        start: -0.5 * PI,
+                        sweep: 0.5 * PI,
+                    },
+                    Seg2::Line {
+                        a: Point2::new(radius, radius),
+                        b: Point2::new(-10.0, radius),
+                    },
+                    Seg2::Line {
+                        a: Point2::new(-10.0, radius),
+                        b: Point2::new(-10.0, 0.0),
+                    },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let target = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
+        let mut plane_face = None;
+        let mut cyl_face = None;
+        for f in target.faces().ids() {
+            if let Some(Support::Cylinder(_, _, r)) = support_of(&target, f).unwrap() {
+                if (r - radius).abs() < 1e-3 {
+                    cyl_face = Some(f);
+                }
+            } else if let Some(SurfaceKind::Plane(p)) =
+                target.face(f).unwrap().surface.as_ref().map(Surface::kind)
+            {
+                let pos = p.position();
+                if pos.origin().y.abs() < 1e-6 && pos.z_axis().y.abs() > 0.99 {
+                    plane_face = Some(f);
+                }
+            }
+        }
+        let plane_face = plane_face.unwrap();
+        let cyl_face = cyl_face.unwrap();
+
+        // Baseline: exact analytic plane + aligned cylinder generator certifies.
+        assert!(
+            unique_straight_tangent_seam(&k, &target, cyl_face, plane_face, 1e-3)
+                .unwrap()
+                .is_some()
+        );
+
+        // Case 1: replace the plane with a near-planar B-spline (y = 1e-6 * u * v, well inside
+        // distance tolerance 1e-3 so `is_planar` accepts it, but not `SurfaceKind::Plane`).
+        let mut target_bspline = crate::topology::brep::p3::brep_copy(&mut k, &target).unwrap();
+        let pw = vec![
+            vec![
+                CPoint::new(-10.0, 0.0, 0.0, NOW),
+                CPoint::new(-10.0, 0.0, 10.0, NOW),
+            ],
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 1e-6, 10.0, NOW),
+            ],
+        ];
+        let bspline = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                1,
+                1,
+                1,
+                3,
+                3,
+                &pw,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let dom = bspline.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target_bspline, plane_face, bspline, dom);
+        assert!(
+            crate::blend::carried_face::plane_normal(&k, &target_bspline, plane_face, 1e-3)
+                .unwrap()
+                .is_some(),
+            "premise: distance-tolerant plane_normal accepts the near-planar B-spline"
+        );
+        assert!(
+            unique_straight_tangent_seam(&k, &target_bspline, cyl_face, plane_face, 1e-3)
+                .unwrap()
+                .is_none(),
+            "near-planar non-planar B-spline must be rejected"
+        );
+
+        // Case 2: tilt the cylinder axis slightly in XZ so at z = 0 the cylinder normal differs
+        // from -Y by 0.5 * ANG_TOL_RAD (passing a single-end check), while at z = 10 it rotates
+        // to 1.2 * ANG_TOL_RAD > ANG_TOL_RAD (with radial drift still within tolerance).
+        let mut target_tilted = crate::topology::brep::p3::brep_copy(&mut k, &target).unwrap();
+        let alpha = 0.5 * ANG_TOL_RAD;
+        let d_theta = 0.7 * ANG_TOL_RAD;
+        // Place axis origin at (R * sin(alpha), R * cos(alpha), 0) and tilt axis along -X by
+        // slope = R * d_theta / 10 so at z = 0: ra = (-R sin(alpha), -R cos(alpha), 0) -> angle
+        // alpha; at z = 10: rb shifts in x by +R * d_theta -> angle ~ alpha + d_theta = 1.2 * ANG_TOL_RAD.
+        let origin = Point3::new(
+            radius * crate::math::det::sin(alpha),
+            radius * crate::math::det::cos(alpha),
+            0.0,
+        );
+        let slope = radius * d_theta / 10.0;
+        let axis = Vec3::new(slope, 0.0, 1.0).unitize().unwrap();
+        let x_ref = Vec3::new(1.0, 0.0, -slope).unitize().unwrap();
+        let cyl_pos = Axis2Placement::new(origin, x_ref, axis.cross(x_ref).unitize().unwrap());
+        let tilted_cyl =
+            Surface::from(Cone::create_canonical_cylinder(&k, &cyl_pos, radius).unwrap());
+        let tilted_dom = tilted_cyl.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target_tilted, cyl_face, tilted_cyl, tilted_dom);
+        let tol = 0.05; // generous radial tolerance so endpoint radial checks pass
+                        // Premise: endpoint z=0 normal is within ANG_TOL_RAD of Y, while z=10 rotates past it.
+        let ra = (Point3::new(0.0, 0.0, 0.0) - origin)
+            - axis * (Point3::new(0.0, 0.0, 0.0) - origin).dot(axis);
+        let rb = (Point3::new(0.0, 0.0, 10.0) - origin)
+            - axis * (Point3::new(0.0, 0.0, 10.0) - origin).dot(axis);
+        let na = ra.unitize().unwrap();
+        let nb = rb.unitize().unwrap();
+        assert!(na.cross(Vec3::Y).length() < 0.6 * ANG_TOL_RAD);
+        assert!(nb.cross(Vec3::Y).length() > 1.1 * ANG_TOL_RAD);
+        assert!(
+            unique_straight_tangent_seam(&k, &target_tilted, cyl_face, plane_face, tol)
+                .unwrap()
+                .is_none(),
+            "tilted cylinder chord exceeding ANG_TOL_RAD at one end must be rejected"
+        );
+
+        // Case 3: circular `SurfOfExtrusion` whose extrusion vector is tilted by `0.8 * EFF_ZERO`
+        // from the circle normal (accepted by `support_of` as `Support::Cylinder`), paired with a
+        // plane rotated by `ANG_TOL_RAD - 0.2 * EFF_ZERO` so the base angle alone fits inside
+        // `ANG_TOL_RAD`, while adding the extrusion tilt exceeds `ANG_TOL_RAD`.
+        let mut target_ext = crate::topology::brep::p3::brep_copy(&mut k, &target).unwrap();
+        let circle_pos = Axis2Placement::new(Point3::new(0.0, radius, 0.0), Vec3::X, Vec3::Y);
+        let gen = Curve::from(
+            crate::curve::ellipse::Ellipse::create_canonical_circle(
+                &k,
+                &circle_pos,
+                radius,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let tilt = 0.8 * EFF_ZERO;
+        let ext_vec = Vec3::new(0.0, tilt, 1.0);
+        let ext_surf = Surface::from(
+            crate::surface::surf_of_extrusion::SurfOfExtrusion::create_canonical(&k, gen, ext_vec)
+                .unwrap(),
+        );
+        let ext_dom = ext_surf.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target_ext, cyl_face, ext_surf, ext_dom);
+        assert!(
+            matches!(
+                support_of(&target_ext, cyl_face).unwrap(),
+                Some(Support::Cylinder(..))
+            ),
+            "premise: support_of accepts the near-parallel SurfOfExtrusion as a cylinder"
+        );
+        let plane_angle = ANG_TOL_RAD - 0.2 * EFF_ZERO;
+        let plane_x = Vec3::new(
+            crate::math::det::cos(plane_angle),
+            crate::math::det::sin(plane_angle),
+            0.0,
+        );
+        let plane_pos = Axis2Placement::new(Point3::ZERO, plane_x, Vec3::Z);
+        let near_plane =
+            Surface::from(crate::surface::plane::Plane::create_canonical(&plane_pos).unwrap());
+        let near_plane_dom = near_plane.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target_ext, plane_face, near_plane, near_plane_dom);
+        assert!(
+            unique_straight_tangent_seam(&k, &target_ext, cyl_face, plane_face, 1e-3)
+                .unwrap()
+                .is_none(),
+            "near-parallel circular extrusion whose tilt pushes total angle past ANG_TOL_RAD must be rejected"
         );
     }
 }

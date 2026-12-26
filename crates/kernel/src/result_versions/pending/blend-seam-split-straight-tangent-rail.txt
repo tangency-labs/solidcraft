@@ -1,0 +1,1 @@
+blend: a short seam-split rail crossing a straight tangent seam of a plane or circular cylinder generator is certified against the trimmed seam instead of the tangent surface continuation (#35695)

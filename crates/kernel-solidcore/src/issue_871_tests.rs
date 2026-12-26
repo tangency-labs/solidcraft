@@ -212,3 +212,65 @@ fn a_face_of_many_small_holes_is_checked_in_full() {
     assert_eq!(rounded.face_count(), plate.face_count() + 1);
     assert_eq!(rounded.crossed_face_loops().unwrap(), 0);
 }
+
+/// Two adjacent edges of a planar face that meet at a shared tolerant vertex `v` (such as a
+/// fillet rail meeting a grazing tangent seam on a planar face, #35695) may have unclamped curve
+/// endpoints up to `v.tolerance` from `v`, so their first segments cross inside `v`'s tolerance
+/// disk even though the face boundary does not cross itself. Crossings inside the shared vertex's
+/// tolerance ball are ignored; crossings outside it (or between non-adjacent edges) still count.
+#[test]
+fn adjacent_edges_crossing_within_shared_vertex_tolerance_do_not_count_as_crossed() {
+    use solidcore_record::brep::{Curve, Loop};
+    let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let base = b.record().clone();
+
+    // Pick the top face (z = 10) and its corner vertex at (0, 0, 10).
+    let top_fi = base
+        .faces
+        .iter()
+        .enumerate()
+        .find_map(|(fi, f)| {
+            let Loop::Edges { edges } = f.loops.first()? else { return None };
+            let all_top = edges
+                .iter()
+                .all(|u| base.edges[u.edge as usize].vertices.iter().all(|&vi| (base.vertices[vi as usize].point[2] - 10.0).abs() < 1e-9));
+            all_top.then_some(fi)
+        })
+        .unwrap();
+    let corner_vi =
+        base.vertices.iter().position(|v| (v.point[0]).abs() < 1e-9 && (v.point[1]).abs() < 1e-9 && (v.point[2] - 10.0).abs() < 1e-9).unwrap() as u32;
+    let Loop::Edges { edges: top_edges } = &base.faces[top_fi].loops[0] else { panic!() };
+    let incident: Vec<usize> = top_edges.iter().map(|u| u.edge as usize).filter(|&ei| base.edges[ei].vertices.contains(&corner_vi)).collect();
+    assert_eq!(incident.len(), 2);
+
+    // Perturb the two incident edges' curves near `corner_vi` (0, 0, 10):
+    // - Horizontal edge along +X (y = 0) stays at y = 0, starting at (0, 0).
+    // - Vertical edge along +Y (x = 0) starts at (1e-4, -1.5e-4, 10) and runs to (0, 10, 10),
+    //   so it crosses the horizontal edge at (~1e-4, 0, 10), ~1e-4 mm from the shared vertex.
+    // Move the shared vertex to (0, -1.5e-4, 10) so both curve endpoints lie within 2e-4 mm of it.
+    let make_body = |v_tol: f64| {
+        let mut rec = base.clone();
+        rec.vertices[corner_vi as usize].point = [0.0, -1.5e-4, 10.0];
+        rec.vertices[corner_vi as usize].tolerance = v_tol;
+        for &ei in &incident {
+            let e = &mut rec.edges[ei];
+            let other_vi = if e.vertices[0] == corner_vi { e.vertices[1] } else { e.vertices[0] };
+            let other = rec.vertices[other_vi as usize].point;
+            // The edge running toward (0, 10, 10) gets shifted to start at (1e-4, -1.5e-4, 10).
+            if other[1] > 5.0 {
+                let p0 = if e.vertices[0] == corner_vi { [1e-4, -1.5e-4, 10.0] } else { other };
+                let p1 = if e.vertices[1] == corner_vi { [1e-4, -1.5e-4, 10.0] } else { other };
+                e.curve = Curve::Line { start: p0, end: p1 };
+                e.nurbs = None;
+                e.interval = [0.0, 1.0];
+            }
+        }
+        Body::from_record(rec).unwrap()
+    };
+
+    // Crossing at (1e-4, 0) is sqrt((1e-4)^2 + (1.5e-4)^2) = 1.80e-4 mm from vertex (0, -1.5e-4).
+    // Within v.tolerance = 3e-4 mm: not counted as crossed.
+    assert_eq!(make_body(3e-4).crossed_face_loops().unwrap(), 0);
+    // Outside v.tolerance = 1.6e-4 mm (still > size*1e-6 = 1e-5 mm): still flagged as crossed.
+    assert_eq!(make_body(1.6e-4).crossed_face_loops().unwrap(), 1);
+}
