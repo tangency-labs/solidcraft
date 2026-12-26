@@ -19,7 +19,8 @@ mod common;
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{
-    extend_sheet, extend_sheet_measured, Continuation, ExtendNote, ExtendRefusal, Measure,
+    extend_hole, extend_sheet, extend_sheet_measured, shrink_sheet, Continuation, ExtendNote,
+    ExtendRefusal, Measure,
 };
 use solidcore_ops::sweep::{extrude, loft, planar_faces, Curve, DraftCorner};
 use solidcore_ops::trim::trim_sheet;
@@ -151,6 +152,98 @@ fn one_face_is_extended_as_that_face() {
     ] {
         assert!(has_vertex(&out, p), "{p:?}");
     }
+}
+
+/// The 9 by 8 plane sheet's bottom pulled back 5: the bottom at y = 5, the sides x = 0 and x = 9
+/// cut there (one face, four edges, 9 by 3). Its sides x = 9 then y = 8 pulled back 2 together:
+/// the corner (7, 6). Pulled back its whole height 8 (or past it) it is refused as reaching its
+/// far side, naming the longest that builds: within the body's tolerance below 8.
+#[test]
+fn one_face_is_pulled_back_within_itself() {
+    let (sheet, order) = flat();
+    let bottom = edge_through(&sheet, &order, [4.5, 0.0, 0.0]);
+    let out = shrink_sheet(&sheet, &order, &[bottom], DISTANCE).unwrap();
+    assert_eq!(out.counts().unwrap(), [1, 4, 4]);
+    for p in [
+        [0.0, 5.0, 0.0],
+        [9.0, 5.0, 0.0],
+        [0.0, 8.0, 0.0],
+        [9.0, 8.0, 0.0],
+    ] {
+        assert!(has_vertex(&out, p), "{p:?}");
+    }
+    let right = edge_through(&sheet, &order, [9.0, 4.0, 0.0]);
+    let top = edge_through(&sheet, &order, [4.5, 8.0, 0.0]);
+    let out = shrink_sheet(&sheet, &order, &[right, top], 2.0).unwrap();
+    assert_eq!(out.counts().unwrap(), [1, 4, 4]);
+    assert!(has_vertex(&out, [7.0, 6.0, 0.0]));
+    // the longest is 8 less the search's step (a millionth of the distance asked, 9e-6) and the
+    // narrowest face the kernel keeps (a few tolerances)
+    for d in [8.0, 9.0] {
+        match shrink_sheet(&sheet, &order, &[bottom], d) {
+            Err(Error::TooFar {
+                largest: Some(l),
+                why: ExtendRefusal::PastFarSide,
+            }) => assert!(l < 8.0 && 8.0 - l < 1e-4, "{d}: {l}"),
+            other => panic!("{d}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        shrink_sheet(&sheet, &order, &[bottom], -1.0).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        shrink_sheet(&sheet, &order, &[], 1.0).err(),
+        Some(Error::Argument)
+    );
+}
+
+/// The 9 by 8 plane sheet with a round hole of radius 2 about (4, 4) trimmed out, 72 - 4 pi. The
+/// hole's edge extended 1 into it: radius 1, 72 - pi; pulled back 1: radius 3, 72 - 9 pi. The
+/// counts stay (one face, five edges). Extended 2 the hole closes: refused as folding, the longest
+/// 2. An edge of the outline is no hole's.
+#[test]
+fn a_hole_is_extended_into_and_pulled_back_from() {
+    let (sheet, _) = flat();
+    let circle = Curve::Arc {
+        center: [4.0, 4.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 2.0,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    };
+    let holed = solidcore_ops::trim::trim_by_dropped_curves(
+        &sheet,
+        &[vec![circle]],
+        &[[0.5, 0.5, 0.0]],
+        1e-6,
+    )
+    .unwrap();
+    let (_, order) = holed.to_record().unwrap();
+    let rim = edge_through(&holed, &order, [6.0, 4.0, 0.0]);
+    let pi = PI;
+    let area = |b: &Body| b.area(1e-9).unwrap();
+    assert!((area(&holed) - (72.0 - 4.0 * pi)).abs() < 1e-6);
+    let less = extend_hole(&holed, &order, &[rim], 1.0).unwrap();
+    assert!((area(&less) - (72.0 - pi)).abs() < 1e-6);
+    let more = shrink_sheet(&holed, &order, &[rim], 1.0).unwrap();
+    assert!((area(&more) - (72.0 - 9.0 * pi)).abs() < 1e-6);
+    for b in [&less, &more] {
+        assert_eq!(b.counts().unwrap(), holed.counts().unwrap());
+    }
+    match extend_hole(&holed, &order, &[rim], 2.0) {
+        Err(Error::TooFar {
+            largest: Some(l),
+            why: ExtendRefusal::Folds,
+        }) => assert!(l < 2.0 && 2.0 - l < 1e-4, "{l}"),
+        other => panic!("{other:?}"),
+    }
+    let bottom = edge_through(&holed, &order, [4.5, 0.0, 0.0]);
+    assert_eq!(
+        extend_hole(&holed, &order, &[bottom], 1.0).err(),
+        Some(Error::Argument)
+    );
 }
 
 #[test]

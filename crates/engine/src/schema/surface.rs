@@ -614,7 +614,10 @@ pub struct SurfaceExtendParams {
     #[serde(default, deserialize_with = "extend_edges", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extend_edges_schema")]
     pub edges: Option<FacePoints>,
-    /// How far the edges move.
+    /// How far the edges move: outward past them, or, negative, back into their face along its
+    /// surface (the face trimmed along each edge's offset across it, its neighbouring edges cut
+    /// there; not in Angle mode, `law`). An edge of a hole moves into the hole, which gets smaller,
+    /// or, negative, into the face, and the hole grows.
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     #[serde(default, deserialize_with = "extend_mode", skip_serializing_if = "Option::is_none")]
@@ -630,7 +633,7 @@ pub struct SurfaceExtendParams {
     #[schemars(schema_with = "up_to_schema")]
     pub up_to: Option<Value>,
     /// True: the edges next to an extended edge are lengthened to meet it. False: the extension's
-    /// sides run square to the edge. Default: true.
+    /// sides run square to the edge. Not used by a negative distance or a hole's edge. Default: true.
     #[serde(default)]
     pub neighbours: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:

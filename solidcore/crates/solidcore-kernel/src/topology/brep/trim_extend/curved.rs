@@ -177,7 +177,7 @@ fn too_long(refusal: ExtendRefusal) -> SolidError {
 /// A refusal of the offsets and geodesics as this extension's: an overrun, by its variant, is
 /// the distance too long ([`too_long`]: it folds, or leaves the surface); any other is the
 /// kernel's as it is.
-fn overran(e: GeodesicError) -> SolidError {
+pub(super) fn overran(e: GeodesicError) -> SolidError {
     match e {
         GeodesicError::Overrun(Overrun::Folds) => too_long(ExtendRefusal::Folds),
         GeodesicError::Overrun(Overrun::Leaves) => too_long(ExtendRefusal::LeavesSurface),
@@ -478,7 +478,7 @@ pub(super) fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Res
 /// B-spline) is given back as extended: the recogniser only samples it
 /// ([`crate::surface::plane::Plane::is_nurb_surface_plane`]'s ten points, a 7 by 7 grid of
 /// parameters), so a spline with a bump between the samples would come back a plane without it.
-fn grown(
+pub(super) fn grown(
     k: &Kernel,
     s: &Surface,
     sides: &[BoxSide],
@@ -631,7 +631,7 @@ fn crosses_itself(k: &Kernel, trim: &Trim, tol: f64) -> Result<bool> {
 
 /// The geodesic from `from` along `d` on `s` (over `dom`), `reach` long, within a tenth of `tol`
 /// ([`geodesic_from`]): on its own arc length from 0.
-fn geodesic(
+pub(super) fn geodesic(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
@@ -761,7 +761,7 @@ fn corner(
 /// Where two pieces' offsets do not meet within the tolerance the curve turns at the knot (a
 /// corner, the offsets `2 d sin(a / 2)` apart for a turn `a`): refused.
 #[allow(clippy::too_many_arguments)]
-fn offset_by_pieces(
+pub(super) fn offset_by_pieces(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,

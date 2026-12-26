@@ -1,0 +1,1686 @@
+use super::*;
+use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
+use crate::math::det;
+use crate::primitive::api_curves::create_arc;
+use crate::primitive::api_primitives::create_plane;
+use crate::primitive::api_trim_ops::create_planar_faces;
+use crate::surface::cone::Cone;
+use crate::surface::extend::Continuity;
+use crate::topology::brep::side_extend::on_edge;
+use crate::topology::brep::trim_extend::curved::extend_trim_on_surface;
+use crate::topology::brep::trim_extend::extend_trim;
+
+const TOL: f64 = 1e-6;
+const PI: f64 = std::f64::consts::PI;
+/// How many of the body's tolerances short of the far side the longest pull-back that builds may
+/// stop: the bracket's width (one) plus the narrowest strip the kernel's check takes as a face
+/// (a few: its cut sides must be longer than its smallest edge). Measured: 2.9 on the square,
+/// 2.7 on the half cylinder.
+const SLIVER: f64 = 10.0;
+
+/// How far short of the true limit the longest pull-back named for a request of `d` may be, on a
+/// body of tolerance `tol`: [`SLIVER`] tolerances, plus [`SEARCH_STEP`] of the distance asked (the
+/// search stops nearer: at that fraction of the limit itself).
+fn short_of(tol: f64, d: f64) -> f64 {
+    SLIVER * tol + SEARCH_STEP * d
+}
+
+fn line(a: [f64; 3], b: [f64; 3]) -> Curve {
+    Curve::from(
+        create_line_segment(Point3::new(a[0], a[1], a[2]), Point3::new(b[0], b[1], b[2])).unwrap(),
+    )
+}
+
+fn flat(a: [f64; 2], b: [f64; 2]) -> Curve {
+    line([a[0], a[1], 0.0], [b[0], b[1], 0.0])
+}
+
+/// The edge of `b` through `p`.
+fn edge_at(k: &Kernel, b: &Brep, p: [f64; 3]) -> EdgeId {
+    let p = Point3::new(p[0], p[1], p[2]);
+    *b.edge_list()
+        .iter()
+        .find(|&&e| on_edge(k, b, e, p, 1e-6))
+        .expect("an edge through the point")
+}
+
+fn area(k: &Kernel, b: &mut Brep, f: FaceId) -> f64 {
+    crate::mass::integrator::properties::face_area(k, b, f, 1e-10).unwrap()
+}
+
+/// The box of the body's vertices, `[x0, y0, x1, y1]`.
+fn bounds(b: &Brep) -> [f64; 4] {
+    let mut r = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for &v in b.vertex_list() {
+        let p = b.vertex(v).unwrap().point;
+        r = [r[0].min(p.x), r[1].min(p.y), r[2].max(p.x), r[3].max(p.y)];
+    }
+    r
+}
+
+fn near(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
+}
+
+/// The z of face `f`'s unit normal at `p` on it, in the sense of its upward use: the side the
+/// face faces in the world. Turning a face over changes it (its surface's normal and its uses
+/// both swap, so the upward use's orientation alone does not).
+fn facing_z(k: &Kernel, b: &mut Brep, f: FaceId, p: [f64; 3]) -> f64 {
+    let fu = fp2::upward_faceuse(b, f).unwrap().unwrap();
+    let at = Point3::new(p[0], p[1], p[2]);
+    crate::query::api_queries::face_normal_at_point(k, b, f, at, 1e-6, fu)
+        .unwrap()
+        .expect("the point on the face")
+        .value
+        .z
+}
+
+/// The 20 by 20 square sheet on z = 0 from the origin (#34042's sheet).
+fn square(k: &mut Kernel) -> (Brep, FaceId) {
+    let b = create_plane(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0).unwrap();
+    let f = *b.face_list().first().unwrap();
+    (b, f)
+}
+
+/// The square's edge x = 20 pulled back 5: x = 15 exactly, the sides y = 0 and y = 20 cut there,
+/// 15 by 20 = 300 (#34042). Every old edge has its new edge, none added; still a plane, facing
+/// +z as the square does.
+#[test]
+fn a_square_s_side_pulled_back_5_is_15_by_20() {
+    let mut k = Kernel::default();
+    let (mut b, f) = square(&mut k);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0).unwrap();
+    assert!(
+        near(bounds(&out.brep), [0.0, 0.0, 15.0, 20.0]),
+        "{:?}",
+        bounds(&out.brep)
+    );
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 300.0).abs() < 1e-9, "{a}");
+    assert_eq!(out.edges.len(), 4);
+    assert!(out.added.is_empty());
+    let moved = out
+        .edges
+        .iter()
+        .find(|(o, _)| *o == e)
+        .map(|(_, n)| *n)
+        .unwrap();
+    assert_eq!(moved, edge_at(&k, &out.brep, [15.0, 10.0, 0.0]));
+    // the face faces the way it did: +z
+    assert_eq!(facing_z(&k, &mut b, f, [10.0, 10.0, 0.0]), 1.0);
+    assert_eq!(facing_z(&k, &mut out.brep, out.face, [7.5, 10.0, 0.0]), 1.0);
+}
+
+/// Pulled back 5 then grown 5 again by the positive extension, the square is 20 by 20 again: its
+/// sides are lines, which the growth carries on along themselves.
+#[test]
+fn pulled_back_then_grown_is_the_square_again() {
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let out = shrink_trim(&mut k, &b, f, &[e], 5.0).unwrap();
+    let moved = edge_at(&k, &out.brep, [15.0, 10.0, 0.0]);
+    let mut back = extend_trim(&mut k, &out.brep, out.face, moved, 5.0).unwrap();
+    assert!(
+        near(bounds(&back.brep), [0.0, 0.0, 20.0, 20.0]),
+        "{:?}",
+        bounds(&back.brep)
+    );
+    let a = area(&k, &mut back.brep, back.face);
+    assert!((a - 400.0).abs() < 1e-9, "{a}");
+}
+
+/// Two adjacent sides, x = 20 and y = 20, each pulled back 5: the corner is (15, 15), 15 by 15 =
+/// 225; in either order.
+#[test]
+fn two_adjacent_sides_meet_at_their_moved_corner() {
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let x = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let y = edge_at(&k, &b, [10.0, 20.0, 0.0]);
+    for edges in [[x, y], [y, x]] {
+        let mut out = shrink_trim(&mut k, &b, f, &edges, 5.0).unwrap();
+        assert!(
+            near(bounds(&out.brep), [0.0, 0.0, 15.0, 15.0]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        let a = area(&k, &mut out.brep, out.face);
+        assert!((a - 225.0).abs() < 1e-9, "{a}");
+        assert_eq!(out.edges.len(), 4, "every old edge with its new one");
+        let corner = out.brep.vertex_list().iter().any(|&v| {
+            let p = out.brep.vertex(v).unwrap().point;
+            (p.x - 15.0).abs() < 1e-9 && (p.y - 15.0).abs() < 1e-9
+        });
+        assert!(corner);
+    }
+}
+
+/// Pulled back 20 the side reaches the far side x = 0 (no face left), and 25 passes it: refused as
+/// too far, naming the longest that builds, below 20 by at most [`short_of`] (the
+/// bisection's bracket closes to its step and its low end built; a strip narrower than a few
+/// tolerances is no valid face: its cut sides are no longer than the kernel's shortest edge).
+#[test]
+fn pulled_back_to_the_far_side_is_refused_naming_the_longest() {
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let tol = b.tolerance();
+    for d in [20.0, 25.0] {
+        match shrink_trim(&mut k, &b, f, &[e], d) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::PastFarSide,
+                distance: Some(l),
+                ..
+            }) => assert!(
+                l < 20.0 && 20.0 - l <= short_of(tol, d),
+                "{d}: {l} (tol {tol})"
+            ),
+            other => panic!("{d}: {other:?}"),
+        }
+    }
+    // two opposite sides 12 each: the second reaches the first's moved edge (20 - 12 = 8 < 12);
+    // the longest for both is 10
+    let w = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+    match shrink_trim(&mut k, &b, f, &[e, w], 12.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::PastFarSide,
+            distance: Some(l),
+            ..
+        }) => assert!(
+            l < 10.0 && 10.0 - l <= short_of(tol, 12.0),
+            "{l} (tol {tol})"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The edge must be the face's, given once, by a distance finite and positive.
+#[test]
+fn bad_input_is_refused() {
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    for d in [0.0, -1.0, f64::NAN] {
+        assert!(matches!(
+            shrink_trim(&mut k, &b, f, &[e], d),
+            Err(SolidError::InvalidInput { .. })
+        ));
+    }
+    assert!(matches!(
+        shrink_trim(&mut k, &b, f, &[], 1.0),
+        Err(SolidError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        shrink_trim(&mut k, &b, f, &[e, e], 1.0),
+        Err(SolidError::InvalidInput { .. })
+    ));
+}
+
+/// The trapezoid (0, 0), (10, 0), (7, 6), (2, 6) (its left side x = y / 3, its right side
+/// x = 10 - y / 2), its base pulled back 3: the sides narrow upward, so the moved base (y = 3) is
+/// cut by them, at x = 1 and 8.5. Area (7.5 + 5) / 2 * 3 = 18.75. Its top pulled back 3 instead:
+/// below the top the sides widen, so the moved top (y = 3, over x 2 to 7 where it is moved) is
+/// lengthened along its line to meet them at x = 1 and 8.5: area (10 + 7.5) / 2 * 3 = 26.25.
+#[test]
+fn a_trapezoid_s_base_is_cut_by_its_sides_and_its_top_lengthened() {
+    let mut k = Kernel::default();
+    let b = create_planar_faces(
+        &mut k,
+        &[
+            flat([0.0, 0.0], [10.0, 0.0]),
+            flat([10.0, 0.0], [7.0, 6.0]),
+            flat([7.0, 6.0], [2.0, 6.0]),
+            flat([2.0, 6.0], [0.0, 0.0]),
+        ],
+    )
+    .unwrap();
+    let f = *b.face_list().first().unwrap();
+    let base = edge_at(&k, &b, [5.0, 0.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[base], 3.0).unwrap();
+    assert!(
+        near(bounds(&out.brep), [1.0, 3.0, 8.5, 6.0]),
+        "{:?}",
+        bounds(&out.brep)
+    );
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 18.75).abs() < 1e-9, "{a}");
+    assert!(out.added.is_empty());
+    let top = edge_at(&k, &b, [4.5, 6.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[top], 3.0).unwrap();
+    assert!(
+        near(bounds(&out.brep), [0.0, 0.0, 10.0, 3.0]),
+        "{:?}",
+        bounds(&out.brep)
+    );
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 26.25).abs() < 1e-9, "{a}");
+    assert_eq!(out.edges.len(), 4);
+}
+
+/// The triangle (0, 0), (10, 0), (5, 5): its base pulled back 5 reaches the apex (the sides meet
+/// there), refused; the longest is 5, the apex's height.
+#[test]
+fn a_triangle_s_base_pulled_back_to_its_apex_is_refused() {
+    let mut k = Kernel::default();
+    let b = create_planar_faces(
+        &mut k,
+        &[
+            flat([0.0, 0.0], [10.0, 0.0]),
+            flat([10.0, 0.0], [5.0, 5.0]),
+            flat([5.0, 5.0], [0.0, 0.0]),
+        ],
+    )
+    .unwrap();
+    let f = *b.face_list().first().unwrap();
+    let base = edge_at(&k, &b, [5.0, 0.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[base], 2.0).unwrap();
+    // the triangle above y = 2: base 6, height 3
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 9.0).abs() < 1e-9, "{a}");
+    match shrink_trim(&mut k, &b, f, &[base], 6.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::PastFarSide,
+            distance: Some(l),
+            ..
+        }) => assert!(l < 5.0 && 5.0 - l <= short_of(b.tolerance(), 6.0), "{l}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The half disc of radius 10 about the origin (y >= 0), its arc pulled back 4: the arc of radius
+/// 6, the diameter cut to [-6, 6]: area pi 36 / 2 = 18 pi. Pulled back 10 the arc closes to the
+/// centre: refused.
+#[test]
+fn a_half_disc_s_arc_is_pulled_back_to_a_smaller_arc() {
+    let mut k = Kernel::default();
+    let arc = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 180.0).unwrap());
+    let b = create_planar_faces(&mut k, &[arc, flat([-10.0, 0.0], [10.0, 0.0])]).unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+    // a loop of two edges, the diameter cut by the smaller arc at both its ends: the half disc
+    // of radius 6, 18 pi
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 4.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 18.0 * PI).abs() < 1e-6, "{a}");
+    assert!(
+        near(bounds(&out.brep), [-6.0, 0.0, 6.0, 0.0]),
+        "{:?}",
+        bounds(&out.brep)
+    );
+    // the quarter-and-sides sheet: the arc from (10, 0) to (0, 10) and the two radii
+    let arc = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 90.0).unwrap());
+    let b = create_planar_faces(
+        &mut k,
+        &[
+            flat([0.0, 0.0], [10.0, 0.0]),
+            arc,
+            flat([0.0, 10.0], [0.0, 0.0]),
+        ],
+    )
+    .unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(
+        &k,
+        &b,
+        [10.0 * det::cos(PI / 4.0), 10.0 * det::sin(PI / 4.0), 0.0],
+    );
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 4.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 9.0 * PI).abs() < 1e-6, "{a}");
+    assert!(
+        near(bounds(&out.brep), [0.0, 0.0, 6.0, 6.0]),
+        "{:?}",
+        bounds(&out.brep)
+    );
+    // pulled back 10 the arc's offset closes to the centre, a point: the fold reached, refused
+    // as folding, naming the longest as past it ([`an_arc_pulled_back_past_its_radius_folds`])
+    match shrink_trim(&mut k, &b, f, &[e], 10.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::Folds,
+            distance: Some(l),
+            ..
+        }) => assert!(l < 10.0 && 10.0 - l <= 1.0e-4, "{l}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The surface of the half cylinder of radius 10 about z, from (10, 0) over (0, 10) to (-10, 0)
+/// (u 0 to 180 degrees), 20 high.
+fn half_cylinder(k: &Kernel) -> Surface {
+    let pl = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(k, &pl, 10.0, 10.0, 20.0, false, false).unwrap();
+    c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 20.0))
+        .unwrap();
+    Surface::from(c)
+}
+
+/// The face on `surface` bounded by `curves` (one loop, each with its orientation), built and
+/// checked valid as the growth's tests build theirs.
+fn face_on(k: &mut Kernel, surface: Surface, curves: Vec<(Curve, OrientType)>) -> (Brep, FaceId) {
+    let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+    let g = Grown {
+        surface,
+        domain,
+        counts: vec![curves.len()],
+        curves: curves
+            .into_iter()
+            .map(|(curve, orientation)| NewCurve {
+                from: None,
+                curve,
+                orientation,
+            })
+            .collect(),
+        tol: TOL,
+    };
+    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    b.set_tolerance(TOL);
+    let built = build_into(k, &mut b, g).unwrap();
+    assert!(
+        check_brep_with_keys(k, &mut b, CheckLevel::Level2, &notify_ref)
+            .unwrap()
+            .is_valid()
+    );
+    (b, built.face)
+}
+
+fn arc_at(h: f64, r: f64) -> Curve {
+    Curve::from(create_arc(Point3::new(0.0, 0.0, h), r, 0.0, 180.0).unwrap())
+}
+
+/// The half cylinder's face below z = 15: the bottom half circle, the ruling up x = -10, the
+/// half circle at z = 15 back, the ruling down x = 10 (as the growth's tests build it).
+fn half_cylinder_face(k: &mut Kernel) -> (Brep, FaceId) {
+    let surface = half_cylinder(k);
+    face_on(
+        k,
+        surface,
+        vec![
+            (arc_at(0.0, 10.0), OrientType::Same),
+            (
+                line([-10.0, 0.0, 0.0], [-10.0, 0.0, 15.0]),
+                OrientType::Same,
+            ),
+            (arc_at(15.0, 10.0), OrientType::Opposite),
+            (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+        ],
+    )
+}
+
+/// The half cylinder (R 10, 15 high) pulled back 5 from its ruling x = 10 along its arcs: the
+/// geodesic square to a ruling is the circle round the cylinder, so the moved edge is the ruling
+/// 5 / 10 radian round, and each arc is 5 shorter: 10 pi - 5. Area (10 pi - 5) 15. Pulled back 5
+/// from its top instead (down its rulings): 10 high, 100 pi. And grown back 5 up its rulings by
+/// the positive extension: 15 high again, 150 pi.
+#[test]
+fn a_half_cylinder_pulled_back_along_its_arc_and_down_its_rulings() {
+    let mut k = Kernel::default();
+    let (b, f) = half_cylinder_face(&mut k);
+    let side = edge_at(&k, &b, [10.0, 0.0, 7.5]);
+    let mut out = shrink_trim(&mut k, &b, f, &[side], 5.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    let want = (10.0 * PI - 5.0) * 15.0;
+    assert!((a - want).abs() < 1e-5 * want, "{a} against {want}");
+    // the moved side is the ruling at 0.5 radian round
+    let (c, s) = (10.0 * det::cos(0.5), 10.0 * det::sin(0.5));
+    edge_at(&k, &out.brep, [c, s, 7.5]);
+    assert!(out.added.is_empty());
+
+    let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[top], 5.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 100.0 * PI).abs() < 1e-6 * 100.0 * PI, "{a}");
+    let moved = edge_at(&k, &out.brep, [0.0, 10.0, 10.0]);
+    let mut back =
+        extend_trim_on_surface(&mut k, &out.brep, out.face, moved, 5.0, Continuity::Natural)
+            .unwrap();
+    let a = area(&k, &mut back.brep, back.face);
+    assert!((a - 150.0 * PI).abs() < 1e-6 * 150.0 * PI, "{a}");
+    // pulled back its whole height, refused naming the longest (15, less at most `short_of`)
+    match shrink_trim(&mut k, &b, f, &[top], 15.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::PastFarSide,
+            distance: Some(l),
+            ..
+        }) => assert!(l < 15.0 && 15.0 - l <= short_of(TOL, 15.0), "{l}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `∫0^d sqrt(a² - y²) dy`: the area of the circle of radius `a` about the origin's strip
+/// 0 <= y <= d, x >= 0.
+fn strip(a: f64, d: f64) -> f64 {
+    0.5 * (d * (a * a - d * d).sqrt() + a * a * det::asin(d / a))
+}
+
+/// The quarter disc of radius 10 (the radii along x and y, the arc between), its radius y = 0
+/// pulled back 3: the moved radius y = 3 runs from the other radius, cut at (0, 3), to the arc,
+/// cut on its circle at x = sqrt 91. Area: the quarter, 25 pi, less the strip below y = 3,
+/// (3 sqrt 91 + 100 asin 0.3) / 2.
+#[test]
+fn a_quarter_disc_s_radius_is_cut_by_its_arc_on_its_circle() {
+    let mut k = Kernel::default();
+    let arc = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 90.0).unwrap());
+    let b = create_planar_faces(
+        &mut k,
+        &[
+            flat([0.0, 0.0], [10.0, 0.0]),
+            arc,
+            flat([0.0, 10.0], [0.0, 0.0]),
+        ],
+    )
+    .unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [5.0, 0.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 3.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    let want = 25.0 * PI - strip(10.0, 3.0);
+    assert!((a - want).abs() < 1e-6, "{a} against {want}");
+    assert!(
+        near(bounds(&out.brep), [0.0, 3.0, 91.0_f64.sqrt(), 10.0]),
+        "{:?}",
+        bounds(&out.brep)
+    );
+    assert!(out.added.is_empty());
+}
+
+/// The quarter disc's arc pulled back 12, past its radius 10: the offset arc turns over, refused
+/// as folding, naming the longest that builds: 10, the centre, less the smallest quarter disc the
+/// kernel keeps as a face (measured: 2.7e-5 short) and the search's step: within a ten-thousandth.
+#[test]
+fn an_arc_pulled_back_past_its_radius_folds() {
+    let mut k = Kernel::default();
+    let arc = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 90.0).unwrap());
+    let b = create_planar_faces(
+        &mut k,
+        &[
+            flat([0.0, 0.0], [10.0, 0.0]),
+            arc,
+            flat([0.0, 10.0], [0.0, 0.0]),
+        ],
+    )
+    .unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(
+        &k,
+        &b,
+        [10.0 * det::cos(PI / 4.0), 10.0 * det::sin(PI / 4.0), 0.0],
+    );
+    match shrink_trim(&mut k, &b, f, &[e], 12.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::Folds,
+            distance: Some(l),
+            ..
+        }) => assert!(
+            l < 10.0 && 10.0 - l <= 1.0e-4,
+            "{l} (tol {})",
+            b.tolerance()
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The disc of radius 10 (one closed edge) pulled back 4: the disc of radius 6, 36 pi, the moved
+/// circle alone. Pulled back 12 it folds.
+#[test]
+fn a_disc_pulled_back_is_a_smaller_disc() {
+    let mut k = Kernel::default();
+    let circle = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 360.0).unwrap());
+    let b = create_planar_faces(&mut k, &[circle]).unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 4.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 36.0 * PI).abs() < 1e-6, "{a}");
+    assert_eq!(out.edges.len(), 1);
+    edge_at(&k, &out.brep, [0.0, 6.0, 0.0]);
+    assert!(matches!(
+        shrink_trim(&mut k, &b, f, &[e], 12.0),
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::Folds,
+            ..
+        })
+    ));
+    // pulled back 10, its radius, the circle closes to its centre: folds too, naming the longest
+    // that builds: 10, less at most [`short_of`] (measured: 9.5e-6 short, the search's step)
+    match shrink_trim(&mut k, &b, f, &[e], 10.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::Folds,
+            distance: Some(l),
+            ..
+        }) => assert!(
+            l < 10.0 && 10.0 - l <= short_of(b.tolerance(), 10.0),
+            "{l} (tol {})",
+            b.tolerance()
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The square with its corner (20, 20) chamfered 2 (the chamfer from (20, 18) to (18, 20)), its
+/// side x = 20 pulled back 5: x = 15 passes the chamfer (x 18 to 20) by, and is cut by the top
+/// at (15, 20); the chamfer is cut away whole. 15 by 20 = 300, the four edges left each with
+/// their new edge.
+#[test]
+fn a_side_pulled_back_past_a_chamfer_cuts_the_edge_beyond() {
+    let mut k = Kernel::default();
+    let b = create_planar_faces(
+        &mut k,
+        &[
+            flat([0.0, 0.0], [20.0, 0.0]),
+            flat([20.0, 0.0], [20.0, 18.0]),
+            flat([20.0, 18.0], [18.0, 20.0]),
+            flat([18.0, 20.0], [0.0, 20.0]),
+            flat([0.0, 20.0], [0.0, 0.0]),
+        ],
+    )
+    .unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [20.0, 9.0, 0.0]);
+    let chamfer = edge_at(&k, &b, [19.0, 19.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 300.0).abs() < 1e-9, "{a}");
+    assert!(
+        near(bounds(&out.brep), [0.0, 0.0, 15.0, 20.0]),
+        "{:?}",
+        bounds(&out.brep)
+    );
+    assert_eq!(out.edges.len(), 4);
+    assert!(out.edges.iter().all(|(o, _)| *o != chamfer));
+    edge_at(&k, &out.brep, [15.0, 10.0, 0.0]);
+    edge_at(&k, &out.brep, [7.5, 20.0, 0.0]);
+}
+
+/// The square with a hole of radius 2: about (5, 10), its side x = 20 pulled back 5 keeps the
+/// hole: 300 - 4 pi. About (15, 10) (x 13 to 17), x = 15 crosses it, and x = 10 passes it whole
+/// (the hole left outside the face): each refused as past the far side there, naming the
+/// longest: 3 (x = 17, the hole's side), less at most [`short_of`].
+#[test]
+fn a_hole_is_kept_and_one_crossed_is_refused() {
+    let mut k = Kernel::default();
+    let sheet = |k: &mut Kernel, cx: f64| {
+        let hole = Curve::from(create_arc(Point3::new(cx, 10.0, 0.0), 2.0, 0.0, 360.0).unwrap());
+        let b = create_planar_faces(
+            k,
+            &[
+                flat([0.0, 0.0], [20.0, 0.0]),
+                flat([20.0, 0.0], [20.0, 20.0]),
+                flat([20.0, 20.0], [0.0, 20.0]),
+                flat([0.0, 20.0], [0.0, 0.0]),
+                hole,
+            ],
+        )
+        .unwrap();
+        let f = *b.face_list().first().unwrap();
+        (b, f)
+    };
+    let (b, f) = sheet(&mut k, 5.0);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - (300.0 - 4.0 * PI)).abs() < 1e-6, "{a}");
+    assert!(
+        near(bounds(&out.brep), [0.0, 0.0, 15.0, 20.0]),
+        "{:?}",
+        bounds(&out.brep)
+    );
+    let (b, f) = sheet(&mut k, 15.0);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    for d in [5.0, 10.0] {
+        match shrink_trim(&mut k, &b, f, &[e], d) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::PastFarSide,
+                distance: Some(l),
+                ..
+            }) => assert!(
+                l < 3.0 && 3.0 - l <= short_of(b.tolerance(), d),
+                "{d}: {l} (tol {})",
+                b.tolerance()
+            ),
+            other => panic!("{d}: {other:?}"),
+        }
+    }
+}
+
+/// The disc of radius 10 (one closed edge) with a hole of radius 2 about (5, 0) (x 3 to 7): its
+/// circle pulled back 4 (radius 6) crosses the hole, pulled back 8 (radius 2) passes it whole.
+/// Each refused as past the far side there, naming the longest: 3 (radius 7, the hole's far
+/// side), less at most [`short_of`]. Pulled back 2 (radius 8) the hole is kept: 64 pi - 4 pi.
+#[test]
+fn a_disc_s_hole_crossed_or_passed_is_refused() {
+    let mut k = Kernel::default();
+    let circle = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 360.0).unwrap());
+    let hole = Curve::from(create_arc(Point3::new(5.0, 0.0, 0.0), 2.0, 0.0, 360.0).unwrap());
+    let b = create_planar_faces(&mut k, &[circle, hole]).unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 2.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 60.0 * PI).abs() < 1e-6, "{a}");
+    for d in [4.0, 8.0] {
+        match shrink_trim(&mut k, &b, f, &[e], d) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::PastFarSide,
+                distance: Some(l),
+                ..
+            }) => assert!(
+                l < 3.0 && 3.0 - l <= short_of(b.tolerance(), d),
+                "{d}: {l} (tol {})",
+                b.tolerance()
+            ),
+            other => panic!("{d}: {other:?}"),
+        }
+    }
+}
+
+/// The square turned over (its face facing -z, its loop clockwise about its normal), its side
+/// x = 20 pulled back 5: the same 15 by 20 = 300, still facing -z.
+#[test]
+fn a_face_turned_over_is_pulled_back_the_same() {
+    let mut k = Kernel::default();
+    let (mut b, f) = square(&mut k);
+    face_p1::turn_over(&k, &mut b, f).unwrap();
+    b.refresh_cached_topology();
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0).unwrap();
+    assert!(
+        near(bounds(&out.brep), [0.0, 0.0, 15.0, 20.0]),
+        "{:?}",
+        bounds(&out.brep)
+    );
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 300.0).abs() < 1e-9, "{a}");
+    assert_eq!(facing_z(&k, &mut b, f, [10.0, 10.0, 0.0]), -1.0);
+    assert_eq!(
+        facing_z(&k, &mut out.brep, out.face, [7.5, 10.0, 0.0]),
+        -1.0
+    );
+}
+
+/// Half the cone of radius 10 at z = 0 narrowing to 5 at z = 10, the whole of its box (u 0 to
+/// 180 degrees, v 0 to 10), its ruling from (10, 0, 0) to (5, 0, 10) pulled back 3 round it.
+/// Unrolled, the face is the annular sector between the radii `s_b` = 2 sqrt 125 (the apex to the
+/// bottom: the generator is sqrt 125 long and the apex 10 above the top) and `s_t` = sqrt 125,
+/// its ruling a radius of it; geodesics are straight lines there, so the moved ruling is the
+/// line 3 from it. It crosses the bottom circle (the face narrowing inward from the bottom
+/// corner: the geodesic square to the ruling there leaves the surface's box at once, found on
+/// the surface continued) and misses the top one (the face widening inward from the top corner:
+/// carried on along its geodesic to it, a new edge). Area: the half frustum, pi 15 sqrt 125 / 2,
+/// less the strip 0 <= y <= 3 of the annulus, `strip(s_b, 3) - strip(s_t, 3)`.
+#[test]
+fn a_narrowing_half_cone_s_ruling_is_pulled_back_round_it() {
+    let mut k = Kernel::default();
+    let pl = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(&k, &pl, 10.0, 5.0, 10.0, false, false).unwrap();
+    c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 10.0))
+        .unwrap();
+    let (mut b, f) = face_on(
+        &mut k,
+        Surface::from(c),
+        vec![
+            (arc_at(0.0, 10.0), OrientType::Same),
+            (line([-10.0, 0.0, 0.0], [-5.0, 0.0, 10.0]), OrientType::Same),
+            (arc_at(10.0, 5.0), OrientType::Opposite),
+            (line([5.0, 0.0, 10.0], [10.0, 0.0, 0.0]), OrientType::Same),
+        ],
+    );
+    let whole = PI * 15.0 * 125.0_f64.sqrt() / 2.0;
+    let a = area(&k, &mut b, f);
+    assert!((a - whole).abs() < 1e-6 * whole, "{a} against {whole}");
+    let e = edge_at(&k, &b, [7.5, 0.0, 5.0]);
+    let (sb, st) = (2.0 * 125.0_f64.sqrt(), 125.0_f64.sqrt());
+    let d = 3.0;
+    let mut out = shrink_trim(&mut k, &b, f, &[e], d).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    let want = whole - (strip(sb, d) - strip(st, d));
+    assert!((a - want).abs() < 1e-5 * want, "{a} against {want}");
+    // carried on to the top circle by one new edge; the bottom one crossed
+    assert_eq!(out.added.len(), 1, "{:?}", out.added);
+}
+
+/// A stop during the search for the longest (the kernel's fuel run out after the first
+/// construction, the one that tells the refusal) is passed on as that stop, not taken as a
+/// distance that does not build: the half cylinder's top pulled back its whole height, whose
+/// geodesics poll the kernel's token.
+#[test]
+fn a_stop_in_the_search_is_passed_on() {
+    use crate::kernel::CancelToken;
+    let mut k = Kernel::default();
+    let (b, f) = half_cylinder_face(&mut k);
+    let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
+    let count = CancelToken::after_polls(u64::MAX);
+    k.set_cancel_token(count.clone());
+    assert!(matches!(
+        all_runs(&mut k, &b, f, &[vec![top]], 15.0, Way::IntoFace),
+        Ok(Err(ExtendRefusal::PastFarSide))
+    ));
+    let first = count.polls().unwrap();
+    assert!(first > 0, "the construction polls the kernel's token");
+    k.set_cancel_token(CancelToken::with_fuel(first + 1));
+    match shrink_trim(&mut k, &b, f, &[top], 15.0) {
+        Err(e) => assert!(e.is_out_of_fuel(), "{e:?}"),
+        Ok(_) => panic!("built past the far side"),
+    }
+}
+
+/// The longest is named however far past it the distance asked is: the side of a strip 0.25
+/// wide, asked for a million. The search closes to the body's tolerance, not to a millionth of the
+/// distance asked (1): within [`short_of`] of the width for a request of the width itself.
+#[test]
+fn a_distance_far_too_long_still_names_the_longest() {
+    let mut k = Kernel::default();
+    let s = holed(&mut k, rectangle(0.0, 0.0, 0.25, 1.0), vec![]);
+    let (why, l) = refused(&mut k, &s, &[[0.25, 0.5]], -1.0e6);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    assert!(just_short(l, 0.25, 0.25), "{l:?}");
+}
+
+/// The rectangle from (x0, y0) to (x1, y1)'s sides.
+fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Curve> {
+    polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+}
+
+/// The sides of the polygon through `p`.
+fn polygon(p: &[[f64; 2]]) -> Vec<Curve> {
+    p.iter()
+        .zip(p.iter().cycle().skip(1))
+        .map(|(&a, &z)| flat(a, z))
+        .collect()
+}
+
+/// The arc about (x, y) of radius `r` from `from` to `to` degrees.
+fn arc(x: f64, y: f64, r: f64, from: f64, to: f64) -> Curve {
+    Curve::from(create_arc(Point3::new(x, y, 0.0), r, from, to).unwrap())
+}
+
+/// The planar face bounded by `outline` with the holes `holes` cut from it.
+fn holed(k: &mut Kernel, outline: Vec<Curve>, holes: Vec<Vec<Curve>>) -> (Brep, FaceId) {
+    let all: Vec<Curve> = outline
+        .into_iter()
+        .chain(holes.into_iter().flatten())
+        .collect();
+    let b = create_planar_faces(k, &all).unwrap();
+    let f = *b.face_list().first().unwrap();
+    (b, f)
+}
+
+/// The edges of `b` through the points `at` of z = 0.
+fn edges_at(k: &Kernel, b: &Brep, at: &[[f64; 2]]) -> Vec<EdgeId> {
+    at.iter()
+        .map(|p| edge_at(k, b, [p[0], p[1], 0.0]))
+        .collect()
+}
+
+/// The area of the face once its edges through `at` moved `d`: into the hole they bound for a
+/// positive `d`, into the face for a negative one; and how many edges were added.
+fn moved(k: &mut Kernel, (b, f): &(Brep, FaceId), at: &[[f64; 2]], d: f64) -> (f64, usize) {
+    let e = edges_at(k, b, at);
+    let mut out = if d > 0.0 {
+        extend_hole_trim(k, b, *f, &e, d)
+    } else {
+        shrink_trim(k, b, *f, &e, -d)
+    }
+    .unwrap_or_else(|e| panic!("{at:?} by {d}: {e:?}"));
+    for e in &e {
+        assert!(out.edges.iter().any(|(old, _)| old == e), "{at:?} by {d}");
+    }
+    (area(k, &mut out.brep, out.face), out.added.len())
+}
+
+/// The refusal of the same move: its kind and the longest distance that builds.
+fn refused(
+    k: &mut Kernel,
+    (b, f): &(Brep, FaceId),
+    at: &[[f64; 2]],
+    d: f64,
+) -> (ExtendRefusal, Option<f64>) {
+    let e = edges_at(k, b, at);
+    let out = if d > 0.0 {
+        extend_hole_trim(k, b, *f, &e, d)
+    } else {
+        shrink_trim(k, b, *f, &e, -d)
+    };
+    match out {
+        Err(SolidError::ExtendRefused {
+            refusal, distance, ..
+        }) => (refusal, distance),
+        other => panic!("{at:?} by {d}: {other:?}"),
+    }
+}
+
+/// `l` is the limit `want` less at most [`short_of`] for a request of `d` on a body [`holed`]
+/// makes, whose tolerance is the kernel's own for its default model size, 1e-5 ([`TOL`] is that of
+/// the bodies [`face_on`] makes).
+fn just_short(l: Option<f64>, want: f64, d: f64) -> bool {
+    l.is_some_and(|l| l < want + 1e-9 && want - l <= short_of(1e-5, d.abs()))
+}
+
+/// #34038's sheet: 20 by 20 with a hole of radius 5 about (10, 10), one closed edge. Moved 2 into
+/// the hole its radius is 3, 400 - 9 pi; moved 2 into the face it is 7, 400 - 49 pi. The moved
+/// edge is the circle itself: it passes through (13, 10), (17, 10).
+#[test]
+fn a_round_hole_is_shrunk_and_grown() {
+    let mut k = Kernel::default();
+    let hole = vec![arc(10.0, 10.0, 5.0, 0.0, 360.0)];
+    let s = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    for (d, r) in [(2.0, 3.0), (-2.0, 7.0)] {
+        let (a, added) = moved(&mut k, &s, &[[15.0, 10.0]], d);
+        assert!((a - (400.0 - r * r * PI)).abs() < 1e-6, "{d}: {a}");
+        assert_eq!(added, 0);
+        let e = edges_at(&k, &s.0, &[[15.0, 10.0]]);
+        let out = if d > 0.0 {
+            extend_hole_trim(&mut k, &s.0, s.1, &e, d)
+        } else {
+            shrink_trim(&mut k, &s.0, s.1, &e, -d)
+        }
+        .unwrap();
+        edge_at(&k, &out.brep, [10.0 + r, 10.0, 0.0]);
+    }
+}
+
+/// The same hole in two arcs, as an import has it: both picked, they move as one circle (the
+/// corners smooth, end to end). The upper one alone 2 in: the other bends the same way, and the
+/// moved half circle of radius 3 is carried on down its tangents x = 7 and x = 13 to it, two
+/// edges added: 4.5 pi and what the lower half circle holds between them, 12 + 25 asin(3/5). 2
+/// out, the other bends away and never meets it: refused.
+#[test]
+fn a_round_hole_of_two_arcs_moves_whole() {
+    let mut k = Kernel::default();
+    let hole = vec![
+        arc(10.0, 10.0, 5.0, 0.0, 180.0),
+        arc(10.0, 10.0, 5.0, 180.0, 360.0),
+    ];
+    let s = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    let both = [[10.0, 15.0], [10.0, 5.0]];
+    for (d, r) in [(2.0, 3.0), (-2.0, 7.0)] {
+        let (a, added) = moved(&mut k, &s, &both, d);
+        assert!((a - (400.0 - r * r * PI)).abs() < 1e-6, "{d}: {a}");
+        assert_eq!(added, 0);
+    }
+    let (a, added) = moved(&mut k, &s, &both[..1], 2.0);
+    let want = 400.0 - (4.5 * PI + 12.0 + 25.0 * det::asin(0.6));
+    assert!((a - want).abs() < 1e-6, "{a}");
+    assert_eq!(added, 2);
+    let one = edges_at(&k, &s.0, &both[..1]);
+    assert!(matches!(
+        shrink_trim(&mut k, &s.0, s.1, &one, 2.0),
+        Err(SolidError::Unsupported { .. })
+    ));
+}
+
+/// A square hole of side 10 in the 20 square (100 of 400 cut out). Its side x = 15 moved 2 into
+/// it, the sides next to it cut: 8 by 10, 320 left; moved 2 into the face, they are carried on
+/// (lengthened, no edge added): 12 by 10, 280. The whole loop: 6 by 6, 364, and 14 by 14, its
+/// corners sharp, 204.
+#[test]
+fn a_square_hole_moves_by_a_side_or_whole() {
+    let mut k = Kernel::default();
+    let s = holed(
+        &mut k,
+        rectangle(0.0, 0.0, 20.0, 20.0),
+        vec![rectangle(5.0, 5.0, 15.0, 15.0)],
+    );
+    let side = [[15.0, 10.0]];
+    let whole = [[15.0, 10.0], [10.0, 5.0], [5.0, 10.0], [10.0, 15.0]];
+    for (at, d, want) in [
+        (&side[..], 2.0, 320.0),
+        (&side[..], -2.0, 280.0),
+        (&whole[..], 2.0, 364.0),
+        (&whole[..], -2.0, 204.0),
+    ] {
+        let (a, added) = moved(&mut k, &s, at, d);
+        assert!((a - want).abs() < 1e-8, "{at:?} by {d}: {a}");
+        assert_eq!(added, 0, "{at:?} by {d}");
+    }
+    // closed: the side reaches the one across it at 10, the whole loop its middle at 5
+    let (why, l) = refused(&mut k, &s, &side, 11.0);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    assert!(just_short(l, 10.0, 11.0), "{l:?}");
+    let (why, l) = refused(&mut k, &s, &whole, 7.0);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    assert!(just_short(l, 5.0, 7.0), "{l:?}");
+    // grown to the outline, 5 away
+    let (why, l) = refused(&mut k, &s, &whole, -6.0);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    assert!(just_short(l, 5.0, 6.0), "{l:?}");
+}
+
+/// A round hole moved its radius, 5, or more into itself closes: its offset folds, the longest
+/// named 5.
+#[test]
+fn a_round_hole_closed_is_refused() {
+    let mut k = Kernel::default();
+    let hole = vec![arc(10.0, 10.0, 5.0, 0.0, 360.0)];
+    let s = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    for d in [5.0, 8.0] {
+        let (why, l) = refused(&mut k, &s, &[[15.0, 10.0]], d);
+        assert_eq!(why, ExtendRefusal::Folds, "{d}");
+        assert!(l.is_some_and(|l| l < 5.0 && 5.0 - l < 1e-4), "{d}: {l:?}");
+    }
+}
+
+/// A hole of two edges, the upper half of the circle of radius 5 about (10, 10) and its diameter
+/// y = 10 (12.5 pi). The diameter moved 2 into it is cut by the arc at both ends: the circle's
+/// segment above y = 12, 25 acos(2/5) - 2 sqrt 21. Moved 2 into the face, the arc is carried on
+/// down its tangents x = 5 and x = 15, two edges added: 12.5 pi + 20. Both edges 2 in: the
+/// segment of the circle of radius 3 above y = 12, 9 acos(2/3) - 2 sqrt 5; 2 out: the half
+/// circle of radius 7 carried down 2, 24.5 pi + 28.
+#[test]
+fn a_hole_of_an_arc_and_its_chord() {
+    let mut k = Kernel::default();
+    let hole = vec![
+        arc(10.0, 10.0, 5.0, 0.0, 180.0),
+        flat([5.0, 10.0], [15.0, 10.0]),
+    ];
+    let s = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    let chord = [[10.0, 10.0]];
+    let both = [[10.0, 10.0], [10.0, 15.0]];
+    let segment = |r: f64, h: f64| r * r * det::acos(h / r) - h * (r * r - h * h).sqrt();
+    for (at, d, want, more) in [
+        (&chord[..], 2.0, segment(5.0, 2.0), 0),
+        (&chord[..], -2.0, 12.5 * PI + 20.0, 2),
+        (&both[..], 2.0, segment(3.0, 2.0), 0),
+        (&both[..], -2.0, 24.5 * PI + 28.0, 2),
+    ] {
+        let (a, added) = moved(&mut k, &s, at, d);
+        assert!((a - (400.0 - want)).abs() < 1e-6, "{at:?} by {d}: {a}");
+        assert_eq!(added, more, "{at:?} by {d}");
+    }
+}
+
+/// The same half disc, both edges moved 3 in: the arc (radius 2) tops out at y = 12, below the
+/// diameter at y = 13, so they have passed one another. They do from 2.5, where the diameter
+/// touches the arc's top.
+#[test]
+fn a_hole_whose_moved_edges_pass_one_another_is_refused() {
+    let mut k = Kernel::default();
+    let hole = vec![
+        arc(10.0, 10.0, 5.0, 0.0, 180.0),
+        flat([5.0, 10.0], [15.0, 10.0]),
+    ];
+    let s = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    let (why, l) = refused(&mut k, &s, &[[10.0, 10.0], [10.0, 15.0]], 3.0);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    assert!(l.is_some_and(|l| l < 2.5 && 2.5 - l < 1e-4), "{l:?}");
+}
+
+/// Corners the moved edge meets far from where it was. A round hole of radius 5 with a flat 0.6
+/// long, the flat moved 1 in: the circle is met 3 either side, ten times the flat's length: the
+/// circle less its cap past h = sqrt(25 - 0.09) - 1. And the hole (0, 0), (10, 0), (20, 0.4),
+/// (10, 10), whose side y = 0 moved 0.3 out runs from (-0.3, -0.3) to (2.5, -0.3), the next side
+/// carried back 7.5 along at 1 in 25: 101.92. The two sides beside it cross at y = -5/12, the
+/// farthest it moves.
+#[test]
+fn a_corner_met_far_from_the_edge() {
+    let mut k = Kernel::default();
+    let half = det::asin(0.06) * 180.0 / PI;
+    let x = 24.91_f64.sqrt();
+    let hole = vec![
+        arc(10.0, 10.0, 5.0, half, 360.0 - half),
+        flat([10.0 + x, 9.7], [10.0 + x, 10.3]),
+    ];
+    let s = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    let (a, _) = moved(&mut k, &s, &[[10.0 + x, 10.0]], 1.0);
+    let h = x - 1.0;
+    let cap = 25.0 * det::acos(h / 5.0) - h * (25.0 - h * h).sqrt();
+    assert!((a - (400.0 - 25.0 * PI + cap)).abs() < 1e-6, "{a}");
+
+    let hole = polygon(&[[0.0, 0.0], [10.0, 0.0], [20.0, 0.4], [10.0, 10.0]]);
+    let s = holed(&mut k, rectangle(-10.0, -10.0, 30.0, 30.0), vec![hole]);
+    let side = [[5.0, 0.0]];
+    let (a, added) = moved(&mut k, &s, &side, -0.3);
+    assert!((a - (1600.0 - 101.92)).abs() < 1e-6, "{a}");
+    assert_eq!(added, 0);
+    let (why, l) = refused(&mut k, &s, &side, -3.0);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    assert!(
+        l.is_some_and(|l| l < 5.0 / 12.0 && 5.0 / 12.0 - l < 1e-4),
+        "{l:?}"
+    );
+}
+
+/// A hole between the parabola y = x^2 / 2 (radius of curvature 1 at its vertex, its tightest)
+/// and the chord y = 8. The parabola moved 2 into it folds round its vertex: refused, the longest
+/// short of 1, where the fold starts. Moved out it never folds.
+#[test]
+fn a_spline_edge_moved_past_its_tightest_bend_folds() {
+    let mut k = Kernel::default();
+    let p = [
+        [-4.0, 8.0],
+        [-4.0 / 3.0, -8.0 / 3.0],
+        [4.0 / 3.0, -8.0 / 3.0],
+        [4.0, 8.0],
+    ]
+    .map(|q| Point3::new(q[0], q[1], 0.0));
+    let hole = vec![
+        Curve::from(crate::primitive::api_curves::create_curve(&p).unwrap()),
+        flat([4.0, 8.0], [-4.0, 8.0]),
+    ];
+    let s = holed(&mut k, rectangle(-15.0, -10.0, 15.0, 20.0), vec![hole]);
+    let vertex = [[0.0, 0.0]];
+    let (why, l) = refused(&mut k, &s, &vertex, 2.0);
+    assert_eq!(why, ExtendRefusal::Folds);
+    assert!(l.is_some_and(|l| l < 1.0 && l > 0.9), "{l:?}");
+    moved(&mut k, &s, &vertex, -2.0);
+}
+
+/// A slot of radius 3 between (8, 10) and (12, 10), 9 pi + 24, its corners smooth. Whole, 1 in
+/// and out: radius 2, 4 pi + 16, and 4, 16 pi + 32. Its side y = 13 alone 1 in: less what lies
+/// above y = 12, 4 and the circle's segment there, 9 acos(2/3) - 2 sqrt 5. 1 out: its ends bend
+/// away and never meet it, refused.
+#[test]
+fn a_slot_moves_whole_and_its_side_only_inward() {
+    let mut k = Kernel::default();
+    let hole = vec![
+        flat([8.0, 7.0], [12.0, 7.0]),
+        arc(12.0, 10.0, 3.0, -90.0, 90.0),
+        flat([12.0, 13.0], [8.0, 13.0]),
+        arc(8.0, 10.0, 3.0, 90.0, 270.0),
+    ];
+    let s = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    let whole = [[10.0, 7.0], [15.0, 10.0], [10.0, 13.0], [5.0, 10.0]];
+    let above = 4.0 + 9.0 * det::acos(2.0 / 3.0) - 2.0 * 5.0_f64.sqrt();
+    for (at, d, want) in [
+        (&whole[..], 1.0, 4.0 * PI + 16.0),
+        (&whole[..], -1.0, 16.0 * PI + 32.0),
+        (&whole[2..3], 1.0, 9.0 * PI + 24.0 - above),
+    ] {
+        let (a, added) = moved(&mut k, &s, at, d);
+        assert!((a - (400.0 - want)).abs() < 1e-6, "{at:?} by {d}: {a}");
+        assert_eq!(added, 0, "{at:?} by {d}");
+    }
+    let side = edges_at(&k, &s.0, &whole[2..3]);
+    assert!(matches!(
+        shrink_trim(&mut k, &s.0, s.1, &side, 1.0),
+        Err(SolidError::Unsupported { .. })
+    ));
+}
+
+/// The square hole with its corners at x = 15 rounded by 1, that side moved 2 into it: past the
+/// rounds, which go, to 8 by 10 = 80.
+#[test]
+fn a_hole_s_side_moved_past_its_rounds() {
+    let mut k = Kernel::default();
+    let hole = vec![
+        flat([5.0, 5.0], [14.0, 5.0]),
+        arc(14.0, 6.0, 1.0, -90.0, 0.0),
+        flat([15.0, 6.0], [15.0, 14.0]),
+        arc(14.0, 14.0, 1.0, 0.0, 90.0),
+        flat([14.0, 15.0], [5.0, 15.0]),
+        flat([5.0, 15.0], [5.0, 5.0]),
+    ];
+    let s = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    let (a, added) = moved(&mut k, &s, &[[15.0, 10.0]], 2.0);
+    assert!((a - 320.0).abs() < 1e-6, "{a}");
+    assert_eq!(added, 0);
+}
+
+/// Two holes of radius 2, 8 apart, in a 100 square about the first, 4 between them. The first
+/// grown 3 (radius 5): 10^4 - 29 pi. Grown 4.5 it runs into the second, 12 (radius 14) passes it
+/// whole without meeting it, 75 (radius 77, past the corners at 50 sqrt 2) holds the outline too:
+/// each refused, the longest 4. Both grown at once meet at 2.
+#[test]
+fn a_hole_grown_into_another_or_round_it_is_refused() {
+    let mut k = Kernel::default();
+    let round = |x: f64| vec![arc(x, 0.0, 2.0, 0.0, 360.0)];
+    let outline = || rectangle(-50.0, -50.0, 50.0, 50.0);
+    let s = holed(&mut k, outline(), vec![round(0.0), round(8.0)]);
+    let (a, _) = moved(&mut k, &s, &[[-2.0, 0.0]], -3.0);
+    assert!((a - (1.0e4 - 29.0 * PI)).abs() < 1e-6, "{a}");
+    for d in [4.5, 12.0, 75.0] {
+        let (why, l) = refused(&mut k, &s, &[[-2.0, 0.0]], -d);
+        assert_eq!(why, ExtendRefusal::PastFarSide, "{d}");
+        assert!(just_short(l, 4.0, d), "{d}: {l:?}");
+    }
+    let (why, l) = refused(&mut k, &s, &[[-2.0, 0.0], [10.0, 0.0]], -2.5);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    assert!(just_short(l, 2.0, 2.5), "{l:?}");
+    // alone: it reaches the outline at 48, and holds it whole at 75
+    let s = holed(&mut k, outline(), vec![round(0.0)]);
+    for d in [49.0, 75.0] {
+        let (why, l) = refused(&mut k, &s, &[[-2.0, 0.0]], -d);
+        assert_eq!(why, ExtendRefusal::PastFarSide, "{d}");
+        assert!(just_short(l, 48.0, d), "{d}: {l:?}");
+    }
+}
+
+/// A hole of two 6 squares joined by a neck 4 long and 1 wide, the whole loop moved 1 into it:
+/// the neck's sides pass each other, the loop crosses itself. Refused, the longest half the
+/// neck's width.
+#[test]
+fn a_hole_whose_neck_closes_is_refused() {
+    let mut k = Kernel::default();
+    let p = [
+        [-8.0, -3.0],
+        [-2.0, -3.0],
+        [-2.0, -0.5],
+        [2.0, -0.5],
+        [2.0, -3.0],
+        [8.0, -3.0],
+        [8.0, 3.0],
+        [2.0, 3.0],
+        [2.0, 0.5],
+        [-2.0, 0.5],
+        [-2.0, 3.0],
+        [-8.0, 3.0],
+    ];
+    let s = holed(
+        &mut k,
+        rectangle(-20.0, -20.0, 20.0, 20.0),
+        vec![polygon(&p)],
+    );
+    let sides: Vec<[f64; 2]> = p
+        .iter()
+        .zip(p.iter().cycle().skip(1))
+        .map(|(a, b)| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])])
+        .collect();
+    let (why, l) = refused(&mut k, &s, &sides, 1.0);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    assert!(just_short(l, 0.5, 1.0), "{l:?}");
+    // 0.25: the squares 5.5, the neck 4.5 long and 0.5 wide
+    let (a, _) = moved(&mut k, &s, &sides, 0.25);
+    let want = 1600.0 - 2.0 * 5.5 * 5.5 - 4.5 * 0.5;
+    assert!((a - want).abs() < 1e-8, "{a}");
+}
+
+/// A curve crosses itself where two parts of it that do not follow one another meet: the cubic
+/// with control points (0, 0), (10, 10), (-6, 10), (4, 0) does (its ends cross over), the arch
+/// (0, 0), (0, 10), (10, 10), (10, 0) does not, nor a circle, which only closes.
+#[test]
+fn a_curve_that_crosses_itself_is_told() {
+    let k = Kernel::default();
+    let cubic = |p: [[f64; 2]; 4]| {
+        let p: Vec<Point3> = p.iter().map(|q| Point3::new(q[0], q[1], 0.0)).collect();
+        Curve::from(crate::primitive::api_curves::create_curve(&p).unwrap())
+    };
+    let looped = cubic([[0.0, 0.0], [10.0, 10.0], [-6.0, 10.0], [4.0, 0.0]]);
+    assert!(crosses_itself(&k, &looped, TOL).unwrap());
+    // the control points of the cubic with these coefficients of 1, t, t^2 and t^3
+    let power = |x: [f64; 4], y: [f64; 4]| {
+        let points =
+            |[a, b, c, d]: [f64; 4]| [a, a + b / 3.0, a + 2.0 * b / 3.0 + c / 3.0, a + b + c + d];
+        let (x, y) = (points(x), points(y));
+        cubic([0, 1, 2, 3].map(|i| [x[i], y[i]]))
+    };
+    // two that cross within the first quarter of their one span: x = 1000 (t - 0.05) (t - 0.15),
+    // y = x (t - 0.1) at t = 0.05 and 0.15; and, with s = t - 1/16, x = s^2 - 1/1024, y = 1024 s x
+    // at s = -1/32 and 1/32, whose tangents at the quarter's ends and middle are nearly one
+    let small = power([7.5, -200.0, 1000.0, 0.0], [-0.75, 27.5, -300.0, 1000.0]);
+    assert!(crosses_itself(&k, &small, TOL).unwrap());
+    let thin = power(
+        [3.0 / 1024.0, -0.125, 1.0, 0.0],
+        [-0.1875, 11.0, -192.0, 1024.0],
+    );
+    assert!(crosses_itself(&k, &thin, TOL).unwrap());
+    let arch = cubic([[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]]);
+    assert!(!crosses_itself(&k, &arch, TOL).unwrap());
+    assert!(!crosses_itself(&k, &arc(0.0, 0.0, 5.0, 0.0, 360.0), TOL).unwrap());
+}
+
+/// The 20 square's side x = 20 and its round hole's edge pulled back 2 together: 18 by 20 less
+/// radius 7, 360 - 49 pi. An edge of the outline is no hole's to extend into: invalid.
+#[test]
+fn a_hole_and_the_outline_pulled_back_together() {
+    let mut k = Kernel::default();
+    let hole = vec![arc(10.0, 10.0, 5.0, 0.0, 360.0)];
+    let s = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    let (a, _) = moved(&mut k, &s, &[[20.0, 10.0], [15.0, 10.0]], -2.0);
+    assert!((a - (360.0 - 49.0 * PI)).abs() < 1e-6, "{a}");
+    let side = edges_at(&k, &s.0, &[[20.0, 10.0]]);
+    assert!(matches!(
+        extend_hole_trim(&mut k, &s.0, s.1, &side, 2.0),
+        Err(SolidError::InvalidInput { .. })
+    ));
+}
+
+/// The L of the 20 square less its corner past (10, 10), 300. Its edge y = 10 (x 10 to 20) pulled
+/// back 2 to y = 8: at the re-entrant corner the side x = 10 is carried on down to it, and the
+/// rest of the L stays: 300 - 20 = 280; by 0.5, 295. The side x = 10 pulled back 2 the same way, y = 10
+/// carried on to it: 280. The sides between outer corners: x = 20 by 2, 280, y = 0 by 2, 260.
+#[test]
+fn a_re_entrant_corner_s_neighbour_is_carried_on() {
+    let mut k = Kernel::default();
+    let s = l_sheet(&mut k, 10.0, vec![], 10.0, 10.0);
+    for (at, d, want) in [
+        ([15.0, 10.0], 2.0, 280.0),
+        ([15.0, 10.0], 0.5, 295.0),
+        ([10.0, 15.0], 2.0, 280.0),
+        ([20.0, 5.0], 2.0, 280.0),
+        ([5.0, 0.0], 2.0, 260.0),
+    ] {
+        let (a, added) = moved(&mut k, &s, &[at], -d);
+        assert!((a - want).abs() < 1e-8, "{at:?} by {d}: {a}");
+        assert_eq!(added, 0, "{at:?} by {d}");
+    }
+}
+
+/// The L's edge y = 10 pulled back 10 reaches the far side y = 0 of its foot, 25 passes it: the side
+/// x = 10 carried on down to it would leave the face there. Refused, the longest 10, not a
+/// column 10 wide down to y = -15. The same with the L's left side bowed out to (-1, 0) below
+/// (0, 10), where that side too leaves its corner against the move; and with a leg 10 wide on the
+/// left down to y = -30, whose side x = 0 the moved edge meets, past the foot.
+#[test]
+fn an_edge_pulled_back_out_of_the_face_beside_a_column_is_refused() {
+    let mut k = Kernel::default();
+    let above = [[20.0, 0.0], [20.0, 10.0], [10.0, 10.0], [10.0, 20.0]];
+    let sheets = [
+        vec![[0.0, 20.0], [0.0, 0.0]],
+        vec![[0.0, 20.0], [0.0, 10.0], [-1.0, 0.0]],
+        vec![[-10.0, 20.0], [-10.0, -30.0], [0.0, -30.0], [0.0, 0.0]],
+    ];
+    for rest in sheets {
+        let outline: Vec<[f64; 2]> = above.iter().chain(&rest).copied().collect();
+        let s = holed(&mut k, polygon(&outline), vec![]);
+        for d in [10.0, 25.0] {
+            let (why, l) = refused(&mut k, &s, &[[15.0, 10.0]], -d);
+            assert_eq!(why, ExtendRefusal::PastFarSide, "{rest:?} by {d}");
+            assert!(just_short(l, 10.0, d), "{rest:?} by {d}: {l:?}");
+        }
+    }
+}
+
+/// An edge pulled back onto a side that runs back beside it, or on past it. The L's side y = 0
+/// (20 long) by 10 lies on its edge y = 10 from (20, 10) to the re-entrant corner (10, 10): that
+/// edge goes with the foot, and the column above is left, 10 by 10, 100; by 9, 20 by 1 and 10 by
+/// 10, 120; by 12 the column's 10 by 8, 80. The side x = 20 by 10 lies in line with the side x = 10
+/// above it: 10 by 20, 200.
+#[test]
+fn an_edge_pulled_back_onto_another_side_drops_or_keeps_it() {
+    let mut k = Kernel::default();
+    let s = l_sheet(&mut k, 10.0, vec![], 10.0, 10.0);
+    for (at, d, want) in [
+        ([5.0, 0.0], 9.0, 120.0),
+        ([5.0, 0.0], 10.0, 100.0),
+        ([5.0, 0.0], 12.0, 80.0),
+        ([20.0, 5.0], 10.0, 200.0),
+    ] {
+        let (a, added) = moved(&mut k, &s, &[at], -d);
+        assert!((a - want).abs() < 1e-8, "{at:?} by {d}: {a}");
+        assert_eq!(added, 0, "{at:?} by {d}");
+    }
+}
+
+/// Where a loop turning left (its region to the left) leaves a corner along x and came to it
+/// along -y (from above), the region is the quarter between x and y: the way (1, 1) lies in it,
+/// (-1, 0) and (0, -1) do not, nor do its own two edges. Turning right there instead, the region
+/// is the other three quarters.
+#[test]
+fn a_corner_opens_to_the_ways_between_its_edges() {
+    let way = |x: f64, y: f64| Vec3::new(x, y, 0.0).unitize().unwrap();
+    let opens = |left: bool, dir: Vec3| opens_to(Vec3::Z, left, way(0.0, -1.0), Vec3::X, dir);
+    for (dir, inside) in [
+        (way(1.0, 1.0), true),
+        (way(-1.0, 0.0), false),
+        (way(0.0, -1.0), false),
+    ] {
+        assert_eq!(opens(true, dir), inside, "{dir:?}");
+        assert_eq!(opens(false, dir), !inside, "{dir:?}");
+    }
+    for left in [true, false] {
+        assert!(!opens(left, way(1.0, 0.0)) && !opens(left, way(0.0, 1.0)));
+    }
+}
+
+/// The same L with a groove 1 wide and 1 deep at its re-entrant corner, 20 by 10 less 1 and 9 by
+/// 10: 289. The edge y = 10 moved 0.5 is cut by the groove, 284; moved 1 it lies on the groove's
+/// bottom and meets it at its corner (10, 9), the bottom kept: 279; moved 2 it passes the groove,
+/// and the column's side x = 9 past it is carried on down: 20 by 8 and 9 by 12, 268. A round groove
+/// (radius 0.5) has no side to carry on: it is met up to its bottom, 0.5 down, and refused past
+/// it. Curves within the body's tolerance meet, so the bottom still is met up to that much past
+/// it.
+#[test]
+fn a_groove_at_a_re_entrant_corner_keeps_the_column_past_it() {
+    let mut k = Kernel::default();
+    let outline = |groove: Vec<Curve>, x: f64, y: f64| {
+        let mut o = vec![
+            flat([0.0, 0.0], [20.0, 0.0]),
+            flat([20.0, 0.0], [20.0, 10.0]),
+            flat([20.0, 10.0], [10.0, 10.0]),
+        ];
+        o.extend(groove);
+        o.extend([
+            flat([x, y], [9.0, 20.0]),
+            flat([9.0, 20.0], [0.0, 20.0]),
+            flat([0.0, 20.0], [0.0, 0.0]),
+        ]);
+        o
+    };
+    let square = vec![
+        flat([10.0, 10.0], [10.0, 9.0]),
+        flat([10.0, 9.0], [9.0, 9.0]),
+    ];
+    let edge = [[15.0, 10.0]];
+    let s = holed(&mut k, outline(square, 9.0, 9.0), vec![]);
+    for (d, want) in [(0.5, 284.0), (1.0, 279.0), (2.0, 268.0)] {
+        let (a, added) = moved(&mut k, &s, &edge, -d);
+        assert!((a - want).abs() < 1e-8, "{d}: {a}");
+        assert_eq!(added, 0, "{d}");
+    }
+    let round = vec![arc(9.5, 10.0, 0.5, 180.0, 360.0)];
+    let s = holed(&mut k, outline(round, 9.0, 10.0), vec![]);
+    let (why, l) = refused(&mut k, &s, &edge, -2.0);
+    assert_eq!(why, ExtendRefusal::PastFarSide);
+    let tol = s.0.tolerance();
+    assert!(
+        l.is_some_and(|l| l <= 0.5 + tol && 0.5 - l <= short_of(tol, 2.0)),
+        "{l:?} (tol {tol})"
+    );
+}
+
+/// The sheet with the round hole turned over (facing -z): its hole moves the same ways.
+#[test]
+fn a_face_turned_over_moves_its_hole_the_same() {
+    let mut k = Kernel::default();
+    let hole = vec![arc(10.0, 10.0, 5.0, 0.0, 360.0)];
+    let (mut b, f) = holed(&mut k, rectangle(0.0, 0.0, 20.0, 20.0), vec![hole]);
+    let was = facing_z(&k, &mut b, f, [1.0, 1.0, 0.0]);
+    face_p1::turn_over(&k, &mut b, f).unwrap();
+    b.refresh_cached_topology();
+    let turned = facing_z(&k, &mut b, f, [1.0, 1.0, 0.0]);
+    assert!(was * turned < 0.0);
+    let s = (b, f);
+    for (d, r) in [(2.0, 3.0), (-2.0, 7.0)] {
+        let (a, _) = moved(&mut k, &s, &[[15.0, 10.0]], d);
+        assert!((a - (400.0 - r * r * PI)).abs() < 1e-6, "{d}: {a}");
+    }
+    let e = edges_at(&k, &s.0, &[[15.0, 10.0]]);
+    let mut out = extend_hole_trim(&mut k, &s.0, s.1, &e, 2.0).unwrap();
+    let now = facing_z(&k, &mut out.brep, out.face, [1.0, 1.0, 0.0]);
+    assert!(now * turned > 0.0);
+}
+
+/// The half cylinder (R 10, 15 high) with a hole from 60 to 120 degrees round, z 4 to 10: a
+/// = 10 pi / 3 along the arcs by 6, unrolled. Rulings and arcs are geodesics, so it moves as a
+/// rectangle does: whole 1 in, (a - 2) 4, and out, (a + 2) 8, each arc carried on round at both
+/// its ends (four edges added) and the rulings lengthened; its ruling at 60 degrees 1 out,
+/// (a + 1) 6, the arcs carried on round (two edges added: an arc is not lengthened); its arc
+/// z = 10 1 out, 7 a, the rulings lengthened.
+#[test]
+fn a_hole_in_a_cylinder_moves_along_it() {
+    let mut k = Kernel::default();
+    let at = |deg: f64, z: f64| {
+        let t = deg * PI / 180.0;
+        [10.0 * det::cos(t), 10.0 * det::sin(t), z]
+    };
+    let round =
+        |z: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, z), 10.0, 60.0, 120.0).unwrap());
+    let surface = half_cylinder(&k);
+    let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+    let loops = vec![
+        (arc_at(0.0, 10.0), OrientType::Same),
+        (
+            line([-10.0, 0.0, 0.0], [-10.0, 0.0, 15.0]),
+            OrientType::Same,
+        ),
+        (arc_at(15.0, 10.0), OrientType::Opposite),
+        (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+        // the hole, the other way round
+        (line(at(60.0, 4.0), at(60.0, 10.0)), OrientType::Same),
+        (round(10.0), OrientType::Same),
+        (line(at(120.0, 10.0), at(120.0, 4.0)), OrientType::Same),
+        (round(4.0), OrientType::Opposite),
+    ];
+    let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    b.set_tolerance(TOL);
+    let g = Grown {
+        surface,
+        domain,
+        counts: vec![4, 4],
+        curves: loops
+            .into_iter()
+            .map(|(curve, orientation)| NewCurve {
+                from: None,
+                curve,
+                orientation,
+            })
+            .collect(),
+        tol: TOL,
+    };
+    let f = build_into(&mut k, &mut b, g).unwrap().face;
+    let a = 10.0 * PI / 3.0;
+    let whole = 150.0 * PI;
+    let was = area(&k, &mut b, f);
+    assert!((was - (whole - 6.0 * a)).abs() < 1e-5 * whole, "{was}");
+    let right = edge_at(&k, &b, at(60.0, 7.0));
+    let left = edge_at(&k, &b, at(120.0, 7.0));
+    let top = edge_at(&k, &b, at(90.0, 10.0));
+    let bottom = edge_at(&k, &b, at(90.0, 4.0));
+    let all = [right, top, left, bottom];
+    for (e, d, want, more) in [
+        (&all[..], 1.0, (a - 2.0) * 4.0, 0),
+        (&all[..], -1.0, (a + 2.0) * 8.0, 4),
+        (&all[..1], -1.0, (a + 1.0) * 6.0, 2),
+        (&all[1..2], -1.0, 7.0 * a, 0),
+        (&all[..1], 1.0, (a - 1.0) * 6.0, 0),
+    ] {
+        let mut out = if d > 0.0 {
+            extend_hole_trim(&mut k, &b, f, e, d)
+        } else {
+            shrink_trim(&mut k, &b, f, e, -d)
+        }
+        .unwrap_or_else(|x| panic!("{} edges by {d}: {x:?}", e.len()));
+        let got = area(&k, &mut out.brep, out.face);
+        assert!(
+            (got - (whole - want)).abs() < 1e-5 * whole,
+            "{} edges by {d}: {got}",
+            e.len()
+        );
+        assert_eq!(out.added.len(), more, "{} edges by {d}", e.len());
+    }
+}
+
+/// The 20 by 20 square less its corner past (10, 10), its inner corner's two sides joined by
+/// `corner` from (`x`, 10) to (`cx`, `y`), the column's side then x = `cx`: the edge y = 10 runs
+/// from x = 20 to `x`.
+fn l_sheet(k: &mut Kernel, x: f64, corner: Vec<Curve>, cx: f64, y: f64) -> (Brep, FaceId) {
+    let mut outline = vec![
+        flat([0.0, 0.0], [20.0, 0.0]),
+        flat([20.0, 0.0], [20.0, 10.0]),
+        flat([20.0, 10.0], [x, 10.0]),
+    ];
+    outline.extend(corner);
+    outline.extend([
+        flat([cx, y], [cx, 20.0]),
+        flat([cx, 20.0], [0.0, 20.0]),
+        flat([0.0, 20.0], [0.0, 0.0]),
+    ]);
+    holed(k, outline, vec![])
+}
+
+/// Why pulling the edge through `at` back `d` is not supported; one that builds fails with its
+/// area.
+fn unsupported_at(k: &mut Kernel, (b, f): &(Brep, FaceId), at: [f64; 2], d: f64) -> &'static str {
+    let e = edge_at(k, b, [at[0], at[1], 0.0]);
+    match shrink_trim(k, b, *f, &[e], d) {
+        Err(SolidError::Unsupported { reason, .. }) => reason,
+        Err(e) => panic!("{at:?} by {d}: {e:?}"),
+        Ok(mut out) => panic!("{at:?} by {d} built: {}", area(k, &mut out.brep, out.face)),
+    }
+}
+
+/// The L with its inner corner chamfered from (11, 10) to (10, 11), 300.5: the edge y = 10 pulled
+/// back 2 is met by the chamfer carried on down to (13, 8): the strip between is 9 long above and
+/// 7 below, 16, and 284.5 is left.
+#[test]
+fn a_chamfer_at_an_inner_corner_is_carried_on() {
+    let mut k = Kernel::default();
+    let chamfer = vec![flat([11.0, 10.0], [10.0, 11.0])];
+    let s = l_sheet(&mut k, 11.0, chamfer, 10.0, 11.0);
+    let (a, added) = moved(&mut k, &s, &[[15.0, 10.0]], -2.0);
+    assert!((a - 284.5).abs() < 1e-8, "{a}");
+    assert_eq!(added, 0);
+}
+
+/// An edge that runs on smoothly into the next one, which never meets the moved edge: the L's
+/// inner corner rounded by a fillet of radius 1 (from (11, 10) up to (10, 11)), and the square's
+/// side x = 20 in two halves, one picked. Taking the next edge along would take a column, or the
+/// half not picked: refused.
+#[test]
+fn an_edge_that_runs_on_smoothly_past_the_move_is_refused() {
+    let mut k = Kernel::default();
+    let round = vec![arc(11.0, 11.0, 1.0, 180.0, 270.0)];
+    let s = l_sheet(&mut k, 11.0, round, 10.0, 11.0);
+    let why = unsupported_at(&mut k, &s, [15.0, 10.0], 2.0);
+    assert!(why.contains("smoothly"), "{why}");
+    let halves = [
+        flat([0.0, 0.0], [20.0, 0.0]),
+        flat([20.0, 0.0], [20.0, 10.0]),
+        flat([20.0, 10.0], [20.0, 20.0]),
+        flat([20.0, 20.0], [0.0, 20.0]),
+        flat([0.0, 20.0], [0.0, 0.0]),
+    ];
+    let s = holed(&mut k, halves.into(), vec![]);
+    let why = unsupported_at(&mut k, &s, [20.0, 5.0], 5.0);
+    assert!(why.contains("smoothly"), "{why}");
+}
+
+/// The square with its corner (20, 20) rounded by radius 2 about (18, 18), 396 + pi: the side
+/// x = 20 runs smoothly into a round that bends the way it moves, so it is cut. By 1, x = 19 cuts
+/// the round: the strip goes, the integral of 18 + sqrt(4 - s^2) for s from 1 to 2, which is
+/// 18 + 2 pi / 3 - sqrt(3) / 2. By 5 the round goes whole: 15 by 20 = 300.
+#[test]
+fn a_side_pulled_back_into_and_past_a_round_is_cut() {
+    let mut k = Kernel::default();
+    let outline = [
+        flat([0.0, 0.0], [20.0, 0.0]),
+        flat([20.0, 0.0], [20.0, 18.0]),
+        arc(18.0, 18.0, 2.0, 0.0, 90.0),
+        flat([18.0, 20.0], [0.0, 20.0]),
+        flat([0.0, 20.0], [0.0, 0.0]),
+    ];
+    let s = holed(&mut k, outline.into(), vec![]);
+    let a = moved(&mut k, &s, &[[20.0, 9.0]], -1.0).0;
+    let want = 396.0 + PI - (18.0 + 2.0 * PI / 3.0 - 0.5 * 3.0_f64.sqrt());
+    assert!((a - want).abs() < 1e-8, "{a} not {want}");
+    let a = moved(&mut k, &s, &[[20.0, 9.0]], -5.0).0;
+    assert!((a - 300.0).abs() < 1e-8, "{a}");
+}
+
+/// That round split in two arcs, at half way and a twentieth of a degree from either end (a piece
+/// that leaves the side's line by less than the tolerance): cut and passed just as the whole one.
+#[test]
+fn a_side_pulled_back_into_and_past_a_split_round_is_cut() {
+    let mut k = Kernel::default();
+    for at in [0.05, 45.0, 89.95] {
+        let outline = [
+            flat([0.0, 0.0], [20.0, 0.0]),
+            flat([20.0, 0.0], [20.0, 18.0]),
+            arc(18.0, 18.0, 2.0, 0.0, at),
+            arc(18.0, 18.0, 2.0, at, 90.0),
+            flat([18.0, 20.0], [0.0, 20.0]),
+            flat([0.0, 20.0], [0.0, 0.0]),
+        ];
+        let s = holed(&mut k, outline.into(), vec![]);
+        assert_eq!(s.0.edge_list().len(), 6, "split at {at}");
+        let a = moved(&mut k, &s, &[[20.0, 9.0]], -1.0).0;
+        let want = 396.0 + PI - (18.0 + 2.0 * PI / 3.0 - 0.5 * 3.0_f64.sqrt());
+        assert!((a - want).abs() < 1e-7, "split at {at}: {a} not {want}");
+        let a = moved(&mut k, &s, &[[20.0, 9.0]], -5.0).0;
+        assert!((a - 300.0).abs() < 1e-7, "split at {at}: {a}");
+    }
+}
+
+/// The edge y = 10 (x 20 to 10) runs smoothly into (10 - 10t, 10 - 2t^2 + 10t^3), which dips to
+/// 0.012 below y = 10 and then rises to (0, 18): 100 + 100 + 10 (10/4 - 2/3). Pulled back 0.01 it
+/// meets the dip at t = 0.1, (9, 9.99), and takes 0.1 + 10 (0.001 + 0.001/4 - 0.002/3) away;
+/// by 0.1 it passes under the dip, 0.032 / 2.7 deep (at t = 2/15): too far. Curves within the body's
+/// tolerance meet, so the dip still is met up to that much past its bottom.
+#[test]
+fn a_smooth_neighbour_met_in_a_shallow_dip_is_cut_there() {
+    let mut k = Kernel::default();
+    let dip = [
+        [10.0, 10.0],
+        [20.0 / 3.0, 10.0],
+        [10.0 / 3.0, 28.0 / 3.0],
+        [0.0, 18.0],
+    ]
+    .map(|q| Point3::new(q[0], q[1], 0.0));
+    let outline = [
+        flat([0.0, 0.0], [20.0, 0.0]),
+        flat([20.0, 0.0], [20.0, 10.0]),
+        flat([20.0, 10.0], [10.0, 10.0]),
+        Curve::from(crate::primitive::api_curves::create_curve(&dip).unwrap()),
+        flat([0.0, 18.0], [0.0, 0.0]),
+    ];
+    let s = holed(&mut k, outline.into(), vec![]);
+    let a = moved(&mut k, &s, &[[15.0, 10.0]], -0.01).0;
+    let want = 200.0 + 55.0 / 3.0 - (0.1 + 10.0 * (0.001 + 0.001 / 4.0 - 0.002 / 3.0));
+    assert!((a - want).abs() < 1e-6, "{a} not {want}");
+    let e = edge_at(&k, &s.0, [15.0, 10.0, 0.0]);
+    match shrink_trim(&mut k, &s.0, s.1, &[e], 0.1) {
+        Err(SolidError::ExtendRefused {
+            distance: Some(l), ..
+        }) => {
+            let (deep, tol) = (0.032 / 2.7, s.0.tolerance());
+            assert!(l <= deep + tol && deep - l <= short_of(tol, 0.1), "{l}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An inner corner on a curved face: the half cylinder with its quarter past (0, 10) above z = 7
+/// missing toward (10, 0), an L round it: 70 pi below and 40 pi above. Its arc z = 7 ends at the
+/// inner corner (0, 10, 7); pulled back 2 down the cylinder it is 5 pi long at z = 5, the ruling
+/// above the corner carried on down to it: 110 pi less 10 pi.
+#[test]
+fn an_arc_at_an_inner_corner_of_a_cylinder_is_pulled_back() {
+    let mut k = Kernel::default();
+    let surface = half_cylinder(&k);
+    let part = |h: f64, from: f64, to: f64| {
+        Curve::from(create_arc(Point3::new(0.0, 0.0, h), 10.0, from, to).unwrap())
+    };
+    let curves = vec![
+        (arc_at(0.0, 10.0), OrientType::Same),
+        (
+            line([-10.0, 0.0, 0.0], [-10.0, 0.0, 15.0]),
+            OrientType::Same,
+        ),
+        (part(15.0, 90.0, 180.0), OrientType::Opposite),
+        (line([0.0, 10.0, 15.0], [0.0, 10.0, 7.0]), OrientType::Same),
+        (part(7.0, 0.0, 90.0), OrientType::Opposite),
+        (line([10.0, 0.0, 7.0], [10.0, 0.0, 0.0]), OrientType::Same),
+    ];
+    let (b, f) = face_on(&mut k, surface, curves);
+    let c = 10.0 * det::cos(PI / 4.0);
+    let e = edge_at(&k, &b, [c, c, 7.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 2.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 100.0 * PI).abs() < 1e-5 * 100.0 * PI, "{a}");
+    assert!(out.added.is_empty());
+}
+
+/// Three hundred degrees of the cylinder (R 10, 15 high), its ruling x = 10 pulled back 35 along
+/// its arcs, 200.5 degrees: past half a turn, where the straight line from the corner to the moved
+/// edge points back out of the face, the corner is still an outer one and the arcs are cut. Each
+/// is 50 pi / 3 - 35 long: area (50 pi / 3 - 35) 15.
+#[test]
+fn a_ruling_pulled_back_past_half_a_turn_is_cut_by_its_arcs() {
+    let mut k = Kernel::default();
+    let pl = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(&k, &pl, 10.0, 10.0, 20.0, false, false).unwrap();
+    c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 300.0, 20.0))
+        .unwrap();
+    let round =
+        |h: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, h), 10.0, 0.0, 300.0).unwrap());
+    let (x, y) = (5.0, -10.0 * det::sin(PI / 3.0));
+    let curves = vec![
+        (round(0.0), OrientType::Same),
+        (line([x, y, 0.0], [x, y, 15.0]), OrientType::Same),
+        (round(15.0), OrientType::Opposite),
+        (line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+    ];
+    let (b, f) = face_on(&mut k, Surface::from(c), curves);
+    let e = edge_at(&k, &b, [10.0, 0.0, 7.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 35.0).unwrap();
+    let want = (50.0 * PI / 3.0 - 35.0) * 15.0;
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - want).abs() < 1e-5 * want, "{a} against {want}");
+}

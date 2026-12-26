@@ -76,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; negative pulls the edges back into their face by that much along its surface, the edge moved inward to its offset across the surface and its neighbouring edges cut where they meet it, in natural, tangent or curvature mode alike, one face at a time, refused past the face's far side naming the longest pull-back that builds; an edge of a hole moves too: positive into the hole, which gets smaller, negative into the face, and the hole grows, refused with the longest that builds where the hole would close or run into another edge, all its edges picked moving the whole hole, by a distance only and not in Angle mode, `law`, nor in tangent on a curved face; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: an Angle strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two Angle strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge; not used by a negative distance or a hole's edge, whose neighbours always meet the moved edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -9980,6 +9980,25 @@ mod tests {
         s
     }
 
+    /// `extend-negative-0.69.2.sc` was saved by the 0.69.2 release CLI: a 20 x 20 sheet whose side
+    /// x = 20 is extended by `d`, set to -2 mm afterwards, which 0.69.2 refused ("the extension
+    /// distance must be positive"), leaving 400 mm². This build pulls the side back: 18 x 20 = 360.
+    /// Opened, the sheet is kept as saved, said to have come out differently, and Undo shows it
+    /// rebuilt; `d` = 2 mm then gives the 440 it always did.
+    #[test]
+    fn an_extension_by_a_negative_parameter_saved_by_0_69_2_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-negative-0.69.2.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Sheet came out differently"), "{said}");
+        assert!((area(&opened, "Sheet") - 400.0).abs() < 1e-6, "kept as saved: {}", area(&opened, "Sheet"));
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "Sheet") - 360.0).abs() < 1e-6, "rebuilt: {}", area(&opened, "Sheet"));
+        run(&mut opened, "parameters.change", json!({"name": "d", "expression": "2 mm"}));
+        assert!((area(&opened, "Sheet") - 440.0).abs() < 1e-6, "{}", area(&opened, "Sheet"));
+    }
+
     /// `extend-lofted-edge-curvature-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI
     /// from [`fit_point_loft`] with its last section's edge (y = 120, picked at (30, 120, 10))
     /// extended 12 mm in Curvature mode. 0.67.0 extended it at its middle only: the far edge lies
@@ -10670,15 +10689,308 @@ mod tests {
             assert!(s.execute("surface.extend", &p).is_err(), "{p}");
         }
         assert_eq!(s.doc.features.len(), before);
-        // A distance past a kilometre is refused for its size, in every mode; one that is not
-        // positive is refused as such. Before, 10 km said "the extension distance must be positive".
+        // A distance past a kilometre either way is refused for its size, in every mode; zero
+        // is refused as such. Before, 10 km said "the extension distance must be positive". A
+        // negative distance pulls the edge back (#34042), but not an Angle strip, which has no face
+        // to pull back into.
         for mode in ["natural", "tangent", "curvature", "law"] {
-            let far = json!({"body": "Strip", "edges": [top], "distance": "10000000 mm", "mode": mode});
-            let e = s.execute("surface.extend", &far).expect_err(mode).to_string();
-            assert!(e.contains("the extension distance must be at most 1000000 mm"), "{mode}: {e}");
-            let back = json!({"body": "Strip", "edges": [top], "distance": "-2 mm", "mode": mode});
-            let e = s.execute("surface.extend", &back).expect_err(mode).to_string();
-            assert!(e.contains("the extension distance must be positive"), "{mode}: {e}");
+            for far in ["10000000 mm", "-10000000 mm"] {
+                let far = json!({"body": "Strip", "edges": [top], "distance": far, "mode": mode});
+                let e = s.execute("surface.extend", &far).expect_err(mode).to_string();
+                assert!(e.contains("the extension distance must be at most 1000000 mm either way"), "{mode}: {e}");
+            }
+            let none = json!({"body": "Strip", "edges": [top], "distance": "0 mm", "mode": mode});
+            let e = s.execute("surface.extend", &none).expect_err(mode).to_string();
+            assert!(e.contains("the extension distance must be a number other than zero"), "{mode}: {e}");
+        }
+        let back = json!({"body": "Strip", "edges": [top], "distance": "-2 mm", "mode": "law"});
+        let e = s.execute("surface.extend", &back).expect_err("law").to_string();
+        assert!(e.contains("a negative distance pulls the edges back into their face in natural, tangent or curvature mode"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// #34042, the issue's sheet: the 20 x 20 sheet on XY, its edge x = 20 extended by -5, is
+    /// pulled back along its plane to x = 15, its sides cut there: 15 x 20 = 300 mm². The same
+    /// in every continuation (a pull-back stays within the surface). Extended +5 it still grows
+    /// to 25 x 20 = 500 by the path it always took; -5 then +5 is the sheet again (its sides are
+    /// lines, which the growth carries on along themselves). The pull-back survives undo, redo
+    /// and a reopen.
+    #[test]
+    fn extend_by_a_negative_distance_pulls_the_edge_back() {
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [20.0, 20.0]);
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": -5, "mode": mode}));
+            assert!((area(&s, "Sheet") - 300.0).abs() < 1e-9, "{mode}: {}", area(&s, "Sheet"));
+            let bb = bbox(&s, "Sheet");
+            assert!((bb.max.x - 15.0).abs() < 1e-9 && bb.min.x.abs() < 1e-9 && (bb.max.y - 20.0).abs() < 1e-9, "{mode}: {bb:?}");
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[15, 10, 0]], "distance": 5, "mode": mode}));
+            assert!((area(&s, "Sheet") - 400.0).abs() < 1e-9, "{mode}: {}", area(&s, "Sheet"));
+            run(&mut s, "edit.undo", json!({}));
+            assert!((area(&s, "Sheet") - 300.0).abs() < 1e-9, "{mode}");
+            run(&mut s, "edit.undo", json!({}));
+            assert!((area(&s, "Sheet") - 400.0).abs() < 1e-9, "{mode}");
+            run(&mut s, "edit.redo", json!({}));
+            assert!((area(&s, "Sheet") - 300.0).abs() < 1e-9, "{mode}");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "Sheet") - 300.0).abs() < 1e-9, "{mode}");
+        }
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [20.0, 20.0]);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": 5}));
+        assert!((area(&s, "Sheet") - 500.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+    }
+
+    /// Two adjacent edges of the 20 x 20 sheet, x = 20 and y = 20, each pulled back 5: their moved
+    /// edges meet at (15, 15), 15 x 15 = 225, in either order picked.
+    #[test]
+    fn extend_by_a_negative_distance_pulls_two_adjacent_edges_back_to_their_corner() {
+        for edges in [json!([[20, 10, 0], [10, 20, 0]]), json!([[10, 20, 0], [20, 10, 0]])] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [20.0, 20.0]);
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": -5}));
+            assert!((area(&s, "Sheet") - 225.0).abs() < 1e-9, "{edges}: {}", area(&s, "Sheet"));
+            let bb = bbox(&s, "Sheet");
+            assert!((bb.max.x - 15.0).abs() < 1e-9 && (bb.max.y - 15.0).abs() < 1e-9, "{edges}: {bb:?}");
+        }
+    }
+
+    /// The quarter cylinder R 10, 20 high, its straight edge x = 10 pulled back 3 along its arcs:
+    /// the geodesic square to a ruling is the circle round the cylinder, so each arc drops by 3
+    /// exactly, 5 pi to 5 pi - 3: area (5 pi - 3) 20. Grown back 3 it is 5 pi 20 = 100 pi again
+    /// (its arcs are geodesics, which the growth carries on along themselves).
+    #[test]
+    fn extend_by_a_negative_distance_pulls_a_cylinder_s_edge_back_along_its_arc() {
+        let mut s = Session::default();
+        quarter_cylinder(&mut s, "Strip");
+        run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [[10, 0, 10]], "distance": -3}));
+        let want = (5.0 * std::f64::consts::PI - 3.0) * 20.0;
+        let got = area(&s, "Strip");
+        assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
+        // the moved edge is the ruling 3 / 10 radian round
+        let (c, n) = (10.0 * 0.3_f64.det_cos(), 10.0 * 0.3_f64.det_sin());
+        run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [[c, n, 10]], "distance": 3}));
+        let want = 100.0 * std::f64::consts::PI;
+        let got = area(&s, "Strip");
+        assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
+    }
+
+    /// A pull-back that reaches the sheet's far side is refused naming the longest that builds
+    /// (short of the sheet's 20 mm width by a few of its tolerances: a narrower strip is no valid
+    /// face; rounded toward zero to the micrometre), and leaves
+    /// the design as it was; so is one whose second edge's moved edge would reach the first's.
+    /// An edge two faces share, and a sheet of several faces, are refused with their reasons.
+    #[test]
+    fn extend_by_a_negative_distance_refuses_what_it_cannot_pull_back() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [20.0, 20.0]);
+        let before = s.doc.features.len();
+        for d in [-20.0, -25.0] {
+            let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": d})).unwrap_err().to_string();
+            assert!(e.contains("cannot be pulled back") && e.contains("it would reach the far side of the face"), "{d}: {e}");
+            assert!(e.contains("it builds at a distance of -19.9999"), "{d}: {e}");
+        }
+        let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[20, 10, 0], [0, 10, 0]], "distance": -12})).unwrap_err().to_string();
+        assert!(e.contains("the edges cannot be pulled back 12 mm") && e.contains("it builds at a distance of -9.9999"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        sheet(&mut s, "XY", "Other", [20.0, 0.0], [30.0, 20.0]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Other"], "body_name": "Two"}));
+        let shared = s.execute("surface.extend", &json!({"body": "Two", "edges": [[20, 10, 0]], "distance": -5})).unwrap_err().to_string();
+        assert!(shared.contains("an edge between two faces can't be extended"), "{shared}");
+        let several = s.execute("surface.extend", &json!({"body": "Two", "edges": [[30, 10, 0]], "distance": -5})).unwrap_err().to_string();
+        assert!(several.contains("not supported yet: pulling back an edge of a sheet of several faces"), "{several}");
+    }
+
+    /// #34038's sheet: 20 x 20 on XY with a hole of diameter 10 about (10, 10), trimmed by a circle:
+    /// 400 - 25 pi.
+    fn holed_sheet(s: &mut Session) {
+        sheet(s, "XY", "Sheet", [0.0, 0.0], [20.0, 20.0]);
+        run(s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+        run(s, "sketch.circle.center", json!({"center": [10, 10], "diameter": 10}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.trim", json!({"body": "Sheet", "curves": {"sketch": "H"}, "keep": [2, 2, 0]}));
+    }
+
+    /// #34038, the issue's script: the hole's edge extended 2 makes it 6 across, 400 - 9 pi, and by
+    /// -2, 14 across, 400 - 49 pi, the same in every continuation on a plane. The face keeps its
+    /// name; undo, redo and a reopen keep the result.
+    #[test]
+    fn extend_moves_a_hole_s_edge_into_the_hole_or_the_face() {
+        let pi = std::f64::consts::PI;
+        for mode in ["natural", "tangent", "curvature"] {
+            for (d, r) in [(2.0, 3.0), (-2.0, 7.0)] {
+                let want = 400.0 - r * r * pi;
+                let mut s = Session::default();
+                holed_sheet(&mut s);
+                let was = names(&s, "Sheet");
+                run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[15, 10, 0]], "distance": d, "mode": mode}));
+                assert!((area(&s, "Sheet") - want).abs() < 1e-6, "{mode} {d}: {}", area(&s, "Sheet"));
+                assert_eq!(names(&s, "Sheet"), was, "{mode} {d}");
+                run(&mut s, "edit.undo", json!({}));
+                assert!((area(&s, "Sheet") - (400.0 - 25.0 * pi)).abs() < 1e-6, "{mode} {d}");
+                run(&mut s, "edit.redo", json!({}));
+                assert!((area(&s, "Sheet") - want).abs() < 1e-6, "{mode} {d}");
+                let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                assert!((area(&cold, "Sheet") - want).abs() < 1e-6, "{mode} {d}");
+            }
+        }
+    }
+
+    /// A round hole trimmed through a curved face that unrolls flat (the quarter cylinder R 10; a
+    /// fit-point spline extruded), its edge moved d across the face. Unrolled, the hole's boundary
+    /// moves to its parallel curve, so by Steiner's formula its area H becomes H - L d + pi d² moved
+    /// in and H + L d + pi d² moved out, L its length: the two add up to 2 H + 2 pi d², and differ by
+    /// 2 L d. A tangent extension of it is refused, naming natural; curvature is natural here.
+    #[test]
+    fn extend_moves_a_hole_s_edge_in_a_curved_face() {
+        let pi = std::f64::consts::PI;
+        let cylinder = |s: &mut Session| {
+            quarter_cylinder(s, "Strip");
+            ([6.0, -10.0], 6.0, [10.0, 0.0, 1.0])
+        };
+        let spline = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+            run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [7, 2], [14, -1], [20, 1]]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": "W", "curves": ["s1"], "distance": 20, "body_name": "Strip"}));
+            ([10.0, -10.0], 8.0, [0.0, 0.0, 1.0])
+        };
+        let faces: [(&str, &dyn Fn(&mut Session) -> ([f64; 2], f64, [f64; 3])); 2] = [("cylinder", &cylinder), ("spline", &spline)];
+        for (what, face) in faces {
+            let mut s = Session::default();
+            let (center, diameter, keep) = face(&mut s);
+            let full = area(&s, "Strip");
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "H"}));
+            run(&mut s, "sketch.circle.center", json!({"center": center, "diameter": diameter}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.trim", json!({"body": "Strip", "curves": {"sketch": "H"}, "keep": keep}));
+            let hole = full - area(&s, "Strip");
+            let edges = run(&mut s, "model.edges", json!({"body": "Strip"}));
+            // The hole's edge: the one that starts and ends at one point.
+            let rim = edges["edges"].as_array().unwrap().iter().find(|e| e["start"] == e["end"]).unwrap().clone();
+            let (at, length) = (rim["mid"].clone(), rim["length"].as_f64().unwrap());
+            let mut moved = |d: f64, mode: &str| {
+                run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [at], "distance": d, "mode": mode}));
+                let got = full - area(&s, "Strip");
+                run(&mut s, "edit.undo", json!({}));
+                got
+            };
+            for mode in ["natural", "curvature"] {
+                let (less, more) = (moved(1.0, mode), moved(-1.0, mode));
+                assert!((less - (hole - length + pi)).abs() < 1e-4, "{what} {mode}: {less} from {hole}, {length} round");
+                assert!((more - (hole + length + pi)).abs() < 1e-4, "{what} {mode}: {more} from {hole}, {length} round");
+            }
+            let tangent = json!({"body": "Strip", "edges": [at], "distance": 1, "mode": "tangent"});
+            let e = s.execute("surface.extend", &tangent).unwrap_err().to_string();
+            assert!(e.contains("not supported yet: a tangent extension of an edge of a hole in a curved face"), "{what}: {e}");
+        }
+    }
+
+    /// What a hole's edge is refused, with the reason, the design left as it was: a distance that
+    /// closes the hole (its radius, 5) or grows it into the sheet's outline (5 away), each naming the
+    /// longest that builds; an Angle strip and an extension up to a target; and the hole's edge
+    /// extended with the outline's, which pulled back together are 18 x 20 less the hole grown to
+    /// 14 across.
+    #[test]
+    fn extend_refuses_a_hole_s_edge_it_cannot_move() {
+        let mut s = Session::default();
+        holed_sheet(&mut s);
+        let before = s.doc.features.len();
+        let mut refused = |p: Value| {
+            let mut all = json!({"body": "Sheet", "edges": [[15, 10, 0]]});
+            all.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+            let e = s.execute("surface.extend", &all).expect_err(&all.to_string()).to_string();
+            assert_eq!(s.doc.features.len(), before, "{all}");
+            e
+        };
+        for d in [5, 9] {
+            let e = refused(json!({"distance": d}));
+            assert!(e.contains("into its hole: the hole closes") && e.contains("it builds at a distance of 4.99"), "{d}: {e}");
+        }
+        for d in [-5.5, -40.0] {
+            let e = refused(json!({"distance": d}));
+            assert!(e.contains("its outline, another hole or the hole's own") && e.contains("it builds at a distance of -4.99"), "{d}: {e}");
+        }
+        for p in [
+            json!({"distance": 2, "mode": "law"}),
+            json!({"up_to": {"origin": [13, 0, 0], "normal": [1, 0, 0]}}),
+            json!({"up_to": "bounds"}),
+            json!({"up_to": "each_other", "edges": [[15, 10, 0], [20, 10, 0]]}),
+        ] {
+            let e = refused(p.clone());
+            assert!(e.contains("extending an edge of a hole at an angle or up to a target"), "{p}: {e}");
+        }
+        let both = json!([[15, 10, 0], [20, 10, 0]]);
+        let e = refused(json!({"edges": both, "distance": 2}));
+        assert!(e.contains("not supported yet: extending an edge of a hole and one of the face's outline together"), "{e}");
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": both, "distance": -2}));
+        let want = 360.0 - 49.0 * std::f64::consts::PI;
+        assert!((area(&s, "Sheet") - want).abs() < 1e-6, "{}", area(&s, "Sheet"));
+    }
+
+    /// The hole's edge picked where the sheet is shown, its part moved 30 along x: the same
+    /// 400 - 9 pi. A hole in one face of a sheet of two is refused, not supported yet.
+    #[test]
+    fn extend_moves_a_hole_s_edge_in_a_placed_component_and_refuses_several_faces() {
+        let want = 400.0 - 9.0 * std::f64::consts::PI;
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        holed_sheet(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [30, 0, 0]}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[45, 10, 0]], "distance": 2}));
+        assert!((area(&s, "Sheet") - want).abs() < 1e-6, "{}", area(&s, "Sheet"));
+
+        let mut s = Session::default();
+        holed_sheet(&mut s);
+        sheet(&mut s, "XY", "Other", [20.0, 0.0], [30.0, 20.0]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Other"], "body_name": "Two"}));
+        let e = s.execute("surface.extend", &json!({"body": "Two", "edges": [[15, 10, 0]], "distance": 2})).unwrap_err().to_string();
+        assert!(e.contains("not supported yet: extending an edge of a hole of a sheet of several faces"), "{e}");
+    }
+
+    /// Saved by the 0.69.0 release: a 40 x 20 sheet with a hole of diameter 10 about (15, 10), its
+    /// Extend by 2 picked at (20, 10), which is the hole's edge since the parameters W and C
+    /// changed (it was the outline's), so the feature failed there: 800 - 25 pi, saved with its
+    /// error. Opened, it is shown as saved; rebuilt, it says the sheet came out differently and keeps
+    /// it, and Undo shows it rebuilt: the hole 6 across, 800 - 9 pi.
+    #[test]
+    fn a_hole_s_edge_saved_refused_by_0_69_0_is_moved() {
+        let pi = std::f64::consts::PI;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-hole-edge-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((area(&s, "Sheet") - (800.0 - 25.0 * pi)).abs() < 1e-6, "shown as saved: {}", area(&s, "Sheet"));
+        assert!(s.recheck.is_some(), "0.69.0's Offset results are rebuilt");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Sheet came out differently"), "{said}");
+        assert!((area(&s, "Sheet") - (800.0 - 25.0 * pi)).abs() < 1e-6, "kept as saved: {}", area(&s, "Sheet"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Sheet") - (800.0 - 9.0 * pi)).abs() < 1e-6, "rebuilt here: {}", area(&s, "Sheet"));
+    }
+
+    /// An L sheet, the 20 x 20 square less its corner past (10, 10), 300 mm². Its edge y = 10 ends
+    /// at the inner corner, whose other side is lengthened to meet the moved edge: pulled back 2,
+    /// 300 - 2 x 10 = 280, and with the side x = 20, the two meeting at (18, 8), 18 x 8 below it and
+    /// 10 x 12 above: 264. By 10 or more it reaches the sheet's far side, y = 0 (the column beside it
+    /// goes on past it): refused, naming the longest.
+    #[test]
+    fn extend_by_a_negative_distance_lengthens_the_side_at_an_inner_corner() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 10], [10, 10], [10, 20], [0, 20]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "L", "body_name": "Sheet"}));
+        assert!((area(&s, "Sheet") - 300.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        for (edges, want) in [(json!([[15, 10, 0]]), 280.0), (json!([[20, 5, 0], [15, 10, 0]]), 264.0)] {
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": -2}));
+            assert!((area(&s, "Sheet") - want).abs() < 1e-9, "{edges}: {}", area(&s, "Sheet"));
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let before = s.doc.features.len();
+        for d in [-10, -25] {
+            let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[15, 10, 0]], "distance": d})).unwrap_err().to_string();
+            assert!(e.contains("it would reach the far side of the face") && e.contains("it builds at a distance of -9.9999"), "{d}: {e}");
         }
         assert_eq!(s.doc.features.len(), before);
     }

@@ -86,7 +86,9 @@ use solidcore_ops::blend::{
     BlendOptions, ChamferSecond, Corners, SetBack, Turn,
 };
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
-use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
+use solidcore_ops::extend::{
+    extend_hole, extend_sheet_measured, shrink_sheet, Continuation, Measure,
+};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch, stitch_imported};
 use solidcore_ops::sweep::{
@@ -116,6 +118,8 @@ const PORTED: &[&str] = &[
     "transform_face",
     "split_faces",
     "extend_sheet",
+    "shrink_sheet",
+    "extend_hole",
     "draft",
     "thicken",
     "untrim_face",
@@ -707,6 +711,26 @@ fn call_with_copy(
             made(
                 extend_sheet_measured(&s.body, order, edge, distance, how, measure).map(|(b, _)| b),
             )
+        }
+        "shrink_sheet" | "extend_hole" => {
+            if ins.len() != 1 {
+                return Err(bad("one input"));
+            }
+            let mut source = first()?;
+            ensure_order(&mut source, op)?;
+            // Map the source record's indices through the preparation copy.
+            let s = copy_for_edit(&source)?;
+            let order = s
+                .order
+                .as_ref()
+                .ok_or_else(|| Stop::Fail(format!("{op}: missing copied order")))?;
+            let edges = record_picks(op, &p["edges"], "edge", order.edges.len())?;
+            let distance = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
+            made(if op == "extend_hole" {
+                extend_hole(&s.body, order, &edges, distance)
+            } else {
+                shrink_sheet(&s.body, order, &edges, distance)
+            })
         }
         "split_faces" => {
             if ins.len() != 1 {
@@ -4999,6 +5023,70 @@ fn extend_sheet_preserves_edge_order_distance_and_operand() {
             }
         }
     }
+}
+
+/// A traced pull-back replays: the quarter cylinder (radius 10, 20 high) with its top arc pulled
+/// back 5 down its rulings is 15 high, its area the quarter circle's length 5 pi times 15.
+#[test]
+fn shrink_sheet_replays_a_pull_back() {
+    let (_, _, input) = extension_sheet_fixture();
+    let (before, order) = input.body.to_record().unwrap();
+    let top = before
+        .edges
+        .iter()
+        .position(|edge| {
+            edge.vertices.len() == 2
+                && edge
+                    .vertices
+                    .iter()
+                    .all(|&v| (before.vertices[v as usize].point[2] - 20.0).abs() < 1e-7)
+        })
+        .unwrap();
+    let step = serde_json::json!({"op":"shrink_sheet","params":{
+        "edges":{"kind":"edge","picked":[{"index":top}]},"distance":5.0
+    }});
+    let out = call(
+        &step,
+        &mut [Slot {
+            body: Arc::clone(&input.body),
+            order: Some(order),
+        }],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.body.counts().unwrap(), [1, 4, 4]);
+    let want = std::f64::consts::PI * 5.0 * 15.0;
+    let area = out.body.area(1e-9).unwrap();
+    assert!((area - want).abs() <= 1e-6 * want, "{area} vs {want}");
+    let record = out.body.to_record().unwrap().0;
+    assert!(record
+        .vertices
+        .iter()
+        .all(|v| v.point[2].abs() < 1e-7 || (v.point[2] - 15.0).abs() < 1e-7));
+}
+
+/// A traced extension into a hole replays as that call, not as a pull-back: the quarter
+/// cylinder's edges are its outline's, which bound no hole, so it is refused where the pull-back of
+/// the same edge builds.
+#[test]
+fn extend_hole_replays_as_its_own_call() {
+    let (_, _, input) = extension_sheet_fixture();
+    let order = input.body.to_record().unwrap().1;
+    let run = |op: &str| {
+        let step = serde_json::json!({"op":op,"params":{
+            "edges":{"kind":"edge","picked":[{"index":0}]},"distance":1.0
+        }});
+        call(
+            &step,
+            &mut [Slot {
+                body: Arc::clone(&input.body),
+                order: Some(order.clone()),
+            }],
+        )
+        .unwrap()
+    };
+    assert!(run("shrink_sheet").is_ok());
+    assert!(run("extend_hole").is_err());
 }
 
 /// Trace errors stay replay failures, while a parsed nonpositive distance is an API refusal.

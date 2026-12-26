@@ -1,0 +1,1 @@
+offset: Surface Extend moves the edge of a hole by a distance, into the hole or, negative, into the face, where it was refused; a negative distance at a re-entrant corner of the outline keeps the column beside it, which it cut away, and a sheet of two edges is pulled back where it was refused (#34038)
