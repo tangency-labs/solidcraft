@@ -28,9 +28,15 @@ fn rounded(b: Body, at: [f64; 3]) -> Body {
 
 /// `b` with its face at `at` moved `d` along its normal.
 fn moved(b: Body, at: [f64; 3], d: f64) -> Result<Body, Error> {
+    moved_together(b, &[at], d)
+}
+
+/// `b` with its faces at `picks` moved `d` along their normals in one go.
+fn moved_together(b: Body, picks: &[[f64; 3]], d: f64) -> Result<Body, Error> {
     let order = b.to_record().unwrap().1;
-    let f = b.face_at(&order, at, 1e-3).unwrap().expect("a face there");
-    offset_faces(&b, &order, &[f], d)?;
+    let at = |&p| b.face_at(&order, p, 1e-3).unwrap().expect("a face there");
+    let faces: Vec<_> = picks.iter().map(at).collect();
+    offset_faces(&b, &order, &faces, d)?;
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     Ok(b)
@@ -222,4 +228,24 @@ fn a_round_that_cannot_follow_past_its_hole_refuses_the_move() {
         "{refused}"
     );
     assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9);
+}
+
+/// A round picked together with its sides moves as one of them: a hole that opens it is no reason to
+/// refuse the move, as the round is not left behind.
+#[test]
+fn a_round_that_a_hole_opens_moves_when_it_is_picked_with_its_sides() {
+    let hole = [36.0, 4.0, 3.0];
+    // the two sides, and what the hole leaves of the round at either end of it
+    let picks = [
+        [40.0, 34.0, 5.0],
+        [6.0, 0.0, 5.0],
+        [39.903, 8.608, 5.0],
+        [31.392, 0.097, 5.0],
+    ];
+    for d in [1.0, -1.0] {
+        let got = moved_together(drilled(plate(0.0), &[hole]), &picks, d).unwrap();
+        let grown = make_box([0.0, -d, 0.0], [40.0 + d, 40.0 + d, DEEP]).unwrap();
+        let grown = corner_rounded(grown, [40.0 + d, -d, DEEP / 2.0], 10.0 + d);
+        same_volume(&format!("moved {d}"), &got, &drilled(grown, &[hole]));
+    }
 }

@@ -153,11 +153,12 @@ fn rounds_around_hole(
 }
 
 /// The round beside the plane face `moved` that a hole parts from it or from the other plane it
-/// rolls on, or `None`; those that `follow` it are none.
+/// rolls on, or `None`; those that `follow` it are none, nor are those that are `faces` moved too.
 fn cut_round_beside(
     k: &Kernel,
     b: &mut Brep,
     moved: FaceId,
+    faces: &[FaceId],
     follow: &[Followed],
     tol: f64,
 ) -> Result<Option<CutRound>> {
@@ -181,7 +182,7 @@ fn cut_round_beside(
         }
         let (rounds, around) = rounds_around_hole(k, b, start, &plane, &mut seen, tol)?;
         for round in rounds {
-            if follow.iter().any(|x| x.blend == Some(round.face)) {
+            if faces.contains(&round.face) || follow.iter().any(|x| x.blend == Some(round.face)) {
                 continue;
             }
             if let Some(cut) = parted(k, b, &plane, &round, &around, tol)? {
@@ -315,7 +316,7 @@ impl OffsetFacesExecutive {
             return Ok(());
         }
         for &moved in faces {
-            let Some(cut) = cut_round_beside(k, b, moved, follow, tol)? else {
+            let Some(cut) = cut_round_beside(k, b, moved, faces, follow, tol)? else {
                 continue;
             };
             let stays = self.trimmed == TrimmedRounds::Stay;
