@@ -1090,3 +1090,49 @@ fn shells_round_slots_that_leave_a_hollow_are_built() {
         assert!((got - want).abs() < 1e-6, "{part}: {got}, not {want}");
     }
 }
+
+/// A 30 x 24 x 20 block with three turned slots, shelled 2 with the top and the roof the first two
+/// slots share open. The third slot's roof is 1 lower and stays closed, so the hollow must stay 2
+/// above it. The shell was refused; with the short side between the slots left in (#37404) it
+/// came out with the hollow down to the open roof over the third slot too, 5328.166, and 1 of wall.
+/// It is right or refused: 5369.931, the block less its slots less the hollow, which is the block
+/// moved in by 2 but at the top, less each slot moved out by 2, the first two only up to their roof.
+#[test]
+fn a_slot_roof_one_step_under_an_open_one_keeps_its_wall() {
+    let slots = [
+        (json!([[24.640458, 2.244957], [33.909092, 2.244957], [33.909092, 20.452975], [24.640458, 20.452975]]), 3),
+        (
+            json!([
+                [20.258501876801617, 12.49801956821892],
+                [37.6151174516112, 3.8346055953570857],
+                [41.59714212319838, 11.812346431781078],
+                [24.2405265483888, 20.475760404642912]
+            ]),
+            3,
+        ),
+        (
+            json!([
+                [40.551869180150646, 6.550052965666489],
+                [26.79444795992899, 33.20963588381048],
+                [19.95755881984935, 29.68152503433351],
+                [33.71498004007101, 3.0219421161895204]
+            ]),
+            2,
+        ),
+    ];
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 24, "height": 20, "operation": "new", "body_name": "A"}));
+    for (i, (points, height)) in slots.into_iter().enumerate() {
+        let sketch = format!("S{i}");
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 9], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": sketch}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": height, "operation": "cut", "targets": ["A"]}));
+    }
+    let shell = json!({"body": "A", "faces": [[23.3899689, 16.0540073, 12.0], [2.0, 2.0, 20.0]], "thickness": 2});
+    let refused = s.execute("solid.shell", &shell).is_err() || s.model.results.iter().any(|r| r.error.is_some());
+    if !refused {
+        let got = volume(&s);
+        assert!((got - 5369.931).abs() < 1e-2, "{got}");
+    }
+}

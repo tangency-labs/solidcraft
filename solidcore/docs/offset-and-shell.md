@@ -192,6 +192,7 @@ job (§5.1).
 | `OffsetFailure::TubeFolds`, `TubeNotCertified` | a rounded offset's cap is the tube of radius \|d\| about a convex edge, `c + d u` with `u` on the arc between the faces' normals turned to the offset's side; it folds where `d (u · k) ≥ 1` (`k` the edge's curvature vector); `TubeNotCertified` when that is neither proved nor ruled out (#13685) | the edge, the distance and, for `TubeFolds`, `largest`, the largest distance at which the edge's tube is proved not to fold (none if none is; only the tube is proved there, so other defects can still appear at or near it) | on the first cap built for each edge, in every offset but the local operation (not a closing wall) | `offset_executive/p1.rs`, `refuse_folding_tube`; `query/tangent_edge.rs`, `tube_regularity` |
 | `DistanceUnresolved`, `ToleranceUnresolved` | \|d\| below the input's tolerance; an approximation tolerance in (0, 1e-12] | the distance and the tolerance | always | `p2.rs`, `check_resolvable` |
 | `OffsetFailure::WallsMeetAcross` | an inset's two opposite planar walls meet: their faces are exactly twice the distance apart across material, capped by a protrusion (a square boss inset by half its width), while the body keeps a cavity; or, in an unmerged inset (the merge alone changes topology, keeping the cavity's regions), a point of an offset face is closer than the distance to an opposite planar face, so the two insets crossed (a floor under a blind hole thinner than two walls); the points tested, both ways round, are each face's interior point, its vertices and the middles of its edges cut where, seen along the normal, they meet the other face's boundary, classified on the exact trims, within a budget past which nothing is refused | the face, the distance and `largest`, half the narrowest such gap | in the extended inset but the local operation: the meeting before the faces are offset, the crossing on the built faces before the stitch | `offset_executive/p2.rs`, `refuse_meeting_planar_insets`, `refuse_crossing_planar_insets` |
+| `OffsetFailure::ShellWallThinner` | an inward shell beside a wall whose inset closes up over a part of its length came out with a point of its hollow nearer than the wall to a wall of the body, and the shell made without that part did not come out right (§7, solidcraft#38871) | the wall and the point | after the shell, where the body has such a wall | `offset_executive/p2.rs`, `shell_brep_simple_reporting`; `offset_executive/part_wall.rs`, `too_near` |
 | `OffsetFailure::WallsTouch`, `LoopsCross` | an offset face's loops touch or cross | the face | per their flags | `error/offset.rs` |
 | `OffsetFailure::EdgeVanishes` | a vertex moves to or past its edge's end and the edge cannot be squeezed out | the original edge, or the face when available | during loop-gap closure | `offset_executive/step_gaps.rs` |
 | `OffsetFailure::FacesApart` | a sharp outward offset loses its closed boundary, and a plane and shrinking cylinder beside an unmated edge are proved disjoint around the whole edge, including the offset distance and extension margin | the original planar face | after the manifold check refuses the result | `offset_executive/p2.rs`, `separated_mitre_face` |
@@ -698,7 +699,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   traced (`Kernel::walls_apart`), and measured in the same way (solidcraft#37404). This try and the
   one with the regions kept come only where the merge failed or the body was not sound. They start
   no other second try, and share one limit of work (`second_try::within_its_work`), counted in the
-  kernel's checks for a cancellation: a shell that needs more stays refused.
+  kernel's checks for a cancellation: a shell that needs more stays refused. The wall may be nearer
+  than asked only at an edge past which the hollow opens square (`wall_kept_but_at_rims`): a corner
+  left 1.045 of a wall of 2 beside the end of an open slot side (solidcraft#40813). An inset that
+  kept a short wall because the one beside it closes first is measured so too.
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
@@ -1231,6 +1235,34 @@ two pieces and is refused with it in one, as the two walls' insets meet before e
 opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
 (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
 `solidcore-ops/src/offset/tests.rs`).
+
+**A wall short over a part of its length** (`offset_executive/part_wall.rs`). A wall P between a
+reentrant corner, with N1, and a convex one, with N2, closes up at the inset where N1' and N2' meet
+in front of it (`short_wall.rs`; the edge event of [14]). Where P is a strip the whole of it is taken
+out. Two slots that cross at different heights leave a wall that is that short over one height and
+goes on over another: P stays, N2' is trimmed where P' crosses it, past N1', and N1' runs on beyond
+N2': in the block of solidcraft#38871, shelled 2, it came within 1.635 of the lower slot. N1 carried on past the reentrant corner meets N2 and cuts a sliver off between P, N1 and N2.
+Every point of the sliver moved out by the wall lies in the void of N1 or of N2 moved out by it, as
+N1' and N2' meet in front of P', so the body without the sliver has the same inset, and in it N1 and
+N2 share a corner. Each such sliver is cut off a private copy, certified by the volume that goes, and
+the hollow made from that copy is taken from the input. The tool is a wedge, so the sliver must lie
+between three planes, or two and a hole beyond the convex corner, with square plane ends, and N1 must
+reach N2 on N2's own face. This is a retry: only for a shell that is refused, or whose hollow is
+measured nearer than the wall to the body's walls (points beside the corner of N1' and N2', and the
+edges' ends, middles and quarters), and kept only where the same measurements find nothing. It ends
+after a count of the kernel's checks, the same on every machine, and the first refusal then stands
+(`offset_executive/second_try.rs`, `a_second_try_ends_with_its_work`); a shell by the rules for a
+touching wall, a second try itself, makes no such retry, nor does one its caller asks to be made once
+(`ShellRules::UsualOnce`). Where the caller makes the shell several times, with the ends of cut curves
+drawn otherwise, the retries share one count (`offset::settling_shell`). The
+hollow may come right up to an edge a wall shares with an open face where the two run smoothly
+together, and where the wall turns outward from it, as a slot's side from the slot's open floor: it
+runs on under the side up to the floor's plane
+(`an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides`). Nor is it measured
+across empty space, as from under an open floor to the ceiling of the same slot. A shell
+measured too thin that the retry does not mend is refused (`OffsetFailure::ShellWallThinner`)
+(`a_wall_short_over_a_part_of_its_height_keeps_the_wall_beside_it`,
+`solidcore-ops/tests/shell_slots_meet.rs`).
 
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to

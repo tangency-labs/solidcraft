@@ -419,6 +419,7 @@ fn offset_refused(
         OffsetFailure::ShellFeatureOverhangsRound { at } => {
             OffsetRefusal::FeatureOverhangsOpening { at }
         }
+        OffsetFailure::ShellWallThinner { wall, at } => OffsetRefusal::WallThinner { wall, at },
         OffsetFailure::ShellVoidsTouch { face, at } => OffsetRefusal::VoidsTouch {
             face: face_index(index(EntityRef::Face(face))),
             at,
@@ -823,6 +824,12 @@ pub enum ShellRules {
     /// ([`Kernel::with_touching_wall_rules`], solidcore#3776). They build shells the usual rules
     /// refuse and refuse or change others, so they are for a shell [`Self::Usual`] refused.
     TouchingWalls,
+    /// Those of [`Self::Usual`], but a shell beside a wall that is short over a part of its length
+    /// (tangency-labs/solidcraft#38871) is made once: where it is refused or its wall is too thin
+    /// it is refused, without the second try there ([`take_second_shell_left`] says so). For a
+    /// caller that makes the same shell again by [`Self::Usual`], or only asks whether some wall
+    /// builds.
+    UsualOnce,
 }
 
 /// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
@@ -843,8 +850,9 @@ pub fn shell_with_walls(
         return Err(Error::Argument);
     }
     let mut thick = Vec::new();
+    let mut second = None;
     let touching = rules == ShellRules::TouchingWalls;
-    with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
+    let made = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
             return Ok(Err(Error::Unsupported(
                 "the rules for a touching wall, on a body with no curved wall at a corner of four faces",
@@ -895,7 +903,12 @@ pub fn shell_with_walls(
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
         } else {
-            shell_brep_full_with_walls(k, b, thickness, &open)
+            let spent = SECOND_SHELLS.with(std::cell::Cell::get);
+            k.second_tries.start(spent, rules == ShellRules::UsualOnce);
+            let made = shell_brep_full_with_walls(k, b, thickness, &open);
+            second = Some((k.second_tries.spent(), k.second_tries.left_out()));
+            k.second_tries.start(None, false);
+            made
         };
         match made {
             Ok(s) if closed_inset && s.made.regions().iter().count() <= regions => {
@@ -918,8 +931,43 @@ pub fn shell_with_walls(
             }
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
-    })??;
+    });
+    if let Some((spent, left_out)) = second {
+        SECOND_SHELLS.with(|c| c.set(spent));
+        if left_out {
+            SECOND_SHELL_LEFT.with(|c| c.set(true));
+        }
+    }
+    made??;
     Ok(thick)
+}
+
+thread_local! {
+    /// Whether a shell by [`ShellRules::UsualOnce`] left its second try out on this thread.
+    static SECOND_SHELL_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The checks done by the second tries at the shell [`settling_shell`] is making.
+    static SECOND_SHELLS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`crate::session::settling_node_ends`] of a shell, which `attempt` makes: it is made again with
+/// the ends of cut curves drawn otherwise where its answer does not stand. The second tries of all
+/// those shells are held to one count of work together, not each to its own. The thread's own count
+/// is back afterwards, also on a panic.
+pub fn settling_shell<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SECOND_SHELLS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SECOND_SHELLS.with(|c| c.replace(Some(0))));
+    crate::session::settling_node_ends(attempt, stands)
+}
+
+/// Whether a shell this thread made by [`ShellRules::UsualOnce`] was refused without the second
+/// try [`ShellRules::Usual`] makes there, since this was last called.
+pub fn take_second_shell_left() -> bool {
+    SECOND_SHELL_LEFT.with(|c| c.replace(false))
 }
 
 /// Whether four faces or more meet at a vertex of `b`, one of them curved: where the rules of
@@ -2477,5 +2525,7 @@ mod run_out;
 mod surface;
 pub use surface::offset_surface;
 
+#[cfg(test)]
+mod second_shell_tests;
 #[cfg(test)]
 mod tests;

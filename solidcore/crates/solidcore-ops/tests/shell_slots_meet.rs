@@ -5,8 +5,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{make_box, shell, Body, BooleanOp, CheckLevel};
+use solidcore_record::brep::Surface;
 
 /// A box: its lowest corner and its sizes.
 type Block = ([f64; 3], [f64; 3]);
@@ -510,57 +512,6 @@ fn a_corner_beside_the_end_of_an_open_slot_side_keeps_its_wall_or_is_refused() {
     }
 }
 
-/// A 30 x 24 x 20 block with three turned slots, shelled 2 with the top and the roof two of the
-/// slots share open. The third slot's roof is 1 lower and stays closed, so the hollow must keep 2
-/// above it. The offset was refused at a side between the slots; with that side left in (#37404)
-/// the hollow went down to the open roof over the third slot too, and left 1 above it: 5328.166.
-/// It is right or refused.
-///
-/// The hollow is the block moved in by the wall but at the top, less each slot moved out by it,
-/// the first two only up to their open roof.
-#[test]
-fn a_roof_one_step_under_an_open_one_keeps_its_wall_or_is_refused() {
-    let first = [
-        [24.640458, 2.244957],
-        [33.909092, 2.244957],
-        [33.909092, 20.452975],
-        [24.640458, 20.452975],
-    ];
-    let second = [
-        [20.258_501_876_801_617, 12.498_019_568_218_92],
-        [37.615_117_451_611_2, 3.834_605_595_357_085_7],
-        [41.597_142_123_198_38, 11.812_346_431_781_078],
-        [24.240_526_548_388_8, 20.475_760_404_642_912],
-    ];
-    let third = [
-        [40.551_869_180_150_646, 6.550_052_965_666_489],
-        [26.794_447_959_928_99, 33.209_635_883_810_48],
-        [19.957_558_819_849_35, 29.681_525_034_333_51],
-        [33.714_980_040_071_01, 3.021_942_116_189_520_4],
-    ];
-    let slots = [(first, 3.0, 5.0), (second, 3.0, 5.0), (third, 2.0, 6.0)];
-    let wall = 2.0;
-    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
-    let mut body = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
-    let mut hollow = make_box([wall; 3], [26.0, 20.0, 18.0]).unwrap();
-    for (slot, height, wide) in slots {
-        body = less(body, prism(&slot, 9.0, height));
-        hollow = less(hollow, prism(&moved_in(&slot, -wall), 9.0 - wall, wide));
-    }
-    let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
-    assert!((want - 5369.931).abs() < 1e-2, "{want}");
-    let order = body.to_record().unwrap().1;
-    let open = [[23.389_968_9, 16.054_007_3, 12.0], [2.0, 2.0, 20.0]].map(|at| {
-        body.face_at(&order, at, 1e-3)
-            .unwrap()
-            .expect("an open face")
-    });
-    if shell(&body, &order, &open, -wall).is_ok() {
-        let got = body.volume(1e-10).unwrap();
-        assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
-    }
-}
-
 /// The part of the convex outline `corners` to the left of the line from `a` to `b`.
 fn left_of(corners: &[[f64; 2]], a: [f64; 2], b: [f64; 2]) -> Vec<[f64; 2]> {
     let side = |p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
@@ -589,4 +540,435 @@ fn area(corners: &[[f64; 2]]) -> f64 {
         })
         .sum();
     twice.abs() / 2.0
+}
+
+/// The three turned slots of tangency-labs/solidcraft#38871 in a 30 x 24 x 20 block open at the
+/// bottom. The first slot's side is 0.3 mm long before it runs into the lower slot, over that
+/// slot's height, and goes on above it. Its inset closes up there, and the hollow ran on past the
+/// lower slot's inset: 5660.8336 mm3 with a wall of 1.635 mm. What is left is the body less its
+/// hollow, the block moved in by the wall less each slot moved out by it. The lower slot is tried
+/// at the bottom, in the middle and at the top of the others' height, and turned upside down.
+#[test]
+fn a_wall_short_over_a_part_of_its_height_keeps_the_wall_beside_it() {
+    let outline = [[0.0, 0.0], [30.0, 0.0], [30.0, 24.0], [0.0, 24.0]];
+    let slots = [
+        [[35.0, 2.0], [35.0, 22.0], [25.0, 22.0], [25.0, 2.0]],
+        [
+            [41.16025403784439, 11.330127018922195],
+            [23.83974596215561, 21.330127018922195],
+            [18.83974596215561, 12.669872981077805],
+            [36.16025403784439, 2.6698729810778072],
+        ],
+        [
+            [39.96450507425709, 6.0958562414130455],
+            [27.28595722203611, 33.28508985251255],
+            [20.03549492574291, 29.904143758586955],
+            [32.7140427779639, 2.7149101474874513],
+        ],
+    ];
+    let (h, wall) = (20.0, 2.0);
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    for (low, height) in [(9.0, 2.0), (9.5, 2.0), (10.0, 2.0)] {
+        for flipped in [false, true] {
+            let spans = [(9.0, 3.0), (9.0, 3.0), (low, height)];
+            let up = |z: f64, tall: f64| if flipped { h - z - tall } else { z };
+            let mut body = prism(&outline, 0.0, h);
+            let mut hollow = prism(&moved_in(&outline, wall), up(0.0, h - wall), h - wall);
+            for (slot, (z, tall)) in slots.iter().zip(spans) {
+                body = less(body, prism(slot, up(z, tall), tall));
+                let (z, tall) = (z - wall, tall + 2.0 * wall);
+                hollow = less(hollow, prism(&moved_in(slot, -wall), up(z, tall), tall));
+            }
+            let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+            if low == 9.0 {
+                assert!((want - 5661.2995).abs() < 1e-4, "{want}");
+            }
+            let open = [15.0, 12.0, if flipped { h } else { 0.0 }];
+            let got = shelled(&body, open, wall).unwrap();
+            assert!(
+                (got - want).abs() < 1e-7 * want,
+                "from {low}, flipped {flipped}: {got}, not {want}"
+            );
+        }
+    }
+}
+
+/// A 30 x 24 x 20 block with three turned slots of tangency-labs/solidcraft#38871 and what is left
+/// of it with walls of 2 mm, its hollow running `past` that far out of the block at the left, front,
+/// right, back and bottom where a face is open there.
+fn three_slots(slots: &[([[f64; 2]; 4], f64, f64); 3], past: [f64; 5]) -> (Body, Body) {
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let wall = 2.0;
+    let [left, front, right, back, bottom] = past;
+    let mut body = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
+    let (low, high) = (
+        [wall - left, wall - front, wall - bottom],
+        [28.0 + right, 22.0 + back, 18.0],
+    );
+    let size = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
+    let mut hollow = make_box(low, size).unwrap();
+    for (slot, z, h) in slots {
+        body = less(body, prism(slot, *z, *h));
+        let moved = prism(&moved_in(slot, -wall), z - wall, h + 2.0 * wall);
+        hollow = less(hollow, moved);
+    }
+    // what the open sides let run out of the block is none of its hollow
+    let block = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
+    let hollow = boolean(hollow, block, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    (body, hollow)
+}
+
+/// Two and three open faces that share an edge: the rim has an edge along the one they share, as
+/// long as the wall is thick and beginning on a wall. That is no edge of the hollow, and the wall
+/// is not too thin there. The bottom and the right side of the first block came out right and were
+/// then refused; what is left is the block less its hollow, which runs out through the open faces.
+#[test]
+fn open_faces_that_meet_leave_no_thin_wall_at_the_edge_they_share() {
+    let slots = [
+        (
+            [
+                [26.262_543, 1.783_224],
+                [35.492_117, 1.783_224],
+                [35.492_117, 21.898_998],
+                [26.262_543, 21.898_998],
+            ],
+            9.0,
+            3.0,
+        ),
+        (
+            [
+                [17.252_517_928_357_15, 12.893_362_451_523_97],
+                [35.870_067_261_590_76, 2.466_012_811_406_576_7],
+                [40.834_574_071_642_85, 11.329_909_548_476_03],
+                [22.217_024_738_409_23, 21.757_259_188_593_423],
+            ],
+            9.0,
+            3.0,
+        ),
+        (
+            [
+                [40.941_330_662_250_294, 5.225_945_669_352_947],
+                [28.543_236_049_303_28, 32.544_204_215_029_21],
+                [21.010_439_337_749_71, 29.125_526_330_647_055],
+                [33.408_533_950_696_72, 1.807_267_784_970_789_2],
+            ],
+            9.0,
+            2.0,
+        ),
+    ];
+    let mut failed = Vec::new();
+    let bottom = [2.0, 2.0, 0.0];
+    for (name, past, open) in [
+        (
+            "bottom and right",
+            [0.0, 0.0, 5.0, 0.0, 5.0],
+            vec![bottom, [30.0, 1.2, 1.2]],
+        ),
+        (
+            "bottom and front",
+            [0.0, 5.0, 0.0, 0.0, 5.0],
+            vec![bottom, [2.0, 0.0, 2.0]],
+        ),
+        (
+            "bottom, front and left",
+            [5.0, 5.0, 0.0, 0.0, 5.0],
+            vec![bottom, [2.0, 0.0, 2.0], [0.0, 2.0, 2.0]],
+        ),
+    ] {
+        let (body, hollow) = three_slots(&slots, past);
+        let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+        let order = body.to_record().unwrap().1;
+        let faces: Vec<usize> = open
+            .iter()
+            .map(|at| {
+                body.face_at(&order, *at, 1e-3)
+                    .unwrap()
+                    .expect("a face there")
+            })
+            .collect();
+        let got = shell(&body, &order, &faces, -2.0).map(|()| body.volume(1e-10).unwrap());
+        if !got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want) {
+            failed.push(format!("{name}: {got:?}, not {want}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The bottom split at y = 5.28 and only its larger part open. The wall is cut square at the split,
+/// so the hollow behind the open part begins right beside the closed one: the hollow is that of the
+/// closed bottom and, below it, 26 x 16.72 x 2 = 869.44 more. It came out right and was then
+/// refused.
+#[test]
+fn a_wall_cut_square_at_a_split_is_not_too_thin_there() {
+    let slots = [
+        (
+            [
+                [24.708_291, 2.212_681],
+                [34.011_679, 2.212_681],
+                [34.011_679, 21.920_957],
+                [24.708_291, 21.920_957],
+            ],
+            12.39,
+            8.61,
+        ),
+        (
+            [
+                [19.162_343_089_652_335, 12.822_272_185_609_851],
+                [37.185_354_946_075_04, 3.787_900_692_527_299],
+                [41.881_374_910_347_66, 13.156_169_814_390_15],
+                [23.858_363_053_924_965, 22.190_541_307_472_703],
+            ],
+            12.39,
+            8.61,
+        ),
+        (
+            [
+                [41.073_018_492_805_005, 5.289_906_371_462_365],
+                [27.928_608_537_395_224, 32.257_006_455_159_24],
+                [20.732_743_507_194_993, 28.749_569_628_537_635],
+                [33.877_153_462_604_78, 1.782_469_544_840_758_4],
+            ],
+            14.66,
+            6.34,
+        ),
+    ];
+    let (body, hollow) = three_slots(&slots, [0.0; 5]);
+    let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap() - 869.44;
+    assert!((want - 5223.5882).abs() < 1e-3, "{want}");
+    let order = body.to_record().unwrap().1;
+    let bottom = body.face_at(&order, [3.0, 3.0, 0.0], 1e-3).unwrap();
+    let cut = Tool {
+        surface: Surface::Plane {
+            origin: [0.0, 5.28, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-10.0, 40.0], [-10.0, 10.0]],
+    };
+    let (split, _) = split_faces(&body, &order, &[bottom.unwrap()], &[cut])
+        .unwrap()
+        .expect("the bottom is split");
+    let got = shelled(&split, [3.0, 23.0, 0.0], 2.0);
+    assert!(
+        got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want),
+        "{got:?}, not {want}"
+    );
+}
+
+/// A slot's own floor or ceiling open (tangency-labs/solidcraft#38871): the hollow under the floor
+/// runs on under the slots' sides up to the floor's plane, right up to their feet. The first row
+/// has three turned slots on one floor, open, and a wall of 2 mm; the second the ceiling of one of
+/// two slots, the bottom open as well, and 1.55 mm. Both came out right and were then refused, the
+/// wall too thin at such a foot. In the third the open ceiling is 1 mm over its slot's floor, less
+/// than the wall of 2 mm: only the slot is between that floor and the hollow. In the fourth three
+/// slots share an open floor, one of them lower than the 2.816 mm wall, and the hollow's edge at
+/// its foot is that near to the edge its ceiling shares with the slot's own side. What is left is
+/// the 30 x 24 x 20 block less its slots and less its hollow: the block moved in by the wall, less
+/// each slot moved out by it but at its open face.
+#[test]
+fn an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides() {
+    /// A slot's outline, floor and height, and whether its floor and its ceiling are open.
+    type Slot = ([[f64; 2]; 4], f64, f64, bool, bool);
+    /// The slots, the wall, a point on each open face, and the volume left, by hand.
+    type Row<'a> = (&'a [Slot], f64, Vec<[f64; 3]>, f64);
+    let three: &[Slot] = &[
+        (
+            [
+                [25.826_609_486, 2.697_316_318],
+                [34.945_573_291, 2.368_117_076],
+                [35.615_554_514, 20.926_891_682],
+                [26.496_590_709, 21.256_090_924],
+            ],
+            9.0,
+            3.0,
+            true,
+            false,
+        ),
+        (
+            [
+                [18.867_900_175, 12.692_284_429],
+                [36.574_001_873, 4.289_361_178],
+                [40.423_899_825, 12.401_619_571],
+                [22.717_798_127, 20.804_542_822],
+            ],
+            9.0,
+            3.0,
+            true,
+            false,
+        ),
+        (
+            [
+                [40.118_773_162, 5.370_528_509],
+                [28.935_564_872, 33.208_198_173],
+                [20.992_896_838, 30.017_395_491],
+                [32.176_105_128, 2.179_725_827],
+            ],
+            9.0,
+            2.0,
+            true,
+            false,
+        ),
+    ];
+    let two: &[Slot] = &[
+        (
+            [
+                [27.794_708_116, 4.529_667_359],
+                [32.509_303_56, 22.124_777_094],
+                [27.586_595_884, 23.443_812_641],
+                [22.872_000_44, 5.848_702_906],
+            ],
+            9.58,
+            2.58,
+            false,
+            true,
+        ),
+        (
+            [
+                [32.369_899_77, 17.433_380_93],
+                [21.622_894_93, 28.180_385_77],
+                [13.434_362_23, 19.991_853_07],
+                [24.181_367_07, 9.244_848_23],
+            ],
+            10.55,
+            3.03,
+            false,
+            false,
+        ),
+    ];
+    let low: &[Slot] = &[
+        (
+            [
+                [24.598_408_870, 1.671_868_253],
+                [35.037_701_899, 2.369_236_745],
+                [33.821_629_130, 20.573_299_747],
+                [23.382_336_101, 19.875_931_255],
+            ],
+            9.0,
+            3.0,
+            false,
+            false,
+        ),
+        (
+            [
+                [17.208_678_446, 12.388_486_944],
+                [37.025_298_711, 3.175_358_058],
+                [41.177_423_554, 12.106_209_057],
+                [21.360_803_289, 21.319_337_942],
+            ],
+            9.0,
+            3.0,
+            false,
+            false,
+        ),
+        (
+            [
+                [39.417_297_834, 5.371_695_043],
+                [27.823_408_396, 33.040_842_621],
+                [19.863_926_166, 29.705_670_957],
+                [31.457_815_604, 2.036_523_379],
+            ],
+            10.0,
+            1.0,
+            false,
+            true,
+        ),
+    ];
+    let edge: &[Slot] = &[
+        (
+            [
+                [25.321_874_000, 3.557_673_000],
+                [34.619_676_000, 3.557_673_000],
+                [34.619_676_000, 22.150_357_000],
+                [25.321_874_000, 22.150_357_000],
+            ],
+            9.0,
+            3.0,
+            true,
+            false,
+        ),
+        (
+            [
+                [18.323_468_063, 11.472_866_246],
+                [36.061_989_403, 3.004_948_319],
+                [40.373_229_937, 12.036_097_754],
+                [22.634_708_597, 20.504_015_681],
+            ],
+            9.0,
+            3.0,
+            true,
+            false,
+        ),
+        (
+            [
+                [40.135_170_010, 6.331_342_663],
+                [26.883_006_078, 33.245_653_932],
+                [19.736_579_990, 29.726_871_337],
+                [32.988_743_922, 2.812_560_068],
+            ],
+            9.0,
+            2.0,
+            true,
+            false,
+        ),
+    ];
+    let bottom = [2.0, 2.0, 0.0];
+    let rows: [Row; 4] = [
+        (
+            three,
+            2.0,
+            vec![[29.003_667_7, 16.982_446_7, 9.0]],
+            6_413.856_609_7,
+        ),
+        (
+            two,
+            1.55,
+            vec![[25.653_577_1, 6.803_876_1, 12.16], bottom],
+            4_662.931_197_4,
+        ),
+        (
+            low,
+            2.0,
+            vec![[27.365_943_3, 20.856_651_9, 11.0], bottom],
+            5_822.353_061_5,
+        ),
+        (
+            edge,
+            2.816,
+            vec![[27.872_632_3, 16.946_291, 9.0]],
+            8_442.184_664_3,
+        ),
+    ];
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    for (slots, wall, open, by_hand) in rows {
+        let mut body = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
+        // from the bottom of the block where that is open
+        let from = if open.contains(&bottom) { 0.0 } else { wall };
+        let size = [30.0 - 2.0 * wall, 24.0 - 2.0 * wall, 20.0 - wall - from];
+        let mut hollow = make_box([wall, wall, from], size).unwrap();
+        for &(ref slot, z, h, floor, ceiling) in slots {
+            body = less(body, prism(slot, z, h));
+            let below = if floor { 0.0 } else { wall };
+            let above = if ceiling { 0.0 } else { wall };
+            let moved = prism(&moved_in(slot, -wall), z - below, h + below + above);
+            hollow = less(hollow, moved);
+        }
+        let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+        assert!((want - by_hand).abs() < 1e-4, "{want}, not {by_hand}");
+        let order = body.to_record().unwrap().1;
+        let faces: Vec<usize> = open
+            .iter()
+            .map(|at| {
+                body.face_at(&order, *at, 1e-3)
+                    .unwrap()
+                    .expect("a face there")
+            })
+            .collect();
+        let got = shell(&body, &order, &faces, -wall).map(|()| body.volume(1e-10).unwrap());
+        assert!(
+            got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want),
+            "{got:?}, not {want}"
+        );
+    }
 }

@@ -54,7 +54,7 @@
 //! | [`OffsetFailure::OffsetBaseKindUnsupported`], [`OffsetFailure::GapCornerBlendNotMade`] | `SM_ERR` (`offset_executive::p1`) |
 //! | [`OffsetFailure::EdgeOffsetsUnpaired`], [`OffsetFailure::GapEndWithoutEdge`], [`OffsetFailure::FaceuseNotGiven`], [`OffsetFailure::SelfIntersectionWithoutUvCurve`], [`OffsetFailure::FaceuseHasNoFace`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`) |
 //! | [`OffsetFailure::BrepNotGiven`] | `SM_ERR_NULL_POINTER`, or the site's through `with_status` (`offset_executive::p2`) |
-//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`], [`OffsetFailure::ShellFeatureOverhangsRound`], [`OffsetFailure::ShellVoidsTouch`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
+//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallThinner`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`], [`OffsetFailure::ShellFeatureOverhangsRound`], [`OffsetFailure::ShellVoidsTouch`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
 //! | [`OffsetFailure::ExtendedFaceCollapses`], [`OffsetFailure::TrimPastExtension`] | `SM_ERR` (`offset_executive::p2`) |
 //! | [`OffsetFailure::FaceHasNoFaceuse`], [`OffsetFailure::FaceuseHasNoShell`], [`OffsetFailure::ShellHasNoRegion`], [`OffsetFailure::FaceuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoEdge`], [`OffsetFailure::EdgeuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoRadial`], [`OffsetFailure::EdgeuseHasNoFaceuse`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`, `offset_executive::p2`) |
 //!
@@ -744,6 +744,16 @@ pub enum OffsetFailure {
         /// The farthest it may be.
         bound: f64,
     },
+    /// An inward shell came out with a wall thinner than the one asked for, beside a wall of the
+    /// body so short over a part of its length that its inset closes up there (two slots that
+    /// cross at different heights), and the hollow made without that part of it came out no
+    /// better (solidcraft#38871). A shell that is that thin is not given back.
+    ShellWallThinner {
+        /// The wall asked for.
+        wall: f64,
+        /// A point of the hollow nearer than that to a wall of the body.
+        at: [f64; 3],
+    },
     /// The shell's wall `wall` (the offset distance's magnitude) is below `smallest`, twice
     /// the body's B-rep tolerance: a wall the shell does not resolve. A wall of at least
     /// `smallest` passes.
@@ -1150,6 +1160,7 @@ impl OffsetFailure {
             | Self::SheetOffsetEmpty { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellWallThinner { .. }
             | Self::ShellVoidsTouch { .. }
             | Self::ShellWallUnresolved { .. }
             | Self::ShellFaceNotOfBody { .. }
@@ -1190,6 +1201,7 @@ impl OffsetFailure {
                 | Self::BrepNotGiven
                 | Self::ShellLeavesNoCavity { .. }
                 | Self::ShellFeatureOverhangsRound { .. }
+                | Self::ShellWallThinner { .. }
                 | Self::ShellVoidsTouch { .. }
                 | Self::ShellWallUnresolved { .. }
                 | Self::ShellFaceNotOfBody { .. }
@@ -1317,6 +1329,7 @@ impl OffsetFailure {
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellWallThinner { .. }
             | Self::ShellVoidsTouch { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
@@ -1428,6 +1441,7 @@ impl OffsetFailure {
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellWallThinner { .. }
             | Self::ShellVoidsTouch { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
@@ -1562,6 +1576,7 @@ impl OffsetFailure {
             | Self::InvalidValue(_)
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellWallThinner { .. }
             | Self::ShellVoidsTouch { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellWallUnresolved { .. } => SM_ERR_INVALID_INPUT,
@@ -1614,6 +1629,7 @@ impl OffsetFailure {
             | Self::VertexArcInPlane
             | Self::VertexArcMissesPlane { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellWallThinner { .. }
             | Self::ShellVoidsTouch { .. }
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
@@ -2349,6 +2365,14 @@ impl core::fmt::Display for OffsetFailure {
                  {z}): this shell takes the cavity up to the open face under the feature, which \
                  would then touch the walls only along the curve where its underside meets that \
                  face, so it is not built"
+            ),
+            Self::ShellWallThinner {
+                wall,
+                at: [x, y, z],
+            } => write!(
+                f,
+                "the shell's wall comes out thinner than {wall} at ({x}, {y}, {z}), beside a wall \
+                 whose inset closes up over a part of its length, so it is not built"
             ),
             Self::ShellWallUnresolved { wall, smallest } => write!(
                 f,
@@ -3294,6 +3318,16 @@ mod tests {
                 true,
             ),
             (
+                O::ShellWallThinner {
+                    wall: 2.0,
+                    at: [1.0, 2.0, 3.0],
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                true,
+            ),
+            (
                 O::ShellWallUnresolved {
                     wall: 0.1,
                     smallest: 0.25,
@@ -3539,6 +3573,7 @@ mod tests {
                 O::ShellTangentUvUnmatched => "ShellTangentUvUnmatched",
                 O::ShellTangentVertexMoveTooFar { .. } => "ShellTangentVertexMoveTooFar",
                 O::ShellVoidsTouch { .. } => "ShellVoidsTouch",
+                O::ShellWallThinner { .. } => "ShellWallThinner",
                 O::ShellWallUnresolved { .. } => "ShellWallUnresolved",
                 O::SideMissesFace { .. } => "SideMissesFace",
                 O::SplitAtEdgeEnd { .. } => "SplitAtEdgeEnd",
@@ -3755,6 +3790,14 @@ mod tests {
                 OffsetFailure::ShellWallUnresolved {
                     wall: 0.1,
                     smallest: 0.25,
+                },
+                SM_ERR_INVALID_INPUT,
+                None,
+            ),
+            (
+                OffsetFailure::ShellWallThinner {
+                    wall: 2.0,
+                    at: [1.0, 2.0, 3.0],
                 },
                 SM_ERR_INVALID_INPUT,
                 None,
