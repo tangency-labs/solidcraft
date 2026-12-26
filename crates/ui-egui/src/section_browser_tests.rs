@@ -1659,6 +1659,27 @@ fn a_cut_face_is_measured_where_a_preview_shows_its_part() {
     wait(&mut h, "Measure has the face where the part shows", |h| measured(h, 1500.0));
 }
 
+/// A cut face is its own body's, however many walls of another body stand in front of it
+/// (#40181): 35 ribs of a comb, then the block that is cut.
+#[test]
+fn a_cut_face_behind_many_ribs_is_the_bodys_that_is_cut() {
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length": 60, "width": 70, "height": 2, "corner": [0, 0, 0], "body_name": "Comb"})).unwrap();
+    for i in 0..35 {
+        let rib = json!({"length": 60, "width": 1, "height": 25, "corner": [0, 2 * i, 0], "operation": "join", "targets": ["Comb"]});
+        h.app.run("solid.box", rib).unwrap();
+    }
+    h.app.run("solid.box", json!({"length": 60, "width": 20, "height": 25, "corner": [0, 90, 0], "body_name": "Block"})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 100, "flip": true})).unwrap();
+    // Straight along the ribs' normals, so the pointer's ray goes through every one of them.
+    h.app.cam = h.app.cam.looking_from(-cad_values::Vec3::Y);
+    (h.app.cam.target, h.app.cam.distance, h.app.cam.fov) = (cad_values::Vec3::new(30.0, 100.0, 12.0), 300.0, 0.0);
+    h.frames(3);
+    h.step(&json!({"click": {"world": [30, 100, 12]}})).unwrap();
+    assert!(matches!(&h.app.session.selection[..], [Sel::CutFace { body, .. }] if body == "Block"), "{:?}", h.app.session.selection);
+}
+
 /// However many cut faces are picked, each stays found (#6620): looking for one never forgets
 /// another, so they all stay lit and the search comes to an end.
 #[test]
