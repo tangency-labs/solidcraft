@@ -12292,7 +12292,7 @@ impl Prism {
     /// The prism as a body, the faces of it that run-out `p`'s blend makes marked
     /// ([`RunOutMade`]): its blend face, and the flat face at each end that stops short of the
     /// full run or that the plan ends square
-    /// ([`solidcore::blend::run_out::RunOut::ends_square`]): only such an end introduces a face
+    /// ([`solidcore::blend::run_out::RunOut::makes_end_face`]): only such an end introduces a face
     /// of its own. They are found on the prism itself, before any boolean, where each holds the
     /// plan's point whole.
     ///
@@ -12347,7 +12347,7 @@ impl Prism {
         let mut on = vec![p.face_point];
         for ((end, full), square) in [(self.from, p.from), (self.to, p.to)]
             .into_iter()
-            .zip(p.ends_square())
+            .zip(p.makes_end_face())
         {
             if end != full || square {
                 on.push(p.end_point(end));

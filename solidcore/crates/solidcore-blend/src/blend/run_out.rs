@@ -25,7 +25,7 @@
 //! past that end across the edge's line (the edge's other face has left it and turned back
 //! beside it, the face's corner at the vertex a whole turn): the part stands solid past that
 //! end, and the blend ends at the vertex, in the plane square to the edge
-//! ([`RunOut::ends_square`]).
+//! ([`RunOut::makes_end_face`]).
 //!
 //! [`plan_past_swallowed_edges`] plans a convex chain whose mitred bands swallow a short edge of
 //! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
@@ -166,14 +166,15 @@ pub struct RunOut {
     /// The section.
     pub section: RunOutSection,
     /// Start of the full prism along x × y from the origin: before the part, or 0, the edge's
-    /// start, where the run ends square there ([`RunOut::ends_square`]).
+    /// start, where the run ends square there ([`RunOut::makes_end_face`],
+    /// [`plan_to_square_ends`]).
     pub from: f64,
     /// End of the full prism along x × y from the origin: past the part, or the edge's length
     /// where the run ends square at the edge's end.
     pub to: f64,
-    /// Whether the run ends square at the edge's start, and at its end
-    /// ([`RunOut::ends_square`]).
-    ends_square: [bool; 2],
+    /// Whether the run ends at the edge's start, and at its end, in a flat face of its own
+    /// ([`RunOut::makes_end_face`]).
+    makes_end_face: [bool; 2],
     /// Each end of the picked group and the range to keep sharp beyond it.
     stops: [Option<Stop>; 2],
     /// For a round past a strip, the lines of the two edges it replaces.
@@ -787,7 +788,7 @@ pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
 /// ends is curved or a face of the edge is too narrow for the blend's contact line ([`fits`]),
 /// or two edges' lines come within their sections' reaches of each other and they do not carry
 /// one prism ([`one_prism`]). A convex edge's run ends square at an end past which a face of the
-/// edge goes on ([`RunOut::ends_square`]).
+/// edge goes on ([`RunOut::makes_end_face`]).
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the edges at their ends and the bounding box.
@@ -3518,7 +3519,7 @@ pub fn plan_sized_chamfer_cut(
         section: RunOutSection::Quad(quad),
         from: -past,
         to: length + past,
-        ends_square: [false; 2],
+        makes_end_face: [false; 2],
         stops: [None, None],
         strip_stops: None,
         loose_stops: None,
@@ -4180,7 +4181,7 @@ fn plan_ending(
             if at_end {
                 p.to = (w.end - w.start).length();
             }
-            p.ends_square = [at_start, at_end];
+            p.makes_end_face = [at_start, at_end];
         }
         bound_run(k, b, &wedges, w, p)?;
     }
@@ -4480,9 +4481,11 @@ impl RunOut {
     /// Whether the run ends at the edge's start, and at its end, in the plane square to the
     /// edge there ([`RunOut::from`] or [`RunOut::to`] is that end): a face of the edge goes on
     /// past it ([`faces_go_on_past_ends`]), so the prism's flat face there is the blend's end.
+    /// Not at the ends of [`plan_to_square_ends`] and [`plan_chamfer_through_walls`], square to
+    /// the edge too: they lie in the planes of the part's own faces there.
     #[must_use]
-    pub fn ends_square(&self) -> [bool; 2] {
-        self.ends_square
+    pub fn makes_end_face(&self) -> [bool; 2] {
+        self.makes_end_face
     }
 
     /// Whether the prism over `[from, to]` takes every pick it is for. Which
@@ -4807,7 +4810,7 @@ pub(crate) fn one(
         section,
         from: -past,
         to: length + past,
-        ends_square: [false; 2],
+        makes_end_face: [false; 2],
         stops: [None, None],
         strip_stops: None,
         loose_stops: None,
@@ -4868,7 +4871,7 @@ fn fits(
 /// tangent, not concave, yet the part does not fall away past such an end: it stands solid
 /// under the face, and the section carried on would cut a groove in it along the edge's line
 /// that no blend of the edge takes (tangency-labs/solidcore#3795). The blend ends at that
-/// vertex instead, in the plane square to its edge ([`RunOut::ends_square`]), as the blend
+/// vertex instead, in the plane square to its edge ([`RunOut::makes_end_face`]), as the blend
 /// corner's End does where a rail never reaches its side edge and that edge is nearest the rail
 /// at the vertex. It is the vertex's event: neither the blend's size nor what lies in the face
 /// past the vertex changes it. An other edge with no curvature there, or none within the
