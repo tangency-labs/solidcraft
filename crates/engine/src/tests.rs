@@ -1146,7 +1146,6 @@ mod weld_tests {
 
 // The helpers other modules' tests use: one file, also built by tests/integration.rs.
 #[path = "test_helpers.rs"]
-mod held_body_names;
 mod helpers;
 pub(crate) use helpers::*;
 
@@ -2853,6 +2852,7 @@ mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
 mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
+mod held_body_names;
 mod openusd;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
