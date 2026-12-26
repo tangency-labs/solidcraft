@@ -439,7 +439,7 @@ fn measure(s: &Session, scene: &Scene, value: &str, picks: Vec<Value>) -> Result
         serde_json::from_value(Value::from(value)).map_err(|_| bad(cmd, format!("this version can't measure `{value}`: update SolidCraft")))?;
     #[cfg(test)]
     TIMES_MEASURED.with(|c| c.set(c.get() + 1));
-    let (out, on_mesh) = measure_items(s, &scene.world, &Value::Array(picks))?;
+    let (out, on_mesh) = measure_items(s, &scene.world, &Value::Array(picks), false)?;
     let found = figure(measure, &out, on_mesh).filter(|n| n.value.is_finite());
     found.ok_or_else(|| {
         let of = match measure {

@@ -3,9 +3,10 @@
 //! how it was made.
 //!
 //! Each body of the design becomes one base feature in the component that owns it: an Import
-//! feature holding its exact B-rep (frozen as Remove History freezes a body: native records when
-//! the body passes the checks, else STEP), or a Mesh Import feature holding its mesh at the mesh
-//! exports' tolerance. Features, sketches, parameters, configurations, standard-part recipes,
+//! feature holding its exact B-rep (native records when the body passes the checks, else STEP,
+//! else, when STEP changes it, records that say what is wrong with it), or a Mesh Import feature
+//! holding its mesh at the mesh exports' tolerance. Features, sketches, parameters,
+//! configurations, standard-part recipes,
 //! drawings and timeline folders go. Components, their placements and names, the bodies' names,
 //! looks, materials and the assembly tree stay; joints stay with their face references moved to
 //! the base features' faces, unless they hold a mesh body. Everything left out is named in the
@@ -15,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::{Document, FeatureKind, ModelBody};
 
-use super::remove_history::{FrozenPayload, freeze, moved, same_shape, shape};
+use super::remove_history::{FrozenPayload, freeze_exact, moved, unchanged};
 use crate::params::bad;
 use crate::{Result, Session};
 
@@ -112,7 +113,7 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
         let component = s.doc.model_body_component(b);
         let base = match kind_of(b) {
             BodyKind::Brep => {
-                let frozen = freeze(s, b)?;
+                let frozen = freeze_exact(s, b)?;
                 let (step, records) = match frozen.payload {
                     FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r)),
                     FrozenPayload::Step(st) => (st, None),
@@ -207,7 +208,7 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
         let Some(now) = built.body(&b.name) else {
             return Err(bad(CMD, format!("{} is not built in the flattened copy", b.name)));
         };
-        if kind_of(b) == BodyKind::Brep && !same_shape(shape(b)?, shape(now)?) {
+        if kind_of(b) == BodyKind::Brep && !unchanged(b, now)? {
             return Err(bad(CMD, format!("{}'s B-rep does not come back the same in the flattened copy", b.name)));
         }
     }
@@ -244,6 +245,12 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.massless_bodies.retain(keep);
     flat.appearances.bodies.retain(|b, _| keep(b));
     flat.appearances.faces.retain(|f| keep(&f.body));
+    flat.identification.bodies.retain(|b, _| keep(b));
+    // The root's and the components' stay: the assembly goes along.
+    let colored = std::mem::take(&mut flat.identification.features).len();
+    if colored > 0 {
+        left_out.push(format!("the identification colours of {colored} feature{}", if colored == 1 { "" } else { "s" }));
+    }
     let v = &mut flat.visibility;
     v.hidden_sketches.clear();
     v.hidden_sketch_copies.clear();

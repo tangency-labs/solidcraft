@@ -105,7 +105,8 @@ pub(crate) struct Scene {
     pub reference_hides_model: bool,
 }
 
-/// What a caller asks of the meshes besides the chord. The view DXF asks for neither.
+/// What a caller asks of the meshes besides the chord. The view DXF asks at most for
+/// `tangent_joins`, which leaves those edges out.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Ask {
     /// Draw the edges where faces meet smoothly too.
