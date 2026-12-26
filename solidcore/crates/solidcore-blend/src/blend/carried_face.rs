@@ -869,11 +869,11 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     };
     // A hole at an angle to the face, in a foot or beside it, moves aside on its way down. The
     // opening straight over it is not the hole's, so nothing here is taken as standing on the face.
-    let still = |a: &Loop2, b: &Loop2| {
+    let still = |a: &Loop2, b: &Loop2, depth: f64| {
         let (a, b) = (middle(a), middle(b));
         crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth
     };
-    let square = |hole: &Loop2| half.iter().any(|o| still(hole, o));
+    let square = |hole: &Loop2| half.iter().any(|o| still(hole, o, depth));
     if !feet.is_empty() && !deep.iter().all(square) {
         return Ok(Raised {
             lids: out.lids,
@@ -883,10 +883,18 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             ..Raised::default()
         });
     }
+    // Under the mouths the holes are read less far down, by their own size: they may be shallow, or
+    // run through a thin lip, however large the part is.
+    let shallow = mouth_depth(&mouths, contact, tol).min(depth);
+    let (under_mouths, halfway) = if mouths.is_empty() || shallow >= depth {
+        (deep.clone(), half.clone())
+    } else {
+        (holes_at(shallow)?, holes_at(0.5 * shallow)?)
+    };
     for (rim, mouth) in &mouths {
-        let mut under = deep
-            .iter()
-            .filter(|h| square(h) && mouth.holds(middle(h)) == Some(true));
+        let mut under = under_mouths.iter().filter(|h| {
+            halfway.iter().any(|o| still(h, o, shallow)) && mouth.holds(middle(h)) == Some(true)
+        });
         let column = match (under.next(), under.next()) {
             (None, _) => None,
             (Some(hole), None) if same_outline(mouth, hole, tol) => Some(hole.reversed()),
@@ -928,15 +936,31 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     Ok(out)
 }
 
+/// Half the longer side of the box round `outline`, a polygon.
+fn half_width(outline: &Loop2) -> f64 {
+    let at = middle(outline);
+    outline.segs.iter().fold(0.0_f64, |size, s| {
+        let p = s.point_at(0.0);
+        size.max((p.x - at.x).abs()).max((p.y - at.y).abs())
+    })
+}
+
+/// How far below the face the holes under `mouths` are read: [`BORE_BELOW`] of the smallest mouth's
+/// half width or of the blend's `contact` distance, whichever is less, but far enough for a section
+/// exact within `tol` to tell a hole at an angle ([`BORE_ASIDE`]).
+fn mouth_depth<R>(mouths: &[(R, Loop2)], contact: f64, tol: f64) -> f64 {
+    let least = mouths
+        .iter()
+        .fold(contact, |least, (_, mouth)| least.min(half_width(mouth)));
+    (BORE_BELOW * least).max(10.0 * tol / BORE_ASIDE)
+}
+
 /// Whether `mouth`, a polygon through [`FOOT_SAMPLES`] points of each of its edges
 /// ([`foot_outline`]), runs along `hole` all the way: just to either side of each point inside an
 /// edge, one is in the hole and the other is not. `tol`: how exact `hole` is.
 fn same_outline(mouth: &Loop2, hole: &Loop2, tol: f64) -> bool {
     let points: Vec<Point2> = mouth.segs.iter().map(|s| s.point_at(0.0)).collect();
-    let at = middle(mouth);
-    let size = points.iter().fold(0.0_f64, |size, p| {
-        size.max((p.x - at.x).abs()).max((p.y - at.y).abs())
-    });
+    let size = half_width(mouth);
     let off = (10.0 * tol).max(1e-6 * size);
     let next = points.iter().skip(1).chain(points.first());
     let before = points.iter().take(1).chain(points.iter());
