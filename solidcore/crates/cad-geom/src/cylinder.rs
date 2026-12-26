@@ -3,6 +3,10 @@
 use crate::det::DetMath;
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
 
+mod fit;
+
+pub use fit::{CylinderFit, fit_along};
+
 /// Whether a plane is transverse to the unit cylinder axis. Its two in-plane directions
 /// then have no axial extent, so a profile cannot be laid out on the wall. The plane's
 /// normal may have any length; a zero or non-finite normal is not transverse.
@@ -336,6 +340,162 @@ mod tests {
     use super::*;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    fn section(radius: f64, height: f64, step: f64) -> Vec<[f64; 3]> {
+        (0..24)
+            .map(|i| {
+                let (s, c) = crate::det::sin_cos(f64::from(i) * step);
+                [12.0 + radius * c, 12.0 + radius * s, height]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_rings_keep_the_error_of_a_single_radius() {
+        let pitch = std::f64::consts::TAU / 24.0;
+        let mut points = section(3.02, 2.0, pitch);
+        points.extend(section(3.04, 8.0, pitch));
+        let fit = fit_along(&points, Z).unwrap();
+        assert_eq!(fit.count, 48);
+        assert!(length(sub(fit.origin, [12.0, 12.0, 2.0])) < 1e-11);
+        assert!((fit.radius - 3.03).abs() < 1e-11);
+        assert!((fit.rms - 0.01).abs() < 1e-11);
+        let [lo, hi] = fit.residual_range;
+        assert!((lo + 0.01).abs() < 1e-11 && (hi - 0.01).abs() < 1e-11);
+        assert!((fit.span - 23.0 * pitch).abs() < 1e-11);
+        assert!((fit.radius_noise_factor - 1.0 / 48.0_f64.sqrt()).abs() < 1e-11);
+    }
+
+    #[test]
+    fn a_short_arc_amplifies_noise_even_on_an_exact_circle() {
+        let span = std::f64::consts::FRAC_PI_6;
+        let points = section(3.04, 8.0, span / 23.0);
+        let fit = fit_along(&points, Z).unwrap();
+        assert!((fit.radius - 3.04).abs() < 1e-10);
+        assert!(fit.rms < 1e-11);
+        assert!((fit.span - span).abs() < 1e-10);
+        // For a symmetric arc, eliminating the centre leaves the constant
+        // column minus its projection on the cosine column (sine is odd).
+        let cosines = (0..24).map(|i| crate::det::cos(span * (f64::from(i) / 23.0 - 0.5)));
+        let sum = cosines.clone().sum::<f64>();
+        let squares = cosines.map(|c| c * c).sum::<f64>();
+        let expected = 1.0 / (24.0 - sum * sum / squares).sqrt();
+        assert!(fit.radius_noise_factor > 18.0);
+        assert!((fit.radius_noise_factor - expected).abs() < 1e-8);
+    }
+
+    #[test]
+    fn fit_uses_the_supplied_direction_in_a_translated_frame() {
+        let base = [1e6, -2e6, 3e6];
+        let axis = [0.6, 0.0, 0.8];
+        let mut points = Vec::new();
+        for height in [-2.0, 2.0] {
+            for radial in [
+                [4.0, 0.0, -3.0],
+                [-4.0, 0.0, 3.0],
+                [0.0, 5.0, 0.0],
+                [0.0, -5.0, 0.0],
+            ] {
+                points.push(add(base, add(scaled(axis, height), radial)));
+            }
+        }
+        let fit = fit_along(&points, [3.0, 0.0, 4.0]).unwrap();
+        assert!(length(sub(fit.axis, axis)) < 1e-12);
+        assert!(length(sub(fit.origin, add(base, scaled(axis, -2.0)))) < 1e-8);
+        assert!((fit.radius - 5.0).abs() < 1e-8 && fit.rms < 1e-8);
+    }
+
+    #[test]
+    fn fit_refuses_a_missing_direction_or_singular_projection() {
+        let points = section(2.0, 0.0, 0.1);
+        assert!(fit_along(&points, [0.0; 3]).is_none());
+        assert!(fit_along(&points, [1.0, f64::INFINITY, 0.0]).is_none());
+        assert!(fit_along(&[], Z).is_none());
+        assert!(fit_along(&points[..2], Z).is_none());
+        assert!(fit_along(&[[1.0; 3]; 4], Z).is_none());
+        let line = [[0.0; 3], [1.0, 0.0, 2.0], [2.0, 0.0, 7.0]];
+        assert!(fit_along(&line, Z).is_none());
+        let mut invalid = points;
+        invalid[0][2] = f64::NAN;
+        assert!(fit_along(&invalid, Z).is_none());
+    }
+
+    #[test]
+    fn asymmetric_noise_moves_the_algebraic_seed_but_not_the_radial_fit() {
+        // Only the two +X distances vary. Their errors cancel at the true
+        // centre, whereas their squared distances have a positive bias.
+        let points = [
+            [4.5, 0.0, 0.0],
+            [5.5, 0.0, 1.0],
+            [-5.0, 0.0, 0.0],
+            [0.0, 5.0, 0.0],
+            [0.0, -5.0, 0.0],
+        ];
+        let fit = fit_along(&points, Z).unwrap();
+        assert!(length(fit.origin) < 1e-10);
+        assert!((fit.radius - 5.0).abs() < 1e-10);
+        assert!((fit.rms - 0.1_f64.sqrt()).abs() < 1e-10);
+    }
+
+    #[test]
+    fn a_fit_is_a_minimum_of_the_radial_error_not_a_saddle() {
+        // By hand, for (±1, 0) and (0, ±b): the centre of symmetry has no first derivative,
+        // the radius (1 + b) / 2 and the errors ±(b - 1) / 2. Along y, half the second
+        // derivative of the squared error is 2 - (b - 1) = 3 - b: a minimum below b = 3 and
+        // a saddle above it.
+        let pairs = |b: f64| {
+            [
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 1.0],
+                [0.0, b, 0.0],
+                [0.0, -b, 1.0],
+            ]
+        };
+        for b in [1.0, 2.5, 2.9] {
+            let fit = fit_along(&pairs(b), Z).unwrap();
+            assert!(length(fit.origin) < 1e-12, "{b}: {:?}", fit.origin);
+            assert!((fit.radius - 0.5 * (1.0 + b)).abs() < 1e-12, "{b}");
+            assert!((fit.rms - 0.5 * (b - 1.0)).abs() < 1e-12, "{b}");
+        }
+        for b in [3.1, 5.0] {
+            assert!(fit_along(&pairs(b), Z).is_none(), "{b}");
+        }
+        // Two short arcs across from each other: the errors are small, 0.0156 at a radius of 1.
+        let (x, y) = (0.984375, 0.0009765625);
+        let arcs = [
+            [1.015625, 0.0, 0.0],
+            [-1.015625, 0.0, 0.0],
+            [x, y, 0.0],
+            [-x, -y, 0.0],
+        ];
+        assert!(fit_along(&arcs, Z).is_none());
+    }
+
+    #[test]
+    fn a_fit_far_from_the_origin_is_told_for_the_axis_it_returns_or_refused() {
+        let square = |at: f64, side: f64| {
+            [
+                [at, at, 0.0],
+                [at + side, at, 0.0],
+                [at, at + side, 0.0],
+                [at + side, at + side, 0.0],
+            ]
+        };
+        for at in [0.0, 1e6] {
+            let fit = fit_along(&square(at, 2.0), Z).unwrap();
+            assert!(length(sub(fit.origin, [at + 1.0, at + 1.0, 0.0])) < 1e-9);
+            assert!((fit.radius - 2.0_f64.sqrt()).abs() < 1e-9 && fit.rms < 1e-9);
+        }
+        // Coordinates at 2^53 are 2 apart: the centre would be rounded onto the first corner.
+        assert!(fit_along(&square(9007199254740992.0, 2.0), Z).is_none());
+        // At 2^20 they are 2^-32 apart, and a side of 1 + 2^-32 has its middle halfway between
+        // two of them. Each coordinate of the centre is 2^-33 off, along one diagonal: two
+        // corners are 2^-33 √2 nearer or farther, the others as far, and the RMS is 2^-33.
+        let grid = 1.0 / 4294967296.0;
+        let fit = fit_along(&square(1048576.0, 1.0 + grid), Z).unwrap();
+        assert!((fit.rms - 0.5 * grid).abs() < 1e-14, "{}", fit.rms);
+        assert!((fit.radius - 0.5_f64.sqrt()).abs() < 1e-9);
+    }
 
     fn band(axis: [f64; 3], lo: f64, hi: f64) -> RadiusBand {
         RadiusBand {

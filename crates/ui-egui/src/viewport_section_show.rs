@@ -69,6 +69,28 @@ pub(crate) fn own_plane(app: &SolveApp, wall: SectionPlane) -> SectionPlane {
     }
 }
 
+/// `point` of a cut face on `wall`, on the plane it stands for ([`own_plane`]).
+pub(crate) fn on_own_plane(app: &SolveApp, wall: SectionPlane, point: Vec3) -> Vec3 {
+    let own = own_plane(app, wall);
+    match cad_values::Plane::from_normal(own.origin, own.normal) {
+        Some(plane) if own.origin != wall.origin => plane.to_world(plane.to_local(point)),
+        _ => point,
+    }
+}
+
+/// The move from the section's plane `id` to the other wall of the sliver its cut face is drawn as,
+/// while that shows alone.
+pub(crate) fn behind(app: &SolveApp, id: u64) -> Option<solidcraft_engine::doc::Mat> {
+    let sliver = faces_only(app) && !app.session.section_slices.contains_key(&id);
+    match app.session.section_cuts()[..] {
+        [wall, back] if sliver && wall.id == id && back.id == id => {
+            let at = |c: SectionPlane| [c.origin.x, c.origin.y, c.origin.z];
+            solidcraft_kernel::affine::translation_between(at(wall), at(back)).ok()
+        }
+        _ => None,
+    }
+}
+
 /// A closed body's triangles, for its cut face alone.
 pub(super) fn cut_face(sc: &mut GpuScene, mesh: &solidcraft_engine::geom::Mesh, color: crate::gpu::PaletteIndex) {
     super::mesh_faces(mesh, |_| true, |_, p, n| sc.cut_tri(p, n, color));

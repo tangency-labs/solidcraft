@@ -24,6 +24,7 @@ pub mod crash;
 pub mod crash_share;
 #[cfg(not(target_arch = "wasm32"))]
 mod crash_symbols;
+pub mod cut_face;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;
 pub mod drawing_hardware_callout;
@@ -66,6 +67,7 @@ pub mod ribbon;
 pub mod sample;
 pub mod schema;
 pub mod script_api;
+mod section_attachment;
 mod section_show;
 pub mod selection_context;
 #[cfg(not(target_arch = "wasm32"))]
@@ -495,6 +497,13 @@ pub enum Sel {
         index: usize,
         point: Vec3,
     },
+    /// The cut face of a body that a Section Analysis shows at `point`, in the section's plane of
+    /// that id (#6620): no face of the body, and gone with its cut ([`cut_face`]).
+    CutFace {
+        body: String,
+        plane: u64,
+        point: Vec3,
+    },
 }
 
 impl Sel {
@@ -522,6 +531,7 @@ impl Sel {
         match self {
             Sel::Body { name } => Some(name),
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } if !body.is_empty() => Some(body),
+            Sel::CutFace { body, .. } => Some(body),
             _ => None,
         }
     }
@@ -1245,6 +1255,7 @@ pub struct SectionState {
     pub slices: std::collections::BTreeMap<u64, f64>,
     /// What it draws of the model ([`Session::section_show`]).
     pub show_as: SectionShow,
+    pub sources: std::collections::BTreeMap<u64, (u64, u64)>,
 }
 
 /// A joint drag's frame, drawn before the drag applies it (#6325): the transforms (in their
@@ -2119,6 +2130,8 @@ pub struct Session {
     /// Pairs `inspect.clearance` measured, by the bodies' geometry where they stood (shared with
     /// scratch copies): a body that did not change or move is not measured again.
     clearance_cache: std::sync::Arc<std::sync::Mutex<cmd::clearance::PairCache>>,
+    /// The section's exact cut faces found last (shared with scratch copies): [`cut_face`].
+    cut_faces: cut_face::Cache,
     /// Pairs `inspect.interference` answered, by the bodies' geometry where they stood (shared
     /// with scratch copies): a pair whose bodies did not change or move is not checked again.
     interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
@@ -2168,6 +2181,8 @@ pub struct Session {
     /// What the section draws of the model (`inspect.section`'s `show_as`; the model cut open by
     /// default); see [`section_show`].
     pub section_show: SectionShow,
+    /// Attached display slot → (saved section identity, original slot), including hidden planes.
+    pub section_sources: std::collections::BTreeMap<u64, (u64, u64)>,
     /// Component identification colours are enabled when present; view state only.
     pub colored_components: Option<()>,
     /// Every face is coloured by the surface label the kernel stores it on (`inspect.surface_types`);
@@ -2496,11 +2511,13 @@ impl Session {
             folder: self.section_folder.clone(),
             slices: self.section_slices.clone(),
             show_as: self.section_show,
+            sources: self.section_sources.clone(),
         }
     }
 
     pub fn set_section_state(&mut self, state: SectionState) {
         let was_on = !self.section.is_empty();
+        self.section_sources = state.sources;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) =
             (state.planes, state.hidden, state.hatch, state.folder, state.slices);
         self.section_show = state.show_as;
@@ -2754,6 +2771,8 @@ impl CombPick {
 pub struct InspectState {
     // Retaining the snapshot makes document mutation change its copy-on-write identity.
     source: Arc<Document>,
+    // The moves on show when the attached cuts were placed: they change without the document.
+    moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub colored_components: Option<()>,
     pub surface_types: bool,
     pub section: SectionState,
@@ -2769,6 +2788,7 @@ impl Session {
     pub fn inspect(&self) -> InspectState {
         InspectState {
             source: self.doc.clone(),
+            moves: self.pending_moves.clone(),
             colored_components: self.colored_components,
             surface_types: self.surface_types,
             section: self.section_state(),
@@ -2787,9 +2807,13 @@ impl Session {
         self.surface_types = state.surface_types;
         // Passive view swaps restore the complete cut without publishing a display edit or
         // changing the shared window's status ordering on every tile paint.
-        let SectionState { planes, hidden, hatch, folder, slices, show_as } = state.section;
+        let SectionState { planes, hidden, hatch, folder, slices, show_as, sources } = state.section;
+        self.section_sources = sources;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) = (planes, hidden, hatch, folder, slices);
         self.section_show = show_as;
+        if !current || state.moves != self.pending_moves {
+            self.sync_section_sources();
+        }
         self.analysis = state.analysis;
         // Requested analysis survives an edit; sampled world geometry does not.
         self.continuity = if current { state.continuity } else { Vec::new() };
@@ -3256,6 +3280,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
+            cut_faces: Default::default(),
             interference_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
@@ -3273,6 +3298,7 @@ impl Session {
             section_hidden: Vec::new(),
             section_folder: None,
             section_slices: Default::default(),
+            section_sources: Default::default(),
             section_hatch: true,
             section_show: Default::default(),
             colored_components: None,
@@ -3318,6 +3344,7 @@ impl Session {
             count_usage: false,
         };
         session.sync_capture_position_state();
+        session.refresh_section_attachments();
         session.saved = session.doc.clone();
         session.assume_rows_checked();
         session
@@ -4899,6 +4926,7 @@ impl Session {
             }
         }
         cmd::motion::associative::refresh(self);
+        self.refresh_section_attachments();
         if let Some(id) = self.active_sketch
             && self.doc.feature(id).is_none()
         {
@@ -5771,7 +5799,19 @@ impl Session {
                 || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
+                || self.sections_only_change(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
+    }
+
+    /// Editing the inspection must never ask the joint solver to move the inspected parts.
+    fn sections_only_change(&self, previous: &Document) -> bool {
+        if self.doc.saved_sections == previous.saved_sections {
+            return false;
+        }
+        let mut normalized = previous.clone();
+        normalized.saved_sections.clone_from(&self.doc.saved_sections);
+        normalized.next_id = self.doc.next_id;
+        normalized == *self.doc
     }
 
     fn cable_routes_only_change(&self, previous: &Document) -> bool {
@@ -6811,6 +6851,10 @@ impl Session {
         // A command that closed the drawing, or opened another, ends its sheet scenes.
         drawing_scene::forget_closed(self);
         self.prune_drawing_selection();
+        // A refused command puts the section back, and leaves what is picked of it.
+        if r.is_ok() {
+            self.drop_moved_cut_faces(&section_before);
+        }
         let crash_outcome = if outermost && crash::enabled() {
             let failed = r.as_ref().err().map(ToString::to_string);
             // Commands that only read leave no trace (the journal keeps what a replay needs).
@@ -6836,6 +6880,11 @@ impl Session {
         let sectioned = self.section_state() != section_before;
         if sectioned {
             before.section = Some(section_before);
+        }
+        // Only what is shown moved (an exploded view, a move not captured yet): the attached cuts
+        // on show follow their supports. That changes neither the design nor its undo steps.
+        if r.is_ok() && !changed && self.pending_moves != before.pending_moves {
+            self.sync_section_sources();
         }
         let result = match r {
             Ok((v, live_edit)) => {
@@ -7549,6 +7598,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: self.clearance_cache.clone(),
+            cut_faces: self.cut_faces.clone(),
             interference_cache: self.interference_cache.clone(),
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
@@ -7566,6 +7616,7 @@ impl Session {
             section_hidden: Vec::new(),
             section_folder: None,
             section_slices: Default::default(),
+            section_sources: Default::default(),
             section_hatch: true,
             section_show: Default::default(),
             colored_components: None,
@@ -7847,6 +7898,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
+            cut_faces: Default::default(),
             interference_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
@@ -7864,6 +7916,7 @@ impl Session {
             section_hidden: Vec::new(),
             section_folder: None,
             section_slices: Default::default(),
+            section_sources: Default::default(),
             section_hatch: true,
             section_show: Default::default(),
             colored_components: None,
@@ -8811,6 +8864,7 @@ impl Session {
         self.row_failures = computed.row_failures;
         self.row_checks = computed.row_checks;
         self.kept_sketches = computed.kept_sketches;
+        self.sync_section_sources();
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
         self.noted_patterns = computed.noted_patterns;
@@ -8878,8 +8932,9 @@ impl Session {
     }
 
     /// [`Session::loft_handles_at`] of the existing loft `edited` as `params` would redefine it: a
-    /// loft an older version made keeps how its sections are spaced, and unchanged connectors stay as
-    /// they were saved.
+    /// loft an older version made keeps how its sections are spaced, unchanged connectors stay as
+    /// they were saved, and a surface loft keeps whether it builds construction curves when `params`
+    /// leave that choice out.
     pub fn loft_handles_editing(
         &self,
         edited: Option<&str>,
@@ -9629,6 +9684,8 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        rounds_named_before: _,
+        renamed_faces: _,
         pieces_never_asked: _,
         joins_saved_as_one: _,
         weld_touches: _,

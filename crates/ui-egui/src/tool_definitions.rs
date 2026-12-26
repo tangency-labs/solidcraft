@@ -132,11 +132,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
+        Kind::Midplane { other_bisector } => vec![Field::toggle("other_bisector", "ui.midplane_other_bisector", other_bisector)],
         Kind::OffsetPlane { .. }
         | Kind::TangentPlane { .. }
         | Kind::ReplaceFace
         | Kind::Remove
-        | Kind::Midplane
         | Kind::ChatContext
         | Kind::PluginPick { .. }
         | Kind::Construct { t: None, .. } => Vec::new(),

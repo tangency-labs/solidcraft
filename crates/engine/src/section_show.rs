@@ -22,6 +22,12 @@ fn walls(planes: &[SectionPlane], slices: &BTreeMap<u64, f64>, show: SectionShow
     walls
 }
 
+/// The walls cut faces lie in ([`crate::cut_face`]): the section's own, without the one behind a
+/// cut face shown alone, which is no cut of its own. None while only outlines are drawn.
+fn face_walls(planes: &[SectionPlane], slices: &BTreeMap<u64, f64>, show: SectionShow) -> Vec<SectionPlane> {
+    if show == SectionShow::Outline { Vec::new() } else { section_cuts(planes, slices) }
+}
+
 /// The plane that keeps a sliver ([`SLICE_MIN_MM`]) behind `wall`.
 fn behind(wall: SectionPlane) -> SectionPlane {
     let origin = solidcraft_kernel::form_maths::translate(wall.origin, wall.normal, -SLICE_MIN_MM);
@@ -38,6 +44,11 @@ impl SectionState {
     pub fn cuts(&self) -> Vec<SectionPlane> {
         if self.show_as == SectionShow::Outline { Vec::new() } else { self.drawn() }
     }
+
+    /// The walls its cut faces lie in.
+    pub(crate) fn face_walls(&self) -> Vec<SectionPlane> {
+        face_walls(&self.planes, &self.slices, self.show_as)
+    }
 }
 
 impl Session {
@@ -49,6 +60,11 @@ impl Session {
     /// The half-spaces the section hides now: none while it draws outlines on the whole model.
     pub fn section_cuts(&self) -> Vec<SectionPlane> {
         if self.section_show == SectionShow::Outline { Vec::new() } else { self.section_drawn() }
+    }
+
+    /// The walls the cut faces on show lie in, the same whether the model shows with them or not.
+    pub fn section_face_walls(&self) -> Vec<SectionPlane> {
+        face_walls(&self.section, &self.section_slices, self.section_show)
     }
 
     /// While the section shows its cut faces alone, the half-spaces that leave each of them as a
