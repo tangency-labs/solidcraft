@@ -297,7 +297,9 @@ commands:
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
                   mesh-decisions, app-geometry, maths-copies, raw-files, ui-text-ids, clippy -D warnings, then the tests with the wasm
-                  check alongside, then web-offline-test when Chrome is installed; and, when the
+                  check alongside, then web-offline-test when Chrome is installed. With libtest,
+                  CI defaults to one concurrent command per four available CPUs, rounded up
+                  (SOLIDCRAFT_TEST_JOBS overrides this). When the
                   branch (against the merge-base with REF, default origin/main) changes their
                   paths, i18n --check, kernel-cases --coverage, plugin-examples, the
                   design-format pending check and the kernel result pending check
@@ -361,7 +363,7 @@ fn main() -> ExitCode {
         Some("lists") => lists::run(&root(), rest.contains(&"--fix")),
         Some("test") => {
             let (cargo_args, test_args) = rest.iter().position(|a| *a == "--").map_or((&rest[..], &[][..]), |i| (&rest[..i], &rest[i + 1..]));
-            test::run(cargo_args, test_args, vec![test::doc_tests(cargo_args, test_args)])
+            test::run(cargo_args, test_args, vec![test::doc_tests(cargo_args, test_args)], false)
         }
         Some("ci") => ci::run(&root(), &rest),
         Some("fast") => fast::run(&root(), &rest),

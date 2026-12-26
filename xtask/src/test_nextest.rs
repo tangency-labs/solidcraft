@@ -21,20 +21,19 @@ pub fn run_selected(side: Vec<(String, Command)>) -> Result<(), String> {
     match std::env::var("SOLIDCRAFT_TEST_RUNNER") {
         Err(std::env::VarError::NotPresent) if std::env::var_os("SOLIDCRAFT_TEST_JOBS").is_some() => {
             eprintln!("ci: SOLIDCRAFT_TEST_JOBS is set: running each test binary with libtest within that bound, heavy tests included");
-            crate::test::run(&[], &[], side)
         }
-        Err(std::env::VarError::NotPresent) if installed() => run(side),
+        Err(std::env::VarError::NotPresent) if installed() => return run(side),
         Err(std::env::VarError::NotPresent) => {
             eprintln!(
                 "ci: cargo-nextest is not installed: running each test binary with libtest, heavy tests included \
                  (https://nexte.st/docs/installation/pre-built-binaries/)"
             );
-            crate::test::run(&[], &[], side)
         }
-        Ok(value) if value == "libtest" => crate::test::run(&[], &[], side),
-        Ok(value) if value == "nextest" => run(side),
-        _ => Err("SOLIDCRAFT_TEST_RUNNER must be libtest or nextest".into()),
+        Ok(value) if value == "libtest" => {}
+        Ok(value) if value == "nextest" => return run(side),
+        _ => return Err("SOLIDCRAFT_TEST_RUNNER must be libtest or nextest".into()),
     }
+    crate::test::run(&[], &[], side, true)
 }
 
 /// Whether `cargo nextest` runs here.
