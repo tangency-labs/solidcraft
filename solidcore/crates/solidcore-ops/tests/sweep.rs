@@ -6428,7 +6428,7 @@ fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {
             joins: vec![false; 4],
         })
         .collect();
-    let runs = loft_runs(&sections, true, true).unwrap();
+    let runs = loft_runs(&sections, true, true, true).unwrap();
     let curves: Vec<Vec<Curve>> = runs
         .iter()
         .map(|s| {

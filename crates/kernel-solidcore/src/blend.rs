@@ -262,7 +262,7 @@ pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], re
 /// refused. Faces of `input` that crossed already and that the fillet carried over unchanged
 /// (a sliver an earlier boolean left far from the rounds, #1488) are not the fillet's doing.
 /// A result whose enclosed volume is not positive is refused as too large ([`inside_out`]).
-fn closed(input: &Body, b: Body) -> Result<Body> {
+pub(crate) fn closed(input: &Body, b: Body) -> Result<Body> {
     if inside_out(input, &b) {
         return Err(too_large("the rounds are too large for the body: they would turn it inside out"));
     }

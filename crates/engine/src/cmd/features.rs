@@ -1054,15 +1054,16 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                 }
             }
             let count = normalized.len();
-            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new() };
+            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new(), holes: Vec::new() };
             let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
             // The side of each curve the named profiles lie on, so the pick still names them
             // when a change makes a twin bounded by the same curves (#23291). Offset roles are
             // renamed by their offset, so loops with them keep their curves alone.
             if found.len() == count
-                && let ProfileSel::Curves { loops, sides } = &mut selection
+                && let ProfileSel::Curves { loops, sides, holes } = &mut selection
             {
                 *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
+                *holes = solidcraft_doc::picked_holes(ss, &found);
             }
             *sel = selection;
             return Ok(());
@@ -1116,7 +1117,7 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                         .ok_or_else(|| EngineError::Other(format!("offset association `{id}` changed during profile capture")))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ProfileSel::Curves { loops, sides: Vec::new() }
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() }
         }
         captured => captured,
     };
@@ -1346,7 +1347,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             for x in a {
                 loops.push(curve_entry_ids(cmd, x)?);
             }
-            Ok(ProfileSel::Curves { loops, sides: Vec::new() })
+            Ok(ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() })
         }
         _ => Err(bad(cmd, "`profiles` must be \"all\" or a list")),
     }
@@ -2634,10 +2635,13 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
                     let mut once = std::collections::BTreeSet::new();
                     ids.retain(|id| once.insert(id.clone()));
                 }
-                let found = solidcraft_doc::profile_selection_indices(ss, &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new() })
-                    .map_err(|e| bad(cmd, e.to_string()))?;
+                let found = solidcraft_doc::profile_selection_indices(
+                    ss,
+                    &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new(), holes: Vec::new() },
+                )
+                .map_err(|e| bad(cmd, e.to_string()))?;
                 match found.as_slice() {
-                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new() }),
+                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new(), holes: solidcraft_doc::picked_holes(ss, &[*one]) }),
                     _ => return Err(bad(cmd, format!("the curves {} do not bound one profile of {}", ids.join(", "), ss.name))),
                 }
             }

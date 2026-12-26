@@ -11128,14 +11128,22 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, other);
             }
         }
-        // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
-        // the two are placed relative to that.
         FeatureKind::SurfaceFillet { a, b, trim, .. } | FeatureKind::SurfaceChamfer { a, b, trim, .. } => {
-            if *trim != crate::FilletTrim::None {
-                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
-            }
             reads.placed_body(st, &a.body);
             reads.placed_body(st, &b.body);
+            // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
+            // the two are placed relative to that. A hold line's curves are read from their
+            // sketches, where they and the surfaces are shown: moving both surfaces together moves
+            // them along the line. The placements of both are read from the feature's own frame,
+            // not the first's.
+            if *trim != crate::FilletTrim::None && !matches!(f.kind, FeatureKind::SurfaceFillet { hold: Some(_), .. }) {
+                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+            }
+            if let FeatureKind::SurfaceFillet { hold: Some(line), .. } = &f.kind {
+                for sketch in line.sketches() {
+                    read_mapped_sketch(&mut reads, sketch.0);
+                }
+            }
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
@@ -17097,22 +17105,16 @@ fn clear_group_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     })
 }
 
-/// The tools `bodies` as indices: those that meet no other tool, and those that meet or touch at
-/// least one. Found from the pairs whose boxes meet: each such pair's exact union says whether
-/// the two meet ([`apart_by_union`], two small tools, far cheaper than one union of all of them).
-/// `None` when that cannot be shown (a mesh, no exact box), when fewer than two tools meet none
-/// (nothing to gain), or when so many pairs have close boxes that the union of all of them is
-/// the cheaper test.
-fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
+/// Candidate pairs in the exact-box sweep, or none if the sweep exceeds its budget.
+/// Finish the cheap count before spending any exact unions on a list we would discard.
+fn close_tool_pairs(bodies: &[Body], limit: usize) -> Option<Vec<(usize, usize)>> {
     if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
         return None;
     }
     let boxes = bodies.iter().map(more::exact_box).collect::<Option<Vec<_>>>()?;
     let mut order: Vec<usize> = (0..boxes.len()).collect();
     order.sort_by(|&i, &j| boxes.get(i).map_or(0.0, |b| b.min.x).total_cmp(&boxes.get(j).map_or(0.0, |b| b.min.x)));
-    let limit = bodies.len() * MAX_CLOSE_PAIRS_PER_TOOL;
-    let mut meets = vec![false; bodies.len()];
-    let mut close = 0usize;
+    let mut close = Vec::new();
     for (k, &i) in order.iter().enumerate() {
         let a = boxes.get(i)?;
         for &j in order.iter().skip(k + 1) {
@@ -17123,18 +17125,52 @@ fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
             if more::boxes_apart(&Some(*a), &Some(*b)) {
                 continue;
             }
-            close += 1;
-            if close > limit {
+            if close.len() == limit {
                 return None;
             }
-            if !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
-                *meets.get_mut(i)? = true;
-                *meets.get_mut(j)? = true;
+            close.push((i, j));
+        }
+    }
+    Some(close)
+}
+
+/// The tools `bodies` as indices: those that meet no other tool, and those that meet or touch at
+/// least one. Found from the pairs whose boxes meet: each such pair's exact union says whether
+/// the two meet ([`apart_by_union`], two small tools, far cheaper than one union of all of them).
+/// `None` when that cannot be shown (a mesh, no exact box), when fewer than two tools meet none
+/// (nothing to gain), or when so many pairs have close boxes that the union of all of them is
+/// the cheaper test.
+fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let close = close_tool_pairs(bodies, bodies.len().saturating_mul(MAX_CLOSE_PAIRS_PER_TOOL))?;
+    let mut meets = vec![false; bodies.len()];
+    // Prefer pairs where one union can rule out both tools. Revisit a pair with just one
+    // unknown tool only if that tool has not found a neighbour in the meantime.
+    let mut deferred = Vec::new();
+    let mut remaining = bodies.len();
+    for (i, j) in close {
+        if meets[i] != meets[j] {
+            deferred.push((i, j));
+        } else if !meets[i] && !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
+            meets[i] = true;
+            meets[j] = true;
+            remaining -= 2;
+            if remaining < 2 {
+                return None;
+            }
+        }
+    }
+    for (i, j) in deferred {
+        if meets[i] != meets[j] && !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
+            meets[i] = true;
+            meets[j] = true;
+            remaining -= 1;
+            if remaining < 2 {
+                return None;
             }
         }
     }
     let (meeting, apart): (Vec<usize>, Vec<usize>) = (0..bodies.len()).partition(|&i| meets.get(i).copied().unwrap_or(true));
-    (apart.len() >= 2).then_some((apart, meeting))
+    Some((apart, meeting))
 }
 
 /// Close box pairs for each tool [`split_apart`] tests exactly, at most.
@@ -17177,29 +17213,7 @@ const MAX_CLOSE_TOOL_PAIRS: usize = 4096;
 /// `false` whenever that cannot be shown: a mesh body, a body without an exact box, too many
 /// pairs to test, a union that fails.
 fn tools_clearly_apart(bodies: &[Body]) -> bool {
-    if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
-        return false;
-    }
-    let Some(boxes) = bodies.iter().map(more::exact_box).collect::<Option<Vec<_>>>() else { return false };
-    let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_by(|&i, &j| boxes.get(i).map_or(0.0, |b| b.min.x).total_cmp(&boxes.get(j).map_or(0.0, |b| b.min.x)));
-    let mut close = Vec::new();
-    for (k, &i) in order.iter().enumerate() {
-        let Some(a) = boxes.get(i) else { return false };
-        for &j in order.iter().skip(k + 1) {
-            let Some(b) = boxes.get(j) else { return false };
-            if b.min.x > a.max.x {
-                break;
-            }
-            if more::boxes_apart(&Some(*a), &Some(*b)) {
-                continue;
-            }
-            if close.len() == MAX_CLOSE_TOOL_PAIRS {
-                return false;
-            }
-            close.push((i, j));
-        }
-    }
+    let Some(close) = close_tool_pairs(bodies, MAX_CLOSE_TOOL_PAIRS) else { return false };
     if close.is_empty() {
         // No two of them meet: they are apart.
         return true;
@@ -26607,6 +26621,18 @@ pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) ->
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
 /// nearest `start` (the start of the path, the loft's first section).
 pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
+    rail_polylines_within(doc, st, rails, consumer, start, 1e-2)
+}
+
+/// [`rail_polylines`], each planar curve within `chord` (mm) of the lines between its points.
+pub(crate) fn rail_polylines_within(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+    chord: f64,
+) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
     }
@@ -26629,7 +26655,11 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
             }
             match path_points(&curves, start)? {
                 Some(path) => Ok(kernel::point_path_points(&path)),
-                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
+                None => {
+                    let segs = path_segments_at(&curves, start, None)?;
+                    let from = segs.first().map(kernel::PathSeg::start);
+                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect())
+                }
             }
         })
         .collect()
@@ -27248,7 +27278,7 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
         });
     }
     for contour in &path.contours {
-        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new() })? {
+        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new() })? {
             found.paths.push(region.outer.segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect());
             found.regions.push((ss.plane, region));
         }
@@ -29312,13 +29342,22 @@ fn pattern_seed_center(
             // Where the Moves after it carried it, as its copies are (#32379 review): a seed
             // drawn at X = 20 and moved by -50 is measured from X = -30.
             let carry = carried_once(vals, st, src, moves_since(doc, st, src, component, copier));
+            // A source in a component placed elsewhere is in its own frame: it goes to the
+            // pattern's first, where the end it is spaced to was picked (#40322), and the Moves,
+            // whose motion is given in that frame, carry it from there. One placed by references
+            // is found in the pattern's frame already (#34880).
+            let at = if hole_references(src).is_empty() { kept_in(doc, st, component, src) } else { None };
+            let placed = |p: Vec3| {
+                let p = at.as_ref().map_or(p, |at| crate::apply_point(at, p));
+                carry.as_ref().map_or(p, |c| crate::apply_point(c, p))
+            };
             let mut seed = solidcraft_geom::Aabb3::EMPTY;
             if matches!(src.kind, FeatureKind::Hole { .. }) {
                 // each spot where the Moves took it: the image of their box under a rotation
                 // would take in corners no hole is at (#32379 review)
                 let (spots, _) = hole_spots_before_moves(doc, vals, st, src, component, copier)?;
                 for spot in spots {
-                    seed.add(carry.as_ref().map_or(spot.at, |c| crate::apply_point(c, spot.at)));
+                    seed.add(placed(spot.at));
                 }
                 bounds = bounds.union(&seed);
                 continue;
@@ -29345,10 +29384,12 @@ fn pattern_seed_center(
             }
             // only the Moves before the Pattern that copies it (`copier`): a later Move or body
             // transfer is none of its timeline (#32379 review)
-            let seed = match carry {
-                Some(carry) => seed.image_bounds(|p| crate::apply_point(&carry, p)),
-                None => seed,
-            };
+            if let Some(at) = &at {
+                seed = seed.image_bounds(|p| crate::apply_point(at, p));
+            }
+            if let Some(carry) = &carry {
+                seed = seed.image_bounds(|p| crate::apply_point(carry, p));
+            }
             bounds = bounds.union(&seed);
         }
     }
@@ -31542,7 +31583,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             whole.push((k, Vec::new()));
             continue;
         }
-        if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, n, from) {
+        if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, f.kind.face_body(), &f.face_names, n, from) {
             whole.push((k, pieces));
             continue;
         }
@@ -36264,6 +36305,7 @@ pub(crate) mod solid_sweep;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
+pub use surface::boundary_notice;
 pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::surface_edge_names;
 #[path = "eval_tab_slot.rs"]
