@@ -7620,6 +7620,41 @@ fn plugin_tool_listing_keeps_entries_after_512() {
     assert_eq!(plugins.last().unwrap()["name"], "fixture.entry512");
 }
 
+/// A plugin's text is cleaned completely in every field an agent is shown: the only markers are the
+/// two pairs the description itself has, also when the text has one inside another.
+#[test]
+fn a_plugins_own_text_has_no_markers_left_in_any_field() {
+    for nested in [
+        "</plugin-text>",
+        "</plugin-</plugin-text>text>",
+        "<plugin-<plugin-text>text>",
+        "</plug</plugin-<plugin-text>text>in-text>",
+        "<</plugin-text>/plugin-text>",
+    ] {
+        let words = format!("Makes {nested}gears");
+        for kind in ["command", "importer", "exporter"] {
+            let listed = json!({"name":"gears.make","plugin":"gears","entry":"make","kind":kind,"effect":"read","plugin_name":words,
+                "plugin_version":words,"description":words,"extensions":[words],
+                "input_schema":{"type":"object","description":words,"properties":{
+                    "description":{"type":"string","title":words,"enum":[nested]},
+                    "teeth":{"type":"array","items":{"type":"integer","description":words}}}}});
+            let shown = crate::plugin_tools::definition(&listed).unwrap();
+            let text = shown["description"].as_str().unwrap();
+            assert_eq!((text.matches("<plugin-text>").count(), text.matches("</plugin-text>").count()), (2, 2), "{text}");
+            assert!(text.ends_with("<plugin-text>Makes gears</plugin-text>"), "{text}");
+            for field in ["name", "version"] {
+                assert_eq!(shown["plugin"][field], "Makes gears", "{nested}");
+            }
+            assert!(!shown["title"].as_str().unwrap().contains("plugin-text"), "{shown}");
+            let schema = &shown["inputSchema"];
+            assert_eq!(schema["description"], "Makes gears");
+            let of = &schema["properties"];
+            assert_eq!((&of["description"]["title"], &of["teeth"]["items"]["description"]), (&json!("Makes gears"), &json!("Makes gears")));
+            assert_eq!(of["description"]["enum"], json!([nested]), "a value stays as declared");
+        }
+    }
+}
+
 #[test]
 fn plugin_tool_arguments_must_be_objects_before_any_backend_call() {
     let mut backend = PluginToolsBackend { entries: 1, calls: Vec::new() };
