@@ -440,7 +440,7 @@ pub(super) mod tests {
 
     use cad_values::Vec3;
 
-    use super::super::seen::{Seen, Unusable};
+    use super::super::seen::{Seen, Unusable, holds};
     use super::super::{Halt, Patch, Poll, Shape, Tolerances, View};
     use super::{Covered, Line, Measure, Piece, Strip, covered};
     use crate::det;
@@ -716,8 +716,8 @@ pub(super) mod tests {
             // The half that faces up: π × 10 × 30.
             near(under(&patch, &[], &view, 1.0).total, 942.478, 0.01);
             let up = Seen::new(&patch, &view, 1.0).unwrap().unwrap();
-            assert!(up.holds([0.01, 15.0]) && up.holds([9.0, 1.0]));
-            assert!(!up.holds([10.5, 15.0]) && !up.holds([0.0, 31.0]));
+            assert!(holds(&up.edges, [0.01, 15.0]) && holds(&up.edges, [9.0, 1.0]));
+            assert!(!holds(&up.edges, [10.5, 15.0]) && !holds(&up.edges, [0.0, 31.0]));
         }
     }
 

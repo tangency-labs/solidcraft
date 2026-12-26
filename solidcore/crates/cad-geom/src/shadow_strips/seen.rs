@@ -162,15 +162,16 @@ impl Seen {
             }
         }
     }
+}
 
-    /// Whether a point of the picture lies inside the outline, by the even-odd count.
-    pub(super) fn holds(&self, at: [f64; 2]) -> bool {
-        let above = self.edges.iter().filter(|&&[a, b]| {
-            (a[0] > at[0]) != (b[0] > at[0])
-                && a[1] + (b[1] - a[1]) * (at[0] - a[0]) / (b[0] - a[0]) > at[1]
-        });
-        above.count() % 2 == 1
-    }
+/// Whether a point of the picture lies inside the outline with these edges, by the even-odd
+/// count of those beyond it in y.
+pub(super) fn holds(edges: &[Edge], at: [f64; 2]) -> bool {
+    let above = edges.iter().filter(|&&[a, b]| {
+        (a[0] > at[0]) != (b[0] > at[0])
+            && a[1] + (b[1] - a[1]) * (at[0] - a[0]) / (b[0] - a[0]) > at[1]
+    });
+    above.count() % 2 == 1
 }
 
 /// The outline of the part of a cylindrical face whose normal out of the material has a share

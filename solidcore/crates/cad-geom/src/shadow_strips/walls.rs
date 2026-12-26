@@ -10,7 +10,7 @@ use std::f64::consts::{PI, TAU};
 
 use cad_values::Vec3;
 
-use super::seen::{Edge, Seen};
+use super::seen::{Edge, Seen, holds};
 use super::strips::{Covered, SAME_LIMIT};
 use super::{Halt, Patch, Poll, Shape, Tolerances, View, around};
 use crate::det;
@@ -58,12 +58,30 @@ pub(super) fn stuck(
     tol: &Tolerances,
     poll: &mut Poll<'_>,
 ) -> Result<Covered, Halt> {
+    stuck_by(wall, view, [above, below], tol, poll, Band::may_need)
+}
+
+/// [`stuck`], of each blocker looking only at the edges that `keep` keeps.
+fn stuck_by(
+    wall: &Patch,
+    view: &View,
+    [above, below]: [&[&Seen]; 2],
+    tol: &Tolerances,
+    poll: &mut Poll<'_>,
+    keep: fn(&Band, &Edge) -> bool,
+) -> Result<Covered, Halt> {
     let mut out = Covered::default();
     let Some(wall) = Wall::of(wall, view, tol) else {
         out.open = true;
         return Ok(out);
     };
-    let near = wall.near(view.up, above, below, tol.height);
+    let mut near = wall.near(view.up, above, below, tol.height);
+    for blocker in &mut near {
+        let edges = &blocker.seen.edges;
+        poll.tick(count(edges.len()))?;
+        let band = wall.band(blocker.off);
+        blocker.edges = edges.iter().copied().filter(|e| keep(&band, e)).collect();
+    }
     let limits = wall.limits(&near, poll)?;
 
     // What faces that were read hold, and what any blocker holds.
@@ -92,9 +110,9 @@ pub(super) fn stuck(
                 poll.tick(1)?;
                 continue;
             }
-            poll.tick(count(seen.edges.len()))?;
-            if seen.holds(at) {
-                over.push(*blocker);
+            poll.tick(count(blocker.edges.len()))?;
+            if holds(&blocker.edges, at) {
+                over.push(blocker);
             }
         }
 
@@ -462,6 +480,7 @@ impl Wall {
                     up: above,
                     off,
                     level,
+                    edges: Vec::new(),
                 })
             })
             .collect()
@@ -493,13 +512,25 @@ impl Wall {
         )
     }
 
+    /// Where the line or circle `off` the wall runs.
+    fn band(&self, off: f64) -> Band {
+        let (min, max) = self.reach(off);
+        let bend = match self.course {
+            Course::Straight { .. } => 0.0,
+            Course::Round {
+                radius, outward, ..
+            } => 1.0 / radius_off(radius, outward, off),
+        };
+        Band { min, max, bend }
+    }
+
     /// The positions that bound the stretches: the wall's own corners, and where the line off
     /// it crosses a blocker's outline.
     fn limits(&self, near: &[Near<'_>], poll: &mut Poll<'_>) -> Result<Vec<f64>, Halt> {
         let mut limits = vec![self.from, self.to];
         limits.extend(self.edges.iter().flatten().map(|p| p[0]));
         for blocker in near {
-            for &edge in &blocker.seen.edges {
+            for &edge in &blocker.edges {
                 poll.tick(1)?;
                 self.course.crossings(edge, blocker.off, &mut limits);
             }
@@ -511,8 +542,35 @@ impl Wall {
     }
 }
 
+/// Where a wall's line or circle runs in the picture.
+struct Band {
+    min: [f64; 2],
+    max: [f64; 2],
+    /// One over the circle's radius; 0 for a line.
+    bend: f64,
+}
+
+impl Band {
+    /// Whether an edge may cross the line, or lie beyond one of its points in y, where
+    /// [`holds`] counts it. An edge past either end in x does neither, nor does one short of
+    /// the line in y. One that is dropped must change no bit of the result, so an edge is
+    /// kept unless it is clear of the line by far more than rounding, which grows with the
+    /// coordinates, and with their square where an edge is met with a circle.
+    fn may_need(&self, [a, b]: &Edge) -> bool {
+        let size: f64 = [a, b, &self.min, &self.max]
+            .into_iter()
+            .flatten()
+            .map(|c| c.abs())
+            .sum();
+        let clear = 1e-6 * (1.0 + size) + 1e-14 * size * size * self.bend;
+        let dropped = a[0].max(b[0]) < self.min[0] - clear
+            || a[0].min(b[0]) > self.max[0] + clear
+            || a[1].max(b[1]) < self.min[1] - clear;
+        !dropped
+    }
+}
+
 /// A blocker that may matter to a wall.
-#[derive(Clone, Copy)]
 struct Near<'a> {
     seen: &'a Seen,
     /// It may block the way up; the other way if not.
@@ -521,6 +579,8 @@ struct Near<'a> {
     off: f64,
     /// Its height is the same everywhere.
     level: bool,
+    /// The edges of its outline that this wall has to look at.
+    edges: Vec<Edge>,
 }
 
 impl Near<'_> {
@@ -654,14 +714,15 @@ pub(super) mod tests {
 
     use cad_values::Vec3;
 
-    use super::super::seen::Seen;
+    use super::super::seen::{Edge, Seen};
     use super::super::strips::Covered;
     use super::super::strips::tests::{
         SAG, arc, arc_within, cylinder, flat, near, rect, tolerances, v,
     };
     use super::super::{Halt, Patch, Poll, Shape, Tolerances, View};
-    use super::{Course, is_wall, stuck};
+    use super::{Band, Course, is_wall, stuck, stuck_by};
     use crate::det;
+    use crate::random_shapes::Rng;
     use crate::vec_geom::Vec3Geom as _;
 
     /// A patch as a caller gives it, its outline no surer than [`SAG`].
@@ -1390,9 +1451,194 @@ pub(super) mod tests {
         let stopped = || false;
         let mut poll = Poll::new(&stopped, None);
         poll_stuck(&wall, &patches, &upright(), &tolerances(), &mut poll).unwrap();
-        // 4 edges of the lid for crossings. Two stretches, at y 0 to 1 and 1 to 10, each with
-        // the wall's 4 edges. The first: the lid's 4, then 2 own edges and 1 blocker read.
-        // The second: 1 for the lid passed over, then 2 own edges.
-        assert_eq!(poll.used(), 4 + (4 + 4 + 3) + (4 + 1 + 2));
+        // The lid's 4 edges are looked at. The far one, at x = 40, is wholly on the other side
+        // of the wall's line from where edges are counted: 3 are kept, and tried for crossings.
+        // Two stretches, at y 0 to 1 and 1 to 10, each with the wall's 4 edges. The first: the
+        // lid's 3, then 2 own edges and 1 blocker read. The second: 1 for the lid passed over,
+        // then 2 own edges.
+        assert_eq!(poll.used(), 4 + 3 + (4 + 3 + 3) + (4 + 1 + 2));
+    }
+
+    #[test]
+    fn an_edge_is_dropped_only_clear_of_the_line() {
+        for bend in [0.0, 0.5] {
+            let band = Band {
+                min: [2.0, 5.0],
+                max: [6.0, 9.0],
+                bend,
+            };
+            let kept = |a: [f64; 2], b: [f64; 2]| band.may_need(&[a, b]) && band.may_need(&[b, a]);
+            // Ending on an end of the range, or a rounding short of it.
+            for off in [0.0, 1e-12] {
+                assert!(kept([1.0, 7.0], [2.0 - off, 7.0]));
+                assert!(kept([6.0 + off, 7.0], [8.0, 7.0]));
+                assert!(kept([3.0, 1.0], [4.0, 5.0 - off]));
+            }
+            // Anywhere beyond the line in y, and right across it.
+            assert!(kept([3.0, 900.0], [4.0, 901.0]) && kept([-50.0, 0.0], [50.0, 10.0]));
+            assert!(!kept([1.0, 7.0], [1.9, 7.0]) && !kept([6.1, 7.0], [8.0, 7.0]));
+            assert!(!kept([3.0, 1.0], [4.0, 4.9]));
+            // What can't be told is kept.
+            assert!(kept([0.0, 0.0], [1.0, f64::NAN]) && kept([0.0, 0.0], [1.0, -f64::MAX]));
+        }
+    }
+
+    /// Measures the wall looking at the edges it needs and at every edge, and checks that not
+    /// a bit differs. Gives what is stuck, and the steps of both.
+    fn same_as_with_every_edge(
+        wall: &Patch,
+        patches: &[Patch],
+        view: &View,
+        tol: &Tolerances,
+    ) -> (Covered, [u64; 2]) {
+        let (above, below) = around(wall, patches, view);
+        let above: Vec<&Seen> = above.iter().collect();
+        let below: Vec<&Seen> = below.iter().collect();
+        let stopped = || false;
+        let ways: [fn(&Band, &Edge) -> bool; 2] = [Band::may_need, |_, _| true];
+        let [(got, few), (all, many)] = ways.map(|keep| {
+            let mut poll = Poll::new(&stopped, None);
+            let found = stuck_by(wall, view, [&above, &below], tol, &mut poll, keep).unwrap();
+            (found, poll.used())
+        });
+        let bits = |c: &Covered| {
+            let widest = c.widest.map(|(area, p)| [area, p.x, p.y, p.z]);
+            (
+                [c.total, c.blocked, c.unsure].map(f64::to_bits),
+                widest.map(|w| w.map(f64::to_bits)),
+                c.by.clone(),
+                [c.open, c.sloped],
+            )
+        };
+        assert_eq!(bits(&got), bits(&all), "{wall:?} under {patches:?}");
+        (got, [few, many])
+    }
+
+    /// The patch with every point `p` at `by + p`.
+    fn moved(patch: &Patch, by: Vec3) -> Patch {
+        let mut patch = patch.clone();
+        for p in patch.rings.iter_mut().flatten() {
+            *p += by;
+        }
+        if let Shape::Cylinder { origin, .. } = &mut patch.shape {
+            *origin += by;
+        }
+        patch
+    }
+
+    #[test]
+    fn a_wall_among_many_posts_needs_few_edges() {
+        // 8 x 8 posts of radius 2, 14 apart, in rows and columns: a plate with a hole for each,
+        // z 5, and a cap of radius 5 over each, z 15.
+        let places: Vec<Vec3> = (0..64)
+            .map(|i| v(f64::from(i % 8) * 14.0, f64::from(i / 8) * 14.0, 0.0))
+            .collect();
+        let mut plate = read(rect(5.0, -20.0, 120.0, -20.0, 120.0, true));
+        let mut patches = Vec::new();
+        for (i, &at) in places.iter().enumerate() {
+            let shift = |ring: Vec<Vec3>| ring.into_iter().map(|p| p + at).collect::<Vec<_>>();
+            plate.rings.push(shift(circle(2.0, 5.0, SAG)));
+            let mut cap = moved(&disc(i + 1, 5.0, 15.0, false, SAG), at);
+            cap.rings.push(shift(circle(2.0, 15.0, SAG)));
+            patches.push(cap);
+        }
+        patches.push(plate);
+        let post = round(
+            2.0,
+            1.0,
+            vec![circle(2.0, 5.0, SAG), circle(2.0, 15.0, SAG)],
+        );
+        let mut sum = [0; 2];
+        for view in [upright(), square_on()] {
+            for &at in &places {
+                let (got, steps) =
+                    same_as_with_every_edge(&moved(&post, at), &patches, &view, &tolerances());
+                // 2π x 2 x 10.
+                near(got.blocked, 125.664, 0.05);
+                sum = [sum[0] + steps[0], sum[1] + steps[1]];
+            }
+        }
+        assert!(sum[0] * 5 < sum[1], "{sum:?}");
+    }
+
+    /// Corners on a coarse grid, so that they often lie on a wall's line, its ends or its
+    /// circle, and with no line error exactly there.
+    #[test]
+    fn random_walls_measure_as_with_every_edge() {
+        let mut rng = Rng::new(39288);
+        let turned = View::along(v(0.0, 0.0, 1.0)).unwrap();
+        let (sin, cos) = det::sin_cos(0.6);
+        let turned = View {
+            up: turned.up,
+            x: turned.x * cos + turned.y * sin,
+            y: turned.y * cos - turned.x * sin,
+        };
+        let views = [upright(), square_on(), turned];
+        let (mut stuck, mut fewer, mut unsure) = (0, 0, 0);
+        for _ in 0..10_000 {
+            let far = rng.pick(&[0.0, 0.0, 0.3, 1e5]).unwrap();
+            let by = v(far, -2.0 * far, 0.5 * far);
+            let error = rng.pick(&[0.0, SAG, 0.25]).unwrap();
+            let wall = if rng.chance(0.5) {
+                let (y0, z0) = (rng.grid(0.0, 4.0, 1.0), rng.grid(0.0, 4.0, 1.0));
+                let (y1, z1) = (y0 + rng.grid(1.0, 5.0, 1.0), z0 + rng.grid(1.0, 5.0, 1.0));
+                if rng.chance(0.3) {
+                    wall(&[(y0, z0), (y1, z0), (y1, z1)])
+                } else {
+                    upright_wall(y0, y1, z0, z1)
+                }
+            } else {
+                let radius = rng.grid(1.0, 4.0, 1.0);
+                let outward = rng.pick(&[1.0, -1.0]).unwrap();
+                let rings = vec![circle(radius, 1.0, 0.05), circle(radius, 6.0, 0.05)];
+                moved(&round(radius, outward, rings), v(10.0, 3.0, 0.0))
+            };
+            let patches: Vec<Patch> = (0..=rng.below(5))
+                .map(|i| {
+                    let z = rng.grid(-2.0, 10.0, 1.0);
+                    let up = rng.chance(0.5);
+                    let (x, y) = (rng.grid(4.0, 14.0, 1.0), rng.grid(-4.0, 8.0, 1.0));
+                    let mut patch = match rng.below(3) {
+                        0 => {
+                            let (w, h) = (rng.grid(1.0, 8.0, 1.0), rng.grid(1.0, 8.0, 1.0));
+                            rect(z, x, x + w, y, y + h, up)
+                        }
+                        1 => {
+                            let mut disc = disc(0, rng.grid(2.0, 6.0, 1.0), z, up, 0.05);
+                            disc.rings.push(circle(1.0, z, 0.05));
+                            moved(&disc, v(x, y, 0.0))
+                        }
+                        // On a slope of 45° along x.
+                        _ => {
+                            let mut corner = || {
+                                let x = rng.grid(4.0, 16.0, 1.0);
+                                v(x, rng.grid(-4.0, 10.0, 1.0), z + x - 10.0)
+                            };
+                            let corners = [corner(), corner(), corner(), corner()];
+                            let side = if up { 1.0 } else { -1.0 };
+                            flat(v(-side, 0.0, side), &corners)
+                        }
+                    };
+                    patch.face = i + 1;
+                    patch.solid = usize::from(rng.chance(0.3));
+                    patch.error = error;
+                    if rng.chance(0.15) {
+                        patch = boxed(patch);
+                    }
+                    moved(&patch, by)
+                })
+                .collect();
+            let wall = moved(&Patch { error, ..wall }, by);
+            let view = rng.pick(&views).unwrap();
+            let (got, [few, many]) = same_as_with_every_edge(&wall, &patches, &view, &tolerances());
+            stuck += usize::from(got.blocked > 0.0);
+            unsure += usize::from(got.unsure > 0.0);
+            fewer += usize::from(few < many);
+        }
+        // The scenes are worth comparing.
+        assert!(
+            stuck > 1000 && unsure > 200 && fewer > 1000,
+            "{stuck} {unsure} {fewer}"
+        );
     }
 }
