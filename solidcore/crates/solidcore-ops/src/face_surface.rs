@@ -558,6 +558,40 @@ pub fn its_edges_lie_on_it(
     Ok(true)
 }
 
+/// Whether face `f` of `b` lies under its edges and vertices as a body's check measures them:
+/// every edge within its tolerance of the surface ([`its_edges_lie_on_it`], `SmBrep::Test` 4) and
+/// every vertex within half its tolerance (`SmBrep::Test` 1 and 3, "Vertex/Face gap across
+/// Edgeuse"): for a reader that chooses between two surfaces for a face, to take the one its edges
+/// and vertices were made on.
+///
+/// # Errors
+/// The kernel's: those of the face's edge and vertex uses and of the gaps' calculation, a
+/// cancellation.
+pub fn its_edges_and_vertices_lie_on_it(
+    k: &Kernel,
+    b: &mut solidcore::topology::Brep,
+    f: solidcore::topology::FaceId,
+) -> solidcore::Result<bool> {
+    use solidcore::topology::{edgeuse::p1 as edgeuse, face::p2 as face, vertexuse};
+    if !its_edges_lie_on_it(k, b, f)? {
+        return Ok(false);
+    }
+    let Some(faceuse) = face::upward_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    // the start of each edge use: every vertex use of the face's loops, where the check's tests 1
+    // and 3 meet them at the edge uses' starts and ends
+    for eu in edgeuse::faceuse_edgeuses(b, faceuse, false, None)? {
+        let Some(vu) = edgeuse::vertexuse(b, eu)? else {
+            continue;
+        };
+        if !vertexuse::lies_on_its_face(k, b, vu)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The cone `found` a reader recognised in a face's NURBS `form`, with its own numbers and
 /// generator heights, carrying `form` as its NURB where it evaluates as that form, so the face
 /// writes the same form again and the next read finds the same cone: the kernel's

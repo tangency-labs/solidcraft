@@ -2053,6 +2053,13 @@ impl Body {
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
         };
+        // An operation tried again on the cylinders found (#38997) reads the record again so,
+        // and does not keep that form: the body's own reading stays the written one.
+        if solidcore_ops::session::cylinders_as_found() {
+            return solidcraft_smlib::stop::unstoppable(|| self.smlib_import())
+                .map(std::sync::Arc::new)
+                .map_err(|e| refused(&refusal_of(&self.record, &e)));
+        }
         let kept = || match self.smlib.refusal() {
             Some(r) => Some(Err(refused(r))),
             None => self.smlib.get().map(Ok),
@@ -2091,7 +2098,7 @@ impl Body {
             return own.smlib_to_consume();
         }
         self.require_brep("an SMLib operation")?;
-        if self.smlib.refusal().is_some() || self.smlib.get().is_some() {
+        if self.smlib.refusal().is_some() || self.smlib.get().is_some() || solidcore_ops::session::cylinders_as_found() {
             return self.smlib();
         }
         match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {

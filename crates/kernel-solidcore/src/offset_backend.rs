@@ -386,12 +386,22 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
 }
 
 /// [`crate::shell`] through SMLib, with each place where a feature it left solid leaves the wall
-/// thicker than asked.
+/// thicker than asked. Where it fails on a body read on a written cylinder off the one its face's
+/// form gives, it is tried once more on the found ones (`smlib_boolean::cylinders_found`, #38997).
 pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
     b.require_brep("shell")?;
+    crate::smlib_boolean::cylinders_found(
+        &[b],
+        || shell_with_walls_as_read(b, open, thickness),
+        |r| r.as_ref().err().is_none_or(crate::smlib_boolean::stopped),
+    )
+}
+
+/// [`shell_with_walls`] with the body's cylinders read as this thread reads them.
+fn shell_with_walls_as_read(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
     let (sb, order) = smlib_operand_ordered(b)?;
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;

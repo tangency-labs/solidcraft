@@ -61,6 +61,9 @@
 //!   periods back to the guess's side (the seam wrap of `face::p1`, WR-491), so a face
 //!   that ends on its seam keeps its vertices, and the trims moved onto them
 //!   (`sm_FixUVTrimCurves`), in its domain.
+//! - **Not upstream: [`lies_on_its_face`].** Whether vertex use `vu`'s vertex lies within half
+//!   its tolerance of its face, as a body's check measures it (`SmBrep::Test` 1 and 3,
+//!   "Vertex/Face gap across Edgeuse"), for a reader choosing between two surfaces for a face.
 //! - **`IsKindOf(SmFilletVertex_TYPE)`** in `HasVertexFaceGap` is always false for a
 //!   vertex use (`SmFilletVertex` derives from `SmVertex`) and is dropped.
 //! - **Notify.** The vertex use part (clearing the cached gaps) is applied to the
@@ -728,6 +731,22 @@ pub fn vertex_face_gap(
 
     // all done
     Ok(Some(b.vertexuse(vu)?.vertex_face_gap))
+}
+
+/// Not upstream: whether vertex use `vu`'s vertex lies within half its tolerance of the use's
+/// face, the vertex/face gap of [`vertex_face_gap`] calculated afresh, as a body's check measures
+/// it (`SmBrep::Test` 1 and 3, "Vertex/Face gap across Edgeuse"). `true` for a use without a
+/// vertex/face gap or without a vertex.
+///
+/// # Errors
+///
+/// Those of [`vertex_face_gap`] and [`vertex::tolerance`].
+pub fn lies_on_its_face(k: &Kernel, b: &mut Brep, vu: VertexuseId) -> Result<bool> {
+    let Some(v) = vertex(b, vu)? else {
+        return Ok(true);
+    };
+    let tolerance = vertex::tolerance(b, v)?;
+    Ok(vertex_face_gap(k, b, vu, true)?.is_none_or(|gap| gap.gap_3d <= tolerance / 2.0))
 }
 
 /// `InitVertexFaceGap`: resets the cached vertex/face gap.

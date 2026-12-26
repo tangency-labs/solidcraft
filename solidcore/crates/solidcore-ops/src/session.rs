@@ -730,6 +730,53 @@ pub fn settling_splits_held<T>(
     first
 }
 
+/// `attempt`, an operation on bodies read with a cylinder written on a face where the cylinder
+/// found in the face's NURBS form differs from it by rounding (tangency-labs/solidcraft#38997):
+/// far from the origin, some operations build only on the written cylinder (#29904) and others
+/// only on the found one, which every face was read on before. Where the first answer does not
+/// stand (`stands`) and `read_written` says a body of the operation was read so, the operation
+/// runs once more with every such face read on the found cylinder ([`cylinders_as_found`]), and
+/// the second answer, `stands` asked of it in that reading too, is returned only where it stands;
+/// else the first, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_cylinders<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    read_written: impl FnOnce() -> bool,
+) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CYLINDERS_AS_FOUND.with(|c| c.set(self.0));
+        }
+    }
+    let first = attempt();
+    if cylinders_as_found() || stands(&first) || !read_written() {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let (second, second_stands) = {
+        let _restore = Restore(CYLINDERS_AS_FOUND.with(|c| c.replace(true)));
+        let second = attempt();
+        let second_stands = stands(&second);
+        (second, second_stands)
+    };
+    if second_stands {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// Whether this thread reads a face written as a cylinder on the cylinder found in its NURBS
+/// form, as every face was read before #29904 ([`settling_cylinders`]).
+pub fn cylinders_as_found() -> bool {
+    CYLINDERS_AS_FOUND.with(Cell::get)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -1154,6 +1201,8 @@ thread_local! {
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// Whether this thread reads written cylinders as found ([`settling_cylinders`]).
+    static CYLINDERS_AS_FOUND: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());

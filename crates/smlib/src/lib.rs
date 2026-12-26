@@ -458,6 +458,8 @@ pub struct Brep {
     body: core::Body,
     /// Every bounded region with more than one shell had its outer shell confirmed on import.
     enclosing_shell_order_proven: bool,
+    /// A face was read on its written cylinder over a found one ([`Brep::reads_written_cylinders`]).
+    written_cylinders: bool,
     /// The body's number in a trace ([`trace`]).
     id: u64,
 }
@@ -471,7 +473,7 @@ impl std::fmt::Debug for Brep {
 impl Brep {
     /// A body solidcore made.
     fn made_core(body: core::Body) -> Brep {
-        Brep { body, enclosing_shell_order_proven: false, id: trace::next_id() }
+        Brep { body, enclosing_shell_order_proven: false, written_cylinders: false, id: trace::next_id() }
     }
 
     /// solidcore's body.

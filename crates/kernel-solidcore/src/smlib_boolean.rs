@@ -7,7 +7,7 @@
 //! (`crate::native::smlib_shared_operand_ordered`); where that fails, the operation is done again
 //! with the operands as the record keeps them, as before.
 
-pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
+pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, cylinders_found, stopped, union_all as smlib_union_all};
 #[cfg(test)]
 pub(crate) use smlib::{refuse_ahead, tries};
 
@@ -162,7 +162,9 @@ mod smlib {
     /// #29854), and where a body with a spherical face still fails, up to three times more with its
     /// sphere read another way ([`settled`]). A union of a body with a spherical face that holds
     /// less than one of its pieces is tried again too, and refused where no try holds them
-    /// ([`lost_a_piece`]).
+    /// ([`lost_a_piece`]). Where all that fails and an operand was read on a written cylinder off
+    /// the one its face's form gives, it is all tried once more on the found ones
+    /// ([`cylinders_found`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
@@ -196,8 +198,21 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let made = settled(&[a, b], attempt, passes);
+        let made = cylinders_found(&[a, b], || settled(&[a, b], attempt, passes), passes);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
+    }
+
+    /// `attempt`, tried again with every face of `operands` that was read on its written cylinder,
+    /// off the one SMLib's test finds in its NURBS form, read on the found one, where the first
+    /// answer fails `passes` ([`solidcore_ops::session::settling_cylinders`], #38997).
+    pub(crate) fn cylinders_found<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
+        solidcore_ops::session::settling_cylinders(attempt, passes, || operands.iter().any(|b| reads_written_cylinders(b)))
+    }
+
+    /// Whether `body`'s SMLib form has a face on a written cylinder off the found one
+    /// ([`solidcraft_smlib::Brep::reads_written_cylinders`]).
+    fn reads_written_cylinders(body: &Body) -> bool {
+        !body.is_mesh() && body.smlib().is_ok_and(|s| s.reads_written_cylinders())
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -500,7 +515,8 @@ mod smlib {
         };
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
-        let made = settled(bodies, || solidcore_ops::session::settling_poles(contacts, integrates), passes);
+        let attempt = || solidcore_ops::session::settling_poles(contacts, integrates);
+        let made = cylinders_found(bodies, || settled(bodies, attempt, passes), passes);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
