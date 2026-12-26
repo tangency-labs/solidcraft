@@ -69,6 +69,9 @@ pub(crate) fn ops_once<T>(
     // an older failure's words and code are not this call's
     drop(solidcore_ops::session::take_failure_detail());
     let _ = solidcore_ops::session::take_failure_code();
+    // a combine of the caller's own settles its choices around this call; any other operation
+    // makes them as it always did
+    let f = || solidcore_ops::session::choosing_as_before(f);
     let r = match &stop {
         Some(token) => solidcore_ops::cancel::within(token, f),
         None => f(),
