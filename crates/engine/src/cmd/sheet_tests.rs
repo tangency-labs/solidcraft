@@ -16213,6 +16213,78 @@ fn a_corner_join_on_a_sheet_kept_as_saved_says_so() {
     }
 }
 
+/// While one sheet is kept as an earlier release saved it, sheet metal steps on another build it, and
+/// the kept one stays as it is, still marked: its own flat pattern is refused (#41034).
+#[test]
+fn a_sheet_kept_as_saved_leaves_the_steps_on_other_sheets_alone() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-inside-corner-gap-0.69.1.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(s.settle_recheck(true).join(" ").contains("came out differently"));
+    let of = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    let kept = of(&s, "Tray");
+    let t = s.model.state().surface_sheets.iter().next().unwrap().thickness;
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [500, 0], "p1": [560, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Second", "body_name": "Other"}));
+    assert!((of(&s, "Other") - 2400.0 * t).abs() < 1e-6, "{}", of(&s, "Other"));
+    run(&mut s, "sheet.flange", json!({"body": "Other", "edges": [[530, 0, t]], "height": 20}));
+    run(&mut s, "sheet.hem", json!({"body": "Other", "edges": [[530, 40, t]], "length": 6}));
+    let folded = of(&s, "Other");
+    assert!(folded > 2400.0 * t + 1.0, "{folded}");
+    run(&mut s, "sheet.unfold", json!({"body": "Other"}));
+    run(&mut s, "sheet.refold", json!({"body": "Other"}));
+    assert!((of(&s, "Other") - folded).abs() < 1e-6 * folded, "{}", of(&s, "Other"));
+    run(&mut s, "sheet.flat_pattern", json!({"body": "Other"}));
+    assert_eq!(of(&s, "Tray"), kept);
+    let said = s.execute("sheet.flat_pattern", &json!({"body": "Tray"})).unwrap_err().to_string();
+    assert!(said.contains("`Tray` is kept as it was saved"), "{said}");
+}
+
+/// A kept body that is what the timeline makes: its corner is still the sheet's, and a Corner Join
+/// closes it as it does on the body before it was kept (#41034).
+#[test]
+fn a_corner_of_a_kept_sheet_that_is_built_the_same_is_joined() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5], [0, 30, 2.5]], "height": 20}));
+    let body = s.model.state().surface_sheets[0].body.clone();
+    let join = |s: &mut Session| {
+        let st = s.model.state();
+        let corners = st.surface_sheets[0].corner_join_sources(st.body(&body).unwrap());
+        let [[covering, covered]] = corners.as_slice() else { panic!("{} corners", corners.len()) };
+        run(s, "sheet.corner_join", json!({"body": body, "covering": covering.to_string(), "covered": covered.to_string(), "kind": "full_overlap"}));
+        volume(s)
+    };
+    let before = volume(&mut s);
+    let want = join(&mut s);
+    assert!((want - before).abs() > 1.0, "{want}");
+    run(&mut s, "edit.undo", json!({}));
+    let frozen = super::super::remove_history::freeze_as_saved(&s, s.model.state().body(&body).unwrap()).unwrap();
+    let super::super::remove_history::FrozenPayload::Records(records) = frozen.payload else { panic!("kept as records") };
+    let remove = solidcraft_doc::FeatureKind::Remove { bodies: vec![solidcraft_doc::BodyName(body.clone())], body_features: Vec::new() };
+    let saved = solidcraft_doc::FeatureKind::Import {
+        file: body.clone(),
+        step: "".into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: Some(records),
+        body_index: None,
+    };
+    let mut doc = (*s.doc).clone();
+    doc.add_feature(remove, Some(&format!("Remove {body}"))).unwrap();
+    let id = doc.add_feature(saved, Some(&format!("{body} Saved Model"))).unwrap();
+    doc.feature_mut(id).unwrap().body_names = vec![body.clone()];
+    s.set_doc(doc);
+    s.refresh();
+    assert_eq!(s.kept_as_saved().len(), 1);
+    assert!((volume(&mut s) - before).abs() < 1e-6 * before);
+    run(&mut s, "sheet.flat_pattern", json!({"body": body}));
+    let got = join(&mut s);
+    assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+}
+
 /// Designs 0.72.0 and 0.73.0 saved with a sheet metal body kept as saved, its cut 20 long, while the
 /// timeline makes that cut 30 long (`sheet-kept-*.sc`).
 /// - `cut`: a hole after it, which put the rebuilt body in its place. The design opens with the body
