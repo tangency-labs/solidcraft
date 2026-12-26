@@ -107,6 +107,12 @@ receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File â€
 STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
 writes the file, with the same model and PMI: only the schema identifier and year it declares change.
 
+A STEP file can also say what each hole is, so the receiver need not work it out from the faces: with
+`"holes": true`, `file.export_step` writes every hole of the design's **Hole** features as a simple,
+counterbored or countersunk hole with its diameter, depth or through, place and faces, and the tolerance
+or fit of a âŒ€ dimension on it. This needs `"ap242_edition": 3` or `4`. The reply lists each hole that was
+not written, such as a tapped one, with the reason.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with

@@ -167,6 +167,15 @@ pub struct ExportStepParams {
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
+    /// Write the holes of the design's Hole features (simple, counterbore and countersink) as AP242
+    /// holes too: diameter, depth or through, bottom, recess, the tolerance or fit of a ⌀ dimension
+    /// of the model annotations on the hole, place and faces. It needs `ap242_edition` 3 or 4 (3
+    /// has no record for a bottom). A hole of a pattern is one of its own; one of a part placed
+    /// several times is written once. What isn't written (tapped holes, holes a later feature
+    /// changed, what the edition can't say) is listed in the reply's `holes.not_written`. Default:
+    /// false, the shape alone.
+    #[serde(default)]
+    pub holes: Option<bool>,
     /// `products` writes each placed body as a separate product named after it under one assembly.
     /// `component` exports the only top-level occurrence as the root. It must have no rotation
     /// or translation, the design must have no root bodies, no bodies may be selected, and with
@@ -180,7 +189,7 @@ pub struct ExportStepParams {
     #[serde(default)]
     pub instance_suffix: Option<bool>,
     /// The edition of AP242 the file declares, for a receiver that asks for a later one. The model
-    /// and PMI records are the same in each. Default: 1.
+    /// and PMI records are the same in each; `holes` needs 3 or 4. Default: 1.
     #[serde(default)]
     pub ap242_edition: Option<StepEditionParam>,
 }
@@ -233,6 +242,16 @@ pub struct PmiWritten {
     pub dimensions: usize,
     /// Each datum, frame or dimension not written, with why, and one line with how many notes
     /// were left out (notes are not written to STEP).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_written: Vec<String>,
+}
+
+/// What `file.export_step` with `holes: true` wrote as AP242 holes.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct HolesWritten {
+    /// Holes written, once for a part however often it is placed.
+    pub written: usize,
+    /// Each Hole feature, or some of its holes, not written or not said in full, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }
@@ -1245,6 +1264,9 @@ pub struct ExportResult {
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,
+    /// STEP with `holes: true`: the holes written as holes and what was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holes: Option<HolesWritten>,
     /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
     /// file is written from, those on bodies `bodies` leaves out included (a thread does not always
     /// record its body).
@@ -2083,6 +2105,10 @@ pub struct OpenedFile {
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
+    /// STEP only: the holes the file describes, as it states them, each body's once, in the
+    /// file's coordinates (see `file.insert_step`). Only when it describes any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_holes: Option<super::holes::FileHoles>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.
@@ -2265,7 +2291,8 @@ pub struct RecoveryDiscardResult {
 #[serde(untagged)]
 pub enum FileExportResult {
     /// STL, OBJ, STEP, 3MF, GLB or design JSON.
-    File(ExportResult),
+    // Boxed: this reply is far larger than the others (clippy::large_enum_variant).
+    File(Box<ExportResult>),
     /// URDF.
     Urdf(UrdfExportResult),
     /// A format an exporter plugin writes.

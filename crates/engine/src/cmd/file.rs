@@ -21,7 +21,7 @@ use std::io::Cursor;
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
 use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions};
-use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot};
+use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot, StepHoles};
 
 use super::CommandSpec;
 use super::print_face;
@@ -99,6 +99,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
             "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, datums, tolerances, not_read?}); ",
+            "a STEP file that describes its holes → file_holes: {bodies, not_read?} (see inspect.holes); ",
             "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
@@ -142,7 +143,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_STEP_CONTRACT)
         .output(output_schema_for::<crate::schema::insert_step::InsertPartResult>)
         .params(concat!(
-            "path: STEP, IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
+            "path: STEP, IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, file_holes?: {bodies: [{body, source: file, holes}], not_read?} the holes a STEP file describes, each body's once in the file's coordinates, as inspect.holes lists them (only when it describes any), profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -279,7 +280,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same); holes?: bool (default false; true: also write the design's simple, counterbore and countersink Hole features as AP242 holes, with diameter, depth, bottom, the tolerance of a ⌀ dimension on the hole, place and faces; needs ap242_edition 3 or 4, and holes: {written, not_written} in the reply says what the edition or the hole did not allow) → {path, bytes, format, ap242_edition?, holes?, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -996,6 +997,10 @@ fn add_read_step(
         let names = if created.len() == sf.import.bodies.len() { created.clone() } else { names };
         super::annotation::add_step_pmi(s, &text, &sf.import, id, &names)
     });
+    let file_holes = {
+        let state = s.model.state();
+        super::file_holes::file_holes(s, state.bodies.iter().filter(|b| b.feature == id), |b| &b.name, Some(id), true)
+    };
     let folder = if options.folder { import_folder(s, id, &placed)? } else { None };
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let known = exporter_up(&sf.import);
@@ -1038,6 +1043,7 @@ fn add_read_step(
             description: sf.import.description.clone(),
         }),
         pmi,
+        file_holes,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1221,6 +1227,7 @@ fn add_rebuilt(
         surface_bodies: Vec::new(),
         step_import: None,
         pmi: None,
+        file_holes: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1297,6 +1304,7 @@ fn add_sketches_alone(
         surface_bodies: Vec::new(),
         step_import: None,
         pmi: None,
+        file_holes: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -2731,6 +2739,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             content_sha256: r.content_sha256,
             import_reused: r.import_reused,
             pmi: r.pmi,
+            file_holes: r.file_holes,
             history: r.history,
             features_added: r.features_added,
             board_path: r.board_path,
@@ -3433,6 +3442,8 @@ struct ImportedFile {
     import_reused: Option<bool>,
     #[serde(default)]
     pmi: Option<crate::schema::insert_step::PmiRead>,
+    #[serde(default)]
+    file_holes: Option<crate::schema::holes::FileHoles>,
     /// FreeCAD only: the rebuilt history (`features`) or the sketches (`sketches`) came in.
     #[serde(default)]
     history: Option<String>,
@@ -5405,24 +5416,71 @@ fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option
     Ok((stamped.into_bytes(), Some(super::export_stamp::report(&stamp, None))))
 }
 
-fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, options: StepAssemblyOptions) -> Result<Value> {
+/// The model annotations as the model is now (RFC 0025: worked out when read), so each dimension
+/// says what it measures on the geometry exported, and a line for each whose geometry is gone.
+fn annotations_now(s: &Session) -> (solidcraft_doc::annotations::Annotations, Vec<String>) {
+    let mut now = s.doc.annotations.clone();
+    let mut gone = Vec::new();
+    for plane in &mut now.planes {
+        let fresh = super::annotation::plane_now(s, plane);
+        gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
+        plane.sketch = fresh.sketch;
+        plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
+    }
+    (now, gone)
+}
+
+/// The holes `holes: true` writes in a STEP file of `edition`.
+fn step_holes(s: &Session, edition: solidcraft_kernel::Ap242Edition) -> Result<StepHoles> {
+    Ok(StepHoles::new(&s.doc, &s.model, &*s.world_state()?, &annotations_now(s).0, edition))
+}
+
+/// Says in `reply` which holes were written, where they were asked for.
+fn report_holes(reply: &mut Value, holes: Option<StepHoles>) -> Result<()> {
+    if let Some(holes) = holes {
+        let solidcraft_io::HoleReport { written, not_written } = holes.report();
+        reply["holes"] =
+            serde_json::to_value(crate::schema::file::HolesWritten { written, not_written }).map_err(|e| EngineError::Other(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn export_step_assembly(
+    s: &Session,
+    cmd: &str,
+    path: &str,
+    stamp: bool,
+    root: StepAssemblyRoot,
+    options: StepAssemblyOptions,
+    mut holes: Option<StepHoles>,
+) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
     let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
     let (bytes, mut warnings) =
-        solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options))?;
+        solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options, holes.as_mut()))?;
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
+    let mut reply = write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)?;
+    report_holes(&mut reply, holes)?;
+    Ok(reply)
 }
 
 /// The STEP of `bodies`, chosen in a design with components: they keep the components they are
 /// placed in, by name, as the whole design's assembly does (#31156). The poses are those the view
 /// shows (a previewed motion's), as the bodies of a design without components are written; an
 /// occurrence moved and not captured stays where it was, with a warning.
-fn export_chosen_step(s: &Session, cmd: &str, path: &str, stamp: bool, bodies: &[String], options: StepAssemblyOptions) -> Result<Value> {
+fn export_chosen_step(
+    s: &Session,
+    cmd: &str,
+    path: &str,
+    stamp: bool,
+    bodies: &[String],
+    options: StepAssemblyOptions,
+    mut holes: Option<StepHoles>,
+) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, bodies)?;
     let posed;
@@ -5435,12 +5493,14 @@ fn export_chosen_step(s: &Session, cmd: &str, path: &str, stamp: bool, bodies: &
         &s.doc
     };
     let (bytes, mut warnings) =
-        solidcraft_io::step_assembly_of(doc, &s.doc.painted(&s.model.state()), &name, &chosen_placements(s, bodies), options)?;
+        solidcraft_io::step_assembly_of(doc, &s.doc.painted(&s.model.state()), &name, &chosen_placements(s, bodies), options, holes.as_mut())?;
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
+    let mut reply = write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)?;
+    report_holes(&mut reply, holes)?;
+    Ok(reply)
 }
 
 /// [`export_to`]; a STEP file with `stamp` carries the design's provenance stamp in its header.
@@ -5471,9 +5531,9 @@ fn export_to_stamped(
     if format == Format::STEP && !s.doc.occurrences.is_empty() {
         let options = StepAssemblyOptions { instance_suffix, ..Default::default() };
         if !bodies.is_empty() {
-            return export_chosen_step(s, cmd, path, stamp, bodies, options);
+            return export_chosen_step(s, cmd, path, stamp, bodies, options, None);
         }
-        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options);
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options, None);
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
@@ -6162,6 +6222,10 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
     };
+    let holes = match p.get("holes") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`holes` must be true or false"))?,
+    };
     let mut names: solidcraft_io::StepFaceNames = match p.get("face_names").filter(|value| !value.is_null()) {
         Some(value) => serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?,
         None => solidcraft_io::StepFaceNames::new(),
@@ -6195,7 +6259,8 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
                 ));
             }
             let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
-            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, StepAssemblyOptions { instance_suffix, edition });
+            let holes = holes.then(|| step_holes(s, edition)).transpose()?;
+            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, StepAssemblyOptions { instance_suffix, edition }, holes);
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
     };
@@ -6217,18 +6282,20 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
         let state = s.doc.painted(&*s.world_state()?);
-        // The planes as the model is now (RFC 0025: worked out when read), so each dimension
-        // writes what it measures on the geometry exported; one whose geometry is gone is listed.
-        let mut now = s.doc.annotations.clone();
-        let mut gone = Vec::new();
-        for plane in &mut now.planes {
-            let fresh = super::annotation::plane_now(s, plane);
-            gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
-            plane.sketch = fresh.sketch;
-            plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
-        }
-        let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, edition, &now, &s.doc.units)?;
+        let (now, gone) = annotations_now(s);
+        let mut holes = holes.then(|| step_holes(s, edition)).transpose()?;
+        let (bytes, warnings, mut report) = solidcraft_io::export_step_with_pmi(
+            &state,
+            &bodies,
+            Some(&names),
+            persistent,
+            &name,
+            &s.doc.metadata,
+            edition,
+            &now,
+            &s.doc.units,
+            holes.as_mut(),
+        )?;
         report.not_written.extend(gone);
         // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
         // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
@@ -6246,15 +6313,17 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             not_written: report.not_written,
         })
         .map_err(|e| EngineError::Other(e.to_string()))?;
+        report_holes(&mut reply, holes)?;
         return Ok(reply);
     }
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
     if !products && names.is_empty() && !persistent && !s.doc.occurrences.is_empty() {
         let options = StepAssemblyOptions { instance_suffix, edition };
+        let holes = holes.then(|| step_holes(s, edition)).transpose()?;
         if !bodies.is_empty() {
-            return export_chosen_step(s, cmd, path, stamp, &bodies, options);
+            return export_chosen_step(s, cmd, path, stamp, &bodies, options, holes);
         }
-        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options);
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options, holes);
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
@@ -6276,13 +6345,16 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &bodies)?;
+    let mut holes = holes.then(|| step_holes(s, edition)).transpose()?;
     let (bytes, warnings) = if products {
-        solidcraft_io::export_step_products(&state, &bodies, &name, &s.doc.metadata, edition)?
+        solidcraft_io::export_step_products_with_holes(&state, &bodies, &name, &s.doc.metadata, edition, holes.as_mut())?
     } else {
-        solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata, edition)?
+        solidcraft_io::export_named_step_with_holes(&state, &bodies, &names, persistent, &name, &s.doc.metadata, edition, holes.as_mut())?
     };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
+    let mut reply = write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)?;
+    report_holes(&mut reply, holes)?;
+    Ok(reply)
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {

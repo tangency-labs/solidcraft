@@ -1,0 +1,146 @@
+//! The holes a STEP file describes ([`solidcore_step::holes`]), given to the bodies the import
+//! made of the parts they are on.
+
+use std::collections::{HashMap, HashSet};
+
+use solidcore_step::holes::{HoleFinding, HoleFindingKind, HolePlacement, StatedHole};
+use solidcraft_kernel_api::import::{BodyHoles, ImportHoles};
+
+use super::{M4, Reader, check_class};
+
+/// Most holes the bodies of an import are given together: a part's holes are given to each of the
+/// bodies its placements make.
+const MAX_PLACED_HOLES: usize = 200_000;
+/// Most faces of holes found on the bodies of an import.
+const MAX_FACES_FOUND: usize = 5_000_000;
+
+/// A part's holes.
+#[derive(Default)]
+struct Part<'a> {
+    holes: Vec<&'a StatedHole>,
+    /// The holes each face is of.
+    by_face: HashMap<u64, Vec<usize>>,
+    /// The holes some body has a face of.
+    on_a_body: HashSet<usize>,
+    /// Whether the part made a body.
+    made: bool,
+}
+
+/// A body of a part with holes.
+struct Found {
+    index: usize,
+    part: u64,
+    /// Which place of the part it is of.
+    place: usize,
+    /// The holes it has a face of.
+    holes: Vec<usize>,
+}
+
+impl Reader {
+    /// The holes the file describes, by part.
+    pub(super) fn read_holes(&mut self) {
+        let read = solidcore_step::holes::read(&self.ex, &mut |part| {
+            let own = self.pd_reps.get(&part).map_or(&[][..], Vec::as_slice);
+            let mut contexts: Vec<u64> = self.rep_closure(own).iter().filter_map(|rep| self.reps.get(rep)?.1).collect();
+            contexts.sort_unstable();
+            contexts.dedup();
+            contexts
+        });
+        self.stated_holes = read;
+        if !self.stated_holes.holes.is_empty() {
+            self.own_representations();
+        }
+    }
+
+    /// Each body's holes, once the bodies are made. A part's hole is the body's that has its
+    /// faces (of each, where several have some), at every place the file puts the part; one
+    /// without a face there is the part's first body's. `selected`: the import is one body of the
+    /// file: the other parts' holes are none of its business, and its part's holes that are not
+    /// its own are named.
+    pub(super) fn body_holes(&mut self, selected: bool) -> ImportHoles {
+        let stated = std::mem::take(&mut self.stated_holes);
+        let mut out = ImportHoles { bodies: Vec::new(), not_read: stated.not_read };
+        let mut parts: HashMap<u64, Part> = HashMap::new();
+        for (part, hole) in &stated.holes {
+            let part = parts.entry(*part).or_default();
+            for face in &hole.faces {
+                part.by_face.entry(*face).or_default().push(part.holes.len());
+            }
+            part.holes.push(hole);
+        }
+        let mut faces_left = MAX_FACES_FOUND;
+        let mut found: Vec<Found> = Vec::new();
+        for (index, (body, (owner, place))) in self.bodies.iter().zip(&self.owners).enumerate() {
+            let Some((id, part)) = owner.and_then(|id| Some((id, parts.get_mut(&id)?))) else { continue };
+            let faces = body.face_origin.iter().filter_map(|face| part.by_face.get(face)).flatten();
+            let mut holes: Vec<usize> = faces.copied().take(faces_left).collect();
+            faces_left -= holes.len();
+            holes.sort_unstable();
+            holes.dedup();
+            part.made = true;
+            part.on_a_body.extend(&holes);
+            found.push(Found { index, part: id, place: *place, holes });
+        }
+        // The holes no body has a face of.
+        let mut faceless: HashMap<u64, Vec<usize>> =
+            parts.iter().map(|(id, part)| (*id, (0..part.holes.len()).filter(|i| !part.on_a_body.contains(i)).collect())).collect();
+        // Of a part with other bodies than the selected one, those with a face are the others',
+        // and those without one the first's.
+        if let (true, [before, after], [body]) = (selected, self.beside_selected, found.as_slice())
+            && before + after > 0
+            && let (Some(part), Some(holes)) = (parts.get(&body.part), faceless.get_mut(&body.part))
+        {
+            let of_the_part = holes.len();
+            holes.retain(|i| before == 0 && part.holes.get(*i).is_some_and(|hole| hole.faces.is_empty()));
+            let left_out = of_the_part - holes.len();
+            if left_out > 0 {
+                let holes = if left_out == 1 { "1 hole".to_string() } else { format!("{left_out} holes") };
+                out.not_read.push(format!("{holes} of part \"{}\" not on the one body imported", self.product_name(body.part)));
+            }
+        }
+        let mut placed = 0;
+        let mut places: HashSet<(u64, usize, [u64; 16])> = HashSet::new();
+        for Found { index, part: id, place, mut holes } in found {
+            let (Some(body), Some((_, m)), Some(part)) = (self.bodies.get(index), self.instances.get(index), parts.get(&id)) else { continue };
+            let mut key = [0u64; 16];
+            for (k, x) in key.iter_mut().zip(m.iter().flatten()) {
+                *k = x.to_bits();
+            }
+            if places.insert((id, place, key)) {
+                holes.extend(faceless.get(&id).into_iter().flatten().take(MAX_PLACED_HOLES));
+                holes.sort_unstable();
+            }
+            if holes.is_empty() {
+                continue;
+            }
+            placed += holes.len();
+            if placed > MAX_PLACED_HOLES {
+                out.not_read.push(format!("the holes of body {} and the ones after it: the import has over {MAX_PLACED_HOLES} holes", index + 1));
+                break;
+            }
+            let holes = holes.iter().filter_map(|i| part.holes.get(*i)).map(|hole| hole_at(hole, m)).collect();
+            out.bodies.push(BodyHoles { index, item: body.source_item, holes });
+        }
+        if !selected {
+            let mut without: Vec<(u64, usize)> = parts.iter().filter(|(_, part)| !part.made).map(|(id, part)| (*id, part.holes.len())).collect();
+            without.sort_unstable();
+            for (part, n) in without {
+                let holes = if n == 1 { "1 hole is".to_string() } else { format!("{n} holes are") };
+                out.not_read.push(format!("{holes} on part \"{}\", of which no body was imported", self.product_name(part)));
+            }
+        }
+        out
+    }
+}
+
+/// `hole` where the file puts its part.
+fn hole_at(hole: &StatedHole, m: &M4) -> StatedHole {
+    let mut hole = hole.clone();
+    let carried = |p: HolePlacement| cad_geom::affine::carried_axis(m, p.point, p.axis);
+    hole.placement = hole.placement.and_then(carried).map(|(point, axis)| HolePlacement { point, axis });
+    if check_class(m).is_some() {
+        let detail = "the file places the part scaled, mirrored or sheared, and the stated sizes are the part's before that";
+        hole.findings.push(HoleFinding { kind: HoleFindingKind::ScaledPart, detail: detail.into() });
+    }
+    hole
+}

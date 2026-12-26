@@ -23,18 +23,24 @@
 //! practice gives for a part whose solids have materials of their own. A body with no material
 //! writes none of this.
 //!
+//! A part's holes ([`ExportHole`]) are written as holes where a caller gives them
+//! ([`products_with_holes`], [`bodies_with_holes`]; the module `holes` beside this one).
+//!
 //! [`products`] writes products and assemblies, [`bodies`] the bodies of one part, and
 //! [`solidcore_bodies`] solidcore bodies (`solidcore_ops::Body`) as one part, in one call.
 //!
 //! Origin: moved from SolidCraft's STEP export adapter (MIT OR Apache-2.0) with its history
 //! (RFC 0003, 1.7).
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
+use solidcore_record::step::holes::ExportHole;
 use solidcore_record::step::protocol::Ap242Edition;
 
+use super::holes::{self, FaceAt};
 use super::{GeomWriter, Writer, string, topology};
 use crate::p21::Param;
 use crate::vec::Vec3Geom as _;
@@ -139,7 +145,8 @@ pub struct Header {
     /// FILE_NAME originating system: the system the model comes from.
     pub originating_system: String,
     /// The AP242 edition the file declares. It changes the header and the protocol's year alone:
-    /// every record written here is one Edition 1 has and the later editions keep.
+    /// every record written here is one Edition 1 has and the later editions keep, but for the
+    /// holes a caller gives, which a later edition has the records for.
     pub edition: Ap242Edition,
 }
 
@@ -194,6 +201,13 @@ pub enum ExportError {
         /// How many faces the record has.
         faces: usize,
     },
+    /// A hole that cannot be stated as it is given.
+    Hole {
+        /// The hole's name.
+        name: String,
+        /// Why.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ExportError {
@@ -209,6 +223,7 @@ impl std::fmt::Display for ExportError {
             Self::NotFinite { name } => write!(f, "STEP export of '{name}': its geometry holds a number that is not finite"),
             Self::Material { name } => write!(f, "STEP export of '{name}': its material's density is not a number above 0"),
             Self::Face { name, face, faces } => write!(f, "STEP export of '{name}': face {face} has a colour, but the body has {faces} faces"),
+            Self::Hole { name, reason } => write!(f, "STEP export of the hole '{name}': {reason}"),
         }
     }
 }
@@ -283,18 +298,29 @@ pub fn products_with_face_names(
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
 ) -> Result<Exported> {
-    products_naming(products, root, header, face_name, |_, _, _| false)
+    products_naming(products, root, header, face_name, |_, _, _| false, &[])
+}
+
+/// [`products`] with `holes[i]` written as the holes of product `i`, once however often the product
+/// is placed. A product past the end of `holes` has none; without any the text is [`products`]'.
+///
+/// # Errors
+///
+/// As [`products`], and [`ExportError::Hole`] for a hole that cannot be stated as it is given.
+pub fn products_with_holes(products: &[ExportProduct], root: usize, header: &Header, holes: &[Vec<ExportHole>]) -> Result<String> {
+    products_naming(products, root, header, |_, _, _| String::new(), |_, _, _| false, holes).map(|written| written.text)
 }
 
 /// [`products_with_face_names`], writing as an EDGE_CURVE each edge `keep_edge` picks (by product,
 /// body and record edge index) because something added to the file refers to it: a whole sphere's
-/// seam is otherwise left out ([`topology`]).
+/// seam is otherwise left out ([`topology`]). `holes` as [`products_with_holes`] takes them.
 fn products_naming(
     products: &[ExportProduct],
     root: usize,
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
     keep_edge: impl Fn(usize, usize, usize) -> bool,
+    holes: &[Vec<ExportHole>],
 ) -> Result<Exported> {
     if products.is_empty() || root >= products.len() {
         return Err(ExportError::Nothing);
@@ -439,6 +465,11 @@ fn products_naming(
         let mut materials: Vec<(&ExportBody, Vec<u64>, u64)> = Vec::new();
         let mut product_edges = Vec::new();
         let mut product_vertices = Vec::new();
+        // For a product with holes, which item each face of its bodies is in, and the representation
+        // and context each item is in.
+        let own_holes = holes.get(pi).map_or(&[][..], Vec::as_slice);
+        let mut item_of_face: Vec<Vec<u64>> = Vec::new();
+        let mut held_in: HashMap<u64, (u64, u64)> = HashMap::new();
         for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
             let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi), &|e| {
@@ -447,6 +478,10 @@ fn products_naming(
             .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
+            }
+            if !own_holes.is_empty() {
+                let items = topology::items_of_faces(b.record, &written);
+                item_of_face.push(items.map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?);
             }
             let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).chain(written.closed_sheets).collect();
             if let Some(c) = &b.color {
@@ -509,8 +544,22 @@ fn products_naming(
         let solids = solid_runs.into_iter().rev().map(|run| ("ADVANCED_BREP_SHAPE_REPRESENTATION", run));
         let sheets = sheet_runs.into_iter().rev().map(|run| ("MANIFOLD_SURFACE_SHAPE_REPRESENTATION", run));
         for (kind, (body_ctx, list)) in solids.chain(sheets) {
-            let rep = w.add_distinct(kind, &[s(&name), refs(&[list, vec![origin]].concat()), r(body_ctx)]);
+            let rep = w.add_distinct(kind, &[s(&name), refs(&[list.as_slice(), &[origin]].concat()), r(body_ctx)]);
             w.add_distinct("SHAPE_REPRESENTATION_RELATIONSHIP", &[s(""), s(""), r(srep), r(rep)]);
+            if !own_holes.is_empty() {
+                held_in.extend(list.into_iter().map(|item| (item, (rep, body_ctx))));
+            }
+        }
+        if !own_holes.is_empty() {
+            let at = |(face, item): (&u64, &u64)| {
+                held_in.get(item).map_or(FaceAt::default(), |&(representation, context)| FaceAt { face: *face, representation, context })
+            };
+            let ids = face_ids.get(pi).map_or(&[][..], Vec::as_slice);
+            let faces: Vec<Vec<FaceAt>> = ids.iter().zip(&item_of_face).map(|(ids, items)| ids.iter().zip(items).map(at).collect()).collect();
+            let part = holes::Part { shape: pds, mm, rad, edition: header.edition, faces: &faces };
+            for hole in own_holes {
+                holes::write(&mut w, &part, hole)?;
+            }
         }
         // The part's material when all its written bodies share one, else each body's own.
         let first = materials.first().and_then(|(b, _, _)| b.material.as_ref());
@@ -760,10 +809,25 @@ pub fn bodies_keeping_edges(
     face_name: impl Fn(usize, usize) -> String,
     keep_edge: impl Fn(usize, usize) -> bool,
 ) -> Result<Exported> {
+    bodies_with_holes(bodies, header, face_name, keep_edge, Vec::new())
+}
+
+/// [`bodies_keeping_edges`] with the part's `holes` written as holes.
+///
+/// # Errors
+///
+/// As [`products_with_holes`].
+pub fn bodies_with_holes(
+    bodies: Vec<ExportBody<'_>>,
+    header: &Header,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+    holes: Vec<ExportHole>,
+) -> Result<Exported> {
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
     let p = ExportProduct { part_number: header.part_number.clone(), revision: header.revision.clone(), name, bodies, children: Vec::new() };
-    products_naming(&[p], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge))
+    products_naming(&[p], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge), &[holes])
 }
 
 /// `name` without every trailing `suffix`, compared without regard to ASCII case.

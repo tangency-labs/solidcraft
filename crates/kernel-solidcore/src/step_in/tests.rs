@@ -1,5 +1,6 @@
 use crate::services::tess::EvaluateMesh as _;
 use cad_geom::det::DetMath;
+use solidcore_record::step::holes::{HoleFindingKind, StatedHole};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -8969,6 +8970,192 @@ fn a_surface_models_solid_piece_has_the_models_material() {
                   #43=SHAPE_DEFINITION_REPRESENTATION(#41,#42);\n";
     let of_aspect = model + aspect + &material_property(700, "#40", "Brass", "8500.");
     assert_eq!(cube_with(&of_aspect), vec![(100, file("Brass", 8.5)), (110, file("Brass", 8.5))]);
+}
+
+/// The hole records of a file's part whose `PRODUCT_DEFINITION_SHAPE` is `#shape`, numbered from
+/// `#at`: a round hole of `diameter` in the unit `#unit`, `depth` deep or through when that is
+/// `None` (a file states one or the other), which starts at `point` and runs along `axis` in the
+/// context `#context`; `face`: its face, and the representation it is in.
+fn round_hole(
+    at: u64,
+    shape: u64,
+    (unit, context): (u64, u64),
+    (diameter, depth): (f64, Option<f64>),
+    point: &str,
+    axis: &str,
+    face: Option<(u64, u64)>,
+) -> String {
+    let n = |k: u64| at + k;
+    let mut t = format!(
+        "#{}=BASIC_ROUND_HOLE('','',{},$,#{},$,#{},{});\n#{}=BASIC_ROUND_HOLE_OCCURRENCE('H{at}','',#{shape},.T.,#{});\n",
+        n(0),
+        depth.map_or("$".to_string(), |_| format!("#{}", n(2))),
+        n(3),
+        n(4),
+        if depth.is_none() { ".T." } else { ".F." },
+        n(1),
+        n(0)
+    );
+    if let Some(depth) = depth {
+        t += &format!("#{}=LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE({depth:?}),#{unit});\n", n(2));
+    }
+    t += &format!("#{}=LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE({diameter:?}),#{unit});\n", n(3));
+    t += &format!("#{}=SHAPE_REPRESENTATION('',(#{}),#{context});\n#{}=AXIS2_PLACEMENT_3D('',#{},#{},$);\n", n(4), n(5), n(5), n(6), n(7));
+    t += &format!("#{}=CARTESIAN_POINT('',({point}));\n#{}=DIRECTION('',({axis}));\n", n(6), n(7));
+    if let Some((face, rep)) = face {
+        t += &format!("#{}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{},#{rep},#{face});\n", n(8), n(1));
+    }
+    t
+}
+
+/// Each body's holes: its index, and of each hole its id, where it is and what is wrong with it.
+type Placed = Vec<(usize, Vec<(u64, Option<([f64; 3], [f64; 3])>, Vec<HoleFindingKind>)>)>;
+
+fn placed_holes(imp: &StepImport) -> Placed {
+    // Coordinates to 1e-9: what a turn's rounding leaves.
+    let near = |v: [f64; 3]| v.map(|x| (x * 1e9).round() / 1e9 + 0.0);
+    let of = |b: &solidcraft_kernel_api::import::BodyHoles| {
+        assert_eq!(b.item, imp.bodies[b.index].source_item);
+        let hole = |h: &StatedHole| (h.id, h.placement.map(|p| (near(p.point), near(p.axis))), h.findings.iter().map(|f| f.kind).collect::<Vec<_>>());
+        (b.index, b.holes.iter().map(hole).collect::<Vec<_>>())
+    };
+    imp.report.holes.bodies.iter().map(of).collect()
+}
+
+/// The hole a file describes comes in with the body that has its face, in millimetres, and says
+/// nothing where the file is right: the washer's hole is 10 mm wide and goes through. The import
+/// makes no other body, warning or issue of it.
+#[test]
+fn a_hole_the_file_describes_comes_in_with_its_body() {
+    let plain = step_import(WASHER).unwrap();
+    assert!(plain.report.holes.is_empty());
+    let text = stating(WASHER, &round_hole(200, 13, (1, 5), (10.0, None), "0.,0.,3.", "0.,0.,-1.", Some((97, 100))));
+    let imp = step_import(&text).unwrap();
+    assert_eq!((imp.bodies.len(), &imp.warnings, &imp.report.issues), (1, &plain.warnings, &plain.report.issues));
+    assert!(ImportReport { issues: Vec::new(), ..imp.report.clone() }.says_something());
+    assert_eq!(placed_holes(&imp), vec![(0, vec![(201, Some(([0.0, 0.0, 3.0], [0.0, 0.0, -1.0])), vec![])])]);
+    let hole = &imp.report.holes.bodies[0].holes[0];
+    assert_eq!((hole.name.as_str(), hole.through, hole.faces.as_slice()), ("H200", Some(true), &[97][..]));
+    assert_eq!((hole.diameter.as_ref().map(|s| s.value), hole.depth.as_ref().map(|s| s.value)), (Some(10.0), None));
+    // Stated half a millimetre too wide.
+    let wide = stating(WASHER, &round_hole(200, 13, (1, 5), (10.5, None), "0.,0.,3.", "0.,0.,-1.", Some((97, 100))));
+    let wide = step_import(&wide).unwrap();
+    assert_eq!(placed_holes(&wide)[0].1[0].2, vec![HoleFindingKind::DiameterDiffers]);
+    // Records of holes on a part the file does not have are said to be left out.
+    let nowhere = stating(WASHER, "#200=BASIC_ROUND_HOLE_OCCURRENCE('H','',#999,.T.,#998);\n");
+    let nowhere = step_import(&nowhere).unwrap().report.holes;
+    assert_eq!((nowhere.bodies.len(), nowhere.not_read.len()), (0, 1), "{nowhere:?}");
+}
+
+/// A part's holes are at each place the file puts the part, in the assembly's millimetres: the
+/// part is in centimetres, and its second place is 100 mm along x, a quarter turn about z. One
+/// without a face is at each place too.
+#[test]
+fn a_repeated_parts_holes_are_at_each_of_its_places() {
+    // From the middle of the face x = 1 cm (face #471) inwards.
+    let side = round_hole(900, 54, (22, 20), (0.4, Some(1.0)), "1.,0.5,0.5", "-1.,0.,0.", Some((471, 60)));
+    let top = round_hole(920, 54, (22, 20), (0.3, Some(1.0)), "0.25,0.5,1.", "0.,0.,-1.", None);
+    let text = stating(&two_instance_assembly(), &(side + &top));
+    let side_face = p21::parse(&text).unwrap().get(471).map(|e| e.name().to_string());
+    assert_eq!(side_face.as_deref(), Some("ADVANCED_FACE"), "the fixture's face");
+    let imp = step_import(&text).unwrap();
+    let no_face = vec![HoleFindingKind::NoFace];
+    // The turn takes (x, y) to (100 - y, x).
+    assert_eq!(
+        placed_holes(&imp),
+        vec![
+            (0, vec![(901, Some(([10.0, 5.0, 5.0], [-1.0, 0.0, 0.0])), vec![]), (921, Some(([2.5, 5.0, 10.0], [0.0, 0.0, -1.0])), no_face.clone())]),
+            (1, vec![(901, Some(([95.0, 10.0, 5.0], [0.0, -1.0, 0.0])), vec![]), (921, Some(([95.0, 2.5, 10.0], [0.0, 0.0, -1.0])), no_face)]),
+        ]
+    );
+    let sizes: Vec<f64> = imp.report.holes.bodies[1].holes.iter().filter_map(|h| h.diameter.as_ref()).map(|s| s.value).collect();
+    assert_eq!(sizes, vec![4.0, 3.0], "in millimetres");
+    // One body of the file has its holes alone.
+    let second = step_import_selection_shared(&text, Some(1)).unwrap();
+    let whole = imp.report.holes.bodies[1].holes.clone();
+    assert_eq!(second.report.holes.bodies.iter().map(|b| (b.index, b.holes.clone())).collect::<Vec<_>>(), vec![(0, whole)]);
+    assert_eq!(second.report.holes.not_read, Vec::<String>::new());
+    // Two occurrences of one name at one place are two places too, each with both holes.
+    let same = text
+        .replace("'Block:1'", "'Block:0'")
+        .replace("#612=ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", "#612=ITEM_DEFINED_TRANSFORMATION('','',#65,#81)");
+    assert_ne!(same, text);
+    let imp = step_import(&same).unwrap();
+    let ids: Vec<(usize, Vec<u64>)> = placed_holes(&imp).into_iter().map(|(b, holes)| (b, holes.into_iter().map(|h| h.0).collect())).collect();
+    assert_eq!(ids, vec![(0, vec![901, 921]), (1, vec![901, 921])]);
+}
+
+/// Each hole of a part with several bodies is the body's that has its face; one without a face is
+/// the first body's. A part no body came in of has its holes named, not dropped.
+#[test]
+fn a_hole_belongs_to_the_body_that_has_its_face() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let tube = {
+        let outer = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 5.0, 8.0).unwrap();
+        let bore = cylinder(Vec3::new(40.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 10.0).unwrap();
+        boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap()
+    };
+    let text = step_export(&[&block, &tube], "two").unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let named = |name: &str| ex.entities.iter().filter(|(_, e)| e.name() == name).map(|(id, _)| *id).collect::<Vec<u64>>();
+    // The tube's bore: the faces on the 2 mm cylinder.
+    let radius =
+        |face: u64| ex.get(ex.get(face)?.params().get(2)?.as_ref_id()?).filter(|s| s.name() == "CYLINDRICAL_SURFACE")?.params().get(2)?.as_f64();
+    let bore: Vec<u64> = named("ADVANCED_FACE").into_iter().filter(|f| radius(*f).is_some_and(|r| (r - 2.0).abs() < 1e-9)).collect();
+    assert!(!bore.is_empty(), "{text}");
+    let shape = named("PRODUCT_DEFINITION_SHAPE")[0];
+    let rep = ex.entities.iter().find(|(_, e)| e.name() == "ADVANCED_BREP_SHAPE_REPRESENTATION").unwrap();
+    let context = rep.1.params()[2].as_ref_id().unwrap();
+    let last = *ex.entities.keys().max().unwrap();
+    let unit = last + 1;
+    let hole = |at: u64, face: Option<(u64, u64)>| round_hole(at, shape, (unit, context), (4.0, None), "40.,0.,8.", "0.,0.,-1.", face);
+    let records = format!(
+        "#{unit}=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n{}{}",
+        hole(last + 10, Some((bore[0], *rep.0))),
+        hole(last + 30, None)
+    );
+    let imp = step_import(&stating(&text, &records)).unwrap();
+    let ids: Vec<(usize, Vec<u64>)> = placed_holes(&imp).into_iter().map(|(b, holes)| (b, holes.into_iter().map(|h| h.0).collect())).collect();
+    assert_eq!(ids, vec![(0, vec![last + 31]), (1, vec![last + 11])]);
+    // Each body imported alone has the same holes, and names the other's.
+    for (body, hole) in [(0, last + 31), (1, last + 11)] {
+        let one = step_import_selection_shared(&stating(&text, &records), Some(body)).unwrap();
+        assert_eq!(placed_holes(&one)[0].1.iter().map(|h| h.0).collect::<Vec<_>>(), vec![hole], "body {body}");
+        assert_eq!(one.report.holes.not_read, vec!["1 hole of part \"Part\" not on the one body imported".to_string()], "body {body}");
+    }
+
+    let empty = product(700, "Empty") + &round_hole(720, 704, (unit, context), (4.0, None), "0.,0.,0.", "0.,0.,1.", None);
+    let imp = step_import(&stating(&text, &(records + &empty.replace("#9,'mechanical'", "$,'mechanical'").replace(",#8);", ",$);")))).unwrap();
+    assert_eq!(imp.report.holes.bodies.len(), 2);
+    assert_eq!(imp.report.holes.not_read, vec!["1 hole is on part \"Empty\", of which no body was imported".to_string()]);
+}
+
+/// A part the file places scaled keeps the sizes the file states, and says that they are not the
+/// body's.
+#[test]
+fn a_scaled_parts_holes_say_so() {
+    let hole = round_hole(90_000, 54, (22, 20), (4.0, Some(1.0)), "1.,2.,3.", "0.,0.,-1.", None);
+    let imp = step_import(&stating(&with_scaled_instance(&lifted_bezier_block(2e-4), (2.0, 2.0, 2.0)), &hole)).unwrap();
+    let no_face = HoleFindingKind::NoFace;
+    assert_eq!(
+        placed_holes(&imp),
+        vec![
+            (0, vec![(90_001, Some(([1.0, 2.0, 3.0], [0.0, 0.0, -1.0])), vec![no_face])]),
+            (1, vec![(90_001, Some(([102.0, 4.0, 6.0], [0.0, 0.0, -1.0])), vec![no_face, HoleFindingKind::ScaledPart])]),
+        ]
+    );
+    assert!(imp.report.holes.bodies.iter().all(|b| b.holes[0].diameter.as_ref().map(|s| s.value) == Some(4.0)));
+}
+
+/// A kept import keeps the holes the file describes, as it keeps a body's material.
+#[test]
+fn a_kept_import_keeps_the_holes_the_file_describes() {
+    let side = round_hole(900, 54, (22, 20), (0.4, Some(1.0)), "1.,0.5,0.5", "-1.,0.,0.", Some((471, 60)));
+    let unknown = "#950=BASIC_ROUND_HOLE_OCCURRENCE('H','',#999,.T.,#998);\n";
+    let read = step_import(&stating(&two_instance_assembly(), &(side + unknown))).unwrap();
+    assert_eq!((read.report.holes.bodies.len(), read.report.holes.not_read.len()), (2, 1));
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    assert_eq!(kept.report.holes, read.report.holes);
 }
 
 /// A colour comes in with its name in the file: `COLOUR_RGB`'s own, or a pre-defined colour's,

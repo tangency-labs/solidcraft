@@ -335,6 +335,7 @@ pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
+mod file_holes;
 pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
