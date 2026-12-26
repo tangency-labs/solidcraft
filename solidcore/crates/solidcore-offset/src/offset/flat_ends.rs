@@ -126,18 +126,25 @@ pub fn rest_of_flat_ends(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Re
     }
     // each piece found can have a further one at its own corners
     loop {
-        let mut next = None;
-        'pieces: for (i, (_, part)) in left.iter().enumerate() {
+        let before = found.len();
+        let mut apart = Vec::new();
+        for (f, part) in left {
+            let mut joined = false;
             for on in opened.iter().chain(found.iter().map(|(_, p)| p)) {
-                if !on.corners.is_disjoint(&part.corners) && level(part, on.plane)? {
-                    next = Some(i);
-                    break 'pieces;
+                if !on.corners.is_disjoint(&part.corners) && level(&part, on.plane)? {
+                    joined = true;
+                    break;
                 }
             }
+            if joined {
+                found.push((f, part));
+            } else {
+                apart.push((f, part));
+            }
         }
-        match next {
-            Some(i) => found.push(left.swap_remove(i)),
-            None => break,
+        left = apart;
+        if found.len() == before {
+            break;
         }
     }
     let no_lid = !found.is_empty() && no_lid(k, b, open, &opened, &found, wall)?;

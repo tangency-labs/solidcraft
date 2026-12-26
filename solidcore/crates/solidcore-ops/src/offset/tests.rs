@@ -25507,10 +25507,17 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
     }
 }
 
-/// Two bars of radius 13 and length 80 from one point, the second leaning by `deg`, with the
-/// record faces of their two far ends: the part of each that is on the bar's own side alone.
-fn merging_bars(deg: f64) -> (Body, Order, [usize; 2], [[f64; 3]; 2]) {
-    let (s, c) = det::sin_cos(deg.to_radians());
+/// The sine and cosine of the angle whose half has the tangent `half`.
+fn of_half_tangent(half: f64) -> (f64, f64) {
+    let d = 1.0 + half * half;
+    (2.0 * half / d, (1.0 - half * half) / d)
+}
+
+/// Two bars of radius 13 and length 80 from one point, the second leaning by twice the angle of
+/// tangent `half`, with the record faces of their two far ends: the part of each that is on the
+/// bar's own side alone.
+fn merging_bars(half: f64) -> (Body, Order, [usize; 2], [[f64; 3]; 2]) {
+    let (s, c) = of_half_tangent(half);
     let bar = make_cylinder([0.0; 3], 13.0, 80.0).unwrap();
     let leaning = bar.copy().unwrap();
     leaning
@@ -25541,13 +25548,14 @@ fn merging_bars(deg: f64) -> (Body, Order, [usize; 2], [[f64; 3]; 2]) {
 /// The rest of the opened ends of two bars that merge narrowly: the small face of each end over
 /// the bars' overlap. An end's rim rises over the other end's plane by `13 sin a - 80 (1 - cos a)`
 /// and a wall `t` takes `t cos a` off a level face's height there, so no lid can be made from the
-/// wall where the two are equal on. Bars that lean past `2 atan(13 / 80)` have whole ends.
+/// wall where the two are equal on. The bars here lean by 8, 12.7, 15 and 18 degrees; past
+/// `2 atan(13 / 80)`, as at 20, their ends are whole.
 #[test]
 fn the_rest_of_two_merging_bars_ends_is_found_with_the_wall_that_closes_none() {
     all_fixes();
-    for deg in [8.0, 12.7, 15.0, 18.0] {
-        let (b, order, ends, inside) = merging_bars(deg);
-        let (s, c) = det::sin_cos(f64::to_radians(deg));
+    for half in [0.07, 0.1113, 0.1317, 0.1584] {
+        let (b, order, ends, inside) = merging_bars(half);
+        let (s, c) = of_half_tangent(half);
         let wall = (13.0 * s - 80.0 * (1.0 - c)) / c;
         let mut small = inside.map(|p| b.face_at(&order, p, 1e-6).unwrap().unwrap());
         small.sort_unstable();
@@ -25556,19 +25564,19 @@ fn the_rest_of_two_merging_bars_ends_is_found_with_the_wall_that_closes_none() {
             faces.sort_unstable();
             (faces, no_lid)
         };
-        assert_eq!(rest(&ends, wall - 1e-4), (small.to_vec(), false), "{deg}");
-        assert_eq!(rest(&ends, wall + 1e-4), (small.to_vec(), true), "{deg}");
+        assert_eq!(rest(&ends, wall - 1e-4), (small.to_vec(), false), "{half}");
+        assert_eq!(rest(&ends, wall + 1e-4), (small.to_vec(), true), "{half}");
         // opened whole, nothing is left; opened at one end, the other end's parts stay closed
         // and hold up the lid
         let whole = [ends, [small[0], small[1]]].concat();
-        assert_eq!(rest(&whole, 2.0), (vec![], false), "{deg}");
+        assert_eq!(rest(&whole, 2.0), (vec![], false), "{half}");
         let (faces, no_lid) = rest(&ends[..1], 2.0);
         assert!(
             faces.len() == 1 && small.contains(&faces[0]) && !no_lid,
-            "{deg}: {faces:?}"
+            "{half}: {faces:?}"
         );
     }
-    let (b, order, ends, _) = merging_bars(20.0);
+    let (b, order, ends, _) = merging_bars(0.1763);
     assert_eq!(
         b.rest_of_flat_ends(&order, &ends, 2.0).unwrap(),
         (vec![], false)
