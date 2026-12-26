@@ -4529,7 +4529,7 @@ fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Resul
 /// 30. Moves were refused for it at angles up to 11 degrees.
 const BLUNT_EDGE_DEG: f64 = 30.0;
 
-/// Two flat faces across a vertex from each other whose planes are at most this far apart, in
+/// Two faces across a vertex from each other whose planes there are at most this far apart, in
 /// degrees, count as a step up beside a step down
 /// ([`OffsetGeometryCreation::faces_across_are_level`]). Level steps are 0 apart and drafted ones
 /// little more, but steps may lean by 60 degrees and look like creases then; at a crease beside a
@@ -4549,8 +4549,8 @@ const CREASE_DEG: f64 = 20.0;
 const CREASE_OVER_DEG: f64 = 15.0;
 
 /// How much squarer, in degrees, the two creases at such a corner cross than the two edges between
-/// them ([`OffsetGeometryCreation::steep_creases`]). At a fold beside upright walls the creases are
-/// square; at two steps either pair is, as long as the wall between them is upright.
+/// them ([`OffsetGeometryCreation::creases_by_lines`]). At a fold beside upright walls the creases
+/// are square; at two steps both pairs are, unless both steps lean ([`STEP_LEAN_DEG`]).
 const SQUARER_DEG: f64 = 10.0;
 
 /// Two edges within this of square, in degrees, count as square: upright walls and a fold straight
@@ -4577,12 +4577,35 @@ const NEAR_LEVEL_DEG: f64 = 45.0;
 const STRAIGHT_DEG: f64 = 15.0;
 
 /// How much less, in degrees, the edge that turns least at such a corner turns than every edge of
-/// the other kind, for its kind to be the creases ([`OffsetGeometryCreation::steep_creases`]).
+/// the other kind, for its kind to be the creases ([`OffsetGeometryCreation::creases_by_lines`]).
 /// Two upright walls that turn by `a` beside an end face climbing by `t` meet it at an edge that
 /// turns by the arc cosine of `sin a sin t`. Where that is over [`STEP_DEG`], `sin a sin t` is
 /// under 0.43, and so under `cos a` for every `a` up to 60: the walls' own edge turns less. For
 /// steeper corners it may not, so the pair it names must not be the less square one either.
 const LEAST_TURN_DEG: f64 = 2.0;
+
+/// Two faces across a corner this near to square, in degrees, may be the two walls of a step up
+/// beside a step down ([`STEP_LEAN_DEG`]).
+const SQUARE_WALLS_DEG: f64 = 5.0;
+
+/// How far, in degrees, the tops of two steps may lean from square to both their walls. Where each
+/// leans its own way, the edges of one kind cross askew and the others may be square, as a fold's
+/// creases are, so a corner that fits such steps is not told by that. A fold square across a wall
+/// fits them too, with one half of it and that wall as the two walls, where the other wall then
+/// leans as a top by less than this: with the fold climbing by `t` there and the walls turning by
+/// `a`, where `sin a cos t` is over 0.42. Such a fold stays untold.
+const STEP_LEAN_DEG: f64 = 65.0;
+
+/// A plane of a face at a corner ([`OffsetGeometryCreation::plane_of`]).
+#[derive(Debug, Clone, Copy)]
+struct FacePlane {
+    /// A point on it.
+    on: Point3,
+    /// Its unit normal, whichever way it looks.
+    normal: Vec3,
+    /// Whether the face lies on it, and does not only touch it at the corner.
+    flat: bool,
+}
 
 /// The four edges at a corner, two of them convex and two concave
 /// ([`OffsetGeometryCreation::by_turns`]).
@@ -8350,7 +8373,7 @@ impl OffsetGeometryCreation {
     /// from the unlike one, the other. So too in a local operation (`moves`) where two concave
     /// edges face each other across the vertex between two convex ones (solidcraft#39608): the
     /// other for the pair that turns less, unless a face is level with the one across, or for the
-    /// creases of a steep fold ([`Self::steep_creases`], solidcraft#41176), and only where such a
+    /// creases of a steep fold ([`Self::creases_by_lines`], solidcraft#41176), and only where such a
     /// corner at another end of these edges is told too. `None` keeps the nearest.
     #[allow(clippy::too_many_arguments)]
     fn first_cut_from_far_end<O: ClassObject + SolutionObject>(
@@ -8419,7 +8442,7 @@ impl OffsetGeometryCreation {
         // two faces across the corner from each other are nearer level than square (a block's
         // step up beside its step down), neither pair is a crease, and which solid it is depends
         // on the way the step moved: that keeps the nearest, as where the pairs turn alike,
-        // unless the corner is told to be a steep fold's (solidcraft#41176, `steep_creases`). So
+        // unless the corner is told to be a steep fold's (solidcraft#41176, `creases_by_lines`). So
         // does a corner whose creases are told where one at another end of its edges, by turns
         // too, keeps it: the edge between them would follow both rules. Only in a local
         // operation (a face moved or drafted, and some outward shells); a whole offset, other
@@ -8640,7 +8663,7 @@ impl OffsetGeometryCreation {
     /// # Errors
     ///
     /// Those of [`Self::faces_across_are_level`], [`Self::pair_that_turns_less`] and
-    /// [`Self::steep_creases`].
+    /// [`Self::creases_by_lines`].
     fn by_turns<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
@@ -8662,23 +8685,26 @@ impl OffsetGeometryCreation {
         if edges.len() != 4 || convex_count != 2 || pairs != 2 {
             return Ok(ByTurns::Other);
         }
-        if !Self::faces_across_are_level(k, brep, edges, tol)? {
-            if let Some(convex) = Self::pair_that_turns_less(k, brep, sides)? {
-                return Ok(ByTurns::Creases(convex));
-            }
-        }
-        let steep = Self::steep_creases(k, brep, executive, vertex, edges, sides, tol)?;
-        Ok(steep.map_or(ByTurns::Untold, ByTurns::Creases))
+        let less = if Self::faces_across_are_level(k, brep, vertex, edges, tol)? {
+            None
+        } else {
+            Self::pair_that_turns_less(k, brep, sides)?
+        };
+        let creases = Self::creases_by_lines(k, brep, executive, vertex, edges, sides, less, tol)?;
+        Ok(creases.map_or(ByTurns::Untold, ByTurns::Creases))
     }
 
     /// Not upstream (solidcraft#41176): whether the convex edges (`true`) or the concave ones
-    /// (`false`) are the creases at a corner `vertex` of four flat faces, `edges` and `sides` as in
-    /// [`Self::by_turns`], where the turns of both pairs do not tell: a steep fold beside a wall.
-    /// `None` where it may as well be a step up beside a step down.
+    /// (`false`) are the creases at a corner `vertex` of four faces, `edges` and `sides` as in
+    /// [`Self::by_turns`], by the lines on which the faces' planes at the corner meet: a steep fold
+    /// beside a wall. `less` is the pair the turns tell ([`Self::pair_that_turns_less`]), `None`
+    /// where they do not; it stands unless the other pair is the squarer one. `None` where the
+    /// corner may as well be a step up beside a step down. A curved face counts by its tangent plane.
     ///
     /// A fold runs square to the edge of the walls it ends at, and the other two edges, which climb
     /// with the fold's halves, are not square to each other: the creases are the pair that is squarer
-    /// by [`SQUARER_DEG`]. At two steps both pairs are square, whichever way a step leans, and so they
+    /// by [`SQUARER_DEG`], unless two steps that lean each its own way fit the corner too
+    /// ([`STEP_LEAN_DEG`]). Where one step leans, whichever way, both pairs are square, and so they
     /// are where a fold's two halves are square to each other. There the creases are the kind of the
     /// edge that turns least ([`LEAST_TURN_DEG`]), unless a face runs straight on through the corner,
     /// as the wall between two steps does, or two faces across it are within [`STEP_DEG`] of level.
@@ -8687,37 +8713,42 @@ impl OffsetGeometryCreation {
     /// lies on one of these. At a step it lies on the line of the two faces that are not near level,
     /// whichever way the step moves. With the concave edges as the creases it lies on the moved face's
     /// line where that face moves out, and on the other where it moves in; with the convex ones the
-    /// other way about. Where both readings take the same line, the solid is the same.
+    /// other way about. Where both readings take the same line, the solid is the same, if all four
+    /// faces are flat and one of the two steps is square to both walls.
     ///
     /// # Errors
     ///
     /// [`SolidError::InvalidInput`] for dangling topology; those of [`Surface::is_planar`] and
     /// [`OffsetBrep::edgeuse_middle_binormal`].
-    fn steep_creases<O: ClassObject + SolutionObject>(
+    fn creases_by_lines<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         executive: &impl OffsetExecutive<O>,
         vertex: O,
         edges: &[O],
         sides: &[(bool, O)],
+        less: Option<bool>,
         tol: f64,
     ) -> Result<Option<bool>> {
         let mut beside = Vec::new();
         for &e in edges {
             beside.push(brep.edge_faces(e)?);
         }
+        let corner = brep.vertex_point(vertex)?;
+        let mut all_flat = true;
         let mut faces: Vec<(O, Vec3)> = Vec::new();
         for &face in beside.iter().flatten() {
             if faces.iter().any(|&(f, _)| f == face) {
                 continue;
             }
-            let Some((_, normal)) = Self::plane_of(k, brep, face, tol)? else {
-                return Ok(None);
+            let Some(plane) = Self::plane_of(k, brep, face, corner, tol)? else {
+                return Ok(less);
             };
-            faces.push((face, normal));
+            all_flat &= plane.flat;
+            faces.push((face, plane.normal));
         }
         if faces.len() != 4 {
-            return Ok(None);
+            return Ok(less);
         }
 
         // each kind's edges: their directions, and the least turn
@@ -8729,10 +8760,18 @@ impl OffsetGeometryCreation {
                 .filter(|(f, _)| between.contains(f))
                 .map(|&(_, normal)| normal);
             let (Some(n), Some(m)) = (normals.next(), normals.next()) else {
-                return Ok(None);
+                return Ok(less);
             };
-            let Some(turn) = Self::edge_turn(k, brep, side)? else {
-                return Ok(None);
+            let Some(middle) = Self::edge_turn(k, brep, side)? else {
+                return Ok(less);
+            };
+            // where a face is curved the edge may turn more or less at the corner than at its
+            // middle: by the angle of the planes there that is nearer to its turn at the middle
+            let turn = n.angle_between(m)?;
+            let turn = if (turn - middle).abs() <= (PI - turn - middle).abs() {
+                turn
+            } else {
+                PI - turn
             };
             let (along, least) = if is_convex {
                 (&mut convex, &mut convex_turn)
@@ -8745,16 +8784,47 @@ impl OffsetGeometryCreation {
         // how far from square two lines cross
         let askew = |a: Vec3, b: Vec3| det::atan2(a.dot(b).abs(), a.cross(b).length());
         let (&[a, b], &[c, d]) = (convex.as_slice(), concave.as_slice()) else {
-            return Ok(None);
+            return Ok(less);
         };
         let (convex_askew, concave_askew) = (askew(a, b), askew(c, d));
+        // a face's own two edges at the corner are of either kind
+        let straight = [a, b].iter().any(|&p| {
+            [c, d]
+                .iter()
+                .any(|&q| PI / 2.0 - askew(p, q) < STRAIGHT_DEG.to_radians())
+        });
+        let across = |f: O, g: O| {
+            !beside
+                .iter()
+                .any(|faces| faces.contains(&f) && faces.contains(&g))
+        };
+        // two walls square to each other, and neither of the other two faces leaning far from
+        // square to both: these may be two steps' tops, each leaning its own way
+        let steps = faces.iter().enumerate().any(|(i, &(f, n))| {
+            faces.iter().skip(i + 1).any(|&(g, m)| {
+                let upright = n.cross(m);
+                across(f, g)
+                    && askew(n, m) < SQUARE_WALLS_DEG.to_radians()
+                    && faces
+                        .iter()
+                        .filter(|&&(h, _)| h != f && h != g)
+                        .all(|&(_, top)| {
+                            PI / 2.0 - askew(top, upright) < STEP_LEAN_DEG.to_radians()
+                        })
+            })
+        });
         let squarer = if convex_askew.min(concave_askew) < SQUARE_DEG.to_radians() {
             SQUARER_THAN_SQUARE_DEG
         } else {
             SQUARER_DEG
         };
-        if (convex_askew - concave_askew).abs() > squarer.to_radians() {
-            return Ok(Some(convex_askew < concave_askew));
+        let square = ((convex_askew - concave_askew).abs() > squarer.to_radians())
+            .then_some(convex_askew < concave_askew);
+        if let Some(less) = less {
+            return Ok((square != Some(!less)).then_some(less));
+        }
+        if square.is_some() && !steps {
+            return Ok(square);
         }
 
         if (convex_turn - concave_turn).abs() < LEAST_TURN_DEG.to_radians() {
@@ -8769,17 +8839,6 @@ impl OffsetGeometryCreation {
         if own - others > SQUARE_DEG.to_radians() {
             return Ok(None);
         }
-        // a face's own two edges at the corner are of either kind
-        let straight = [a, b].iter().any(|&p| {
-            [c, d]
-                .iter()
-                .any(|&q| PI / 2.0 - askew(p, q) < STRAIGHT_DEG.to_radians())
-        });
-        let across = |f: O, g: O| {
-            !beside
-                .iter()
-                .any(|faces| faces.contains(&f) && faces.contains(&g))
-        };
         let most = det::sin(STEP_DEG.to_radians());
         let mut level = Vec::new();
         for (i, &(f, n)) in faces.iter().enumerate() {
@@ -8793,7 +8852,21 @@ impl OffsetGeometryCreation {
         let Some(&(pair, least)) = level.first() else {
             return Ok(Some(creases));
         };
-        if least < det::sin(NEAR_LEVEL_DEG.to_radians()) {
+        // (a curved face leaves its plane at the corner, and the two solids part; so they do at two
+        // steps that both lean)
+        let one_solid = all_flat
+            && faces.iter().enumerate().any(|(i, &(f, n))| {
+                faces.iter().skip(i + 1).any(|&(g, m)| {
+                    across(f, g)
+                        && faces
+                            .iter()
+                            .filter(|&&(h, _)| h != f && h != g)
+                            .any(|&(_, top)| {
+                                PI / 2.0 - askew(top, n.cross(m)) < SQUARE_DEG.to_radians()
+                            })
+                })
+            });
+        if least < det::sin(NEAR_LEVEL_DEG.to_radians()) || !one_solid {
             return Ok(None);
         }
         let mut moved = faces
@@ -8809,7 +8882,7 @@ impl OffsetGeometryCreation {
         Ok((on_moved_line != pair.contains(&moved)).then_some(creases))
     }
 
-    /// Not upstream: whether the flat face `moved` has left the corner `vertex` outwards (`true`),
+    /// Not upstream: whether the face `moved` has left the corner `vertex` outwards (`true`),
     /// the corner now inside its new plane, or inwards (`false`), `sides` as in
     /// [`Self::by_turns`]. `None` where the new plane still passes the corner within `tol`, or is
     /// not found.
@@ -8843,10 +8916,11 @@ impl OffsetGeometryCreation {
             let Some(new_face) = brep.edgeuse_face(new)? else {
                 continue;
             };
-            let Some((on, normal)) = Self::plane_of(k, brep, new_face, tol)? else {
+            let corner = brep.vertex_point(vertex)?;
+            let Some(plane) = Self::plane_of(k, brep, new_face, corner, tol)? else {
                 continue;
             };
-            let to_plane = normal * (on - brep.vertex_point(vertex)?).dot(normal);
+            let to_plane = plane.normal * (plane.on - corner).dot(plane.normal);
             if to_plane.length() <= tol {
                 return Ok(None);
             }
@@ -8857,32 +8931,53 @@ impl OffsetGeometryCreation {
         Ok(None)
     }
 
-    /// Not upstream: a point of the plane of `face` and the plane's unit normal, whichever way it
-    /// looks; `None` for a face that is not flat within `tol`.
+    /// Not upstream: the plane of `face` where it is flat within `tol`, and else its tangent plane
+    /// where `corner` drops onto it; `None` where that is not found.
     ///
     /// # Errors
     ///
-    /// [`SolidError::InvalidInput`] for a face without surface; those of [`Surface::is_planar`].
+    /// [`SolidError::InvalidInput`] for a face without surface; those of [`Surface::is_planar`],
+    /// and of the drop and the evaluations that are no soft failures ([`ignore_soft`]).
     fn plane_of<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &impl OffsetBrep<O>,
         face: O,
+        corner: Point3,
         tol: f64,
-    ) -> Result<Option<(Point3, Vec3)>> {
+    ) -> Result<Option<FacePlane>> {
         let sur = brep
             .face_surface(face)?
             .ok_or(dangling("face without surface"))?;
         let surface = surface_of(brep, sur)?;
-        if !matches!(
+        if matches!(
             surface.kind(),
             SurfaceKind::Plane(_) | SurfaceKind::BSpline(_)
         ) {
-            return Ok(None);
+            let plane = surface.is_planar(k, tol)?;
+            if plane.is_planar {
+                return Ok(Some(FacePlane {
+                    on: plane.point,
+                    normal: plane.normal.unitize_or_z(),
+                    flat: true,
+                }));
+            }
         }
-        let plane = surface.is_planar(k, tol)?;
-        Ok(plane
-            .is_planar
-            .then(|| (plane.point, plane.normal.unitize_or_z())))
+        let domain = brep.face_uv_domain(face)?;
+        let options = DropPointOptions::default();
+        let tangent = || -> Result<Option<FacePlane>> {
+            let foot = surface.drop_point::<NoObject>(k, corner, &domain, &options)?;
+            if !foot.success {
+                return Ok(None);
+            }
+            let on = surface.evaluate_point(k, foot.result_uv)?;
+            let normal = surface.evaluate_normal(k, foot.result_uv, Side::Left, Side::Left)?;
+            Ok(normal.unitize().ok().map(|normal| FacePlane {
+                on,
+                normal,
+                flat: false,
+            }))
+        };
+        Ok(ignore_soft(tangent())?.flatten())
     }
 
     /// Not upstream: the angle by which the edge of edge use `side` turns between its two faces'
@@ -8909,34 +9004,36 @@ impl OffsetGeometryCreation {
     }
 
     /// Not upstream: whether two of the faces at a vertex, `edges` its edges, that share none of
-    /// these edges are flat within `tol` and their planes at most [`LEVEL_DEG`] apart, whichever
-    /// way each looks.
+    /// these edges lie at most [`LEVEL_DEG`] apart there, whichever way each looks: their planes, or
+    /// a curved one's tangent plane ([`Self::plane_of`], `tol` the flatness).
     ///
     /// # Errors
     ///
-    /// [`SolidError::InvalidInput`] for dangling topology; those of [`Surface::is_planar`].
+    /// Those of [`Self::plane_of`] and [`OffsetBrep::edge_faces`].
     fn faces_across_are_level<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &impl OffsetBrep<O>,
+        vertex: O,
         edges: &[O],
         tol: f64,
     ) -> Result<bool> {
+        let corner = brep.vertex_point(vertex)?;
         let mut beside = Vec::new();
         for &e in edges {
             beside.push(brep.edge_faces(e)?);
         }
-        let mut flat: Vec<(O, Vec3)> = Vec::new();
+        let mut planes: Vec<(O, Vec3)> = Vec::new();
         for &face in beside.iter().flatten() {
-            if flat.iter().any(|&(f, _)| f == face) {
+            if planes.iter().any(|&(f, _)| f == face) {
                 continue;
             }
-            if let Some((_, normal)) = Self::plane_of(k, brep, face, tol)? {
-                flat.push((face, normal));
+            if let Some(plane) = Self::plane_of(k, brep, face, corner, tol)? {
+                planes.push((face, plane.normal));
             }
         }
         let most = det::sin(LEVEL_DEG.to_radians());
-        Ok(flat.iter().enumerate().any(|(i, &(f, n))| {
-            flat.iter().skip(i + 1).any(|&(g, m)| {
+        Ok(planes.iter().enumerate().any(|(i, &(f, n))| {
+            planes.iter().skip(i + 1).any(|&(g, m)| {
                 n.cross(m).length() <= most
                     && !beside
                         .iter()

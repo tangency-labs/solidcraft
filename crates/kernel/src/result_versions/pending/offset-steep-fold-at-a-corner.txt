@@ -1,1 +1,1 @@
-offset: where an end face folds steeply at an inside corner, a wall moved or drafted beside it keeps the fold where it was, unless the fold's halves are nearly square to each other and the corner may as well be a leaning step's (#41176)
+offset: where an end face folds steeply at an inside corner, a wall moved or drafted beside it keeps the fold where it was, unless the corner may as well be that of a step up beside a step down: the fold's halves nearly square to each other, or two steps leaning each its own way (#41176)
