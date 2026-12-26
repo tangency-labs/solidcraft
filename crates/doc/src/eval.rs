@@ -39138,7 +39138,8 @@ fn eval_feature(
     // An extrude refused by the kernel, once more without the hairline slivers picked beside its
     // other profiles: an outline drawn twice leaves them all round (#40959). Only after a failure,
     // so a design that builds keeps its result; without such slivers the first failure stands.
-    if let (Err(DocError::Kernel(_)), Some((st0, warning0))) = (&result, before_slivers)
+    if let (Err(failure @ DocError::Kernel(_)), Some((st0, warning0))) = (&result, before_slivers)
+        && !matches!(failure, DocError::Kernel(kernel::KernelError::Stopped(_)))
         && !kernel::watch::cancelled()
         && !crate::progress::cancelled()
     {
@@ -39167,6 +39168,12 @@ fn eval_feature(
             result = Ok(());
         } else {
             JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
+            // Work stopped here is no answer: the stop is passed on, not the first failure.
+            if let Err(e) = made
+                && (matches!(&e, DocError::Kernel(kernel::KernelError::Stopped(_))) || kernel::watch::cancelled() || crate::progress::cancelled())
+            {
+                result = Err(e);
+            }
         }
     }
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {

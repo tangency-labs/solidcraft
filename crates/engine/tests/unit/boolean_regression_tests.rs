@@ -778,7 +778,7 @@ fn a_pocket_of_an_outline_drawn_twice_is_cut_without_the_hairline_slivers() {
     const WEIGHTS: [[f64; 4]; 4] = [[0.0, 6.0, 3.0, 1.0], [-6.0, 0.0, 3.0, 3.0], [-3.0, -3.0, 0.0, 6.0], [-1.0, -3.0, -6.0, 0.0]];
     let pairs = || (0..4_usize).flat_map(|i| (0..4_usize).map(move |j| (i, j)));
     let area: f64 = first.iter().map(|c| pairs().map(|(i, j)| WEIGHTS[i][j] * c[i][0] * c[j][1]).sum::<f64>() / 20.0).sum();
-    let around: f64 = first.iter().flat_map(|c| c.windows(2)).map(|w| f64::hypot(w[1][0] - w[0][0], w[1][1] - w[0][1])).sum();
+    let around: f64 = first.iter().flat_map(|c| c.windows(2)).map(|w| (w[1][0] - w[0][0]).det_hypot(w[1][1] - w[0][1])).sum();
     let plate = 100.0 * 100.0 * 10.0;
     for (operation, distance, expected) in [("cut", -4.0, plate - 4.0 * area), ("join", 4.0, plate + 4.0 * area)] {
         let mut s = crate::session();
