@@ -67,6 +67,78 @@ fn between_faces_saves_only_the_common_edge() {
     }
 }
 
+/// #36419. At each section one square less a quarter disc is removed
+/// from the original box. The bevel has gone, so its area is not subtracted.
+#[test]
+fn between_faces_replaces_only_a_named_straight_chamfer() {
+    fn check(s: &mut Session, radius: f64) {
+        let expected = 40. * 30. * 10. - 40. * radius * radius * (1. - std::f64::consts::PI / 4.);
+        assert!((volume(s) - expected).abs() < 1e-6);
+        let state = s.model.state();
+        let body = state.body("Block").unwrap();
+        assert_eq!(body.body.face_count(), 7);
+        let names = solidcraft_doc::naming::face_names(body);
+        let id = s.doc.features.last().unwrap().id;
+        let round = format!("F{id}:blend(F1:+z|F1:-y)");
+        for name in ["F1:+z", "F1:-y", &round] {
+            let face = names.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name} missing from {names:?}"));
+            assert!(solidcraft_doc::naming::face_name_exact(body, face));
+        }
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[20,0,10]],"distance":1,"name":"Bevel"}));
+    run(&mut s, "solid.fillet", json!({"between_faces":[[20,15,10],[20,0,5]],"radius":2,"name":"Round"}));
+    let f = s.doc.features.last().unwrap();
+    let FeatureKind::Fillet { style, edges, faces, .. } = &f.kind else { panic!() };
+    assert_eq!(*style, solidcraft_doc::FilletStyle::AcrossChamfer);
+    assert!(edges.is_empty() && faces.len() == 3);
+    assert_eq!(f.face_names, ["F1:+z", "F1:-y", "F2:blend(F1:+z|F1:-y)"]);
+    check(&mut s, 2.);
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - (12000. - 40. * 0.5)).abs() < 1e-6);
+    run(&mut s, "edit.redo", json!({}));
+    check(&mut s, 2.);
+    run(&mut s, "timeline.edit", json!({"feature":"Bevel","set":{"distance":"1.5 mm"}}));
+    check(&mut s, 2.);
+    run(&mut s, "timeline.edit", json!({"feature":"Round","set":{"radius":"3 mm"}}));
+    check(&mut s, 3.);
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    check(&mut reopened, 3.);
+}
+
+/// The two end faces also touch the strip on opposite edges, but they
+/// did not make the chamfer. A radius of 10 mm would consume the front face.
+#[test]
+fn between_faces_rejects_wrong_supports_and_overflow_without_losing_the_bevel() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[20,0,10]],"distance":1}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for args in [
+        json!({"between_faces":["F1:-x","F1:+x"],"radius":2}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"type":"chord"}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"fit":"reduce"}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":0}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":10}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":10.1,"overflow":"roll_past"}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":1000}),
+    ] {
+        assert!(s.execute("solid.fillet", &args).is_err(), "{args}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    let picks = json!({"between_faces":["F1:-y","F1:+z"],"radius":2});
+    run(&mut s, "solid.fillet", picks.clone());
+    // The new round is a named blend too, but is no longer a chamfer.
+    let rounded = s.doc.to_json();
+    assert!(s.execute("solid.fillet", &picks).is_err());
+    assert_eq!(s.doc.to_json(), rounded);
+}
+
 #[test]
 fn between_faces_refuses_invalid_pairs_without_changing_the_design() {
     let mut s = Session::default();

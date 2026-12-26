@@ -94,6 +94,36 @@ fn shells_to(cases: &[(Section, Section, f64, f64, bool, f64)]) {
     }
 }
 
+/// #39719: a pipe that winds 320 degrees round the Z axis through nine circles, radius 8 to 18,
+/// with both ends open. The inside of the wall is cut by the plane of an end in a curve that runs
+/// once round and meets itself at a corner of the pipe, with a scrap 3e-4 long beside it there. The
+/// whole curve was given up for that scrap and the shell refused. 0.69.0 builds this wall, with this
+/// volume.
+#[test]
+fn a_spiral_pipe_shells_where_its_end_cut_meets_a_corner() {
+    let mut s = crate::session();
+    let mut ends = Vec::new();
+    let mut sections = Vec::new();
+    for k in 0..9 {
+        let angle = f64::from(20 + 40 * k).to_radians();
+        let (x, y) = (angle.det_cos(), angle.det_sin());
+        let r = 8.0 + 10.0 * f64::from(k) / 8.0;
+        let centre = [(46.0 + r) * x, (46.0 + r) * y, 0.0];
+        if k == 0 || k == 8 {
+            ends.push(centre);
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": centre, "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": format!("Sketch{}", k + 1)}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": sections}));
+    run(&mut s, "solid.shell", json!({"faces": ends, "thickness": 1.9}));
+    let said = run(&mut s, "inspect.measure", json!({}));
+    let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - 48019.1).abs() < 0.1, "{got} mm³");
+}
+
 /// #38812: a 60 degree slice of a low cone, radius 100 at the bottom and 20 at the top, 5 high,
 /// shelled inside with no opening. The inside of the cone wall is extended to its tip to meet the
 /// slice's flat sides, and that tip came out a few 1e-12 mm wide or not by the wall's last digits:
