@@ -106,6 +106,12 @@ impl Assembly<'_> {
         &self.instances
     }
 
+    /// Occurrence paths in tree order, omitting the root rows. Each item
+    /// gives its row for [`Self::load_branches`] and the occurrence at that row.
+    pub fn paths(&self) -> impl Iterator<Item = (usize, &Instance)> {
+        self.instances.iter().enumerate().filter(|(_, instance)| instance.occurrence.is_some())
+    }
+
     /// The selected row and its descendants. A repeated occurrence elsewhere
     /// in the tree stays outside the selection.
     pub fn branch(&self, row: usize) -> Result<Range<usize>> {
@@ -235,6 +241,8 @@ pub enum Geometry {
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct Usage {
     pub member_reads: usize,
+    /// File bytes read from member streams, excluding the parent.
+    pub member_bytes: usize,
     pub definitions_loaded: usize,
     pub expanded_bytes: usize,
     pub entities: usize,
@@ -321,12 +329,18 @@ impl Selection<'_> {
         let manifest = serde_json::json!({
             "parent": "assembly.step",
             "excluded_rows": self.excluded().collect::<Vec<_>>(),
+            "excluded_paths": self.excluded_paths().collect::<Vec<_>>(),
             "documents": documents,
         });
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| IoError::Invalid(e.to_string()))?;
         files.push(File { path: "selection.json".into(), bytes });
         checkpoint()?;
         crate::safe_write::write_files_atomic(destination, &files, false).map_err(io)
+    }
+
+    /// Zero-based indices into [`Assembly::paths`] omitted from the selection.
+    pub fn excluded_paths(&self) -> impl Iterator<Item = usize> + '_ {
+        self.assembly.paths().enumerate().filter_map(|(path, (row, _))| self.rows.get(row).is_some_and(|selected| !selected).then_some(path))
     }
 
     /// Rows outside the selected branches, in tree order.
@@ -525,6 +539,7 @@ fn read_member(path: &str, depth: usize, budget: &mut Limits, usage: &mut Usage)
                 Err(e) => return Ok(Some(e)),
             };
             spend(&mut budget.bytes, n, "expanded bytes")?;
+            usage.member_bytes += n;
             design::check_step_importable_bytes(bytes.len().saturating_add(n))?;
             bytes.extend_from_slice(block.get(..n).ok_or_else(|| IoError::Invalid("invalid STEP block size".into()))?);
             if let Some(watch) = watch::current() {

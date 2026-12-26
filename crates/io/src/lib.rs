@@ -118,6 +118,9 @@ mod legacy_dir;
 pub mod library;
 pub mod library_files;
 pub mod limits;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../examples/linked_step/fixture.rs"]
+mod linked_step_fixture;
 pub mod markups;
 pub mod mjcf;
 #[cfg(test)]
@@ -5040,6 +5043,7 @@ ENDSEC;END-ISO",
         assert!(!destination.join("parts/missing.step").exists());
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("selection.json")).unwrap()).unwrap();
         assert_eq!(manifest["excluded_rows"], serde_json::json!([0, 2]));
+        assert_eq!(manifest["excluded_paths"], serde_json::json!([1]));
         assert_eq!(manifest["documents"][1]["state"], "missing");
         let reopened = inspect(&saved, Limits::default()).unwrap();
         assert_eq!(reopened.instances(), assembly.instances());
@@ -5111,6 +5115,54 @@ ENDSEC;END-ISO",
         let result = watch::watching(Arc::new(Stop(AtomicBool::new(false))), || step_links::inspect(LINKED_STEP, Default::default()));
         assert!(matches!(result, Err(e) if e.to_string().contains("cancelled")));
         assert_eq!(step_links::inspect(LINKED_STEP, Default::default()).unwrap().instances().len(), 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_step_workload_selects_three_paths_but_reads_two_members() {
+        use crate::linked_step_fixture::{member, parent};
+        use solidcraft_kernel::api::record::step::product::{Frame, Transformation};
+        use step_links::{Geometry, Limits, inspect};
+
+        // Same generator as the manual workload. Only two small members
+        // exist. Paths 0 and 4 share pin 0, path 9 uses pin 1.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let parts = dir.path().join("parts");
+        std::fs::create_dir(&parts).unwrap();
+        const SIZE: usize = 64 * 1024;
+        for i in [0, 1] {
+            let bytes = member(i, SIZE).unwrap();
+            assert_eq!(bytes.len(), SIZE);
+            std::fs::write(parts.join(format!("pin-{i:03}.step")), bytes).unwrap();
+        }
+        let bytes = parent(4, 10, None).unwrap();
+        let inventory = inspect(bytes.as_bytes(), Limits::default()).unwrap();
+        assert_eq!(inventory.instances().len(), 11);
+        let paths: Vec<_> = inventory.paths().map(|(row, _)| row).collect();
+        let selected = inventory.load_branches(root, &[paths[0], paths[4], paths[9]], None).unwrap();
+        assert_eq!(selected.excluded_paths().collect::<Vec<_>>(), [1, 2, 3, 5, 6, 7, 8]);
+        assert_eq!(selected.usage().member_bytes, 2 * SIZE);
+        assert_eq!(selected.usage().member_reads, 2);
+        assert_eq!(selected.usage().definitions_loaded, 2);
+        assert_eq!(selected.usage().expanded_bytes, bytes.len() + 2 * SIZE);
+        let Some(Geometry::Loaded(pin)) = selected.geometry(10, 1013) else { panic!("pin 1 not loaded") };
+        let bounds = pin.import.bodies[0].body.exact_bounds().unwrap();
+        assert!((bounds.max.z - bounds.min.z - 2.).abs() < 1e-8);
+        let tree = inventory.structure();
+        let link = &tree.links[tree.occurrences[9].placements[0]];
+        let Some(Transformation::Items { item_2: Frame::Placement(at), .. }) = &link.transformation else { panic!("pin 1 not placed") };
+        assert_eq!(at.origin, [90., 0., 0.]);
+        assert!(matches!(selected.geometry(3, 1023), Some(Geometry::Pending)));
+
+        let missing = parent(4, 10, Some(1)).unwrap();
+        let inventory = inspect(missing.as_bytes(), Limits::default()).unwrap();
+        let repeated = inventory.load_branch(root, 0).unwrap();
+        assert_eq!(inventory.instances().len(), 11);
+        assert_eq!((1..=10).filter(|row| matches!(repeated.geometry(*row, 1013), Some(Geometry::Missing))).count(), 3);
+        assert_eq!(repeated.usage().member_reads, 1);
+        let limited = inspect(bytes.as_bytes(), Limits { bytes: bytes.len() + 2 * SIZE - 1, ..Default::default() }).unwrap();
+        assert!(limited.load_branches(root, &[1, 5, 10], None).is_err());
     }
 
     /// A frame holding a plate and two posts, whose solids carry the names of the last feature
