@@ -807,11 +807,22 @@ impl Reader<'_> {
 /// known, and a wall face bounding it (for orienting open boundary chains).
 struct Piece(Vec<Vec3>, Vec<Seg2>, Option<usize>);
 
-/// Whether round wall `f`, run on along its axis past its ends through what an older cut left
-/// empty, comes out of the sheet at depth `side`: the hole goes through there, and would show it
+/// Whether round wall `f`, run on along its axis or round it past its ends through what an older
+/// cut left empty, comes out of the sheet at depth `side`: the hole goes through there, and would show it
 /// had it been cut first.
 fn runs_on_to(now: &Body, q: &Query, slab: &dyn Fibers, f: usize, side: f64, tol: f64, sag: f64) -> Result<bool, String> {
-    let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(now, f) else { return Ok(false) };
+    let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(now, f) else { return Ok(false) };
+    let axis = axis.vec();
+    // The wall's point `s` on from `p`, along the axis or round it.
+    let on = |p: Vec3, round: bool, s: f64| {
+        if !round {
+            return p + axis * s;
+        }
+        let along = axis * (p - origin).dot(axis);
+        let out = p - origin - along;
+        let (sin, cos) = (s / radius).det_sin_cos();
+        origin + along + out * cos + axis.cross(out) * sin
+    };
     let t = slab.thickness();
     let step = t / 16.0;
     let outside = |p: Vec3| now.classify_point(p).map(|c| c == solidcraft_kernel::PointClass::Outside).map_err(|e| e.to_string());
@@ -822,18 +833,19 @@ fn runs_on_to(now: &Body, q: &Query, slab: &dyn Fibers, f: usize, side: f64, tol
             if slab.depth(p).is_none_or(|d| d.w <= tol * 10.0 || d.w >= t - tol * 10.0) {
                 continue;
             }
-            for way in [axis.vec(), -axis.vec()] {
+            for (round, way) in [(false, step), (false, -step), (true, step), (true, -step)] {
+                let on = |k: f64| on(p, round, k * way);
                 let mut last = 0.0;
-                for k in 1..=64 {
-                    let at = f64::from(k) * step;
-                    let Some(d) = slab.depth(p + way * at) else { break };
+                for k in 1..=128 {
+                    let at = f64::from(k);
+                    let Some(d) = slab.depth(on(at)) else { break };
                     if (d.w - side).abs() > tol * 10.0 && d.w > 0.0 && d.w < t {
                         last = at;
                         continue;
                     }
                     // Out of the sheet: at the face looked for, with nothing but the gap before it.
                     let reaches = if side > 0.0 { d.w >= t - tol * 10.0 } else { d.w <= tol * 10.0 };
-                    if reaches && last > 0.0 && outside(p + way * (0.5 * step))? && outside(p + way * (0.5 * last))? && outside(p + way * last)? {
+                    if reaches && last > 0.0 && outside(on(0.5))? && outside(on(0.5 * last))? && outside(on(last))? {
                         return Ok(true);
                     }
                     break;
