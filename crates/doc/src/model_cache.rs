@@ -904,6 +904,9 @@ impl Writer {
         if self.keep_moved && !st.moved.is_empty() {
             r["moved"] = serde_json::to_value(&st.moved).ok()?;
         }
+        if !st.joint_welds.is_empty() {
+            r["joint_welds"] = serde_json::to_value(&st.joint_welds).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -1626,6 +1629,19 @@ impl SavedModel {
                     }
                     None => BTreeMap::new(),
                 },
+                // Kept since joint plate welds (#21885); a model saved before has none.
+                joint_welds: match s.get("joint_welds") {
+                    None => Vec::new(),
+                    Some(v) => {
+                        let welds: Vec<crate::joint_plate::JointWeld> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if welds.len() > crate::joint_plate::MAX_WELD_RUNS
+                            || welds.iter().any(|w| w.points.len() > crate::joint_plate::MAX_RUN_POINTS)
+                        {
+                            return Err(bad("saved model: weld run"));
+                        }
+                        welds
+                    }
+                },
                 // Kept since frame trims (#4003); a model saved before keeps no members.
                 frame_members: match s.get("frame_members") {
                     None => Vec::new(),
@@ -1681,6 +1697,8 @@ impl SavedModel {
                 // A Tab and Slot's report is for the evaluation that made it too.
                 tab_slots: BTreeMap::new(),
                 mating: BTreeMap::new(),
+                // A Joint Plate's checks are computed when the feature evaluates.
+                joint_plate_checks: BTreeMap::new(),
                 plane_trim_pieces: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
@@ -4188,5 +4206,46 @@ mod tests {
         let another_build = Model::adopt_inner(&doc, &thinned, false, true).expect("fingerprints_match=false falls back cleanly");
         assert!(another_build.last_recomputed > 0);
         assert!(!another_build.has_unkept());
+    }
+
+    /// A saved model holding the one state `st`, as [`Model::saved_now`] writes it.
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn saved_state(st: ModelState) -> SavedModel {
+        let mut w = Writer::default();
+        assert_eq!(w.state(&Arc::new(st)), Some(0));
+        let records = json!({
+            "features": [], "states": w.states, "model_bodies": w.model_bodies, "names": w.names, "sketches": w.sketches,
+            "surface_sheets": w.surface_sheets, "threads": w.threads, "rounds": w.rounds,
+            "sketch_key_sets": w.sketch_key_sets, "named_faces": w.named_faces,
+        });
+        SavedModel { records, bodies: w.bodies }
+    }
+
+    /// A state's joint plate weld runs are written and read back as they were; a run of more
+    /// points than the kernel gives is refused, as bad data.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn joint_welds_round_trip_through_a_saved_model() {
+        use crate::joint_plate::{JointWeld, JointWeldKind};
+        let run = |points: usize| JointWeld {
+            feature: 7,
+            plate: "Joint plate".into(),
+            kind: JointWeldKind::Flare,
+            size: None,
+            length: 12.5,
+            member: Some(1),
+            hidden: true,
+            points: (0..points).map(|i| Vec3::new(i as f64, 0.5, -50.0)).collect(),
+        };
+        let welds = vec![run(2), JointWeld { kind: JointWeldKind::Fillet, size: Some(6.0), member: None, hidden: false, ..run(3) }];
+        let saved = saved_state(ModelState { joint_welds: welds.clone(), ..Default::default() });
+        let states = saved.states().unwrap();
+        assert_eq!(states.first().map(|s| &s.joint_welds), Some(&welds));
+        // A state without runs writes no key, and reads back none.
+        let saved = saved_state(ModelState::default());
+        assert!(saved.records["states"][0].get("joint_welds").is_none());
+        assert!(saved.states().unwrap()[0].joint_welds.is_empty());
+        let saved = saved_state(ModelState { joint_welds: vec![run(crate::joint_plate::MAX_RUN_POINTS + 1)], ..Default::default() });
+        assert!(saved.states().is_err());
     }
 }

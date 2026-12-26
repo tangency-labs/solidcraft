@@ -100,6 +100,11 @@ pub trait ToolBody {
         None
     }
 
+    /// The pointer is on the row that published `target`. A host without a pointer: never.
+    fn pointer_on_row(&self, _target: &str) -> bool {
+        false
+    }
+
     fn separator(&mut self) {}
     fn highlighted<'a>(&mut self, _name: &str, _lit: bool, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
         self.show(fields)

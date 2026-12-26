@@ -1,11 +1,11 @@
 //! The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
-//! from it.
+//! from it; whether two planes are one, and loops carried from one to the other.
 
-use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
 use crate::rigid::{Rigid2, Rigid3};
-use crate::vec_geom::{Vec2Geom, Vec3Geom};
+use crate::vec_geom::{Vec2Geom, Vec3Geom, same_way};
 
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 /// from it.
@@ -538,6 +538,75 @@ pub fn point_on_both(
     None
 }
 
+/// Whether `b` lies on the plane `a`: `a`'s normal points the same way as the unit `normal`
+/// ([`same_way`] within `cos_tol`), and `b_origin` is less than `dist_tol` from `a` along `normal`.
+/// `false` for numbers that are not finite.
+#[must_use]
+pub fn same_plane(a: &Plane, normal: Vec3, b_origin: Vec3, cos_tol: f64, dist_tol: f64) -> bool {
+    same_way(a.normal(), normal, cos_tol) && (a.origin - b_origin).dot(normal).abs() < dist_tol
+}
+
+/// `loops` in `from`'s coordinates, in `to`'s: the two planes are the same plane, with the same
+/// normal, and only their origins and the turn of their axes differ. Points move by that shift and
+/// turn, an arc's start turns by the angle from `from`'s x axis to `to`'s. Degenerate planes give
+/// loops that are not finite, or turned by no angle; never a panic.
+#[must_use]
+pub fn remap_loops(loops: &[Loop2], from: &Plane, to: &Plane) -> Vec<Loop2> {
+    let delta = from.origin - to.origin;
+    let tx = delta.dot(to.x);
+    let ty = delta.dot(to.y);
+    let c_xx = from.x.dot(to.x);
+    let c_xy = from.x.dot(to.y);
+    let c_yx = from.y.dot(to.x);
+    let c_yy = from.y.dot(to.y);
+    let angle = crate::det::atan2(c_xy, c_xx);
+    let map = |p: Vec2| Vec2::new(tx + p.x * c_xx + p.y * c_yx, ty + p.x * c_xy + p.y * c_yy);
+    loops
+        .iter()
+        .map(|lp| Loop2 {
+            segs: lp
+                .segs
+                .iter()
+                .map(|seg| match *seg {
+                    Seg2::Line { a, b } => Seg2::Line {
+                        a: map(a),
+                        b: map(b),
+                    },
+                    Seg2::Arc {
+                        center,
+                        radius,
+                        start,
+                        sweep,
+                    } => Seg2::Arc {
+                        center: map(center),
+                        radius,
+                        start: start + angle,
+                        sweep,
+                    },
+                    Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic {
+                        p0: map(p0),
+                        p1: map(p1),
+                        p2: map(p2),
+                        p3: map(p3),
+                    },
+                    Seg2::Conic { a, apex, b, w } => Seg2::Conic {
+                        a: map(a),
+                        apex: map(apex),
+                        b: map(b),
+                        w,
+                    },
+                    Seg2::Bezier { n, mut p } => {
+                        for q in p.iter_mut().take(usize::from(n) + 1) {
+                            *q = map(*q);
+                        }
+                        Seg2::Bezier { n, p }
+                    }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 /// How a flat face is carried onto a target plane (Replace Face with a plane target).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FaceOntoPlane {
@@ -761,6 +830,84 @@ mod plane_cut_tests {
         assert!(cut.split_span((12.0, 29.0)).is_none());
         assert!(transverse_cut(&frame, origin, Vec2::X, 12.0, &tool).is_none());
         assert!(transverse_cut(&frame, origin, Vec2::Y, 30.0, &tool).is_none());
+    }
+}
+
+#[cfg(test)]
+mod remap_tests {
+    use std::f64::consts::FRAC_PI_2;
+
+    use super::*;
+
+    fn v(x: f64, y: f64) -> Vec2 {
+        Vec2::new(x, y)
+    }
+
+    /// Between two coplanar planes, the second turned 90°, (1, 0) maps to (0, -1) and an arc's start
+    /// turns by the same -90°. The same plane 1 mm off, or facing the other way, is not the same
+    /// plane; degenerate planes and empty loops give no panic.
+    #[test]
+    fn loops_remap_between_coplanar_planes() {
+        let from = Plane::XY;
+        let to = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::new(0.0, 1.0, 0.0),
+            y: Vec3::new(-1.0, 0.0, 0.0),
+        };
+        assert!(same_plane(&from, Vec3::Z, to.origin, 1e-9, 1e-7));
+        assert!(!same_plane(
+            &from,
+            Vec3::Z,
+            Vec3::new(0.0, 0.0, 1.0),
+            1e-9,
+            1e-7
+        ));
+        assert!(!same_plane(&from, -Vec3::Z, to.origin, 1e-9, 1e-7));
+        assert!(!same_plane(
+            &from,
+            Vec3::new(f64::NAN, 0.0, 0.0),
+            to.origin,
+            1e-9,
+            1e-7
+        ));
+        let loops = [Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: v(1.0, 0.0),
+                    b: v(0.0, 0.0),
+                },
+                Seg2::Arc {
+                    center: v(0.0, 0.0),
+                    radius: 1.0,
+                    start: 0.3,
+                    sweep: 1.0,
+                },
+            ],
+        }];
+        let out = remap_loops(&loops, &from, &to);
+        assert_eq!(
+            out[0].segs[0],
+            Seg2::Line {
+                a: v(0.0, -1.0),
+                b: v(0.0, 0.0)
+            }
+        );
+        assert_eq!(
+            out[0].segs[1],
+            Seg2::Arc {
+                center: v(0.0, 0.0),
+                radius: 1.0,
+                start: 0.3 - FRAC_PI_2,
+                sweep: 1.0
+            }
+        );
+        assert!(remap_loops(&[], &from, &to).is_empty());
+        let flat = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::ZERO,
+            y: Vec3::ZERO,
+        };
+        assert_eq!(remap_loops(&loops, &flat, &to).len(), 1);
     }
 }
 

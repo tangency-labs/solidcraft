@@ -318,6 +318,8 @@ const CUT: CornerCut = CornerCut {
     cutback: 1.0,
     max_angle: 170.0 * PI / 180.0,
     share: 0.45,
+    sharp_angle: 0.0,
+    sharp_cutback: 0.0,
 };
 
 #[test]
@@ -369,6 +371,7 @@ const LIMITS: OutlineLimits = OutlineLimits {
     arc_tolerance: 0.5,
     open: PI - 1e-6,
     min_gap: PI / 180.0,
+    shallow_angle: 30.0 * PI / 180.0,
 };
 
 #[test]
@@ -378,6 +381,31 @@ fn plate_outline_of_a_t_joint() {
     assert_eq!(o.boundary.segs.len(), 3, "{o:?}");
     // The triangle (260, -50), (0, 260), (-260, -50).
     assert!((o.boundary.signed_area() - 80600.0).abs() < 1e-6, "{o:?}");
+}
+
+/// Arc edges with a gap over 120° (#32043's review): a chord through the joint and a brace at
+/// 138.45°, reach 180, keep the one arc through the three corners that the corners sit on, as before
+/// square ends, rather than straight edges with square ends.
+#[test]
+fn plate_outline_arc_over_a_wide_gap_keeps_its_circle() {
+    let brace = det::atan2(344.9022, -389.1561).to_degrees();
+    let arms = [arm(0.0, true), arm(brace, false)].map(|a| Arm { reach: 180.0, ..a });
+    let o = plate_outline(&arms, &OutlineShape { arc: true, ..SHAPE }, &LIMITS).unwrap();
+    assert!(!o.arc_refused, "{o:?}");
+    let radii: Vec<f64> = o
+        .boundary
+        .segs
+        .iter()
+        .filter_map(|s| match s {
+            Seg2::Arc { radius, .. } => Some(*radius),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !radii.is_empty() && radii.iter().all(|r| (r - 184.977).abs() < 1e-3),
+        "{o:?}"
+    );
+    assert!((o.boundary.signed_area() - 69374.17).abs() < 0.01, "{o:?}");
 }
 
 #[test]
@@ -442,6 +470,7 @@ fn hole_runs_keep_clear_of_the_edge_and_the_other_strip() {
         10.0,
         &[along_y(20.0, None)],
         10.0,
+        |_, _| true,
     );
     assert_eq!(runs, [(-90.0, -20.0), (20.0, 90.0)]);
     // Degenerate: an empty loop, or no samples.
@@ -455,6 +484,7 @@ fn hole_runs_keep_clear_of_the_edge_and_the_other_strip() {
         10.0,
         &[],
         10.0,
+        |_, _| true,
     );
     assert!(none.is_empty());
     let none = hole_runs(
@@ -467,6 +497,7 @@ fn hole_runs_keep_clear_of_the_edge_and_the_other_strip() {
         10.0,
         &[],
         10.0,
+        |_, _| true,
     );
     assert!(none.is_empty());
 }
@@ -717,4 +748,592 @@ fn circle_loops_are_one_clockwise_arc_each() {
     for r in [0.0, -1.0, f64::NAN] {
         assert!(circle_loops(&[v(0.0, 0.0)], r).is_empty(), "{r}");
     }
+}
+
+/// A line from `a` to `b` with its unit direction, as [`line_meets_inside`] takes it.
+fn line(a: Vec2, b: Vec2) -> (Vec2, Vec2, Vec2) {
+    (a, b, (b - a) * (1.0 / (b - a).length()))
+}
+
+#[test]
+fn line_meets_inside_gives_meets_on_both_lines_or_just_past_an_end() {
+    // Two crossing segments meet at their crossing point.
+    let x = line_meets_inside(
+        &[
+            line(v(-5.0, 1.0), v(5.0, 1.0)),
+            line(v(2.0, -4.0), v(2.0, 6.0)),
+        ],
+        0.1,
+    );
+    assert_eq!(x, [v(2.0, 1.0)]);
+    // A meet at an end, or past one by less than `tol`, is a meet; past it by more is not.
+    let near_end = [
+        line(v(0.0, 0.0), v(10.0, 0.0)),
+        line(v(10.05, -5.0), v(10.05, 5.0)),
+    ];
+    assert_eq!(line_meets_inside(&near_end, 0.1), [v(10.05, 0.0)]);
+    assert!(line_meets_inside(&near_end, 0.01).is_empty());
+    let on_end = [
+        line(v(0.0, 0.0), v(10.0, 0.0)),
+        line(v(4.0, 0.0), v(4.0, 5.0)),
+    ];
+    assert_eq!(line_meets_inside(&on_end, 0.1), [v(4.0, 0.0)]);
+    // Two branches starting 0.4 short of where their lines meet, pointing away.
+    let apart = [
+        line(v(0.4, 0.0), v(300.0, 0.0)),
+        line(v(0.0, 0.4), v(0.0, 300.0)),
+    ];
+    assert_eq!(line_meets_inside(&apart, 0.5), [v(0.0, 0.0)]);
+    assert!(line_meets_inside(&apart, 0.3).is_empty());
+    // Segments whose lines meet beyond them don't cross.
+    let short = [
+        line(v(0.0, 0.0), v(1.0, 0.0)),
+        line(v(4.0, -1.0), v(4.0, 1.0)),
+    ];
+    assert!(line_meets_inside(&short, 0.1).is_empty());
+    // Every pair, in order: three lines of a triangle's sides extended.
+    let three = [
+        line(v(-10.0, 0.0), v(10.0, 0.0)),
+        line(v(-1.0, -10.0), v(-1.0, 10.0)),
+        line(v(3.0, -10.0), v(3.0, 10.0)),
+    ];
+    assert_eq!(line_meets_inside(&three, 0.1), [v(-1.0, 0.0), v(3.0, 0.0)]);
+    // Degenerate: parallel lines, no lines, a NaN direction.
+    let parallel = [
+        line(v(0.0, 0.0), v(10.0, 0.0)),
+        line(v(0.0, 1.0), v(10.0, 1.0)),
+    ];
+    assert!(line_meets_inside(&parallel, 0.1).is_empty());
+    assert!(line_meets_inside(&[], 0.1).is_empty());
+    let nan = (v(-5.0, 1.0), v(5.0, 1.0), v(f64::NAN, 0.0));
+    assert!(line_meets_inside(&[nan, line(v(2.0, -4.0), v(2.0, 6.0))], 0.1).is_empty());
+}
+
+#[test]
+fn lines_near_finds_every_segment_through_a_point() {
+    // A star of 7 lines through (3, 4): all 7, in order.
+    let c = v(3.0, 4.0);
+    let star: Vec<(Vec2, Vec2)> = (0..7)
+        .map(|k| {
+            let d = Vec2::new(det::cos(f64::from(k) * 0.4), det::sin(f64::from(k) * 0.4));
+            (c - d * 10.0, c + d * 10.0)
+        })
+        .collect();
+    assert_eq!(lines_near(&star, c, 1e-6), [0, 1, 2, 3, 4, 5, 6]);
+    // As segments: one ending short of the point is not near it; one ending at it is.
+    let segs = [
+        (v(0.0, 0.0), v(10.0, 0.0)),
+        (v(5.0, 1.0), v(5.0, 9.0)),
+        (v(5.0, 0.05), v(5.0, 9.0)),
+        (v(-5.0, 0.0), v(5.0, 0.0)),
+    ];
+    assert_eq!(lines_near(&segs, v(5.0, 0.0), 0.1), [0, 2, 3]);
+    // Degenerate: no lines, a NaN point, a zero-length line at the point.
+    assert!(lines_near(&[], c, 0.1).is_empty());
+    assert!(lines_near(&star, v(f64::NAN, 0.0), 0.1).is_empty());
+    assert_eq!(lines_near(&[(c, c)], c, 0.1), [0]);
+}
+
+#[test]
+fn distances_to_measures_each_point() {
+    let d = distances_to(&[v(3.0, 4.0), v(0.0, 0.0), v(-6.0, 8.0)], v(0.0, 0.0));
+    assert_eq!(d, [5.0, 0.0, 10.0]);
+    assert!(distances_to(&[], v(1.0, 1.0)).is_empty());
+    // Degenerate: a NaN point's distance is NaN; nothing panics.
+    assert!(distances_to(&[v(f64::NAN, 0.0)], v(0.0, 0.0))[0].is_nan());
+}
+
+#[test]
+fn bore_point_sits_on_the_bore_half_way_through_the_depth() {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let p = bore_point(Vec3::new(0.0, 0.0, 0.0), z, 5.0, (0.0, 10.0)).expect("a point");
+    assert!((p.z - 5.0).abs() <= 1e-12, "{p:?}");
+    assert!((det::hypot(p.x, p.y) - 5.0).abs() <= 1e-12, "{p:?}");
+    // Down a tilted axis from an offset origin: still `radius` off the axis, half way along it.
+    let (o, d) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 0.6, -0.8));
+    let p = bore_point(o, d, 2.0, (4.0, 6.0)).expect("a point");
+    let along = (p - o).dot(d);
+    assert!((along - 5.0).abs() <= 1e-12, "{p:?}");
+    assert!(((p - o - d * along).length() - 2.0).abs() <= 1e-12, "{p:?}");
+    // Degenerate: a zero or NaN direction gives no point.
+    assert_eq!(
+        bore_point(o, Vec3::new(0.0, 0.0, 0.0), 5.0, (0.0, 10.0)),
+        None
+    );
+    assert_eq!(
+        bore_point(o, Vec3::new(f64::NAN, 0.0, 1.0), 5.0, (0.0, 10.0)),
+        None
+    );
+}
+
+#[test]
+fn hole_runs_take_the_callers_test_too() {
+    let runs = hole_runs(
+        &along_x(10.0, None),
+        0.0,
+        -100.0,
+        0.5,
+        401,
+        &square(-100.0, 100.0),
+        10.0,
+        &[],
+        10.0,
+        |along, _| along >= 0.0,
+    );
+    assert_eq!(runs, [(0.0, 90.0)]);
+}
+
+#[test]
+fn plate_outline_of_a_butt_joint_is_a_rectangle() {
+    let o = plate_outline(&[arm(0.0, false), arm(180.0, false)], &SHAPE, &LIMITS).unwrap();
+    assert!(!o.arc_refused);
+    assert_eq!(o.boundary.segs.len(), 4, "{o:?}");
+    assert!(
+        (o.boundary.signed_area() - 520.0 * 100.0).abs() < 1e-6,
+        "{o:?}"
+    );
+    let arc = OutlineShape { arc: true, ..SHAPE };
+    assert!(
+        plate_outline(&[arm(0.0, false), arm(180.0, false)], &arc, &LIMITS)
+            .unwrap()
+            .arc_refused
+    );
+}
+
+#[test]
+fn cut_corners_cuts_sharp_corners_by_their_own_cut_back() {
+    // The right triangle (0, 0), (10, 0), (0, 10): two 45° corners and one 90° corner.
+    let c = [v(0.0, 0.0), v(10.0, 0.0), v(0.0, 10.0)];
+    let tri = Loop2 {
+        segs: c
+            .iter()
+            .zip(c.iter().cycle().skip(1))
+            .map(|(&a, &b)| Seg2::Line { a, b })
+            .collect(),
+    };
+    let sharp = CornerCut {
+        cutback: 0.0,
+        sharp_angle: 60.0 * PI / 180.0,
+        sharp_cutback: 0.5,
+        ..CUT
+    };
+    let (cut, limited) = cut_corners(&tri, &sharp);
+    assert!(!limited);
+    // Only the two 45° corners are cut: a triangle becomes a pentagon.
+    assert_eq!(cut.segs.len(), 5, "{cut:?}");
+    assert!(cut.signed_area() < 50.0);
+}
+
+#[test]
+fn shared_end_finds_a_collinear_butt_joint() {
+    let x = v(1.0, 0.0);
+    let left = (v(-10.0, 0.0), v(0.0, 0.0), x);
+    let right = (v(0.2, 0.0), v(10.0, 0.0), x);
+    let j = shared_end(&[left, right], 0.5).unwrap();
+    assert!(j.distance(v(0.1, 0.0)) < 1e-15, "{j:?}");
+    // Ends 1 apart, and side by side: no shared end.
+    let apart = (v(1.0, 0.0), v(10.0, 0.0), x);
+    assert_eq!(shared_end(&[left, apart], 0.5), None);
+    let beside = (v(-10.0, 3.0), v(0.0, 3.0), x);
+    assert_eq!(shared_end(&[left, beside], 0.5), None);
+    // Degenerate: no lines, and a NaN end.
+    assert_eq!(shared_end(&[], 0.5), None);
+    let nan = (v(f64::NAN, 0.0), v(10.0, 0.0), x);
+    assert_eq!(shared_end(&[left, nan], 0.5), None);
+}
+
+fn seg_line(a: (f64, f64), b: (f64, f64)) -> Seg2 {
+    Seg2::Line {
+        a: v(a.0, a.1),
+        b: v(b.0, b.1),
+    }
+}
+
+#[test]
+fn join_mitres_a_square_corner_along_its_bisector() {
+    let (a, b) = (
+        seg_line((-10.0, 0.0), (0.0, 0.0)),
+        seg_line((0.0, 0.0), (0.0, 10.0)),
+    );
+    // The plate on the left: the convex corner's mitre points into it, √2 long, so the point `w`
+    // in from both edges is the corner plus `w m`.
+    let Some(BevelJoin::Mitre(m)) = bevel_join(&a, &b, 1.0, 1.0, 1e-6) else {
+        panic!("not a mitre");
+    };
+    assert!((m.length() - 2f64.sqrt()).abs() <= 1e-12, "{m:?}");
+    assert!((m - v(-1.0, 1.0)).length() <= 1e-12, "{m:?}");
+    // The plate on the right: a reflex corner, its mitre's reach (1) under either piece's length.
+    assert_eq!(
+        bevel_join(&a, &b, -1.0, 1.0, 1e-6),
+        Some(BevelJoin::Mitre(v(1.0, -1.0)))
+    );
+    // Reaching past the shorter piece, it ends square.
+    assert_eq!(
+        bevel_join(&a, &b, -1.0, 20.0, 1e-6),
+        Some(BevelJoin::Square)
+    );
+    // A corner touching an arc ends square.
+    assert_eq!(
+        bevel_join(&a, &quarter(FRAC_PI_2), 1.0, 1.0, 1e-6),
+        Some(BevelJoin::Square)
+    );
+}
+
+#[test]
+fn join_refuses_a_hairpin() {
+    let (a, b) = (
+        seg_line((0.0, 0.0), (10.0, 0.0)),
+        seg_line((10.0, 0.0), (0.0, 0.0)),
+    );
+    assert_eq!(bevel_join(&a, &b, 1.0, 1.0, 1e-6), None);
+    // Degenerate: a piece of no length, or a NaN end, has no tangent.
+    let point = seg_line((10.0, 0.0), (10.0, 0.0));
+    assert_eq!(bevel_join(&a, &point, 1.0, 1.0, 1e-6), None);
+    let nan = seg_line((10.0, 0.0), (f64::NAN, 5.0));
+    assert_eq!(bevel_join(&a, &nan, 1.0, 1.0, 1e-6), None);
+}
+
+#[test]
+fn joined_merges_collinear_lines_and_arcs_of_one_circle() {
+    let lines = [
+        seg_line((0.0, 0.0), (1.0, 0.0)),
+        seg_line((1.0, 0.0), (3.0, 0.0)),
+    ];
+    assert_eq!(
+        joined_pieces(&lines),
+        vec![seg_line((0.0, 0.0), (3.0, 0.0))]
+    );
+    let arc = |start: f64, sweep: f64| Seg2::Arc {
+        center: v(0.0, 0.0),
+        radius: 5.0,
+        start,
+        sweep,
+    };
+    assert_eq!(
+        joined_pieces(&[arc(0.0, 0.5), arc(0.5, 0.25)]),
+        vec![arc(0.0, 0.75)]
+    );
+    // A turn, or an arc back the other way, stays two pieces.
+    let turn = [
+        seg_line((0.0, 0.0), (1.0, 0.0)),
+        seg_line((1.0, 0.0), (1.0, 1.0)),
+    ];
+    assert_eq!(joined_pieces(&turn), turn.to_vec());
+    assert_eq!(joined_pieces(&[arc(0.0, 0.5), arc(0.5, -0.25)]).len(), 2);
+    // Degenerate: no pieces give none.
+    assert!(joined_pieces(&[]).is_empty());
+}
+
+#[test]
+fn wedge_triangle_is_counter_clockwise_with_half_its_legs_area() {
+    for (land, face, edge, inner) in [
+        (-8.0, 0.0, 0.0, 8.0),
+        (-8.0, 0.0, 0.0, -8.0),
+        (-2.0, -10.0, 50.0, 42.0),
+        (-2.0, -10.0, 50.0, 58.0),
+    ] {
+        let t = wedge_triangle(land, face, edge, inner);
+        assert_eq!(t.segs.len(), 3);
+        let want = 0.5 * f64::abs(face - land) * f64::abs(inner - edge);
+        assert!((t.signed_area() - want).abs() <= 1e-12, "{t:?}");
+    }
+    // Degenerate: a bevel of no width is a triangle of no area.
+    assert!(wedge_triangle(-8.0, 0.0, 3.0, 3.0).signed_area().abs() <= 1e-12);
+}
+
+#[test]
+fn upright_stands_a_plane_on_a_direction() {
+    let p = upright_plane(&at_50(), v(4.0, 5.0), v(0.0, 1.0));
+    assert_eq!(p.origin, Vec3::new(4.0, 5.0, 50.0));
+    assert_eq!(p.x, Vec3::new(0.0, 1.0, 0.0));
+    assert_eq!(p.y, Vec3::new(0.0, 0.0, 1.0));
+    assert!(plane_is_orthonormal(&upright_plane(
+        &tilted(),
+        v(1.0, 2.0),
+        v(0.6, 0.8)
+    )));
+    // Degenerate: a zero direction gives a plane that is not orthonormal; nothing panics.
+    assert!(!plane_is_orthonormal(&upright_plane(
+        &at_50(),
+        v(1.0, 1.0),
+        v(0.0, 0.0)
+    )));
+}
+
+#[test]
+fn line_tool_sections_end_square_or_on_the_mitre() {
+    let (a, b) = (v(0.0, 0.0), v(30.0, 0.0));
+    let [s, e] = line_tool_sections(
+        &at_50(),
+        a,
+        b,
+        BevelJoin::Square,
+        BevelJoin::Square,
+        -8.0,
+        0.0,
+        8.0,
+        1.0,
+    )
+    .expect("two sections");
+    // Square ends: each section's x across the edge into the plate, y the plane's normal.
+    assert_eq!(s.plane.origin, Vec3::new(0.0, 0.0, 50.0));
+    assert_eq!(e.plane.origin, Vec3::new(30.0, 0.0, 50.0));
+    for t in [&s, &e] {
+        assert_eq!(t.plane.x, Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(t.plane.y, Vec3::new(0.0, 0.0, 1.0));
+        assert!((t.profile.signed_area() - 32.0).abs() <= 1e-12, "{t:?}");
+    }
+    // A mitre of (−1, 1) at the end: its section runs along the bisector, √2 times as wide.
+    let [_, e] = line_tool_sections(
+        &at_50(),
+        a,
+        b,
+        BevelJoin::Square,
+        BevelJoin::Mitre(v(-1.0, 1.0)),
+        -8.0,
+        0.0,
+        8.0,
+        1.0,
+    )
+    .expect("two sections");
+    let h = 0.5f64.sqrt();
+    assert!(
+        (e.plane.x - Vec3::new(-h, h, 0.0)).length() <= 1e-12,
+        "{e:?}"
+    );
+    assert!(
+        (e.profile.signed_area() - 0.5 * 8.0 * 8.0 * 2f64.sqrt()).abs() <= 1e-9,
+        "{e:?}"
+    );
+    // Degenerate: a line of no length has no sections.
+    assert!(
+        line_tool_sections(
+            &at_50(),
+            a,
+            a,
+            BevelJoin::Square,
+            BevelJoin::Square,
+            -8.0,
+            0.0,
+            8.0,
+            1.0
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn arc_tool_section_stands_radially_at_the_arc_s_higher_end() {
+    let s = arc_tool_section(
+        &at_50(),
+        v(0.0, 0.0),
+        50.0,
+        0.0,
+        FRAC_PI_2,
+        -8.0,
+        0.0,
+        8.0,
+        1.0,
+    )
+    .expect("a section");
+    assert_eq!(s.plane.origin, Vec3::new(0.0, 0.0, 50.0));
+    assert!(
+        (s.plane.x - Vec3::new(0.0, 1.0, 0.0)).length() <= 1e-12,
+        "{s:?}"
+    );
+    // The plate toward the centre: the bevel reaches in from the radius to 42.
+    assert!((s.profile.signed_area() - 32.0).abs() <= 1e-12, "{s:?}");
+    let xs: Vec<f64> = s.profile.segs.iter().map(|q| q.start().x).collect();
+    assert!(xs.contains(&50.0) && xs.contains(&42.0), "{xs:?}");
+    // The plate away from the centre: out to 58.
+    let s = arc_tool_section(
+        &at_50(),
+        v(0.0, 0.0),
+        50.0,
+        0.0,
+        FRAC_PI_2,
+        -8.0,
+        0.0,
+        8.0,
+        -1.0,
+    )
+    .expect("a section");
+    assert!(s.profile.segs.iter().any(|q| q.start().x == 58.0), "{s:?}");
+    // Degenerate: an arc no wider than the bevel, with the plate toward its centre, has none.
+    assert!(arc_tool_section(&at_50(), v(0.0, 0.0), 5.0, 0.0, PI, -8.0, 0.0, 8.0, 1.0).is_none());
+    assert!(arc_tool_section(&at_50(), v(0.0, 0.0), 0.0, 0.0, PI, -8.0, 0.0, 8.0, 1.0).is_none());
+}
+
+#[test]
+fn seg_points_give_line_ends_and_sample_arcs() {
+    let center = v(10.0, 100.0);
+    let arc = Seg2::Arc {
+        center,
+        radius: 100.0,
+        start: -FRAC_PI_2,
+        sweep: FRAC_PI_2,
+    };
+    let segs = [seg_line((0.0, 0.0), (10.0, 0.0)), arc];
+    let pts = seg_points(&tilted(), &segs, 0.5, 10_000).expect("points");
+    // Steps of at most 2 acos(1 - 0.5/100) = 0.2002 rad: 8 over the quarter turn.
+    assert_eq!(pts.len(), 10, "{pts:?}");
+    let at = |x, y| plane_point(&tilted(), v(x, y), 0.0);
+    assert_eq!(pts[0], at(0.0, 0.0));
+    assert_eq!(pts[1], at(10.0, 0.0));
+    assert_eq!(pts[9], at(110.0, 100.0));
+    for w in pts[1..].windows(2) {
+        let (a, b) = (tilted().to_local(w[0]), tilted().to_local(w[1]));
+        assert!((a.distance(center) - 100.0).abs() < 1e-9);
+        let sag = 100.0 - ((a + b) * 0.5).distance(center);
+        assert!((0.0..=0.5).contains(&sag), "{sag}");
+    }
+    // Over the cap, or a huge radius's step of almost none: none.
+    assert!(seg_points(&tilted(), &segs, 0.5, 9).is_none());
+    let huge = Seg2::Arc {
+        center,
+        radius: 1e9,
+        start: 0.0,
+        sweep: TAU,
+    };
+    assert!(seg_points(&tilted(), &[huge], 0.5, 10_000).is_none());
+    // A NaN radius (the caller's to refuse) gives points, not a panic.
+    let nan = Seg2::Arc {
+        center,
+        radius: f64::NAN,
+        start: 0.0,
+        sweep: 1.0,
+    };
+    assert!(seg_points(&tilted(), &[nan], 0.5, 10_000).is_some());
+    // Degenerate: no pieces give no points.
+    assert_eq!(seg_points(&tilted(), &[], 0.5, 10_000), Some(Vec::new()));
+}
+
+#[test]
+fn seg_midpoints_lie_in_the_middle_of_each_piece() {
+    let segs = [seg_line((0.0, 0.0), (10.0, 0.0)), quarter(FRAC_PI_2)];
+    let pts = seg_midpoints(&tilted(), &segs);
+    assert_eq!(pts.len(), 2);
+    for (q, s) in pts.iter().zip(&segs) {
+        assert_eq!(*q, plane_point(&tilted(), s.point_at(0.5), 0.0));
+    }
+    assert!(seg_midpoints(&tilted(), &[]).is_empty());
+}
+
+/// A branch along x, mitred at the joint end: the mitre is its only joint end, and its far end is
+/// 100 out. A through member has none; an empty face set has none and no far end.
+#[test]
+fn face_joint_ends_find_the_mitre_edge_only() {
+    let c = [v(0.0, -5.0), v(100.0, -5.0), v(100.0, 5.0), v(10.0, 5.0)];
+    let mitred = Loop2 {
+        segs: c
+            .iter()
+            .zip(c.iter().cycle().skip(1))
+            .map(|(&a, &b)| Seg2::Line { a, b })
+            .collect(),
+    };
+    let mitre = Seg2::Line {
+        a: v(10.0, 5.0),
+        b: v(0.0, -5.0),
+    };
+    let branch = along_x(10.0, Some(0.0));
+    assert_eq!(
+        face_joint_ends(&branch, std::slice::from_ref(&mitred), 1e-2),
+        (vec![mitre], 100.0)
+    );
+    // Clockwise, the same edge still faces the joint.
+    let cw = Loop2 {
+        segs: mitred
+            .segs
+            .iter()
+            .rev()
+            .map(crate::profile::Seg2Geom::reversed)
+            .collect(),
+    };
+    assert_eq!(
+        face_joint_ends(&branch, &[cw], 1e-2).0,
+        vec![Seg2::Line {
+            a: v(0.0, -5.0),
+            b: v(10.0, 5.0)
+        }]
+    );
+    assert_eq!(
+        face_joint_ends(&along_x(10.0, None), &[mitred], 1e-2),
+        (Vec::new(), 100.0)
+    );
+    assert_eq!(
+        face_joint_ends(&branch, &[], 1e-2),
+        (Vec::new(), f64::NEG_INFINITY)
+    );
+    let nan = Strip { dir: NAN, ..branch };
+    assert!(
+        face_joint_ends(&nan, &[square(0.0, 1.0)], 1e-2)
+            .0
+            .is_empty()
+    );
+}
+
+/// A face cut at 45° at its far end: the cut is a branch's only far end, a through member's square
+/// near end is one too, and the seam of a face in two pieces is none.
+#[test]
+fn face_far_ends_find_the_cuts_away_from_the_joint() {
+    let face = |c: &[(f64, f64)]| Loop2 {
+        segs: c
+            .iter()
+            .zip(c.iter().cycle().skip(1))
+            .map(|(&a, &b)| seg_line(a, b))
+            .collect(),
+    };
+    let whole = face(&[(0.0, -5.0), (100.0, -5.0), (90.0, 5.0), (0.0, 5.0)]);
+    let cut = seg_line((100.0, -5.0), (90.0, 5.0));
+    let near = seg_line((0.0, 5.0), (0.0, -5.0));
+    let (branch, through) = (along_x(10.0, Some(0.0)), along_x(10.0, None));
+    assert_eq!(
+        face_far_ends(&branch, std::slice::from_ref(&whole), 1e-2),
+        vec![cut]
+    );
+    assert_eq!(face_far_ends(&through, &[whole], 1e-2), vec![cut, near]);
+    let pieces = [
+        face(&[(0.0, -5.0), (50.0, -5.0), (50.0, 5.0), (0.0, 5.0)]),
+        face(&[(50.0, -5.0), (100.0, -5.0), (90.0, 5.0), (50.0, 5.0)]),
+    ];
+    assert_eq!(face_far_ends(&branch, &pieces, 1e-2), vec![cut]);
+    assert_eq!(face_far_ends(&through, &pieces, 1e-2), vec![near, cut]);
+    assert!(face_far_ends(&branch, &[], 1e-2).is_empty());
+}
+
+/// A loop's box takes a line's ends and an arc's whole circle; an empty loop has none. Boxes a
+/// little apart meet within a tolerance that spans the gap.
+#[test]
+fn loop_boxes_and_their_overlap() {
+    let b = loop_box(&square(0.0, 2.0));
+    assert_eq!(
+        b,
+        Some(crate::Aabb2 {
+            min: v(0.0, 0.0),
+            max: v(2.0, 2.0)
+        })
+    );
+    let arc = Loop2 {
+        segs: vec![Seg2::Arc {
+            center: v(5.0, 0.0),
+            radius: -1.0,
+            start: 0.0,
+            sweep: FRAC_PI_2,
+        }],
+    };
+    assert_eq!(
+        loop_box(&arc),
+        Some(crate::Aabb2 {
+            min: v(4.0, -1.0),
+            max: v(6.0, 1.0)
+        })
+    );
+    assert_eq!(loop_box(&Loop2 { segs: Vec::new() }), None);
+    let near = loop_box(&square(2.5, 3.0));
+    let (a, n) = (b.unwrap_or_default(), near.unwrap_or_default());
+    assert!(!boxes_overlap(&a, &n, 0.1));
+    assert!(boxes_overlap(&a, &n, 0.5));
+    assert!(boxes_overlap(&n, &a, 0.5));
+    let nan = crate::Aabb2 { min: NAN, max: NAN };
+    assert!(!boxes_overlap(&a, &nan, 1.0));
 }

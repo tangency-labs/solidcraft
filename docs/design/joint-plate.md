@@ -73,7 +73,7 @@ everything in one timeline step.
   come first. Round tubes have no flat face to lie on.
 - Replaying the plate's member holes through later frame trims. A trim or member turn placed
   *after* a joint plate that cut member holes is refused by the existing rule ("trim it before
-  the features that change it", `crates/doc/src/eval_frame_trim.rs:325–340`), exactly as after
+  the features that change it", in `crates/doc/src/eval_frame_trim.rs`), exactly as after
   `solid.hole`. *My call:* accepted, and documented in the command guide.
 - Weld *bodies*. Until the weld feature (#15131) and bead operations (#15130, #18500) land,
   welds are recorded as data and drawn as graphics, not modelled as solids.
@@ -97,7 +97,9 @@ shape this design are below.
 - **Never crash.**
   - No panics. Every input number is checked for being finite and within bounds.
   - Member counts are capped at 6, and hole scans and layouts at fixed maxima.
-  - Every kernel call goes through `solidcraft_kernel::guard`.
+  - Every feature evaluation, so every kernel call it makes, runs under `solidcraft_kernel::guard`
+    (`Model::evaluate` in `crates/doc/src/eval.rs`); previews and read-only commands run under
+    `Session::execute`'s `catch_unwind`.
 - **Layering:**
   - outline and hole-layout geometry is pure 2D and kernel-free;
   - the feature and its evaluation live in `crates/doc`;
@@ -109,7 +111,7 @@ shape this design are below.
     `v67/frame-gussets.rs`;
   - older designs need no rewrite, since nothing existing changes.
 - **Lists:**
-  - new UI strings go in `assets/locales/pending/joint-plate.json`;
+  - new UI strings go in `assets/locales/pending/frame-joint-plates.json`;
   - attribution rows, if any, in `attribution/pending/joint-plate.md`;
   - a new command icon follows `assets/AGENTS.md`, `crates/look/icons/AGENTS.md` and the style guide.
 - **WASM:** everything below the apps builds for `wasm32-unknown-unknown`.
@@ -136,77 +138,78 @@ shape this design are below.
 **C. Extend Mounting Plate.**
 - **What it is:** add a "joint" outline mode to `frame.plate`.
 - **Rejected because:** `frame.plate` is built around one picked face and a centred rectangle or
-  round (`crates/doc/src/frame_plate.rs:90–197`). Multi-member picking, packers, member holes
-  and rule sets would make it two commands in one.
+  round (`plate_region` and `evaluate` in `crates/doc/src/frame_plate.rs`). Multi-member
+  picking, packers, member holes and rule sets would make it two commands in one.
 
 The owner chose A.
 
 ## 5. What exists to build on
 
-Found by reading the code at `origin/main` 0f7f2396e. XERJ searches confirmed the hole and
-preset hits but were stale on line numbers (its index predates this checkout). The frame member
-and sibling references below were brought up to `main` b60dc1fabc when stage 2 was ported onto
-it; the rest are from 0f7f2396e.
+Found by reading the code at `origin/main` 0f7f2396e, and brought up to `main` b60dc1fabc when
+the feature was ported onto it. References name the item, not its line, so they don't go stale.
 
 **Frame members**
 
 | What | Where |
 |---|---|
-| `FeatureKind::FrameMember` | `crates/doc/src/document.rs:1976` |
-| `MemberProfile`, `Profile::RectTube{width,height,wall,outer_radius?,inner_radius?}` | `crates/doc/src/frame.rs:54`, `:388` |
-| `Profile::filled` (default outer radius 2 × wall), `Profile::size`, `Profile::region` | `frame.rs:679`, `:725`, `:751` |
-| Evaluated members (`ModelState.frame_members`) | `crates/doc/src/eval.rs:1319`, lookup `:2208` |
-| Member section (start plane, length, profile, open ends) | `eval_frame::member_section`, `crates/doc/src/eval_frame.rs:2308` |
-| Member segments | `eval_frame.rs:2206` |
-| Face to member | `end_cap::member`, `crates/doc/src/end_cap.rs:48`; `eval_frame.rs:2609` |
-| Member axis | `end_cap.rs:60` |
+| `FeatureKind::FrameMember` | `crates/doc/src/document.rs` |
+| `MemberProfile`, `Profile::RectTube{width,height,wall,outer_radius?,inner_radius?}` | `crates/doc/src/frame.rs` |
+| `Profile::filled` (default outer radius 2 × wall), `Profile::size`, `Profile::region` | `frame.rs` |
+| Evaluated members (`ModelState.frame_members`) | `crates/doc/src/eval.rs`, lookup `ModelState::frame_member` |
+| Member section (start plane, length, profile, open ends) | `eval_frame::member_section`, `crates/doc/src/eval_frame.rs` |
+| Member segments | `eval_frame::member_segments` |
+| Face to member | `end_cap::member` (`crates/doc/src/end_cap.rs`); `eval_frame::member_of_body` |
+| Member axis | `end_cap::member_axis` |
 
 **Siblings to model on**
 - Gusset is the closest pattern: two face picks captured with `sketch::face::capture`, member
   identity kept with the plane, geometry through the kernel interface
   (`solidcraft_kernel::gusset_prepare`: the `Frames` trait in `crates/feature-frames/src/frames_api.rs`,
   whose solidcore backend calls `solidcore_ops::frame_gusset`), then extruded.
-  - Command: `crates/engine/src/cmd/frame_gusset.rs:11–40`
-  - Feature: `crates/doc/src/gusset.rs:13,20,120,153`
+  - Command: `COMMANDS` and `gusset` in `crates/engine/src/cmd/frame_gusset.rs`
+  - Feature: `Member`, `Support`, `evaluate` and `geometry_error` in `crates/doc/src/gusset.rs`
   - Dialog: `crates/ui-egui/src/dialogs_gusset.rs`
 - Mounting Plate is a second example of the same pieces.
-  - Command: `crates/engine/src/cmd/frame.rs:98,149`
+  - Command: `frame.plate` and `plate` in `crates/engine/src/cmd/frame.rs`
   - Feature: `crates/doc/src/frame_plate.rs`
   - Dialog: `crates/ui-egui/src/dialogs_frame_plate.rs`
 
 **Holes**
-- `FeatureKind::Hole`: `document.rs:1135`
-- `HoleKind`: `document.rs:3246`
-- `Feature.participants` limits which bodies a feature cuts: `document.rs:4001`. Evaluation is
-  in `hole_targets` (`eval.rs:11600`) and the hole scopes (`eval.rs:8007,8018`).
-- ISO 273 clearances: `crates/engine/src/cmd/features.rs:4185–4221`
-- Tap drills: `crates/doc/src/thread_catalog.rs:210,438`
-- The clearance table is in the engine crate. Joint Plate evaluation lives in `doc`, so the table
-  moves down (section 7.4).
+- `FeatureKind::Hole` and `HoleKind`: `crates/doc/src/document.rs`
+- `Feature.participants` limits which bodies a feature cuts (`document.rs`). Evaluation is in
+  `hole_targets` and `hole_scope` (`crates/doc/src/eval.rs`).
+- ISO 273 clearances: `crates/doc/src/iso273.rs` (`clearance_diameter`, `clearance_sizes`),
+  re-exported as `solidcraft_engine::cmd::clearance_diameter`.
+- Tap drills: `METRIC_DRILLS` and `metric_tap_drill` in `crates/doc/src/thread_catalog.rs`
+- The clearance table was in the engine crate. Joint Plate evaluation lives in `doc`, so the table
+  moved down (section 7.4).
 
 **Welds**
 - No weld feature exists yet.
-- Fillet beads: `solidcore/crates/solidcore-ops/src/bead.rs:22,59`. Not yet called from `crates/`.
+- Fillet beads: `Joint` and `beads` in `solidcore/crates/solidcore-ops/src/bead.rs`. Not yet called
+  from `crates/`.
 - Spot welds: `crates/feature-weld/src/weld_spot.rs`.
 - Open work: #15131 (weld tool, PR #21664), #18500 (groove welds), #17916 (beads meeting at a
   vertex).
 
 **Dialogs**
-- Selection inputs: `SelInput` (`crates/ui-egui/src/selection.rs:94,117`)
-- Rows and sections: `crates/ui-kit/src/layout.rs:215,264,284,327,559`
-- Live preview by re-running the OK commands on a scratch session: `dialogs.rs:1581,6364`,
-  `preview.rs:743`
+- Selection inputs: `SelInput` (`crates/ui-egui/src/selection.rs`)
+- Rows and sections: `value_row`, `expr_row`, `count_row`, `checked_row` and the rest in
+  `crates/ui-kit/src/layout.rs`
+- Live preview by re-running the OK commands on a scratch session: `crates/ui-egui/src/preview.rs`
+  (`Session::preview`)
 
 **Personal rules copied into the design.** Personal Sheet Metal Rules are the exact pattern for
 company rule sets.
-- They live in preferences: `crates/ui-egui/src/prefs/fields/unpaged.rs:53`,
+- They live in preferences: `personal_sheet_rules` in `crates/ui-egui/src/prefs/fields/unpaged.rs`,
   `crates/ui-egui/src/personal_sheet_rules.rs`.
-- They are copied into the design's `SheetSettings.rules` (`crates/doc/src/sheet.rs:207`), so a
+- They are copied into the design's `SheetSettings.rules` (`crates/doc/src/sheet.rs`), so a
   design always rebuilds without the user's preferences.
 - Rule packs load from JSON with validation and bounds: `crates/doc/src/sheet_library.rs`,
   `docs/formats/sheet-rule-packs.md`.
 
-**Profiles:** the SHS, RHS and CHS catalogue is in `crates/doc/src/frame_sizes.rs:304,430,548`.
+**Profiles:** the SHS, RHS and CHS catalogue is in `SHS`, `RHS` and `CHS` in
+`crates/doc/src/frame_sizes.rs`.
 
 ## 6. Behaviour
 
@@ -399,8 +402,10 @@ Eurocode set, in full:
   - p ≤ min(14t, 200);
   - staggered rows: gauge 1.2 d₀ with every pair ≥ 2.4 d₀ apart (note 5).
 - **Distance to a tube end:** e₁ is measured "to the adjacent end of any part" (1.5).
-- **Holes (EN 1090-2:2018):** clearances from Table 11; punching allowed when t ≤ 1.4 d₀
-  (6.6.3), with its note on fatigue, slip-resistant and lap joints above 8.8.
+- **Holes (EN 1090-2:2018):** clearances from Table 11; punching allowed when the nominal
+  thickness is no greater than the nominal hole diameter, t ≤ d₀ (6.6.3), with its note on
+  fatigue, slip-resistant and lap joints above 8.8. What EXC3 and EXC4 ask of punched holes
+  (reaming) is not confirmed: a punched plate in those classes gets a note to check it by hand.
 - **Setscrew engagement (EN 1993-1-8:2024 Table 5.10):** by bolt class and steel grade, M12–M36.
 - **Edge finish (ISO 8501-3):** grades P1–P3, with P3 needing a radius of at least 2 mm.
 - **Welds:** the fillet and flare rules in 6.5.
@@ -421,9 +426,9 @@ user didn't touch. *My call.*
 *Decided by the owner:*
 - **Enforce:** the feature fails with the first error's text and the fix, for example "edge
   distance 22 mm is under 1.2 d₀ = 26.4 mm (EN 1993-1-8 Table 3.3): edit the plate, or switch
-  to Warn only". This is the existing failed-feature path (`crates/doc/src/eval.rs:4730`): the
-  feature is marked failed, and the rest of the design still builds. It's consistent with
-  creation, where Enforce refuses too.
+  to Warn only". This is the existing failed-feature path (`Model::evaluate`,
+  `crates/doc/src/eval.rs`): the feature is marked failed, and the rest of the design still
+  builds. It's consistent with creation, where Enforce refuses too.
 - **Warn only:** builds, and the checks list the breaks.
 - **None:** builds unless the geometry is impossible.
 
@@ -501,14 +506,30 @@ on rule values and lengths, not coordinates.
    run the recipe in `solidcraft_feature_frames::ops::frame_joint_plate` (the plate's choices in
    `solidcraft_feature_frames::joint_plate`, its geometry in `cad_geom::plate_layout`, the packers'
    hole subtraction through `solidcraft_kernel::planar_regions_boolean`). The values cross as
-   `solidcraft_feature_frames::joint_plate_data`.
+   `solidcraft_feature_frames::joint_plate_data`. The joints on a picked face come from
+   `joint_plate_find_joints`, and the checks take a staggered pair's spacing from
+   `joint_plate_stagger_pair`.
 3. Builds the plate bodies by extruding the region with holes, adding the bevels and chamfers on
-   the edges.
+   the edges: the chamfers at the layout's edge points (`outline_points`, and each hole's bore
+   point from `joint_plate_bore_point`), then each bevel tool (`BevelTool`, a loft or a revolve)
+   cut away.
 4. Builds the packer bodies.
-5. Cuts the member holes, limited to the members through participants.
-6. Stores the weld runs for display.
+5. Cuts the member holes, limited to the members through participants: each hole's axis and
+   depths come with the layout (`HoleCut`, with a wood screw's pilot ranges from both sides; the
+   settings name the band holes sit in, `Band`, a timber bar's `WholeLess` side distance among
+   them), and a setscrew's thread point from
+   `solidcraft_feature_frames::frames_route::joint_plate_bore_point` (its geometry
+   `cad_geom::plate_layout::bore_point`).
+6. Stores the weld runs for display (`ModelState.joint_welds`, from the layout's `Run`s).
 
-All kernel calls go through `guard`.
+Doc's own geometry goes through cad-geom too: a member's width and depth are `Aabb3::size` of
+its bounds in the joint's frame, and the plate's top plane is `PlaneGeom::offset` of that frame.
+A cached face's loops are matched and moved to the plate with `plane_geom::{same_plane,
+remap_loops}`, the faces toward the plate are picked with `vec_geom::same_way`, and a hole's
+probe points are placed with `vec_geom::ray_point`.
+
+Every evaluation runs under `kernel::guard` (`Model::evaluate`), so a kernel panic fails the
+feature instead of crashing.
 
 **Body names:** `Joint plate`, `Joint plate (2)`…, with packers named `Joint plate packer 1`….
 `body_name` is supported as on Gusset.
@@ -525,8 +546,8 @@ The JSON exchange format is documented in `docs/formats/joint-rule-sets.md`.
 
 ### 7.4 Shared fastener data
 
-ISO 273 clearances move from `crates/engine/src/cmd/features.rs:4185` into `crates/doc`, re-exported
-for `solid.hole`, so both use one table with unchanged values. Tap drills are already in
+ISO 273 clearances moved from `crates/engine/src/cmd/features.rs` into `crates/doc/src/iso273.rs`,
+re-exported for `solid.hole`, so both use one table with unchanged values. Tap drills are already in
 `thread_catalog.rs`.
 
 ### 7.5 Command (`crates/engine`)
@@ -536,7 +557,7 @@ for `solid.hole`, so both use one table with unchanged values. Tap drills are al
 - `frame.joint_plate.check`, the read-only checks.
 
 The JSON parameters mirror the stored fields. Picks are `{face, body, index, path?}` as on Gusset,
-plus `members`: picks on the members (each resolved to its Frame Member feature and line, as `TrimMemberRef` does, never kept as a body name). Unknown keys are refused, as `frame_gusset.rs:22–26` does. A hostile
+plus `members`: picks on the members (each resolved to its Frame Member feature and line, as `TrimMemberRef` does, never kept as a body name). Unknown keys are refused, as `gusset` in `frame_gusset.rs` does. A hostile
 parameters test joins `hostile_params_never_panic`.
 
 ### 7.6 Dialog (`crates/ui-egui`)
@@ -671,13 +692,13 @@ same plate. What the code already offers:
 
 - **A frame already knows its joints.** `frame_corners::find_corners` (two ends meet),
   `find_crowded` (three or more ends meet) and the layout's `Fit` (a brace end fitted against a
-  chord that runs through, the usual K or N joint) (`crates/doc/src/frame_corners.rs:169,186`,
-  `frame_layout.rs:448`). A joint plate's joints could be found from these rather than from
-  loose picks.
-- **A frame already names a joint stably.** `CornerOverride` (`frame_corners.rs:73`) names a
+  chord that runs through, the usual K or N joint) (`crates/doc/src/frame_corners.rs`,
+  `crates/doc/src/frame_layout.rs`). A joint plate's joints could be found from these rather
+  than from loose picks.
+- **A frame already names a joint stably.** `CornerOverride` (`frame_corners.rs`) names a
   corner by the line ids of the members that meet there, so it survives renames and edits.
 - **One feature with many places has a precedent.** `FrameEndCap` keeps `ends: Vec<End>`, up to
-  `MAX_FACES` = 256, and makes one body per end (`crates/doc/src/end_cap.rs:14`).
+  `MAX_FACES` = 256, and makes one body per end (`crates/doc/src/end_cap.rs`).
 
 Options:
 
@@ -732,33 +753,35 @@ edition before a set ships as anything other than "draft".
 
 | Rule | Eurocode: EN 1993-1-8:2005 + EN 1090-2:2018 | US: AISC 360-22 + AWS D1.1 | Australia: AS 4100:2020 + AS/NZS 5131 |
 |---|---|---|---|
-| Clearance hole | +1 mm M12–M14, +2 mm M16–M24, +3 mm M27 up · 1090-2 6.6.1 T11 ✓ | M12→14, M16→18, M20→22, M22→24, M24→27, M27→30, M30→33, d+3 from M36 · T J3.3M ✓ | d+2 to M24, d+3 above · AS 4100:1998 14.3.5.2 ✓; since 2020 in AS/NZS 5131 6.7 ? |
-| Min edge distance | 1.2 d₀ · T3.3 ✓ | M12 18, M16 22, M20 26, M22 28, M24 30, M27 34, M30 38, M36 46, then 1.25 d · T J3.4M ✓ | 1.75 d sheared/hand flame-cut, 1.5 d machine-cut/sawn/planed, 1.25 d rolled · 9.5.2 ✓ |
+| Clearance hole | +1 mm M12–M14, +2 mm M16–M24, +3 mm M27 up · 1090-2 6.6.1 T11 ✓ | M12→14, M16→18, M20→22, M22→24, M24→27, M27→30, M30→33, d+3 from M36 · T J3.3M ✓; inch 1/2→9/16, 5/8→11/16, 3/4→13/16, 7/8→15/16, 1→1-1/8, d+1/8 from 1-1/8 · T J3.3 ✓ | d+2 to M24, d+3 above · AS 4100:1998 14.3.5.2 ✓; since 2020 in AS/NZS 5131 6.7 ? |
+| Min edge distance | 1.2 d₀ · T3.3 ✓ | M12 18, M16 22, M20 26, M22 28, M24 30, M27 34, M30 38, M36 46, then 1.25 d · T J3.4M ✓; inch 1/2→3/4, 5/8→7/8, 3/4→1, 7/8→1-1/8, 1→1-1/4, 1-1/8→1-1/2, 1-1/4→1-5/8, then 1.25 d · T J3.4 ✓ | 1.75 d sheared/hand flame-cut, 1.5 d machine-cut/sawn/planed, 1.25 d rolled · 9.5.2 ✓ |
 | Distance to a member's end | e₁ to "the adjacent end of any part" · 1.5 ✓ | edge rule applied to the tube end ? | edge rule applied to the tube end ? |
 | Max edge distance | 4t + 40 exposed; none otherwise · T3.3 ✓ | 12t ≤ 150 · J3.6 ✓ | 12t ≤ 150 · 1998 9.6.4 ✓ |
 | Min pitch | 2.2 d₀ along, 2.4 d₀ across · T3.3 ✓ | 2⅔ d (3 d preferred) · J3.4 ✓ | 2.5 d · 9.5.1 ✓ |
 | Max pitch | 14t ≤ 200 · T3.3 ✓ | 24t ≤ 300 painted; 14t ≤ 180 bare weathering · J3.6 ✓ | 15t ≤ 200 · 1998 9.6.3 ✓ |
 | Staggered rows | gauge 1.2 d₀ if every pair ≥ 2.4 d₀ · T3.3 note 5 ✓ | 2⅔ d between centres ✓ | 2.5 d between centres ✓ |
-| Punched holes | t ≤ 1.4 d₀; unreamed unsuited to fatigue, slip-resistant, lap joints above 8.8 · 1090-2:2018 6.6.3 ✓ | no thickness limit · M2.5 → RCSC 3.3 ✓ | AS/NZS 5131 6.7 ? |
+| Punched holes | t ≤ d₀; unreamed unsuited to fatigue, slip-resistant, lap joints above 8.8 · 1090-2:2018 6.6.3 ✓ | no thickness limit · M2.5 → RCSC 3.3 ✓ | AS/NZS 5131 6.7 ? |
 | Weld preparation | single bevel β 35–60°, root face 1–2, gap 2–4, t 3–10 · ISO 9692-1:2013 ref 1.9.1 ✓; plate flat on a tube face ? | BTC-P4: 45° (+10/−0), root face ≥ 3, no gap · D1.1:2025 Fig 5.2 ✓ | AS/NZS 1554.1 4.5, App E ? |
-| Fillet weld size | a ≥ 3 · 4.5.2 ✓; length ≥ max(30, 6a) · 4.5.1 ✓; no max | min leg 3/5/6/8 by thinner part · T J2.4 ✓; max t under 6, t − 2 from 6 · J2.2b ✓; length ≥ 4 × leg ✓ | min by table, ≤ thinner part · 9.6.3.2 ? |
+| Fillet weld size | a ≥ 3 · 4.5.2 ✓; length ≥ max(30, 6a) · 4.5.1 ✓; no max | min leg by thinner part: to 6 inclusive 3, over 6 to 13 5, over 13 to 19 6, over 19 8 · T J2.4 ✓; max t under 6, t − 2 from 6 · J2.2b ✓; length ≥ 4 × leg ✓ | min by table, ≤ thinner part · 9.6.3.2 ? |
 | Flare-bevel weld | a = depth into the groove, face line to root, no reinforcement · 4.3.6, 7.3.1(7), Fig 7.5 ✓; weld all round · 7.3.1(2) ✓ | 5/8 R (GMAW, FCAW-G), 5/16 R (SMAW, FCAW-S, SAW), R = 2t for HSS; R < 10: reinforcing fillet only · J2.1a, T J2.2 ✓; BTC-P10 ✓ | none found ? |
 | Sealing the lap | painted: seal by continuous welds · ISO 12944-3:2017 5.3 ✓. Galvanized: ≤ 10,000 mm² fully welded; ≤ 100,000 mm² 2 vents Ø12+ (or 2 × 25 mm gaps); ≤ 250,000 mm² 4; beyond, Ø20 corners plus more; or a 2.5 mm gap · GAA Design Manual T1, UK galvanizers on ISO 14713-2 ✓ (secondary) | (same) | (same) |
 | Edges for coating | P1–P3; P3 radius ≥ 2 · ISO 8501-3 T1 ✓ | by specification | P1–P3 · AS/NZS 5131 9.8.4 ✓; radius ? |
 | Setscrew engagement | ≥ 1.0–1.58 d by class and grade (8.8 in S355: 1.11 d), M12–M36 · EN 1993-1-8:2024 5.9.3 T5.10 ✓ | none found ? | none found ? |
 | Tube corner radius | SHS outside 1.6–2.4 T (T ≤ 6), 2.0–3.0 T (to 10), 2.4–3.6 T (over 10) · EN 10219-2 T3 ✓ | (same) | (same) |
 
-### Timber: EN 1995-1-1:2004 + A1 + A2, screws into solid wood
+### Timber: EN 1995-1-1:2004 + A1 + A2, screws and bolts into solid wood
 
 | Rule | Value |
 |---|---|
 | Small and large screws | d_ef ≤ 6: nail rules (8.3.1); larger: bolt rules (8.5.1); spacings use outer thread d · 8.7.1 + A2 ✓ |
 | Nail rules, pre-drilled, along the grain | a₁ 5 d, a₂ 3 d, loaded end 12 d, unloaded end 7 d, edge 3 d · T8.2 ✓ |
-| Bolt rules | a₁ 5 d, a₂ 4 d, loaded end max(7 d, 80), edge 3 d · T8.4 ✓ |
+| Bolt rules | a₁ 5 d, a₂ 4 d, loaded end max(7 d, 80), unloaded end 4 d (force along the grain, 150° ≤ α < 210°), edge 3 d · T8.4 ✓ (unloaded end: Swedish Wood, *Design of timber structures* vol. 2, Table 10.4) |
+| A member running through the joint | its fasteners carry the other members' force across its grain, so a₂ and a₄,t take α = 90°: nail rules a₂ (3 + sin α) d = 4 d, a₄,t (3 + 2 sin α) d = 5 d under d 5, (3 + 4 sin α) d = 7 d from 5; bolt rules a₄,t max((2 + 2 sin α) d, 3 d) = 4 d · T8.2, T8.4 ✓ (Paul, 2026-12-21) |
 | Steel plate on timber | nail spacings × 0.7, end and edge unchanged · 8.3.1.4 ✓ |
-| Plywood plate on timber | spacings × 0.85; plywood edges 3 d unloaded, (3 + 4 sin α) d loaded · 8.3.1.3 ✓ |
+| Plywood plate on timber | spacings × 0.85; plywood edges 3 d unloaded, (3 + 4 sin α) d loaded, taken as 7 d (sin α = 1) since α isn't known · 8.3.1.3 ✓ |
 | Pilot hole | above 6 mm and all hardwoods; threaded part about 70 % of shank · 10.4.5 ✓ |
-| Clearance in the plate | 5→5.5, 6→6.6, 8→9, 10→11 · ISO 273 medium ✓ |
+| Clearance in the plate | 4→4.5, 5→5.5, 6→6.6, 8→9, 10→11, 12→13.5 · ISO 273 medium ✓ |
+| Bolt holes in timber | d + 1 mm, used through plate and timber · 10.4.3 ? |
 
 ### Newer editions
 

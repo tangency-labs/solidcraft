@@ -141,6 +141,11 @@ impl ToolBody for DesktopToolBody<'_> {
         crate::dialogs::fillet_least_setback(self.ui.ctx(), session, items, corners, radius)
     }
 
+    fn pointer_on_row(&self, target: &str) -> bool {
+        let row = |r: egui::Rect| egui::Rect::from_x_y_ranges(self.ui.max_rect().x_range(), r.y_range());
+        crate::scenario::rect_of(target).is_some_and(|r| self.ui.rect_contains_pointer(row(r)))
+    }
+
     fn separator(&mut self) {
         self.ui.separator();
     }

@@ -593,6 +593,9 @@ pub struct ViewportState {
     /// The preview's plate or frame member under the pointer whose dialog row is lit with it
     /// (`preview_row_hover`).
     pub(crate) hover_preview_body: Option<String>,
+    /// The member tube body under the pointer in the view while the Joint Plate dialog is open
+    /// (`preview_row_hover`): lights the joint cards that have it.
+    pub(crate) hover_joint_plate_tube: Option<String>,
     /// The origin or construction plane whose browser row is under the cursor: lit as if the
     /// pointer were on it in the view.
     pub hover_plane: Option<String>,
@@ -1390,6 +1393,44 @@ fn paint_lost_sources(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
         painter.circle_stroke(at, LOST_SOURCE_RING, Stroke::new(2.0, colour));
         painter.circle_filled(at, 2.0, colour);
+    }
+}
+
+/// The joint plates' weld runs (#21885) to draw: each run's points, and whether it is dashed (under
+/// the plate), for the plates `visible` says are shown.
+pub(crate) fn weld_strokes(welds: &[solidcraft_engine::doc::joint_plate::JointWeld], visible: impl Fn(&str) -> bool) -> Vec<(&[Vec3], bool)> {
+    welds.iter().filter(|w| w.points.len() >= 2 && visible(&w.plate)).map(|w| (w.points.as_slice(), w.hidden)).collect()
+}
+
+/// A weld run's projected points as drawn: dashed, cut to `clip` (a near or zoomed end projects
+/// millions of points off screen, each dash a shape), or solid.
+pub(crate) fn weld_shapes(line: Vec<Pos2>, dashed: bool, clip: Rect, stroke: Stroke) -> Vec<Shape> {
+    if dashed { crate::ui_kit::dashed_line(&line, clip, stroke, 4.0, 3.0) } else { vec![Shape::line(line, stroke)] }
+}
+
+/// The shown plates' weld runs, in the annotation colour of dimensions: solid along the plate's
+/// edges, dashed under it. A plate the preview stands in for shows none (its runs are where it was).
+fn paint_joint_welds(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let st = crate::open_meshing::shown_world(app);
+    if st.joint_welds.is_empty() {
+        return;
+    }
+    let stroke = Stroke::new(2.0, Tokens::get().dimension);
+    let replaced = app.preview.effective_replaced();
+    let visible = |b: &str| app.body_visible(b) && !replaced.iter().any(|r| r == b);
+    for (points, dashed) in weld_strokes(&st.joint_welds, visible) {
+        // A point behind the camera breaks the line.
+        let mut line = Vec::new();
+        for p in points.iter().map(|p| proj.to_screen(*p)).chain([None]) {
+            if let Some(p) = p {
+                line.push(p);
+                continue;
+            }
+            if line.len() >= 2 {
+                painter.extend(weld_shapes(std::mem::take(&mut line), dashed, painter.clip_rect(), stroke));
+            }
+            line.clear();
+        }
     }
 }
 
@@ -10011,29 +10052,57 @@ fn trim_preview_covered(app: &SolveApp, (o, d): (Vec3, Vec3), depth: f64, feedba
 /// Light the plate, frame member or trim piece under the pointer. A plate or frame member also
 /// lights its row (`Dialog::view_hover`). A row a click marked stays lit until another row or item
 /// is under the pointer. True when what is lit changed.
-fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>, feedback: Option<&egui::Context>) -> bool {
+// ponytail: plates and members are tried against the preview only, so one behind another body
+// still lights; test the model's faces in front of it if that is ever confusing.
+fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>, hits: &[Hit], feedback: Option<&egui::Context>) -> bool {
     // Only the bodies whose box the ray meets are tried, through the view's own raycast
     // (`pick_index::raycast`) with no index: preview meshes are small and change with every
     // result, so they stay out of the model's pick indexes and start no index thread.
     let pick_trim_piece = app.dialog.as_ref().is_some_and(|dialog| matches!(dialog.kind, crate::dialogs::Kind::Split { trim: true, .. }));
-    let under = ray.and_then(|(o, d)| {
+    let under_hit = ray.and_then(|(o, d)| {
         app.preview
             .row_bodies_boxed(pick_trim_piece)
             .filter(|(_, _, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some())
             .filter_map(|(name, mesh, _)| Some((crate::pick_index::raycast(None, mesh, o, d)?.0, name)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(t, name)| (t, name.to_string()))
     });
-    let row = under
-        .and_then(|(_, b)| crate::dialogs_frame::row_of_body(app, b).map(|(_, sel)| sel).or_else(|| crate::dialogs_end_plate::row_of_plate(app, b)));
-    let body = under
+    let under = under_hit.as_ref().map(|(_, name)| name.as_str());
+    let row =
+        under.and_then(|b| crate::dialogs_frame::row_of_body(app, b).map(|(_, sel)| sel).or_else(|| crate::dialogs_end_plate::row_of_plate(app, b)));
+    let tube_hit = ray.and_then(|(o, d)| {
+        hits.iter()
+            .filter_map(|h| match h {
+                Hit::Face { body, point, .. } | Hit::Edge { body, point, .. } | Hit::Vertex { body, point }
+                    if crate::dialogs_joint_plate::has_member_tube(app, body) =>
+                {
+                    Some((cad_geom::vector::distance_along((*point).into(), o.into(), d.into()), body.as_str()))
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    });
+    let (jp_plate, jp_tube) = match (&under_hit, tube_hit) {
+        (Some((plate_t, name)), Some((tube_t, tube))) if crate::dialogs_joint_plate::joint_of_plate(app, name).is_some() => {
+            // Whichever sits in front along the view ray wins: plate on the front face, or a tube
+            // occluding a far-side plate when looking through the frame.
+            if tube_t + 0.5 < *plate_t { (false, Some(tube.to_string())) } else { (true, None) }
+        }
+        (Some((_, name)), None) if crate::dialogs_joint_plate::joint_of_plate(app, name).is_some() => (true, None),
+        (_, Some((_, tube))) => (false, Some(tube.to_string())),
+        _ => (false, None),
+    };
+    let body = under_hit
         .filter(|(depth, name)| {
             row.is_some()
+                || jp_plate
                 || crate::dialogs::split_trim::preview_piece(app, name).is_some()
                     && ray.is_some_and(|ray| !trim_preview_covered(app, ray, *depth, feedback))
         })
-        .map(|(_, name)| name.to_string());
-    let mut changed = app.viewport.hover_preview_body != body;
+        .map(|(_, name)| name);
+    let mut changed = app.viewport.hover_preview_body != body || app.viewport.hover_joint_plate_tube != jp_tube;
     app.viewport.hover_preview_body = body;
+    app.viewport.hover_joint_plate_tube = jp_tube;
     // The item under the pointer, read only while a row is marked.
     let hovered = app
         .dialog
@@ -10616,7 +10685,10 @@ const SKETCH_HALO_WIDTH: f32 = 2.0;
 /// members of the row under the pointer (or marked by a click), and the one under the pointer in
 /// the view (`preview_row_hover`). Only those the preview shows.
 fn row_lit_bodies(app: &SolveApp) -> Vec<&str> {
-    let hovered = crate::dialogs_end_plate::hovered_plate(app).into_iter().chain(crate::dialogs_frame::hovered_members(app));
+    let hovered = crate::dialogs_end_plate::hovered_plate(app)
+        .into_iter()
+        .chain(crate::dialogs_frame::hovered_members(app))
+        .chain(crate::dialogs_joint_plate::hovered_plates(app));
     let mut lit: Vec<&str> = Vec::new();
     for name in hovered.chain(app.viewport.hover_preview_body.as_deref()) {
         if !lit.contains(&name) && app.preview.body_mesh(name).is_some() {
@@ -11255,6 +11327,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.preview.rolled_back.hash(&mut h);
     app.preview.corner_hover().map(|_| (app.preview.key, app.preview.hovered_corner)).hash(&mut h);
     row_lit_bodies(app).hash(&mut h);
+    crate::dialogs_joint_plate::hovered_tube(app).hash(&mut h);
     app.viewport.refused_ring.hash(&mut h);
     crate::dialogs_end_plate::lit_ends(app).iter().map(|(body, face, _)| (body, face)).for_each(|end| end.hash(&mut h));
     // Where a Move dialog has moved its bodies; while its triad is dragged, only that it is.
@@ -12317,6 +12390,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             light_preview_faces(&mut feedback, app, &t, name, mesh, hover_edge, |_| true);
         }
     }
+    if let Some(tube) = crate::dialogs_joint_plate::hovered_tube(app)
+        && let Some(mesh) = app.preview.joint_plate_tube_mesh(tube)
+    {
+        light_preview_faces(&mut feedback, app, &t, tube, mesh, hover_edge, |_| true);
+    }
     // Print faces (#8429): tinted towards the colour section views give cut faces, and outlined,
     // so the face a slicer export lays its body on shows at a glance. Drawn before the selection,
     // which lights over it.
@@ -12709,6 +12787,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         .unwrap_or_default();
     hovered.extend(joint_refs.iter().filter(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. })).cloned());
     hovered.extend(app.viewport.hover_bodies.iter().map(|name| Sel::Body { name: name.clone() }));
+    if let Some(tube) = crate::dialogs_joint_plate::hovered_tube(app)
+        && app.preview.joint_plate_tube_mesh(tube).is_none()
+    {
+        hovered.push(Sel::Body { name: tube.to_owned() });
+    }
     hovered.extend(crate::select_other::hovered_body(app).map(|name| Sel::Body { name: name.to_owned() }));
     if let Some(path) = crate::select_other::hovered_occurrence(app) {
         hovered.extend(displayed_selection(app, &Sel::Occurrence { path: path.to_vec() }));
@@ -13739,7 +13822,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     list_hover(app);
     let over_preview = hover.filter(|_| inside && !navigating && !skip_picking && !held).map(|p| proj.ray(p));
     let feedback = (!(primary_down || resp.clicked())).then_some(ui.ctx());
-    if preview_row_hover(app, over_preview, feedback) {
+    if preview_row_hover(app, over_preview, &hits, feedback) {
         ui.ctx().request_repaint();
     }
     // Surface Types: what the kernel holds for the face under a resting pointer.
@@ -15590,6 +15673,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
     paint_lost_sources(app, &painter, &proj);
+    paint_joint_welds(app, &painter, &proj);
     overlays(app, &painter, &proj);
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);

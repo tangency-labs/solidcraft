@@ -422,6 +422,21 @@ pub fn polyline_outside_rect(
     runs
 }
 
+/// The point `t` along the ray from `origin` along `dir`: `origin + dir * t` (`t` is the distance
+/// for a unit `dir`; [`crate::vector::distance_along`] gives it back). Numbers that are not finite
+/// give a point that is not finite.
+#[must_use]
+pub fn ray_point(origin: Vec3, dir: Vec3, t: f64) -> Vec3 {
+    origin + dir * t
+}
+
+/// Whether the unit directions `a` and `b` point the same way: `a · b > 1 - cos_tol`. `false`
+/// when either has a NaN.
+#[must_use]
+pub fn same_way(a: Vec3, b: Vec3, cos_tol: f64) -> bool {
+    a.dot(b) > 1.0 - cos_tol
+}
+
 /// How far the box `min`..`max` reaches along `direction` from `origin`, as `[low, high]`: on each
 /// axis the bound farther along `direction` adds to `high` and the other to `low`, the products
 /// `(bound - origin) * direction` summed axis by axis. Numbers that are not finite give sums that
@@ -640,6 +655,27 @@ mod tests {
             p.distance(Vec3::ZERO)
         );
         assert!(line_point_distance(Vec3::ZERO, Vec3::Z, Vec3::new(f64::NAN, 0.0, 0.0)).is_nan());
+    }
+
+    /// 5 along the x axis is (5, 0, 0), and back again; unit directions within the tolerance
+    /// point the same way, opposite or NaN ones don't.
+    #[test]
+    fn a_point_along_a_ray_and_directions_the_same_way() {
+        let p = ray_point(Vec3::ZERO, Vec3::X, 5.0);
+        assert_eq!(p, Vec3::new(5.0, 0.0, 0.0));
+        assert_eq!(
+            crate::vector::distance_along(p.into(), [0.0; 3], [1.0, 0.0, 0.0]),
+            5.0
+        );
+        assert!(
+            ray_point(Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0), 1.0)
+                .x
+                .is_nan()
+        );
+        assert!(same_way(Vec3::Z, Vec3::Z, 1e-9));
+        assert!(!same_way(Vec3::Z, -Vec3::Z, 1e-9));
+        assert!(!same_way(Vec3::Z, Vec3::X, 1e-4));
+        assert!(!same_way(Vec3::Z, Vec3::new(0.0, 0.0, f64::NAN), 1e-4));
     }
 
     /// The box 1..3 by -1..1 by 0..2 reaches from 0 to 6 along (1, 1, 1) from the origin

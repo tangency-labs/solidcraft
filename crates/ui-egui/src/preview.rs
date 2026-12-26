@@ -241,6 +241,14 @@ pub struct Built {
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
     /// takes its build of a round or chamfer and only checks it (#27101).
     pub evaluated: Option<Evaluation>,
+    /// The checks of a previewed Joint Plate (`dialogs_frame::joint_plate_checks`).
+    pub joint_plate_checks: Option<Vec<solidcraft_engine::doc::joint_plate::Check>>,
+    /// The preview plate (and packer) body names of a previewed Joint Plate, grouped by ticked
+    /// joint index (`0..n_ticked`). Their meshes live in `plates`.
+    pub joint_plate_groups: Vec<(usize, Vec<String>)>,
+    /// The preview meshes of frame tubes modified (drilled) by a previewed Joint Plate, so
+    /// hovering a Member Reach row can light the live previewed tube.
+    pub joint_plate_tubes: Vec<(String, Arc<Mesh>)>,
 }
 
 /// A preview's evaluation ([`Built::evaluated`]).
@@ -504,6 +512,12 @@ pub struct PreviewState {
     /// The boxes of `plates` and `members` by body, worked out once per result: the view tries a
     /// body's mesh under the pointer only where the ray meets its box.
     row_boxes: Vec<(String, Aabb3)>,
+    /// The checks of the previewed Joint Plate, for its dialog (see [`Built::joint_plate_checks`]).
+    pub joint_plate_checks: Option<Vec<solidcraft_engine::doc::joint_plate::Check>>,
+    /// The preview plate body names of a Joint Plate, grouped by ticked joint index.
+    pub joint_plate_groups: Vec<(usize, Vec<String>)>,
+    /// The preview meshes of frame tubes modified by a previewed Joint Plate.
+    pub joint_plate_tubes: Vec<(String, Arc<Mesh>)>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -634,6 +648,15 @@ impl PreviewState {
             .map(|body| (body.name.as_str(), &body.mesh, &body.bounds))
     }
 
+    /// The preview mesh of a frame tube modified by a previewed Joint Plate, while the preview
+    /// shows without an error.
+    pub(crate) fn joint_plate_tube_mesh(&self, name: &str) -> Option<&Arc<Mesh>> {
+        if !self.active || self.rolled_back || self.error.is_some() {
+            return None;
+        }
+        self.joint_plate_tubes.iter().find(|(n, _)| n == name).map(|(_, m)| m)
+    }
+
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
     pub(crate) fn layer_shown(&self) -> Option<u64> {
         self.layer.map(|(key, _)| key)
@@ -705,6 +728,8 @@ impl PreviewState {
         self.plates.clear();
         self.members.clear();
         self.row_boxes.clear();
+        self.joint_plate_groups.clear();
+        self.joint_plate_tubes.clear();
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -754,6 +779,7 @@ impl PreviewState {
         self.axes.clear();
         self.centrelines.clear();
         self.flange_corners.clear();
+        self.joint_plate_checks = None;
         self.sketches.clear();
         self.busy = false;
         self.rolled_back = false;
@@ -901,6 +927,9 @@ impl PreviewState {
                 self.members = b.members;
                 let bodies = self.plates.iter().map(|(n, m)| (n, m)).chain(self.members.iter().map(|(_, n, m)| (n, m)));
                 self.row_boxes = bodies.map(|(n, m)| (n.clone(), solidcraft_engine::geom::MeshGeom::bounds(&**m))).collect();
+                self.joint_plate_checks = b.joint_plate_checks;
+                self.joint_plate_groups = b.joint_plate_groups;
+                self.joint_plate_tubes = b.joint_plate_tubes;
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -952,6 +981,7 @@ impl PreviewState {
                 self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
+                self.joint_plate_checks = None;
             }
         }
     }
@@ -1765,12 +1795,32 @@ fn offers_trim_pieces(command: &str, params: &Value) -> bool {
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
 /// show their result in place of the bodies they change. When the feature fails (a boolean the
-/// kernel can't do yet), the tool body is still shown, with the error.
+/// kernel can't do yet), the tool body is still shown, with the error. A Joint Plate's checks come
+/// with it, even when the plate is refused: nothing is drawn then, and the error stands.
 pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
     compute_outcome(s, cmds, colors).job
 }
 
 fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
+    let outcome = compute_scene(s, cmds, colors);
+    // Reuse checks recorded during evaluation when the Joint Plate built cleanly; only fall back
+    // to the standalone layout pass when the feature failed (or came from a cache without checks).
+    if let Ok(ref b) = outcome.job
+        && b.joint_plate_checks.is_some()
+    {
+        return outcome;
+    }
+    let Some(checks) = crate::dialogs_frame::joint_plate_checks(s, cmds) else { return outcome };
+    let mut b = match outcome.job {
+        Ok(b) => b,
+        // Empty states: a scene with nothing in it.
+        Err(e) => Built { error: Some(e), ..build_tool(&ModelState::default(), &ModelState::default(), colors, "join") },
+    };
+    b.joint_plate_checks = Some(checks);
+    WorkerResult { job: Ok(b), unretried: outcome.unretried }
+}
+
+fn compute_scene(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
     if cmds.iter().any(|(command, params)| {
         matches!(
             command.as_str(),
@@ -1999,8 +2049,73 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     }
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
+    let jp_id = joint_plate_feature_id(cmds, &p);
+    b.joint_plate_checks = jp_id.and_then(|id| result(id)?.joint_plate_checks(id).map(<[_]>::to_vec));
+    let (jp_plates, jp_groups, jp_tubes) = joint_plate_bodies(jp_id, &p, &b.replaced);
+    b.plates.extend(jp_plates);
+    b.joint_plate_groups = jp_groups;
+    b.joint_plate_tubes = jp_tubes;
     b.members = crate::dialogs_frame::member_bodies(&p);
     WorkerResult::settled(Ok(b))
+}
+
+/// The feature id of a previewed `FrameJointPlate` (either newly created or redefined).
+fn joint_plate_feature_id(cmds: &[(String, Value)], p: &solidcraft_engine::Preview) -> Option<u64> {
+    use solidcraft_engine::doc::FeatureKind;
+    p.replies
+        .iter()
+        .filter_map(|r| r.get("feature").and_then(Value::as_u64))
+        .chain(cmds.iter().filter_map(|(c, params)| (c == "timeline.redefine").then(|| params.get("feature").and_then(Value::as_u64)).flatten()))
+        .find(|&id| matches!(p.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::FrameJointPlate { .. })))
+}
+
+/// The bodies created by a previewed `FrameJointPlate` (grouped by ticked joint index `0..n_ticked`)
+/// together with any cut member tubes in `replaced` whose updated meshes live in `p.after`.
+#[allow(clippy::type_complexity)]
+fn joint_plate_bodies(
+    feature_id: Option<u64>,
+    p: &solidcraft_engine::Preview,
+    replaced: &[String],
+) -> (Vec<(String, Arc<Mesh>)>, Vec<(usize, Vec<String>)>, Vec<(String, Arc<Mesh>)>) {
+    use solidcraft_engine::doc::{FeatureKind, joint_plate::Sides};
+    let Some(id) = feature_id else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let Some(FeatureKind::FrameJointPlate { joints, sides, .. }) = p.doc.feature(id).map(|f| &f.kind) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let created: Vec<_> = p.after.bodies.iter().filter(|b| b.feature == id).collect();
+    let per_joint = if matches!(sides, Sides::Both) { 2 } else { 1 };
+    let mut plates = Vec::new();
+    let mut groups = Vec::new();
+    let mut cursor = 0usize;
+    for joint_idx in 0..joints.len() {
+        let mut names = Vec::new();
+        let mut got_plates = 0usize;
+        while let Some(body) = created.get(cursor) {
+            if got_plates >= per_joint {
+                break;
+            }
+            names.push(body.name.clone());
+            plates.push((body.name.clone(), body.mesh()));
+            got_plates += 1;
+            cursor += 1;
+        }
+        // Any packers immediately following this joint's plates belong to the same joint.
+        while let Some(body) = created.get(cursor) {
+            if !body.name.starts_with("Joint plate packer ") {
+                break;
+            }
+            names.push(body.name.clone());
+            plates.push((body.name.clone(), body.mesh()));
+            cursor += 1;
+        }
+        if !names.is_empty() {
+            groups.push((joint_idx, names));
+        }
+    }
+    let tubes = replaced.iter().filter_map(|name| p.after.body(name).filter(|mb| mb.feature != id).map(|mb| (mb.name.clone(), mb.mesh()))).collect();
+    (plates, groups, tubes)
 }
 
 /// The bodies a report's `ends` name (an Endplate Connector's plates), with their meshes in
@@ -2250,6 +2365,9 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
+        joint_plate_groups: Vec::new(),
+        joint_plate_tubes: Vec::new(),
     }
 }
 
@@ -2354,6 +2472,9 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
+        joint_plate_groups: Vec::new(),
+        joint_plate_tubes: Vec::new(),
     }
 }
 
@@ -2875,6 +2996,9 @@ fn build_scene(
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
+        joint_plate_groups: Vec::new(),
+        joint_plate_tubes: Vec::new(),
     }
 }
 
@@ -3622,6 +3746,9 @@ mod tests {
             centrelines: Vec::new(),
             routes: None,
             evaluated: None,
+            joint_plate_checks: None,
+            joint_plate_groups: Vec::new(),
+            joint_plate_tubes: Vec::new(),
         }
     }
 

@@ -798,6 +798,7 @@ pub fn frame_body(app: &crate::SolveApp) -> Option<String> {
             | FeatureKind::FramePlate { .. }
             | FeatureKind::FrameEndPlate { .. }
             | FeatureKind::FrameGusset { .. }
+            | FeatureKind::FrameJointPlate { .. }
     )
     .then(|| body.name.clone())
 }
@@ -2194,6 +2195,52 @@ mod tests {
         h.app.run("select.set", json!({"items":[{"type":"body","name":"Rail (2)"}]})).unwrap();
         sync_context(&mut h.app);
         assert_eq!(h.app.ui.tab, "WELDMENTS");
+    }
+
+    /// Joint Plate follows Gusset in Weldments › Create, and a joint plate, like a gusset, selects
+    /// the Weldments tab and shows its own icon in the timeline (#21885).
+    #[test]
+    fn joint_plate_follows_gusset_and_its_plate_selects_weldments() {
+        let specs = solidcraft_engine::command_specs();
+        let (create, promoted) = layout("WELDMENTS", "CREATE", &specs).unwrap();
+        let ids: Vec<_> = create.iter().map(|c| c.id).collect();
+        assert_eq!(&ids[ids.len() - 2..], ["frame.gusset", "frame.joint_plate"], "Joint Plate follows Gusset");
+        assert!(!ids[..promoted.min(ids.len())].contains(&"frame.joint_plate"), "Joint Plate isn't promoted");
+        assert_eq!(specs.iter().find(|c| c.id == "frame.joint_plate").map(|c| c.icon), Some("joint_plate"));
+
+        // The K joint of the engine's joint plate tests: a chord and two braces meeting at the origin.
+        let mut h = crate::scenario::Harness::new();
+        let mut members = Vec::new();
+        for (sketch, lines) in [("Chord", vec![[[-500, 0], [500, 0]]]), ("Braces", vec![[[0, 0], [300, 300]], [[0, 0], [-300, 300]]])] {
+            h.app.run("sketch.create", json!({"plane":"XY", "name":sketch})).unwrap();
+            for points in lines {
+                h.app.run("sketch.line", json!({ "points": points })).unwrap();
+            }
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let r = h.app.run("frame.member", json!({"sketch":sketch, "profile":{"size":"SHS 100x100x5"}, "corner":"auto"})).unwrap();
+            members.extend(r["created_bodies"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()));
+        }
+        let index = {
+            use solidcraft_engine::geom::PlaneGeom as _;
+            let st = h.app.session.model.state();
+            let chord = st.body(&members[0]).unwrap();
+            (0..chord.body.face_count())
+                .find(|i| chord.body.planar_face(*i).is_some_and(|pl| pl.normal().z > 0.999 && (pl.origin.z - 50.0).abs() < 1e-6))
+                .unwrap()
+        };
+        let face = json!({"body": members[0], "index": index, "face": [-400, 0, 50]});
+        let joint = json!({"face": face, "members": members.iter().map(|b| json!({ "body": b })).collect::<Vec<_>>()});
+        let r = h.app.run("frame.joint_plate", json!({"joints": [joint], "reach": 260, "thickness": 10})).unwrap();
+        let feature = h.app.session.doc.feature(r["feature"].as_u64().unwrap()).unwrap();
+        assert_eq!(crate::timeline::icon_of(&feature.kind), "joint_plate");
+
+        h.app.run("select.set", json!({"items":[{"type":"body","name":members[0]}]})).unwrap();
+        sync_context(&mut h.app);
+        h.app.ui.tab = "INSPECT".into();
+        h.app.run("select.set", json!({"items":[{"type":"body","name":"Joint plate"}]})).unwrap();
+        sync_context(&mut h.app);
+        assert_eq!(frame_body(&h.app).as_deref(), Some("Joint plate"));
+        assert_eq!(h.app.ui.tab, "WELDMENTS", "a joint plate selects the Weldments tab");
     }
 
     /// Tabs show until the person hides them, from the same menu and Settings, down

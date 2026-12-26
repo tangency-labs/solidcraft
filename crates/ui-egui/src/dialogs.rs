@@ -795,6 +795,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Trim/Extend of frame members (`dialogs_frame`).
             FrameTrim(crate::dialogs_frame::Trim),
             Gusset(crate::dialogs_gusset::Gusset),
+            /// Joint Plate (`dialogs_joint_plate`).
+            JointPlate(Box<crate::dialogs_joint_plate::JointPlate>),
             FramePlate(crate::dialogs_frame_plate::Plate),
             /// Capture Position (`dialogs_capture`).
             CapturePosition(crate::dialogs_capture::CapturePosition),
@@ -1045,7 +1047,7 @@ pub struct Dialog {
     pub(crate) confirm: bool,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
-    reset_scroll: bool,
+    pub(crate) reset_scroll: bool,
     /// Transient display preference; never part of a command or a saved feature.
     pub preview_enabled: bool,
     /// Preserve Apply intent across asynchronous evaluation; never a command parameter.
@@ -2152,6 +2154,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_living_hinge::start(app, id))
                     .or_else(|| crate::dialogs_rotate_member::start(app, id))
                     .or_else(|| crate::dialogs_gusset::start(app, id))
+                    .or_else(|| crate::dialogs_joint_plate::start(app, id))
                     .or_else(|| crate::dialogs_frame_plate::start(app, id))
                     .or_else(|| crate::dialogs_appearance::start(app, id))
                     .or_else(|| crate::dialogs_motion::start(app, id))
@@ -2316,6 +2319,15 @@ impl Dialog {
                 if !inp.items.contains(sel) {
                     inp.items.push(sel.clone());
                 }
+                continue;
+            }
+            // A Joint Plate finds its joints from a member's face: a selected face is its Face, not
+            // a member body.
+            if matches!(d.kind, Kind::JointPlate(_))
+                && matches!(sel, Sel::Face { .. })
+                && let Some(inp) = d.inputs.iter_mut().find(|i| i.items.is_empty() && fits(i.accept, sel))
+            {
+                inp.items.push(sel.clone());
                 continue;
             }
             // Parting Draft: a selected planar face is the parting plane (and its body the body),
@@ -2742,7 +2754,8 @@ impl Dialog {
             | Kind::FramePlate(_)
             | Kind::FrameTrim(_)
             | Kind::Gusset(_)
-            | Kind::TabSlot(_) => return true,
+            | Kind::TabSlot(_)
+            | Kind::JointPlate(_) => return true,
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::PartingDraft { .. } => return !cfg!(target_arch = "wasm32"),
             Kind::Pulley(_) => return true,
@@ -5517,6 +5530,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::RotateMember(_) => "ui.rotate_member_title",
         Kind::FrameTrim(_) => "TRIM/EXTEND",
         Kind::Gusset(_) => "ui.gusset_title",
+        Kind::JointPlate(_) => "ui.joint_plate_title",
         Kind::FramePlate(_) => "ui.mounting_plate_title",
         Kind::CapturePosition(_) => "ui.capture_position_title",
         Kind::Appearance(_) => "APPEARANCE",
@@ -7486,7 +7500,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // into view once: on OK at once, a preview's once no field is being typed in (so the
         // field never moves away while it is typed in).
         let typing = ui.ctx().memory(|m| m.focused().is_some());
-        if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
+        let on_ok = d.error.as_ref() == Some(&error);
+        if (!matches!(d.kind, Kind::JointPlate(_)) || on_ok)
+            && reveal_refusal(on_ok, typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error)
+        {
             // The remedy for an unknown name sits by its editor. Scrolling to the
             // bottom error instead can hide both the editor and its action on Enter. Edit Joint
             // says what to pick again beside its picks: that line is brought into view instead,
@@ -8702,11 +8719,12 @@ pub(crate) fn corner_confirms(d: &Dialog) -> bool {
     !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. })
 }
 
-/// Endplate Connector and Frame Member start at the top of the view and take its full height:
-/// the axis view and the view's controls move left of them ([`crate::shell::navigator_clears`]).
-/// Every other dialog starts below the axis view and covers the controls it is dragged over.
+/// Endplate Connector, Frame Member and Joint Plate start at the top of the view and take its
+/// full height: the axis view and the view's controls move left of them
+/// ([`crate::shell::navigator_clears`]). Every other dialog starts below the axis view and covers
+/// the controls it is dragged over.
 pub(crate) fn takes_full_height(kind: &Kind) -> bool {
-    matches!(kind, Kind::EndPlate(_) | Kind::Frame(_))
+    matches!(kind, Kind::EndPlate(_) | Kind::Frame(_) | Kind::JointPlate(_))
 }
 
 /// Show the active dialog (if any), docked flush to an edge of the viewport just below the axis
@@ -8736,6 +8754,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.op_check.abandon();
         return;
     };
+    // The Fabrication Rules window over a Joint Plate dialog owns this frame's Enter and Escape,
+    // read before the dialog's own footer turns them into OK or Cancel.
+    let rules_keys = crate::dialogs_fabrication_rules::is_open(ctx, Some(&d))
+        && ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape));
     // The plugin's tool window owns the form and actions. This dialog only routes viewport picks.
     if matches!(d.kind, Kind::PluginPick { .. }) {
         // Escape stops picking at once; the plugin's window closes on it too, as a tool's does.
@@ -8830,8 +8852,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
-    // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
-    let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
+    // Endplate Connector's and Joint Plate's dialogs end above History (the shared bounds let a tool sheet cover it).
+    let drag_bounds =
+        if matches!(d.kind, Kind::EndPlate(_) | Kind::JointPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
     // In a window too low for the card to show a field between its header and OK, it starts higher.
     let low = ctx.content_rect().height() < crate::small_window::FULL_LAYOUT.y;
     let roof = ctx.content_rect().top() + crate::app_bar::HEIGHT;
@@ -9203,11 +9226,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         | crate::thread_sizes::name_prompt(ctx, &mut d, &mut app.preferences.thread_sizes, &app.session.doc)
         | opacity_card;
     crate::sheet_rule_library::run_request(app, &mut d);
-    if preset_prompt {
+    if preset_prompt || rules_keys {
         enter = false;
         ok = false;
         cancel = false;
     }
+    // The Fabrication Rules window over a Joint Plate dialog owns Enter and Escape while open;
+    // the dialog's OK, Cancel and close stay live. A set it saved, renamed or deleted, the dialog follows.
+    let rules_window = if let Kind::JointPlate(k) = &mut d.kind { crate::dialogs_joint_plate::rules_window(ctx, app, k) } else { false };
+    let preset_prompt = preset_prompt | rules_window;
     // New Sketch: the dialog waits while its sketch is drawn.
     if std::mem::take(&mut d.new_sketch) {
         crate::command_sketch::begin(app, d, None);
@@ -13815,6 +13842,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::RotateMember(k) => return crate::dialogs_rotate_member::commands(app, k, &d.inputs, &d.extra, d.editing.is_some()),
         Kind::FrameTrim(k) => return crate::dialogs_frame::trim_commands(app, k, &d.inputs, &d.extra),
         Kind::Gusset(k) => return crate::dialogs_gusset::commands(app, k, &d.inputs, &d.extra),
+        Kind::JointPlate(k) => return crate::dialogs_joint_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::FramePlate(k) => return crate::dialogs_frame_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::CapturePosition(k) => return crate::dialogs_capture::commands(app, k),
         Kind::Appearance(k) => return Ok(crate::dialogs_appearance::commands(k, &d.inputs)),
@@ -17767,6 +17795,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_rotate_member::for_feature(app, id, other))
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
+                .or_else(|| crate::dialogs_joint_plate::for_feature(app, id, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
             let mut d = Dialog::new(kind, inputs);
