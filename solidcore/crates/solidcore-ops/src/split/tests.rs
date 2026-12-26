@@ -229,6 +229,27 @@ fn bad_asks_are_refused() {
     );
 }
 
+#[test]
+fn a_contact_search_refuses_a_plane_that_is_none() {
+    let (b, _) = cube();
+    for (origin, normal) in [
+        ([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [f64::INFINITY, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    ] {
+        let refused = touch_on_plane(&b, origin, normal).err();
+        assert!(
+            matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
+            "{origin:?} {normal:?}: {refused:?}"
+        );
+    }
+    // a box touches itself nowhere
+    assert_eq!(
+        touch_on_plane(&b, [5.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        Ok(None)
+    );
+}
+
 /// A sheet is no solid to split in two.
 #[test]
 fn a_sheet_is_not_split_into_two_bodies() {

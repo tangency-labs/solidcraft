@@ -114,11 +114,260 @@ fn a_move_that_would_lose_a_pin_is_refused_and_names_it() {
     assert!((volume(&mut s) - before).abs() < 1e-9);
 }
 
+/// A post of radius 4 (or a hole of radius 4 in a block 20 x 20) 12 tall, with two notches 1.4 wide
+/// and 7 deep cut through its rim at x > 0 and at y > 0.
+fn notched_rim(s: &mut Session, hole: bool) {
+    let x = if hole {
+        run(s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 12, "operation": "new", "body_name": "P"}));
+        run(s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 4, "height": 14, "axis": [0, 0, 1], "operation": "cut"}));
+        2.0
+    } else {
+        run(s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 4, "height": 12, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}));
+        3.0
+    };
+    run(s, "solid.box", json!({"corner": [x, -0.7, 5], "length": 3, "width": 1.4, "height": 10, "operation": "cut"}));
+    run(s, "solid.box", json!({"corner": [-0.7, x, 5], "length": 1.4, "width": 3, "height": 10, "operation": "cut"}));
+}
+
+/// The volume of [`notched_rim`] `tall` instead of 12, the short stretch of its rim, between the
+/// notches, rounded `r`. A notch's section is the integral of sqrt(16 - y^2) - 3 (post) or
+/// 5 - sqrt(16 - y^2) (hole) over |y| < 0.7. At `x` from the wall the round is
+/// r - sqrt(r^2 - (r - x)^2) deep, over the arc of radius p = 4 - x (post) or 4 + x (hole)
+/// between the notches' walls, a quarter turn less asin(0.7 / p) at each: summed over x = r (1 - cos a).
+fn notched_volume(hole: bool, tall: f64, r: f64) -> f64 {
+    let under = 0.7 * (16.0f64 - 0.49).sqrt() + 16.0 * (0.7f64 / 4.0).det_asin();
+    let (section, notch, side) = if hole { (400.0 - 16.0 * PI, 7.0 - under, 1.0) } else { (16.0 * PI, under - 4.2, -1.0) };
+    let n = 2000;
+    let step = PI / 2.0 / f64::from(n);
+    let round: f64 = (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let p = 4.0 + side * r * (1.0 - a.det_cos());
+            r * (1.0 - a.det_sin()) * p * (PI / 2.0 - 2.0 * (0.7 / p).det_asin()) * r * a.det_sin() * step
+        })
+        .sum();
+    section * tall - 2.0 * notch * (tall - 5.0) - round
+}
+
+/// Two notches cut the rim of a post, or of a hole, into two stretches. A round on one of them
+/// stays on that one when the top moves (#38796): the other one came out round as well.
+#[test]
+fn a_round_on_one_stretch_of_a_notched_rim_stays_on_that_stretch() {
+    let on_short = 8.0f64.sqrt();
+    for hole in [false, true] {
+        for d in [-0.5, 1.0] {
+            let mut s = Session::default();
+            notched_rim(&mut s, hole);
+            run(&mut s, "solid.fillet", json!({"edges": [[on_short, on_short, 12]], "radius": 0.3}));
+            let (got, want) = (volume(&mut s), notched_volume(hole, 12.0, 0.3));
+            assert!((got - want).abs() < 1e-4, "hole {hole}, before: {got} against {want}");
+            let top = if hole { [7, 7, 12] } else { [0, 0, 12] };
+            run(&mut s, "solid.offset_face", json!({"faces": [top], "distance": d}));
+            let (got, want) = (volume(&mut s), notched_volume(hole, 12.0 + d, 0.3));
+            assert!((got - want).abs() < 1e-4, "hole {hole} by {d}: {got} against {want}");
+        }
+    }
+}
+
+/// The part of #38796: a post whose slanted top two notches cut into two stretches, the round 0.1
+/// on one of them. The ball rolled along that stretch, its points between the ball and the two
+/// faces summed between the notches' walls, takes 0.02958 off; along both stretches 0.05139.
+#[test]
+fn a_round_on_one_stretch_of_a_slanted_notched_rim_stays_on_that_stretch() {
+    let mut taken = [0.0; 2];
+    for rounded in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 4, "height": 24, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}));
+        let cut = |s: &mut Session, name: &str, plane: Value, points: Value, distance: f64| {
+            run(s, "sketch.create", json!({"plane": plane, "name": name}));
+            run(s, "sketch.line", json!({"sketch": name, "points": points, "closed": true}));
+            run(s, "solid.extrude", json!({"sketch": name, "distance": distance, "operation": "cut", "targets": ["P"]}));
+        };
+        let slant =
+            json!({"origin": [-13.47795134975158, 8.622344658718392, 0], "x_dir": [0.5388965411698995, 0.8423719593594737, 0], "y_dir": [0, 0, 1]});
+        cut(&mut s, "S", slant, json!([[-16, 8.099598611263845], [16, 15.900401388736155], [16, 51.90040138873616], [-16, 51.90040138873616]]), 32.0);
+        let first = json!({"origin": [0, 0, 4.4], "x_dir": [-0.5388965411698999, -0.8423719593594734, 0], "y_dir": [0.8423719593594734, -0.5388965411698999, 0]});
+        let (x, y) = (3.367519716573381, 0.7149211604164833);
+        cut(&mut s, "N0", first, json!([[x, -y], [6, -y], [6, y], [x, y]]), 80.0);
+        let second =
+            json!({"origin": [0, 0, 4.4], "x_dir": [0.2956142688380715, 0.955307387210699, 0], "y_dir": [-0.955307387210699, 0.2956142688380715, 0]});
+        let (x, y) = (3.5659964444540546, 0.6828919210801481);
+        cut(&mut s, "N1", second, json!([[x, -y], [6, -y], [6, y], [x, y]]), 80.0);
+        for (moved, taken) in [false, true].into_iter().zip(&mut taken) {
+            if moved {
+                run(&mut s, "solid.offset_face", json!({"faces": [[0, 0, 12]], "distance": -0.2}));
+            } else if rounded {
+                run(
+                    &mut s,
+                    "solid.fillet",
+                    json!({"body": "P", "edges": [[2.2011289030814147, -3.339914901912863, 11.603312137063877]], "radius": 0.1}),
+                );
+            }
+            *taken += if rounded { -volume(&mut s) } else { volume(&mut s) };
+        }
+    }
+    for (off, when) in taken.into_iter().zip(["before", "after"]) {
+        assert!((off - 0.02958).abs() < 1e-4, "{when} the move the round takes {off}");
+    }
+}
+
+/// The volume, faces and edges of the only body.
+fn measured(s: &mut Session) -> (f64, Value, Value) {
+    let m = run(s, "inspect.measure", json!({}));
+    let body = &m["bodies"][0];
+    (body["volume_mm3"].as_f64().unwrap(), body["faces"].clone(), body["edges"].clone())
+}
+
+/// Twice the integral of sqrt(rad^2 - x^2) over |x| < `half`: the part of a disc between two walls.
+fn between_walls(rad: f64, half: f64) -> f64 {
+    2.0 * (half * (rad * rad - half * half).sqrt() + rad * rad * (half / rad).det_asin())
+}
+
+/// A post of radius 4 cut off flat at x = 3.4 and x = -3.4 from z = 5 up, its rim's +y stretch and
+/// both flat walls' top edges rounded 0.5, the -y stretch sharp. The walls' rounds had cut the sharp
+/// stretch's ends off, on its circle: with the rounds off it is one edge again, and stays sharp.
+/// A level where the rounds are `x` in from the walls is 3.4 - x to either side, a half disc of
+/// radius 4 - x at +y and one of radius 4 at -y; summed over x = r (1 - sin a), r (1 - cos a) down.
+#[test]
+fn a_sharp_stretch_the_rounds_beside_it_cut_short_stays_sharp() {
+    let r = 0.5;
+    let want = |tall: f64| {
+        let level = |x: f64| (between_walls(4.0 - x, 3.4 - x) + between_walls(4.0, 3.4 - x)) / 2.0;
+        let n = 2000;
+        let step = PI / 2.0 / f64::from(n);
+        let rounded: f64 = (0..n)
+            .map(|i| {
+                let a = (f64::from(i) + 0.5) * step;
+                level(r * (1.0 - a.det_sin())) * r * a.det_sin() * step
+            })
+            .sum();
+        80.0 * PI + level(0.0) * (tall - 5.0 - r) + rounded
+    };
+    for d in [0.5, -0.3] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 4, "height": 12, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}));
+        for x in [3.4, -7.4] {
+            run(&mut s, "solid.box", json!({"corner": [x, -6, 5], "length": 4, "width": 12, "height": 20, "operation": "cut"}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 4, 12], [3.4, 0, 12], [-3.4, 0, 12]], "radius": r}));
+        let (got, ..) = measured(&mut s);
+        assert!((got - want(12.0)).abs() < 1e-5, "before: {got} against {}", want(12.0));
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, 0, 12]], "distance": d}));
+        let (got, faces, edges) = measured(&mut s);
+        assert!((got - want(12.0 + d)).abs() < 1e-5, "by {d}: {got} against {}", want(12.0 + d));
+        assert_eq!((faces, edges), (json!(10), json!(22)), "by {d}");
+    }
+}
+
+/// The same on a steep top (z = 30 + 1.5 x), one of the walls askew: a rail of the round passes
+/// nearest an end of the sharp stretch between its own ends, though it is right across the post.
+/// The walls are upright, so the top moved by d adds its outline seen from above, a disc of radius 4
+/// less what lies past the walls 2.5 and `c` from its middle, times d sqrt(1 + 1.5^2).
+#[test]
+fn a_sharp_stretch_across_a_steep_post_is_not_the_rounds_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 4, "height": 120, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 16, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"sketch": "S", "points": [[-16, 6], [16, 54], [16, 300], [-16, 300]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 32, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.box", json!({"corner": [-8.5, -6, 2], "length": 6, "width": 12, "height": 200, "operation": "cut"}));
+    let (from, to) = ([-0.593713134547243f64, -6.810591761509077f64], [3.793713134547243f64, 5.687213384499737f64]);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "N"}));
+    let askew = json!([from, [10.728854917783142, -10.78544429969805], [15.116281186877629, 1.712360846310765], to]);
+    run(&mut s, "sketch.line", json!({"sketch": "N", "points": askew, "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "N", "distance": 200, "operation": "cut", "targets": ["P"]}));
+    let edges = json!([[0, 4, 30], [1.6, -0.56168918850467, 32.4], [-2.5, 0, 26.25]]);
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": edges, "radius": 0.2}));
+    let (before, faces, edges) = measured(&mut s);
+    run(&mut s, "solid.offset_face", json!({"faces": [[0, 0, 30]], "distance": 0.5}));
+    let (after, faces_after, edges_after) = measured(&mut s);
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    let c = (from[0] * dy - from[1] * dx) / (dx * dx + dy * dy).sqrt();
+    let outline = (between_walls(4.0, 2.5) + between_walls(4.0, c)) / 2.0;
+    let want = outline * 0.5 * (1.0f64 + 1.5 * 1.5).sqrt();
+    assert!((after - before - want).abs() < 1e-5, "{before} and {after}: {} against {want}", after - before);
+    assert_eq!((faces_after, edges_after), (faces, edges));
+}
+
+/// A block joined over one end of a rounded front leaves the front's top edge round up to x = 20 and
+/// sharp past it. The round can't be put back to end there (it came back along the whole edge), so
+/// the move is refused, says what to do, and the part stays as it was.
+#[test]
+fn a_round_that_ends_part_way_along_a_sharp_edge_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 10], [0, 10, 10]], "radius": 1}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 5, "height": 10, "operation": "join"}));
+    // 20 of each edge rounded, the corner where they meet counted once: (5/3 - pi/2) of it back
+    let before = 6000.0 - 40.0 * (1.0 - PI / 4.0) + 5.0 / 3.0 - PI / 2.0;
+    assert!((volume(&mut s) - before).abs() < 1e-6);
+    let e = s.execute("solid.offset_face", &json!({"faces": [[15, 15, 10]], "distance": 2})).unwrap_err().to_string();
+    assert!(e.contains("move the face before adding the blend"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-6);
+}
+
+/// Draft takes the rounds off and puts them back as Offset Face does: the front of a block, a slot
+/// cutting its top edge into two stretches, drafted by `lean` with the left stretch and the left side's
+/// edge rounded 1, keeps its right stretch sharp. The same part with that stretch, 14 long, rounded
+/// as well has less by the round between two faces at 90 degrees and the lean: cot(a / 2) - (pi - a) / 2
+/// per length, a the angle between them.
+#[test]
+fn a_drafted_front_keeps_the_stretch_beside_a_slot_sharp() {
+    for lean in [5.0f64, -5.0] {
+        let part = |edges: Value| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "operation": "new", "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [12, -1, 5], "length": 4, "width": 6, "height": 6, "operation": "cut"}));
+            run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1}));
+            run(&mut s, "solid.draft", json!({"faces": [[20, 0, 3]], "neutral": "XY", "angle": format!("{lean} deg")}));
+            volume(&mut s)
+        };
+        let one = part(json!([[6, 0, 10], [0, 10, 10]]));
+        let both = part(json!([[6, 0, 10], [0, 10, 10], [23, 0, 10]]));
+        let a = (90.0 + lean).to_radians();
+        let want = 14.0 * ((a / 2.0).det_cos() / (a / 2.0).det_sin() - (PI - a) / 2.0);
+        assert!((one - both - want).abs() < 1e-5, "{lean}: {one} less {both} against {want}");
+    }
+}
+
 /// The volume of the body called `name`.
 fn volume_of(s: &mut Session, name: &str) -> f64 {
     let m = run(s, "inspect.measure", json!({}));
     let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{name}: {m}"));
     body["volume_mm3"].as_f64().unwrap()
+}
+
+/// #37515: a boss of radius 1.2915 on a disc of radius 1.9644, its top edge rounded by 0.31453 and its
+/// foot by 0.65187, and the ledge round it raised by 0.88. The boss is then 0.4347 high, less than the
+/// foot's round. The move may be refused; it must not lose the ledge: 25.977 mm³ was left, closed
+/// and with no message.
+///
+/// The raised disc alone, 2.2837 high, is pi 1.9644² 2.2837 = 27.685.
+#[test]
+fn raising_a_ledge_past_its_foot_round_never_loses_the_ledge() {
+    let mut s = Session::default();
+    for (command, params) in [
+        (
+            "solid.cylinder",
+            json!({"radius": 1.9644, "height": 1.4037, "base": [0, 0, -2.2837], "axis": [0, 0, 1], "operation": "new", "body_name": "B"}),
+        ),
+        (
+            "solid.cylinder",
+            json!({"radius": 1.2915, "height": 1.3147, "base": [0, 0, -0.88], "axis": [0, 0, 1], "operation": "new", "body_name": "P0"}),
+        ),
+        ("solid.combine", json!({"target": "B", "tools": ["P0"], "operation": "join"})),
+        ("solid.fillet", json!({"edges": [[-1.228_289_490_795_191, 0.399_095_448_235_244_73, 0.4347]], "radius": 0.314_53})),
+        ("solid.fillet", json!({"edges": [[-1.228_289_490_795_191, 0.399_095_448_235_244_73, -0.88]], "radius": 0.651_87})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let before = volume(&mut s);
+    let moved = s.execute("solid.offset_face", &json!({"faces": [[0, -1.874_177_276_877_761_1, -0.88]], "distance": 0.88}));
+    let after = volume(&mut s);
+    match moved {
+        Ok(_) => assert!(after > 27.685, "{after}"),
+        Err(e) => assert!(rel(after, before) < 1e-9, "refused ({e}), yet {before} became {after}"),
+    }
 }
 
 /// `offset-lost-pin-and-hole-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`):
@@ -275,6 +524,101 @@ fn a_fillet_0_69_0_left_open_over_a_low_tube_closes_when_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let want = filled - 0.64 * PI * 5.0 - under_foot(0.8);
     assert!((volume(&mut s) - want).abs() < 1e-4, "rebuilt: {} against {want}", volume(&mut s));
+}
+
+/// `fillet-over-a-bored-boss-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`):
+/// two parts as above, the boss 0.15 tall with a hole of radius 0.8 that isn't drilled through: from
+/// 0.05 up in the boss ("Blind"), and from 2 down in the floor ("Floor"). 0.70.0 filled the first
+/// hole and left a pit in the fillet over the whole boss of the second, with no message. Now both
+/// holes go on up through the fillet (#38840). Opened, both parts are shown as saved; the rebuild
+/// says that they came out differently and keeps them, and Undo shows it.
+#[test]
+fn fillets_0_70_0_made_over_a_bored_boss_say_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-over-a-bored-boss-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let filled = 13_000.0 + (1.0 - PI / 4.0) * 1_440.0;
+    let bore = 0.64 * PI;
+    let saved = [("Blind", filled), ("Floor", filled - (under_foot(1.5) - 0.15 * 2.25 * PI) - bore * 2.15)];
+    for (name, want) in saved {
+        let got = volume_of(&mut s, name);
+        assert!((got - want).abs() < 1e-4, "{name} as saved: {got} against {want}");
+    }
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Blind") && said.contains("Floor") && said.contains("came out differently"), "{said}");
+    for (name, want) in saved {
+        let got = volume_of(&mut s, name);
+        assert!((got - want).abs() < 1e-4, "{name} kept: {got} against {want}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    for (name, want) in [("Blind", filled - (under_foot(0.8) - 0.05 * bore)), ("Floor", filled - 2.0 * bore - under_foot(0.8))] {
+        let got = volume_of(&mut s, name);
+        assert!((got - want).abs() < 1e-4, "{name} rebuilt: {got} against {want}");
+    }
+}
+
+/// A round of 5 at a wall's foot covers a tube 0.4 high, 2 from the wall, whose hole of radius 0.25
+/// ends 0.2 below the floor. A slot 14.5 to 17 from the edge crosses the round's far side, so the
+/// round is made with the floor carried on across it. The hole stays open up to the round
+/// (#39830): against the same part without the tube, which is the round alone, the hole takes its
+/// `0.2 pi 0.25^2` below the floor and the round over its circle. The hole used to be filled above
+/// the floor and left as a closed space under it.
+#[test]
+fn a_round_run_past_a_slot_keeps_a_shallow_hole_in_the_tube_it_covers_open() {
+    const TUBE: f64 = 0.25;
+    let mut volume = [0.0; 2];
+    for (tube, volume) in [false, true].into_iter().zip(&mut volume) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+        if tube {
+            run(&mut s, "solid.cylinder", json!({"base": [10, -12, 9], "axis": "Z", "radius": 0.5, "height": 1.4, "operation": "join"}));
+            run(&mut s, "solid.cylinder", json!({"base": [10, -12, 9.8], "axis": "Z", "radius": TUBE, "height": 30, "operation": "cut"}));
+        }
+        run(&mut s, "solid.box", json!({"corner": [24, -17, 6], "length": 3, "width": 2.5, "height": 40, "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 5}));
+        *volume = volume_of(&mut s, "P");
+    }
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    // the round's height over the circle's chord 2 - 0.25 cos a from the wall, over the half angle
+    let over: f64 = (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let t = 2.0 - TUBE * a.det_cos();
+            2.0 * TUBE * TUBE * a.det_sin() * a.det_sin() * (5.0 - (25.0 - (5.0 - t) * (5.0 - t)).sqrt()) * step
+        })
+        .sum();
+    let [bare, open] = volume;
+    let want = bare - 0.2 * PI * TUBE * TUBE - over;
+    assert!((open - want).abs() < 1e-5, "{open} against {want}");
+}
+
+/// A round of 2.943 where a wall leans back from a floor 1.394 wide, too narrow for it, over a boss
+/// 0.0271 high with a hole down through it. On the first face the kernel carries on, the round
+/// would fill the hole. It is refused by naming the hole, never made on another face instead: that
+/// one ends elsewhere and came out 0.0732 larger than the same round with the boss and the hole made
+/// after it, with no message (#38840).
+#[test]
+fn a_round_refused_for_a_hole_is_not_made_on_another_face_instead() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    let outline = json!([[-15, -5], [1.394, -5], [1.394, 0], [0, 0], [-2.0876, 2.8137], [-15, 2.8137]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0.588, 0, -1], "axis": "Z", "radius": 0.506, "height": 1.0271, "operation": "join", "targets": ["A"]}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0.588, 0, -2.205], "axis": "Z", "radius": 0.29, "height": 62.205, "operation": "cut", "targets": ["A"]}),
+    );
+    let e = s.execute("solid.fillet", &json!({"edges": [[0, 17, 0]], "radius": 2.943})).unwrap_err().to_string();
+    assert!(e.contains("would remove the hole inside its band at (0.588, 0.000, 0.000)"), "{e}");
 }
 
 /// The same pins and holes beside the bend of a sheet 3 thick and 20 wide: its upright leg's inner

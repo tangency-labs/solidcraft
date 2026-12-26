@@ -236,6 +236,8 @@ pub(super) struct Net {
     /// edge (a thread's flank winds many turns: its stations are thousands, and on every
     /// piece of every edge they were enclosed again).
     stations: std::sync::OnceLock<Vec<((f64, f64), Vec3)>>,
+    /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
+    kept_round: bool,
 }
 
 /// The homogeneous lines `H + s (H_u + μ H)` the executive continues the rows by past a u
@@ -320,6 +322,35 @@ impl Net {
             return Ok(None);
         }
         Self::of_bare(k, surface, tolerance, true)
+    }
+
+    /// The net of a round that a local operation keeps where it is and whose definition is live
+    /// (a rolling ball's under a radius law, a curvature-continuous one), `None` for any other
+    /// surface: the executive extends the round by its net (`p1::extension_of`),
+    /// so the net is the surface the neighbours' new surfaces meet (solidcraft#39536: a variable
+    /// round split at a corner of its law, the part's end moved).
+    ///
+    /// # Errors
+    ///
+    /// As [`Net::of`].
+    pub(super) fn of_kept_round(
+        k: &Kernel,
+        surface: &Surface,
+        tolerance: f64,
+    ) -> Result<Option<Self>> {
+        let SurfaceKind::ProceduralBlend(round) = surface.kind() else {
+            return Ok(None);
+        };
+        let net = Self::of_bare(k, &Surface::from(round.net.clone()), tolerance, true)?;
+        Ok(net.map(|net| Self {
+            kept_round: true,
+            ..net
+        }))
+    }
+
+    /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
+    pub(super) fn is_kept_round(&self) -> bool {
+        self.kept_round
     }
 
     /// [`Net::of`] for a surface that is no offset surface. A swept wall's definition
@@ -427,6 +458,7 @@ impl Net {
             offset: None,
             nurb,
             stations: std::sync::OnceLock::new(),
+            kept_round: false,
         }))
     }
 
