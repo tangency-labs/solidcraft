@@ -4,7 +4,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
-use crate::{ConstraintKind, CurveKind, EndTouch, Sketch, find_profiles, loose_ends};
+use crate::{ConstraintKind, CurveKind, EndTouch, Sketch, arc_ends_off, find_profiles, loose_ends};
 
 fn v(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -14,6 +14,41 @@ fn v(x: f64, y: f64) -> Vec2 {
 fn shared_square(sk: &mut Sketch) -> Vec<usize> {
     let pts: Vec<usize> = [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)].iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
     (0..4).map(|i| sk.add_line_pts(pts[i], pts[(i + 1) % 4], None).unwrap()).collect()
+}
+
+/// #33175: a half disc of radius 20 over a corner at (0, -10), its arc's end point `off` mm inside
+/// the circle the arc's start gives it, is still one profile. The arc is named with that distance,
+/// and only for a region it bounds; an exact one is not named, nor one elsewhere on that circle.
+#[test]
+fn an_arc_whose_end_is_off_its_circle_is_named_for_its_region() {
+    for off in [0.0, 0.005, 0.03] {
+        let mut sk = Sketch::new();
+        let square = shared_square(&mut sk);
+        for ci in square {
+            let CurveKind::Line { a, .. } = sk.curves[ci].kind else { panic!("a line") };
+            sk.points[a].pos += v(100.0, 0.0);
+        }
+        let [c, a, b, corner] = [v(0.0, 0.0), v(20.0, 0.0), v(off - 20.0, 0.0), v(0.0, -10.0)].map(|p| sk.add_point(p, None).unwrap());
+        let arc = sk.add_curve(CurveKind::Arc { c, a, b }, None).unwrap();
+        sk.add_line_pts(b, corner, None).unwrap();
+        sk.add_line_pts(corner, a, None).unwrap();
+        // On the same circle, below the half disc's lines and off it by as much, but open: no side.
+        let [start, end] = [v(12.0, -16.0), v(16.0 - off, -12.0)].map(|p| sk.add_point(p, None).unwrap());
+        sk.add_curve(CurveKind::Arc { c, a: start, b: end }, None).unwrap();
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 2, "{off}");
+        let id = sk.curves[arc].id.clone();
+        for profile in profiles {
+            let found = arc_ends_off(&sk, std::slice::from_ref(&profile.region));
+            if off > 0.0 && profile.outer_curves.contains(&id) {
+                assert_eq!(found.len(), 1, "{off}");
+                assert_eq!(found[0].0, arc);
+                assert!((found[0].1 - off).abs() < 1e-12, "{off}: {}", found[0].1);
+            } else {
+                assert!(found.is_empty(), "{off}: {found:?}");
+            }
+        }
+    }
 }
 
 /// A square drawn as four separate lines: every corner is two points at one place.
