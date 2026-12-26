@@ -7941,7 +7941,8 @@ mod tests {
         let reply = run(&mut s, "surface.stitch", json!({"bodies": ["Floor", "Wall"], "divide_faces": true}));
         let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
         assert!(said.starts_with("Stitch divided 1 face of `Floor` into 2, "), "{said}");
-        let [(count, body, past, [x, y, z])] = &sides_past(said)[..] else { panic!("{said}") };
+        let found = sides_past(said);
+        let [(count, body, past, [x, y, z])] = &found[..] else { panic!("{said}") };
         assert_eq!((*count, body.as_str(), past.as_str()), (2, "Wall", "Floor"), "{said}");
         assert!(((x - 50.0).abs() - 52.5).abs() < 1e-3 && [*y, *z] == [30.0, 0.0], "{said}");
         let [faces, _, _, shells, _] = topology(&s, "Floor");
