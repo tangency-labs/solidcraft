@@ -67,7 +67,17 @@ struct Outline {
     cur: Vec2,
     map: Box<dyn Fn(f32, f32) -> Vec2>,
     noise: f64,
-    replacements: Vec<(usize, usize, [Vec2; 4])>,
+    /// The curves a line stands in for: loop, place in the loop, and the curve itself.
+    replacements: Vec<(usize, usize, Seg2)>,
+}
+
+/// Whether a glyph's curve is a hook small enough to draw as its chord, clear of the glyph's `others` contours.
+fn is_noise(seg: &Seg2, noise: f64, others: &[Vec<Seg2>]) -> bool {
+    match *seg {
+        Seg2::Cubic { p0, p1, p2, p3 } => solidcraft_geom::cubic_cleanup_chord([p0, p1, p2, p3], noise, others),
+        Seg2::Conic { a, apex, b, w: 1.0 } => solidcraft_geom::quadratic_cleanup_chord([a, apex, b], noise, others),
+        _ => false,
+    }
 }
 
 impl Outline {
@@ -91,8 +101,24 @@ impl Outline {
             self.line(to);
             return;
         }
-        self.push(Seg2::Conic { a, apex, b, w: 1.0 });
+        let seg = Seg2::Conic { a, apex, b, w: 1.0 };
+        if self.straighten(seg) {
+            return;
+        }
+        self.push(seg);
         self.cur = to;
+    }
+    /// Draws `seg`, from the current point, as a line if it is a hook small enough to be glyph noise. [`Self::finish`]
+    /// puts the curve back if another contour lies too near it.
+    fn straighten(&mut self, seg: Seg2) -> bool {
+        if !is_noise(&seg, self.noise, &[]) {
+            return false;
+        }
+        let loop_index = self.loops.len().saturating_sub(1);
+        let index = self.loops.last().map_or(0, Vec::len);
+        self.line(seg.end());
+        self.replacements.push((loop_index, index, seg));
+        true
     }
     /// Closes the last loop if the font left it open. ttf-parser calls `close` before each new contour
     /// but not after a CFF2 glyph's last one (CFF2 has no `endchar`), so that loop would miss its
@@ -104,18 +130,17 @@ impl Outline {
         }
         if !self.replacements.is_empty() {
             let mut original = self.loops.clone();
-            for &(loop_index, index, [p0, p1, p2, p3]) in &self.replacements {
+            for &(loop_index, index, curve) in &self.replacements {
                 if let Some(seg) = original.get_mut(loop_index).and_then(|l| l.get_mut(index)) {
-                    *seg = Seg2::Cubic { p0, p1, p2, p3 };
+                    *seg = curve;
                 }
             }
-            for &(loop_index, index, points) in &self.replacements {
+            for &(loop_index, index, curve) in &self.replacements {
                 let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != loop_index).map(|(_, l)| l.clone()).collect();
-                if !solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others)
+                if !is_noise(&curve, self.noise, &others)
                     && let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index))
                 {
-                    let [p0, p1, p2, p3] = points;
-                    *seg = Seg2::Cubic { p0, p1, p2, p3 };
+                    *seg = curve;
                 }
             }
             self.replacements.clear();
@@ -126,11 +151,7 @@ impl Outline {
         let chord = b - a;
         let l = chord.len().max(1e-12);
         let off = (chord.cross(c1 - a).abs() / l).max(chord.cross(c2 - a).abs() / l);
-        if solidcraft_geom::cubic_cleanup_chord([a, c1, c2, b], self.noise, &[]) {
-            let loop_index = self.loops.len().saturating_sub(1);
-            let index = self.loops.last().map_or(0, Vec::len);
-            self.line(to);
-            self.replacements.push((loop_index, index, [a, c1, c2, b]));
+        if self.straighten(Seg2::Cubic { p0: a, p1: c1, p2: c2, p3: b }) {
             return;
         }
         // Straight (controls on the chord, between its ends): a line.
@@ -1961,6 +1982,70 @@ mod tests {
         let check = solidcraft_kernel::failing_check(&body).unwrap();
         assert!(check.passed(), "{check:?}");
     }
+
+    /// #37338: the stem of Constantia's capital L at 8 mm. A TrueType curve's control point lies 0.01 mm past the
+    /// curve's end, so the curve runs past that end and turns back over the straight stem after it.
+    #[test]
+    fn a_glyph_with_a_quadratic_past_its_end_extrudes() {
+        let v = Vec2::new;
+        let new = || Outline {
+            replacements: Vec::new(),
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: v(2.5405, 6.7539),
+            noise: 8.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        let mut ob = new();
+        ob.start = ob.cur;
+        ob.quad(v(2.5377, 6.3727), v(2.5377, 6.3841));
+        for p in [v(2.5377, 0.0), v(0.0, 0.0), v(0.0, 6.7539), v(2.5405, 6.7539)] {
+            ob.line(p);
+        }
+        ob.finish();
+        let first = ob.loops[0][0];
+        let region =
+            solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
+        let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 2.0).unwrap();
+        let check = solidcraft_kernel::failing_check(&body).unwrap();
+        assert!(check.passed(), "{check:?}");
+        assert_eq!(first, Seg2::Line { a: v(2.5405, 6.7539), b: v(2.5377, 6.3841) });
+        // Exact otherwise: a curve that does not turn back, however short or flat, and one that turns back by more
+        // than the noise.
+        for (apex, to) in [(v(2.5377, 6.5), v(2.5377, 6.3841)), (v(2.5405, 6.7530), v(2.5377, 6.3841)), (v(2.5377, 6.0), v(2.5377, 6.3841))] {
+            let mut ob = new();
+            ob.quad(apex, to);
+            assert_eq!(ob.loops[0][0], Seg2::Conic { a: v(2.5405, 6.7539), apex, b: to, w: 1.0 }, "{apex:?}");
+        }
+    }
+
+    /// The straightened curve goes back to the conic it was when another contour of the glyph lies too near it.
+    #[test]
+    fn a_quadratic_past_its_end_stays_exact_beside_another_contour() {
+        let v = Vec2::new;
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: Vec::new(),
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 0.06,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        use ttf_parser::OutlineBuilder as _;
+        ob.move_to(0.0, 0.0);
+        ob.quad(v(12.02, 0.01), v(12.0, 0.0));
+        ob.line(v(12.0, 30.0));
+        ob.line(v(0.0, 30.0));
+        ob.close();
+        ob.move_to(5.0, 0.03);
+        ob.line(v(7.0, 0.03));
+        ob.line(v(7.0, 1.0));
+        ob.close();
+        assert!(matches!(ob.loops[0][0], Seg2::Line { .. }));
+        ob.finish();
+        assert_eq!(ob.loops[0][0], Seg2::Conic { a: Vec2::ZERO, apex: v(12.02, 0.01), b: v(12.0, 0.0), w: 1.0 });
+    }
+
     /// #26442: a cubic whose handle on an end lies on that end (as some fonts draw the point
     /// where two curves of a letter meet) stays the cubic it is, its handles as given: no
     /// polynomial or rational curve traces the same points with a non-zero speed there, and the
