@@ -246,6 +246,71 @@ fn a_picked_world_axis_is_the_worlds_in_a_moved_component() {
     assert!((volume - expected).abs() < 0.3, "{volume} != {expected}");
 }
 
+/// Edit Feature shows the design as it was at the revolve, OK runs on all of it. A component moved
+/// and captured after the revolve stands in two places then: the axis stays the component's own,
+/// left alone or picked again, and another one picked is the one that was shown (#37646).
+#[test]
+fn a_revolves_axis_stays_when_its_component_was_moved_and_captured_later() {
+    let capture = |h: &mut Harness, by: [f64; 3]| {
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":by,"axis":[0,0,1],"angle":"90 deg","capture":false})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+    };
+    for command in ["solid.revolve", "surface.revolve"] {
+        // Moved before the revolve as well, or not; and the axis picked, or left alone.
+        for (before, pick) in [(false, None), (false, Some("Y")), (false, Some("X")), (true, None)] {
+            let what = format!("{command}, moved before {before}, picked {pick:?}");
+            let mut h = Harness::new();
+            h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            if before {
+                capture(&mut h, [30.0, 0.0, 0.0]);
+            }
+            let own = json!({"type":"world","axis":"Y"});
+            let line = json!({"origin":[30,0,0],"dir":[-1,0,0]});
+            let mut params = json!({"sketch":"Profile","profiles":[0],"axis":if before { line } else { json!("Y") },"angle":"90 deg","name":"Turn","body_name":"Main"});
+            if command == "solid.revolve" {
+                params["operation"] = json!("new");
+            }
+            h.app.run(command, params.clone()).unwrap();
+            if before {
+                // As a design saved before #37646 has it: by name in a moved component.
+                params["axis"] = own.clone();
+                h.app.run("timeline.redefine", json!({"feature":"Turn","command":command,"params":params})).unwrap();
+            }
+            let saved = |h: &Harness| match &h.app.session.doc.find_feature("Turn").unwrap().kind {
+                FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } => serde_json::to_value(axis).unwrap(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(saved(&h), own, "{what}: the premise");
+            capture(&mut h, [0.0, 40.0, 0.0]);
+            let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+            let was = bounds(&h);
+            h.frames(4);
+            open(&mut h);
+            if let Some(name) = pick {
+                let mut dialog = h.app.dialog.take().unwrap();
+                dialog.active = 1;
+                dialog.pick(&h.app.session, Sel::Axis { name: name.into(), feature: None });
+                if dialog.inputs[1].items.is_empty() {
+                    // Picking the one that was there took it off.
+                    dialog.pick(&h.app.session, Sel::Axis { name: name.into(), feature: None });
+                }
+                h.app.dialog = Some(dialog);
+                h.frames(4);
+            }
+            h.step(&json!({"widget":"OK"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{what}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert_eq!(saved(&h), json!({"type":"world","axis":pick.unwrap_or("Y")}), "{what}");
+            if pick != Some("X") {
+                let now = bounds(&h);
+                assert!(now.min.dist(was.min) < 1e-9 && now.max.dist(was.max) < 1e-9, "{what}: {was:?} -> {now:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn world_and_sketch_axis_handles_follow_authoring_occurrence() {
     for selected in [json!("Y"), json!("y")] {

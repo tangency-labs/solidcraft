@@ -765,6 +765,16 @@ fn a_revolve_saved_about_a_named_axis_keeps_it_when_its_component_moves() {
             assert_eq!(saved(&mut s), named, "{command}: {axis}");
             assert!(moved(&s), "{command}: {axis} moved the revolve");
         }
+        // The saved form is the component's own axis also when another one was saved.
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Turn", "command": command, "params": params(json!({"origin": [19, 0, 0], "dir": [0, 0, 1]}))}),
+        );
+        assert_ne!(saved(&mut s), named, "{command}: the premise, a line");
+        run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(named.clone())}));
+        assert_eq!(saved(&mut s), named, "{command}: over a line");
+        assert!(moved(&s), "{command}: over a line");
         // By name: the world's Z, 20 mm from the component's. The profile now stands at x 22 to 25.
         run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(json!("Z"))}));
         let (lo, hi) = world_bbox(&s, "Turned");
