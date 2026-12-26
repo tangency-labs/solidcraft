@@ -185,10 +185,10 @@ fn in_component(doc: &solidcraft_doc::Document, component: u64, of: u64) -> bool
     false
 }
 
-/// How far a part must reach into a box to be in it (mm): less is touching it from outside. Well
-/// over the tolerance a section's loops are joined to, so a side of the box flush with a face, or
-/// touching a round, is not cut along it.
-const BOX_TOUCH_MM: f64 = 10.0 * SECTION_JOIN;
+/// How far a part must reach into a box to be in it (mm): less is touching it from outside. A side
+/// flush with a face, or touching a round, is looked at this far inside the box, as the kernel
+/// refuses a section 0.00001 mm beside a face (it does not close).
+const BOX_TOUCH_MM: f64 = 0.001;
 
 /// Whether `body` has material inside the box `b`: no side of the box that runs through the body
 /// leaves it out, and either there is none, a corner of the body lies between them, or one of them
