@@ -98,6 +98,12 @@ pub(crate) fn record(app: &mut SolveApp, ctx: &Context, card: notices::Painted<'
         "status" => {
             publish_rect("toast", r);
             publish_handle("status:chip", r.center());
+            if let Some(button) = toast.buttons.first()
+                && let Some((text, _, true)) = &app.status
+                && solidcraft_engine::io::limits::import_limit_detail(text).is_some()
+            {
+                publish_target("toast:import_settings", *button);
+            }
         }
         "computing" => {
             if let Some(b) = toast.buttons.first() {
