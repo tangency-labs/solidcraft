@@ -20,7 +20,6 @@
 //! seam checks, vertex-sector checks, edge-face gaps, trim jumps, and loop nesting/disjointness,
 //! and only then committed to the target B-rep.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
@@ -1632,22 +1631,29 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
             continue;
         }
         let width = (hi - lo).max(0.0);
-        if width >= period {
+        if !width.is_finite() || width >= period {
             return Vec::new();
         }
         let s = a + (lo.min(hi) - a).rem_euclid(period);
         let e = s + width;
+        if !(s.is_finite() && e.is_finite()) {
+            return Vec::new();
+        }
         if e <= b {
             on.push([s, e]);
         } else {
             on.push([s, b]);
-            on.push([a, e - period]);
+            let wrapped_e = e - period;
+            if !wrapped_e.is_finite() {
+                return Vec::new();
+            }
+            on.push([a, wrapped_e]);
         }
     }
     if on.is_empty() {
         return Vec::new();
     }
-    on.sort_by(|x, y| x[0].partial_cmp(&y[0]).unwrap_or(Ordering::Equal));
+    on.sort_by(|x, y| x[0].total_cmp(&y[0]));
 
     let mut merged: Vec<[f64; 2]> = Vec::new();
     for x in on {
@@ -1662,20 +1668,32 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
 
     let mut gaps = Vec::new();
     let wrap_w = first[0] + period - last[1];
+    if !wrap_w.is_finite() {
+        return Vec::new();
+    }
     if wrap_w > 1e-9 * period {
         let mid = a + (last[1] + 0.5 * wrap_w - a).rem_euclid(period);
+        if !mid.is_finite() {
+            return Vec::new();
+        }
         gaps.push((wrap_w, mid));
     }
     for w in merged.windows(2) {
         if let [x, y] = w {
             let width = y[0] - x[1];
+            if !width.is_finite() {
+                return Vec::new();
+            }
             if width > 1e-9 * period {
                 let mid = a + (x[1] + 0.5 * width - a).rem_euclid(period);
+                if !mid.is_finite() {
+                    return Vec::new();
+                }
                 gaps.push((width, mid));
             }
         }
     }
-    gaps.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(Ordering::Equal));
+    gaps.sort_by(|x, y| y.0.total_cmp(&x.0));
     gaps
 }
 
@@ -2671,5 +2689,38 @@ mod tests {
             combined.face_list().len(),
             faces_before + healed.created_faces.len()
         );
+    }
+
+    #[test]
+    fn gaps_in_period_handles_large_wrapped_spans_and_overflow_safely() {
+        assert_eq!(gaps_in_period(&[[2.0, 8.0]], 0.0, 10.0), [(4.0, 0.0)]);
+
+        let a = 1.3e308;
+        let b = 1.65e308;
+        let wrapped = [[1.25e308, 1.5e308], [1.3e308, 1.31e308]];
+        assert!(gaps_in_period(&wrapped, a, b).is_empty());
+
+        let oa = 1.0e308;
+        let ob = oa + 1.0e300;
+        let unrepresentable = [[-1.0e308, -1.0e308], [oa + 1.0e299, oa + 2.0e299]];
+        assert!(gaps_in_period(&unrepresentable, oa, ob).is_empty());
+
+        let with_nan = [[f64::NAN, 1.0], [1.0, 2.0], [5.0, 6.0]];
+        let gaps = gaps_in_period(&with_nan, 0.0, 10.0);
+        assert!(!gaps.is_empty());
+        assert!(gaps.iter().all(|(w, m)| w.is_finite() && m.is_finite()));
+        assert!(gaps.windows(2).all(|w| w[0].0 >= w[1].0));
+    }
+
+    #[test]
+    fn gaps_in_period_preserves_main_order_for_equal_gaps() {
+        let spans = [
+            [0.0, 0.5235987755982988],
+            [std::f64::consts::FRAC_PI_2, 2.0943951023931953],
+            [PI, 3.6651914291880923],
+            [4.71238898038469, 5.235987755982988],
+        ];
+        let gaps = gaps_in_period(&spans, -PI, PI);
+        assert_eq!(gaps[0].1, -0.5235987755982991);
     }
 }
