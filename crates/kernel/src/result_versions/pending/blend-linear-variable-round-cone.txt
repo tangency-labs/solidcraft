@@ -1,0 +1,1 @@
+blend: a variable round whose law is linear along a straight edge between planes is built in closed form, unless its radius changes so little that its ends are circles to about the tolerance: its face is still a rolling-ball blend, on the exact net of the ball's cone, and the part is the same to well within its tolerance (T-5031)

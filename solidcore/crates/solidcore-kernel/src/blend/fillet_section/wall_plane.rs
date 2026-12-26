@@ -77,17 +77,17 @@ fn unit(v: Vec3) -> Option<Vec3> {
 }
 
 /// The plane as its affine parameter: `S(u, v) = o + u U + v V`.
-struct PlaneFrame {
-    o: Point3,
+pub(super) struct PlaneFrame {
+    pub(super) o: Point3,
     u: Vec3,
     v: Vec3,
-    n: Vec3,
+    pub(super) n: Vec3,
 }
 
 impl PlaneFrame {
     /// The plane's own affine map, unclamped (its evaluation clamps to its domain, and the
     /// round's rails run past the face on an open edge).
-    fn of(s: &Surface) -> Option<Self> {
+    pub(super) fn of(s: &Surface) -> Option<Self> {
         let SurfaceKind::Plane(p) = s.kind() else {
             return None;
         };

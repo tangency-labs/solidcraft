@@ -391,6 +391,18 @@ fn a_blend_of_an_input_its_caller_checked_builds_the_same_without_checking_it() 
     assert_eq!(taken, made, "the same result");
 }
 
+/// A construction tried before the fillet session passes up only a stop its caller asked for; any
+/// other error is `None`, so the session builds the round as it would have without the try.
+#[test]
+fn a_tried_construction_passes_up_only_a_stop() {
+    use solidcore::SolidError;
+    assert_eq!(unless_stopped(Ok(7)).unwrap(), Some(7));
+    let refused = SolidError::invalid_input("a try", "a face it can't build");
+    assert_eq!(unless_stopped::<u8>(Err(refused)).unwrap(), None);
+    let stopped = unless_stopped::<u8>(Err(SolidError::cancelled("a try")));
+    assert!(stopped.unwrap_err().is_cancelled());
+}
+
 /// A 0.5 mm riser below a tread from x = 11.03 to 12: the ordinary workflow refuses unit rounds.
 /// The coupled pair's tread contact, 13-sqrt(7)/2 = 11.677, lies on that tread.
 #[test]

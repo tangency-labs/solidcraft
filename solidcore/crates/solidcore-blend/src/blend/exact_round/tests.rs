@@ -73,3 +73,91 @@ fn a_box_corner_s_ball_is_r_in_from_each_face() {
     .unwrap();
     assert_eq!(c, [-3.0, -3.0, -3.0]);
 }
+
+/// The pcurve of each end of a linear variable round's cone, on the cone's net, is that end's
+/// arc at the same parameter, all along it: in a wedge of 170 to 45 degrees the round turns
+/// about 10 to 135 degrees. Whichever end is the larger, and for radii growing slowly or fast.
+#[test]
+fn a_cone_round_s_end_pcurves_are_its_end_arcs() {
+    let length = 20.0;
+    for wedge in [45.0_f64, 60.0, 80.0, 89.0, 90.0, 91.0, 120.0, 150.0, 170.0] {
+        let w = wedge.to_radians();
+        let (sin, cos) = (det::sin(w), det::cos(w));
+        // the material lies between the half planes at 0 and at `w` about z
+        let near = plane([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let far = plane([0.0; 3], [0.0, 0.0, 1.0], [cos, sin, 0.0]);
+        let sides = [
+            Side {
+                plane: &near,
+                outward: true,
+                forward: false,
+            },
+            Side {
+                plane: &far,
+                outward: true,
+                forward: true,
+            },
+        ];
+        let (a, b) = ([0.0; 3], [0.0, 0.0, length]);
+        let bottom = plane(a, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let top = plane(b, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        for radii in [[2.0, 5.0], [5.0, 2.0], [1.0, 8.0], [3.0, 3.1]] {
+            let round = Round::linear(a, b, sides, radii).unwrap();
+            let ends = [
+                round.open_end(a, &bottom, true).unwrap(),
+                round.open_end(b, &top, true).unwrap(),
+            ];
+            let face = round_face(&round, [&ends[0], &ends[1]], [true, true]).unwrap();
+            let Surface::RationalSpline {
+                homogeneous: net, ..
+            } = &face.net
+            else {
+                panic!("{:?}", face.net)
+            };
+            // the arcs' outer control points stay on the wedge's planes, however slight the taper
+            for row in net {
+                for h in [row[0], row[2]] {
+                    let (near, far) = (h[1].abs(), (h[0] * sin - h[1] * cos).abs());
+                    assert!(near.min(far) < 1e-13, "{wedge} {radii:?}: {h:?}");
+                }
+            }
+            for (end, (arc, from)) in ends
+                .iter()
+                .zip(face.arcs.iter().zip([face.u0_side, 1 - face.u0_side]))
+            {
+                let (_, form) = round
+                    .section(end, end.contacts[from], end.contacts[1 - from])
+                    .unwrap();
+                let Curve::RationalSpline { homogeneous, .. } = &form else {
+                    panic!("{form:?}")
+                };
+                let Curve2::RationalSpline {
+                    homogeneous: flat, ..
+                } = arc
+                else {
+                    panic!("{arc:?}")
+                };
+                for i in 0..=64 {
+                    let t = f64::from(i) / 64.0;
+                    let cubic: Vec<[f64; 4]> =
+                        flat.iter().map(|h| [h[0], h[1], 0.0, h[2]]).collect();
+                    let [u, v, _] = bezier(&cubic, t).unwrap();
+                    // (each arc across, then the cubic through the arcs' points along)
+                    let rows: Vec<[f64; 4]> = net
+                        .iter()
+                        .map(|row| {
+                            let [x, y, z] = bezier(row, v).unwrap();
+                            [x, y, z, 1.0]
+                        })
+                        .collect();
+                    let on_cone = bezier(&rows, u).unwrap();
+                    let on_arc = bezier(homogeneous, t).unwrap();
+                    let gap = norm(sub(on_cone, on_arc));
+                    // rounding goes with the apex's distance and is under 1e-10 at the farthest
+                    // here; the limit is a thousandth of the kernel's tolerance
+                    assert!(gap < 1e-9, "{wedge} {radii:?} at {t}: {gap:e}");
+                }
+            }
+        }
+    }
+}

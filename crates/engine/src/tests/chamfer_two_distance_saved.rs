@@ -1,5 +1,338 @@
 use super::*;
 
+/// The faces of each kind of the part's one body, as `inspect.measure` counts them.
+fn face_types(s: &mut Session) -> Value {
+    let reply = run(s, "inspect.measure", json!({}));
+    reply["bodies"][0]["face_types"].clone()
+}
+
+/// T-5031: SolidCraft 0.67.1 saved `variable-round-cube-edge-0.67.1.sc`, a 10 mm cube whose
+/// upright edge at (10, 10) is rounded from 1 at the bottom to 2 at the top (brep-bench's
+/// `fillet/variable-radius-edge`), when the round was traced as a procedural blend face (6
+/// planes and one other; volume 995.0090583084769 mm3, 6e-13 over the rolling ball's closed
+/// form). This build makes a linear round on a straight edge between planes in closed form,
+/// on its balls' cone (the blend family's pending result version,
+/// `blend-linear-variable-round-cone.txt`): built here, its round is one blend face and the part
+/// the closed form 1000 - A (2^3 - 1^3) / (3 k), k = 0.1 and A = 1 / (1 - k^2) - sqrt(1 + k^2)
+/// arccos(sqrt((1 + k^2) / 2)) sqrt(2) / (1 - k^2)^(3/2) the corner's area at radius 1 (the
+/// rolling ball's, varrad-measure-b), to 1e-12. The saved file opens as saved; its recheck
+/// rebuilds the round as this build's, the part the same shape to well within its
+/// tolerance (6e-10 mm3), so nothing is said to have come out differently.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_linear_variable_round_saved_by_0_67_1_is_rebuilt_on_its_cone() {
+    let saved_volume = 995.0090583084769;
+    let k = 0.1_f64;
+    let q = (1.0 + k * k) / 2.0;
+    let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+    let closed_form = 1000.0 - area * (8.0 - 1.0) / (3.0 * k);
+    let round = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}));
+        run(s, "solid.fillet", json!({"edges": [[10, 10, 5]], "type": "variable", "start": [10, 10, 0], "radius": 1, "radius2": 2}));
+    };
+    let mut fresh = Session::default();
+    round(&mut fresh);
+    let now = volume(&mut fresh);
+    assert!(((now - closed_form) / closed_form).abs() < 1e-12, "{now} vs {closed_form}");
+    assert_eq!(face_types(&mut fresh)["other"], json!(1));
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-cube-edge-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-9, "shown as 0.67.1 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(((volume(&mut opened) - closed_form) / closed_form).abs() < 1e-12, "{said}");
+    assert_eq!(face_types(&mut opened)["other"], json!(1), "{said}");
+}
+
+/// SolidCraft 0.69.0 saved `shell-open-at-variable-round-0.69.0.sc`: a block 60 x 40 x 20 with its
+/// upright edge at the origin rounded from 3 to 3.5, shelled 1.5 with the round open. The material
+/// beside the round is thinner than the wall, so the walls beside it end square at its rails. With
+/// the round built on its cone the shell is the same one: it opens and rechecks with no error and
+/// nothing said to have come out differently.
+///
+/// Its volume (derived in solidcore-ops' `a_block_shelled_open_through_a_variable_round_ends_its_walls_square`)
+/// is 12012.666709110 mm3, 0.69.0's 2.5e-9 over it.
+#[test]
+fn a_shell_open_at_a_variable_round_saved_by_0_69_0_stays() {
+    let closed_form = 12_012.666_709_110_48;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-open-at-variable-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(((got - closed_form) / closed_form).abs() < 1e-11, "{got} vs {closed_form}");
+}
+
+/// SolidCraft 0.69.0 saved `shell-thin-wall-at-variable-round-0.69.0.sc`: the block of
+/// [`a_shell_open_at_a_variable_round_saved_by_0_69_0_stays`] shelled 0.8 with the round open. The
+/// wall is thinner than the material beside the round, where a wall beside a constant round would
+/// run on to it; beside a variable round it ends square at the round's rails. It still does: the
+/// part opens and rechecks with nothing said to have come out differently, and with the wall
+/// changed to 0.7 it is what 0.69.0 makes of it (5848.837739156 mm3).
+///
+/// Both volumes are the closed form derived in solidcore-ops'
+/// `a_block_shelled_open_through_a_variable_round_ends_its_walls_square`.
+#[test]
+fn a_thin_wall_open_at_a_variable_round_saved_by_0_69_0_stays_square() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-thin-wall-at-variable-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let near = |got: f64, closed_form: f64| ((got - closed_form) / closed_form).abs() < 1e-11;
+    let got = volume(&mut opened);
+    assert!(near(got, 6_649.346_191_435), "{got}");
+    run(&mut opened, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "0.7 mm"}}));
+    let got = volume(&mut opened);
+    assert!(near(got, 5_848.837_739_155), "{got}");
+}
+
+/// SolidCraft 0.69.0 saved `shell-split-rim-at-variable-round-0.69.0.sc`: a prism 5 high with its
+/// upright edge of 57.526 degrees rounded from 6.402 to 2.871, shelled 0.7385 with the round open.
+/// The wall's end meets the round almost tangent at one rail, and there the kernel splits their
+/// curve in two: at x = 10.70942 in 0.69.0, at 10.71058 now, both on the one curve that ends at the
+/// rail, x = 10.71354. The shape is the same, so nothing is said to have come out differently, and
+/// the part still follows its wall: at 0.8 of it, it is what 0.69.0 makes of it.
+#[test]
+fn a_curve_split_in_another_place_than_0_69_0_split_it_is_no_difference() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-split-rim-at-variable-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let near = |got: f64, before: f64| ((got - before) / before).abs() < 1e-8;
+    let got = volume(&mut opened);
+    assert!(near(got, 2_635.214_509), "{got}");
+    run(&mut opened, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "0.5908 mm"}}));
+    let got = volume(&mut opened);
+    assert!(near(got, 2_136.833_513), "{got}");
+}
+
+/// A Shell opened at a variable round ends the walls beside it square, as before the round was
+/// built on its cone: a block 60 x 40 x 20 with its edge at the origin rounded from 4.9 to 5.1, at
+/// walls either side of 1.435, where the insets of the two sides begin to cross the round. The
+/// same formula gives both volumes (derived in solidcore-ops'
+/// `a_block_shelled_open_through_a_variable_round_ends_its_walls_square`). It holds for the round's
+/// mirrored copy too, and for a round a later feature cuts short.
+///
+/// The same part imported from STEP is a block with a cone that carries no rolling ball's
+/// definition: its walls run on to the cone, as they did before, and it is the larger part.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_shell_open_at_a_variable_round_ends_square_and_at_an_imported_cone_runs_on() {
+    // the area a round of radius 1 takes off the edge, its radius growing by k = 0.01 per mm
+    let k = 0.01_f64;
+    let q = (1.0 + k * k) / 2.0;
+    let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+    let squares = |from: f64, to: f64, less: f64| {
+        let r = |z: f64| 4.9 + k * z - less;
+        (to - from) / 3.0 * (r(from).powi(2) + r(from) * r(to) + r(to).powi(2))
+    };
+    let square = |wall: f64, high: f64| {
+        let inset = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (high - 2.0 * wall);
+        let opened = (1.0 - area) * squares(wall, high - wall, 0.0) - squares(wall, high - wall, wall);
+        2400.0 * high - inset - area * squares(0.0, high, 0.0) - opened
+    };
+    let rounded = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new"}));
+        run(s, "solid.fillet", json!({"edges": [[0, 0, 10]], "type": "variable", "start": [0, 0, 0], "radius": 4.9, "radius2": 5.1}));
+    };
+    let on_round = 5.0 * (1.0 - 0.5_f64.sqrt());
+    let near = |got: f64, want: f64| ((got - want) / want).abs() < 1e-8;
+    for wall in [1.43, 1.44] {
+        let mut s = Session::default();
+        rounded(&mut s);
+        run(&mut s, "solid.shell", json!({"faces": [[on_round, on_round, 10]], "thickness": wall}));
+        let got = volume(&mut s);
+        assert!(near(got, square(wall, 20.0)), "wall {wall}: {got} vs {}", square(wall, 20.0));
+    }
+
+    // the round's mirrored copy: the block beside it as it was
+    let mut copied = Session::default();
+    rounded(&mut copied);
+    let block = volume(&mut copied);
+    run(&mut copied, "solid.mirror", json!({"bodies": ["Body1"], "plane": {"origin": [-10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut copied, "solid.shell", json!({"faces": [[-20.0 - on_round, on_round, 10]], "thickness": 1.0}));
+    let got = volume(&mut copied) - block;
+    assert!(near(got, square(1.0, 20.0)), "mirrored: {got} vs {}", square(1.0, 20.0));
+
+    // the block cut off at 16 high after the Fillet
+    let mut cut = Session::default();
+    rounded(&mut cut);
+    run(&mut cut, "solid.box", json!({"corner": [-5, -5, 16], "length": 70, "width": 50, "height": 10, "operation": "cut"}));
+    run(&mut cut, "solid.shell", json!({"faces": [[on_round, on_round, 10]], "thickness": 1.0}));
+    let got = volume(&mut cut);
+    assert!(near(got, square(1.0, 16.0)), "cut at 16: {got} vs {}", square(1.0, 16.0));
+
+    // the same block written to STEP and read back
+    let dir = tempfile::tempdir().unwrap();
+    let step = dir.path().join("round.step");
+    let mut source = Session::default();
+    rounded(&mut source);
+    run(&mut source, "file.export", json!({"path": step}));
+    let mut imported = Session::default();
+    run(&mut imported, "file.insert_step", json!({"path": step}));
+    assert_eq!(face_types(&mut imported)["cone"], json!(1));
+    run(&mut imported, "solid.shell", json!({"faces": [[on_round, on_round, 10]], "thickness": 1.0}));
+    let ran_on = volume(&mut imported);
+    assert!(ran_on > square(1.0, 20.0) + 10.0, "{ran_on} vs {} square", square(1.0, 20.0));
+}
+
+/// Press Pull pushes in the end face beside a round whose radius grows a little toward it. The
+/// face's outline is swept straight, the round's end curve read as an arc, so a ledge a few
+/// thousandths wide is left over the round. SolidCraft 0.70.0 saved
+/// `push-beside-gentle-variable-round-0.70.0.sc`: a block 38.03 x 41.89 x 59.23 with its edge at
+/// the origin rounded from 4.812 to 4.929 and its top pushed 1.335 in. It opens and rechecks with
+/// nothing said to have come out differently, follows another push, and parts like it build.
+///
+/// The volume is the rounded block's less the outline swept: with k the change of radius per mm
+/// and A (the area a round of radius 1 takes off the edge,
+/// [`a_linear_variable_round_saved_by_0_67_1_is_rebuilt_on_its_cone`]), the block loses
+/// A (r1^3 - r0^3) / (3 k) to the round, and the push d (L W - A r1^2).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_face_beside_a_gentle_variable_round_is_pushed_in() {
+    let left = |[l, w, h]: [f64; 3], [r0, r1]: [f64; 2], d: f64| {
+        let k = (r1 - r0) / h;
+        let q = (1.0 + k * k) / 2.0;
+        let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+        l * w * h - area * (r1.powi(3) - r0.powi(3)) / (3.0 * k) - d * (l * w - area * r1 * r1)
+    };
+    let near = |got: f64, want: f64| ((got - want) / want).abs() < 1e-7;
+    let saved = ([38.03, 41.89, 59.23], [4.812, 4.929]);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/push-beside-gentle-variable-round-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(near(got, left(saved.0, saved.1, 1.335)), "{got}");
+    run(&mut opened, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": "1.2 mm"}}));
+    let got = volume(&mut opened);
+    assert!(near(got, left(saved.0, saved.1, 1.2)), "{got}");
+
+    for (size, radii, d) in [
+        ([33.81, 29.95, 58.77], [2.281, 2.373], 1.245),
+        ([46.36, 55.84, 52.16], [4.897, 5.199], 1.728),
+        ([52.81, 52.53, 50.45], [1.715, 2.152], 0.05),
+        ([55.39, 50.19, 29.12], [3.46, 3.728], 1.945),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": size[0], "width": size[1], "height": size[2], "operation": "new"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 0, size[2] / 2.0]], "type": "variable", "start": [0, 0, 0], "radius": radii[0], "radius2": radii[1]}),
+        );
+        run(&mut s, "solid.press_pull", json!({"face": [size[0] / 2.0, size[1] / 2.0, size[2]], "distance": -d}));
+        let got = volume(&mut s);
+        assert!(near(got, left(size, radii, d)), "{size:?}: {got}");
+    }
+}
+
+/// SolidCraft 0.72.0 saved `push-beside-variable-round-and-hole-0.72.0.sc`: a block 35.94 x 58.5 x
+/// 31.97 with a hole of radius 3 through it, its edge at the origin rounded from 1.551 to 4.86, and
+/// its bottom pulled 0.305 out. The hole's wall closes on itself along a seam. 0.72.0 left that where
+/// the hole had it, 35 degrees round, and this build puts it at 0. The shape is the same: it opens and
+/// rechecks with nothing said to have come out differently, and follows another radius of the round.
+///
+/// The bottom's outline is swept straight, so with k and A as in
+/// [`a_linear_variable_round_saved_by_0_67_1_is_rebuilt_on_its_cone`] the volume is
+/// (L W - 9 pi) (H + d) - A (r1^3 - r0^3) / (3 k) - d A r0^2.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_holes_seam_in_another_place_than_0_72_0_put_it_is_no_difference() {
+    let left = |r0: f64| {
+        let (l, w, h, r1, d) = (35.94, 58.5, 31.97, 4.86_f64, 0.305);
+        let k = (r1 - r0) / h;
+        let q = (1.0 + k * k) / 2.0;
+        let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+        (l * w - 9.0 * std::f64::consts::PI) * (h + d) - area * (r1.powi(3) - r0.powi(3)) / (3.0 * k) - d * area * r0 * r0
+    };
+    let near = |got: f64, want: f64| ((got - want) / want).abs() < 1e-8;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/push-beside-variable-round-and-hole-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(near(got, left(1.551)), "{got} vs {}", left(1.551));
+    run(&mut opened, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": 1.5045}}));
+    let got = volume(&mut opened);
+    assert!(near(got, left(1.5045)), "{got} vs {}", left(1.5045));
+}
+
+/// SolidCraft 0.70.0 saved `offset-face-beside-variable-round-0.70.0.sc`: a block 31.83 x 41.82 x
+/// 31.88 with its edge at the origin rounded from 2.645 to 8.673 and its bottom moved 0.12 out by
+/// Offset Face. It opens and rechecks with nothing said to have come out differently, and follows
+/// a move further out and one in.
+///
+/// The round's cone runs on to the moved face, so with the bottom at z = -d the volume is
+/// L W (H + d) - A (r1^3 - (r0 - k d)^3) / (3 k), k the change of radius per mm and A the area a
+/// round of radius 1 takes off the edge
+/// ([`a_linear_variable_round_saved_by_0_67_1_is_rebuilt_on_its_cone`]).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn an_offset_face_beside_a_variable_round_saved_by_0_70_0_carries_the_cone_on() {
+    let left = |d: f64| {
+        let (l, w, h, r0, r1) = (31.83, 41.82, 31.88, 2.645_f64, 8.673_f64);
+        let k = (r1 - r0) / h;
+        let q = (1.0 + k * k) / 2.0;
+        let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+        l * w * (h + d) - area * (r1.powi(3) - (r0 - k * d).powi(3)) / (3.0 * k)
+    };
+    let near = |got: f64, want: f64| ((got - want) / want).abs() < 1e-10;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-beside-variable-round-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(near(got, left(0.12)), "{got}");
+    for d in [1.2, -0.8] {
+        run(&mut opened, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": format!("{d} mm")}}));
+        let got = volume(&mut opened);
+        assert!(near(got, left(d)), "{d}: {got}");
+    }
+}
+
+/// SolidCraft 0.70.0 saved `press-pull-beside-variable-round-0.70.0.sc`: a triangle (0, 0), (60, 0),
+/// (60 cos a, 60 sin a), a = 32.96 degrees, extruded H = 40.88, its edge at the origin rounded from
+/// r0 = 2.877 to r1 = 3.154 and the side beside that round pressed out 12.08. It stored that solid
+/// in 10 faces, and it is rebuilt in 8. It opens with nothing said to have come out differently, and
+/// follows its height.
+///
+/// The volume is 1800 sin a H for the triangle, less what the balls leave of the corner, plus
+/// 12.08 H (60 - (r0 + r1) / (2 tan(a / 2))) for the side, which begins where the balls touch it.
+/// What they leave is c (r1^3 - r0^3) / (3 k), k = (r1 - r0) / H, with c the area outside the cone
+/// round balls of radius 1 + k t, integrated over the angle from the corner's middle: 63854.14033
+/// at 40.88 and 64492.68031 at 41.2888.
+#[test]
+fn a_side_pressed_beside_a_variable_round_saved_by_0_70_0_opens_in_fewer_faces() {
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-4;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/press-pull-beside-variable-round-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.model.state().bodies[0].body.face_count(), 10, "as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let got = volume(&mut opened);
+    assert!(near(got, 63854.14033), "{got}");
+    run(&mut opened, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": "41.2888 mm"}}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(near(got, 64492.68031), "{got}");
+}
+
 /// The design of `chamfer-two-distance-inclined-hole-0.67.0.sc`: a 40 x 40 x 10 plate cut by a
 /// hole of radius 5 leaning 30 degrees, its closed rim on the top chamfered 1 on the top (the
 /// face facing up) and 0.8 on the hole's wall. The rim's wedge runs from 60 to 120 degrees.
