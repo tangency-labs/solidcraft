@@ -323,7 +323,11 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
         app.start(id);
         ended = true;
     }
-    if ended || !still(app) {
+    if app.dialog_window.dock_later && still(app) {
+        // Pop Out Dialog waits for a click or an Enter of the same input batch: that is given to the
+        // dialog now that the keys have run, and the dialog docks after it.
+        ctx.request_repaint();
+    } else if ended || !still(app) {
         clear_keys(&mut app.dialog_window);
     }
 }
@@ -335,8 +339,9 @@ pub(crate) fn toggle(app: &mut SolveApp) {
     let refused = match app.dialog.as_ref() {
         None => Some(crate::tr!(app, "ui.dialog_pop_out_none")),
         Some(d) if !movable(&d.kind) => Some(crate::tr!(app, "ui.dialog_pop_out_stays")),
+        // As the header's button: an OK, Apply or Cancel accepted before it reaches the dialog first.
         Some(d) => {
-            flip(&mut app.dialog_window, d.opened);
+            press_button(&mut app.dialog_window, d.opened);
             None
         }
     };
@@ -1258,6 +1263,32 @@ mod tests {
         assert!(h.app.deferred.is_none(), "the Undo is not left running");
         assert_eq!(h.app.session.undo.len(), undo_depth - 1, "it has run");
         assert!(h.app.dialog.as_ref().is_some_and(|d| d.confirm), "and OK is asked for");
+    }
+
+    /// (#34244 review) Pop Out Dialog on a key, pressed with a click on OK in one input batch: the
+    /// click waits for the key, and the key for the click. The OK reaches the dialog, which docks
+    /// only then. Before, the key docked at once and the click was lost.
+    #[test]
+    fn pop_out_on_a_key_waits_for_the_answer_clicked_with_it() {
+        use crate::ui_kit::Action;
+        for clicked in [Action::Ok, Action::Cancel] {
+            let mut h = box_dialog_out();
+            crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
+            h.app.dialog_window.keys_out.push("F10".into());
+            assert_eq!(answer(&mut h.app.dialog_window, clicked), Action::None, "the click waits for the key");
+            let ctx = h.ctx.clone();
+            run_keys_of_held(&mut h.app, &ctx);
+            assert!(h.app.dialog.as_ref().is_some_and(|d| shows(&h.app.dialog_window, d)), "still in its window");
+            assert!(h.app.dialog_window.dock_later, "it docks once it is answered");
+            assert_eq!(answer(&mut h.app.dialog_window, Action::None), clicked, "the click is not lost");
+        }
+        // With nothing to wait for the key docks at once.
+        let mut h = box_dialog_out();
+        crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
+        h.app.dialog_window.keys_out.push("F10".into());
+        let ctx = h.ctx.clone();
+        run_keys_of_held(&mut h.app, &ctx);
+        assert_eq!(h.app.dialog_window.popped, None);
     }
 
     /// (#34244 review) While Preferences waits for the key to bind, a press in the dialog's window
