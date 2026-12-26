@@ -12964,9 +12964,9 @@ fn crossing_cylinders_a_hair_from_equal_share_the_same_wherever_the_seam_is() {
         .unwrap()
     };
     let away = [1000.0, -2000.0, 500.0];
-    let rows: [(f64, f64, f64, [f64; 3], [f64; 3]); 5] = [
+    let rows = [
         // the issue's pair, and one thinner and lower
-        (3.92, 4.911e-6, 4.911e-6, [0.0, 1.0, 0.0], [0.0; 3]),
+        (3.92_f64, 4.911e-6, 4.911e-6_f64, [0.0, 1.0, 0.0], [0.0; 3]),
         (7.0, -4.9e-6, -4.9e-6, [0.6, 0.8, 0.0], away),
         // the walls farthest apart on the other side
         (5.0, 4.0e-6, -4.0e-6, [-0.6, 0.8, 0.0], [0.0; 3]),
