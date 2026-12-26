@@ -4212,7 +4212,7 @@ fn blend_impl_tried(
         None => (body, order),
     };
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64], split: SplitEnds| {
-        or_without_knot_stops(|| {
+        let run = || {
             or_with_swept_walls(body, order, edges, || {
                 blend_impl_in(
                     body,
@@ -4228,7 +4228,13 @@ fn blend_impl_tried(
                     split,
                 )
             })
-        })
+        };
+        // the last try starts no other inside it
+        if split == SplitEnds::InsideToo {
+            run()
+        } else {
+            or_without_knot_stops(run)
+        }
     };
     // an equal chamfer whose two ends run into each other ([`rim_round`], #38749)
     let round_the_rim = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
@@ -5590,6 +5596,11 @@ fn or_split_between_end_faces(
         return Err(refused);
     }
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    // at the first tolerance only: a second try starts no other inside it
+    let split = || match tolerance_try() {
+        ToleranceTry::Outside => in_tolerance_try(ToleranceTry::First, split),
+        _ => split(),
+    };
     match crate::attempts::run("ops.blend.split_between_end_faces", split) {
         Ok(made) => Ok(made),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
