@@ -143,7 +143,8 @@ impl crate::Body {
         if faces == self.placing.fast {
             return self;
         }
-        crate::Body { placing: std::sync::Arc::new(crate::body::Placing::unchecked(faces)), ..self }
+        let ray_kept = std::sync::Arc::new(self.ray_kept.with_other_unchecked());
+        crate::Body { placing: std::sync::Arc::new(crate::body::Placing::unchecked(faces)), ray_kept, ..self }
     }
 
     /// The body's SMLib form made from its record, its unchecked faces taken as built.

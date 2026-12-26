@@ -2701,10 +2701,28 @@ fn nearest_across(body: &Body, near: &crate::blend_smlib::EdgesNear, s: &EdgeSou
 /// Whether each pick takes a smooth edge, as a blend takes it ([`blend_edges`]): its faces meet
 /// tangentially all along it, so a blend of it is refused (there is nothing to round). An edge
 /// solidcore's exact test leaves undecided is smooth where the blend would refuse it as smooth
-/// ([`solidcore_ops::tangent::blend_finds_smooth_ordered`]).
+/// ([`solidcore_ops::tangent::blend_finds_smooth_ordered`]). Each edge is decided once for a body
+/// and its clones: a later ask is given the answer kept ([`Body::smooth_edges_kept`]).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
     let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    edges_within(body, &edges, TANGENT)?.into_iter().zip(&edges).map(|(proved, &e)| proved.map_or_else(|| blend_finds_smooth(body, e), Ok)).collect()
+    let mut known = body.smooth_edges_kept(&edges);
+    let mut seen = BTreeSet::new();
+    let asked: Vec<usize> = edges.iter().copied().filter(|e| !known.contains_key(e) && seen.insert(*e)).collect();
+    if !asked.is_empty() {
+        #[cfg(test)]
+        tests::SMOOTH_ASKED.with(|n| n.set(n.get() + asked.len()));
+        let mut found = Vec::new();
+        for (proved, &e) in edges_within(body, &asked, TANGENT)?.into_iter().zip(&asked) {
+            let smooth = match proved {
+                Some(smooth) => smooth,
+                None => blend_finds_smooth(body, e)?,
+            };
+            found.push((e, smooth));
+        }
+        body.keep_smooth_edges(&found);
+        known.extend(found);
+    }
+    Ok(edges.iter().filter_map(|e| known.get(e).copied()).collect())
 }
 
 /// Whether a blend of edge `e` is refused as smooth, by solidcore's own test for a blend; an
@@ -3327,6 +3345,11 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::PI;
+
+    thread_local! {
+        /// The edges [`smooth_picks`] has asked the kernel about on this thread.
+        pub(super) static SMOOTH_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// solidcore#3466: the round 2.8 of a window's outer top edge in a wall 3 thick (x 0 to 3,
     /// the window z 15 to 45 through it, its sides `|y| = 15 + 0.2 x` to x = 2.6, then narrowing
@@ -6241,6 +6264,36 @@ mod tests {
         let knife = crate::boolean(&slab, &disc, crate::BoolOp::Cut).unwrap().unwrap();
         let rec = Faces::of(&knife).unwrap();
         assert!(!smooth_join(&rec, blend_edges(&knife, &[Vec3::new(tip, 0.0, 5.0)]).unwrap()[0]).unwrap(), "the knife edge");
+    }
+
+    /// A cube's upright edge rounded 5: the round meets the two walls tangentially along the lines
+    /// 5 in from the edge, and the opposite upright edge is square. Each edge is decided once for
+    /// the body and its clones, however often it is picked (the midsurface analysis asked each
+    /// three times, #38603). A moved copy, one whose unchecked faces are named anew, and work that
+    /// does not certify decide for themselves.
+    #[test]
+    fn a_smooth_edge_is_decided_once_for_a_body_and_its_clones() {
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let rounded = fillet(&block, &[Vec3::new(20.0, 20.0, 10.0)], 5.0).unwrap();
+        let at = [Vec3::new(15.0, 20.0, 10.0), Vec3::new(20.0, 15.0, 10.0), Vec3::new(0.0, 0.0, 10.0)];
+        let twice = [at[0], at[1], at[2], at[0]];
+        let asks = |body: &Body, picks: &[Vec3]| {
+            let before = SMOOTH_ASKED.with(std::cell::Cell::get);
+            let smooth = smooth_picks(body, picks).unwrap();
+            (SMOOTH_ASKED.with(std::cell::Cell::get) - before, smooth)
+        };
+        assert_eq!(asks(&rounded, &twice), (3, vec![true, true, false, true]));
+        assert_eq!(asks(&rounded, &twice), (0, vec![true, true, false, true]));
+        assert_eq!(asks(&rounded.clone(), &at), (0, vec![true, true, false]));
+        // one edge not asked yet, in front of one that was
+        assert_eq!(asks(&rounded, &[Vec3::new(20.0, 0.0, 10.0), at[1]]), (1, vec![false, true]));
+        let fast = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || asks(&rounded, &at));
+        assert_eq!(fast, (3, vec![true, true, false]));
+        let named = rounded.clone().with_unchecked_faces(vec![0]);
+        assert_eq!(asks(&named, &at), (3, vec![true, true, false]));
+        let by = Vec3::new(100.0, 0.0, 0.0);
+        let moved = crate::transform(&rounded, by, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        assert_eq!(asks(&moved, &at.map(|p| p + by)), (3, vec![true, true, false]));
     }
 
     #[test]

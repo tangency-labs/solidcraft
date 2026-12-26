@@ -2,12 +2,31 @@
 //! on bodies made here: a plate, a tube, a plate with a closed void, and hostile inputs. Every
 //! expected value is the body's own size; none is read from a run.
 
+use std::cell::Cell;
+
 use super::*;
 use crate::boolean::api_brep::boolean_difference;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::UpstreamFixes;
 use crate::primitive::api_primitives::{create_box, create_cylinder};
 use crate::surface::offset_wall::Relation;
+
+thread_local! {
+    /// The searches for a ball [`ball_at`] has made on this thread.
+    pub(super) static BALLS: Cell<usize> = const { Cell::new(0) };
+    /// The grids [`grid_uvs`] has laid over a face on this thread.
+    pub(super) static GRIDS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How far `count` rises over `work`, and what `work` gives.
+fn counted<T>(
+    count: &'static std::thread::LocalKey<Cell<usize>>,
+    work: impl FnOnce() -> T,
+) -> (usize, T) {
+    let before = count.with(Cell::get);
+    let out = work();
+    (count.with(Cell::get) - before, out)
+}
 
 fn kernel() -> Kernel {
     Kernel {
@@ -379,4 +398,88 @@ fn a_ball_in_a_plate_is_proved_clear_of_the_face_across() {
         ..ball
     };
     assert!(!ball_clear_of(&k, &too_big, &sb, 1e-6).unwrap());
+}
+
+/// The ball at the middle of a 20 × 20 × 2 plate's top reaches 10 at most, and the plate's side is
+/// 10 away along the top: a ball of radius `r` there has its centre `(10, 10, 2 - r)` at least
+/// `sqrt(10² + (r - 2)²)` from the side (for `r > 2`), more than `r` up to 10, so there is none,
+/// from any start. Searched from the middle of the side, that is one search, and the nearest point
+/// `(0, 10, 2)`, on the side's top edge and so not its middle, a second: the middle is not
+/// searched again. From a corner of the side, the middle is a start of its own, and there are
+/// three. A ball that touches square is found by its first search.
+#[test]
+fn a_ball_is_searched_once_from_each_start() {
+    let mut k = kernel();
+    let (b, top, bottom) = plate(&mut k);
+    let near = |a: f64, c: f64| (a - c).abs() < 1e-6;
+    let side = faces_with_boxes(&k, &b)
+        .into_iter()
+        .find(|(_, e)| near(e.min.x, 0.0) && near(e.max.x, 0.0))
+        .map(|(f, _)| f)
+        .unwrap();
+    let [(ft, ot), (fs, os), (fb, ob)] =
+        [top, side, bottom].map(|f| wall_face(&k, &b, f).unwrap().unwrap());
+    let [st, ss, sb] =
+        [(&ft, ot), (&fs, os), (&fb, ob)].map(|(face, outward)| Side { face, outward });
+    let middle = |s: &Side<'_>| {
+        let m = s.face.uv_domain.mid();
+        [m.x, m.y]
+    };
+    let at = middle(&st);
+    let search = |other: &Side<'_>, guess: [f64; 2]| {
+        counted(&BALLS, || {
+            ball_at(&k, &st, at, other, guess, &LIMITS).unwrap()
+        })
+    };
+    assert_eq!(search(&ss, middle(&ss)), (2, None));
+    let corner = [fs.uv_domain.u_min(), fs.uv_domain.v_min()];
+    assert_eq!(search(&ss, corner), (3, None));
+    let (searches, ball) = search(&sb, middle(&sb));
+    let ball = ball.unwrap();
+    assert!(
+        searches == 1 && ball.square && (ball.radius - 1.0).abs() < 1e-9,
+        "{searches}: {ball:?}"
+    );
+}
+
+/// The six faces of a plate make 15 pairs. Each face's coarse grid is laid once and its fine one
+/// once at most, 12 grids for all the pairs, where reading each pair alone lays 30 coarse grids
+/// before any fine one; and every pair reads as it does alone.
+#[test]
+fn a_faces_points_are_found_once_for_all_its_pairs() {
+    let mut k = kernel();
+    let (mut b, ..) = plate(&mut k);
+    let faces = bp1::faces(&b, None).unwrap();
+    assert_eq!(faces.len(), 6);
+    let mut pairs = Vec::new();
+    for (i, &f) in faces.iter().enumerate() {
+        pairs.extend(faces.iter().skip(i + 1).map(|&g| (f, g)));
+    }
+    assert_eq!(pairs.len(), 15);
+    let (alone_grids, alone) = counted(&GRIDS, || {
+        pairs
+            .iter()
+            .map(|&(f, g)| read_wall(&k, &mut b, f, g, &LIMITS).unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut samples = FaceSamples::default();
+    let (grids, together) = counted(&GRIDS, || {
+        pairs
+            .iter()
+            .map(|&(f, g)| read_wall_with(&k, &mut b, f, g, &LIMITS, &mut samples).unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(alone_grids >= 30, "{alone_grids}");
+    assert!(grids <= 12, "{grids}");
+    assert_eq!(together, alone);
+    // the points hold for the slack they were found with only
+    let looser = WallLimits {
+        slack: 1e-5,
+        ..LIMITS
+    };
+    let (f, g) = pairs[0];
+    let (again, _) = counted(&GRIDS, || {
+        read_wall_with(&k, &mut b, f, g, &looser, &mut samples).unwrap()
+    });
+    assert!(again >= 2, "{again}");
 }
