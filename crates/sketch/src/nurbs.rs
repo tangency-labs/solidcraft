@@ -286,8 +286,9 @@ impl Nurbs {
     /// edge the kernel carries as a cubic, T-4688), lines at degree one (weights only move the
     /// parameter along a straight span), and rational Béziers of the spline's degree otherwise
     /// (#34064): also for a raised conic whose middle weight a profile's conic cannot hold (0 for
-    /// half an ellipse), and as two for a span that ends where it starts, as a segment of a profile
-    /// ends apart from its start. `None` for knots that do not fit the points.
+    /// half an ellipse), and as two or more for a span that ends where it starts, as a segment of a
+    /// profile ends apart from its start ([`cad_geom::rational_piece::opened`]). `None` for knots
+    /// that do not fit the points.
     pub fn segs(&self, p: &[Vec2], degree: u8) -> Option<Vec<Seg2>> {
         self.segs_as(p, degree, false)
     }
@@ -341,9 +342,9 @@ impl Nurbs {
         Some(
             pieces
                 .into_iter()
-                .flat_map(|piece| match cad_geom::rational_piece::opened(&piece, crate::profiles::MERGE_TOL) {
-                    Some((first, second)) => vec![first, second],
-                    None => vec![piece],
+                .flat_map(|piece| match piece {
+                    Seg2::Rational { .. } => cad_geom::rational_piece::opened(&piece, crate::profiles::MERGE_TOL),
+                    _ => vec![piece],
                 })
                 .collect(),
         )

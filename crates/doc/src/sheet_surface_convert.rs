@@ -455,7 +455,8 @@ type RipEnds = (usize, [Vec3; 2], [Option<Vec3>; 2], [Vec3; 2]);
 /// within `tol` of its start (a knot a hair inside the edge's ends, as an arc read from its
 /// circle's seam has) is no segment: its neighbour runs on to where it ends, moving a control point
 /// less than `tol`. An edge all of whose spans are that short keeps them. A longer span that ends
-/// within `tol` of its start is its two halves: no segment of a profile ends where it starts.
+/// within `tol` of its start is two pieces or more: no segment of a profile ends where it starts
+/// ([`cad_geom::rational_piece::opened`]).
 fn segments(pieces: &[solidcraft_kernel::PlanarPiece], tol: f64) -> Option<Vec<Seg2>> {
     use solidcraft_geom::bspline::HPoint;
     use solidcraft_geom::spline_space::{Space, embed};
@@ -516,12 +517,7 @@ fn segments(pieces: &[solidcraft_kernel::PlanarPiece], tol: f64) -> Option<Vec<S
                 (Some([w0, w1, w2]), &[a, apex, b]) => Seg2::Conic { a, apex, b, w: w1 / (w0 * w2).sqrt() },
                 (Some(w), _) => rational_span(&pts, w)?,
             };
-            if short(&pts) || seg.start().dist(seg.end()) > tol {
-                out.push(seg);
-            } else {
-                let (first, second) = cad_geom::rational_piece::opened(&seg, tol).unwrap_or_else(|| seg.split_half());
-                out.extend([first, second]);
-            }
+            out.extend(cad_geom::rational_piece::opened(&seg, tol));
         }
     }
     Some(out)

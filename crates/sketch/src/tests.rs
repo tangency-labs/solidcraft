@@ -3488,6 +3488,23 @@ fn a_closed_weighted_span_is_two_pieces() {
     assert!((profile.region.area() - want).abs() < 1e-9 * want, "{} {want}", profile.region.area());
 }
 
+/// #34064 (review): a weighted spline of one span that also passes its own end in the middle, a
+/// figure of eight: the quintic over (0, 0), (10, 10), (10, −10), (−10, 10), (−10, −10), (0, 0) with
+/// weights 1, 2, 1, 1, 2, 1, which turns into itself about (0, 0), so t = ½ is there. Split there
+/// alone, each half still ended where it starts. It is four pieces, two a round, joined end to end,
+/// the first and the last end the spline's own.
+#[test]
+fn a_weighted_span_through_its_own_end_is_two_pieces_a_round() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(10.0, -10.0), v(-10.0, 10.0), v(-10.0, -10.0), v(0.0, 0.0)];
+    let eight = Nurbs { knots: [[0.0; 6], [1.0; 6]].concat(), weights: vec![1.0, 2.0, 1.0, 1.0, 2.0, 1.0] };
+    let pieces = eight.segs(&ctrl, 5).unwrap();
+    assert_eq!(pieces.len(), 4, "{pieces:?}");
+    assert!(pieces.iter().all(|s| matches!(s, Seg2::Rational { n: 5, .. }) && s.start().dist(s.end()) > 1.0), "{pieces:?}");
+    assert!(pieces.windows(2).all(|w| w[0].end().dist(w[1].start()) < 1e-14), "{pieces:?}");
+    assert!(pieces[1].end().dist(v(0.0, 0.0)) < 1e-14, "{pieces:?}");
+    assert_eq!((pieces[0].start(), pieces[3].end()), (ctrl[0], ctrl[5]));
+}
+
 /// #34064 (review): a spline's record carries its weights as given where they lie within the
 /// kernel's 10⁻⁹…10⁹ (1, 2, 2, 1), and otherwise each over the largest times the scale making the
 /// least and largest reciprocal: for 10⁻³¹⁰, 2·10⁻³¹⁰, 2·10⁻³¹⁰, 10⁻³¹⁰ (subnormal, ratio 2, which

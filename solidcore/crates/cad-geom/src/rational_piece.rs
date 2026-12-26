@@ -447,21 +447,55 @@ pub fn uneven_halves(s: &Seg2) -> Option<(Seg2, Seg2)> {
     if top > 4.0 * low { halves(s) } else { None }
 }
 
-/// Rational piece `s` as two where it ends within `gap` of its start: split where its parameter,
-/// [`balanced`], is ½ (`t = r / (1 + r)`, `r = (w₀ / wₙ)^(1/n)`), so end weights far apart do not
-/// leave nearly all of it in one part. The parts meet in one point, keep `s`'s own ends to the
-/// bit, and their weights are mixes of its weights, so within its least and largest. A profile's
-/// segment ends apart from where it starts, so a closed spline of one knot span is two (#34064).
-/// `None` for a piece whose ends lie further apart, or that is not rational.
-pub fn opened(s: &Seg2, gap: f64) -> Option<(Seg2, Seg2)> {
-    let Seg2::Rational { n, ref p, ref w } = *s else {
-        return None;
+/// Free-form piece `s` as pieces that end further than `gap` from where they start, in order: a
+/// profile's segment ends apart from its start, so a closed spline of one knot span is two (#34064).
+/// A rational piece is split where its parameter, [`balanced`], is ½ (`t = r / (1 + r)`,
+/// `r = (w₀ / wₙ)^(1/n)`), so end weights far apart do not leave nearly all of it in one part, and
+/// any other at its middle. Where the curve passes its own end there (a figure of eight), both
+/// parts are closed again and are split the same way, so each of its rounds is its own pieces. The
+/// parts meet in one point and keep `s`'s own ends to the bit; weights are mixes of its weights, so
+/// within its least and largest. `s` alone where its ends lie further apart, where all of its
+/// controls lie within `gap` of its start, as then no part's ends lie apart either, and for a line
+/// or an arc.
+pub fn opened(s: &Seg2, gap: f64) -> Vec<Seg2> {
+    let mut out = Vec::new();
+    let mut todo = vec![*s];
+    // `C(t) = C(0)` has at most `n` roots, both ends among them, so an exact curve passes its end
+    // at most `n - 2` times inside itself: a split at each, and one in each closed part between. The
+    // cap is for a curve that only comes within `gap` of its end, which no root count bounds.
+    let mut splits = 2 * MAX_BEZIER_DEGREE;
+    while let Some(piece) = todo.pop() {
+        match closed_halves(&piece, gap).filter(|_| splits > 0) {
+            Some((before, after)) => {
+                splits -= 1;
+                todo.push(after);
+                todo.push(before);
+            }
+            None => out.push(piece),
+        }
+    }
+    out
+}
+
+/// The two parts [`opened`] splits `s` into, or `None` where it stays whole.
+fn closed_halves(s: &Seg2, gap: f64) -> Option<(Seg2, Seg2)> {
+    let (first, last) = (s.start(), s.end());
+    let far = |q: &Vec2| q.dist(first) > gap;
+    let away = match s {
+        Seg2::Line { .. } | Seg2::Arc { .. } => return None,
+        Seg2::Cubic { p1, p2, .. } => far(p1) || far(p2),
+        Seg2::Conic { apex, .. } => far(apex),
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => {
+            p.iter().take(degree(*n) + 1).any(far)
+        }
     };
-    let k = degree(n);
-    let (first, last) = (*p.first()?, *p.get(k)?);
-    if first.dist(last) > gap {
+    if far(&last) || !away {
         return None;
     }
+    let Seg2::Rational { n, ref p, ref w } = *s else {
+        return Some(s.split_half());
+    };
+    let k = degree(n);
     let r = crate::det::powf(w.first()? / w.get(k)?, 1.0 / k as f64);
     let (mut a, mut b) = split_at(n, p, w, r / (1.0 + r))?;
     if let Seg2::Rational { p, .. } = &mut a {
@@ -991,9 +1025,6 @@ mod tests {
         );
     }
 
-    /// End weights made 1 keep the curve: the raised quarter circle with its weights scaled by
-    /// 3 and by 2^i (a Möbius reparametrisation) comes back on its circle of radius 10, its end
-    /// weights 1, and its middle weights equal (the curve is symmetric).
     /// A common factor of the weights (1e-8 here) leaves the slope numerator as it is: the
     /// coefficients are those of the weights over their largest.
     #[test]
@@ -1210,7 +1241,9 @@ mod tests {
             ([1.0, 2e-3, 2e-6, 1e-9], 1000.0 / 1001.0),
         ] {
             let s = drop(weights, Vec2::ZERO);
-            let (a, b) = opened(&s, 1e-6).unwrap();
+            let [a, b] = opened(&s, 1e-6)[..] else {
+                panic!("two pieces of {s:?}")
+            };
             assert_eq!((a.start(), b.end()), (s.start(), s.end()));
             assert_eq!(a.end(), b.start());
             assert!(a.end().dist(Vec2::new(0.0, 120.0 / 7.0)) < 1e-9, "{a:?}");
@@ -1223,7 +1256,53 @@ mod tests {
                 );
             }
         }
-        assert!(opened(&drop([1.0, 2.0, 2.0, 1.0], Vec2::new(1e-3, 0.0)), 1e-6).is_none());
+        let apart = drop([1.0, 2.0, 2.0, 1.0], Vec2::new(1e-3, 0.0));
+        assert_eq!(opened(&apart, 1e-6), [apart]);
+        // Nothing of the drop lies 1000 from its start.
+        let near = drop([1.0, 2.0, 2.0, 1.0], Vec2::ZERO);
+        assert_eq!(opened(&near, 1e3), [near]);
+    }
+
+    /// A figure of eight in one span: the quintic over (0, 0), (10, 10), (10, −10), (−10, 10),
+    /// (−10, −10), (0, 0) with weights 1, 2, 1, 1, 2, 1 turns into itself about the origin (control
+    /// `5 − i` is control `i` negated), so it passes the origin at t = ½ too. It is four pieces, two
+    /// a round, that end apart from where they start and run along it in order. The first round's
+    /// end weights are 1 and (1 + 10 + 10 + 10 + 10 + 1) / 32 = 21/16, so it is split at
+    /// `u = r / (1 + r)` of itself, `r = (16/21)^(1/5)`: at t = u/2, and the second round at 1 − u/2.
+    /// The plain quintic of those controls is split at the quarters, first at x = (4050 + 2700 −
+    /// 900 − 150) / 1024 = 5700/1024, y = (4050 − 2700 + 900 − 150) / 1024 = 2100/1024.
+    #[test]
+    fn a_span_that_passes_its_own_end_is_two_pieces_a_round() {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[1] = Vec2::new(10.0, 10.0);
+        p[2] = Vec2::new(10.0, -10.0);
+        p[3] = Vec2::new(-10.0, 10.0);
+        p[4] = Vec2::new(-10.0, -10.0);
+        w[..6].copy_from_slice(&[1.0, 2.0, 1.0, 1.0, 2.0, 1.0]);
+        let r = crate::det::powf(16.0 / 21.0, 0.2);
+        for (s, cut) in [
+            (Seg2::Rational { n: 5, p, w }, 0.5 * r / (1.0 + r)),
+            (Seg2::Bezier { n: 5, p }, 0.25),
+        ] {
+            assert!(s.point_at(0.5).len() < 1e-14, "{:?}", s.point_at(0.5));
+            let pieces = opened(&s, 1e-6);
+            assert_eq!(pieces.len(), 4, "{pieces:?}");
+            assert_eq!((pieces[0].start(), pieces[3].end()), (s.start(), s.end()));
+            let cuts = [0.0, cut, 0.5, 1.0 - cut, 1.0];
+            for (piece, ends) in pieces.iter().zip(cuts.windows(2)) {
+                assert!(piece.start().dist(piece.end()) > 1.0, "{piece:?}");
+                for i in 0..=8 {
+                    let t = ends[0] + (ends[1] - ends[0]) * f64::from(i) / 8.0;
+                    let at = piece.point_at(f64::from(i) / 8.0);
+                    assert!(at.dist(s.point_at(t)) < 1e-12, "{t}");
+                }
+            }
+            for next in pieces.windows(2) {
+                assert!(next[0].end().dist(next[1].start()) < 1e-14, "{next:?}");
+            }
+        }
+        let first = opened(&Seg2::Bezier { n: 5, p }, 1e-6)[0].end();
+        assert!(first.dist(Vec2::new(5700.0 / 1024.0, 2100.0 / 1024.0)) < 1e-12);
     }
 
     /// The crossings of a ray from `q` toward +x with the piece, by dense sampling: 200 000
