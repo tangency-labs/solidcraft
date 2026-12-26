@@ -6566,6 +6566,64 @@ fn a_records_unchecked_blend_faces_keep_their_uv_trims_on_read() {
     );
 }
 
+/// Where a radius law dips, the corner ball's zone is built at any size. Its surface's weights
+/// went as the square of the ball's size, so a dip of more than about 7 mm was refused on every
+/// part, a plain box too, with a bare status 1001 (#24765). The dip 4 -> 2 -> 4 of
+/// `a_variable_round_with_a_corner_in_its_law_is_its_balls_union` on the 20 cube, at sizes on
+/// either side of that: the balls' union times the size cubed. And #24765's torus rims, a half
+/// torus of major 1500 and minor 400, their law 56 to 112 and back starting a quarter turn on,
+/// so that it runs smoothly where the rim closes: one sound body of six faces (the torus, the
+/// cut, the round's three pieces and the zone), its removed volume 50^3 times that of the same
+/// ring at a fiftieth of the size, which built before, and between those of the constant
+/// rounds of 56 and 112.
+#[test]
+fn a_variable_round_whose_law_dips_builds_at_any_size() {
+    use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
+    all_fixes();
+    let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
+    for size in [1.0, 3.5, 3.6, 28.0, 250.0] {
+        let b = make_box([0.0; 3], [20.0 * size; 3]).unwrap();
+        let e = edge_at(&b, [10.0 * size, 20.0 * size, 20.0 * size]);
+        let start = vertex_at(&b, [0.0, 20.0 * size, 20.0 * size]);
+        let radii = [4.0 * size, 2.0 * size, 4.0 * size];
+        fillet_variable(&b, e, start, 1, &middle, &radii)
+            .unwrap_or_else(|e| panic!("{size}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{size}");
+        assert_eq!(b.counts().unwrap()[0], 9, "{size}");
+        let removed = 8000.0 - volume(&b) / (size * size * size);
+        assert!(rel(removed, 39.542073) < 1e-4, "{size}: removed {removed}");
+    }
+    let half_torus = |size: f64| {
+        let torus = make_torus([0.0; 3], 1500.0 * size, 400.0 * size).unwrap();
+        let far = 1901.0 * size;
+        let below = make_box([-far, -far, -far], [2.0 * far, 2.0 * far, far]).unwrap();
+        boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let quarters = [0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
+    for rim in [1100.0, 1900.0] {
+        let removed = |size: f64, radii: [f64; 4]| {
+            let b = half_torus(size);
+            let whole = volume(&b);
+            let e = edge_at(&b, [0.0, -rim * size, 0.0]);
+            let radii = radii.map(|r| r * size);
+            fillet_variable_from(&b, e, [rim * size, 0.0, 0.0], 1, &quarters, &radii)
+                .unwrap_or_else(|e| panic!("{rim} {size} {radii:?}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{rim} {size}");
+            let faces = b.counts().unwrap()[0];
+            ((whole - volume(&b)) / (size * size * size), faces)
+        };
+        let law = [84.0, 112.0, 56.0, 84.0];
+        let ((large, faces), (small, _)) = (removed(1.0, law), removed(0.02, law));
+        assert_eq!(faces, 6, "{rim}");
+        assert!(rel(large, small) < 1e-8, "{rim}: {large} against {small}");
+        let (least, most) = (removed(1.0, [56.0; 4]).0, removed(1.0, [112.0; 4]).0);
+        assert!(
+            least < large && large < most,
+            "{rim}: {least} {large} {most}"
+        );
+    }
+}
+
 /// A law with a corner rounds its edge as the union of its balls (`docs/generic-blend.md` §3.2,
 /// "Corners in a radius law"): at a peak the two sides' rounds cross and end on their crossing,
 /// at a dip the corner ball's zone lies between them. Each removes its balls' union, integrated

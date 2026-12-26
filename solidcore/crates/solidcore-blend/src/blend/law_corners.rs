@@ -52,10 +52,10 @@
 //! in length. [`sphere_zone`] takes the corner ball's centre and radius, which the fork's
 //! `sm_SphereZone` does not, and returns the zone as a [`BallPatch`] that keeps the
 //! sphere, where the fork returns a bare `SmBSplineSurface`; the net is the fork's bit for
-//! bit. The pieces are surfaces, each a round by its definition where it is one (not the
-//! fork's, whose pieces are skins, `SmBSplineSurface`; #430), so the fork's per-piece `SER`
-//! on a failed cast has no counterpart. No loop depends on input beyond the pieces and
-//! knots given.
+//! bit, but for weights outside a B-spline surface's range (#24765). The pieces are
+//! surfaces, each a round by its definition where it is one (not the fork's, whose pieces
+//! are skins, `SmBSplineSurface`; #430), so the fork's per-piece `SER` on a failed cast has
+//! no counterpart. No loop depends on input beyond the pieces and knots given.
 
 use crate::blend::fillet_corner::p3::join_with_gap;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
@@ -72,6 +72,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::{BSplineCurve, KnotType};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
+use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
 use crate::surface::ball_patch::BallPatch;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
@@ -433,12 +434,30 @@ pub fn sphere_zone(
     let d = [first, (first + second) / (1.0 + cos), second];
     let w = [1.0, (0.5 * (1.0 + cos)).sqrt(), 1.0];
     let qo = q - one;
+    // each row's weights, with `t` run `per` times faster
+    let rows = |per: f64| {
+        let rows = d.iter().zip(&w).map(move |(&di, &wi)| {
+            let dh = di * wi;
+            [wi * qo.dot(qo) / (per * per), qo.dot(dh) / per, wi]
+        });
+        rows.zip(d.iter().zip(&w))
+    };
+    // Not the fork's (#24765): the weights of a row go as the square, the first power and the
+    // zeroth power of the distance between the poles, so a ball of more than about 7 mm (or
+    // less than about 0.02 mm) has one a B-spline surface does not take. Running `t` as many
+    // times faster as the poles are far apart leaves only the angles in them. It moves no
+    // point of the net, so the zone is the same surface. Only where it is needed: the other
+    // zones keep the fork's net to the bit.
+    let taken = |weight: &f64| (WEIGHT_MIN..=WEIGHT_MAX).contains(weight);
+    let per = if rows(1.0).all(|(row, _)| row.iter().all(taken)) {
+        1.0
+    } else {
+        qo.length()
+    };
     let mut points = Vec::with_capacity(9);
     let mut weights = Vec::with_capacity(9);
-    for (&di, &wi) in d.iter().zip(&w) {
-        let dh = di * wi;
-        let den = [wi * qo.dot(qo), qo.dot(dh), wi];
-        let num = [qo * wi, dh * 0.5, Vec3::new(0.0, 0.0, 0.0)];
+    for (den, (&di, &wi)) in rows(per) {
+        let num = [qo * (wi / (per * per)), di * wi * (0.5 / per), Vec3::ZERO];
         for (&den_j, &num_j) in den.iter().zip(&num) {
             if den_j <= EFF_ZERO {
                 return Err(SolidError::blend_trace(
@@ -688,6 +707,7 @@ pub(crate) fn corners_after_the_trim() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// #13790: a sphere zone whose two centers coincide is refused with a typed blend
     /// failure that keeps the `SM_ERR` status of the bare `Upstream` it replaced.
@@ -701,6 +721,53 @@ mod tests {
         );
         assert_eq!(error.sm_status(), Some(crate::error::SM_ERR));
         assert_eq!(error.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    /// #24765: a zone is the corner ball's sphere between its two circles at any size. Its
+    /// weights went as the square of the distance between its poles, so past 10 mm between them
+    /// (a ball of about 7 mm on a square edge) or under 0.03 mm a B-spline surface did not
+    /// take them. The same corner at sizes either side of both limits: every point of the
+    /// surface is on the ball, and u turns from one circle to the other as it does at size 1.
+    #[test]
+    fn a_zone_is_made_at_any_size() {
+        // the middles of the two touch circles, `turn` radians either side of the plane that
+        // halves the edge x of the box corner y = z = 20, on the ball of 2 about (0, 18, 18)
+        let turn = 0.082_f64;
+        let across = 2.0 * det::cos(turn) * 0.5_f64.sqrt();
+        let at = |x: f64| Vec3::new(x, across, across);
+        let centre = Vec3::new(0.0, 18.0, 18.0);
+        let (one, two) = (Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 2.0, 0.0));
+        let (first, second) = (at(-2.0 * det::sin(turn)), at(2.0 * det::sin(turn)));
+        let k = Kernel::default();
+        let zone = |size: f64| {
+            let on = |p: Vec3| Point3::ZERO + (centre + p) * size;
+            let c = Point3::ZERO + centre * size;
+            let zone = sphere_zone(c, 2.0 * size, on(one), on(two), on(first), on(second));
+            (c, Surface::from(zone.unwrap()))
+        };
+        let (_, unit) = zone(1.0);
+        for size in [1e-3, 0.01, 1.0, 3.5, 3.6, 28.0, 1e3] {
+            let (c, zone) = zone(size);
+            for (u, v) in [(0.0, 0.5), (0.3, 0.2), (0.5, 0.5), (0.8, 0.9), (1.0, 0.4)] {
+                let p = zone.evaluate_point(&k, Point2::new(u, v)).unwrap();
+                let off = (p - c).length() - 2.0 * size;
+                assert!(
+                    off.abs() <= 1e-12 * size.max(1.0) * 20.0,
+                    "{size} {u} {v}: {off}"
+                );
+            }
+            // u is the turn from one circle to the other at any size
+            for u in [0.0, 0.3, 1.0] {
+                let normal = |s: &Surface, size: f64| {
+                    let p = s.evaluate_point(&k, Point2::new(u, 0.5)).unwrap();
+                    let d = (p - Point3::ZERO) / size - centre - one;
+                    let n = d.cross(two - one);
+                    n / n.length()
+                };
+                let apart = (normal(&zone, size) - normal(&unit, 1.0)).length();
+                assert!(apart < 1e-9, "{size} {u}: {apart}");
+            }
+        }
     }
 
     /// #35660: a foot at either pole of the zone is refused with `ZoneFootAtPole`. A foot

@@ -1,0 +1,1 @@
+blend: a variable round whose radius dips to more than about 7 mm (or less than about 0.02 mm) is split at the dip as a smaller one is, where it was refused, or built smoothly across a slight dip (#24765)
