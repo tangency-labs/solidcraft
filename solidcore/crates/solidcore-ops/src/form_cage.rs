@@ -86,6 +86,52 @@ pub fn smooth_points(
         .collect())
 }
 
+/// Where interpolated points end ([`interpolate`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interpolated {
+    /// Each target's point and where it ends, in the order of the targets.
+    pub points: Vec<(usize, Vec3)>,
+    /// The largest distance left between a target and its point's place on the surface, in mm.
+    pub deviation: f64,
+}
+
+/// Interpolate: move the points named in `targets` so that each one's place on the limit surface
+/// comes to its target; the other points stay. `limits` gives the place of every point on the
+/// limit surface for the cage at the points it is handed, or nothing where it cannot; it must be
+/// linear in the points (`solidcore::form_cage::interpolate::interpolate`). The reply tells how
+/// far the surface is still off: the solve ends at `tolerance`, when it comes no nearer, or at
+/// its limit of questions.
+///
+/// # Errors
+/// As the kernel's.
+pub fn interpolate<F>(
+    points: &[Vec3],
+    targets: &[(usize, Vec3)],
+    tolerance: f64,
+    mut limits: F,
+) -> solidcore::Result<Interpolated>
+where
+    F: FnMut(&[Vec3]) -> Option<Vec<Vec3>>,
+{
+    let points = checked_controls(points)?;
+    let targets: Vec<_> = targets.iter().map(|&(id, to)| (id, vec3(to))).collect();
+    let mut cage = Vec::with_capacity(points.len());
+    let places = |at: &[solidcore::Vec3]| {
+        cage.clear();
+        cage.extend(at.iter().copied().map(record_vec3));
+        limits(&cage).map(|places| places.into_iter().map(vec3).collect())
+    };
+    let solved = kernel::interpolate::interpolate(&points, &targets, tolerance, places)?;
+    Ok(Interpolated {
+        points: solved
+            .points
+            .into_iter()
+            .map(|(id, point)| (id, record_vec3(point)))
+            .collect(),
+        deviation: solved.deviation,
+    })
+}
+
 /// Bridge: the points of the rings between two openings that `strands` join with `segments`
 /// rows of faces, ring by ring from the first opening, one point per strand. Each strand's
 /// points lie on a curve that leaves and arrives the way the cage's `faces` reach its two ends,

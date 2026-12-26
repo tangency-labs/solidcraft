@@ -128,6 +128,20 @@ impl<T, R> FormCell<T, R> {
         Some(self.refused.get_or_init(|| why))
     }
 
+    /// Keeps `form` again, a form this cell kept and a caller held on through a release, when the
+    /// cell keeps none now: the body uses that very form again rather than one made again from
+    /// its record ([`crate::Body::restore_kernel_forms`]). Whoever let it go hears of it, as of a
+    /// form kept after a release ([`FormCell::tell`]).
+    pub(crate) fn restore(&self, form: &Arc<T>) {
+        let mut slot = self.slot();
+        if slot.is_none() {
+            *slot = Some(form.clone());
+            for count in self.told().iter().filter_map(Weak::upgrade) {
+                count.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
     /// Lets the kept form go. A caller that holds it keeps it until it is done; one being made
     /// now goes to its caller and is not kept ([`FormCell::keep`]).
     pub(crate) fn release(&self) {

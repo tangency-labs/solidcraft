@@ -1723,7 +1723,7 @@
     "prefs.browser_hover_shows_origin_help": "När du för pekaren över ett origoplan, en origoaxel eller en origopunkt i modellträdet visas den i vyn, även när den är dold. Av: endast ett origoplan som redan visas markeras.",
     "prefs.browser_indent_guides": "Visa indragslinjer",
     "prefs.browser_indent_guides_note": "Ritar svaga vertikala stödlinjer längs underordnade rader i modellträdet under varje överordnat objekts utfällningspil.",
-    "prefs.browser_scroll_wheel": "Scrollhjul i webbläsaren",
+    "prefs.browser_scroll_wheel": "Scrollhjul",
     "prefs.browser_scroll_wheel.always_pan": "Panorera alltid",
     "prefs.browser_scroll_wheel.always_zoom": "Zooma alltid",
     "prefs.browser_scroll_wheel.automatic": "Automatiskt",
