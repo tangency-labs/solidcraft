@@ -6167,7 +6167,9 @@ impl SurfaceSheet {
     }
 
     /// Cut each bore in its panel's frame, keeping the body's face parts and identifying new
-    /// faces by the exact cut history and the drill that made them.
+    /// faces by the exact cut history and the drill that made them. A bore is its panel's alone:
+    /// where it runs out past a slanted rim that a bend was put on later, the bend stays whole
+    /// (#41520).
     fn bored(
         &self,
         mut body: Body,
@@ -6181,8 +6183,8 @@ impl SurfaceSheet {
             let Some(plane) = axis.normalized().and_then(|a| Plane::new(base, a.any_perp(), a.cross(a.any_perp()))) else { continue };
             let circle = Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), b.radius), holes: Vec::new() };
             let (from, to) = (b.height.min(0.0), b.height.max(0.0));
-            let tool = solidcraft_kernel::extrude_planar_regions(&plane, std::slice::from_ref(&circle), from, to)?;
-            let tool_names = match (&b.source, tool.history().filter(|h| h.operands == 0)) {
+            let mut tool = solidcraft_kernel::extrude_planar_regions(&plane, std::slice::from_ref(&circle), from, to)?;
+            let mut tool_names = match (&b.source, tool.history().filter(|h| h.operands == 0)) {
                 (Some(source), Some(history)) => history
                     .faces
                     .iter()
@@ -6200,11 +6202,43 @@ impl SurfaceSheet {
                     .collect(),
                 _ => Vec::new(),
             };
+            for ground in self.ground_of_bends(b) {
+                let level = Plane::new(frame.shift, frame.x, frame.y).ok_or_else(|| DocError::Invalid("a bored panel has no plane".into()))?;
+                let ground = Region2 { outer: Loop2::polygon(&ground), holes: Vec::new() };
+                // Clear of the bore above and below, which lies inside the sheet's thickness.
+                let block = solidcraft_kernel::extrude_planar_regions(&level, std::slice::from_ref(&ground), 0.0, self.thickness)?;
+                tool = solidcraft_kernel::boolean(&tool, &block, solidcraft_kernel::BoolOp::Cut)?
+                    .ok_or_else(|| DocError::Invalid("a bore lies outside its panel".into()))?;
+                tool_names = crate::sheet::carried_from(&tool_names, &[], &tool);
+            }
             body = solidcraft_kernel::boolean(&body, &tool, solidcraft_kernel::BoolOp::Cut)?
                 .ok_or_else(|| DocError::Invalid("a bore takes the whole sheet".into()))?;
             names = crate::sheet::carried_from(&names, &tool_names, &body);
         }
         Ok((body, names))
+    }
+
+    /// The ground past the slanted rims bore `b` runs out of that bends on its panel take up, in
+    /// the panel's chart (see [`cad_geom::panel_drill::ground_past_rim`]).
+    fn ground_of_bends(&self, b: &crate::sheet::SheetBore) -> Vec<[Vec2; 4]> {
+        let hair = self.thickness * 1e-2;
+        self.sheet
+            .joints
+            .iter()
+            .filter_map(|j| match &j.kind {
+                JointKind::Bend(bend) => Some((j, bend.length)),
+                JointKind::Seam | JointKind::Rip(_) => None,
+            })
+            // The material of the joint's `a` panel lies on the left of its anchor, that of its `b`
+            // panel on the right.
+            .flat_map(|(j, length)| {
+                let ends = |a: &Anchor| [a.origin, a.origin + a.dir * length];
+                let [b0, b1] = ends(&j.b);
+                [(j.a.panel, ends(&j.a)), (j.b.panel, [b1, b0])]
+            })
+            .filter(|(panel, _)| *panel == b.panel)
+            .filter_map(|(_, rim)| cad_geom::panel_drill::ground_past_rim(b.base, b.axis, b.height, b.radius, rim, hair))
+            .collect()
     }
 
     /// `body` with the sheet's recesses cut from it, each from its panel where `frames` put it.
