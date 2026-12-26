@@ -390,20 +390,39 @@ impl Cage {
     /// others are absent from the map, so a frozen one counts as removed.
     pub fn weld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
+        let set = self.weld_selection(selected)?;
+        let center = self.weld_centre(&set)?;
+        self.weld_groups_with_map(&[(set, center)])
+    }
+    pub(super) fn weld_selection(&self, selected: &[usize]) -> Result<BTreeSet<usize>> {
         let set: BTreeSet<_> = selected.iter().copied().collect();
         if set.len() < 2 || set.len() != selected.len() {
             return Err(bad("weld requires at least two distinct vertices"));
         }
-        let first = *set.first().ok_or_else(|| bad("empty weld"))?;
+        Ok(set)
+    }
+    /// Where welded points meet: their centroid.
+    pub(super) fn weld_centre(&self, set: &BTreeSet<usize>) -> Result<Vec3> {
         let controls = set.iter().map(|&id| self.point(id)).collect::<Result<Vec<_>>>()?;
-        let center = solidcraft_kernel::form_services::form_subdivision::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))?;
+        solidcraft_kernel::form_services::form_subdivision::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))
+    }
+    /// Weld each group of points, which share none, into its lowest point, put where the group says.
+    pub(super) fn weld_groups_with_map(&self, groups: &[(BTreeSet<usize>, Vec3)]) -> Result<(Self, BTreeMap<usize, usize>)> {
         let mut out = self.clone();
-        out.points[first] = center;
+        let mut kept = BTreeMap::new();
+        for (set, center) in groups {
+            let first = *set.first().ok_or_else(|| bad("empty weld"))?;
+            *out.points.get_mut(first).ok_or_else(|| bad("missing weld vertex"))? = *center;
+            for &id in set {
+                if kept.insert(id, first).is_some() {
+                    return Err(bad("weld groups share a vertex"));
+                }
+            }
+        }
+        let representative = |id: usize| kept.get(&id).copied().unwrap_or(id);
         for f in &mut out.faces {
             for v in f.iter_mut() {
-                if set.contains(v) {
-                    *v = first;
-                }
+                *v = representative(*v);
             }
             f.dedup();
             if f.first() == f.last() {
@@ -411,7 +430,6 @@ impl Cage {
             }
         }
         out.faces.retain(|f| f.len() >= 3);
-        let representative = |id| if set.contains(&id) { first } else { id };
         let mut edge_weights = BTreeMap::<_, f64>::new();
         for crease in &self.edge_creases {
             let [a, b] = crease.edge.map(representative);
