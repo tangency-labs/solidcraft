@@ -895,7 +895,7 @@ pub fn raised(
     let [contact, _] = c.contact;
     out.lid_depth = [-LID * contact, 0.0];
     let tol = b.tolerance().max(MIN_SECTION_TOL);
-    let holes_at = |depth: f64| -> Result<Vec<Loop2>> {
+    let holes_at = |b: &Brep, depth: f64| -> Result<Vec<Loop2>> {
         let at = c.origin - up * depth;
         let below = Frame {
             origin: [at.x, at.y, at.z],
@@ -911,8 +911,8 @@ pub fn raised(
     // A hole at an angle to the face, in a foot or beside it, moves aside on its way: each hole
     // `depth` below the face (above it where that is negative), and whether it runs square to the
     // face over the further half of that.
-    let holes_down_to = |depth: f64| -> Result<Vec<(Loop2, bool)>> {
-        let (deep, half) = (holes_at(depth)?, holes_at(0.5 * depth)?);
+    let holes_down_to = |b: &Brep, depth: f64| -> Result<Vec<(Loop2, bool)>> {
+        let (deep, half) = (holes_at(b, depth)?, holes_at(b, 0.5 * depth)?);
         let still = |a: &Loop2, b: &Loop2| {
             let (a, b) = (middle(a), middle(b));
             crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth.abs()
@@ -926,7 +926,7 @@ pub fn raised(
             .collect())
     };
     let depth = c.reach * BORE_BELOW;
-    let deep = holes_down_to(depth)?;
+    let deep = holes_down_to(b, depth)?;
     // most of its corners: one may lie within a sampled outline's own error of the foot
     let in_a_foot = |hole: &Loop2| {
         feet.iter().any(|foot| {
@@ -947,7 +947,7 @@ pub fn raised(
     } else {
         let read = first_end(k, b, c, &feet, [4.0 * tol, depth]).and_then(|end| {
             let high = 0.5 * end.unwrap_or(depth);
-            Ok((high, holes_down_to(-high)?))
+            Ok((high, holes_down_to(b, -high)?))
         });
         crate::error::ignored(read)?
     };
@@ -994,7 +994,7 @@ pub fn raised(
     let under_mouths = if mouths.is_empty() || shallow >= depth {
         deep.clone()
     } else {
-        holes_down_to(shallow)?
+        holes_down_to(b, shallow)?
     };
     for Mouth {
         piece,
