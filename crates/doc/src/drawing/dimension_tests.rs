@@ -254,6 +254,84 @@ fn dimensions_save_what_they_measure_and_read_back_as_saved() {
     assert!(Drawing::from_json(&older.to_string()).unwrap().dimensions.is_empty());
 }
 
+/// An outline line, one of a cylinder's or a cone's, is saved as its face by name, the direction it
+/// faces on the body (a vector in the body's own frame) and the direction of the surface's axis
+/// there, as a line of an angle (an edge there is saved bare, as ever). It reads back as saved, the
+/// same bytes again. A file whose direction or axis is zero, too small, short, long or not numbers
+/// is refused naming it, as is a key it has no use for, and a missing one.
+#[test]
+fn an_outline_is_saved_as_a_face_a_direction_and_an_axis_and_a_damaged_one_is_refused() {
+    let (d, added) = measured();
+    let [_, _, angle_id] = added.map(ids::encode);
+    let face = json!({"body": "Box", "origin_feature": 7, "name": "F1:side"});
+    let outline = |toward: Value, axis: Value| json!({"outline": {"face": face, "toward": toward, "axis": axis}});
+    let mut v = file(&d);
+    dim(&mut v, &angle_id)["kind"]["angle"]["a"] = outline(json!([0.0, 0.0, 1.0]), json!([1.0, 0.0, 0.0]));
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(file(&read), v, "read back as saved");
+    assert_eq!(read.to_json().unwrap(), Drawing::from_json(&read.to_json().unwrap()).unwrap().to_json().unwrap());
+    let top_edge = json!({"body": "Box", "origin_feature": 7, "name": "F2:chamfer|F1:front"});
+    assert_eq!(file(&read)["dimensions"].as_array().unwrap().iter().find(|x| x["id"] == angle_id).unwrap()["kind"]["angle"]["b"], top_edge);
+    let hostile = [
+        json!([0.0, 0.0, 0.0]),
+        json!([1e-12, 0.0, 0.0]),
+        json!([0.0, 1.0]),
+        json!([0.0, 0.0, 1.0, 0.0]),
+        json!(["up", 0.0, 1.0]),
+        json!([null, 0.0, 1.0]),
+        json!(1.0),
+        Value::Null,
+    ];
+    for bad in hostile {
+        for (what, toward, axis) in [("toward", bad.clone(), json!([1.0, 0.0, 0.0])), ("axis", json!([0.0, 0.0, 1.0]), bad.clone())] {
+            let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = outline(toward, axis));
+            assert!(why.contains(&format!("`{what}`")), "{what} {bad}: {why}");
+        }
+    }
+    // Neither has to be a unit vector, so a file never becomes unopenable for its length.
+    let long = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = outline(json!([0.0, 0.0, 250.0]), json!([0.0, 3.0, 0.0])));
+    assert_eq!(long, "read");
+    let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0]}}));
+    assert_ne!(why, "read", "an outline keeps its axis");
+    let why = refused(&d, |v| {
+        dim(v, &angle_id)["kind"]["angle"]["a"] =
+            json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0], "axis": [1.0, 0.0, 0.0], "side": "left"}});
+    });
+    assert_ne!(why, "read", "an outline has no `side` in a file");
+    let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"toward": [0.0, 0.0, 1.0], "axis": [1.0, 0.0, 0.0]}}));
+    assert_ne!(why, "read", "an outline names its face");
+}
+
+/// An outline is a line, so only an angle's lines can be one: a file that has one as a point (an end
+/// of a linear dimension) is refused as it is read, as any shape that is no point is.
+#[test]
+fn an_outline_as_a_point_is_refused_when_the_file_is_read() {
+    let (d, added) = measured();
+    let linear_id = ids::encode(added[0]);
+    let face = json!({"body": "Box", "origin_feature": 7, "name": "F1:side"});
+    let outline = json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0], "axis": [1.0, 0.0, 0.0]}});
+    for end in ["a", "b"] {
+        let why = refused(&d, |v| dim(v, &linear_id)["kind"]["linear"][end] = outline.clone());
+        assert_ne!(why, "read", "an outline is no point (end {end})");
+        assert!(why.contains("untagged enum ModelPoint"), "{why}");
+    }
+}
+
+/// An angle's line that is no outline is refused with the text an untagged enum gives, as a point's
+/// is, not the outline's own errors; an outline's own are kept.
+#[test]
+fn an_angle_line_that_is_no_edge_axis_or_outline_is_refused_with_the_untagged_text() {
+    let face = json!({"body": "B", "origin_feature": 1, "name": "F2:side"});
+    for bad in [json!({"edge": face}), json!({"axis": face, "side": "near"}), json!(7), json!([1.0, 2.0, 3.0])] {
+        let why = serde_json::from_value::<AngleArm>(bad.clone()).unwrap_err().to_string();
+        assert_eq!(why, "data did not match any variant of untagged enum AngleArm", "{bad}");
+    }
+    let why = serde_json::from_value::<AngleArm>(json!({"outline": {"face": face, "toward": [0.0, 0.0], "axis": [1.0, 0.0, 0.0]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("`toward`"), "{why}");
+}
+
 /// A drawing saved before end styles reads with none, ends every line in a filled arrow and saves
 /// the same bytes again. A sheet's style and those of a dimension's two ends save by name and read
 /// back; an end's own wins over its sheet's, alone, and a name no style has is refused.

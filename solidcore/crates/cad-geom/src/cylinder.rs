@@ -1,6 +1,9 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
+use cad_values::Vec3;
+
 use crate::det::DetMath;
+use crate::vec_geom::Vec3Geom;
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
 
 /// Whether a plane is transverse to the unit cylinder axis. Its two in-plane directions
@@ -318,6 +321,81 @@ pub fn hull_round_axis(
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
 }
 
+/// Which of a surface's two outline lines a picked direction means ([`nearest_outline`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NearestOutline {
+    /// The index (0 or 1) of the line facing nearer the direction.
+    Side(usize),
+    /// Both lines face as near: the direction can't tell them apart.
+    Tie,
+}
+
+/// The way from the unit `axis` of a cylinder or cone out to a line `ray` on its surface that runs from
+/// the axis outward (a cone's side from its apex): the part of `ray` square to the axis, as a unit
+/// vector. `None` for a line that runs along the axis, where it has no outward way.
+#[must_use]
+pub fn outward_way(ray: Vec3, axis: Vec3) -> Option<Vec3> {
+    (ray - axis * ray.dot(axis)).normalized()
+}
+
+/// Whether `toward` faces a side of the unit `axis`: its part square to the axis, as a share of its
+/// length, is longer than `tie`. False when `toward` is no direction.
+#[must_use]
+pub fn faces_a_side(toward: Vec3, axis: Vec3, tie: f64) -> bool {
+    toward
+        .normalized()
+        .is_some_and(|t| (t - axis * t.dot(axis)).len() > tie)
+}
+
+/// Which of the two outline lines of a cylinder or a cone, facing the unit-or-not `ways` (outward from
+/// the axis, square to it), the direction `toward` means: the line facing nearer it. `Tie` when the
+/// two face as near as `tie` in their leans (cosines) toward it. `None` when `toward` is no direction.
+#[must_use]
+pub fn nearest_outline(ways: [Vec3; 2], toward: Vec3, tie: f64) -> Option<NearestOutline> {
+    let toward = toward.normalized()?;
+    let lean = ways[0].dot(toward) - ways[1].dot(toward);
+    Some(if lean.abs() <= tie {
+        NearestOutline::Tie
+    } else {
+        NearestOutline::Side(usize::from(lean < 0.0))
+    })
+}
+
+/// Which of the two outline lines of a cylinder or a cone, facing `ways`, lies on the left (or on the
+/// right) on a view with the unit axes `view_x` and `view_y`: travelling along the pair of lines (the
+/// surface's `axis` as the view shows it) toward the view's right, or up for an upright pair, the left
+/// is a quarter turn counter-clockwise of that. The index of the line facing most that way.
+#[must_use]
+pub fn outline_on_side(
+    axis: Vec3,
+    view_x: Vec3,
+    view_y: Vec3,
+    ways: [Vec3; 2],
+    left: bool,
+) -> usize {
+    let (mut x, mut y) = (axis.dot(view_x), axis.dot(view_y));
+    if x < -1e-9 || (x.abs() <= 1e-9 && y < 0.0) {
+        (x, y) = (-x, -y);
+    }
+    let to_left = view_x * -y + view_y * x;
+    let to_side = if left { to_left } else { -to_left };
+    usize::from(ways[1].dot(to_side) > ways[0].dot(to_side))
+}
+
+/// Whether the axis `now` of a cylinder or a cone is the axis `saved` as a pair of outline lines was
+/// picked on: their cosine is within `tol` of 1 (of -1 too when `reversible`, as a cylinder's two
+/// lines are the same either way round). `None` when `saved` is no direction.
+#[must_use]
+pub fn axis_kept(saved: Vec3, now: Vec3, reversible: bool, tol: f64) -> Option<bool> {
+    let saved = saved.normalized()?;
+    let cos = if reversible {
+        saved.dot(now).abs()
+    } else {
+        saved.dot(now)
+    };
+    Some(cos >= 1.0 - tol)
+}
+
 /// The angle of `off` (square to the axis) from the unit `radial` towards the unit `tangent`, on
 /// the turn about the angle `near`: within a half turn of it.
 fn angle_near(off: [f64; 3], radial: [f64; 3], tangent: [f64; 3], near: f64) -> f64 {
@@ -632,5 +710,71 @@ mod tests {
         assert!(hull_round_axis(&[], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&[[f64::NAN, 1.0, 0.0]], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&pts, o, Z, x, y, f64::INFINITY).is_none());
+    }
+
+    const V: fn(f64, f64, f64) -> Vec3 = Vec3::new;
+
+    /// A cone side leaning 45 degrees from a +Z axis, toward +X, has outward way +X; one along the axis none.
+    #[test]
+    fn a_line_on_the_surface_leans_outward_from_the_axis() {
+        let z = V(0.0, 0.0, 1.0);
+        assert_eq!(outward_way(V(2.0, 0.0, 2.0), z), Some(V(1.0, 0.0, 0.0)));
+        assert_eq!(outward_way(V(0.0, 0.0, 3.0), z), None);
+    }
+
+    /// A direction along the axis faces no side; one across it, or leaning off it by more than the tie, does.
+    #[test]
+    fn a_direction_along_the_axis_faces_no_side() {
+        let z = V(0.0, 0.0, 1.0);
+        assert!(!faces_a_side(V(0.0, 0.0, 5.0), z, 1e-6));
+        assert!(!faces_a_side(V(0.0, 0.0, -1.0), z, 1e-6));
+        assert!(!faces_a_side(V(1e-9, 0.0, 1.0), z, 1e-6));
+        assert!(!faces_a_side(V(0.0, 0.0, 0.0), z, 1e-6));
+        assert!(faces_a_side(V(1.0, 0.0, 0.0), z, 1e-6));
+        assert!(faces_a_side(V(1.0, 0.0, 1.0), z, 1e-6));
+    }
+
+    /// Lines facing +X and -X: a direction near +X means the first, near -X the second, square to both is a tie.
+    #[test]
+    fn a_direction_picks_the_outline_facing_nearer_it() {
+        let ways = [V(1.0, 0.0, 0.0), V(-1.0, 0.0, 0.0)];
+        assert_eq!(
+            nearest_outline(ways, V(5.0, 1.0, 0.0), 1e-6),
+            Some(NearestOutline::Side(0))
+        );
+        assert_eq!(
+            nearest_outline(ways, V(-0.2, 1.0, 0.0), 1e-6),
+            Some(NearestOutline::Side(1))
+        );
+        assert_eq!(
+            nearest_outline(ways, V(0.0, 1.0, 0.0), 1e-6),
+            Some(NearestOutline::Tie)
+        );
+        assert_eq!(nearest_outline(ways, V(0.0, 0.0, 0.0), 1e-6), None);
+    }
+
+    /// A rod along X on a view with x = X, y = Y: its left is +Y, so of lines facing +Y and -Y the first is
+    /// on the left; turned over (axis -X) the pair reads the same way; upright (axis Y), the left is -X.
+    #[test]
+    fn the_left_and_right_outline_follow_the_way_the_pair_runs_on_the_view() {
+        let (x, y) = (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0));
+        let ways = [V(0.0, 1.0, 0.0), V(0.0, -1.0, 0.0)];
+        assert_eq!(outline_on_side(x, x, y, ways, true), 0);
+        assert_eq!(outline_on_side(x, x, y, ways, false), 1);
+        assert_eq!(outline_on_side(-x, x, y, ways, true), 0);
+        let across = [V(1.0, 0.0, 0.0), V(-1.0, 0.0, 0.0)];
+        assert_eq!(outline_on_side(y, x, y, across, true), 1);
+        assert_eq!(outline_on_side(y, x, y, across, false), 0);
+    }
+
+    /// A cylinder's axis reads either way round; a cone's reversed taper is another shape; a turn is another.
+    #[test]
+    fn a_saved_axis_is_kept_only_while_the_shape_is_not_turned() {
+        let z = V(0.0, 0.0, 1.0);
+        assert_eq!(axis_kept(V(0.0, 0.0, 4.0), z, false, 1e-9), Some(true));
+        assert_eq!(axis_kept(-z, z, true, 1e-9), Some(true));
+        assert_eq!(axis_kept(-z, z, false, 1e-9), Some(false));
+        assert_eq!(axis_kept(V(0.001, 0.0, 1.0), z, true, 1e-9), Some(false));
+        assert_eq!(axis_kept(V(0.0, 0.0, 0.0), z, true, 1e-9), None);
     }
 }

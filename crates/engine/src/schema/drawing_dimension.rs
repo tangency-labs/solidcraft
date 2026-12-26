@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
-use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, Extreme, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
+use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, Extreme, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, OutlineFacing, TextPlace};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_geom::paper::annotate::EndStyle;
 
@@ -29,11 +29,14 @@ const EDGE: &str = "an edge is a point on it [x, y, z], or {point} or {body, ind
 const FACE: &str = "a face is a point on it [x, y, z], or {point} or {body, index}, with path?";
 const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}";
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
-const ARM: &str = "an angle's line is an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}) or {axis: a cylinder or cone face}";
+const ARM: &str = "an angle's line is an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}) or {axis: a cylinder or cone face} or {outline: a cylinder's or a cone's outline line}";
 const CORNER: &str = "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc}, {midpoint: a straight edge}, \
                       {extreme: a circle or an arc, side: low or high} or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
 const ATTACH_PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}, each as add takes it, path? included";
+const OUTLINE: &str =
+    "an outline is {outline: {face: a cylinder's or a cone's face, and side: left or right, or toward: [x, y, z]}}, with path? in the face";
+const OUTLINE_NOT_A_CORNER: &str = "an outline can only be a line of an angle dimension";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
 const NUMBERED_SLOTS: usize = if MAX_CHAIN_POINTS > MAX_SET_TARGETS { MAX_CHAIN_POINTS } else { MAX_SET_TARGETS };
@@ -52,12 +55,14 @@ pub struct CornerParam {
     pub path: Vec<u64>,
 }
 
-/// One line of an angle (#33251): an edge, picked as [`EdgeParam`] picks one, or a line as an
-/// intersection takes it, `{edge}` or `{axis: a cylinder or cone face}`.
+/// One line of an angle (#33251): an edge, picked as [`EdgeParam`] picks one, a line as an
+/// intersection takes it, `{edge}` or `{axis: a cylinder or cone face}`, or an outline line.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArmParam {
     Edge(EdgeParam),
     Line(LinePick),
+    /// An outline line of a cylinder or a cone.
+    Outline(OutlineParam),
 }
 
 /// A face to measure, picked as [`EdgeParam`] picks an edge (its index among the body's faces).
@@ -65,6 +70,14 @@ pub enum ArmParam {
 pub struct FaceParam {
     pub pick: EdgePick,
     pub path: Vec<u64>,
+}
+
+/// An outline line of a cylinder or a cone, which a view draws as a line: its face, and which of
+/// the face's two lines. Only an angle's lines take one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineParam {
+    pub face: FaceParam,
+    pub facing: OutlineFacing,
 }
 
 /// What a repair puts into a reference, by the reference's kind: as `drawing.dimension.add` picks
@@ -188,6 +201,9 @@ fn line_pick(v: &Value, default_path: &[u64], has_outer_path: bool, for_repair: 
 /// A shape that is no edge at all is answered with the shapes a line takes; an edge's own error
 /// (its index, its path) as an edge's.
 fn arm_param(v: &Value) -> Result<ArmParam, String> {
+    if is_outline(v) {
+        return outline_param(v).map(ArmParam::Outline);
+    }
     if v.get("edge").is_some() || v.get("axis").is_some() {
         return line_pick(v, &[], false, false).map(ArmParam::Line);
     }
@@ -197,6 +213,9 @@ fn arm_param(v: &Value) -> Result<ArmParam, String> {
 fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String> {
     if let Some(p) = params::vec3(v) {
         return Ok(CornerParam { pick: CornerPick::Point(p), path: Vec::new() });
+    }
+    if is_outline(v) {
+        return Err(OUTLINE_NOT_A_CORNER.to_string());
     }
     let o = keys(v, &["point", "edges", "centre", "intersection", "midpoint", "extreme", "side", "path"], CORNER)?;
     let has_outer_path = o.get("path").is_some();
@@ -235,6 +254,33 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
         _ => return Err(CORNER.to_string()),
     };
     Ok(CornerParam { pick, path })
+}
+
+/// An outline, `{outline: {face, side}}` or `{outline: {face, toward}}`.
+fn outline_param(v: &Value) -> Result<OutlineParam, String> {
+    let inner = keys(v, &["outline"], OUTLINE)?.get("outline").ok_or_else(|| OUTLINE.to_string())?;
+    let o = keys(inner, &["face", "side", "toward"], OUTLINE)?;
+    let face = o.get("face").ok_or_else(|| OUTLINE.to_string())?;
+    let face = FaceParam { pick: pick(face, "a face", FACE)?, path: path(face.get("path"))? };
+    let facing = match (o.get("side"), o.get("toward")) {
+        (Some(side), None) => match side.as_str() {
+            Some("left") => OutlineFacing::Left,
+            Some("right") => OutlineFacing::Right,
+            _ => return Err("an outline's `side` is left or right".into()),
+        },
+        (None, Some(toward)) => {
+            let shape = "an outline's `toward` is [x, y, z], three finite numbers that are not all zero";
+            let way = params::vec3(toward).filter(|w| w.x != 0.0 || w.y != 0.0 || w.z != 0.0).ok_or(shape)?;
+            OutlineFacing::Toward(way)
+        }
+        _ => return Err("an outline takes `side` or `toward`: give one".into()),
+    };
+    Ok(OutlineParam { face, facing })
+}
+
+/// Whether `v` names an outline rather than a corner or an edge.
+fn is_outline(v: &Value) -> bool {
+    v.get("outline").is_some()
 }
 
 fn corner_param(v: &Value) -> Result<CornerParam, String> {
@@ -354,7 +400,7 @@ impl JsonSchema for ArmParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A line of an angle: an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}), straight or round and seen edge-on; or {axis: a cylinder or cone face, with path?}, the face's axis, on a view that doesn't look along it.",
+            "description": "A line of an angle: an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}), straight or round and seen edge-on; or {axis: a cylinder or cone face, with path?}, the face's axis, on a view that doesn't look along it; or {outline: {face, side}} or {outline: {face, toward}} for one outline line of a cylinder's or a cone's face (side: left or right of the line read toward the view's right, or up for an upright one; or toward: the way the line faces on the model, a direction [x, y, z] in the body's own frame, across the surface's axis).",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -472,8 +518,8 @@ pub enum KindParam {
         #[schemars(with = "String")]
         reading: Option<Reading>,
     },
-    /// The angle between two lines: straight edges, round edges the view sees edge-on, or the axes
-    /// of cylinder or cone faces.
+    /// The angle between two lines: straight edges, round edges the view sees edge-on, the axes of
+    /// cylinder or cone faces, or outline lines of cylinders and cones.
     Angle {
         a: ArmParam,
         b: ArmParam,
