@@ -104,7 +104,7 @@ impl DependencyGraph {
             }
 
             // Upstream features referenced dynamically as body, tool, or target inputs.
-            for feat_id in f.kind.feature_body_ids() {
+            for feat_id in f.feature_body_ids() {
                 if feat_id.0 != f.id && id_to_index.contains_key(&feat_id.0) {
                     prereqs.insert(feat_id.0);
                 }

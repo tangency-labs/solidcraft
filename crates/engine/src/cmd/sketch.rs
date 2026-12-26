@@ -423,7 +423,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -955,15 +955,23 @@ fn shrank_to_point(before: f64, after: f64) -> bool {
 /// The first line or circle that solving `before` into `after` shrank to a point: longer (or
 /// wider) than 1e-3 before and shorter than 1e-5 after. A length a dimension asks for is never
 /// that short. 1e-6 let a side squeezed to 1.2e-6 by one solve through, and the next solve
-/// took it the rest of the way.
+/// took it the rest of the way. An arc is judged twice, by its radius and by its length, each
+/// against its own size before: an arc whose sweep closes up has both ends on one point, whatever
+/// its radius, and an arc that was a hair long still loses its radius to nothing.
 fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
-    let size = |sk: &Sketch, i: usize| match sk.curves.get(i).map(|c| &c.kind) {
-        Some(CurveKind::Line { .. }) => line_pts(sk, i).map(|(a, b)| a.dist(b)),
-        Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => sk.radius(i),
-        _ => None,
+    let sizes = |sk: &Sketch, i: usize| -> [Option<f64>; 2] {
+        match sk.curves.get(i).map(|c| &c.kind) {
+            Some(CurveKind::Line { .. }) => [line_pts(sk, i).map(|(a, b)| a.dist(b)), None],
+            Some(CurveKind::Arc { .. }) => [sk.radius(i), arc_len(sk, i)],
+            Some(CurveKind::Circle { .. }) => [sk.radius(i), None],
+            _ => [None; 2],
+        }
     };
     (0..before.curves.len().min(after.curves.len()))
-        .find(|&i| matches!((size(before, i), size(after, i)), (Some(b), Some(a)) if shrank_to_point(b, a)))
+        .find(|&i| {
+            let (b, a) = (sizes(before, i), sizes(after, i));
+            b.iter().zip(&a).any(|pair| matches!(pair, (Some(b), Some(a)) if shrank_to_point(*b, *a)))
+        })
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
 }
 
@@ -2319,6 +2327,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             part: None,
             numbers: Vec::new(),
             section,
+            active_switch: None,
             evaluated: None,
         });
         s.trim_undo_history();
@@ -3096,8 +3105,28 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
     draw_reply(out, info)
 }
 
+/// Whether a radius and a diameter given for one circle name the same size, to 1e-4 of it (the
+/// sketch's own point tolerance scaled by the size), so a diameter rounded to four or five
+/// figures still agrees.
+fn radius_and_diameter_agree(radius: f64, diameter: f64) -> bool {
+    (2.0 * radius - diameter).abs() <= 1e-4 * diameter.abs().max((2.0 * radius).abs()).max(1e-9)
+}
+
+fn radius_and_diameter_differ(cmd: &str, radius: f64, diameter: f64) -> crate::EngineError {
+    bad(
+        cmd,
+        format!(
+            "`radius` {radius} is a diameter of {}, not the `diameter` {diameter}: give `radius` or `diameter`, not two sizes that differ",
+            2.0 * radius
+        ),
+    )
+}
+
 pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
     let r = match (num(p, "radius"), num(p, "diameter")) {
+        // Both numbers: the radius is used, so a diameter that is not twice it would be dropped
+        // without a word. Refused when they differ.
+        (Some(r), Some(d)) if !radius_and_diameter_agree(r, d) => return Err(radius_and_diameter_differ(cmd, r, d)),
         (Some(r), _) => r,
         // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
         (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, format!("`radius` {}", number_problem(p.get("radius"))))),
@@ -3127,6 +3156,15 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
+    // A `diameter` typed as an expression beside a `radius` typed as one is dropped: both read in
+    // the design's unit, so they must say the same size. (A number beside an expression has no
+    // common unit to compare in here.)
+    if radius_given && p.get("diameter").is_some_and(Value::is_string) {
+        let d = length_expr(s, p, "diameter", cmd)?.0;
+        if !radius_and_diameter_agree(r, d) {
+            return Err(radius_and_diameter_differ(cmd, r, d));
+        }
+    }
     if r >= 1e8 {
         return Err(bad(cmd, "radius must be less than 1e8"));
     }
@@ -4145,7 +4183,8 @@ fn apply_in_order_with_size(
                 return Err(bad(cmd, "that would throw points of the sketch far away: its constraints have no solution near the sketch as it is"));
             }
             if let Some(curve) = shrunk(sk, &trial) {
-                return Err(bad(cmd, shrink_message(&trial, &curve)));
+                let why = collinear_refusal(sk, new, None);
+                return Err(bad(cmd, why.unwrap_or_else(|| shrink_message(&trial, &curve))));
             }
             *sk = trial;
             return Ok(());
@@ -4169,10 +4208,11 @@ fn apply_in_order_with_size(
         .collect();
     let conflicts = if conflicts.is_empty() { conflict_probe(sk, new) } else { conflicts };
     let conflicts = if conflicts.is_empty() { direction_conflicts(sk, new) } else { conflicts };
+    if let Some(why) = collinear_refusal(sk, new, Some(&conflicts)) {
+        return Err(bad(cmd, why));
+    }
     if !conflicts.is_empty() {
-        let names: Vec<String> =
-            conflicts.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
-        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names.join(", "))));
+        return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names_of(sk, &conflicts))));
     }
     if cmd == "sketch.constraint.tangent"
         && let ([Ent::Curve(a)], Ent::Curve(b)) = (first, second)
@@ -4181,6 +4221,81 @@ fn apply_in_order_with_size(
         return Err(bad(cmd, solidcraft_ui_text::format_with_shared_english("sketch.tangent_handles_needed", &[("spline", spline)])));
     }
     Err(bad(cmd, "that conflicts with the sketch: neither entity can move to satisfy it (they are fixed or fully constrained)"))
+}
+
+/// Constraints `ids` named for a refusal (see [`named`]), comma-separated.
+fn names_of(sk: &Sketch, ids: &[String]) -> String {
+    let names: Vec<String> = ids.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
+    names.join(", ")
+}
+
+/// Why the just-added Collinear (one of `new`) is refused, in plain words before the constraints
+/// it conflicts with (#36002): "`l1` and `l2` cannot lie on one line while `l1` is horizontal,
+/// `l2` is vertical and they meet at a corner". Constraints that hold the two lines square to each
+/// other rule it out by themselves and are the ones named, else `conflicts` (probed for when not
+/// given). `None` for another kind of constraint, or when nothing can be named.
+fn collinear_refusal(sk: &Sketch, new: &[String], conflicts: Option<&[String]>) -> Option<String> {
+    let (a, b) = sk.constraints.iter().filter(|c| new.contains(&c.id)).find_map(|c| match c.kind {
+        ConstraintKind::Collinear { a, b } => Some((a, b)),
+        _ => None,
+    })?;
+    let held = |f: &dyn Fn(&ConstraintKind) -> bool| sk.constraints.iter().find(|c| !c.driven && f(&c.kind)).map(|c| c.id.clone());
+    let level = |x: usize| held(&|k| matches!(k, ConstraintKind::Horizontal { l } if *l == x));
+    let plumb = |x: usize| held(&|k| matches!(k, ConstraintKind::Vertical { l } if *l == x));
+    let square = held(&|k| matches!(k, ConstraintKind::Perpendicular { a: x, b: y } if (*x, *y) == (a, b) || (*x, *y) == (b, a)));
+    let ids = match (square, level(a).zip(plumb(b)).or_else(|| plumb(a).zip(level(b)))) {
+        (Some(id), _) => vec![id],
+        (None, Some((x, y))) => vec![x, y],
+        (None, None) => conflicts.map_or_else(|| conflict_probe(sk, new), <[String]>::to_vec),
+    };
+    if ids.is_empty() {
+        return None;
+    }
+    let (line_a, line_b) = (sk.curves.get(a)?, sk.curves.get(b)?);
+    let mut reasons: Vec<String> = Vec::new();
+    for c in ids.iter().filter_map(|id| sk.constraints.iter().find(|c| &c.id == id)) {
+        if let Some(reason) = in_plain_words(sk, &c.kind)
+            && !reasons.contains(&reason)
+        {
+            reasons.push(reason);
+        }
+    }
+    reasons.extend([line_a, line_b].into_iter().filter(|c| c.fixed && c.link.is_none()).map(|c| format!("`{}` is fixed", c.id)));
+    let ends = line_b.kind.point_ids();
+    if line_a.kind.point_ids().iter().any(|p| ends.contains(p)) {
+        reasons.push("they meet at a corner".into());
+    }
+    let why = match reasons.split_last() {
+        None => "the sketch holds them apart".to_string(),
+        Some((one, [])) => one.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!(
+        "that conflicts with the sketch: `{}` and `{}` cannot lie on one line while {why}; it conflicts with {}",
+        line_a.id,
+        line_b.id,
+        names_of(sk, &ids)
+    ))
+}
+
+/// What a constraint does to its entities, for a sentence: "`l1` is horizontal". `None` for the
+/// kinds with no short wording, which a refusal still names by type.
+fn in_plain_words(sk: &Sketch, kind: &ConstraintKind) -> Option<String> {
+    let point = |p: usize| sk.points.get(p).map(|p| format!("`{}`", p.id));
+    let curve = |c: usize| sk.curves.get(c).map(|c| format!("`{}`", c.id));
+    Some(match *kind {
+        ConstraintKind::Horizontal { l } => format!("{} is horizontal", curve(l)?),
+        ConstraintKind::Vertical { l } => format!("{} is vertical", curve(l)?),
+        ConstraintKind::Parallel { a, b } => format!("{} and {} are parallel", curve(a)?, curve(b)?),
+        ConstraintKind::Perpendicular { a, b } => format!("{} and {} are perpendicular", curve(a)?, curve(b)?),
+        ConstraintKind::Coincident { p, q } => format!("{} and {} are joined", point(p)?, point(q)?),
+        ConstraintKind::PointOnCurve { p, c } => format!("{} is held on {}", point(p)?, curve(c)?),
+        ConstraintKind::Fix { p } => format!("{} is fixed", point(p)?),
+        ConstraintKind::Angle { a, b, .. } => format!("the angle between {} and {} is dimensioned", curve(a)?, curve(b)?),
+        ConstraintKind::LineAngle { l, .. } => format!("the angle of {} is dimensioned", curve(l)?),
+        ConstraintKind::PointLineDistance { p, l, .. } => format!("the distance from {} to {} is dimensioned", point(p)?, curve(l)?),
+        _ => return None,
+    })
 }
 
 /// A two-point fit spline with both ends held cannot turn to meet a projected line.
@@ -6924,7 +7039,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         && ids.iter().all(|wire| sk.wire_index(wire).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.ink_diameter.is_some()))
     {
         super::sketch_3d::ink::delete_strokes(s, id, &ids)?;
-        return reply(cmd, DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), released_patterns: Vec::new(), param_warnings: Vec::new() },
+        );
     }
     // The last piece cut from a projected edge takes the edge's hidden source with it (#8979),
     // and the link stays for its other edges, as when Trim takes a whole projected edge.
@@ -6960,7 +7078,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    let mut patterns = Vec::new();
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let mut curves = Vec::new();
         let mut points = Vec::new();
         let mut cons = Vec::new();
@@ -7102,7 +7222,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What remained of these projections is normal geometry now, and why.
     let broken_links = broken.into_iter().map(|(link, why)| BrokenLink { link, why }).collect();
-    reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, param_warnings: Vec::new() })
+    let released_patterns =
+        if patterns.is_empty() { Vec::new() } else { sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(&patterns) };
+    reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, released_patterns, param_warnings: Vec::new() })
 }
 
 fn reflect_across_line(p: Vec2, a: Vec2, b: Vec2) -> Option<Vec2> {
