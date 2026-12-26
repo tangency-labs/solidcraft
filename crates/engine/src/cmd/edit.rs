@@ -7202,6 +7202,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if !rolled_back && spec.id == "solid.extrude" {
         super::features::append_extrude_advice(s, &params, &mut result);
     }
+    if !rolled_back && spec.id == "solid.thread" {
+        super::features::append_thread_advice(s, &mut result);
+    }
     Ok(result)
 }
 

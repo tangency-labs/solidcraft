@@ -10917,7 +10917,8 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         target_bodies,
         single_face_selection,
     };
-    let v = add_feature(s, p, kind)?;
+    let mut v = add_feature(s, p, kind)?;
+    append_thread_advice(s, &mut v);
     let st = s.model.state();
     let feature = v.get("feature").and_then(Value::as_u64).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no id".into()))?;
     let name = v.get("name").and_then(Value::as_str).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no name".into()))?;
@@ -10932,6 +10933,38 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+/// A thread's `length` past the end of its shaft's face is cut to the face, which the reply says for
+/// a new thread and a redefined one (#9088), as a tapped hole's `thread_depth` does. It is advice for
+/// the call, not a warning the feature keeps, and a hole's thread gets none: a length longer than a
+/// wall the drill goes right through is nothing wrong (#34136).
+pub(super) fn append_thread_advice(s: &Session, reply: &mut Value) {
+    let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    let FeatureKind::Thread { length: Some(length), offset, .. } = &feature.kind else { return };
+    let vals = s.doc.evaluation_values();
+    let read = |e: &Expr| solidcraft_doc::Document::eval_as_features(&vals, e, Kind::Length).ok();
+    let Some(length) = read(length) else { return };
+    let offset = offset.as_ref().and_then(read).unwrap_or(0.0);
+    // The state right after the thread: a later cut can leave a shorter piece of it.
+    let Some(st) = s.model.result(feature.id).map(|result| &result.state) else { return };
+    let cosmetic = st.threads.iter().filter(|t| t.feature == feature.id);
+    let threads: Vec<_> = cosmetic.chain(st.modelled_threads.get(&feature.id).into_iter().flatten()).filter(|t| !t.internal).collect();
+    // A length within a thousandth of a pitch of the face's is the face's, as the thread takes it.
+    let short: Vec<f64> = threads.iter().filter(|t| length > t.end - t.start + t.pitch * 1e-3).map(|t| t.end - t.start).collect();
+    let Some(shortest) = short.iter().copied().reduce(f64::min) else { return };
+    let show = |v: f64| (v * 1e6).round() / 1e6;
+    let (length, face) = (show(length), show(shortest));
+    let past = if offset > 0.0 { " left past its offset" } else { "" };
+    let note = if threads.len() > 1 {
+        let (some, all) = (short.len(), threads.len());
+        format!(
+            "thread length {length} mm is longer than {some} of its {all} faces, the shortest {face} mm{past}; threaded along the whole face there"
+        )
+    } else {
+        format!("thread length {length} mm is longer than the {face} mm face{past}; threaded along the whole face")
+    };
+    append_reply_warning(reply, &note);
 }
 
 fn pipe(s: &mut Session, p: &Value) -> Result<Value> {
