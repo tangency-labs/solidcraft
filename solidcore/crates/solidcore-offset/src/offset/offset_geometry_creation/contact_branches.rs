@@ -20,11 +20,6 @@
 //! A trace that turned beside `Q` without a split passes it by a little more than its own
 //! tolerance.
 //!
-//! The same happens along an edge, at a point where its faces turn from meeting convexly to
-//! meeting concavely ([`OffsetGeometryCreation::contacts_along`], solidcraft#37302): two sides of
-//! a loft from a section with a corner to a smooth one. Their normals agree there, so their
-//! offsets touch.
-//!
 //! So each curve through `Q` is read clear of it: from a station on it one span, a parabola
 //! with the station's point and tangent, runs to `Q`, the longest of a halving run that is
 //! proved within the edge's tolerance of both surfaces over its length, and its image in each
@@ -33,11 +28,10 @@
 //! its span's is given the span, and the pieces are joined again by these tangents.
 
 use super::{
-    b_spline_part, contains, dangling, det, distance, edgeuse_normalized_evaluate,
-    join_through_tangent_points, max2, surface_of, BSplineCurve, ClassObject, Curve, CurveKind,
-    Extent1d, Extent2d, Kernel, NoObject, OffsetBrep, OffsetExecutive, OffsetGeometryCreation,
-    OrientType, Point2, Point3, Result, Side, SolutionObject, SolverOperation, Surface,
-    SurfaceIntersection, SurfaceKind, Vec3, OP_MATE, PI,
+    b_spline_part, contains, det, distance, join_through_tangent_points, max2, BSplineCurve,
+    ClassObject, Curve, CurveKind, Extent1d, Extent2d, Kernel, NoObject, OffsetBrep,
+    OffsetExecutive, OffsetGeometryCreation, Point3, Result, SolutionObject, SolverOperation,
+    Surface, SurfaceIntersection, Vec3, OP_MATE, PI,
 };
 use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
@@ -54,10 +48,6 @@ const SHORTEST: f64 = 4.0;
 /// The fraction of the tolerance below which the bound on the end span's distance from a
 /// surface stops tightening.
 const BOUND_FLOOR: f64 = 1.0e-2;
-
-/// The steps along an edge between which its faces' turn is looked for
-/// ([`OffsetGeometryCreation::contacts_along`]).
-const STATIONS: u32 = 32;
 
 /// The halvings of the station's parameter: past a double's digits.
 const HALVINGS: usize = 60;
@@ -118,155 +108,6 @@ impl OffsetGeometryCreation {
         }
         Ok(contacts)
     }
-}
-
-impl OffsetGeometryCreation {
-    /// The points where the offsets of the faces of `edgeuses` touch between the ends of their
-    /// edge: `p + d n` for each point `p` of it where the faces, meeting at an angle on both
-    /// sides, turn from convex to concave, their normals agreeing in `n`. An angle counts where
-    /// the offsets of the edge, one by each face's normal, lie more than `tol` apart: below that
-    /// the faces are tangent and the sign of their turn is rounding. None in a local operation,
-    /// nor beside a face the shell keeps unmoved ([`Self::contacts_at_ends`]).
-    ///
-    /// # Errors
-    ///
-    /// Those of the topology queries and of [`Self::edge_point_and_offset_normal`].
-    pub(super) fn contacts_along<O: ClassObject + SolutionObject>(
-        &self,
-        k: &Kernel,
-        brep: &mut impl OffsetBrep<O>,
-        executive: &impl OffsetExecutive<O>,
-        [a, b]: [O; 2],
-        tol: f64,
-    ) -> Result<Vec<Point3>> {
-        let mut contacts = Vec::new();
-        if executive.is_local_operation() {
-            return Ok(contacts);
-        }
-        let unmoved = executive.shell_faces();
-        let mut flat = true;
-        for eu in [a, b] {
-            let Some(face) = brep.edgeuse_face(eu)? else {
-                return Ok(contacts);
-            };
-            if contains(&unmoved, &face) {
-                return Ok(contacts);
-            }
-            let Some(surface) = brep.face_surface(face)? else {
-                return Ok(contacts);
-            };
-            flat &= matches!(surface_of(brep, surface)?.kind(), SurfaceKind::Plane(_));
-        }
-        if flat {
-            return Ok(contacts);
-        }
-        // whether the second use runs the other way
-        let start = edgeuse_normalized_evaluate(k, brep, a, 0.0, false, false, true)?;
-        let same = edgeuse_normalized_evaluate(k, brep, b, 0.0, false, false, true)?;
-        let other = edgeuse_normalized_evaluate(k, brep, b, 1.0, false, false, true)?;
-        let back = distance(start, other) < distance(start, same);
-        let mut read = |at: f64| -> Result<[(Point3, Vec3); 2]> {
-            let there = if back { 1.0 - at } else { at };
-            Ok([
-                Self::edge_point_and_offset_normal(k, brep, a, at)?,
-                Self::edge_point_and_offset_normal(k, brep, b, there)?,
-            ])
-        };
-        let turn = |[(_, n1), (_, n2)]: &[(Point3, Vec3); 2]| n1.cross(*n2);
-
-        // the stretches along which the faces turn one way, by the most they do
-        let mut stretches: Vec<Stretch> = Vec::new();
-        for i in 0..=STATIONS {
-            k.check_cancelled(OP_MATE)?;
-            let at = f64::from(i) / f64::from(STATIONS);
-            let now = turn(&read(at)?);
-            if !now.length().is_finite() {
-                return Ok(contacts);
-            }
-            // (within the tolerance the sign says nothing: the last angle holds on)
-            if now.length() * self.offset_distance.abs() <= tol {
-                continue;
-            }
-            match stretches.last_mut() {
-                Some(s) if s.turn.dot(now) > 0.0 => {
-                    s.to = at;
-                    s.turn = now;
-                }
-                _ => stretches.push(Stretch {
-                    from: at,
-                    to: at,
-                    turn: now,
-                }),
-            }
-        }
-        for pair in stretches.windows(2) {
-            let [before, after] = pair else {
-                continue;
-            };
-            let (mut lo, mut hi) = (before.to, after.from);
-            for _ in 0..HALVINGS {
-                let mid = 0.5 * (lo + hi);
-                if turn(&read(mid)?).dot(before.turn) > 0.0 {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            let [(p1, n1), (p2, n2)] = read(0.5 * (lo + hi))?;
-            let on_a = p1 + n1 * self.offset_distance;
-            let on_b = p2 + n2 * self.offset_distance;
-            if distance(on_a, on_b) <= tol {
-                contacts.push(on_a + (on_b - on_a) * 0.5);
-            }
-        }
-        Ok(contacts)
-    }
-
-    /// The point of the edge of `edgeuse` at the normalised parameter `at`, and the unit normal
-    /// of that use's face there, turned the way the face is offset.
-    ///
-    /// # Errors
-    ///
-    /// Those of the topology queries and of the evaluations.
-    fn edge_point_and_offset_normal<O: ClassObject + SolutionObject>(
-        k: &Kernel,
-        brep: &mut impl OffsetBrep<O>,
-        edgeuse: O,
-        at: f64,
-    ) -> Result<(Point3, Vec3)> {
-        let faceuse = brep
-            .edgeuse_faceuse(edgeuse)?
-            .ok_or(dangling("edge use without face use"))?;
-        let sign = if brep.faceuse_orientation(faceuse)? == OrientType::Opposite {
-            -1.0
-        } else {
-            1.0
-        };
-        let point = edgeuse_normalized_evaluate(k, brep, edgeuse, at, false, false, true)?;
-        let uv = edgeuse_normalized_evaluate(k, brep, edgeuse, at, true, false, true)?;
-        let face = brep
-            .edgeuse_face(edgeuse)?
-            .ok_or(dangling("edge use without face"))?;
-        let surface = brep
-            .face_surface(face)?
-            .ok_or(dangling("face without surface"))?;
-        let normal = surface_of(brep, surface)?.evaluate_normal(
-            k,
-            Point2::new(uv.x, uv.y),
-            Side::Right,
-            Side::Right,
-        )?;
-        Ok((point, normal * sign))
-    }
-}
-
-/// A stretch of an edge along which its two faces turn one way.
-struct Stretch {
-    /// The first and the last station on it.
-    from: f64,
-    to: f64,
-    /// The cross product of the faces' normals at the last one.
-    turn: Vec3,
 }
 
 /// The value of a step of this module, `None` where it failed: the mate then goes on with the
@@ -611,6 +452,7 @@ fn half_to(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use crate::math::Point2;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::CPoint;
     use crate::surface::surface::p2::TsectCurveType;
