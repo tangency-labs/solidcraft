@@ -4211,7 +4211,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     let mut p = json!({"joint": id, "index": i});
                     for (key, text) in ["effort", "velocity", "damping", "friction"].into_iter().zip(row) {
                         if !text.trim().is_empty() {
-                            let x = text.trim().parse::<f64>().ok().filter(|x| x.is_finite());
+                            let x = crate::ui_kit::parse_number(text);
                             let x = x.ok_or_else(|| format!("{}: {text}", solidcraft_ui_text::tr_label("Not a number")))?;
                             p[key] = json!(x);
                         }
