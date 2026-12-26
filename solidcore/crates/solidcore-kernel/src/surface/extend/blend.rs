@@ -194,6 +194,8 @@ pub(super) fn blend_extended(
         def: pb.def.clone(),
     };
     out.def.bound = bound;
+    // (the grown bound is not the one that was proved with room)
+    out.def.proved_with_room = false;
     out.renew();
     Ok(Some(Extended {
         surface: Surface::from(out),
@@ -440,6 +442,8 @@ fn along(
         def: next.def,
     };
     out.def.bound = pb.bound().max(piece + floor + extension) * (1.0 + gamma(2));
+    // (nor are the new spans known to be proved with room)
+    out.def.proved_with_room = false;
     out.renew();
     Ok(Some(Extended {
         surface: Surface::from(out),

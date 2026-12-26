@@ -120,7 +120,7 @@ pub(super) fn edges_across(b: &Brep, f: FaceId) -> Result<Vec<(EdgeId, Vec<FaceI
 }
 
 /// The edges of `f` whose only face across is `g`.
-fn edges_with(all: &[(EdgeId, Vec<FaceId>)], g: FaceId) -> Vec<EdgeId> {
+pub(super) fn edges_with(all: &[(EdgeId, Vec<FaceId>)], g: FaceId) -> Vec<EdgeId> {
     all.iter()
         .filter(|(_, across)| across.as_slice() == [g])
         .map(|(e, _)| *e)
@@ -157,7 +157,13 @@ pub(super) fn outward_normal(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(
 
 /// The box of the band of a cylinder of radius `r` about the axis through `origin` along
 /// the unit `axis`, between the heights `h0` and `h1` on it, grown by `grow`.
-fn band_box(origin: Point3, axis: Vec3, r: f64, [h0, h1]: [f64; 2], grow: f64) -> Extent3d {
+pub(super) fn band_box(
+    origin: Point3,
+    axis: Vec3,
+    r: f64,
+    [h0, h1]: [f64; 2],
+    grow: f64,
+) -> Extent3d {
     let ends = [origin + axis * h0, origin + axis * h1];
     let reach = |a: f64| r * (1.0 - a * a).max(0.0).sqrt() + grow;
     let (rx, ry, rz) = (reach(axis.x), reach(axis.y), reach(axis.z));
@@ -184,7 +190,7 @@ fn unsupported(reason: &'static str) -> SolidError {
 /// The orientation that runs `c` the way `old`'s curve runs in its loop: their tangents
 /// compared where `old`'s middle drops onto `c` (a whole circle put in place of an arc of
 /// it, whose own middle may lie anywhere on it).
-fn orient_along(k: &Kernel, c: &Curve, old: &Slot) -> Result<OrientType> {
+pub(super) fn orient_along(k: &Kernel, c: &Curve, old: &Slot) -> Result<OrientType> {
     let ivl = old.curve.natural_interval();
     let derivs = old.curve.evaluate(k, ivl.evaluate(0.5), 1, true, true)?;
     let (Some(at), Some(along)) = (derivs.first().copied(), derivs.get(1).copied()) else {
@@ -266,7 +272,7 @@ fn grown_on_plane(
 }
 
 /// The two ends of UV curve `c` as `o` orients it.
-fn ends_2d(k: &Kernel, c: &Curve, o: OrientType) -> Result<(Point2, Point2)> {
+pub(super) fn ends_2d(k: &Kernel, c: &Curve, o: OrientType) -> Result<(Point2, Point2)> {
     let (a, b) = ends(k, c, o)?;
     Ok((Point2::new(a.x, a.y), Point2::new(b.x, b.y)))
 }
@@ -278,7 +284,7 @@ fn ends_2d(k: &Kernel, c: &Curve, o: OrientType) -> Result<(Point2, Point2)> {
 ///
 /// [`SolidError::Unsupported`] where it does not drop as one branch from one end of the
 /// period to the other; those of the drop.
-fn whole_period(
+pub(super) fn whole_period(
     k: &mut Kernel,
     surface: &Surface,
     domain: &Extent2d,
@@ -303,6 +309,47 @@ fn whole_period(
         ));
     }
     Ok(uv)
+}
+
+/// The arc of the circle of radius `r` in `frame` from `start` round to `end`, about the frame's
+/// axis: the whole circle where the two are one point.
+///
+/// # Errors
+///
+/// Those of the circle.
+pub(super) fn arc_through(
+    frame: &Axis2Placement,
+    r: f64,
+    start: Point3,
+    end: Point3,
+    tol: f64,
+) -> Result<Curve> {
+    let o = frame.origin();
+    let (x, y) = (frame.x_axis(), frame.y_axis());
+    let angle = |p: Point3| -> f64 {
+        let d = p - o;
+        crate::math::det::atan2(d.dot(y), d.dot(x)).to_degrees()
+    };
+    let (mut s, mut e) = (angle(start), angle(end));
+    if start.distance(end) <= tol {
+        e = s + 360.0;
+    }
+    while e <= s {
+        e += 360.0;
+    }
+    // a segment's angles go no further than 360: a whole circle from just past the frame's x does
+    if e > 360.0 {
+        s -= 360.0;
+        e -= 360.0;
+    }
+    Ok(Curve::from(BSplineCurve::create_circle_segment(
+        3,
+        frame,
+        r,
+        s,
+        e,
+        NurbCircleParam::Quadratic,
+    )?))
 }
 
 /// `slots` (an offset loop without the recess's edges) with `pieces`' two slots, together
@@ -357,27 +404,7 @@ fn join_pieces(
             if a.curve.is_line(k, 10, tol)?.is_some() {
                 Curve::from(BSplineCurve::create_line_segment(3, start, end)?)
             } else if let Some((frame, r, _, _)) = a.curve.is_arc(k, 10, tol)? {
-                let o = frame.origin();
-                let (x, y) = (frame.x_axis(), frame.y_axis());
-                let angle = |p: Point3| -> f64 {
-                    let d = p - o;
-                    crate::math::det::atan2(d.dot(y), d.dot(x)).to_degrees()
-                };
-                let (s, mut e) = (angle(start), angle(end));
-                if start.distance(end) <= tol {
-                    e = s + 360.0;
-                }
-                while e <= s {
-                    e += 360.0;
-                }
-                Curve::from(BSplineCurve::create_circle_segment(
-                    3,
-                    &frame,
-                    r,
-                    s,
-                    e,
-                    NurbCircleParam::Quadratic,
-                )?)
+                arc_through(&frame, r, start, end, tol)?
             } else {
                 return Err(unsupported(
                     "a covered recess's pieces along the top are neither straight nor round",
