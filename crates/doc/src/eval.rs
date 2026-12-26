@@ -21005,8 +21005,8 @@ fn blend_raw(
             let d2 = val(vals, distance2, Kind::Length)?;
             (kernel::fillet_two_distances(&mb.body, edges, [r, d2], *flip)?, input)
         }
-        // A curvature-continuous fillet's corners are G2 patches, whatever `corner` says: SMLib's
-        // own corner patch is only tangent to its rounds.
+        // A curvature-continuous fillet's corners are G2, whatever `corner` says: the kernel's
+        // G2 corners refuse a corner rather than leave one only tangent to its rounds.
         FeatureKind::Fillet { style: crate::FilletStyle::Curvature, setbacks, .. } => {
             let mut corners = Vec::with_capacity(setbacks.len());
             for c in setbacks {

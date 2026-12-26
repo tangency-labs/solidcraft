@@ -67,7 +67,14 @@ pub(crate) fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: Fill
 /// A constant-radius round whose corners at `setbacks` (a point at each corner's vertex, and the
 /// distance its patch starts along each edge there) are set back ([`crate::fillet_setback`]).
 pub(crate) fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
-    imp::blend_setback(body, edges, &vec![radius; edges.len()], setbacks)
+    imp::blend_setback(body, Kind::Round(FilletTurn::Mitre), edges, &vec![radius; edges.len()], setbacks)
+}
+
+/// Curvature-continuous rounds ([`fillet_g2`]) whose corners at `setbacks` are set back and
+/// filled by solidcore's setback corner: for these sections its fill meets the rounds, the faces
+/// and its own parts to the second order ([`crate::fillet_g2_with_g2_corners`]).
+pub(crate) fn fillet_g2_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    imp::blend_setback(body, Kind::Curvature, edges, &vec![radius; edges.len()], setbacks)
 }
 
 /// Where the rounds' contact lines meet at the corner nearest `corner` with rounds of `radius`
@@ -631,7 +638,7 @@ mod imp {
 
     /// Rounds with corner setbacks: each corner point picks the body's nearest vertex (within
     /// the pick tolerance), handed to SMLib at that vertex's own position.
-    pub(super) fn blend_setback(body: &Body, edges: &[Vec3], sizes: &[f64], setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    pub(super) fn blend_setback(body: &Body, kind: Kind, edges: &[Vec3], sizes: &[f64], setbacks: &[(Vec3, f64)]) -> Result<Body> {
         let what = "fillet with corner setbacks";
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
@@ -648,8 +655,8 @@ mod imp {
         let at: Vec<Vec3> = setbacks.iter().map(|(p, _)| *p).collect();
         run_with(body, what, &picked.edges, BlendInput::Corners(&at), |b, edge_ids| {
             match edge_ids {
-                Some(edge_ids) => b.blend_setback_edges(Blend::Round, edge_ids, sizes, &corners, &distances, tol),
-                None => b.blend_setback(Blend::Round, &picked.points, sizes, &corners, &distances, tol),
+                Some(edge_ids) => b.blend_setback_edges(blend_kind(kind), edge_ids, sizes, &corners, &distances, tol),
+                None => b.blend_setback(blend_kind(kind), &picked.points, sizes, &corners, &distances, tol),
             }
             .map(|r| (r, ()))
         })
