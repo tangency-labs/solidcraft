@@ -5005,23 +5005,36 @@ fn a_centerline_side_closes_a_profile_for_extrude_and_revolve() {
     }
 }
 
-// Two open outlines: a stepped half section that the Revolve's axis closes, and a rectangle beside
-// it that another construction line closes. The Revolve turns the half section alone:
-// V = π (27.43² × 3.68 + 11.46² × 6.85).
+// A stepped half section that the Revolve's axis closes, with another construction line joining
+// loose ends as well: across a second open outline, or an arc beside the axis. The Revolve turns
+// the half section alone, as before such lines could close a profile:
+// V = π (20² × 5 + 10² × 10) = 9424.778, and π (27.43² × 3.68 + 11.46² × 6.85) = 11524.843.
 #[test]
 fn revolve_leaves_an_outline_that_another_construction_line_closes() {
-    let mut s = new_sketch();
-    let sketch_id = s.active_sketch.unwrap();
-    run(&mut s, "sketch.line", json!({"points": [[0, 0], [27.43, 0], [27.43, 3.68], [11.46, 3.68], [11.46, 10.53], [0, 10.53]]}));
-    let axis = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 10.53], [0, 0]]}))["curves"])[0].clone();
-    run(&mut s, "sketch.line", json!({"points": [[40, 0], [48, 0], [48, 6], [40, 6]]}));
-    let helper = ids(&run(&mut s, "sketch.line", json!({"points": [[40, 6], [40, 0]]}))["curves"])[0].clone();
-    run(&mut s, "sketch.construction", json!({"curves": [axis, helper], "value": true}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.revolve", json!({"sketch": sketch_id, "axis": axis}));
-    let expected = std::f64::consts::PI * (27.43f64 * 27.43 * 3.68 + 11.46 * 11.46 * 6.85);
-    let measured = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
-    assert!((measured - expected).abs() < expected * 1e-6, "{measured} != {expected}");
+    let shaft = json!([[0, 0], [20, 0], [20, 5], [10, 5], [10, 15], [0, 15]]);
+    let narrow = json!([[0, 0], [27.43, 0], [27.43, 3.68], [11.46, 3.68], [11.46, 10.53], [0, 10.53]]);
+    let second = |x: f64, to: f64, h: f64| Some(json!([[x, 0], [to, 0], [to, h], [x, h]]));
+    for (section, top, other, expected) in
+        [(&shaft, 15.0, second(30.0, 40.0, 8.0), 9424.778), (&shaft, 15.0, None, 9424.778), (&narrow, 10.53, second(40.0, 48.0, 6.0), 11524.843)]
+    {
+        let mut s = new_sketch();
+        let sketch_id = s.active_sketch.unwrap();
+        run(&mut s, "sketch.line", json!({"points": section}));
+        let axis = ids(&run(&mut s, "sketch.line", json!({"points": [[0, top], [0, 0]]}))["curves"])[0].clone();
+        let helper = match &other {
+            Some(outline) => {
+                run(&mut s, "sketch.line", json!({"points": outline}));
+                run(&mut s, "sketch.line", json!({"points": [outline[3], outline[0]]}))
+            }
+            None => run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [-4, 7], "end": [0, top]})),
+        };
+        let helper = ids(&helper["curves"])[0].clone();
+        run(&mut s, "sketch.construction", json!({"curves": [axis, helper], "value": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": sketch_id, "axis": axis}));
+        let measured = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((measured - expected).abs() < 2e-3, "{other:?}: {measured} != {expected}");
+    }
 }
 
 #[test]
