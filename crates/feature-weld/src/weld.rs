@@ -443,6 +443,13 @@ pub struct WeldSettings {
     /// it read as before.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tolerances: BTreeMap<String, f64>,
+    /// The expressions fields were given that name a parameter (#24180 W35), by field: `size.<key>`,
+    /// `spans.length_mm`, `spans.pitch_mm`, `density`, `overlap`, `root_gap`, `root_face`,
+    /// `root_radius` or `pass_height`, and `other_side.size.<key>` for the other side's own weld. The field holds what its expression came to when last
+    /// evaluated, and follows the parameters it names
+    /// ([`WeldSettings::followed`]). Left out of the file when empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub expressions: BTreeMap<String, String>,
     /// ISO 6947 position, one of [`POSITIONS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<String>,
@@ -531,6 +538,49 @@ pub struct WeldSettings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub flip_up: bool,
 }
+/// The fields of [`WeldSettings`] other than sizes that keep an expression (#24180 W35); a size
+/// keeps one as `size.<key>`.
+pub const EXPRESSED: [&str; 10] = [
+    "size.<key>",
+    "other_side.size.<key>",
+    "spans.length_mm",
+    "spans.pitch_mm",
+    "density",
+    "overlap",
+    "root_gap",
+    "root_face",
+    "root_radius",
+    "pass_height",
+];
+/// The longest expression a weld keeps, in bytes.
+pub const MAX_EXPRESSION_LEN: usize = 1000;
+
+/// What an expressed field's expression must evaluate to (#24180 W35); the design's expression
+/// evaluator maps it onto its own kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpressedKind {
+    /// A length in millimetres.
+    Length,
+    /// A plain number: a count or a density.
+    Number,
+}
+
+/// What an expressed field's expression evaluates to: a count or a density are plain numbers,
+/// everything else a length. `None` for a field that keeps no expression.
+fn expressed_kind(field: &str) -> Option<ExpressedKind> {
+    use ExpressedKind::{Length, Number};
+    // the other side's own weld keeps its sizes' alone
+    let field = field.strip_prefix("other_side.").filter(|f| f.starts_with("size.")).unwrap_or(field);
+    match field.split_once('.') {
+        Some(("size", "n")) => Some(Number),
+        Some(("size", key)) => SIZE_KEYS.contains(&key).then_some(Length),
+        Some(("spans", "length_mm" | "pitch_mm")) => Some(Length),
+        None if field == "density" => Some(Number),
+        None if matches!(field, "overlap" | "root_gap" | "root_face" | "root_radius" | "pass_height") => Some(Length),
+        _ => None,
+    }
+}
+
 impl Default for WeldSettings {
     fn default() -> Self {
         Self {
@@ -577,6 +627,7 @@ impl Default for WeldSettings {
             density: None,
             overlap: None,
             tolerances: BTreeMap::new(),
+            expressions: BTreeMap::new(),
             position: None,
             quality: None,
             wps: None,
@@ -1137,7 +1188,47 @@ impl WeldSettings {
         {
             return Err("tolerances need known deviation keys and finite values between 0 and 100000".into());
         }
+        if self.expressions.iter().any(|(field, text)| expressed_kind(field).is_none() || text.trim().is_empty() || text.len() > MAX_EXPRESSION_LEN) {
+            return Err(format!("expressions need known fields ({}) and text of 1 to {MAX_EXPRESSION_LEN} bytes", EXPRESSED.join(", ")));
+        }
         Ok(())
+    }
+
+    /// These settings with each expressed field ([`WeldSettings::expressions`]) set to what `eval`
+    /// makes of its expression now (#24180 W35); `None` when nothing changes.
+    ///
+    /// # Errors
+    /// Why the weld cannot take its parameters' values, and so keeps the numbers it has: an
+    /// expression that does not evaluate or names a field the weld does not have, or values that
+    /// are not valid settings.
+    pub fn followed(&self, eval: impl Fn(&str, ExpressedKind) -> Result<f64, String>) -> Result<Option<WeldSettings>, String> {
+        if self.expressions.is_empty() {
+            return Ok(None);
+        }
+        let mut next = self.clone();
+        for (field, text) in &self.expressions {
+            let missing = || format!("the weld has no {field} for its expression {text}");
+            let value = eval(text, expressed_kind(field).ok_or_else(missing)?).map_err(|why| format!("its {field}, {text}, has no value: {why}"))?;
+            let slot = match field.split_once('.') {
+                Some(("size", key)) => next.size.get_mut(key),
+                Some(("other_side", key)) => key.strip_prefix("size.").and_then(|key| next.other_side.as_mut()?.size.get_mut(key)),
+                Some(("spans", "length_mm")) => next.spans.as_mut().map(|s| &mut s.length_mm),
+                Some(("spans", "pitch_mm")) => next.spans.as_mut().map(|s| &mut s.pitch_mm),
+                None if field == "density" => next.density.as_mut(),
+                None if field == "overlap" => next.overlap.as_mut(),
+                None if field == "root_gap" => next.root_gap.as_mut(),
+                None if field == "root_face" => next.root_face.as_mut(),
+                None if field == "root_radius" => next.root_radius.as_mut(),
+                None if field == "pass_height" => next.pass_height.as_mut(),
+                _ => None,
+            };
+            *slot.ok_or_else(missing)? = value;
+        }
+        if next == *self {
+            return Ok(None);
+        }
+        next.validate()?;
+        Ok(Some(next))
     }
 
     /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
