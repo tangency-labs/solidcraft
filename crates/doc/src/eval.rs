@@ -7062,6 +7062,9 @@ fn chain_fingerprint(
     // where an end opens into a countersink (#33713), so one saved before rebuilds once. A thread
     // without chamfered ends or without `cone_tip` keeps the key it had.
     let fp = if !rolled_back && !f.suppressed && thread_has_cone_tips(f) { fp ^ thread_cone_tip_salt() } else { fp };
+    // A cable solved from its lengths is solved in its first anchor's part, not the world: it
+    // rebuilds once, as it can bow to its other side.
+    let fp = if !rolled_back && !f.suppressed && cable_body::solved_in_part_frame(doc, f) { fp ^ cable_part_frame_salt() } else { fp };
     // A Pattern or Mirror that replays a Hole starts a copy that lands in the hole's own bore on
     // the floor (#6307), which no result number covers: a saved one rebuilds once.
     let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
@@ -36175,7 +36178,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::{installation_now, solved_shape, swept_cable_body};
+pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
 #[path = "eval_ancestry.rs"]

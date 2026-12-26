@@ -7119,6 +7119,54 @@ fn a_joint_drive_rebuilds_only_the_cables_it_moves() {
     assert!((still_at(&s) - lying).len() < 1e-9);
 }
 
+/// A slack cable whose anchors are all on the lid, with no direction to keep: the side it
+/// bows to is the solve's to pick, and it picks it in the lid's frame, so the cable turns with
+/// the lid as one piece at every angle (and is moved, not laid again, where it sat before).
+#[test]
+fn a_cable_on_one_part_turns_with_it_as_one_piece() {
+    let mut s = lid();
+    let riding = json!([
+        {"occurrence": "Lid", "point": [-30, 10, 14]},
+        {"occurrence": "Lid", "point": [0, 10, 14]},
+        {"occurrence": "Lid", "point": [20, 30, 14]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"name": "Riding", "anchors": riding, "cut_length": 75, "od": 3}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Riding cable"}));
+    let at = |s: &Session, name: &str| crate::kernel::measure(&s.model.state().body(name).unwrap().body).unwrap();
+    let cable0 = at(&s, "Riding cable");
+    for angle in [90.0_f64, 37.0, 120.0, 0.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": angle}));
+        let cable = at(&s, "Riding cable");
+        // The hinge turns the lid about X through the origin, by its angle.
+        let (sin, cos) = angle.to_radians().det_sin_cos();
+        let c = cable0.centroid;
+        let turned = Vec3::new(c.x, c.y * cos - c.z * sin, c.y * sin + c.z * cos);
+        assert!((cable.centroid - turned).len() < 1e-6, "at {angle}°: {:?}, turned {turned:?}", cable.centroid);
+        assert!((cable.volume - cable0.volume).abs() < 1e-6 * cable0.volume, "at {angle}°");
+    }
+}
+
+/// A cable of set lengths saved before it was solved in its first anchor's part's frame can bow
+/// to its other side now, so its Cable feature's fingerprint is salted: a design saved with the
+/// old one lays the cable again on open, and one saved with the new one keeps it.
+#[test]
+fn a_cable_of_set_lengths_saved_before_the_part_frame_solve_is_laid_again_on_open() {
+    let mut s = lid();
+    let riding = json!([
+        {"occurrence": "Lid", "point": [-30, 10, 14]},
+        {"occurrence": "Lid", "point": [0, 10, 14]},
+        {"occurrence": "Lid", "point": [20, 30, 14]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"name": "Riding", "anchors": riding, "cut_length": 75, "od": 3}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Riding cable"}));
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok(), "a cable saved with the salt is kept");
+    let record = saved.records["features"].as_array_mut().unwrap().last_mut().unwrap();
+    let now = u64::from_str_radix(record["fingerprint"].as_str().unwrap(), 16).unwrap();
+    record["fingerprint"] = json!(format!("{:016x}", now ^ solidcraft_doc::cable_part_frame_salt()));
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_err(), "a cable saved under the old fingerprint is laid again");
+}
+
 #[test]
 fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let mut s = lid();
@@ -7421,6 +7469,12 @@ fn a_cable_body_rounds_a_sharp_routes_corners_at_its_corner_radius() {
     let (volume, _) = cable_measure(&s);
     let want = tube(15.0 * std::f64::consts::PI);
     assert!((volume - want).abs() < 1e-3 * want, "volume {volume} against {want}");
+    // Another route along the same anchors takes the same body, moved, and its warning names it,
+    // not the route whose body it took.
+    let twin = run(&mut s, "route.create", json!({"name": "Twin", "anchors": anchors, "od": 3}));
+    let body = run(&mut s, "route.body", json!({"route": twin["route"], "body_name": "Twin cable", "corner_radius": 40}));
+    let warning = body["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("`Twin`") && !warning.contains("Sharp") && warning.contains("anchor 2 at 30.00 mm"), "{body}");
     // Not a radius, and not for a route whose body is its cable's solved shape.
     let e = s.execute("route.body", &json!({"route": made["route"], "corner_radius": 0})).unwrap_err().to_string();
     assert!(e.contains("corner_radius"), "{e}");

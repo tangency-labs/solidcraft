@@ -13,6 +13,7 @@
 use cad_geom::arc_fit::biarc;
 use cad_geom::det::DetMath;
 pub use cad_geom::path::PathSpan;
+pub use cad_geom::rigid::Rigid3;
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
@@ -56,6 +57,42 @@ pub struct ShapeOptions {
     /// leg can otherwise wander, because the spin costs nothing. Off for the plain solves a
     /// saved cable body rebuilds with, so a rebuild lands where it did.
     pub chord_spin_damping: bool,
+    /// The frame to solve in, usually the first anchor's part: where the solve has to pick a
+    /// side the anchors leave open (the first bow of a slack span, a sideways turn), it picks
+    /// it in this frame, so a cable moved with its parts keeps its shape. `None`: the world's.
+    pub frame: Option<Rigid3>,
+}
+
+/// `anchors` moved by `m`.
+fn moved_anchors(anchors: &[ShapeAnchor], m: &Rigid3) -> Vec<ShapeAnchor> {
+    anchors.iter().map(|a| ShapeAnchor { point: m.point(a.point), hold: a.hold, direction: a.direction.map(|d| m.vector(d)) }).collect()
+}
+
+/// `shape` moved by `m`.
+fn moved_shape(shape: &Shape, m: &Rigid3) -> Shape {
+    let spans = shape
+        .spans
+        .iter()
+        .map(|s| SpanShape {
+            length_mm: s.length_mm,
+            points: s.points.iter().map(|p| m.point(*p)).collect(),
+            tangents: s.tangents.iter().map(|t| m.vector(*t)).collect(),
+        })
+        .collect();
+    Shape { spans, energy: shape.energy, iterations: shape.iterations, taut: shape.taut }
+}
+
+/// `wall` moved by `m`.
+fn moved_wall(wall: &Wall, m: &Rigid3) -> Wall {
+    match *wall {
+        Wall::Plane { point, normal } => Wall::Plane { point: m.point(point), normal: m.vector(normal) },
+        Wall::Cylinder { origin, axis, radius } => Wall::Cylinder { origin: m.point(origin), axis: m.vector(axis), radius },
+    }
+}
+
+/// `guide` moved by `m`.
+fn moved_guide(guide: &GuideProfile, m: &Rigid3) -> GuideProfile {
+    GuideProfile { join: m.point(guide.join), along: m.vector(guide.along), centre: m.point(guide.centre), radius: guide.radius }
 }
 
 /// The most segments [`ShapeOptions::segments`] may ask for.
@@ -63,7 +100,7 @@ pub const MAX_SEGMENTS: usize = 1024;
 
 impl Default for ShapeOptions {
     fn default() -> Self {
-        Self { segments: 160, max_iterations: 200, chord_spin_damping: false }
+        Self { segments: 160, max_iterations: 200, chord_spin_damping: false, frame: None }
     }
 }
 
@@ -531,6 +568,13 @@ pub fn shape_along_guide(
     if !profile.is_valid() {
         return Err(WallError::Unsupported("the guide needs a unit tangent and a perpendicular corner radius"));
     }
+    if let Some(frame) = options.frame {
+        let back = frame.inverse();
+        let seed = seed.map(|s| moved_shape(s, &back));
+        let local = ShapeOptions { frame: None, ..options };
+        let solved = shape_along_guide(&moved_anchors(anchors, &back), lengths, seed.as_ref(), moved_guide(&profile, &back), local)?;
+        return Ok(WallShape { shape: moved_shape(&solved.shape, &frame), contact: solved.contact });
+    }
     supported(anchors, lengths, seed, Support::Guide(profile), options)
 }
 
@@ -545,6 +589,12 @@ pub fn shape_along_guide(
 /// where a held length is shorter than its anchors' distance; [`ShapeError::Unsettled`] when
 /// Newton's method does not settle.
 pub fn shape(anchors: &[ShapeAnchor], lengths: &[f64], seed: Option<&Shape>, options: ShapeOptions) -> Result<Shape, ShapeError> {
+    if let Some(frame) = options.frame {
+        let back = frame.inverse();
+        let seed = seed.map(|s| moved_shape(s, &back));
+        let solved = shape(&moved_anchors(anchors, &back), lengths, seed.as_ref(), ShapeOptions { frame: None, ..options })?;
+        return Ok(moved_shape(&solved, &frame));
+    }
     let spans = anchors.len().saturating_sub(1);
     if anchors.len() < 2 || lengths.len() != spans {
         return Err(ShapeError::Invalid("a route needs two anchors and one length a span"));
@@ -3454,6 +3504,56 @@ mod tests {
         }
     }
 
+    /// A slack cable with no directions to keep has to pick which way to bow; solved in its
+    /// part's frame it picks the same way however the part is turned, so moving the parts
+    /// moves the cable as one piece. Leaning on a wall moves with them too.
+    #[test]
+    fn a_cable_solved_in_its_parts_frame_moves_with_the_part() {
+        let anchors = vec![tied(v(0.0, 0.0, 0.0)), tied(v(20.0, 0.0, 0.0)), tied(v(30.0, 10.0, 0.0))];
+        let lengths = [26.0, 18.0];
+        let home = Rigid3::IDENTITY;
+        let [x, y, _] = cad_geom::frame::frame([0.3, -0.8, 0.5], [0.9, 0.4, 0.1]).unwrap();
+        let turn = Rigid3::frame(v(40.0, -7.0, 3.0), Vec3::from(x), Vec3::from(y)).unwrap();
+        let moved = moved_anchors(&anchors, &turn);
+        let at = |frame| ShapeOptions { frame: Some(frame), ..ShapeOptions::default() };
+        let near = |a: &Shape, b: &Shape| {
+            a.points().iter().zip(b.points()).all(|(p, q)| (turn.point(*p) - q).len() < 1e-6) && a.points().len() == b.points().len()
+        };
+        let still = shape(&anchors, &lengths, None, at(home)).unwrap();
+        let carried = shape(&moved, &lengths, None, at(turn)).unwrap();
+        assert!(near(&still, &carried), "the turned part's cable is the cable turned");
+        // A seed is read in the frame too: the next pose follows the turned cable.
+        let followed = shape(&moved, &lengths, Some(&carried), at(turn)).unwrap();
+        assert!(near(&still, &followed));
+        let wall = Wall::Plane { point: v(0.0, -2.0, 0.0), normal: v(0.0, 1.0, 0.0) };
+        let turned = moved_wall(&wall, &turn);
+        let leaned = shape_with_wall(&anchors, &lengths, None, &wall, at(home)).unwrap();
+        let leaned_moved = shape_with_wall(&moved, &lengths, None, &turned, at(turn)).unwrap();
+        assert!(near(&leaned.shape, &leaned_moved.shape));
+        let a = leaned.contact.and_then(|c| c.midpoint(&leaned.shape, &wall)).map(|p| turn.point(p));
+        let b = leaned_moved.contact.and_then(|c| c.midpoint(&leaned_moved.shape, &turned));
+        assert_eq!(a.is_some(), b.is_some());
+        assert!(a.zip(b).is_none_or(|(a, b)| (a - b).len() < 1e-6));
+    }
+
+    /// A cable lying along a guide moves with the part as one leaning on a wall does.
+    #[test]
+    fn a_cable_along_a_guide_moves_with_the_part() {
+        let guide = GuideProfile::over_edge(Vec3::ZERO, Vec3::X, Vec3::Y, 8.0, 2.0).unwrap();
+        let eyes = [v(-40.0, 6.0, 0.0), v(6.0, -40.0, 0.0)].map(tied);
+        // The shortest way over this guide is two tangents of 33.47 mm and 13.27 mm of arc, 80.2 mm.
+        let length = [90.0];
+        let [x, y, _] = cad_geom::frame::frame([0.3, -0.8, 0.5], [0.9, 0.4, 0.1]).unwrap();
+        let turn = Rigid3::frame(v(40.0, -7.0, 3.0), Vec3::from(x), Vec3::from(y)).unwrap();
+        let at = |frame| ShapeOptions { frame: Some(frame), ..ShapeOptions::default() };
+        let still = shape_along_guide(&eyes, &length, None, guide, at(Rigid3::IDENTITY)).unwrap();
+        let carried = shape_along_guide(&moved_anchors(&eyes, &turn), &length, None, moved_guide(&guide, &turn), at(turn)).unwrap();
+        let (still_at, carried_at) = (still.shape.points(), carried.shape.points());
+        assert_eq!(still_at.len(), carried_at.len());
+        assert!(still_at.iter().zip(&carried_at).all(|(p, q)| (turn.point(*p) - *q).len() < 1e-6));
+        assert_eq!(still.contact.is_some(), carried.contact.is_some());
+    }
+
     #[test]
     fn a_hairpin_whose_legs_lie_closer_than_the_diameter_touches_itself() {
         // Out along +x and back along −x, 4 mm apart: a U whose legs are near each other.
@@ -3731,6 +3831,13 @@ pub fn shape_with_wall(
     wall: &Wall,
     options: ShapeOptions,
 ) -> Result<WallShape, WallError> {
+    if let Some(frame) = options.frame {
+        let back = frame.inverse();
+        let seed = seed.map(|s| moved_shape(s, &back));
+        let local = ShapeOptions { frame: None, ..options };
+        let solved = shape_with_wall(&moved_anchors(anchors, &back), lengths, seed.as_ref(), &moved_wall(wall, &back), local)?;
+        return Ok(WallShape { shape: moved_shape(&solved.shape, &frame), contact: solved.contact });
+    }
     supported(anchors, lengths, seed, Support::Wall(canonical_wall(wall)?), options)
 }
 
