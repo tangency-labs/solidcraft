@@ -9514,7 +9514,8 @@ impl Document {
         // (#32248). No body has the new name yet, so a side saved under it names a body that is
         // gone: it stays gone rather than pairing this body, as a saved selection does.
         if !self.assembly.intended_contacts.is_empty() {
-            let sources: std::collections::HashSet<&str> = self.features.iter().flat_map(|f| f.body_names.iter().map(String::as_str)).collect();
+            let sources: std::collections::HashSet<&str> =
+                self.features.iter().flat_map(|f| f.body_names.iter().chain(&f.split_names).map(String::as_str)).collect();
             for side in self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
                 let crate::motion::ContactSide::Body(name) = side else { continue };
                 if let Some(&new) = renames.get(name.as_str()) {
