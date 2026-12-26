@@ -1792,23 +1792,30 @@ fn walled_along(
         if !edge::faces(b, q, None)?.contains(&f) {
             continue;
         }
-        // the parts of the edge the feet run along, by its own parameter
+        // the parts of the edge the feet run along, by its own parameter: from one sample to the
+        // next, round a closed edge the short way
+        let whole = b.edge(q)?.interval;
+        let (start, end) = (whole.min(), whole.max());
+        let round = edge::is_closed(b, q)?;
         let mut along: Vec<(f64, f64)> = Vec::new();
         for &g in feet {
-            let mut part: Option<(f64, f64)> = None;
+            let mut last: Option<f64> = None;
             for i in 0..=SAMPLES {
                 let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
                 let near = edge_closest_point(k, b, q, p)?;
-                if near.closest.distance <= setback {
-                    let t = near.parameter;
-                    part = Some(part.map_or((t, t), |(from, to)| (from.min(t), to.max(t))));
+                let at = (near.closest.distance <= setback).then_some(near.parameter);
+                if let (Some(t), Some(u)) = (last, at) {
+                    let (from, to) = (t.min(u), t.max(u));
+                    if round && to - from > 0.5 * (end - start) {
+                        along.extend([(start, from), (to, end)]);
+                    } else {
+                        along.push((from, to));
+                    }
                 }
+                last = at;
             }
-            along.extend(part);
         }
         along.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let whole = b.edge(q)?.interval;
-        let (start, end) = (whole.min(), whole.max());
         let gap = 1e-6 * (end - start);
         let reached = along.iter().fold(
             start,

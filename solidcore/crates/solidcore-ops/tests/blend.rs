@@ -38612,6 +38612,31 @@ mod round_into_wall {
         }
     }
 
+    /// #41106: a wall as long as the plate whose front is hollow, on a cylinder of radius 30: 3
+    /// behind the plate's edge at its ends and 4.7 in the middle. The chamfer of 4 reaches in under
+    /// the wall at both ends, not along the whole edge as under a low step's foot, and stops
+    /// there. With `a` from the cylinder's axis to where the chamfer ends on top, the wall keeps
+    /// the integral of `(a - sqrt(900 - u^2))^2 / 2` from `sqrt(900 - a^2)` to 10 at each end.
+    #[test]
+    fn a_chamfer_before_a_hollow_wall_stops_at_both_its_ends() {
+        all_fixes();
+        let axis = 3.0 - 800.0_f64.sqrt();
+        let plate = make_box([-10.0, 0.0, 0.0], [20.0, 40.0, 10.0]).unwrap();
+        let wall = make_box([-10.0, 0.0, 10.0], [20.0, 40.0, 8.0]).unwrap();
+        let hollow = make_cylinder([0.0, axis, 9.0], 30.0, 10.0).unwrap();
+        let wall = boolean(wall, hollow, BooleanOp::Subtract).unwrap().unwrap();
+        let before = 8_000.0 + volume(&wall);
+        let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        let a = 4.0 - axis;
+        let upto = |u: f64| {
+            let root = (900.0 - u * u).sqrt();
+            (a * a + 900.0) * u - u * u * u / 3.0 - a * (u * root + 900.0 * (u / 30.0).asin())
+        };
+        let kept = upto(10.0) - upto((900.0 - a * a).sqrt());
+        let want = before - 20.0 * 8.0 + kept;
+        chamfer_stops_at_the_walls(&b, [-9.9, 0.0, 10.0], 4.0, want, 9);
+    }
+
     /// A wall as long as the plate, 2 behind its edge, is a low step seen from its side: a chamfer
     /// of 4 not asked to keep the step's foot is cut on past it, as [`solidcore_ops::blend`]'s
     /// `EdgeOverflow::RollPast` says, and takes the whole triangle of legs 4 (#36390).

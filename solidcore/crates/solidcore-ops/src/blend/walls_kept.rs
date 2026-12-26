@@ -28,6 +28,10 @@ const MEASURED: f64 = 1e-6;
 /// The part before a chamfer that can reach in under walls, and the faces they stand on.
 struct Before {
     part: Body,
+    /// The caller's order, on [`Self::part`].
+    order: Option<crate::Order>,
+    /// How often the caller's body had been changed when [`Self::part`] was copied from it.
+    seen: u64,
     walls: Vec<StandingWalls>,
     expect: Expect,
 }
@@ -55,12 +59,14 @@ pub(super) fn walls_kept<T>(
     let Some(before) = or_none(|| before(body, order, edges, (distance, second), options))? else {
         return chamfer(body, order);
     };
-    let (work, order, seen) = if let Some(o) = order {
-        let (work, order, seen) = body.copy_counted_with_order(o)?;
-        (work, Some(order), seen)
-    } else {
-        let (work, seen) = body.copy_counted()?;
-        (work, None, seen)
+    // the chamfer's copy is one of the part, not of `body` again: an edit of `body` by another
+    // thread in between would be on one of the two only
+    let (work, order) = match &before.order {
+        Some(o) => {
+            let (work, order) = before.part.copy_with_order(o)?;
+            (work, Some(order))
+        }
+        None => (before.part.copy()?, None),
     };
     let mut chamfered = chamfer(&work, order.as_ref())?;
     let listed = made(&mut chamfered);
@@ -69,22 +75,30 @@ pub(super) fn walls_kept<T>(
     if let (Some(listed), Some(given)) = (listed, given) {
         *listed = given;
     }
-    if body.take_from_unchanged(&work, seen) {
+    if body.take_from_unchanged(&work, before.seen) {
         Ok(chamfered)
     } else {
         Err(Error::ChangedMeanwhile)
     }
 }
 
-/// What `run` makes, `None` where it is refused, with nothing of the refusal noted.
+/// What `run` makes, `None` where it is refused, with nothing of the refusal noted: the chamfer
+/// stands as it was made then, whatever a boolean or an offset here is refused for, so that no
+/// chamfer that builds is refused for what it is to be given back.
 ///
 /// # Errors
-/// The cancellation, the session running out of fuel and [`Error::ChangedMeanwhile`].
+/// The cancellation, the session running out of fuel, [`Error::ChangedMeanwhile`], and
+/// [`Error::Internal`], which is no refusal but a fault.
 fn or_none<T>(run: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
     let note = crate::session::note();
     let failed = crate::session::failed_so_far();
     match run() {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::Internal(_)),
+        ) => Err(e),
         Ok(Some(made)) => Ok(Some(made)),
         Ok(None) | Err(_) => {
             crate::session::note_back(note);
@@ -102,12 +116,12 @@ fn before(
     (distance, second): (f64, ChamferSecond),
     options: BlendOptions,
 ) -> Result<Option<Before>> {
-    let (part, order) = match order {
-        Some(o) => {
-            let (part, order) = body.copy_with_order(o)?;
-            (part, Some(order))
-        }
-        None => (body.copy()?, None),
+    let (part, order, seen) = if let Some(o) = order {
+        let (part, order, seen) = body.copy_counted_with_order(o)?;
+        (part, Some(order), seen)
+    } else {
+        let (part, seen) = body.copy_counted()?;
+        (part, None, seen)
     };
     let found = with_body("walls_kept", &part, |k, b| {
         let list = order
@@ -133,6 +147,8 @@ fn before(
     })??;
     Ok(found.map(|(walls, expect)| Before {
         part,
+        order,
+        seen,
         walls,
         expect,
     }))
