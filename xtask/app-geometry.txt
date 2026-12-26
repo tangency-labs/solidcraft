@@ -1624,7 +1624,6 @@ crates/kernel-solidcore/src/smlib_sweeps.rs:imp::curve cross=1,normalized=1
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::direction_offset cross=1,dot=3,normalized=2
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::extrude_sources dot=1,normalized=1
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::halves_across dot=2,normalized=1
-crates/kernel-solidcore/src/smlib_sweeps.rs:imp::mitre_cutter cross=2,dot=3,normalized=1
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::mitre_of acos=1,cross=2,dot=2,normalized=2
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::name_revolution dot=1
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::path_curve normalized=2
