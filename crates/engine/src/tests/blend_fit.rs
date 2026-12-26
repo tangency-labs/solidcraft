@@ -2831,6 +2831,64 @@ fn a_round_refused_past_a_dipping_wall_with_skewed_ends_rolls_on_its_top_edge() 
     }
 }
 
+/// #16948: the reported part, built with the reporter's steps: a cylinder of diameter 45 with an arm
+/// 18 wide, the arm's long bottom edges cut at 30 degrees and the cylinder's at 40, and the edges
+/// between those cuts rounded R15. The fillet of the cylinder's foot on the arm was refused at every
+/// radius: at both its ends the arm's top closes to a point between the foot and the R15 round's
+/// edge. The round now rolls on that edge up to the point and fades out there, with tangent
+/// propagation on or off, at the reported 2 mm and at 3 mm, where it leaves the arm's top before
+/// the last of the picked edges begins.
+///
+/// What each adds is worked out from the dimensions alone, without the kernel: the R15 round's edge
+/// from the ball between the two cuts, then the section turned about the axis where the round
+/// touches the arm's top, and the integral under the balls that touch that edge and the cylinder.
+#[test]
+fn the_foot_of_a_cylinder_on_an_arm_rounds_to_the_points_its_face_closes_to() {
+    for (radius, fill) in [(2.0, 20.051_054_4), (3.0, 43.041_642_7)] {
+        for tangent_chain in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 22.5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 30, "body_name": "Lever"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, -9], [110, -9], [110, 9], [0, 9], [0, -9]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 7.5, "operation": "join"}));
+            run(&mut s, "solid.chamfer", json!({"edges": [[65, -9, 0], [65, 9, 0]], "distance": 7.5, "angle": "30 deg"}));
+            run(&mut s, "solid.chamfer", json!({"edges": [[-22.384_828_464, -2.273_643_469, 0]], "distance": 7.5, "angle": "40 deg"}));
+            let between = [[18.097_058_597, -6.827_108_468, 3.736_441_468], [18.097_058_597, 6.827_108_468, 3.736_441_468]];
+            run(&mut s, "solid.fillet", json!({"edges": between, "radius": 15}));
+            let (_, before) = closed_counts(&mut s);
+            // on the circle of radius 22.5, by 24 : 7 : 25 and 15 : 8 : 17
+            let foot = [[21.6, 6.3, 7.5], [19.852_941_176, 10.588_235_294, 7.5], [21.6, -6.3, 7.5], [19.852_941_176, -10.588_235_294, 7.5]];
+            run(&mut s, "solid.fillet", json!({"edges": foot, "radius": radius, "tangent_chain": tangent_chain, "name": "Foot"}));
+            let what = format!("R{radius}, tangent chain {tangent_chain}");
+            assert_eq!(feature_error(&s, "Foot"), None, "{what}");
+            // counted on the part as `the_reported_cylinder_s_foot_is_rounded_to_both_its_points` in
+            // solidcore-ops counts them
+            let (counts, volume) = closed_counts(&mut s);
+            assert_eq!(counts, [16, 37, 23], "{what}");
+            // the solver's fit (1e-5) over the round, at most a quarter circle wide along the foot
+            let bound = 1e-5 * std::f64::consts::FRAC_PI_2 * radius * 1.4 * (22.5 + radius);
+            assert!((volume - before - fill).abs() < bound, "{what}: adds {}, not {fill}", volume - before);
+            if tangent_chain {
+                // taken back and made again, and built again from a design opened with no result
+                run(&mut s, "edit.undo", json!({}));
+                let (_, undone) = closed_counts(&mut s);
+                assert!((undone - before).abs() < 1e-9, "{what}, undone: {undone}");
+                run(&mut s, "edit.redo", json!({}));
+                let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                for (again, how) in [(&mut s, "redone"), (&mut opened, "opened")] {
+                    let (counts, volume) = closed_counts(again);
+                    assert_eq!(counts, [16, 37, 23], "{what}, {how}");
+                    assert!((volume - before - fill).abs() < bound, "{what}, {how}: {volume}");
+                }
+            }
+        }
+    }
+}
+
 /// `dipping-wall-round-0.69.0.sc` was saved by SolidCraft 0.69.0 from
 /// `a_round_past_a_dipping_wall_that_0_69_0_builds_keeps_its_result`'s design at R9: 11 faces,
 /// 1504.9015 mm³. Opened now, the round is built again (the blend family's pending file) and

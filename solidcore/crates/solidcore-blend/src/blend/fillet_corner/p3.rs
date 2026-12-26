@@ -1170,7 +1170,11 @@ impl FilletCorner {
                     // The fork's (WR-697, 53c47b8): one blend ending at the vertex is the
                     // blend corner's End, its kind chosen here; the three kinds are the
                     // degenerate, open and Nx1 corners' constructions, moved unchanged
-                    if check_nx1_degeneracy(k, b, vertex, eu0)? {
+                    // Not upstream (#16948): so is a round that rides an edge running
+                    // tangentially into its own at the vertex (`FilletSolver::point_ride`)
+                    if crate::blend::ride_to_point::fades_out_at(solver_of(eu0)?, vertex)
+                        || check_nx1_degeneracy(k, b, vertex, eu0)?
+                    {
                         Some(blend_corner(
                             FilletCornerKind::Degenerate,
                             BlendCornerEvent::End,

@@ -629,6 +629,9 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::set_roll_over_pass`]), and its vertices V, the corners where the
     /// concave chain meets the cliff (empty: not the second pass).
     roll_over_ends: Vec<VertexId>,
+    /// Not upstream (#16948): the pieces of the round's edges whose ball rides an edge up to the
+    /// point where the face beside it closes ([`FilletSession::set_point_rides`]).
+    point_rides: Vec<crate::blend::ride_to_point::PointRide>,
     /// Not upstream (T-4583): the rounds of several whose rail rolls over onto a face that no
     /// face at an open end of their edge meets, each with the largest radius that rolls no rail
     /// (`tangent_rollover::rolled_end_unbuilt`); refused by
@@ -2464,6 +2467,7 @@ impl<'target> FilletSession<'target> {
                 past_walls: PastWalls::Allowed,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
+                point_rides: Vec::new(),
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
                 narrowing_walls_gap: None,
@@ -4416,6 +4420,15 @@ impl<'target> FilletSession<'target> {
     /// [`Self::create_corners`], which rolls the rounds over.
     pub fn set_seam_split(&mut self, on: bool) {
         self.executive.seam_split = on;
+    }
+
+    /// Not upstream (#16948): the pieces whose ball rides an edge up to the point where the face
+    /// beside the round closes, of edges split where those rides start
+    /// ([`crate::blend::ride_to_point`]). Each is rolled onto its edge's pipe before the corners
+    /// trace it, and its corner at the point is the one that runs out. None by default. Set it,
+    /// with [`Self::set_seam_split`] on, before [`Self::create_corners`].
+    pub fn set_point_rides(&mut self, rides: &[crate::blend::ride_to_point::PointRide]) {
+        self.objects.point_rides = rides.to_vec();
     }
 
     /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend (one that

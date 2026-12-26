@@ -89,6 +89,7 @@ use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
 };
+use solidcore::blend::ride_to_point::{may_ride_to_a_point, split_at_rides, PointRide};
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
@@ -495,9 +496,11 @@ pub enum EdgeOverflow {
     RollPast,
     /// As [`Self::KeepEdges`], and a concave round, alone or of several edges, whose contact line
     /// leaves its face partway across a sharp convex edge and comes back across it rolls on that
-    /// edge between the two crossings, where it is refused without (#16948). Asked only to build
-    /// again a round that was refused and left such a ride out ([`edge_rides_left`]): a round
-    /// that builds without it keeps its result.
+    /// edge between the two crossings, where it is refused without (#16948). So does one whose
+    /// face closes to a point at the end of the picked edges, the face's sharp edge there tangent
+    /// to them: from where its contact line reaches that edge up to the point, where the round
+    /// fades out. Asked only to build again a round that was refused and left such a ride out
+    /// ([`edge_rides_left`]): a round that builds without it keeps its result.
     RideEdges,
 }
 
@@ -1394,6 +1397,10 @@ struct Pass<'a> {
     /// (`FilletSession::set_seam_split`), so only that pass rolls over and builds its corners
     /// for those pieces' ends. `false` for every other pass.
     seam_split: bool,
+    /// The pieces that ride an edge up to a point, of edges split where those rides start
+    /// ([`SplitAt::Rides`]): set on the session (`FilletSession::set_point_rides`). Empty for
+    /// every other pass.
+    point_rides: &'a [PointRide],
 }
 
 /// A blend's concave-overflow trim (owner 2026-12-06: overflow builds, never a new refusal):
@@ -2026,12 +2033,30 @@ fn pass_turning_seams_sound(
     )
 }
 
-/// The split pass ([`pass_split_at_contact_crossings`]) run from the body as it was before
+/// Where a round's edges are split for a pass again ([`pass_split`]).
+#[derive(Clone, Copy)]
+enum SplitAt {
+    /// Where the ball's contact crosses a tangent seam, away from the edges' junctions
+    /// ([`split_at_contact_crossings`]).
+    Crossings,
+    /// Where it crosses one by a junction too ([`split_at_junction_crossings`]).
+    JunctionCrossings,
+    /// Where the ball starts to ride a sharp edge up to the point the face beside the round
+    /// closes to ([`solidcore::blend::ride_to_point`], #16948).
+    Rides,
+}
+
+impl SplitAt {
+    /// The splits where a contact crosses a seam, in the order they are tried.
+    const SEAMS: [Self; 2] = [Self::Crossings, Self::JunctionCrossings];
+}
+
+/// The split passes `ways` ([`pass_split`]), in order, run from the body as it was before
 /// the first pass (`saved`), the faces the sessions logged before that pass put back first:
 /// what it made, where it builds; otherwise `None`, with the body, the face log and the
-/// kernel error noted as this call found them. Where the pass split off the edges' junctions
-/// does not build, it is run once more split at the crossings there too
-/// ([`split_at_junction_crossings`], solidcraft#20018).
+/// kernel error noted as this call found them. For the seams ([`SplitAt::SEAMS`]): where the pass
+/// split off the edges' junctions does not build, it is run once more split at the crossings
+/// there too (solidcraft#20018).
 ///
 /// # Errors
 ///
@@ -2040,6 +2065,7 @@ fn split_from_before(
     k: &mut Kernel,
     b: &mut Brep,
     p: &Pass<'_>,
+    ways: &[SplitAt],
     saved: Snapshot,
     log_before: Option<&BlendFaceLog>,
 ) -> solidcore::Result<Option<Made>> {
@@ -2049,9 +2075,9 @@ fn split_from_before(
     let log_failed = k.blend_face_log.take();
     let note = crate::session::note();
     b.restore(saved);
-    for split in [split_at_contact_crossings, split_at_junction_crossings] {
+    for &at in ways {
         k.blend_face_log = log_before.cloned();
-        match pass_split_at_contact_crossings(k, b, p, split) {
+        match pass_split(k, b, p, at) {
             Ok(Some(Ok(made))) => return Ok(Some(made)),
             Err(e) if e.is_cancelled() => return Err(e),
             Ok(_) | Err(_) => {}
@@ -2061,6 +2087,124 @@ fn split_from_before(
     k.blend_face_log = log_failed;
     crate::session::note_back(note);
     Ok(None)
+}
+
+/// The pass `p`, a constant round, run again with its edges split as `at` says; kept only where it
+/// builds, and `None`, `b` as it came in, where no edge is split or the pass does not build.
+///
+/// # Errors
+/// Those of the search, the split and the pass.
+fn pass_split(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    at: SplitAt,
+) -> solidcore::Result<Option<std::result::Result<Made, Refused>>> {
+    match at {
+        SplitAt::Crossings => pass_split_at_contact_crossings(k, b, p, split_at_contact_crossings),
+        SplitAt::JunctionCrossings => {
+            pass_split_at_contact_crossings(k, b, p, split_at_junction_crossings)
+        }
+        SplitAt::Rides => pass_split_at_rides(k, b, p),
+    }
+}
+
+/// The pass `p`, a constant round, run again with its edges split where its balls start to ride a
+/// sharp edge up to a point ([`solidcore::blend::ride_to_point`]): a vertex on the edge there, no
+/// geometry changed. The pieces before roll on their faces, those after ride the edge to the
+/// point where the round fades out, and the two meet on the one ball that does both (a Join).
+/// The pass builds, or refuses: it does not stop for overflowing rounds to go first, nor to
+/// classify a corner, which the passes before it did.
+///
+/// # Errors
+/// Those of the search, the split and the pass.
+fn pass_split_at_rides(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+) -> solidcore::Result<Option<std::result::Result<Made, Refused>>> {
+    let Section::Round(radii) = p.section else {
+        return Ok(None);
+    };
+    if radii.len() != p.edges.len() || !p.laws.is_empty() || !p.setbacks.is_empty() {
+        return Ok(None);
+    }
+    b.with_rollback(
+        |b| {
+            let Some(split) = split_at_rides(k, b, p.edges, radii)? else {
+                return Ok(None);
+            };
+            let (edges, sizes, turns) = pieces_asked(&split.pieces, radii, p);
+            let again = Pass {
+                edges: &edges,
+                section: Section::Round(&sizes),
+                edge_turns: &turns,
+                overflow: None,
+                roll_over: RollOverStep::No,
+                seam_split: true,
+                point_rides: &split.rides,
+                ..p.clone()
+            };
+            Ok(Some(pass(k, b, again, &mut Stopped::default())?))
+        },
+        |r| matches!(r, Ok(Some(Ok(_)))),
+    )
+}
+
+/// The last answer to a round every other way refused, `p` its first pass (#16948): built with its
+/// ball riding a sharp edge up to a point ([`pass_split_at_rides`]) from the body as it was before
+/// that pass (`from`), where the caller asks for rides ([`EdgeOverflow::RideEdges`]). Whether it
+/// is built, and its result passes the checks every blend's does ([`done`]); where not, the
+/// refusal stands. Where the caller does not ask, a round that `may` ride so is only counted
+/// ([`edge_rides_left`]).
+///
+/// # Errors
+/// A cancelled pass's error; those of the result's checks.
+fn ride_to_a_point(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    may: bool,
+    from: Option<(Snapshot, Option<BlendFaceLog>)>,
+    expect: Expect,
+) -> solidcore::Result<bool> {
+    let Some((saved, log)) = from else {
+        if may && !p.trim.ride_edges {
+            RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
+        }
+        return Ok(false);
+    };
+    let note = crate::session::note();
+    if split_from_before(k, b, p, &[SplitAt::Rides], saved, log.as_ref())?.is_some()
+        && done(k, b, expect, p.contract)?.is_ok()
+    {
+        return Ok(true);
+    }
+    crate::session::note_back(note);
+    Ok(false)
+}
+
+/// What a pass again asks of the `pieces` of `p`'s edges, each edge's of its radius in `radii`:
+/// the pieces, their radii and their turns.
+fn pieces_asked(
+    pieces: &[Vec<EdgeId>],
+    radii: &[f64],
+    p: &Pass<'_>,
+) -> (Vec<EdgeId>, Vec<f64>, Vec<(EdgeId, EdgeEndTurns)>) {
+    let mut edges = Vec::new();
+    let mut sizes = Vec::new();
+    let mut turns = Vec::new();
+    for ((each, &radius), &e) in pieces.iter().zip(radii).zip(p.edges) {
+        let turn = p.edge_turns.iter().find(|(x, _)| *x == e).map(|&(_, t)| t);
+        for &piece in each {
+            edges.push(piece);
+            sizes.push(radius);
+            if let Some(t) = turn {
+                turns.push((piece, t));
+            }
+        }
+    }
+    (edges, sizes, turns)
 }
 
 /// How a split pass splits a body's edges for their radii: one of
@@ -2100,19 +2244,7 @@ fn pass_split_at_contact_crossings(
             if pieces.iter().all(|each| each.len() < 2) {
                 return Ok(None);
             }
-            let mut edges = Vec::new();
-            let mut sizes = Vec::new();
-            let mut turns = Vec::new();
-            for ((each, &radius), &e) in pieces.iter().zip(radii).zip(p.edges) {
-                let turn = p.edge_turns.iter().find(|(x, _)| *x == e).map(|&(_, t)| t);
-                for &piece in each {
-                    edges.push(piece);
-                    sizes.push(radius);
-                    if let Some(t) = turn {
-                        turns.push((piece, t));
-                    }
-                }
-            }
+            let (edges, sizes, turns) = pieces_asked(&pieces, radii, p);
             let again = Pass {
                 edges: &edges,
                 section: Section::Round(&sizes),
@@ -2268,6 +2400,7 @@ fn pass_on(
             RollOverStep::No | RollOverStep::Classify => Vec::new(),
         });
         s.set_seam_split(p.seam_split);
+        s.set_point_rides(p.point_rides);
         let mut step = prepared
             .and_then(|()| s.create_corners(k, None))
             .map(|()| Ok(Vec::new()));
@@ -2493,6 +2626,7 @@ fn together<'a>(
         contract,
         trim,
         seam_split: false,
+        point_rides: &[],
     }
 }
 
@@ -2676,6 +2810,7 @@ fn crossing_end_passes(
             contract,
             trim,
             seam_split: false,
+            point_rides: &[],
         };
         pass_or_refuse(k, b, p).map(|result| result.map(|_| ()))
     };
@@ -3048,6 +3183,7 @@ fn overflow_first(
             contract,
             trim,
             seam_split: false,
+            point_rides: &[],
         };
         // (#10843) an edge whose blend alone fails (a corner arc of a plate's outline, whose
         // trace alone has no section where it runs on into unblended sides) is not classified:
@@ -9330,6 +9466,7 @@ fn blend_on_body_inner(
                 contract,
                 trim,
                 seam_split: false,
+                point_rides: &[],
             };
             let mut stopped = Stopped::default();
             let refused = match pass(k, b, p, &mut stopped)? {
@@ -9531,6 +9668,7 @@ fn blend_on_body_inner(
         contract,
         trim,
         seam_split: false,
+        point_rides: &[],
     };
     // a round whose ball's contact may cross a tangent seam of the faces it rolls on partway
     // along an edge: the body as it is before the pass, for the pass again with each such edge
@@ -9562,6 +9700,26 @@ fn blend_on_body_inner(
     };
     // the faces the sessions logged before the pass, for the pass again
     let log_before = before.is_some().then(|| k.blend_face_log.clone());
+    // (#16948) an end of the round's edges may be a point the face beside it closes to, up to which
+    // the ball can ride a sharp edge: asked before the pass, reading the body only, and tried
+    // once everything below refused ([`ride_to_a_point`])
+    let may_ride = kind == Blend::Round
+        && !has_swept
+        && back.is_empty()
+        && corners == Corners::Filled
+        && match may_ride_to_a_point(k, b, &pass_edges, &pass_sizes) {
+            Ok(may) => may,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+    let ride_from = if may_ride && trim.ride_edges {
+        b.snapshot()
+            .ok()
+            .map(|saved| (saved, k.blend_face_log.clone()))
+    } else {
+        None
+    };
+    let dropped_before = dropped.clone();
     let mut tried = crate::attempts::begin("ops.session.first_pass");
     tried.note("may_go_first", &may_go_first);
     tried.note("may_be_chain", &may_be_chain);
@@ -9580,7 +9738,8 @@ fn blend_on_body_inner(
     // such edge split where the contact crosses the seam
     if made.is_err() && stopped.roll_overs.is_empty() && stopped.overflow.is_none() {
         if let Some((saved, log)) = split_from.take() {
-            if let Some(split) = split_from_before(k, b, &p, saved, log.as_ref())? {
+            let seams = &SplitAt::SEAMS;
+            if let Some(split) = split_from_before(k, b, &p, seams, saved, log.as_ref())? {
                 made = Ok(split);
                 stopped.coupled.clear();
             }
@@ -9719,7 +9878,6 @@ fn blend_on_body_inner(
         let coupled = std::mem::take(&mut stopped.coupled);
         let overflowing = stopped.overflow.take().unwrap_or_default();
         let mut first_picks = vec![false; picked.len()];
-        let dropped_before = dropped.clone();
         let first = match crate::attempts::run_nested("ops.session.overflow_first", || {
             overflow_first(
                 k,
@@ -9820,7 +9978,7 @@ fn blend_on_body_inner(
             (&first, stopped.roll_overs.is_empty(), split_from)
         {
             // a split that builds but fails the result's check: their error stands
-            if split_from_before(k, b, &p, saved, log.as_ref())?.is_some()
+            if split_from_before(k, b, &p, &SplitAt::SEAMS, saved, log.as_ref())?.is_some()
                 && done(k, b, expect, contract)?.is_ok()
             {
                 return Ok(Ok(Blended {
@@ -9830,8 +9988,22 @@ fn blend_on_body_inner(
                 }));
             }
         }
+        if first.is_err() && ride_to_a_point(k, b, &p, may_ride, ride_from, expect)? {
+            return Ok(Ok(Blended {
+                dropped: dropped_before,
+                holes: Vec::new(),
+                made: Vec::new(),
+            }));
+        }
         return Ok(first.map(|()| Blended {
             dropped,
+            holes: Vec::new(),
+            made: Vec::new(),
+        }));
+    }
+    if made.is_err() && ride_to_a_point(k, b, &p, may_ride, ride_from, expect)? {
+        return Ok(Ok(Blended {
+            dropped: dropped_before,
             holes: Vec::new(),
             made: Vec::new(),
         }));
@@ -13666,6 +13838,7 @@ fn chamfer_sides_session(
                 contract,
                 trim,
                 seam_split: false,
+                point_rides: &[],
             };
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 // A fixed angle scales both setbacks with the first distance. Explicit
@@ -14109,6 +14282,7 @@ fn variable_chain_once(
                         contract,
                         trim,
                         seam_split: false,
+                        point_rides: &[],
                     };
                     if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
                         return Ok(Err(e));
@@ -14521,6 +14695,7 @@ fn fillet_variable_once(
                         contract,
                         trim,
                         seam_split: false,
+                        point_rides: &[],
                     };
                     if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
                         return Ok(Err(named(e)));

@@ -38823,7 +38823,8 @@ fn eval_feature(
             append_warning(warning, note.to_string());
             result = Ok(());
         } else if overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::left_a_ride) {
-            // Refused both ways, and a round's contact line left its face partway across a sharp
+            // Refused both ways, and a round's contact line left its face partway, or before the
+            // point the face closes to at the end of the picked edges, across a sharp
             // edge: it rolls on that edge there (#16948). Asked last, so a fillet that builds
             // without keeps its result; one that fails here too keeps its refusal.
             if let Some((ridden_st, ridden_warning)) = again(f, kernel::FilletOverflow::RideEdges) {

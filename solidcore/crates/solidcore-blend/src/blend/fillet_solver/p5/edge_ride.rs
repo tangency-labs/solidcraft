@@ -20,17 +20,21 @@
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`edge_ride`], [`EdgeRide`], [`ride_beyond`] | none |
+//! | [`edge_ride`], [`EdgeRide`], [`ride_beyond`], [`balls_held_by_edge`] | none |
 //!
 //! Deviations: none of upstream's; there is no recursion.
 
 use super::rails_fit::{edge_bounds_material, is_concave_edge};
 use super::FilletSolverOps;
-use crate::blend::edge_support::{edge_pipe_between, void_edgeuse, EdgeSupport, FanReach};
+use crate::blend::edge_support::{
+    edge_pipe_between, held_by_edge, outward_normal_near, void_edgeuse, EdgeSupport, FanReach,
+};
 use crate::blend::fillet_overflow::ContinuedWall;
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_standard_solver::p1::FilletSurfaceGeneratorType;
+use crate::curve::curve::Curve;
 use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::topology::{edge, edgeuse::p1 as eu, Brep, EdgeId, FaceId};
 
@@ -129,4 +133,57 @@ pub(in crate::blend::fillet_solver) fn edge_ride(
         FanReach::PastNormals,
     )?;
     Ok(support.map(|support| EdgeRide { support, beyond }))
+}
+
+/// The points inside a riding piece's other rail its balls are checked at, less one.
+const RIDE_CHECKS: u32 = 10;
+
+/// Whether the balls of `radius` whose contacts with `face` run along `rail` (its curve and
+/// span) ride `side`, the sharp convex edge between `sides`. Checked at nine points spread evenly
+/// inside the span ([`RIDE_CHECKS`]), not between them: the ball's centre, `radius` from the
+/// contact along `face`'s outward normal, lies `radius` from `side` (within `fit` and twice the
+/// edge's tolerance, the bound a rail rolled onto an edge is accepted on), and the ball lies in the
+/// closed fan between the outward normals of `sides` at that point of the edge, to within the
+/// same bound its centre is known to ([`held_by_edge`]). The pipe's fan is taken at the edge's
+/// middle; this looks at it where the ball is.
+///
+/// # Errors
+/// Those of the evaluations, the drops, the normals and the closest points; a cancellation.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::blend) fn balls_held_by_edge(
+    k: &Kernel,
+    target: &Brep,
+    (rail, span): (&Curve, Extent1d),
+    face: FaceId,
+    radius: f64,
+    fit: f64,
+    side: EdgeId,
+    sides: [FaceId; 2],
+) -> Result<bool> {
+    let zone = edge::tolerance(target, side)?.max(target.tolerance());
+    let bound = fit + 2.0 * zone;
+    for i in 1..RIDE_CHECKS {
+        k.check_cancelled("blend::fillet_solver::p5::edge_ride::balls_held_by_edge")?;
+        let at = span.evaluate(f64::from(i) / f64::from(RIDE_CHECKS));
+        let foot = rail.evaluate_point(k, at)?;
+        let Some(up) = outward_normal_near(k, target, face, foot)? else {
+            return Ok(false);
+        };
+        let centre = foot + up * radius;
+        let on = crate::query::api_queries::edge_closest_point(k, target, side, centre)?.closest;
+        if (on.distance - radius).abs() > bound {
+            return Ok(false);
+        }
+        let [n0, n1] = sides;
+        let (Some(n0), Some(n1)) = (
+            outward_normal_near(k, target, n0, on.point)?,
+            outward_normal_near(k, target, n1, on.point)?,
+        ) else {
+            return Ok(false);
+        };
+        if !held_by_edge(centre, on.point, n0, n1, bound)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

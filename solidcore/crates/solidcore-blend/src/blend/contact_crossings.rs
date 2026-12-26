@@ -631,49 +631,65 @@ fn split_at_crossings(
     // whether the editor made any split: a crossing it took as the end vertex's own makes none
     let mut any_split = false;
     for (&e, ts) in edges.iter().zip(&found) {
-        let mut pieces = vec![e];
-        // split the last piece at each crossing in turn: it is the one holding the rest
-        for &t in ts {
-            let Some(&last) = pieces.last() else {
-                break;
-            };
-            let ivl = edge::interval(b, last)?;
-            if !(ivl.min() < t && t < ivl.max()) {
-                continue;
-            }
-            // the split edits the body: its editing state on for it, put back after
-            let editing = b.editing_enabled();
-            b.set_editing_enabled(true);
-            let split = crate::topology::brep::p3::with_kernel_callbacks(k, b, |k, b, env| {
-                let key_of = env.key_of;
-                let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
-                    key: key_of(EntityRef::Edge(e)).key,
-                    type_code: kind,
-                };
-                crate::topology::brep::p9::make_vertex_split_edge(k, b, last, t, env, &curve_ref)
-            });
-            b.set_editing_enabled(editing);
-            let split = split?;
-            let (true, Some([a, c])) = (split.split, split.edges) else {
-                continue;
-            };
-            // the piece holding the lower parameters first
-            let (low, high) = if edge::interval(b, a)?.min() <= edge::interval(b, c)?.min() {
-                (a, c)
-            } else {
-                (c, a)
-            };
-            pieces.pop();
-            pieces.push(low);
-            pieces.push(high);
-            any_split = true;
-        }
+        let pieces = split_edge_at(k, b, e, ts)?;
+        any_split |= pieces.len() > 1;
         out.push(pieces);
     }
     Ok(any_split.then_some(SeamSplit {
         pieces: out,
         rolled_creases,
     }))
+}
+
+/// Edge `e` split at each of `ts` (ascending parameters of it), a vertex there and no geometry
+/// changed: its pieces in the order of its parameter. A parameter outside `e`'s interval, or one
+/// the editor takes as an end vertex's own, makes no split.
+///
+/// # Errors
+/// Those of the split.
+pub(crate) fn split_edge_at(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    ts: &[f64],
+) -> Result<Vec<EdgeId>> {
+    let mut pieces = vec![e];
+    // split the last piece at each parameter in turn: it is the one holding the rest
+    for &t in ts {
+        let Some(&last) = pieces.last() else {
+            break;
+        };
+        let ivl = edge::interval(b, last)?;
+        if !(ivl.min() < t && t < ivl.max()) {
+            continue;
+        }
+        // the split edits the body: its editing state on for it, put back after
+        let editing = b.editing_enabled();
+        b.set_editing_enabled(true);
+        let split = crate::topology::brep::p3::with_kernel_callbacks(k, b, |k, b, env| {
+            let key_of = env.key_of;
+            let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
+                key: key_of(EntityRef::Edge(e)).key,
+                type_code: kind,
+            };
+            crate::topology::brep::p9::make_vertex_split_edge(k, b, last, t, env, &curve_ref)
+        });
+        b.set_editing_enabled(editing);
+        let split = split?;
+        let (true, Some([a, c])) = (split.split, split.edges) else {
+            continue;
+        };
+        // the piece holding the lower parameters first
+        let (low, high) = if edge::interval(b, a)?.min() <= edge::interval(b, c)?.min() {
+            (a, c)
+        } else {
+            (c, a)
+        };
+        pieces.pop();
+        pieces.push(low);
+        pieces.push(high);
+    }
+    Ok(pieces)
 }
 
 /// The faces of `face`'s side of the round along `e`: `face`, the faces across its other edges
@@ -1031,7 +1047,7 @@ fn holds(k: &Kernel, b: &mut Brep, face: FaceId, foot: (Point3, Point2)) -> Resu
 
 /// The foot of `point` on `face`'s surface (its point and parameters) and the face's outward
 /// normal there; `None` where the drop fails.
-fn foot_on(
+pub(crate) fn foot_on(
     k: &Kernel,
     b: &Brep,
     face: FaceId,

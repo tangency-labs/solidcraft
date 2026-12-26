@@ -3173,6 +3173,14 @@ impl FilletBrep {
                     continue;
                 }
 
+                // Not upstream (#16948): a side that rides an edge up to a point takes nothing off
+                // the face beyond the edge, the rail's own here. What goes lies on the face the
+                // ball rolled off, between that edge and the round's: the other side's walk reaches
+                // it across the round's edge
+                if crate::blend::ride_to_point::riding_side(fs) == Some(ii) {
+                    continue;
+                }
+
                 // Get the m_pFilletBrep->Edge binormal pointing into the fillet
                 let ivl = edge::interval(fillet_brep, fb_edge)?;
                 let fillet_eval = evaluate_binormal(

@@ -51,11 +51,13 @@ use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
+use crate::blend::fillet_solver::p5::edge_ride::balls_held_by_edge;
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -86,6 +88,17 @@ fn defect(why: &'static str, status: i32) -> SolidError {
     Failure::new(OP, BlendFailure::Defect { why })
         .with_status(status)
         .into_error()
+}
+
+/// The refusal of a round whose ball cannot ride the edge it is asked to
+/// ([`crate::blend::ride_to_point`]): its rail leaves the face it rolls on, as without the ride.
+#[track_caller]
+fn ride_refused() -> SolidError {
+    Failure::new(
+        OP,
+        BlendFailure::NoRoom(crate::error::blend::NoRoomReason::RailLeavesFace),
+    )
+    .into_error()
 }
 
 /// Why a constant round's solver has both offset surfaces: the solver is set up with one on
@@ -190,6 +203,10 @@ pub(super) struct Inputs {
     /// the second hop and the other side's trial in [`rails_wholly_past`], and
     /// [`seam_section_end`]); every other round rolls over as before.
     pub(super) seam_split: bool,
+    /// The edge is a piece whose ball rides an edge up to the point where the face beside it
+    /// closes ([`crate::blend::ride_to_point`], #16948): its pipe runs past the faces' normals,
+    /// as a ride's between two crossings does.
+    pub(super) rides: bool,
 }
 
 impl FilletSession<'_> {
@@ -290,6 +307,10 @@ impl FilletSession<'_> {
             let Some(inputs) = all_inputs.get(i).and_then(Option::as_ref) else {
                 continue;
             };
+            if inputs.rides {
+                self.roll_onto_ride(k, id, inputs)?;
+                continue;
+            }
             let apart = if lone {
                 Apart::No
             } else {
@@ -596,7 +617,42 @@ impl FilletSession<'_> {
             tangency,
             chamfer: section == Some(FilletSurfaceGeneratorType::Linear),
             seam_split: self.executive.seam_split,
+            rides: self.objects.point_rides.iter().any(|r| r.edge == edge),
         }))
+    }
+
+    /// Solver `id`, of `inputs`, a piece that rides an edge up to a point
+    /// ([`crate::blend::ride_to_point::PointRide`]): its rail on the face that closes rolls onto the
+    /// edge's pipe, and the solver notes the ride.
+    ///
+    /// # Errors
+    /// The refusal of a round whose rail leaves its face, where the edge has no pipe the ball
+    /// can ride; those of the topology queries and the roll.
+    fn roll_onto_ride(&mut self, k: &Kernel, id: FilletSolverId, inputs: &Inputs) -> Result<()> {
+        let ride = self
+            .objects
+            .point_rides
+            .iter()
+            .find(|r| r.edge == inputs.edge)
+            .copied()
+            .ok_or_else(ride_refused)?;
+        let beyond = edge::faces(self.objects.target, ride.side, None)?
+            .into_iter()
+            .find(|&f| f != ride.face);
+        let rail = inputs.faces.iter().position(|&f| f == ride.face);
+        let (Some(face), Some(rail)) = (beyond, rail) else {
+            return Err(ride_refused());
+        };
+        let rollover = Rollover {
+            edge: ride.side,
+            face,
+            opposite_normals: false,
+            prismatic_beyond: false,
+            onto_edge: true,
+        };
+        self.roll_rail_over(k, id, rail, rollover)?;
+        self.objects.solver_mut(id)?.base_mut().point_ride = Some(ride);
+        Ok(())
     }
 
     /// Solver `id`'s rail `rail` rolls on `rollover.face`: its offset surface there, in the
@@ -622,10 +678,15 @@ impl FilletSession<'_> {
             let (surface, fan, rolled, _) =
                 onto_edge_roll(k, &*self.objects.target, &inputs, rail, rollover)?.ok_or_else(
                     || {
-                        defect(
-                            "a round rolled onto an edge has no support: its trial built one",
-                            SM_ERR,
-                        )
+                        // a ride is asked for, not tried first
+                        if inputs.rides {
+                            ride_refused()
+                        } else {
+                            defect(
+                                "a round rolled onto an edge has no support: its trial built one",
+                                SM_ERR,
+                            )
+                        }
                     },
                 )?;
             (surface, rolled, Some(fan))
@@ -1398,6 +1459,7 @@ fn rolled_end_unbuilt(
             tangency: inputs.tangency,
             chamfer: inputs.chamfer,
             seam_split: inputs.seam_split,
+            rides: inputs.rides,
         };
         let off = probe(sides_wholly_off(
             k, target, solver, &trial, false, false, tangency,
@@ -2103,7 +2165,7 @@ fn clear_rails_entering_face_past_ends(
     solver: &mut SolverObject,
     inputs: &Inputs,
     curve: &Curve,
-    ivl: crate::geom::extent1d::Extent1d,
+    ivl: Extent1d,
     onto: [bool; 2],
     over_smooth: bool,
     tolerance: f64,
@@ -2308,8 +2370,14 @@ fn edge_pipe_support(
     };
     // proved at the edge's first use, whichever side that lies on, as before rides (#16948) had
     // the proof at the void's side: this roll and what it leaves to other constructions stay
-    let Some(proved_at) = crate::topology::edgeuse::p1::primary_edgeuse(target, rollover.edge)?
-    else {
+    let (proved_at, reach) = if inputs.rides {
+        let at = crate::blend::edge_support::void_edgeuse(target, rollover.edge, rolled_off)?;
+        (at, FanReach::PastNormals)
+    } else {
+        let at = crate::topology::edgeuse::p1::primary_edgeuse(target, rollover.edge)?;
+        (at, FanReach::Normals)
+    };
+    let Some(proved_at) = proved_at else {
         return Ok(None);
     };
     edge_pipe_between(
@@ -2319,7 +2387,7 @@ fn edge_pipe_support(
         [rolled_off, rollover.face],
         offset.abs(),
         proved_at,
-        FanReach::Normals,
+        reach,
     )
 }
 
@@ -3285,9 +3353,59 @@ impl SessionObjects<'_> {
                 if probe(within)? != Some(true) {
                     return Ok(false);
                 }
+                if let Some(rolled) = rolled_edges.get(which).copied().flatten() {
+                    if !self.point_ride_held(k, id, g, which, rolled.edge, onto)? {
+                        return Ok(false);
+                    }
+                }
             }
         }
         Ok(true)
+    }
+
+    /// Whether geometry `g` of solver `id`, its rail `which` rolled onto `side` between the face it
+    /// rolled off and `beyond`, is no piece that rides an edge up to a point
+    /// ([`crate::blend::ride_to_point::PointRide`]), or is one whose balls the edge holds as traced
+    /// ([`balls_held_by_edge`]): that roll is asked for, not proposed from the ball's sections.
+    ///
+    /// # Errors
+    /// Those of the lookups, the evaluations and the drops; a cancellation.
+    fn point_ride_held(
+        &self,
+        k: &Kernel,
+        id: FilletSolverId,
+        g: crate::blend::fillet_geom::p1::FilletGeomId,
+        which: usize,
+        side: EdgeId,
+        beyond: FaceId,
+    ) -> Result<bool> {
+        let base = self.solver(id)?.base();
+        let Some(ride) = base.point_ride else {
+            return Ok(true);
+        };
+        let other = usize::from(which == 0);
+        let (Some(rail), Some(eu), Some(slot)) = (
+            self.pseudo.geom(g)?.rail(other),
+            base.edgeuse(other)?,
+            base.surface(other)?,
+        ) else {
+            return Ok(false);
+        };
+        let (Some((curve, lo, hi)), Some(face)) =
+            (rail_span(&self.pseudo, rail)?, eu1::face(self.target, eu)?)
+        else {
+            return Ok(false);
+        };
+        balls_held_by_edge(
+            k,
+            self.target,
+            (&curve, Extent1d::from_min_max(lo, hi)),
+            face,
+            slot.surface.offset_distance().abs(),
+            base.approx_tol_3d,
+            side,
+            [ride.face, beyond],
+        )
     }
 }
 

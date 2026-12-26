@@ -708,7 +708,14 @@ fn rolled_sides(
             let solver = live(solvers, id)?;
             let onto = if solver.rolled_faces.iter().any(Option::is_some) {
                 let rail = solver.find_index_of_rail_on_face(target, Some(face))?;
-                solver.rolled_faces.get(rail).copied().flatten()
+                // a blend that rides an edge up to a point ends its section on that edge, which
+                // the face it rolled off bounds too: on that face, as the blend before it does
+                // that still rolls on it ([`crate::blend::ride_to_point`])
+                if crate::blend::ride_to_point::riding_side(solver) == Some(rail) {
+                    None
+                } else {
+                    solver.rolled_faces.get(rail).copied().flatten()
+                }
             } else {
                 None
             };

@@ -5790,7 +5790,14 @@ impl FilletBrep {
             let mut uvs = [Point2::new(0.0, 0.0); 2];
             // (#21940) the solver's rail on the face whose seam ends inside the band
             let mut seam_rail = None;
+            // Not upstream (#16948): the side that rides an edge up to a point takes its
+            // parameters from the other side's, below: a foot dropped on its support finds every
+            // angle of the pipe equally near
+            let rides = crate::blend::ride_to_point::riding_side(solvers.solver(sid)?);
             for (ii, slot) in uvs.iter_mut().enumerate() {
+                if rides == Some(ii) {
+                    continue;
+                }
                 let fs = solvers.solver(sid)?;
                 let side_eu = solver_edgeuse(fs, ii, OP)?;
                 let on_seam_face = seam_face.is_some() && eu1::face(target, side_eu)? == seam_face;
@@ -5903,6 +5910,17 @@ impl FilletBrep {
                 *slot = foot;
             }
 
+            if let Some(rail) = rides {
+                let fs = solvers.solver(sid)?;
+                let [uv0, uv1] = uvs;
+                let held = if rail == 0 { uv1 } else { uv0 };
+                let foot = crate::blend::ride_to_point::riding_foot(k, fs, rail, held)?
+                    .ok_or_else(|| defect(OP, FOOT_NO_DROP))?;
+                if let Some(slot) = uvs.get_mut(rail) {
+                    *slot = foot;
+                }
+            }
+
             let (vu, tsect) = self.rail_end_tsect(v, Some(g), None, OP)?;
             let fs = solvers.solver(sid)?;
             let mut domain1 = solver_surface(fs, 0, OP)?.natural_uv_domain_with_nurb(k)?;
@@ -5992,10 +6010,13 @@ impl FilletBrep {
             // surface
             let fs = solvers.solver(sid)?;
             let mut rolls_on = [None; 2];
+            // Not upstream (#16948): a side that rides an edge up to a point ends its section on
+            // the face it rolled off, which the edge bounds (`join::rolled_sides`)
+            let rides = crate::blend::ride_to_point::riding_side(fs);
             for (rail, slot) in rolls_on.iter_mut().enumerate() {
                 *slot = match fs.rolled_faces.get(rail).copied().flatten() {
-                    Some(face) => Some(face),
-                    None => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
+                    Some(face) if rides != Some(rail) => Some(face),
+                    _ => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
                 };
             }
             let first = if !any_rolled && gg == 0 && rolls_on.contains(&Some(first_face)) {
@@ -6029,8 +6050,29 @@ impl FilletBrep {
                     }
                     surface.evaluate_point(k, uv)
                 };
-                let p_first = foot_on_support(first_face, uv_first)?;
-                let p_other = foot_on_support(other_face, uv_other)?;
+                // its parameters are on the edge's pipe: its end is the pipe's point there,
+                // dropped on that face
+                let end_on = |rail: usize, face, uv| -> Result<(Point2, Point3)> {
+                    if rides != Some(rail) {
+                        return Ok((uv, foot_on_support(face, uv)?));
+                    }
+                    let p = solver_surface(fs, rail, OP)?
+                        .base_surface()
+                        .evaluate_point(k, uv)?;
+                    let surface = face_surface(target, Some(face), OP)?;
+                    let dropped = surface.drop_point::<NoObject>(
+                        k,
+                        p,
+                        &surface.natural_uv_domain_with_nurb(k)?,
+                        &DropPointOptions::default(),
+                    )?;
+                    if !dropped.success {
+                        return Err(defect(OP, FOOT_NO_DROP));
+                    }
+                    Ok((dropped.result_uv, p))
+                };
+                let (uv_first, p_first) = end_on(first, first_face, uv_first)?;
+                let (uv_other, p_other) = end_on(usize::from(first == 0), other_face, uv_other)?;
                 ends = Some((uv_first, p_first, uv_other, p_other));
             }
         }

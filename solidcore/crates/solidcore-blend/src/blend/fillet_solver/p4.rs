@@ -475,7 +475,11 @@ impl FilletSolver {
         let mut st = c1_setup(ops, &mut cx)?;
 
         // :1582-1867 build the ordered sTsectPnts on one of the two edge uses
-        for which_surf in 0..2 {
+        // Not upstream (#16948): the points are sorted along an edge use's trim curve by their
+        // parameters on that side. On the side that rides an edge up to a point those are the
+        // edge's pipe's, not the face's: the other side alone sorts them
+        let rides = crate::blend::ride_to_point::riding_side(ops.solver());
+        for which_surf in (0..2).filter(|&side| rides != Some(side)) {
             st.tsect_pnts.clear();
             // :1587-1752 trim curve, closed test, split parameter, G1 points, rail ends
             let Some(pass) = c1_collect_points(ops, &mut cx, &mut st, which_surf)? else {
@@ -966,7 +970,13 @@ fn c1_collect_points(
     // continue along, for the names of the rail ends' feet on a closed base surface (an
     // edge use without one yet names nothing: it is not made here)
     let mut trim_ends = [None; 2];
+    // Not upstream (#16948): nor does the side that rides an edge up to a point: its feet are on
+    // the edge's pipe moved in onto the edge, which every angle of the fan closes on
+    let rides = crate::blend::ride_to_point::riding_side(ops.solver());
     for (s, ends) in trim_ends.iter_mut().enumerate() {
+        if rides == Some(s) {
+            continue;
+        }
         let trim = if s == which_surf {
             Some(uv_curve.clone())
         } else {
