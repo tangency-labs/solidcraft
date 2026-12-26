@@ -1338,7 +1338,7 @@ pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
 
 /// Whether the shown design's STEP export starts with its GD&T and dimensions included.
 fn step_pmi_default(app: &SolveApp) -> bool {
-    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+    STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
@@ -1450,7 +1450,7 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
         say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
-    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
+    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.has_pmi() {
         // Written without it: say so, so nobody sends the file on thinking it is there.
         line.push_str(" · ");
         line.push_str(tr!(language, "ui.exported_without_pmi"));

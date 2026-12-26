@@ -2805,7 +2805,7 @@ fn own_ends(b: &ModelBody, edge: usize) -> Option<[Vec3; 2]> {
 
 /// How a reference stands when what it names isn't found, by the features that made it: suppressed
 /// or rolled back, failed, or else lost, and why.
-fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
+pub(crate) fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
     let results = || model.results.iter().filter(|r| makers.iter().any(|m| m.0 == r.id));
     if results().any(|r| r.skipped) {
         return Status::Suppressed;

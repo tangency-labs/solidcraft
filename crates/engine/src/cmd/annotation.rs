@@ -115,10 +115,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("component?: id; pick: surface (a face or an edge) | size (a size dimension); characteristic → as drawing.gdt.choices: the component's standard, each characteristic with why_not, the options with why_not, needs_datum, the component's datum letters and the next free one. Or, in place of pick, plane: id; controls (as annotation.frame.add); datums?: [{letters}], in the frame's order (default: whichever of the component's fits) → the same for the picked face, edge or dimension itself, read off the exact model: shape (flat_face|cylinder_face|cone_face|sphere_face|torus_face|freeform_face|straight_edge|round_edge|diameter|width|unknown), and on a choice that doesn't fit it why_not and rule (shape_mismatch|self_datum|angle_mismatch|no_datum_axis|zone_shape, as annotation.check names them), or unchecked: why that can't be told. annotation.frame.add still accepts a choice a rule objects to; it refuses only a why_not without a rule. Read-only."),
     CommandSpec::new(LIST, "List Annotations", crate::checked!("annotation.list", list))
         .icon("list").noundo().read_only().contract(&LIST_CONTRACT).output(output_schema_for::<ListResult>)
-        .params("component?: id; plane?: id; kind?: frame|datum|dimension → items: [{kind, id, plane, component, record, text, references: [{kind: face|edge, body, name, path}], status, attention, frames}]: every frame, datum and plane dimension, with the faces and edges it references by persistent name. Read-only."),
+        .params("component?: id; plane?: id; kind?: frame|datum|dimension → items: [{kind, id, plane or sketch, component, record, text, references: [{kind: face|edge, body, name, path}], status, attention, frames}]: every frame, datum and plane dimension, then every dimension of an ordinary sketch that has a tolerance or is exact (sketch: the sketch's id; not with plane given), with the faces and edges it references by persistent name. attention says why one is on no face. Read-only."),
 ];
 
-fn json(value: impl serde::Serialize) -> Result<Value> {
+pub(super) fn json(value: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(EngineError::from)
 }
 
@@ -527,7 +527,8 @@ fn frame_item<'n>(
     Ok(ItemResult {
         kind: "frame".into(),
         id: frame.id.into(),
-        plane: plane.id,
+        plane: Some(plane.id),
+        sketch: None,
         component: plane.component,
         record: json(frame)?,
         text: frame.frame(standard).text().ok(),
@@ -642,7 +643,8 @@ fn datum_item<'n>(
     Ok(ItemResult {
         kind: "datum".into(),
         id: datum.id.into(),
-        plane: plane.id,
+        plane: Some(plane.id),
+        sketch: None,
         component: plane.component,
         record: json(datum)?,
         text: Some(datum.letters.clone()),
@@ -791,7 +793,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 items.push(ItemResult {
                     kind: "dimension".into(),
                     id: c.id.clone().into(),
-                    plane: plane.id,
+                    plane: Some(plane.id),
+                    sketch: None,
                     component: plane.component,
                     record: json(c)?,
                     text: measured.map(|v| dimension_text(c, v, scale)),
@@ -818,6 +821,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 items.push(frame_item(s, annotations, plane, || &now, frame)?);
             }
         }
+    }
+    if wants(KindParam::Dimension) && request.plane.is_none() {
+        items.extend(super::annotation_sketch::items(s, request.component)?);
     }
     json(ListResult { items })
 }
@@ -909,10 +915,10 @@ fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
     Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: Vec::new() }).filter(|r| !r.name.is_empty())
 }
 
-/// A plane dimension's text: its measured number (in the design's length unit, `scale` per mm, as the
+/// A plane or sketch dimension's text: its measured number (in the design's length unit, `scale` per mm, as the
 /// window shows it, or degrees for an angle; ⌀ for a diameter, R for a radius), then its tolerance as
 /// the view shows it.
-fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64, scale: f64) -> String {
+pub(super) fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64, scale: f64) -> String {
     use solidcraft_sketch::ConstraintKind;
     let angle = c.kind.is_angle();
     let deg = move |v: f64| if angle { v.to_degrees() } else { v * scale };

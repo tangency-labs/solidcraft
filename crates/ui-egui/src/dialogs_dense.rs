@@ -1071,7 +1071,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 );
                 fields.push(Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))));
             }
-            let has = app.session.doc.annotations.has_pmi();
+            let has = app.session.doc.has_pmi();
             *pmi &= has;
             let help = if !has {
                 tr!(app, "step_export.pmi_none")

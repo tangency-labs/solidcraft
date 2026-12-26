@@ -6353,6 +6353,30 @@ fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
     assert_eq!(pm(0.1, 0.0).suffix(mm), " +0.1/0");
 }
 
+/// A value shown without its sign, or an angle less a half turn, keeps the range its tolerance
+/// allows (#39134): -30° +1°/-2° allows 29° to 32° either way, 210° within 211° and 209° allows 29° to
+/// 31° between the lines. What reads as it is saved keeps its tolerance to the bit.
+#[test]
+fn a_tolerance_allows_the_same_range_beside_a_value_shown_without_its_sign_or_half_turn() {
+    let pm = |plus, minus| DimensionTolerance::PlusMinus { plus, minus };
+    let limits = |upper, lower| DimensionTolerance::Limits { upper, lower };
+    let fit = DimensionTolerance::Fit { fit: "H7".into() };
+    for (saved, value, shown, reads) in [
+        (pm(1.0, 2.0), 30.0, 30.0, pm(1.0, 2.0)),
+        (limits(30.1, 29.7), 30.0, 30.0, limits(30.1, 29.7)),
+        (pm(1.0, 2.0), -30.0, 30.0, pm(2.0, 1.0)),
+        (limits(-29.0, -32.0), -30.0, 30.0, limits(32.0, 29.0)),
+        (pm(1.0, 2.0), 210.0, 30.0, pm(1.0, 2.0)),
+        (limits(211.0, 209.0), 210.0, 30.0, limits(31.0, 29.0)),
+        (pm(1.0, 2.0), -210.0, 30.0, pm(2.0, 1.0)),
+        (limits(-209.0, -212.0), -210.0, 30.0, limits(32.0, 29.0)),
+        (fit.clone(), -20.0, 20.0, fit),
+    ] {
+        assert_eq!(saved.beside(value, shown), reads, "{saved:?} of {value} beside {shown}");
+        assert!(reads.validate(false).is_ok());
+    }
+}
+
 /// `Sketch::chain` follows each curve to the curves at its ends' roots (#28657).
 mod chain_adjacency {
     use super::*;
