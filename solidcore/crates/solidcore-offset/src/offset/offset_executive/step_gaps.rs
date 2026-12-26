@@ -1290,9 +1290,10 @@ impl OffsetExecutive {
         // where there is one. Both faces take the chord within the same tolerance, so that they
         // close the gap alike.
         //
-        // Only by the rules of a shell's second try: without them the chord on this face is
-        // taken.
-        let section = if pinched || (straight && !kernel.touching_wall_rules()) {
+        // Only by the rules of a shell's second try and (#41630) at a corner whose ends the
+        // trim chose, beside a round face: elsewhere the chord on this face is taken.
+        let settled = original_vertex.is_some_and(|v| self.settled_corners.contains(&v));
+        let section = if pinched || (straight && !settled && !kernel.touching_wall_rules()) {
             // (a face's outline touches itself at a pinched vertex: no section is sought there)
             None
         } else {
@@ -4615,7 +4616,7 @@ impl OffsetExecutive {
         tol: f64,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<Option<CornerSplit>> {
-        if pinches_an_outline(original, v0)? {
+        if self.settled_corners.contains(&v0) || pinches_an_outline(original, v0)? {
             return Ok(None);
         }
         let mut edges = crate::topology::vertex::edges(original, v0, None)?;

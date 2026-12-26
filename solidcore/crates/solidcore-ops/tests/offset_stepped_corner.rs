@@ -10,7 +10,7 @@
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::{draft, offset_faces, Body, BooleanOp, CheckLevel};
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 /// The solid over the polygon `points` of `plane`, from `start` to `end` along its normal.
 fn prism(plane: &Plane, points: &[[f64; 2]], start: f64, end: f64) -> Body {
@@ -121,4 +121,169 @@ fn a_wall_of_a_pocket_with_a_folded_floor_moves() {
     let wall = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
     offset_faces(&b, &order, &[wall.expect("a wall")], -1.5).unwrap();
     is_right(&b, left(1.5));
+}
+
+/// How far the parts of [`over_a_bend`] reach: along x to both ends, up and back.
+const BEND: [f64; 4] = [200.0, 240.0, 250.0, 400.0];
+
+/// A body over y > `front`, from the bottom up to z = 250, for x from -200 to 240: the front is
+/// y = 0 before x = 0 and y = `slope` x after it, and the bottom, level at x = 0, falls along an
+/// arc of radius `radii[0]` before x = 0 and of `radii[1]` after it (it rises where the radius is
+/// below zero, and is flat where it is 0). `hollow` cuts that body out of a block around it.
+fn over_a_bend(slope: f64, radii: [f64; 2], hollow: bool) -> Body {
+    let [left, right, top, back] = BEND;
+    let plan = [
+        [-left, 0.0],
+        [0.0, 0.0],
+        [right, slope * right],
+        [right, back],
+        [-left, back],
+    ];
+    let (from, to) = (-left - 60.0, right + 60.0);
+    let point = |x: f64, z: f64| Vec2::new(x, z);
+    let fall = |x: f64| {
+        let radius = radii[usize::from(x > 0.0)];
+        if radius == 0.0 {
+            0.0
+        } else {
+            radius - radius.signum() * (radius * radius - x * x).sqrt()
+        }
+    };
+    // the bottom's piece from x = `a` to `b`
+    let piece = |a: f64, b: f64| {
+        let radius = radii[usize::from(a + b > 0.0)];
+        if radius == 0.0 {
+            return Seg2::Line {
+                a: point(a, 0.0),
+                b: point(b, 0.0),
+            };
+        }
+        let angle = |x: f64| (radius - fall(x)).atan2(x);
+        Seg2::Arc {
+            center: point(0.0, -radius),
+            radius: radius.abs(),
+            start: angle(a),
+            sweep: angle(b) - angle(a),
+        }
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
+        a: point(a[0], a[1]),
+        b: point(b[0], b[1]),
+    };
+    let side = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                piece(from, 0.0),
+                piece(0.0, to),
+                line([to, -fall(to)], [to, top]),
+                line([to, top], [from, top]),
+                line([from, top], [from, -fall(from)]),
+            ],
+        },
+        holes: vec![],
+    };
+    let upright = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let body = combine(
+        prism(&Plane::XY, &plan, -300.0, 300.0),
+        extrude_planar_regions(&upright, &[side], -500.0, 500.0).unwrap(),
+        BooleanOp::Intersect,
+    );
+    if hollow {
+        let around = block([-250.0, 290.0], [-100.0, 450.0], [-100.0, 300.0]);
+        combine(around, body, BooleanOp::Subtract)
+    } else {
+        body
+    }
+}
+
+/// The volume of [`over_a_bend`]'s body with its first front wall moved out by `out[0]` and its
+/// second by `out[1]`. The walls then meet at x = c, and each piece of the body between the two
+/// ends, x = 0 and c has a depth linear in x times a height that is constant or an arc's:
+/// with s = sqrt(R^2 - x^2), the integral of s is (x s + R^2 asin(x / R)) / 2, and that of x s
+/// is -s^3 / 3.
+fn volume_over_a_bend(slope: f64, radii: [f64; 2], out: [f64; 2], hollow: bool) -> f64 {
+    let [left, right, top, back] = BEND;
+    let second = -out[1] * (1.0 + slope * slope).sqrt();
+    let c = (-out[0] - second) / slope;
+    assert!(-left < c && c < right, "the walls meet at x = {c}");
+    let mut ends = [-left, c.min(0.0), c.max(0.0), right];
+    ends.sort_by(f64::total_cmp);
+    let mut volume = 0.0;
+    for e in ends.windows(2) {
+        let middle = (e[0] + e[1]) / 2.0;
+        // depth: back - (a + b x)
+        let (a, b) = if middle < c {
+            (-out[0], 0.0)
+        } else {
+            (second, slope)
+        };
+        let radius = radii[usize::from(middle > 0.0)];
+        let (size, sign) = (radius.abs(), radius.signum());
+        let upto = |x: f64| {
+            let depth = (back - a) * x - b * x * x / 2.0;
+            if radius == 0.0 {
+                return top * depth;
+            }
+            // height: top + fall = top + radius - sign s
+            let s = (size * size - x * x).sqrt();
+            let under = (x * s + size * size * (x / size).asin()) / 2.0;
+            (top + radius) * depth - sign * ((back - a) * under + b * s.powi(3) / 3.0)
+        };
+        volume += upto(e[1]) - upto(e[0]);
+    }
+    if hollow {
+        540.0 * 550.0 * 400.0 - volume
+    } else {
+        volume
+    }
+}
+
+/// (tangency-labs/solidcraft#41630) Two front walls turn by a few degrees just where the bottom
+/// turns from flat to round. One of them moves by 2, so that they meet beside that line, over the
+/// flat part or over the round one. The bottom's two parts still meet along their line, which now
+/// ends on one wall, and the other wall's foot runs over both. Before, the bottom's flat part ran
+/// on to the new corner, 7.71 off in the first case and with no message, or the move was refused.
+#[test]
+fn a_wall_moves_over_a_bottom_that_turns_from_flat_to_round() {
+    // the issue's own part and its volume
+    let turn = -10.0_f64 / 240.0;
+    let of_issue = volume_over_a_bend(turn, [0.0, 1200.0], [0.0, -2.0], false);
+    assert!((of_issue - 44_975_230.30).abs() < 0.01, "{of_issue}");
+
+    let mut failures = Vec::new();
+    for degrees in [-2.385_944_f64, -1.0, 5.0] {
+        let slope = degrees.to_radians().tan();
+        for radii in [[0.0, 1200.0], [0.0, -1200.0], [1500.0, 0.0]] {
+            for hollow in [false, true] {
+                for (wall, out) in [(0, -2.0), (0, 2.0), (1, -2.0), (1, 2.0)] {
+                    let case = format!("{degrees} deg, {radii:?}, {hollow}, wall {wall} by {out}");
+                    let b = over_a_bend(slope, radii, hollow);
+                    is_right(&b, volume_over_a_bend(slope, radii, [0.0; 2], hollow));
+                    let order = b.to_record().unwrap().1;
+                    let x: f64 = [-100.0, 120.0][wall];
+                    let at = [x, slope * x.max(0.0), 100.0];
+                    let face = b.face_at(&order, at, 1e-3).unwrap().expect("a wall");
+                    // out of the body is into the block around the hollow
+                    let distance = if hollow { -out } else { out };
+                    if let Err(e) = offset_faces(&b, &order, &[face], distance) {
+                        failures.push(format!("{case}: {e}"));
+                        continue;
+                    }
+                    let mut moved = [0.0; 2];
+                    moved[wall] = out;
+                    let want = volume_over_a_bend(slope, radii, moved, hollow);
+                    let (got, report) =
+                        (b.volume(1e-10).unwrap(), b.check(CheckLevel::All).unwrap());
+                    if !report.is_valid() || (got - want).abs() > 1e-8 * want {
+                        failures.push(format!("{case}: {got}, not {want} {}", report.text));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

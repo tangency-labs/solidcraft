@@ -980,6 +980,12 @@ pub trait OffsetExecutive<O> {
     fn note_dropped_end(&mut self, original: O, vertex: O) {
         let _ = (original, vertex);
     }
+
+    /// Not upstream (#41630): the ends of the edges at `vertex` of the original were read from
+    /// the side its new corner lies on: no later step chooses them again.
+    fn note_settled_corner(&mut self, vertex: O) {
+        let _ = vertex;
+    }
     /// Not upstream: whether original face `face` is a face of two edges whose offset is
     /// empty, its neighbours' offsets mated across it (`empty_lens`); `false` unless the
     /// adapter says so.
@@ -4529,6 +4535,24 @@ fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Resul
 /// 30. Moves were refused for it at angles up to 11 degrees.
 const BLUNT_EDGE_DEG: f64 = 30.0;
 
+/// Not upstream (#41630): a corner of two walls on a tangent edge
+/// ([`OffsetGeometryCreation::walls_on_tangent_edge`]).
+struct WallsOnTangentEdge<O> {
+    /// The tangent edge.
+    tangent: O,
+    /// Its two faces.
+    faces: [O; 2],
+    /// Each of the two faces' edge with the wall beside it.
+    rims: [O; 2],
+    /// The walls, each beside the face of the same place.
+    walls: [O; 2],
+    /// The walls' own edge.
+    upright: O,
+    /// Whether the two faces' outline, on the side of the walls they lie on, has an outward
+    /// corner there: less than half a turn from one wall to the other.
+    corner_out: bool,
+}
+
 impl OffsetGeometryCreation {
     /// `SmOffsetGeometryCreation(dOffsetDistance, dThisApproxTol3d)`: tangency
     /// tolerance 2 degrees, analytics made.
@@ -6532,35 +6556,15 @@ impl OffsetGeometryCreation {
         let Some(g) = kept else {
             return Ok(None);
         };
-        let Some(gh) = brep.edge_create_trimmed_nurbs_curve(k, g)? else {
-            return Ok(None);
-        };
-        let CurveKind::BSpline(g_curve) = curve_of(brep, gh)?.kind() else {
-            return Ok(None);
-        };
-        let g_curve = g_curve.clone();
         let at = brep.vertex_point(vertex)?;
         let own = curve_of(brep, curve)?;
         let own_ivl = own.natural_interval();
         let reach = distance(own.evaluate_point(k, own_ivl.min())?, at)
             .max(distance(own.evaluate_point(k, own_ivl.max())?, at));
-        if !(reach.is_finite() && reach > 0.0) {
+        let Some(run_h) = Self::edge_run_on(k, brep, g, reach)? else {
             return Ok(None);
-        }
-        let mut run_on = g_curve;
-        for end in [
-            crate::nurbs::crv_adv::p1::CurveEnd::Start,
-            crate::nurbs::crv_adv::p1::CurveEnd::End,
-        ] {
-            let Some(longer) =
-                run_on.create_extended_curve_by_distance(reach, end, ContinuityType::G1)?
-            else {
-                return Ok(None);
-            };
-            run_on = longer;
-        }
+        };
         let tol = max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
-        let run_h = store_curve(brep, Curve::from(run_on))?;
         let run = curve_of(brep, run_h)?;
         let own = curve_of(brep, curve)?;
         let roots: SolutionArray<O> = own.global_curve_intersect(
@@ -6598,6 +6602,300 @@ impl OffsetGeometryCreation {
             }
         }
         Ok(Some(t))
+    }
+
+    /// Not upstream (#41630): the end on `curve`, the offset curve of `base_edge`, at `vertex`,
+    /// where the vertex is a corner of two walls on a tangent edge between two faces that keep
+    /// their surfaces (a bottom that turns from flat to round where the front bends), and one
+    /// wall moved. The walls then meet beside the tangent edge, over one of its two faces, and the
+    /// tangent edge ends on one wall only: of the two places where the walls' new surfaces cross it, at
+    /// the first from its far end where the two faces' outline has an outward corner there, at
+    /// the last where it has an inward one. The new corner lies over the face beside the *other* wall. So the walls' edge
+    /// ends on that face, and that face's edge with the other wall ends on the wall the tangent
+    /// edge ends on.
+    ///
+    /// `None` for the edge that ends on the tangent edge itself
+    /// ([`Self::end_on_kept_tangent_edge`]), at any other vertex, and where a crossing is
+    /// missing or the two are one.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads, the curve copies, the extensions and the evaluations.
+    #[allow(clippy::too_many_arguments)]
+    fn end_beside_kept_tangent_edge<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        vertex: O,
+        base_edge: O,
+        curve: O,
+        tan_tol_deg: f64,
+    ) -> Result<Option<f64>> {
+        let Some(corner) = Self::walls_on_tangent_edge(k, brep, executive, vertex, tan_tol_deg)?
+        else {
+            return Ok(None);
+        };
+        let at = brep.vertex_point(vertex)?;
+        let mut reach = 0.0_f64;
+        for e in brep.vertex_edges(vertex)? {
+            if let Some(far) = brep.edge_other_vertex(e, vertex)? {
+                reach = reach.max(distance(brep.vertex_point(far)?, at));
+            }
+        }
+        let tol = max2(
+            brep.edge_tolerance(corner.tangent)?,
+            self.this_approx_tol_3d,
+        );
+        let Some(run) = Self::edge_run_on(k, brep, corner.tangent, reach)? else {
+            return Ok(None);
+        };
+        let mut crossings = [0.0_f64; 2];
+        let mut points = [at; 2];
+        for ((wall, t), point) in corner.walls.iter().zip(&mut crossings).zip(&mut points) {
+            let Some(cut) =
+                Self::cut_nearest(k, brep, executive, run, (corner.upright, *wall), at)?
+            else {
+                return Ok(None);
+            };
+            *t = cut;
+            *point = curve_of(brep, run)?.evaluate_point(k, cut)?;
+            for f in corner.faces {
+                if !Self::lies_on_face_surface(k, brep, f, *point, tol)? {
+                    return Ok(None);
+                }
+            }
+        }
+        let [t0, t1] = crossings;
+        if distance(points[0], points[1]) <= 10.0 * tol {
+            return Ok(None);
+        }
+        // the tangent edge's curve runs to the vertex or away from it
+        let run_curve = curve_of(brep, run)?;
+        let ivl = run_curve.natural_interval();
+        let to_start = distance(run_curve.evaluate_point(k, ivl.min())?, at);
+        let to_end = distance(run_curve.evaluate_point(k, ivl.max())?, at);
+        let runs_to = to_end < to_start;
+        let first_is_last = (t0 > t1) == runs_to;
+        // whether the tangent edge ends on the first wall
+        let on_first = first_is_last != corner.corner_out;
+        let [f0, f1] = corner.faces;
+        let [w0, w1] = corner.walls;
+        let [e0, e1] = corner.rims;
+        // the wall the tangent edge ends on, the face beside the other one and that face's rim
+        let (wall, face, rim) = if on_first { (w0, f1, e1) } else { (w1, f0, e0) };
+        let by = if base_edge == corner.tangent || base_edge == rim {
+            (corner.upright, wall)
+        } else if base_edge == corner.upright {
+            (corner.tangent, face)
+        } else {
+            return Ok(None);
+        };
+        let end = Self::cut_nearest(k, brep, executive, curve, by, at)?;
+        if end.is_some() {
+            executive.note_settled_corner(vertex);
+        }
+        Ok(end)
+    }
+
+    /// Not upstream (#41630): the corner at `vertex` where four edges meet: one between two
+    /// faces that keep their surfaces and are tangent along it, across from it the edge of two
+    /// other faces (the walls), not tangent, and between them each wall's edge with the face
+    /// beside it. `None` at any other vertex, and where neither wall moves.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    fn walls_on_tangent_edge<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        vertex: O,
+        tan_tol_deg: f64,
+    ) -> Result<Option<WallsOnTangentEdge<O>>> {
+        let edges = brep.vertex_edges(vertex)?;
+        if edges.len() != 4 {
+            return Ok(None);
+        }
+        let mut sided: Vec<(O, [O; 2], O)> = Vec::new();
+        for &e in &edges {
+            let (&[a, b], Some(&eu)) = (
+                brep.edge_faces(e)?.as_slice(),
+                brep.edge_edgeuses(e)?.first(),
+            ) else {
+                return Ok(None);
+            };
+            if a == b || sided.iter().any(|&(other, ..)| other == e) {
+                return Ok(None);
+            }
+            sided.push((e, [a, b], eu));
+        }
+        if !sided
+            .iter()
+            .any(|(_, faces, _)| faces.iter().any(|&f| executive.moves_face_surface(f)))
+        {
+            return Ok(None);
+        }
+        let mut tangent = None;
+        for &(e, faces, eu) in &sided {
+            if brep.edgeuse_is_tangent_sector(k, eu, tan_tol_deg)?
+                && tangent.replace((e, faces)).is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let Some((tangent, faces)) = tangent else {
+            return Ok(None);
+        };
+        if faces.iter().any(|&f| executive.moves_face_surface(f)) {
+            return Ok(None);
+        }
+        let [f0, f1] = faces;
+        // the one edge of `face` here besides the tangent one, and the wall beyond it
+        let beside = |face: O| {
+            let mut found = sided
+                .iter()
+                .filter(|(e, of, _)| *e != tangent && of.contains(&face));
+            let &(e, [a, b], _) = found.next()?;
+            found
+                .next()
+                .is_none()
+                .then_some((e, if a == face { b } else { a }))
+        };
+        let (Some((e0, w0)), Some((e1, w1))) = (beside(f0), beside(f1)) else {
+            return Ok(None);
+        };
+        let Some(&(upright, _, eu)) = sided
+            .iter()
+            .find(|(_, of, _)| w0 != w1 && of.contains(&w0) && of.contains(&w1))
+        else {
+            return Ok(None);
+        };
+        // seen from one side of the shell, the walls bound the two faces as their own edge runs
+        // where the rims are convex, and the other way round where they are concave
+        let Some(across) = brep.edgeuse_radial(eu)? else {
+            return Ok(None);
+        };
+        let upright_convex = brep.edgeuse_is_convex_radial_sector(k, eu, 10)?;
+        let mut corner_out = [false; 2];
+        for (use_of_wall, out) in [eu, across].into_iter().zip(&mut corner_out) {
+            let side = brep.edgeuse_faceuse(use_of_wall)?;
+            let rim = if brep.edgeuse_face(use_of_wall)? == Some(w0) {
+                e0
+            } else {
+                e1
+            };
+            let mut on_side = None;
+            for u in brep.edge_edgeuses(rim)? {
+                if on_side.is_none() && side.is_some() && brep.edgeuse_faceuse(u)? == side {
+                    on_side = Some(u);
+                }
+            }
+            let Some(u) = on_side else {
+                return Ok(None);
+            };
+            *out = brep.edgeuse_is_convex_radial_sector(k, u, 10)? == upright_convex;
+        }
+        let [out0, out1] = corner_out;
+        if out0 != out1 {
+            return Ok(None);
+        }
+        Ok(Some(WallsOnTangentEdge {
+            tangent,
+            faces,
+            rims: [e0, e1],
+            walls: [w0, w1],
+            upright,
+            corner_out: out0,
+        }))
+    }
+
+    /// Not upstream (#41630): the curve of edge `edge`, stored, run on by `reach` past both its
+    /// ends; `None` where it has no NURBS form or cannot be extended.
+    ///
+    /// # Errors
+    ///
+    /// Those of the curve copy and the extension.
+    fn edge_run_on<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        edge: O,
+        reach: f64,
+    ) -> Result<Option<O>> {
+        if !(reach.is_finite() && reach > 0.0) {
+            return Ok(None);
+        }
+        let Some(own) = brep.edge_create_trimmed_nurbs_curve(k, edge)? else {
+            return Ok(None);
+        };
+        let CurveKind::BSpline(own) = curve_of(brep, own)?.kind() else {
+            return Ok(None);
+        };
+        let mut run_on = own.clone();
+        for end in [
+            crate::nurbs::crv_adv::p1::CurveEnd::Start,
+            crate::nurbs::crv_adv::p1::CurveEnd::End,
+        ] {
+            let Some(longer) =
+                run_on.create_extended_curve_by_distance(reach, end, ContinuityType::G1)?
+            else {
+                return Ok(None);
+            };
+            run_on = longer;
+        }
+        Ok(Some(store_curve(brep, Curve::from(run_on))?))
+    }
+
+    /// Not upstream (#41630): where `curve` crosses the new surface of `face`, extended, a face
+    /// at edge `edge`: the crossing nearest `at`, `None` without one or without an offset face.
+    ///
+    /// # Errors
+    ///
+    /// Those of the extension and the evaluations; of the intersection an unported call and a
+    /// cancellation only.
+    fn cut_nearest<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        curve: O,
+        (edge, face): (O, O),
+        at: Point3,
+    ) -> Result<Option<f64>> {
+        let mut moved = None;
+        for eu in brep.edge_edgeuses(edge)? {
+            if moved.is_none() && brep.edgeuse_face(eu)? == Some(face) {
+                if let Some(eu) = executive.offset_edgeuse(eu) {
+                    moved = brep.edgeuse_face(eu)?;
+                }
+            }
+        }
+        let Some(face) = moved else {
+            return Ok(None);
+        };
+        let tol = brep.brep_tolerance(face)?;
+        let surface = brep
+            .face_surface(face)?
+            .ok_or(dangling("face without surface"))?;
+        let (surface, domain) = executive.get_create_extended_surface(k, brep, surface)?;
+        let ivl = curve_of(brep, curve)?.natural_interval();
+        let Some(roots) = ignore_soft(surface_global_curve_intersect(
+            k, brep, surface, &domain, curve, &ivl, tol,
+        ))?
+        else {
+            return Ok(None);
+        };
+        let mut best: Option<(f64, f64)> = None;
+        for root in roots.as_slice() {
+            if root.solution_type != SolutionType::SingleValue {
+                continue;
+            }
+            let t = root.start.param(0)?;
+            let gap = distance(curve_of(brep, curve)?.evaluate_point(k, t)?, at);
+            if best.is_none_or(|(_, least)| gap < least) {
+                best = Some((t, gap));
+            }
+        }
+        Ok(best.map(|(t, _)| t))
     }
 
     /// Not upstream (#34027): whether `point` lies within `tol` of the surface of face `f`
@@ -7015,6 +7313,30 @@ impl OffsetGeometryCreation {
                         periodic_ends.extend(events);
                         continue;
                     }
+                }
+            }
+
+            // Not upstream (#41630): where that edge's vertex is a corner of two walls and the
+            // walls come to meet beside the edge, not on it, the other edges end by the side
+            // the new corner lies on
+            if executive.is_local_operation() && !brep.edge_is_closed(base_edge)? {
+                if let Some(param) = self.end_beside_kept_tangent_edge(
+                    k,
+                    brep,
+                    executive,
+                    base_vertex,
+                    base_edge,
+                    curve_3d,
+                    tan_tol_deg,
+                )? {
+                    trim_ivl.add_value(param);
+                    if let Some(end) = ends.get_mut(i) {
+                        *end = param;
+                    }
+                    if let Some(cut) = cuts.get_mut(i) {
+                        *cut = true;
+                    }
+                    continue;
                 }
             }
 

@@ -414,6 +414,10 @@ pub struct OffsetExecutive {
     /// Not upstream (#24625): the source uses whose mated offset had for its end at the
     /// vertex only the vertex's drop (no neighbour's offset bounds it there), with the vertex.
     pub(super) dropped_ends: BTreeSet<(EdgeuseId, VertexId)>,
+    /// Not upstream (#41630): the original's corners of two walls on a tangent edge whose
+    /// edges' ends the trim chose (`end_beside_kept_tangent_edge`): `curved_corner_split`
+    /// can't tell there which face the new corner lies over, two of its faces being tangent.
+    pub(super) settled_corners: BTreeSet<VertexId>,
     /// Not upstream: the original faces of two edges whose offset is empty, their
     /// neighbours' offsets mated across them (`eliminate_empty_lenses`).
     pub(super) eliminated_lenses: BTreeSet<FaceId>,
@@ -650,6 +654,7 @@ impl OffsetExecutive {
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
+            settled_corners: BTreeSet::new(),
             open_lens_vertices: BTreeSet::new(),
             open_lens_rings: Vec::new(),
             open_lens_steps: Vec::new(),
