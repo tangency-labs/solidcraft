@@ -13,8 +13,8 @@
 # listed twice, on `used` where the reader's code (crates/kernel-solidcore/src/step_in and
 # solidcore/crates/solidcore-step, without the writer) has no such name, on another state where it
 # has one, and when more lines say `silent` than at the merge base. Change the state of a record in the
-# pull request that changes what the reader does with it. Where `named` or `helper` was wrong from the
-# start and `silent` is right, CORRECTED in xtask/src/step_records.rs takes the record and why.
+# pull request that changes what the reader does with it. A line that said `named` or `helper` by
+# mistake may become `silent` with an entry in this head: `# corrected: <record type>: <why>`.
 a3m_data_quality_criteria_representation helper 4-4 quality reports
 a3m_data_quality_criterion helper 4-4 quality reports
 a3m_data_quality_criterion_specific_applied_value helper 4-4 quality reports
