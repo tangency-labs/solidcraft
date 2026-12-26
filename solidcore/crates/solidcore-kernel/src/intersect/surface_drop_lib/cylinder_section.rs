@@ -62,14 +62,16 @@
 //! piece's denominator has positive Bezier weights (a piece is halved up to
 //! [`MAX_HALVINGS`] times to get there) and the weights fit NLib's range; and the UV
 //! curve lifted onto the surface is within [`ON_SURFACE_REL`] (relative to the model's
-//! size) of the curve at sampled parameters. Otherwise the answer is `None` and the
+//! size) of the curve at sampled parameters; and on a cone the body check takes its shape
+//! ([`check_takes`]). Otherwise the answer is `None` and the
 //! drop traces as upstream. No recursion: the pieces wait on an explicit list, bounded
 //! by the halvings.
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result, SolidError};
+use crate::geom::assert_array::ObjectKey;
 use crate::geom::extent1d::Extent1d;
-use crate::geom::extent2d::Extent2d;
+use crate::geom::extent2d::{Extent2d, SS_NONE};
 use crate::geom::revolve_plane::bernstein_roots;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::vector2d::Point2;
@@ -961,7 +963,29 @@ pub(crate) fn exact_uv_curve(
     {
         return Ok(None);
     }
+    // (a cylinder's sections keep their exact curve: it has no pole)
+    if !cone.is_cylinder() && !check_takes(k, surface, &uv_curve)? {
+        return Ok(None);
+    }
     Ok(Some(uv_curve))
+}
+
+/// Whether the body check takes `uv_curve` as a trim on `surface`: its control polygon does not
+/// turn to follow a pole (edge use test #20) and it passes the check of a UV curve on its
+/// surface (`SmBSplineCurve::AssertValid`, whose test #11 is the least speed).
+///
+/// The curve can be on the section to round-off and still fail either. Near the apex the
+/// section's angle turns fast, and the few control points of a rational piece step along the
+/// apex's side of the domain and off it again, where the trace's many short cubic spans do not.
+fn check_takes(k: &Kernel, surface: &Surface, uv_curve: &BSplineCurve) -> Result<bool> {
+    let sing = surface.get_singularities(k, false, false)?.singular;
+    if sing != SS_NONE {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        if uv_curve.dog_leg_near_sides(sing, &domain)?.is_some() {
+            return Ok(false);
+        }
+    }
+    uv_curve.assert_valid_on(k, None, false, ObjectKey(0), Some(surface))
 }
 
 #[cfg(test)]
@@ -1129,14 +1153,19 @@ mod tests {
     }
 
     /// The whole section, from the seam round to the seam, a plane leaning 20 degrees cuts
-    /// `depth` below the apex of a cone of base radius 15 and height 20, for a cone whose
-    /// first row is its base, one whose first row is its apex, and a frustum. The apex is at
-    /// (30, 20, 20). With `x^2 + y^2 = m^2 z^2` (m = 3/4) and the plane's axes e = (1, 0, 0)
+    /// `depth` below the apex of a cone of base radius 15 and height 20, both times `size`, for
+    /// a cone whose first row is its base, one whose first row is its apex, and a frustum. The
+    /// apex is at (30, 20, 20). With `x^2 + y^2 = m^2 z^2` (m = 3/4) and the plane's axes e = (1, 0, 0)
     /// and f = (0, c, -s), the section is the ellipse with centre `depth s c (1 + m^2) / q`
     /// along f and semi-axes `depth m / sqrt(q)` along e and `depth m / q` along f, where
     /// `q = c^2 - m^2 s^2`. It starts at its vertex on f, which is at angle 90 degrees, and so
     /// does each cone, its seam `off_seam` past there round the axis.
-    fn cone_sections(k: &Kernel, depth: f64, off_seam: f64) -> Vec<(Surface, Extent2d, Curve)> {
+    fn cone_sections(
+        k: &Kernel,
+        size: f64,
+        depth: f64,
+        off_seam: f64,
+    ) -> Vec<(Surface, Extent2d, Curve)> {
         let apex = Point3::new(30.0, 20.0, 20.0);
         let (s, c) = (0.342_020_143_325_668_7, 0.939_692_620_785_908_4);
         let m2 = 9.0 / 16.0;
@@ -1154,13 +1183,25 @@ mod tests {
             Surface::from(cone)
         };
         [
-            cone(apex + down * 20.0, Vec3::Z.cross(seam), 15.0, 0.0, 20.0),
-            cone(apex, down.cross(seam), 0.0, 15.0, 20.0),
+            cone(
+                apex + down * (20.0 * size),
+                Vec3::Z.cross(seam),
+                15.0 * size,
+                0.0,
+                20.0 * size,
+            ),
+            cone(apex, down.cross(seam), 0.0, 15.0 * size, 20.0 * size),
             // its apex is outside, so only a section below its top is on it
-            cone(apex + down * 20.0, Vec3::Z.cross(seam), 15.0, 0.375, 19.5),
+            cone(
+                apex + down * (20.0 * size),
+                Vec3::Z.cross(seam),
+                15.0 * size,
+                0.375 * size,
+                19.5 * size,
+            ),
         ]
         .into_iter()
-        .take(if depth > 1.0 { 3 } else { 2 })
+        .take(if depth > size { 3 } else { 2 })
         .map(|cone| {
             let domain = cone.natural_uv_domain_with_nurb(k).unwrap();
             let section = Ellipse::new(
@@ -1248,7 +1289,7 @@ mod tests {
         let k = Kernel::default();
         let whole = Extent1d::from_min_max(0.0, 1.0);
         for depth in [0.00002, 0.0001, 0.01, 2.0] {
-            for (i, (s, d, c)) in cone_sections(&k, depth, 0.0).iter().enumerate() {
+            for (i, (s, d, c)) in cone_sections(&k, 1.0, depth, 0.0).iter().enumerate() {
                 let label = format!("depth {depth} cone {i}");
                 let uv = exact_uv_curve(&k, s, d, c, &whole, ZONE_TOL_3D).unwrap();
                 let uv = uv.unwrap_or_else(|| panic!("{label}: no exact UV curve"));
@@ -1259,6 +1300,19 @@ mod tests {
                 let period = d.u_interval().length();
                 assert!((turn - period).abs() < 1e-7 * period, "{label}: {turn}");
             }
+        }
+    }
+
+    /// #34987: a section 2.5 below the apex of a cone 200 high is within a fiftieth of its
+    /// height from the apex, and its exact UV curve's control polygon turns there by 76 degrees
+    /// off the apex's side of the domain. The body check refuses that as a trim: it is traced.
+    #[test]
+    fn a_cone_section_whose_exact_curve_the_check_refuses_is_traced() {
+        let k = Kernel::default();
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        for (i, (s, d, c)) in cone_sections(&k, 10.0, 2.5, 0.0).iter().enumerate() {
+            let uv = exact_uv_curve(&k, s, d, c, &whole, ZONE_TOL_3D).unwrap();
+            assert!(uv.is_none(), "cone {i}: exact");
         }
     }
 
@@ -1290,7 +1344,7 @@ mod tests {
     fn a_cone_section_at_the_apex_or_across_the_seam_is_traced() {
         let k = Kernel::default();
         let whole = Extent1d::from_min_max(0.0, 1.0);
-        for (s, d, c) in &cone_sections(&k, 0.01, 0.1) {
+        for (s, d, c) in &cone_sections(&k, 1.0, 0.01, 0.1) {
             assert!(exact_uv_curve(&k, s, d, c, &whole, ZONE_TOL_3D)
                 .unwrap()
                 .is_none());
