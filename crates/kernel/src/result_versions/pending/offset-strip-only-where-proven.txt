@@ -1,1 +1,0 @@
-offset: the blend run-out module's swallowed-chain plan no longer takes strips (blend-strip-only-where-proven); the offset put-back shares the crate

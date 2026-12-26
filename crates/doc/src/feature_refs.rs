@@ -253,6 +253,11 @@ impl FeatureKind {
             }
             Ref::Body(_) => {}
         });
+        // The axis a revolve or coil turns about can be a line of another sketch. The feature is not
+        // built from that sketch (`input_sketches`), so the walk does not list it.
+        if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } | FeatureKind::Coil { axis_ref: Some(axis), .. } = self {
+            axis.remap_owner(ids);
+        }
     }
 
     /// Point references to bodies (by name) at their copies.
