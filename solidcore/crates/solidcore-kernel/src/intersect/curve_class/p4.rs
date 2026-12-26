@@ -88,9 +88,10 @@
 //!   `GetLoopCrossings` reads the turn from a sector's first to its second direction off those
 //!   two directions. Where the edges leave the vertex tangent to each other that turn is
 //!   nothing or everything by the last digits, and a curve arriving opposite the tip of a
-//!   crescent was read as inside its face. Such a sector is read from where its edges have
-//!   parted instead (`cusp_is_sliver`); unless the face lies between them there, upstream's
-//!   reading stands.
+//!   crescent was read as inside its face. A turn read as everything holds nothing where the
+//!   edges, once they have parted, have the face between them (`cusp_is_sliver`). A turn read
+//!   as nothing holds the directions inside it as upstream's does: a corner can be that thin
+//!   in the surface's parameters alone.
 //! - **Recursion.** None.
 
 use super::p1::{missing_defect, EVAL_1ST};
@@ -2175,14 +2176,22 @@ impl<O: ClassObject> CurveClassification<O> {
                 let end_rad = ccw_angle(sector.end_edge_uv_tan)?;
                 let mut ivl = PeriodicExtent1d::full(TWO_PI);
                 ignore_status(ivl.set_min_max(beg_rad, end_rad, Some(TWO_PI), false))?;
-                slivers.push(cusp_is_sliver(c.k, c.geometry, &sector)?);
+                // the way back along the first edge is inside only where the turn is everything
+                let back_rad = if beg_rad < PI {
+                    beg_rad + PI
+                } else {
+                    beg_rad - PI
+                };
+                let wraps = ivl.contains_value(back_rad);
+                slivers.push(wraps && cusp_is_sliver(c.k, c.geometry, &sector)?);
                 sectors.push(sector);
                 sector_ivl_rad.push(ivl);
             }
 
             // for every VertexSector - check arrival/departure SectorIvl-AngRad containment
             for ((sector, ivl_rad), sliver) in sectors.iter().zip(&sector_ivl_rad).zip(&slivers) {
-                // a direction the tangency test below does not catch is outside a sliver
+                // Read as everything, a sliver holds none of the directions the tangency test
+                // below does not catch. Read as the narrow turn it is, it keeps those inside it.
                 let holds = |ang_rad: f64| !sliver && ivl_rad.contains_value(ang_rad);
                 let vertex_uv = sector.beg_edge_uv_point;
                 let beg_pn = Self::directional_pn(k, c, vertex_uv, sector.beg_edge_uv_tan)?;
@@ -2582,6 +2591,179 @@ struct TouchContext<'a, O, G> {
 mod tests {
     use super::*;
     use crate::curve::line::Line;
+    use crate::intersect::point_class::ClassObjectKind;
+
+    /// A handle of [`thin_corner`]'s B-rep, or the curve classified.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum H {
+        Entity(EntityRef),
+        Curve,
+    }
+
+    impl ClassObject for H {
+        fn class_kind(&self) -> ClassObjectKind {
+            match self {
+                Self::Entity(EntityRef::Vertex(_)) => ClassObjectKind::Vertex,
+                Self::Entity(EntityRef::Edge(_)) => ClassObjectKind::Edge,
+                Self::Entity(_) => ClassObjectKind::Face,
+                Self::Curve => ClassObjectKind::Curve,
+            }
+        }
+    }
+
+    /// A one-face B-rep and the curve classified against it.
+    struct OneFace {
+        brep: Brep,
+        curve: Curve,
+    }
+
+    impl ClassGeometry<H> for OneFace {
+        fn curve(&self, o: H) -> Option<&Curve> {
+            (o == H::Curve).then_some(&self.curve)
+        }
+        fn surface(&self, _: H) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: H) -> Option<&crate::surface::volume::Volume> {
+            None
+        }
+        fn point(&self, _: H) -> Option<Point3> {
+            None
+        }
+        fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+            match o {
+                H::Entity(e) => Some((&self.brep, e)),
+                H::Curve => None,
+            }
+        }
+        fn topology_handle(&self, e: EntityRef) -> Option<H> {
+            Some(H::Entity(e))
+        }
+    }
+
+    /// The triangle (0, 0), (10, 0), (10, 0.8) on the plane (u, 100 v, 0): its corner at the
+    /// origin is 4.6 degrees wide, and 8e-4 wide in the plane's parameters.
+    fn thin_corner(k: &mut Kernel) -> (Brep, FaceId) {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::plane::p1::Plane;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        let domain = Extent2d::from_bounds(-20.0, -1.0, 20.0, 1.0);
+        let scale = Vec2::new(1.0, 100.0);
+        let mut plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, scale, &domain);
+        plane.make_nurb().expect("the plane's net");
+        let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 0.008)].map(|(u, v)| Point3::new(u, v, 0.0));
+        let sides = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| {
+            let side = BSplineCurve::create_line_segment(2, corners[i], corners[j]);
+            Curve::from(side.expect("a side"))
+        });
+        let input = FaceCurvesInput {
+            loops: vec![3],
+            curves_3d: None,
+            uv_curves: Some(sides.to_vec()),
+            orientations: vec![OrientType::Same; 3],
+            loop_points: Vec::new(),
+        };
+        let mut b = Brep::new_with_infinite_region().expect("a B-rep");
+        let region = b.infinite_region();
+        let mut state = ArenaNotifyState::new(&b);
+        let this_face = |face| arena_identity(CacheObject::Face(face));
+        let made = make_face_with_curves(
+            k,
+            &mut b,
+            region,
+            input,
+            Surface::from(plane),
+            &domain,
+            OrientType::Same,
+            None,
+            &this_face,
+            &mut state.env(None),
+        );
+        let face = made.expect("the triangle").face.expect("its face");
+        (b, face)
+    }
+
+    /// #41230: a corner that is thin in the surface's parameters only is a wedge a curve can run
+    /// inside of, though [`cusp_is_sliver`] finds the face between its two edges as it does at the
+    /// tip of a crescent. A line along the middle of the wedge leaves into the face, or arrives
+    /// from it; beside the wedge, 1.4 degrees past either edge, it does neither.
+    #[test]
+    fn a_line_inside_a_corner_thin_in_the_parameters_runs_in_the_face() {
+        use CrvDirOnFaceType::{In, Out};
+        let mut k = Kernel::default();
+        let (brep, face) = thin_corner(&mut k);
+        let corner = crate::topology::brep::p1::vertices(&brep, None)
+            .expect("its corners")
+            .into_iter()
+            .find(|&v| topo_vertex::point(&brep, v).is_ok_and(|p| p.length() < 1e-12))
+            .expect("the corner at the origin");
+        let line = |along: Vec3| Curve::from(Line::from_points(-along, along, 3));
+        let mut geometry = OneFace {
+            brep,
+            curve: line(Vec3::X),
+        };
+        // the line's slope across the wedge, and whether it runs into the face or out of it
+        for (slope, inside) in [(0.04, true), (0.02, true), (0.105, false), (-0.025, false)] {
+            for leaves in [true, false] {
+                let along = Vec3::new(5.0, 5.0 * slope, 0.0) * if leaves { 1.0 } else { -1.0 };
+                geometry.curve = line(along);
+                let geometry = &geometry;
+                let brep = &geometry.brep;
+                let mut class = CurveClassification::<H>::new(&k);
+                class.set_size(&k, 2).expect("two intervals");
+                for i in 0..2 {
+                    let from = 0.5 * f64::from(u8::from(i == 1));
+                    let interval = class.at_mut(i).expect("an interval");
+                    interval.interval = Extent1d::from_min_max(from, from + 0.5);
+                    let end = if i == 0 {
+                        &mut interval.end
+                    } else {
+                        &mut interval.start
+                    };
+                    let at = Some(H::Entity(EntityRef::Vertex(corner)));
+                    end.set_class_object(PointClassType::Vertex, at);
+                }
+                let on = H::Entity(EntityRef::Face(face));
+                let side = face_upward_faceuse(geometry, on, OP_CROSS).expect("its upper side");
+                let at = H::Entity(EntityRef::Vertex(corner));
+                let vertexuses = vertex_vertexuses_of_face(geometry, at, Some(on), side);
+                let vertexuses = vertexuses.expect("the corner's uses");
+                assert_eq!(vertexuses.len(), 1, "one corner on that side");
+                let sector = vertexuse_compute_uv_sector(&k, geometry, vertexuses[0]);
+                assert!(cusp_is_sliver(&k, geometry, &sector.expect("its sector")).expect("read"));
+                let surface = face_p2::surface(brep, face).expect("the plane");
+                let context = TouchContext {
+                    k: &k,
+                    geometry,
+                    surface: surface.expect("the plane"),
+                    face: Some(on),
+                    upper_faceuse: side,
+                    classify_crv: &geometry.curve,
+                    crv_classification_interval: Extent1d::from_min_max(0.0, 1.0),
+                    ivl_cnt: 2,
+                };
+                let touch = TouchData {
+                    connected_to: None,
+                    loop_dir: CrvDirOnFaceType::Uninit,
+                    loop_index: 0,
+                    param: 0.5,
+                    pt_classify_index: 1,
+                    pt_classify: None,
+                };
+                let read = class
+                    .classify_touch(&k, &context, &touch, touch.loop_dir, touch.loop_dir)
+                    .expect("the touch");
+                let want = match (inside, leaves) {
+                    (true, true) => (Out, In),
+                    (true, false) => (In, Out),
+                    (false, _) => (Out, Out),
+                };
+                assert_eq!(read, want, "slope {slope}, leaves {leaves}");
+            }
+        }
+    }
 
     /// #18342: on a line 2 469 134 long over [0, 1] (a loop bisector across an infinite
     /// cylinder's ±1234567 axial sentinel range), `distinct_end_type` keeps the `Start` or
