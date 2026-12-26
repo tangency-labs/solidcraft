@@ -198,8 +198,8 @@ fn volumes_are(s: &mut Session, want: &[(&str, f64)], what: &str) {
 /// #36008 beside #40036: a design of 0.71.0 whose solid counts what its parts share twice gets a
 /// second mesh, of three parts that run through each other, made into bodies by Reconstruct. The
 /// older solid stays one body, warned of, and the two blocks stay on its faces and follow an edit;
-/// the new mesh gives three bodies with their own volumes and no such warning. All of it holds in
-/// the design as saved again.
+/// the new mesh gives three bodies with their own volumes and no such warning, after every body made
+/// before them. All of it holds in the design as saved again.
 #[test]
 #[cfg(feature = "mesh-convert")]
 fn an_older_converted_mesh_keeps_its_body_beside_a_mesh_made_into_several() {
@@ -215,15 +215,19 @@ fn an_older_converted_mesh_keeps_its_body_beside_a_mesh_made_into_several() {
             for feature in ["Extrude1", "Extrude2"] {
                 run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"extent.distance": format!("{depth} mm")}}));
             }
+            // Measured as placed: the bodies of the design itself, then those of the component the
+            // older mesh was inserted into.
             let want = [
-                ("Mesh", 800.0 + 8.0 * 108.000_988_88),
                 ("Side", depth),
                 ("Post", depth),
                 ("Print", 800.0),
                 ("Print (2)", 180.0),
                 ("Print (3)", 162.0),
+                ("Mesh", 800.0 + 8.0 * 108.000_988_88),
             ];
             volumes_are(&mut s, &want, what);
+            let made: Vec<&str> = s.model.state().bodies.iter().map(|b| b.name.as_str()).collect();
+            assert_eq!(made, ["Mesh", "Side", "Post", "Print", "Print (2)", "Print (3)"], "{what}: each body keeps its place as it was made");
             let warned: Vec<&str> = s.model.results.iter().filter(|r| r.warning.is_some()).map(|r| r.name.as_str()).collect();
             assert!(warned == ["Solid"] && warns_of_parts_kept_apart(&s), "{what}: {:?}", s.model.results);
         }
