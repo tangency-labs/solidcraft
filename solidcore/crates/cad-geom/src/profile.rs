@@ -7,6 +7,7 @@ use std::f64::consts::TAU;
 #[cfg(test)]
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use crate::rigid::{Rigid2, Rigid3};
 use crate::sketch::{MIN_POSITIVE, bezier_controls as bez, casteljau};
 use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
@@ -279,6 +280,184 @@ fn max_clearance(loops: &[Ring<Vec2>]) -> f64 {
         }
     }
     best.0
+}
+
+/// Total area of disjoint profiles, subtracting each profile's holes.
+#[must_use]
+pub fn total_area(regions: &[Region2]) -> f64 {
+    regions.iter().map(|r| r.area().abs()).sum()
+}
+
+/// Whether the area change matches `expected` to relative tolerance `tol`.
+/// For changes below one square unit, `tol` sets the absolute tolerance.
+#[must_use]
+pub fn area_change_matches(before: &[Region2], after: &[Region2], expected: f64, tol: f64) -> bool {
+    let delta = total_area(after) - total_area(before);
+    expected.is_finite() && (delta - expected).abs() <= tol * expected.abs().max(1.0)
+}
+
+/// A strip added along a straight boundary and the motion of its two corners.
+#[derive(Clone, Debug)]
+pub struct ExteriorStrip {
+    /// The added material in profile coordinates.
+    pub region: Region2,
+    /// The area expected from joining the strip without overlap.
+    pub area: f64,
+    ends: [Vec2; 2],
+    step: Vec2,
+    tol: f64,
+}
+
+impl ExteriorStrip {
+    /// If the strip rests on the segment, return just the moved interval
+    /// in the segment's direction. A cut may have shortened it at either end.
+    #[must_use]
+    pub fn moved_edge(&self, a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
+        let d = (b - a).normalized()?;
+        let on = |p: Vec2| {
+            (p - a).cross(d).abs() <= self.tol
+                && (p - a).dot(d) >= -self.tol
+                && (p - b).dot(d) <= self.tol
+        };
+        let [p, q] = self.ends;
+        if !on(p) || !on(q) {
+            return None;
+        }
+        let (p, q) = if (q - p).dot(d) > 0.0 { (p, q) } else { (q, p) };
+        Some((p + self.step, q + self.step))
+    }
+
+    /// Extend a neighbouring segment only where it continues straight on.
+    pub fn extend_neighbour(&self, a: &mut Vec2, b: &mut Vec2) {
+        let corner = |p: Vec2| self.ends.iter().any(|q| p.dist(*q) <= self.tol);
+        let extends = |v: Vec2| {
+            v.normalized()
+                .is_some_and(|d| d.dot(self.step) > 0.0 && d.cross(self.step).abs() <= self.tol)
+        };
+        match (corner(*a), corner(*b)) {
+            (true, false) if extends(*a - *b) => *a += self.step,
+            (false, true) if extends(*b - *a) => *b += self.step,
+            _ => {}
+        }
+    }
+}
+
+/// The footprint and area added to a profile by extending a rectangular side of its prism.
+///
+/// The prism runs from zero to `depth` along the z axis of `frame`. The side is a loop
+/// in `plane`. The ordered limits `span` along its normal must touch zero at one
+/// end and extend out of `outline` at the other.
+/// The side must span the full depth and rest on a continuous straight part of the
+/// outline, within the length tolerance `tol`. Either winding of each loop is accepted.
+/// Returns the strip in profile coordinates, or `None` if these conditions fail.
+#[must_use]
+pub fn exterior_strip(
+    outline: &Loop2,
+    frame: &Rigid3,
+    depth: f64,
+    side: &Loop2,
+    plane: &cad_values::Plane,
+    span: (f64, f64),
+    tol: f64,
+) -> Option<ExteriorStrip> {
+    let (lo, hi) = span;
+    let distance = hi - lo;
+    if !(tol.is_finite()
+        && tol > 0.0
+        && depth.is_finite()
+        && depth > 0.0
+        && distance.is_finite()
+        && distance > tol
+        && (lo.abs() <= tol || hi.abs() <= tol))
+    {
+        return None;
+    }
+    let local = frame.inverse();
+    let normal = local.vector(plane.normal());
+    // Bound both the tilt and its accumulated drift over the entire extension.
+    if normal.z.abs() * (distance + 1.0) > 1e-9 {
+        return None;
+    }
+    let xy = |p: cad_values::Vec3| Vec2::new(p.x, p.y);
+    let outward = if hi > tol { xy(normal) } else { -xy(normal) };
+    let rim = Rigid2::onto(
+        xy(local.point(plane.origin)),
+        outward.perp(),
+        Vec2::ZERO,
+        Vec2::X,
+    )?;
+    let mut bounds = Aabb2::EMPTY;
+    for segment in &side.segs {
+        let Seg2::Line { a, .. } = segment else {
+            return None;
+        };
+        let p = local.point(plane.to_world(*a));
+        bounds.add(Vec2::new(rim.point(xy(p)).x, p.z));
+    }
+    if bounds.is_empty() || bounds.min.y.abs() > tol || (bounds.max.y - depth).abs() > tol {
+        return None;
+    }
+    // An inset or tapered side can span the same box. Its area must also
+    // fill that rectangle to relative precision, regardless of its size.
+    let width = bounds.size().x;
+    let expected = width * depth;
+    let area = side.signed_area().abs();
+    if !expected.is_finite()
+        || width <= tol
+        || !area.is_finite()
+        || (area - expected).abs() > 1e-8 * expected
+    {
+        return None;
+    }
+
+    // In this frame the oriented exterior runs left to right with the
+    // interior above it. Collinear edges can cover the side together.
+    let mut spans = Vec::new();
+    let ccw = outline.is_ccw();
+    for segment in &outline.segs {
+        let Seg2::Line { a, b } = segment else {
+            continue;
+        };
+        let (a, b) = if ccw {
+            (rim.point(*a), rim.point(*b))
+        } else {
+            (rim.point(*b), rim.point(*a))
+        };
+        if a.y.abs() <= tol && b.y.abs() <= tol && b.x > a.x {
+            spans.push((a.x, b.x));
+        }
+    }
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut end = bounds.min.x;
+    for (a, b) in spans {
+        if a > end + tol {
+            break;
+        }
+        end = end.max(b);
+    }
+    if end < bounds.max.x - tol {
+        return None;
+    }
+
+    let chart = rim.inverse();
+    let [a, b] = [bounds.min.x, bounds.max.x].map(|x| chart.point(Vec2::new(x, 0.0)));
+    let step = outward * distance;
+    // The step points to the right of a -> b, so this order is counter-clockwise.
+    let outer = Loop2::polygon(&[a, a + step, b + step, b]);
+    let added = outer.signed_area();
+    if !added.is_finite() || added <= 0.0 {
+        return None;
+    }
+    Some(ExteriorStrip {
+        region: Region2 {
+            outer,
+            holes: Vec::new(),
+        },
+        area: added,
+        ends: [a, b],
+        step,
+        tol,
+    })
 }
 
 /// Most boundary segment pairs [`regions_apart`] compares before it gives up (and says no).
@@ -2160,6 +2339,7 @@ pub fn boundary_area_and_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::{Plane, Vec3};
 
     /// Our own arch, 720 units high: its curve is tightest at its top, where v = (24, 0) and
     /// a = (0, -5760), so the radius is 0.1. Upright its box is 600 by 720, a diagonal of 937.23,
@@ -2506,6 +2686,111 @@ mod tests {
             outer: l,
             holes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn exterior_strip_spans_collinear_edges_in_either_winding() {
+        let profile = Loop2::polygon(&[
+            Vec2::ZERO,
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 2.0),
+            Vec2::new(4.0, 4.0),
+            Vec2::new(0.0, 4.0),
+        ]);
+        let side = square(1.0, 0.0, 2.0);
+        for outline in [&profile, &profile.reversed()] {
+            for (x, offset) in [(4.0, 3.0), (0.0, -3.0)] {
+                let plane = Plane {
+                    origin: Vec3::new(x, 0.0, 0.0),
+                    x: Vec3::Y,
+                    y: Vec3::Z,
+                };
+                let extend = |span| {
+                    exterior_strip(outline, &Rigid3::IDENTITY, 2.0, &side, &plane, span, 1e-7)
+                };
+                let interval = |d: f64| (d.min(0.0), d.max(0.0));
+                let strip = extend(interval(offset)).unwrap();
+                assert_eq!(strip.area, 6.0);
+                assert_eq!(strip.region.outer.signed_area(), strip.area);
+                assert!(strip.region.contains(Vec2::new(x + offset / 2.0, 2.0)));
+                let carry = |mut a, mut b| {
+                    strip.extend_neighbour(&mut a, &mut b);
+                    (a, b)
+                };
+                let a = Vec2::new(x, 1.0);
+                let b = Vec2::new(x, 3.0);
+                let moved = Vec2::new(x + offset, 1.0);
+                let far = Vec2::new(x + offset, 3.0);
+                assert_eq!(strip.moved_edge(a, b), Some((moved, far)));
+                assert_eq!(strip.moved_edge(b, a), Some((far, moved)));
+                let along = Vec2::new(4.0 - x, 1.0);
+                assert_eq!(carry(along, a), (along, moved));
+                assert_eq!(carry(a, along), (moved, along));
+                let diagonal = Vec2::new(4.0 - x, 2.0);
+                assert_eq!(carry(a, diagonal), (a, diagonal));
+                let longer = Vec2::new(x, 4.0);
+                assert_eq!(strip.moved_edge(a, longer), Some((moved, far)));
+                assert_eq!(strip.moved_edge(a, diagonal), None);
+                assert_eq!(strip.moved_edge(a, Vec2::new(x, 2.0)), None);
+                assert!(extend(interval(-offset)).is_none());
+                assert!(extend((-1.0, 2.0)).is_none());
+                assert!(extend((0.0, 0.0)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn exterior_strip_rejects_a_gap_or_an_incomplete_side() {
+        let notched = Loop2::polygon(&[
+            Vec2::ZERO,
+            Vec2::new(4.0, 0.0),
+            Vec2::new(4.0, 1.5),
+            Vec2::new(3.0, 1.5),
+            Vec2::new(3.0, 2.5),
+            Vec2::new(4.0, 2.5),
+            Vec2::new(4.0, 4.0),
+            Vec2::new(0.0, 4.0),
+        ]);
+        let plane = Plane {
+            origin: Vec3::new(4.0, 0.0, 0.0),
+            x: Vec3::Y,
+            y: Vec3::Z,
+        };
+        let extend = |outline: &Loop2, side: &Loop2| {
+            exterior_strip(
+                outline,
+                &Rigid3::IDENTITY,
+                2.0,
+                side,
+                &plane,
+                (0.0, 3.0),
+                1e-7,
+            )
+        };
+        assert!(extend(&notched, &square(1.0, 0.0, 2.0)).is_none());
+        let tapered = Loop2::polygon(&[
+            Vec2::new(1.0, 0.0),
+            Vec2::new(3.0, 0.0),
+            Vec2::new(3.0, 1.0),
+            Vec2::new(1.0, 2.0),
+        ]);
+        assert!(extend(&square(0.0, 0.0, 4.0), &tapered).is_none());
+    }
+
+    #[test]
+    fn exterior_strip_area_counts_holes_and_rejects_overlap() {
+        let before = Region2 {
+            outer: square(0.0, 0.0, 4.0),
+            holes: vec![square(1.0, 1.0, 1.0).reversed()],
+        };
+        let after = Region2 {
+            outer: square(0.0, 0.0, 5.0),
+            holes: before.holes.clone(),
+        };
+        assert_eq!(total_area(std::slice::from_ref(&before)), 15.0);
+        let (original, extended) = ([before], [after]);
+        assert!(area_change_matches(&original, &extended, 9.0, 1e-6));
+        assert!(!area_change_matches(&original, &extended, 10.0, 1e-6));
     }
 
     /// A similarity undone takes each point back where it came from, turned or not.

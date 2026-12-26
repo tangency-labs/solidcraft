@@ -11238,6 +11238,247 @@ fn flat_face_points(s: &Session) -> Vec<(usize, cad_values::Vec3, cad_values::Ve
         .collect()
 }
 
+fn check_pulled_blank(s: &mut Session, width: f64) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let f = flat(s);
+    assert_eq!(f["outline"].as_array().unwrap().len(), 1);
+    for (i, length) in [width, 60.0, 2.5].into_iter().enumerate() {
+        assert!((f["flat_size_mm"][i].as_f64().unwrap() - length).abs() < 1e-6);
+    }
+    assert!((flat_area(&f) - width * 60.0).abs() < 1e-6);
+    assert!((volume(s) - width * 60.0 * 2.5).abs() < 1e-5);
+    let export = run(s, "sheet.export_dxf", json!({"layers":"roles"}));
+    let text = export["dxf"].as_str().unwrap();
+    let file = solidcraft_io::read_dxf_file(text).unwrap();
+    assert!(file.entities().iter().any(|e| {
+        let DxfShape::Line(a, b) = e.geometry() else { return false };
+        file.layer(e.layer()).unwrap().name() == "OUTLINE"
+            && (a.x - width).abs() < 1e-6
+            && (b.x - width).abs() < 1e-6
+            && (a.dist(*b) - 60.0).abs() < 1e-6
+    }));
+}
+
+/// Pulling a straight rim out changes the folded solid, developed blank
+/// and exported outline together, including after edit and reopen (#4713).
+#[test]
+fn press_pull_extends_the_blank_and_the_dxf() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "parameters.add", json!({"name":"rim_growth","expression":"8 mm"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[100,30,1.25],"distance":"rim_growth"}));
+    check_pulled_blank(&mut s, 108.0);
+    run(&mut s, "parameters.change", json!({"name":"rim_growth","expression":"13 mm"}));
+    check_pulled_blank(&mut s, 113.0);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    check_pulled_blank(&mut reopened, 113.0);
+
+    // The extended rim has to be a real sheet edge. Its flange develops
+    // exactly as on a plate made this width from the outset.
+    let flange = |s: &mut Session| {
+        run(s, "sheet.flange", json!({"edges": [[113, 30, 2.5]], "height": 20}));
+        let pattern = flat(s);
+        assert_eq!(pattern["bends"].as_array().unwrap().len(), 1);
+        (flat_area(&pattern), volume(s))
+    };
+    let mut direct = Session::default();
+    base(&mut direct, 113.0, 60.0);
+    let (area, solid) = flange(&mut direct);
+    let (grown_area, grown_solid) = flange(&mut reopened);
+    assert!((area - grown_area).abs() < 1e-5 && (solid - grown_solid).abs() < 1e-5);
+}
+
+/// Saved with the 0.70.0 CLI: a second pull depends on the cap of the first,
+/// or a 4 mm through-hole depends on the top of the extended strip (#4713).
+/// Opening either as a fixed body would preserve its volume but break the edit.
+#[test]
+fn press_pull_older_dimensions_still_drive_the_saved_body() {
+    for (file, extra) in [("press-pull-twice-0.70.0.sc", 3.0 * 88.0), ("press-pull-hole-0.70.0.sc", -4.0 * PI)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("expected an editable model"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path":path}));
+        let expected = |pull: f64| ((81.0 + pull) * 88.0 + extra) * 2.5;
+        assert!((volume(&mut s) - expected(14.106)).abs() < 1e-4, "{file}");
+        let warnings = s.settle_recheck(true);
+        assert!(warnings.is_empty(), "{file}: {warnings:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}");
+        run(&mut s, "parameters.change", json!({"name":"rim_growth","expression":"16 mm"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}");
+        assert!((volume(&mut s) - expected(16.0)).abs() < 1e-4, "{file}");
+    }
+}
+
+#[test]
+fn press_pull_twice_on_the_same_end_keeps_the_flat_and_the_link() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "parameters.add", json!({"name":"rim_growth","expression":"8 mm"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[100,30,1.25],"distance":"rim_growth"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[108,30,1.25],"distance":3}));
+    check_pulled_blank(&mut s, 111.0);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    check_pulled_blank(&mut reopened, 111.0);
+    run(&mut reopened, "parameters.change", json!({"name":"rim_growth","expression":"13 mm"}));
+    check_pulled_blank(&mut reopened, 116.0);
+}
+
+#[test]
+fn press_pull_twice_on_a_rim_shortened_by_a_corner_cut() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    rectangle_tool(&mut s, "Corner", [90.0, 40.0], [110.0, 70.0]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Corner","operation":"cut","through_all":true,"direction":"symmetric"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[100,20,1.25],"distance":8}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[108,20,1.25],"distance":3}));
+    let area = 100.0 * 60.0 - 10.0 * 20.0 + 11.0 * 40.0;
+    assert!((flat_area(&flat(&mut s)) - area).abs() < 1e-6);
+    assert!((volume(&mut s) - area * 2.5).abs() < 1e-5);
+    run(&mut s, "sheet.export_dxf", json!({}));
+}
+
+/// Only new face joins opt into extending the panel. The feature itself
+/// distinguishes the two results, without invalidating all saved joins.
+#[test]
+fn press_pull_keeps_the_saved_choice_on_rebuild_and_reopen() {
+    use solidcraft_doc::Model;
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[0,30,1.25],"distance":8}));
+    assert!(s.doc.features.last().unwrap().sheet_rim_join);
+    let saved = s.model.saved(&s.doc).unwrap();
+    assert_eq!(Model::adopt(&s.doc, &saved).unwrap().last_recomputed, 0);
+    let mut legacy = (*s.doc).clone();
+    legacy.features.last_mut().unwrap().sheet_rim_join = false;
+    assert!(Model::adopt(&legacy, &saved).is_err());
+    let mut old = Session::new(legacy);
+    old.refresh();
+    assert!((volume(&mut old) - 108.0 * 60.0 * 2.5).abs() < 1e-5);
+    assert!(old.model.state().surface_sheets[0].flat_matches_body().is_err());
+    let saved = old.model.saved(&old.doc).unwrap();
+    assert_eq!(Model::adopt(&old.doc, &saved).unwrap().last_recomputed, 0);
+    let mut reopened = Session::opened((*old.doc).clone(), Some(&saved));
+    assert!(reopened.execute("sheet.export_dxf", &json!({})).is_err());
+}
+
+/// Thickening a broad skin is still unsupported. A rim join on a second
+/// sheet extends its flat without clearing the first sheet's export guard.
+#[test]
+fn press_pull_on_a_skin_keeps_the_refusal_local_to_its_sheet() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    rectangle_tool(&mut s, "Other", [160.0, 0.0], [260.0, 60.0]);
+    run(&mut s, "sheet.flange", json!({"sketch":"Other"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[50,30,2.5],"distance":1}));
+    assert!(s.execute("sheet.export_dxf", &json!({"body":"Body1"})).is_err());
+    run(&mut s, "solid.press_pull", json!({"body":"Body2","face":[260,30,1.25],"distance":8}));
+    let other = run(&mut s, "sheet.flat_pattern", json!({"body":"Body2"}));
+    assert!((flat_area(&other) - 108.0 * 60.0).abs() < 1e-6);
+    assert!(s.execute("sheet.export_dxf", &json!({"body":"Body1"})).is_err());
+    assert!(s.execute("sheet.export_dxf", &json!({"body":"Body2"})).is_ok());
+    let cache = s.model.saved(&s.doc).unwrap();
+    assert_eq!(solidcraft_doc::Model::adopt(&s.doc, &cache).unwrap().last_recomputed, 0);
+}
+
+/// The Press Pull dialog uses an outward face extrude. Extending a flange's
+/// top edge adds 100 × 7 mm to its flat without changing its bend or a base hole.
+#[test]
+fn press_pull_on_a_flange_tip_survives_unfold_and_refold() {
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    run(&mut s, "solid.hole", json!({"position":[50,30,2.5],"direction":[0,0,-1],"diameter":6}));
+    let before = flat(&mut s);
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.extrude", json!({"face":[50,1.25,20],"face_body":"Body1","distance":7,"operation":"join"}));
+    let check = |s: &mut Session| {
+        let f = flat(s);
+        assert_eq!(f["bends"], before["bends"]);
+        assert!((flat_area(&f) - flat_area(&before) - 700.0).abs() < 1e-5);
+        assert!((volume(s) - v0 - 700.0 * 2.5).abs() < 1e-5);
+        assert!(contains(s, [50.0, 1.25, 26.0]));
+        assert!(!contains(s, [50.0, 1.25, 28.0]));
+        assert!(dxf_has_circle(s, [50.0, 30.0], 3.0));
+    };
+    check(&mut s);
+    run(&mut s, "sheet.unfold", json!({}));
+    // Straight legs of 55 and 22 mm, plus one quarter turn, less the Ø6 hole.
+    let allowance = FRAC_PI_2 * (2.5 + 0.44 * 2.5);
+    let area = (55.0 + allowance + 22.0) * 100.0 - PI * 9.0;
+    assert!((volume(&mut s) - area * 2.5).abs() < 0.05);
+    run(&mut s, "sheet.refold", json!({}));
+    check(&mut s);
+}
+
+/// Press Pull on a component after it has been placed. The clicked point is
+/// in the assembly, while the flat stays in the plate's frame.
+#[test]
+fn press_pull_finds_the_rim_of_a_placed_sheet() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[37,-12,5],"capture":true}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[137,18,6.25],"distance":8}));
+    let pattern = flat(&mut s);
+    assert!((flat_area(&pattern) - 108.0 * 60.0).abs() < 1e-6, "{pattern}");
+}
+
+/// Turning the plate halfway around preserves the rectangle, but the
+/// linked rim must not rebuild the drilled hole from its earlier position.
+#[test]
+fn press_pull_after_an_in_place_move_keeps_the_rotated_hole() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "solid.hole", json!({"position":[20,30,2.5],"diameter":6}));
+    run(&mut s, "solid.move", json!({"bodies":["Body1"],"axis":[0,0,1],"origin":[50,30,0],"angle":"180 deg"}));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s.refresh();
+    let check = |s: &Session| {
+        assert!(contains(s, [20.0, 30.0, 1.25]));
+        assert!(!contains(s, [80.0, 30.0, 1.25]));
+    };
+    check(&s);
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[100,30,1.25],"distance":8}));
+    assert!(contains(&s, [105.0, 30.0, 1.25]));
+    check(&s);
+}
+
+/// A pull across the gap between returns fits in the flat but hits the other
+/// return when folded. Keep the solid Join and warn that its flat is stale.
+#[test]
+fn press_pull_into_an_opposing_return_keeps_the_solid_join() {
+    let mut s = u_channel_with_returns("inside", "inside", false);
+    let before = s.model.state().surface_sheets[0].shown().regions;
+    let initial = volume(&mut s);
+    let (_, tip, _) = flat_face_points(&s)
+        .into_iter()
+        .find(|(_, point, normal)| normal.y > 0.9999 && (10.0..21.0).contains(&point.y))
+        .expect("the end of the first return faces the second");
+    let gap = [tip.x, 21.0, tip.z];
+    assert!(!contains(&s, gap));
+    run(&mut s, "solid.press_pull", json!({"face":[tip.x,tip.y,tip.z],"distance":8}));
+    let check = |s: &mut Session| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let warning = s.model.results.last().unwrap().warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("can't include this change"), "{warning}");
+        assert!(volume(s) > initial && contains(s, gap));
+        assert_eq!(s.model.state().surface_sheets[0].shown().regions, before);
+        for export in flat_exports(s) {
+            let error = export.expect_err("the flat omits material added by the Join");
+            assert!(error.contains("would not match the part"), "{error}");
+        }
+    };
+    check(&mut s);
+
+    // A saved Join with the old key must still build when the feature is replayed.
+    let mut cache = s.model.saved(&s.doc).unwrap();
+    cache.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = json!("0000000000000000");
+    let mut reopened = Session::opened((*s.doc).clone(), Some(&cache));
+    assert!(reopened.model.last_recomputed > 0);
+    check(&mut reopened);
+}
+
 /// Every flat face of a sheet takes an attached sketch (#495): its panels, the rims along the
 /// panels' straight edges (named after the base sketch line or the flange's far edge and ends) and
 /// the flat ends of a bend, each by the model's name for it (#7990). Each lies on its face, facing out of the sheet, and a rim's sketch
