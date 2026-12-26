@@ -88,7 +88,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extrude")
         .contract(&SURFACE_EXTRUDE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; closed profiles and closed loops of curves only, a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls these are; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as solid.extrude's walls are; false: a wall per span, as surface extrudes saved before it keep); omit_construction?: bool (default true: a construction curve is not swept into a wall, alone or with other curves, and a pick of only those says why nothing was built; false: construction curves are swept, as features saved before this keep). A surface body: walls only, no caps", feature_common_doc!())),
+        .params(concat!("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; an open chain of curves leans away from the side it bends toward, a straight one to the right of its first curve as drawn; negative: the other way; a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls a closed one's are; an open chain takes lines and arcs, an arc running on tangent, and is refused where its walls would cross; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as solid.extrude's walls are; false: a wall per span, as surface extrudes saved before it keep; omit_construction?: bool (default true: a construction curve is not swept into a wall, alone or with other curves, and a pick of only those says why nothing was built; false: construction curves are swept, as features saved before this keep). A surface body: walls only, no caps", feature_common_doc!())),
     CommandSpec::new("surface.revolve", "Surface Revolve", crate::checked!("surface.revolve", surface_revolve)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_revolve")
@@ -5773,7 +5773,8 @@ mod tests {
     /// Surface Extrude with a taper (#10129): the walls of a closed profile lean by the angle and
     /// have no caps, the side walls of the solid Extrude with the same taper. A square of side
     /// a over a height h at α: four trapezoids, 4 (a + h tan α) h / cos α. A circle of radius r:
-    /// a cone's frustum, π (2 r + h tan α) h / cos α. Open curves have no inside to lean from.
+    /// a cone's frustum, π (2 r + h tan α) h / cos α. Open curves lean out of the side they bend
+    /// toward (#38665).
     #[test]
     fn surface_extrude_taper_leans_the_walls_of_closed_profiles() {
         use std::f64::consts::PI;
@@ -5817,7 +5818,8 @@ mod tests {
         assert!((area(&cold, "Walls") - want).abs() < want * 1e-9);
 
         // A closed loop picked as curves leans the same way: a circle of radius 5 grows into a
-        // cone's frustum. An open chain is refused, saying what a taper needs.
+        // cone's frustum. The open L of two 10 mm lines leans out of its corner: two trapezoids
+        // whose far edges are h tan α longer, (20 + h tan α) h / cos α.
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
         let circle =
             run(&mut s, "sketch.circle.center", json!({"center": [50, 0], "radius": 5}))["created"]["curves"][0].as_str().unwrap().to_string();
@@ -5827,11 +5829,52 @@ mod tests {
         let want_cone = PI * (10.0 + grow) * h / alpha.det_cos();
         assert!((area(&s, "Cone") - want_cone).abs() < want_cone * 1e-3, "{} vs {want_cone}", area(&s, "Cone"));
         assert!((bounds(&s, "Cone").max.x - 55.0 - grow).abs() < 1e-6);
-        let open = s.execute("surface.extrude", &json!({"sketch": "C", "curves": ["a", "b"], "distance": 10, "taper": "10 deg"})).unwrap_err();
-        assert!(open.to_string().contains("a taper needs a closed profile"), "{open}");
+        run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": ["a", "b"], "distance": 10, "taper": "10 deg", "body_name": "Open"}));
+        let want_open = (20.0 + grow) * h / alpha.det_cos();
+        assert!((area(&s, "Open") - want_open).abs() < want_open * 1e-9, "{} vs {want_open}", area(&s, "Open"));
+        let bb = bounds(&s, "Open");
+        assert!((bb.max.x - 80.0 - grow).abs() < 1e-9 && (bb.min.y + grow).abs() < 1e-9, "{bb:?}");
         // The same curves without a taper still make their two walls.
         run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": ["a", "b"], "distance": 10, "body_name": "Bent"}));
         assert!((area(&s, "Bent") - 200.0).abs() < 1e-9);
+
+        // The issue's line, 40 mm along +X, leaning -5° over 20 mm: a flat 803.06 mm² wall whose
+        // far edge is 1.74977 mm to the line's left. Reopened, it is the same.
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 100], [40, 100]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "L", "curves": ["l"], "distance": 20, "taper": "-5 deg", "body_name": "Line"}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&s, &cold] {
+            assert!((area(s, "Line") - 803.0558).abs() < 1e-3, "{}", area(s, "Line"));
+            let bb = bounds(s, "Line");
+            assert!((bb.max.y - 101.74977).abs() < 1e-5 && (bb.min.y - 100.0).abs() < 1e-9, "{bb:?}");
+        }
+
+        // A construction line is no wall here either (#17176). Of a 10 by 20 rectangle whose bottom is
+        // one, picked whole, three sides are left: an open chain leaning out of the side it bends
+        // toward, (50 + 2 h tan α) h / cos α, its ends square. Asked to keep the bottom, the loop is
+        // closed: (60 + 4 h tan α) h / cos α. Alone it builds nothing.
+        let mut helped = Session::default();
+        run(&mut helped, "sketch.create", json!({"plane": "XY", "name": "R"}));
+        for (id, from, to) in [("bottom", [0, 0], [10, 0]), ("right", [10, 0], [10, 20]), ("top", [10, 20], [0, 20]), ("left", [0, 20], [0, 0])] {
+            run(&mut helped, "sketch.line", json!({"points": [from, to], "ids": [id]}));
+        }
+        run(&mut helped, "sketch.construction", json!({"curves": ["bottom"], "value": true}));
+        run(&mut helped, "sketch.finish", json!({}));
+        let all = json!(["bottom", "right", "top", "left"]);
+        run(&mut helped, "surface.extrude", json!({"sketch": "R", "curves": all, "distance": 10, "taper": "10 deg", "body_name": "Three"}));
+        let three = (50.0 + 2.0 * grow) * h / alpha.det_cos();
+        assert!((area(&helped, "Three") - three).abs() < three * 1e-9, "{} vs {three}", area(&helped, "Three"));
+        let bb = bounds(&helped, "Three");
+        assert!((bb.max.x - 10.0 - grow).abs() < 1e-9 && (bb.min.x + grow).abs() < 1e-9, "{bb:?}");
+        assert!((bb.max.y - 20.0 - grow).abs() < 1e-9 && bb.min.y.abs() < 1e-9, "{bb:?}");
+        let keep = json!({"sketch": "R", "curves": all, "distance": 10, "taper": "10 deg", "omit_construction": false, "body_name": "Four"});
+        run(&mut helped, "surface.extrude", keep);
+        let four = (60.0 + 4.0 * grow) * h / alpha.det_cos();
+        assert!((area(&helped, "Four") - four).abs() < four * 1e-9, "{} vs {four}", area(&helped, "Four"));
+        let alone = helped.execute("surface.extrude", &json!({"sketch": "R", "curves": ["bottom"], "distance": 10, "taper": "10 deg"})).unwrap_err();
+        assert!(alone.to_string().contains("every picked curve is construction geometry"), "{alone}");
 
         // Not built yet with a taper, and refused saying so: two sides, symmetric, To Object, To Next.
         for extent in [

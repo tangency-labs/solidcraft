@@ -1080,7 +1080,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let d = val(vals, &extent.distance, Kind::Length)?;
                 let reach = if extent.direction == crate::Direction::Negative { -d } else { d };
                 extrude_within_reach([off, off + reach])?;
-                let regions = tapered_sheet_regions(&ss, profiles.as_ref(), curves, *omit_construction)?;
+                let (regions, open) = tapered_sheet_regions(&ss, profiles.as_ref(), curves, *omit_construction)?;
                 let mut notes = Vec::new();
                 let corners = regions
                     .iter()
@@ -1092,14 +1092,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 for note in notes {
                     append_warning(warning, note);
                 }
-                let walls = |regions: &[Region2], corners: &[kernel::DraftCorner]| {
-                    kernel::extrude_sheet_tapered(&ss.plane, regions, corners, off, off + reach, taper).map_err(DocError::from)
-                };
                 // Each profile is built alone first, to tell which one is refused or comes out
                 // short: in the one sheet of several the farthest hides the others.
                 let mut each = Vec::with_capacity(regions.len());
                 for (k, (region, corner)) in regions.chunks(1).zip(corners.chunks(1)).enumerate() {
-                    each.push(walls(region, corner).map_err(|e| super::refused_draft(e, None, k, &regions))?);
+                    let walls = kernel::extrude_sheet_tapered(&ss.plane, region, corner, off, off + reach, taper);
+                    each.push(walls.map_err(|e| super::refused_draft(e.into(), None, k, &regions))?);
                 }
                 let travel = ss.plane.normal() * reach.signum();
                 if let Some(note) =
@@ -1108,10 +1106,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     append_warning(warning, note);
                 }
                 let body = match <[Body; 1]>::try_from(each) {
-                    Ok([only]) => only,
-                    Err(_) => walls(&regions, &corners)?,
+                    Ok([only]) if open.is_empty() => only,
+                    _ => {
+                        let open_corner = extent.corner.unwrap_or_default();
+                        kernel::extrude_sheet_tapered_with_open(&ss.plane, &regions, &corners, &open, open_corner, off, off + reach, taper)?
+                    }
                 };
-                let chains: Vec<Vec<Seg2>> = regions.into_iter().flat_map(|r| std::iter::once(r.outer).chain(r.holes)).map(|lp| lp.segs).collect();
+                let mut chains: Vec<Vec<Seg2>> =
+                    regions.into_iter().flat_map(|r| std::iter::once(r.outer).chain(r.holes)).map(|lp| lp.segs).collect();
+                chains.extend(open);
                 push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
                 return Ok(());
             }
@@ -3184,27 +3187,32 @@ fn or_open_curves(ss: &SolvedSketch, e: DocError) -> DocError {
     }
 }
 
-/// What a tapered surface extrude sweeps: the picked profiles, then each chain of the picked
-/// curves as a profile of its own. A chain that does not close is refused: its wall would have no
-/// inside to lean from.
-fn tapered_sheet_regions(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String], omit_construction: bool) -> Result<Vec<Region2>> {
+/// What a tapered surface extrude sweeps: the picked profiles, then each closed chain of the
+/// picked curves as a profile of its own; and the chains that do not close. With
+/// `omit_construction`, a construction curve is left out.
+fn tapered_sheet_regions(
+    ss: &SolvedSketch,
+    profiles: Option<&ProfileSel>,
+    curves: &[String],
+    omit_construction: bool,
+) -> Result<(Vec<Region2>, Vec<Vec<Seg2>>)> {
     let pick = curve_pick(ss, curves, omit_construction);
     let mut regions: Vec<Region2> = Vec::new();
+    let mut open: Vec<Vec<Seg2>> = Vec::new();
     if let Some(sel) = profiles {
         regions.extend(solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?));
     }
     for chain in curve_chains(ss, &pick.ids)? {
-        if !chain.first().zip(chain.last()).is_some_and(|(first, last)| chain_ends_meet(first.start(), last.end())) {
-            return Err(DocError::Invalid(
-                "a taper needs a closed profile: the picked curves do not close into a loop (extrude them without a taper, or close them)".into(),
-            ));
+        if chain.first().zip(chain.last()).is_some_and(|(first, last)| chain_ends_meet(first.start(), last.end())) {
+            regions.push(Region2 { outer: cad_values::Loop2 { segs: chain }, holes: Vec::new() });
+        } else {
+            open.push(chain);
         }
-        regions.push(Region2 { outer: cad_values::Loop2 { segs: chain }, holes: Vec::new() });
     }
-    if regions.is_empty() {
+    if regions.is_empty() && open.is_empty() {
         return Err(no_surface_curves(&pick));
     }
-    Ok(regions)
+    Ok((regions, open))
 }
 
 /// Whether two ends of sketch curves are one point, as [`curve_chains`] joins them.

@@ -190,6 +190,22 @@ pub fn extrude_sheet_tapered(
     solidcraft_kernel_solidcore::extrude_sheet_tapered(plane, regions, corners, start, end, taper)
 }
 
+/// [`solidcraft_kernel_solidcore::extrude_sheet_tapered_with_open`], marking the Extrude operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn extrude_sheet_tapered_with_open(
+    plane: &Plane,
+    regions: &[Region2],
+    corners: &[solidcraft_kernel_solidcore::DraftCorner],
+    open: &[Vec<Seg2>],
+    corner: solidcraft_kernel_solidcore::DraftCorner,
+    start: f64,
+    end: f64,
+    taper: f64,
+) -> Result<Body> {
+    let _ = which(OpKind::Extrude);
+    solidcraft_kernel_solidcore::extrude_sheet_tapered_with_open(plane, regions, corners, open, corner, start, end, taper)
+}
+
 /// [`solidcraft_kernel_solidcore::split_body_not_continued`]: why Split Body by a face leaves the
 /// body whole where the face's surface ends inside it and can't be continued past that edge.
 pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<String>> {

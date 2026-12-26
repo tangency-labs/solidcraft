@@ -3283,26 +3283,58 @@ fn whole_runs(pieces: &[crate::smlib_sweeps::Piece]) -> Vec<BTreeSet<usize>> {
 /// go (radians; positive grows the region, so its outer wall leans out and the walls of its holes
 /// lean in), its sharp corners closed by its rule in `corners` (one a region, as each solid
 /// takes its own). Every loop closes: a wall leans away from the inside of its loop, which an
-/// open chain does not have. Each region's solid is built and its caps left out, so what the
-/// solid refuses (a taper that closes the region before the far end, a hole that meets the outer
-/// wall) is refused here for the same reason. The walls form one surface body facing out of the
-/// regions; each face comes from the profile segments the solid's wall does, numbered through
-/// the regions in order (each its outer loop, then its holes).
+/// open chain does not have ([`extrude_sheet_tapered_with_open`] takes those). Each region's
+/// solid is built and its caps left out, so what the solid refuses (a taper that closes the region
+/// before the far end, a hole that meets the outer wall) is refused here for the same reason. The
+/// walls form one surface body facing out of the regions; each face comes from the profile segments
+/// the solid's wall does, numbered through the regions in order (each its outer loop, then its
+/// holes).
 pub fn extrude_sheet_tapered(plane: &Plane, regions: &[Region2], corners: &[crate::DraftCorner], start: f64, end: f64, taper: f64) -> Result<Body> {
+    extrude_sheet_tapered_with_open(plane, regions, corners, &[], crate::DraftCorner::default(), start, end, taper)
+}
+
+/// [`extrude_sheet_tapered`] with the walls of the chains `open`, which do not close, in the same
+/// body. An open chain has an outside too, as a thin wall along it has: the side away from the
+/// one it bends toward ([`cad_geom::leaning_chain::bend`]), and of a straight one the right of
+/// it. A positive taper leans its walls to the outside, a negative one to the inside, and the
+/// chain is the section at `start`. Each curve sweeps one face, a line's flat and an arc's a cone,
+/// facing the side [`extrude_sheet`]'s do, and its ends move square to it. A corner between two
+/// lines is closed by both walls running on until they meet, which is what the preserve-curvature
+/// and the tangent rule of `corner` give there. The faces are numbered on from the regions'
+/// segments, chain after chain.
+///
+/// # Errors
+/// As [`extrude_sheet_tapered`]; walls of open chains that are used up before the far end, or
+/// that touch or cross, in one chain or between two (an open chain's walls are not checked against a
+/// region's); and as not supported yet a curve that is neither a line nor an arc, an arc that meets
+/// its neighbour at a corner, and a round where the walls part at a corner.
+#[allow(clippy::too_many_arguments)]
+pub fn extrude_sheet_tapered_with_open(
+    plane: &Plane,
+    regions: &[Region2],
+    corners: &[crate::DraftCorner],
+    open: &[Vec<Seg2>],
+    corner: crate::DraftCorner,
+    start: f64,
+    end: f64,
+    taper: f64,
+) -> Result<Body> {
     if !crate::build::frame_ok(plane) {
         return Err(invalid("extrude frame is not finite and orthonormal"));
     }
     if !(start.is_finite() && end.is_finite() && start.abs() < 1e7 && end.abs() < 1e7) {
         return Err(invalid("extrude distance is not finite"));
     }
-    if regions.is_empty() || regions.len() > crate::checks::MAX_CHAINS {
+    if (regions.is_empty() && open.is_empty()) || regions.len() > crate::checks::MAX_CHAINS {
         return Err(invalid("pick the profiles to extrude"));
     }
     if corners.len() != regions.len() {
         return Err(invalid("a tapered extrude takes one corner rule for each profile"));
     }
     let loops: Vec<Vec<Seg2>> = crate::numbered::profile_loops(regions).map(|l| l.segs.clone()).collect();
-    crate::checks::chains(&loops, "extrude")?;
+    if !loops.is_empty() {
+        crate::checks::chains(&loops, "extrude")?;
+    }
     let closes = |c: &Vec<Seg2>| c.first().zip(c.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= 1e-6);
     if !loops.iter().all(closes) {
         return Err(invalid("a taper needs closed profiles: a chain of curves is open"));
@@ -3339,7 +3371,98 @@ pub fn extrude_sheet_tapered(plane: &Plane, regions: &[Region2], corners: &[crat
         pieces.push((c.brep, from.ok_or_else(|| failed("surface extrude: a wall of the tapered solid has no history"))?));
         first += region.loops().map(|l| l.segs.len()).sum::<usize>();
     }
+    if !open.is_empty() {
+        crate::checks::extrude_sheet(plane, open, start, end)?;
+        // As the solid's taper is held ([`crate::extrude_tapered_between`]).
+        if !taper.is_finite() || taper.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
+            return Err(invalid("taper must be between −90° and 90°"));
+        }
+        pieces.extend(leaning_sheets(&base, open, first, end - start, taper, corner)?);
+    }
     sheet_of(pieces, false, &[])
+}
+
+/// The walls [`extrude_sheet_tapered_with_open`] stands on the chains `open` on `base`, `height`
+/// along its normal: each chain's sewn into one sheet, each wall from its segment, numbered from
+/// `first` on, chain after chain.
+fn leaning_sheets(
+    base: &Plane,
+    open: &[Vec<Seg2>],
+    first: usize,
+    height: f64,
+    taper: f64,
+    corner: crate::DraftCorner,
+) -> Result<Vec<(Brep, Vec<FaceProv>)>> {
+    use cad_geom::leaning_chain::{bend, leaning_chains};
+    let run = height.abs() * taper.det_tan();
+    // A chain that bends to its right has its outside on its left.
+    let leaning: Vec<(&[Seg2], f64)> = open.iter().map(|c| (c.as_slice(), if bend(c) < 0.0 { -run } else { run })).collect();
+    let walls = leaning_chains(&leaning, corner != crate::DraftCorner::Round).map_err(|e| lean_refused(e, height))?;
+    let mut walls = walls.iter();
+    let mut first = first;
+    let mut sheets = Vec::with_capacity(open.len());
+    for chain in open {
+        let of_chain: Vec<_> = walls.by_ref().take(chain.len()).collect();
+        sheets.push(leaning_sheet(base, &of_chain, first, height)?);
+        first += chain.len();
+    }
+    Ok(sheets)
+}
+
+/// One chain's walls as one sheet ([`leaning_sheets`]).
+fn leaning_sheet(base: &Plane, walls: &[&cad_geom::leaning_chain::LeaningWall], first: usize, height: f64) -> Result<(Brep, Vec<FaceProv>)> {
+    use cad_geom::leaning_chain::PlacedWall;
+    let mut pieces = Vec::with_capacity(walls.len());
+    for (i, wall) in walls.iter().enumerate() {
+        let made = match wall.placed(base, height).ok_or_else(|| invalid("a curve of the chain has no length"))? {
+            PlacedWall::Flat { plane, corners: [a, b, c, d] } => {
+                let side = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+                let outer = solidcore_record::Loop2 { segs: vec![side(a, b), side(b, c), side(c, d), side(d, a)] };
+                patch_region(&plane, &Region2 { outer, holes: Vec::new() })?.record().clone()
+            }
+            PlacedWall::Turned { plane, line: [a, b], axis, angle } => {
+                let line = Seg2::Line { a, b };
+                faced_by_curves(revolved_record(&plane, &[line], plane.origin, axis, angle)?, &plane, &[(line, 0)])?
+            }
+        };
+        let from = vec![record::profile([first + i].iter()); made.faces.len()];
+        pieces.push((made, from));
+    }
+    match pieces.len() {
+        1 => pieces.pop().ok_or_else(|| failed("surface extrude: a wall is missing")),
+        _ => sewn(pieces),
+    }
+}
+
+/// Why an open chain's walls do not lean as asked, in the user's words: the place in the sketch's
+/// coordinates, and how far from the start.
+fn lean_refused(e: cad_geom::leaning_chain::LeanRefused, height: f64) -> KernelError {
+    use cad_geom::leaning_chain::LeanRefused as R;
+    let at = |p: Vec2| format!("({:.3}, {:.3})", p.x, p.y);
+    let up = |part: f64| format!("{:.3} mm from the start", part * height.abs());
+    match e {
+        R::Invalid => invalid("a curve chain has a curve of no length, or is not finite"),
+        R::FreeForm(p) => failed(format!(
+            "not supported yet: a taper on open curves other than lines and arcs (the one that starts at {}); close the curves into a loop, or extrude them without a taper",
+            at(p)
+        )),
+        R::ArcCorner(p) => failed(format!(
+            "not supported yet: a taper on open curves where an arc meets the next curve at a corner (at {}); make them tangent there, or close the curves into a loop",
+            at(p)
+        )),
+        R::RoundCorner(p) => {
+            failed(format!("not supported yet: a taper on open curves that rounds a corner (at {}); use another corner rule", at(p)))
+        }
+        R::TurnsBack(p) => invalid(format!("the open curves turn straight back at {}: their tapered walls have no corner there", at(p))),
+        R::WallCloses { at: p, part } => invalid(format!(
+            "the tapered walls would cross: one closes at {}, {}; use a smaller taper angle or distance, or the other sign",
+            at(p),
+            up(part)
+        )),
+        R::WallsCross { at: p, part } => {
+            invalid(format!("the tapered walls would cross at {}, {}; use a smaller taper angle or distance, or the other sign", at(p), up(part)))
+        }
+    }
 }
 
 /// The sheet SMLib revolves from the sketch segments `segs` on `plane` about the axis through
@@ -6661,6 +6784,110 @@ mod tests {
         let want = PI * 5.0 * 5.0 / steep.det_sin();
         assert!(rel(m.area, want) < 1e-3, "{} vs {want}", m.area);
         assert!((m.bbox.max.z - 5.0 / steep.det_tan()).abs() < 1e-6 && m.bbox.min.z.abs() < 1e-6, "{:?}", m.bbox);
+    }
+
+    /// The lines through `points`, one after the other.
+    fn open_lines(points: &[(f64, f64)]) -> Vec<Seg2> {
+        points.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0].0, w[0].1), b: Vec2::new(w[1].0, w[1].1) }).collect()
+    }
+
+    /// The open chain `chain` on XY, extruded from 0 to `end` with a taper of `degrees`.
+    fn open_tapered(chain: &[Seg2], end: f64, degrees: f64) -> Result<Body> {
+        extrude_sheet_tapered_with_open(&Plane::XY, &[], &[], &[chain.to_vec()], crate::DraftCorner::default(), 0.0, end, degrees.to_radians())
+    }
+
+    /// Tapered walls of open chains against their closed forms (#38665): a line's is a rectangle
+    /// h / cos α tall, two lines' at a corner are trapezoids whose far edge is h tan α longer
+    /// (leaning out) or shorter (in), and an arc's is the part of a cone its sweep takes, half its
+    /// sweep times (r + r′) times the slope. Leaning out is away from the side the chain bends
+    /// toward, and to the right of a straight one.
+    #[test]
+    fn extrude_sheet_tapered_leans_open_chains() {
+        let line = open_lines(&[(0.0, 0.0), (40.0, 0.0)]);
+        let wall = open_tapered(&line, 20.0, -5.0).unwrap();
+        assert!(wall.is_surface() && wall.face_count() == 1);
+        let m = measure(&wall).unwrap();
+        let five = 5f64.to_radians();
+        assert!(rel(m.area, 40.0 * 20.0 / five.det_cos()) < 1e-9, "{}", m.area);
+        assert!((m.bbox.max.y - 20.0 * five.det_tan()).abs() < 1e-9 && m.bbox.min.y.abs() < 1e-9, "to the left: {:?}", m.bbox);
+        assert!((m.bbox.max.x - 40.0).abs() < 1e-9 && m.bbox.min.x.abs() < 1e-9, "the free ends stay square: {:?}", m.bbox);
+
+        let (h, alpha) = (10.0, 10f64.to_radians());
+        let (g, slope) = (h * alpha.det_tan(), h / alpha.det_cos());
+        // Drawn one way and the other, the L leans out of its inside.
+        for points in [[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], [(10.0, 10.0), (10.0, 0.0), (0.0, 0.0)]] {
+            let ell = open_lines(&points);
+            for (degrees, sign) in [(10.0, 1.0), (-10.0, -1.0)] {
+                for end in [h, -h] {
+                    let sheet = open_tapered(&ell, end, degrees).unwrap();
+                    assert_eq!((sheet.face_count(), sheet.edge_count(), sheet.open_edge_count().unwrap()), (2, 7, 6), "sewn at the corner");
+                    let m = measure(&sheet).unwrap();
+                    assert!(rel(m.area, (20.0 + sign * g) * slope) < 1e-9, "{degrees} to {end}: {}", m.area);
+                    assert!((m.bbox.max.x - (10.0 + g * f64::max(sign, 0.0))).abs() < 1e-9, "{degrees} to {end}: {:?}", m.bbox);
+                }
+            }
+        }
+
+        // A quarter turn of radius 10, alone and between two tangent lines of 20.
+        let arc = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 };
+        let bow = |sign: f64| std::f64::consts::FRAC_PI_2 * (20.0 + sign * g) / 2.0 * slope;
+        let mut run = open_lines(&[(0.0, 0.0), (20.0, 0.0)]);
+        run.push(arc);
+        run.extend(open_lines(&[(30.0, 10.0), (30.0, 30.0)]));
+        for (degrees, sign) in [(10.0, 1.0), (-10.0, -1.0)] {
+            // (measured on meshes)
+            let alone = measure(&open_tapered(&[arc], h, degrees).unwrap()).unwrap().area;
+            assert!(rel(alone, bow(sign)) < 1e-3, "{alone} vs {}", bow(sign));
+            let sheet = open_tapered(&run, h, degrees).unwrap();
+            assert_eq!((sheet.face_count(), sheet.open_edge_count().unwrap()), (3, 8));
+            let area = measure(&sheet).unwrap().area;
+            assert!(rel(area, 40.0 * slope + bow(sign)) < 1e-3, "{area}");
+            let mut from = faces_from(&sheet);
+            from.sort();
+            assert_eq!(from, vec![vec![0], vec![1], vec![2]]);
+        }
+        // Beside a closed profile, in one body, the open chain's faces numbered after it.
+        let sq = Region2 { outer: Loop2 { segs: open_lines(&[(50.0, 0.0), (60.0, 0.0), (60.0, 10.0), (50.0, 10.0), (50.0, 0.0)]) }, holes: vec![] };
+        let corner = crate::DraftCorner::default();
+        let both = extrude_sheet_tapered_with_open(&Plane::XY, &[sq], &[corner], &[line], corner, 0.0, h, alpha).unwrap();
+        let mut from = faces_from(&both);
+        from.sort();
+        assert_eq!(from, (0..5).map(|k| vec![k]).collect::<Vec<_>>());
+    }
+
+    /// What a taper refuses of open chains (#38665): walls that would cross or are used up before
+    /// the far end, saying where and how far up, and the curves and corners it does not build yet.
+    #[test]
+    fn extrude_sheet_tapered_refuses_open_chains_it_cannot_lean() {
+        let refused = |chain: &[Seg2], end: f64, degrees: f64| open_tapered(chain, end, degrees).unwrap_err().to_string();
+        // A hook whose free end hangs 10 over its bottom line: leaning in by 45°, they meet 10 up.
+        let hook = open_lines(&[(0.0, 0.0), (60.0, 0.0), (60.0, 60.0), (10.0, 60.0), (10.0, 10.0)]);
+        let e = refused(&hook, 12.0, -45.0);
+        assert!(e.contains("would cross at (20.000, 10.000), 10.000 mm from the start"), "{e}");
+        assert!(open_tapered(&hook, 9.0, -45.0).is_ok() && open_tapered(&hook, 12.0, 45.0).is_ok());
+        // A 20 wide U is used up 10 up.
+        let u = open_lines(&[(0.0, 40.0), (0.0, 0.0), (20.0, 0.0), (20.0, 40.0)]);
+        let e = refused(&u, 15.0, -45.0);
+        assert!(e.contains("would cross: one closes") && e.contains("10.000 mm from the start"), "{e}");
+        // Two lines of two chains, 10 apart and drawn opposite ways, lean toward each other.
+        let two = [open_lines(&[(20.0, 0.0), (0.0, 0.0)]), open_lines(&[(0.0, 10.0), (20.0, 10.0)])];
+        let both =
+            |degrees: f64| extrude_sheet_tapered_with_open(&Plane::XY, &[], &[], &two, crate::DraftCorner::default(), 0.0, 8.0, degrees.to_radians());
+        let e = both(45.0).unwrap_err().to_string();
+        assert!(e.contains("would cross at") && e.contains("5.000 mm from the start"), "{e}");
+        let mut from = faces_from(&both(-45.0).unwrap());
+        from.sort();
+        assert_eq!(from, vec![vec![0], vec![1]]);
+        // Not built yet: a spline, and a round at a corner whose walls part.
+        let e = refused(&three_spans(), 10.0, 10.0);
+        assert!(e.contains("not supported yet") && e.contains("(0.000, 0.000)"), "{e}");
+        let round = crate::DraftCorner::Round;
+        let e = extrude_sheet_tapered_with_open(&Plane::XY, &[], &[], &[u], round, 0.0, 5.0, 0.1).unwrap_err().to_string();
+        assert!(e.contains("not supported yet") && e.contains("rounds a corner"), "{e}");
+        // Input that is none.
+        let line = open_lines(&[(0.0, 0.0), (40.0, 0.0)]);
+        assert!(open_tapered(&line, 10.0, 90.0).is_err() && open_tapered(&line, 10.0, f64::NAN).is_err());
+        assert!(open_tapered(&line, 0.0, 10.0).is_err() && open_tapered(&line, f64::INFINITY, 10.0).is_err());
     }
 
     /// What a tapered sheet refuses: a loop that does not close, a taper of a right angle or

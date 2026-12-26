@@ -963,7 +963,8 @@ pub(crate) fn rows(
                         host,
                         [Field::step("taper", "Taper Angle", taper, "", "1 deg", &|value, delta| {
                             crate::dialogs::angle_step(value, delta, 1.0, None)
-                        })],
+                        })
+                        .with_help(tr!("ui.surface_extrude_taper_tip"))],
                     );
                     if *taper != before {
                         *taper_present = !taper.trim().is_empty();

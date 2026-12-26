@@ -885,6 +885,7 @@ pub use surfaces::copy_faces;
 pub use surfaces::extend;
 pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
+pub use surfaces::extrude_sheet_tapered_with_open;
 pub use surfaces::extrude_sheet_whole_curves;
 pub use surfaces::fill_closed_shells;
 pub use surfaces::flat_space_region;

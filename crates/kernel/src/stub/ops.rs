@@ -1680,6 +1680,26 @@ pub fn extrude_sheet_tapered(_plane: &Plane, _regions: &[Region2], _corners: &[D
     refused("extrude sheet tapered")
 }
 
+/// `extrude_sheet_tapered` with the walls of the chains `open`, which do not close, in the same
+/// body: a positive taper leans them away from the side the chain bends toward (a straight one's,
+/// to its right).
+///
+/// # Errors
+/// Always, in the stub build.
+#[allow(clippy::too_many_arguments)]
+pub fn extrude_sheet_tapered_with_open(
+    _plane: &Plane,
+    _regions: &[Region2],
+    _corners: &[DraftCorner],
+    _open: &[Vec<Seg2>],
+    _corner: DraftCorner,
+    _start: f64,
+    _end: f64,
+    _taper: f64,
+) -> Result<Body> {
+    refused("tapered surface extrude")
+}
+
 /// Whether the ends of an ordered planar section meet, at the sketch chain's join tolerance.
 /// This distinguishes a loop from an open chain; it does not validate the section.
 ///
