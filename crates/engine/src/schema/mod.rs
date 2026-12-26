@@ -204,6 +204,7 @@ pub mod sheet;
 pub mod silhouette;
 pub mod sketch;
 pub mod sketch_3d;
+pub mod sketch_cell_grid;
 pub mod sketch_clipboard;
 pub mod sketch_constraints;
 pub mod sketch_create;

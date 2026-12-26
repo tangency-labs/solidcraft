@@ -492,6 +492,7 @@ mod canvas_sketch;
 mod canvas_svg;
 mod sketch_3d;
 mod sketch_canvas;
+mod sketch_cell_grid;
 pub mod sketch_clipboard;
 mod sketch_constraints;
 mod sketch_construction;
@@ -995,6 +996,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_construction::COMMANDS.iter());
     v.extend(sketch_divide::COMMANDS.iter());
     v.extend(sketch_merge_lines::COMMANDS.iter());
+    v.extend(sketch_cell_grid::COMMANDS.iter());
     v.extend(sketch_equation::COMMANDS.iter());
     v.extend(sketch_constraints::COMMANDS.iter());
     v.extend(sketch_group::COMMANDS.iter());

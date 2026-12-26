@@ -660,6 +660,7 @@ sketch.break                      2D sketch only (the sketch solver and engine t
 sketch.break_link                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.brush_3d                   freehand 3D sketch strokes: tested in crates/ui-egui/tests/scenarios/brush_3d.json
 sketch.cancel                     2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.cell_grid                  sketch profiles from the solid Cell Grid layout: tested in crates/engine/tests/unit/cmd/cell_grid_tests.rs
 sketch.centerline                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.chain                      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.chamfer.distance_angle     2D sketch only (the sketch solver and engine tests); no kernel operation

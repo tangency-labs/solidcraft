@@ -377,6 +377,7 @@ sketch_dxf	false
 sketch_fillet	false
 sketch_mirror	false
 sketch_move	false
+sketch_perforate	false
 sketch_rect_pattern	false
 sketch_scale	false
 sketch_text	false

@@ -994,3 +994,80 @@ fn timeline_edit_refuses_voronoi_fields_on_another_shape() {
     let def = run(&mut s, "timeline.inspect", json!({"feature": f})).to_string();
     assert!(!def.contains("\"seed\":\"") && !def.contains("\"corner_radius\":\""), "{def}");
 }
+
+/// Draw a rectangle in the sketch being edited and make it construction: an outline or keep-out
+/// for `sketch.cell_grid`.
+fn construction_rectangle(s: &mut Session, p0: [f64; 2], p1: [f64; 2]) {
+    let r = run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    run(s, "sketch.construction", json!({"curves": r["created"]["curves"].clone(), "value": true}));
+}
+
+#[test]
+fn a_sketch_cell_grid_adds_whole_cells_an_extrude_cuts_as_the_solid_grid_does() {
+    // As `a_keep_out_loses_the_cells_it_touches`: 25 cells less the 4 the keep-out touches.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cells"}));
+    construction_rectangle(&mut s, [0.0, 0.0], [62.0, 62.0]);
+    construction_rectangle(&mut s, [20.0, 20.0], [32.0, 32.0]);
+    let reply = run(&mut s, "sketch.cell_grid", json!({"shape": "square", "size": 10, "web": 2, "anchor": [6, 6]}));
+    assert_eq!((reply["cells"].as_u64(), reply["segments"].as_u64()), (Some(21), Some(84)), "{reply}");
+    assert_eq!(reply["curves"].as_array().map(Vec::len), Some(84));
+    run(&mut s, "sketch.finish", json!({}));
+    // The construction outline is no profile: all the sketch's profiles are the cells.
+    let id = s.doc.find_feature("Cells").map(|f| f.id).unwrap();
+    assert_eq!(s.model.state().sketch(id).map(|ss| ss.profiles.len()), Some(21));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cells", "distance": 1.5, "operation": "cut"}));
+    assert!((volume(&s) - (62.0 * 62.0 * 3.0 - 21.0 * 100.0 * 1.5)).abs() < 1e-6, "{}", volume(&s));
+}
+
+#[test]
+fn sketch_cell_grid_hexagons_emboss_and_deboss_a_cylinder_wall() {
+    // A wrapped region of area A raised (or sunk) from radius r to r ± d changes the volume by
+    // A * |(r ± d)² - r²| / (2r). A hexagon of inscribed diameter 3 has area (√3 / 2) * 3².
+    let (r, d) = (15.0_f64, 0.5_f64);
+    let hexagon = 3.0_f64.sqrt() / 2.0 * 9.0;
+    for (mode, to) in [("emboss", r + d), ("deboss", r - d)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 30, "body_name": "Drum"}));
+        let before = volume(&s);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [r, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Wrap"}));
+        construction_rectangle(&mut s, [-8.0, 5.0], [8.0, 25.0]);
+        let reply = run(&mut s, "sketch.cell_grid", json!({"size": 3, "web": 1, "anchor": [0, 15]}));
+        let cells = reply["cells"].as_u64().unwrap_or(0);
+        assert!(cells > 10 && reply["segments"].as_u64() == Some(6 * cells), "{reply}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.emboss", json!({"sketch": "Wrap", "depth": d, "mode": mode, "face": [r, 0, 15], "targets": ["Drum"]}));
+        let want = cells as f64 * hexagon * (to * to - r * r).abs() / (2.0 * r);
+        let got = (volume(&s) - before).abs();
+        assert!((got - want).abs() < 1e-6 * want.max(1.0), "{mode}: {cells} cells changed the volume by {got}, not {want}");
+    }
+}
+
+#[test]
+fn a_sketch_cell_grid_refuses_without_an_outline_or_with_a_deferred_shape_and_adds_nothing() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cells"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}));
+    let curves = |s: &Session| {
+        let id = s.doc.find_feature("Cells").map(|f| f.id).unwrap();
+        s.model.state().sketch(id).map_or(0, |ss| ss.sketch.curves.len())
+    };
+    let n = curves(&s);
+    // The drawn rectangle is no outline until it is construction.
+    let e = s.execute("sketch.cell_grid", &json!({"size": 4, "web": 1})).unwrap_err().to_string();
+    assert!(e.contains("construction"), "{e}");
+    construction_rectangle(&mut s, [50.0, 0.0], [90.0, 40.0]);
+    let n = n + 4;
+    for (p, why) in [
+        (json!({"size": 4, "web": 1, "shape": "voronoi"}), "not supported yet"),
+        (json!({"size": 4, "web": 1, "shape": "sketch"}), "not supported yet"),
+        (json!({"size": 60, "web": 1}), "no whole cell fits"),
+        (json!({"size": 4, "web": 1, "shape": "polygon", "sides": 99}), "sides"),
+        (json!({"size": 4, "web": 1, "clip": "free"}), "clip"),
+    ] {
+        let e = s.execute("sketch.cell_grid", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{p}: {e}");
+        assert_eq!(curves(&s), n, "{p} left curves behind");
+    }
+}
