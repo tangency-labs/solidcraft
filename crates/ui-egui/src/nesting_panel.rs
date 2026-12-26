@@ -494,7 +494,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let is_running = panel.job.is_some();
     let has_result = panel.last_nest.as_ref().is_some_and(|r| !r.sheets.is_empty());
 
-    egui::Window::new("2D Nesting Studio")
+    ui_kit::Container::new(ctx, ui_kit::Surface::Feature)
+        .window("2D Nesting Studio")
         .open(&mut open)
         .resizable(true)
         .default_size(vec2(1080.0, 680.0))
