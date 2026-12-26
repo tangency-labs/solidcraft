@@ -10510,6 +10510,8 @@ mod tests {
 
     #[test]
     fn update_links_reads_again_only_the_designs_that_changed() {
+        // The evaluation counts below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-reads-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (plate, block) = (dir.join("plate.solidcraft"), dir.join("block.solidcraft"));
@@ -12360,6 +12362,8 @@ mod tests {
 
     #[test]
     fn update_links_batches_refreshes_and_deduplicates_duplicate_sources() {
+        // The evaluation counts below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for with_sketch in [false, true] {
             let dir = std::env::temp_dir().join(format!("solidcraft-link-batch-par-{with_sketch}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);

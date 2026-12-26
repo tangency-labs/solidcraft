@@ -767,9 +767,10 @@ pub(crate) fn ball_reading() -> BallReading {
 /// parts the body either way, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// An answer that does not stand is also tried with the vertices beside a seam left on their edges
-/// where one was moved off an edge whose tolerance covers the seam
-/// ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its face.
+/// An answer that does not stand is also tried with the vertices beside a seam merged as without it
+/// where one was moved off an edge whose tolerance covers the seam, or by more than a tenth of that
+/// tolerance ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its
+/// face, and two bodies' walls can run a hair apart.
 /// Not in a further try of [`settling_choices`].
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or a
