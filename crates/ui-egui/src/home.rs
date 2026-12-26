@@ -324,6 +324,9 @@ struct ColdPictures {
 #[cfg(not(target_arch = "wasm32"))]
 struct Cold {
     left: std::time::Duration,
+    /// When `left` ends for the list being built. Asked before each design, as the thread that stops the build
+    /// ([`ColdPictures::time_up`]) can come late.
+    until: Option<std::time::Instant>,
     mark: Option<Mark>,
 }
 
@@ -442,11 +445,18 @@ impl Default for ColdPictures {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl Cold {
+    fn time_is_up(&self) -> bool {
+        self.left.is_zero() || self.until.is_some_and(|until| std::time::Instant::now() >= until)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl ColdPictures {
     fn lasting(left: std::time::Duration) -> Self {
         Self {
             closing: std::sync::atomic::AtomicBool::new(false),
-            cold: std::sync::Mutex::new(Cold { left, mark: None }),
+            cold: std::sync::Mutex::new(Cold { left, until: None, mark: None }),
             #[cfg(test)]
             elsewhere: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -460,6 +470,14 @@ impl ColdPictures {
         self.closing.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// A list of designs begins now, and has what is left of the time.
+    fn begin_list(&self) -> std::time::Duration {
+        let mut cold = self.lock();
+        cold.until = std::time::Instant::now().checked_add(cold.left);
+        cold.left
+    }
+
+    #[cfg(test)]
     fn left(&self) -> std::time::Duration {
         self.lock().left
     }
@@ -471,7 +489,7 @@ impl ColdPictures {
     /// Why it must not be built, now or in this launch.
     fn start(&self, mark: Option<std::path::PathBuf>) -> Result<(), NotBuilt> {
         let mut cold = self.lock();
-        if self.closing() || cold.left.is_zero() {
+        if self.closing() || cold.time_is_up() {
             return Err(NotBuilt::Done);
         }
         cold.mark = mark.map(Mark::write).transpose()?.flatten();
@@ -482,7 +500,7 @@ impl ColdPictures {
     /// can answer for it: a design never read (no memory for it by now, or the time ran out just before) keeps its chance.
     fn begin(&self) -> bool {
         let mut cold = self.lock();
-        let begins = !self.closing() && !cold.left.is_zero();
+        let begins = !self.closing() && !cold.time_is_up();
         if let Some(mark) = &mut cold.mark {
             mark.begun = begins;
         }
@@ -500,6 +518,14 @@ impl ColdPictures {
             mark.take_back();
         } else {
             mark.no_picture();
+        }
+    }
+
+    /// Another file is at the design's path than when it was started, and may be what was read: the build says nothing
+    /// about the design of the mark.
+    fn replaced(&self) {
+        if let Some(mark) = self.lock().mark.take() {
+            mark.take_back();
         }
     }
 
@@ -527,6 +553,7 @@ impl ColdPictures {
     fn spend(&self, spent: std::time::Duration) {
         let mut cold = self.lock();
         cold.left = cold.left.saturating_sub(spent);
+        cold.until = None;
     }
 
     /// The app is closing. That says nothing about a design cut off before its time was up, so its mark is taken back now: the
@@ -913,8 +940,11 @@ fn past_the_size_limit(key: &str) -> bool {
         Kind::Design
     } else if io::is_point_cloud_path(key) {
         Kind::PointCloud
-    } else {
+    } else if io::formats::target_of(key).is_some() {
         Kind::Step
+    } else {
+        // A name that says nothing (`part.sc.bak`) is read as a design.
+        Kind::Design
     };
     io::vfs::len(key).is_ok_and(|size| size > kind.limit())
 }
@@ -968,6 +998,13 @@ fn start_jobs(h: &mut HomeState) {
     }
 }
 
+/// Whether a design just drawn will not be built again. One stopped while its picture was being kept has none for the next
+/// launch, though this one shows it: its mark stays, or it would use up the time of every launch.
+#[cfg(not(target_arch = "wasm32"))]
+fn needs_no_mark(key: &str, stop: &solidcraft_engine::doc::progress::Progress) -> bool {
+    !stop.is_cancelled() || cache_path(key).is_some_and(|kept| kept.is_file())
+}
+
 /// The answer for a recent design that is not built: the picture it has by now, as another window may have made or
 /// saved it since the list was read, or none. A closing app reads no more.
 #[cfg(not(target_arch = "wasm32"))]
@@ -994,7 +1031,7 @@ fn build_cold(
     // The time is for the designs: a slow graphics start must not use it up.
     solidcraft_engine::capture::wait_for_renderer_unless(std::time::Duration::from_secs(60), &|| stop.is_cancelled());
     let started = std::time::Instant::now();
-    let left = budget.left();
+    let left = budget.begin_list();
     let (ended, end) = std::sync::mpsc::channel::<()>();
     let limit = {
         let (budget, stop) = (budget.clone(), stop.clone());
@@ -1007,7 +1044,8 @@ fn build_cold(
         let made = if limit.is_err() || stop.is_cancelled() || too_big_for_a_picture(&key) {
             unbuilt(key, budget)
         } else {
-            match budget.start(no_picture_mark(&key)) {
+            let mark = no_picture_mark(&key);
+            match budget.start(mark.clone()) {
                 Err(NotBuilt::Elsewhere) => {
                     #[cfg(test)]
                     budget.elsewhere.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -1019,7 +1057,11 @@ fn build_cold(
                 Ok(()) => {
                     // A picture another window has made meanwhile is read, not made again ([`make_unless`]).
                     let made = make_begun(&key, stop, &|| budget.begin());
-                    budget.built(made.1.is_some());
+                    if no_picture_mark(&key) == mark {
+                        budget.built(made.1.is_some() && needs_no_mark(&key, stop));
+                    } else {
+                        budget.replaced();
+                    }
                     made
                 }
             }
@@ -2645,6 +2687,54 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The time is asked for before each design, not only by the thread that stops the build (#36829 review): that one
+    /// can come late, and the next design was then started and read after the time was over.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn no_design_begins_after_the_time_though_nothing_has_stopped_it_yet() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-late-stop-{}", std::process::id()));
+        let mark = dir.join("late.none");
+        let cold = ColdPictures::lasting(std::time::Duration::from_secs(600));
+        let over = |cold: &ColdPictures| cold.lock().until = Some(std::time::Instant::now());
+        cold.begin_list();
+        assert_eq!(cold.start(Some(mark.clone())), Ok(()));
+        over(&cold);
+        assert!(!cold.begin(), "started in time, but not read any more");
+        cold.built(false);
+        assert!(!mark.exists(), "so nothing is said of it");
+        assert_eq!(cold.start(Some(mark.clone())), Err(NotBuilt::Done));
+        assert!(!mark.exists());
+        // The next list has what the first one left.
+        cold.spend(std::time::Duration::from_secs(1));
+        cold.begin_list();
+        assert!(cold.start(Some(mark.clone())).is_ok() && cold.begin());
+        // Another file came to the path meanwhile: the mark goes, also once the time has made it the answer.
+        cold.time_up(&solidcraft_engine::doc::progress::Progress::default());
+        cold.replaced();
+        assert!(!mark.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A design stopped after it was drawn and before its picture was kept is shown now, and is not built at every launch
+    /// (#36829 review): its mark goes only for a picture the next launch finds. Before, it went for the one shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_the_stop_kept_from_the_cache_leaves_the_mark() {
+        let own = std::env::temp_dir().join(format!("solidcraft-not-kept-{}", std::process::id()));
+        TEST_PICTURES.with(|d| *d.borrow_mut() = Some(own.clone()));
+        let keys = cold_recents("not-kept", 1);
+        let stop = solidcraft_engine::doc::progress::Progress::default();
+        assert!(needs_no_mark(&keys[0], &stop), "not stopped: a cache that can't be written says nothing of the design");
+        stop.cancel();
+        assert!(!needs_no_mark(&keys[0], &stop));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(cache_path(&keys[0]).unwrap(), b"picture").unwrap();
+        assert!(needs_no_mark(&keys[0], &stop));
+        std::fs::remove_dir_all(&own).unwrap();
+        std::fs::remove_file(&keys[0]).unwrap();
+        TEST_PICTURES.with(|d| *d.borrow_mut() = None);
+    }
+
     /// The app can end before its mark is taken back: the design ended it, or its drive did not answer in the time a
     /// closing app waits (#36829 review). One such end is no answer, so the next launch builds the design again; before,
     /// it never got a picture. A second one is the answer, so a design that ends the app does so twice at most. A
@@ -3023,7 +3113,7 @@ mod tests {
         let stop = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         assert!(Kind::Design.limit() < Kind::Step.limit() && Kind::Step.limit() < Kind::PointCloud.limit(), "three limits to tell apart");
         let designs = ["sc", "scprt", "scasm", "solidcraft", "json", "scdwg", "SCPRT"].map(|ext| (ext, Kind::Design));
-        for (ext, kind) in designs.into_iter().chain([("stl", Kind::Step), ("ply", Kind::PointCloud)]) {
+        for (ext, kind) in designs.into_iter().chain([("stl", Kind::Step), ("ply", Kind::PointCloud), ("sc.bak", Kind::Design)]) {
             let path = std::env::temp_dir().join(format!("solidcraft-over-the-limit-{}.{ext}", std::process::id()));
             let key = path.to_string_lossy().into_owned();
             for (size, begun) in [(kind.limit() + 1, false), (kind.limit(), true)] {
