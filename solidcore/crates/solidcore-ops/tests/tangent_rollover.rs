@@ -6274,6 +6274,19 @@ fn reported_part() -> Body {
     b
 }
 
+/// How many faces of `b` lie on an exact surface of revolution: a round between a plane and a
+/// cylinder upright on it is one, a quarter circle turned about the cylinder's axis.
+fn turned_rounds(b: &solidcore::Brep) -> usize {
+    use solidcore::surface::surface::SurfaceKind;
+    b.face_list()
+        .iter()
+        .filter(|&&f| {
+            let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+            matches!(surface.kind(), SurfaceKind::SurfOfRevolution(_))
+        })
+        .count()
+}
+
 /// The edge of `b` nearest `p`, within 1e-5 of it.
 fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
     let (k, brep) = common::kernel_copy(b);
@@ -6295,11 +6308,13 @@ fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
 }
 
 /// #16948: the reported fillet, the cylinder's foot on the arm's top picked whole, at the
-/// reported 2 mm and at 1 and 0.5 mm. At both its ends the arm's top closes to a point between the
-/// foot and the R15 round's edge, so no ball fits on it near there, at any radius, and the
-/// fillet was refused. The wall below that edge falls back under it, so it cannot be carried on
-/// up to end the round either. The round fits all the same: where its contact line reaches the
-/// edge, the ball rides the edge up to the point, and the round fades to nothing there.
+/// reported 2 mm, at 1 and 0.5 mm, and at 3 mm, where the ball leaves the arm's top before the
+/// last of the foot's edges begins, so that edge is ridden whole. At both its ends the arm's top
+/// closes to a point between the foot and the R15 round's edge, so no ball fits on it near there,
+/// at any radius, and the fillet was refused. The wall below that edge falls back under it, so it
+/// cannot be carried on up to end the round either. The round fits all the same: where its contact
+/// line reaches the edge, the ball rides the edge up to the point, and the round fades to nothing
+/// there.
 ///
 /// Its volume is the part's plus the section turned from one ride to the other and the two rides,
 /// each worked out from the R15 round's edge as the part has it before the fillet.
@@ -6308,11 +6323,14 @@ fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
 /// two cuts, and the R15 rounds. The foot is four edges, split at y = +-9 and at the wall's seam
 /// (y = 0), and each side's ride splits one more off, so the round is six faces. Between them lie
 /// five sections, with two vertices each; the foot's three inner vertices go and its two end
-/// points stay: 16 + 10 - 3 = 23 vertices and 16 faces, so 37 edges.
+/// points stay: 16 + 10 - 3 = 23 vertices and 16 faces, so 37 edges. That holds at 3 mm too, the
+/// split then in the edge before the last. The pieces that roll on the arm's top are exact
+/// surfaces of revolution: four, and two at 3 mm, where the last edges are ridden whole.
 #[test]
 fn the_reported_cylinder_s_foot_is_rounded_to_both_its_points() {
     use solidcore::intersect::point_class::PointClassType;
     use solidcore::query::api_queries::{face_classify_uv, surface_closest_point};
+    use solidcore::surface::surface::SurfaceKind;
     fixes();
     let b = reported_part();
     let before = b.volume(1e-10).unwrap();
@@ -6322,6 +6340,7 @@ fn the_reported_cylinder_s_foot_is_rounded_to_both_its_points() {
     assert_eq!(b.counts().unwrap(), [10, 24, 16]);
     // the R15 round's edge on the arm's top, from V outward
     let (k, brep) = common::kernel_copy(&b);
+    assert_eq!(turned_rounds(&brep), 0);
     let v = solidcore::Vec3::new(17.819_088_971_6, 13.737_906_253_2, 7.5);
     let (curve, ivl, at_start) = brep
         .edge_list()
@@ -6353,7 +6372,14 @@ fn the_reported_cylinder_s_foot_is_rounded_to_both_its_points() {
         radius: 22.5,
         edge: &rim,
     };
-    for r in [2.0, 1.0, 0.5] {
+    // each radius with what it adds worked out apart from the kernel, the R15 round's edge from
+    // the ball between the arm's and the cylinder's cuts
+    for (r, own) in [
+        (3.0, 43.041_642_7),
+        (2.0, 20.051_054_4),
+        (1.0, 5.356_012_1),
+        (0.5, 1.406_127_4),
+    ] {
         let c = b.copy().unwrap();
         let left = edge_rides_left();
         let refused = blend(&c, Blend::Round, &picks, &[r], &[], Corners::Filled);
@@ -6370,37 +6396,155 @@ fn the_reported_cylinder_s_foot_is_rounded_to_both_its_points() {
         assert!(report.is_valid(), "R{r}: {report}");
         assert_eq!(c.solid_count().unwrap(), 1);
         assert_eq!(c.counts().unwrap(), [16, 37, 23], "R{r}");
+        assert_eq!(c.to_record().unwrap().0.shells.len(), 1, "R{r}");
         let leaves = foot.leaves(r, 1.0);
         let [_, at, _] = foot.ball(r, leaves);
         let fill = 2.0 * (foot.turned(r) * at[1].atan2(at[0]) + foot.ridden(r, leaves));
         let added = c.volume(1e-10).unwrap() - before;
+        assert!((fill - own).abs() < 1e-4, "R{r}: {fill}, not {own}");
         // the fit's bound over the round, at most a quarter circle wide along the foot
         let bound = 1e-5 * 0.5 * PI * r * 1.4 * (22.5 + r);
         assert!(
             (added - fill).abs() < bound,
             "R{r}: adds {added}, not {fill}"
         );
-        // three of the balls that ride: a face holds the middle of each one's arc
         let (k, mut brep) = common::kernel_copy(&c);
-        for part in [0.25, 0.5, 0.75] {
+        let on_the_top = if r > 2.5 { 2 } else { 4 };
+        assert_eq!(
+            turned_rounds(&brep),
+            on_the_top,
+            "R{r}: the pieces whose ball stays on the arm's top are exact"
+        );
+        // three of the balls that ride, on each side: the middle of each one's arc lies on a net,
+        // as only the ridden pieces and the R15 rounds are. Within the solver's fit here (1e-4, ten times what the R15 round's edges are known to)
+        // and twice the tolerance of the edges that face has, times 1 / cos 45: the middle of an
+        // arc of at most 90 degrees moves by at most that where its ends move by it
+        for (part, side) in [0.25, 0.5, 0.75]
+            .iter()
+            .flat_map(|&p| [(p, 1.0), (p, -1.0)])
+        {
             let [on, centre, hub] = foot.ball(r, part * leaves);
             let half = [0, 1, 2].map(|i| on[i] + hub[i] - 2.0 * centre[i]);
             let l = half.iter().map(|x| x * x).sum::<f64>().sqrt();
             let q = [0, 1, 2].map(|i| centre[i] + half[i] * r / l);
-            let q = solidcore::Vec3::new(q[0], q[1], q[2] + 7.5);
-            let holds = brep.face_list().to_vec().into_iter().any(|f| {
-                let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
-                let hit = surface_closest_point(&k, surface, q).unwrap();
-                hit.closest.distance < 5e-5
-                    && face_classify_uv(&k, &mut brep, f, hit.uvs[0]).unwrap()
-                        == PointClassType::Face
-            });
-            assert!(
-                holds,
-                "R{r} at {part}: no face holds the ball's arc at {q:?}"
+            let q = solidcore::Vec3::new(q[0], side * q[1], q[2] + 7.5);
+            let holding: Vec<_> = brep
+                .face_list()
+                .to_vec()
+                .into_iter()
+                .filter(|&f| {
+                    let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+                    let net = matches!(surface.kind(), SurfaceKind::BSpline(_));
+                    let hit = surface_closest_point(&k, surface, q).unwrap();
+                    let zone = solidcore::topology::face::p4::edges(&brep, f, None, false, None)
+                        .unwrap()
+                        .into_iter()
+                        .map(|e| solidcore::topology::edge::tolerance(&brep, e).unwrap())
+                        .fold(0.0, f64::max);
+                    net && hit.closest.distance < (1e-4 + 2.0 * zone) * std::f64::consts::SQRT_2
+                        && face_classify_uv(&k, &mut brep, f, hit.uvs[0]).unwrap()
+                            == PointClassType::Face
+                })
+                .collect();
+            assert_eq!(
+                holding.len(),
+                1,
+                "R{r} at {part}, side {side}: the ridden pieces that hold {q:?}"
             );
         }
     }
+}
+
+/// #16948: picked alone, the last of the foot's edges at 3 mm has no ride: the ball leaves the arm's
+/// top before that edge begins, and no edge of the round goes on to where it does. The round is
+/// refused with the ride asked for as without it, and the part is left as it was.
+#[test]
+fn a_ride_that_starts_before_the_picked_edges_is_refused() {
+    fixes();
+    let b = reported_part();
+    let last = nearest_edge(&b, [22.5 * 0.52_f64.cos(), 22.5 * 0.52_f64.sin(), 7.5]);
+    let before = b.volume(1e-10).unwrap();
+    for edge_overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RideEdges] {
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        let made = blend_with(
+            &b,
+            Blend::Round,
+            &[last],
+            &[3.0],
+            &[],
+            Corners::Filled,
+            options,
+        );
+        assert!(made.is_err(), "{edge_overflow:?}: built");
+        assert_eq!(b.counts().unwrap(), [10, 24, 16]);
+        assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+    }
+}
+
+/// A hub of radius 10 through an arm 3 thick whose flank `x = -(10 + y^2 / 20)` runs tangentially
+/// into it: the arm's top closes to a point between the foot and the flank's edge, as on
+/// [`reported_part`], but the flank's wall is upright and carries on above the top. It ends the
+/// round itself, which builds without a ride ([`EdgeOverflow::KeepEdges`]), and asking for rides
+/// changes nothing on it.
+#[test]
+fn a_round_the_flank_s_wall_ends_keeps_its_result_where_rides_are_asked_for() {
+    use solidcore_ops::sweep::{extrude, Curve as Path, DraftCorner};
+    fixes();
+    let corners = [
+        [-10.0, 0.0, -3.0],
+        [0.0, 0.0, -3.0],
+        [0.0, 14.0, -3.0],
+        [-19.8, 14.0, -3.0],
+    ];
+    let mut profile: Vec<Path> = corners
+        .windows(2)
+        .map(|ends| Path::Line {
+            start: ends[0],
+            end: ends[1],
+        })
+        .collect();
+    profile.push(Path::Nurbs {
+        degree: 2,
+        points: vec![
+            [-19.8, 14.0, -3.0, 1.0],
+            [-10.0, 7.0, -3.0, 1.0],
+            [-10.0, 0.0, -3.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    });
+    let up = [0.0, 0.0, 1.0];
+    let arm = extrude(&profile, up, 3.0, 0.0, DraftCorner::Tangent, true).unwrap();
+    let beside = make_box([0.0, -20.0, -5.0], [30.0, 40.0, 20.0]).unwrap();
+    let hub = make_cylinder([0.0, 0.0, -3.0], 10.0, 11.0).unwrap();
+    let hub = boolean(hub, beside, BooleanOp::Subtract).unwrap().unwrap();
+    let b = boolean(hub, arm, BooleanOp::Union).unwrap().unwrap();
+    assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+    let at = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let foot = edge_at(&b, [-at, at, 0.0]);
+    let [kept, ridden] = [EdgeOverflow::KeepEdges, EdgeOverflow::RideEdges].map(|edge_overflow| {
+        let c = b.copy().unwrap();
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        blend_with(
+            &c,
+            Blend::Round,
+            &[foot],
+            &[2.0],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap();
+        let report = c.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{edge_overflow:?}: {report}");
+        (c.counts().unwrap(), c.volume(1e-10).unwrap().to_bits())
+    });
+    assert_eq!(kept, ridden);
 }
 
 fn edge_contact_section(r: f64, h: f64) -> f64 {

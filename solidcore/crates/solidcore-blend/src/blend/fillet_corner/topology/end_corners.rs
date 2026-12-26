@@ -31,6 +31,7 @@ use crate::blend::fillet_geom::p1::{
     FilletVertexType,
 };
 use crate::blend::fillet_solver::p1::{seam_periods, FilletSolver};
+use crate::blend::ride_to_point::{fades_out_at, riding_foot, riding_side};
 use crate::error::blend::{BlendFailure, CornerShape};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -465,7 +466,13 @@ impl FilletCorner {
         let solver = live(solvers, solver_id)?;
         let tol = vertex::tolerance(target, cp_vertex)? * 10.0;
         let mut uv = [Point2::ZERO; 2];
+        // Not upstream (#16948): the side that rides an edge up to the vertex takes its
+        // parameters from the other side's ([`riding_foot`])
+        let rides = riding_side(solver).filter(|_| fades_out_at(solver, cp_vertex));
         for (ii, slot) in uv.iter_mut().enumerate() {
+            if rides == Some(ii) {
+                continue;
+            }
             let base = solver
                 .surface(ii)?
                 .ok_or_else(|| missing_defect(OP, NO_SOLVER_SURFACE))?
@@ -496,6 +503,16 @@ impl FilletCorner {
                         )
                     })?
             };
+        }
+
+        if let Some(ii) = rides {
+            let [uv0, uv1] = uv;
+            let foot = riding_foot(k, solver, ii, if ii == 0 { uv1 } else { uv0 })?;
+            if let Some(slot) = uv.get_mut(ii) {
+                *slot = foot.ok_or_else(|| {
+                    SolidError::blend(OP, BlendFailure::CornerPointDropUnresolved { solutions: 0 })
+                })?;
+            }
         }
 
         let fillet_geom = solver.first_fillet_geom()?;

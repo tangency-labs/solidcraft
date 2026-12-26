@@ -790,6 +790,11 @@ pub struct FilletSolver {
     /// do the roll-over and the corners take a piece's end on that seam
     /// (`session/tangent_rollover.rs`, `fillet_corner::p3`, `fillet_corner::topology::join`).
     pub seam_split: bool,
+    /// Not upstream (#16948): the round is a piece rolled onto an edge that runs tangentially into
+    /// the round's own where the face beside it closes to a point
+    /// ([`crate::blend::ride_to_point`]): it fades out there, and its corner is the one that runs
+    /// out.
+    pub(crate) point_ride: Option<crate::blend::ride_to_point::PointRide>,
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,
@@ -945,6 +950,7 @@ impl FilletSolver {
             rolled_edges: [None, None],
             ridden_edges: [Vec::new(), Vec::new()],
             seam_split: false,
+            point_ride: None,
             edgeuses: [None, None],
             executive: None,
             executive_self_intersection_handler: None,

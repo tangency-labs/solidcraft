@@ -2554,6 +2554,12 @@ impl FilletCorner {
                 .ok_or_else(|| no_fillet_geom(OP_DEGENERACY, fil_eu, SM_ERR_NULL_POINTER))?;
             let solver_id = pseudo.geom(fg)?.solver.ok_or_else(null)?;
             let fil_solver = solver(solver_id)?;
+            // Not upstream (#16948): a round that rides an edge up to the vertex has its position
+            // on both sides from its corner (`make_degenerate_corner_topology`): its rail's face
+            // is the one beyond the edge, whose parameters are neither side's
+            if crate::blend::ride_to_point::fades_out_at(fil_solver, corner_vertex) {
+                continue;
+            }
             let rail_index = fil_solver.find_index_of_rail_on_face(target, Some(face))?;
             let fil_edge = match fil_solver.edgeuse(0)? {
                 Some(eu) => eu1::edge(target, eu)?,
