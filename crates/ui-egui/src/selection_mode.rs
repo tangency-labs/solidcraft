@@ -6,6 +6,7 @@ use serde_json::json;
 use solidcraft_engine::{PickMode, Sel};
 
 use crate::SolveApp;
+use crate::selection;
 use crate::viewport::Hit;
 
 /// The message id of the mode's name in the selection-mode menus (its icon is in
@@ -90,25 +91,30 @@ pub(crate) fn reset_filters(app: &mut SolveApp) {
     app.ui.lasso_select = false;
 }
 
-/// What the mode and the selection filter let a click pick with no dialog.
-pub(crate) fn allowed(app: &SolveApp, h: &Hit) -> bool {
+/// The kinds of thing the mode and the selection filter let a click pick with no dialog (bits of
+/// [`selection::Accept`], one per kind of hit: [`crate::pick_policy::kind_of`]). Never a dialog's
+/// or an editor's handles.
+pub(crate) fn kinds(app: &SolveApp) -> selection::Accept {
     let off = |k: &str| app.ui.pick_off.iter().any(|x| x == k);
     let mode = picks(app);
-    match h {
-        Hit::SketchCurve { .. } => !off("sketch") && !off("sketch_curves"),
-        Hit::SketchPoint { .. } | Hit::PlacedSketchPoint { .. } | Hit::SketchPoint3d { .. } | Hit::SketchMidpoint { .. } => {
-            !off("sketch") && !off("sketch_points")
-        }
-        Hit::Profile { .. } => !off("sketch"),
-        Hit::Vertex { .. } => mode == PickMode::Faces && !off("vertices"),
-        Hit::Edge { .. } => mode == PickMode::Faces && !off("edges"),
+    let faces_and_edges = mode == PickMode::Faces;
+    let sketch = !off("sketch");
+    [
+        (sketch && !off("sketch_curves"), selection::CURVES),
+        (sketch && !off("sketch_points"), selection::SKETCH_POINTS),
+        (sketch, selection::PROFILES),
+        (faces_and_edges && !off("vertices"), selection::VERTICES | selection::CLOUD_POINTS),
+        (faces_and_edges && !off("edges"), selection::EDGES),
         // "Faces" in the filter is about faces themselves: a whole-object mode picks through them.
-        Hit::Face { .. } => mode.whole() || (mode == PickMode::Faces && !off("faces")),
+        (mode.whole() || (faces_and_edges && !off("faces")), selection::FACES),
+        // A cut face stands for no body, part or feature: only the faces mode picks it.
+        (faces_and_edges && !off("faces"), selection::CUT_FACES),
         // Sketch geometry is a sketch's curves, points and profiles only.
-        Hit::Plane { .. } | Hit::Axis { .. } | Hit::ConstructionPoint { .. } => mode != PickMode::Sketch,
-        Hit::PointCloudPoint { .. } => mode == PickMode::Faces && !off("vertices"),
-        Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } | Hit::TsplineMarker { .. } => false,
-    }
+        (mode != PickMode::Sketch, selection::PLANES | selection::AXES | selection::CONSTRUCTION_POINTS),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .fold(0, |all, (_, kind)| all | kind)
 }
 
 /// What a pick is worked out for: the pointer passing over the model, asked at every frame, or a

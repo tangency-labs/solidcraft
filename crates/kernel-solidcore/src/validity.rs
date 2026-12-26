@@ -4,6 +4,7 @@
 
 use cad_geom::plane_geom::PlaneGeom as _;
 
+use crate::native::refuse_mesh;
 use crate::{Body, brep_record};
 
 use solidcraft_kernel_api::validation::{LooseEdge, Measured, NarrowFace};
@@ -11,7 +12,7 @@ pub use solidcraft_kernel_api::validation::{SmlibCheck, Validity};
 
 /// Runs every validity check this build has on `body`.
 pub fn validity(body: &Body) -> Validity {
-    let record = brep_record(body).map_err(|e| e.to_string());
+    let record = refuse_mesh(body).and_then(|()| body.try_record()).map_err(|e| e.to_string());
     let checked = record.as_ref().map_err(Clone::clone).and_then(|r| {
         solidcore_ops::record_check::validate_built(r).map_err(|e| format!("structure: {e}"))?;
         solidcore_ops::record_check::agreement(r).map_err(|e| format!("geometry: {e}"))
@@ -30,8 +31,9 @@ pub fn validity(body: &Body) -> Validity {
 /// The record cannot be made, or the check refuses it other than by a gap (a point it cannot
 /// evaluate, a loop that runs the wrong way).
 pub fn largest_gap(body: &Body) -> Result<Option<f64>, String> {
-    let record = brep_record(body).map_err(|e| e.to_string())?;
-    solidcore_ops::record_check::largest_gap(&record).map(|g| g.map(|g| g.gap)).map_err(|e| e.to_string())
+    refuse_mesh(body).map_err(|e| e.to_string())?;
+    let record = body.try_record().map_err(|e| e.to_string())?;
+    solidcore_ops::record_check::largest_gap(record).map(|g| g.map(|g| g.gap)).map_err(|e| e.to_string())
 }
 
 /// The first edge of `body` that runs through the inside of one of its faces

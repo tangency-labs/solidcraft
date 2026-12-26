@@ -129,6 +129,7 @@ impl JsonSchema for SelectionItems {
                 item("joint_origin", &[("name", &text)], &[]),
                 item("edge", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("face", &[("body", &text), ("index", &count), ("point", &point)], &[]),
+                item("cut_face", &[("body", &text), ("plane", &count), ("point", &point)], &[]),
                 item("feature", &[("id", &count)], &[]),
                 item("drawing", &[("drawing", &id), ("object", &id)], &[]),
                 item("sketch_curve", &[("id", &text)], &[("sketch", &count)]),
@@ -230,6 +231,10 @@ pub struct SelectionDeleteResult {
     /// These sketches are also included by name in `deleted`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emptied_ink_sketches: Vec<u64>,
+    /// The ids of the sketch patterns released because part of them went: the copies left are
+    /// ordinary geometry now. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// The occurrences that went (or would go): the ones asked for, alone while their component
     /// has others, and those a deleted component took with it. Left out when none went.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
