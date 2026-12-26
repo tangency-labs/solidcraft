@@ -2373,16 +2373,22 @@ impl Dialog {
             if matches!(d.kind, Kind::SketchModify(_)) && crate::sketch_modify_ui::from_other_sketch(s, sel) {
                 continue;
             }
-            // A curve of a finished sketch, as a click in the view selects it, is a curve pick in a
-            // window that takes sketch curves, as Rib and Web do (#31406). Only an input of curves
-            // takes it: a circle is no axis.
-            let as_curve = (!d.inputs.iter().any(|i| fits(i.accept, sel)))
-                .then(|| match sel {
-                    Sel::ExternalSketchCurve { sketch, id } => Some(selection::curve_pick(id, *sketch, s.active_sketch)),
-                    _ => None,
-                })
+            // A curve or point of a finished sketch, as a click in the view selects it, is the pick
+            // a click gives the input that takes it (#31406, #39318). In a window with an input of
+            // curves (Sweep's Path), a line is a curve, not the axis or direction.
+            let selected = sel;
+            // Align Scan is left out: one line or point is none of its datums, and would stay beside
+            // the plane or axis picked next. Loft's sections never take a sketch's own origin.
+            let not_taken = match (&d.kind, selected) {
+                (Kind::ScanAlign(_), _) => true,
+                (Kind::Loft { .. }, Sel::ExternalSketchPoint { id, .. }) => id == "origin",
+                _ => false,
+            };
+            let as_clicked = (!not_taken && !d.inputs.iter().any(|i| fits(i.accept, selected)))
+                .then(|| d.inputs.iter().find_map(|i| finished_sketch_pick(s, i.accept, selected)))
                 .flatten();
-            let sel = as_curve.as_ref().unwrap_or(sel);
+            let curves_only = matches!(selected, Sel::ExternalSketchCurve { .. }) && d.inputs.iter().any(|i| i.accept & CURVES != 0);
+            let sel = as_clicked.as_ref().unwrap_or(selected);
             // Planar-only inputs take planar faces only.
             let planar_ok = match sel {
                 Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_plane_face(s, body, *index).is_some(),
@@ -2395,7 +2401,7 @@ impl Dialog {
             };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
-                    && (as_curve.is_none() || i.accept & CURVES != 0)
+                    && (as_clicked.is_none() || (finished_sketch_pick(s, i.accept, selected).is_some() && (!curves_only || i.accept & CURVES != 0)))
                     && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
@@ -5211,6 +5217,39 @@ mod face_snap_tests {
 /// Does a feature build from this sketch's profiles (extrude, revolve, sweep, loft, emboss…)?
 fn profiles_used(s: &Session, sketch: u64) -> bool {
     s.doc.features.iter().any(|f| f.kind.profile_sels().iter().any(|(id, _)| *id == sketch))
+}
+
+/// The pick a click gives an input that takes `accept` for a curve or point of a finished sketch
+/// that was selected before the window opened (`SelInput::accepts`): any curve where curves are
+/// taken, a straight one where axes are (a circle is no axis), and a point where sketch points
+/// are, but not as a face place (a Single hole's). A joint's alignment is no such axis: it takes a
+/// line only once its side is picked. An edit starts from what its feature saved, so a selected
+/// line or point fills none of its empty axis and point inputs.
+fn finished_sketch_pick(s: &Session, accept: Accept, sel: &Sel) -> Option<Sel> {
+    let editing = REFILL.with(std::cell::Cell::get);
+    match sel {
+        Sel::ExternalSketchCurve { sketch, id }
+            if accept & CURVES != 0
+                || (!editing && accept & AXES != 0 && accept != crate::dialogs_assembly::ALIGNMENTS && straight_sketch_curve(s, *sketch, id)) =>
+        {
+            Some(selection::curve_pick(id, *sketch, s.active_sketch))
+        }
+        Sel::ExternalSketchPoint { sketch, id } if !editing && accept & selection::POINTS != 0 && !snaps_to_points(accept) => {
+            Some(Sel::SketchPoint { id: format!("{sketch}:{id}") })
+        }
+        _ => None,
+    }
+}
+
+/// Is this sketch curve a line, or a straight 3D one: what [`axis_of`] finds an axis for?
+fn straight_sketch_curve(s: &Session, sketch: u64, id: &str) -> bool {
+    let st = crate::open_meshing::session_world(s);
+    let Some(ss) = st.sketch(sketch) else { return false };
+    let sk = &ss.sketch;
+    if let Some(curve) = sk.curve_index(id).and_then(|i| sk.curves.get(i)) {
+        return matches!(curve.kind, solidcraft_engine::sketch::CurveKind::Line { .. });
+    }
+    sk.wire_index(id).and_then(|i| sk.wires.get(i)).is_some_and(|wire| wire.fit.len() == 2)
 }
 
 /// The plane of a planar body face: (point on it, unit normal).
