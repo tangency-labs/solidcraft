@@ -3261,6 +3261,7 @@ pub struct MemoKeyText(
 ///
 /// A `Kernel` is `Send` (it can move between threads) and holds no global state, so
 /// independent kernels never interfere.
+#[allow(clippy::struct_excessive_bools)] // independent options a caller sets per call
 #[derive(Debug)]
 pub struct Kernel {
     /// Geometric tolerances.
