@@ -2671,6 +2671,20 @@ mod tests {
                 assert!((volume(&mut s) - long * 100.0).abs() < 1e-6, "{typed} in {units}: still {long} mm long");
             }
         }
+        // From inches: `max(h, 1)` is the 1 there and in cm, and `h` in mm, so the text stays.
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"h","expression":"5 mm"}));
+        run(&mut s, "solid.box", json!({"length":"10 mm","width":"10 mm","height":"10 mm"}));
+        let length = s.doc.features[0].param_names[0].clone();
+        run(&mut s, "config.configure", json!({"params":[length]}));
+        run(&mut s, "config.row", json!({"name":"Ratio","values":{length: "w / max(h, 1)"}}));
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        run(&mut s, "document.units", json!({"units":"cm"}));
+        assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Ratio").map(|row| row.cells[0].as_str()), Some("w / max(h, 1)"));
+        run(&mut s, "config.activate", json!({"row":"Ratio"}));
+        assert!((volume(&mut s) - 2000.0).abs() < 1e-6, "still 20 mm long");
         // The row in use when the unit changes keeps its size and stays the row in use.
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));

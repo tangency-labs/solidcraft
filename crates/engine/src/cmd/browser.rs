@@ -2837,7 +2837,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         // `w / (n + 1)` with `n` a length: a unit after the whole would leave the 1 to the design's.
         // `w * (n + 1)` with `n` a count: right in every unit, also when `n` is 0 now and 1 later.
         let stays = if expr::eval_with(cell, &look).ok()?.unitless() {
-            expr::reads_bare_length(cell, &look)
+            expr::differs_between_design_units(cell, &look)
         } else {
             expr::eval_with_units_given(cell, &look).is_some()
         };
