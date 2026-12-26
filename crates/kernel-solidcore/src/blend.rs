@@ -368,7 +368,7 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// face on ([`concave_overflow_round`]), and the round of a closed loop of edges round a boss's
 /// foot by carrying the foot's face on ([`concave_loop_round`]). Where SMLib refuses several
 /// edges together, the picks whose round carries a face on are rounded one at a time, after the
-/// others ([`lone_rounds_in_turn`]). Where none of that applies, SMLib's error.
+/// others ([`lone_blends_in_turn`]). Where none of that applies, SMLib's error.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
@@ -383,7 +383,13 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
             if crate::watch::cancelled() {
                 return Err(crate::watch::cancelled_error("fillet"));
             }
-            or_refused(e, || attempts::run_opt("app.fillet.lone_rounds_in_turn", || lone_rounds_in_turn(body, edges, radius, turn)))
+            or_refused(e, || {
+                attempts::run_opt("app.fillet.lone_rounds_in_turn", || {
+                    lone_blends_in_turn(body, edges, radius, |out, at, _| {
+                        attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(out, at, radius, turn))
+                    })
+                })
+            })
         }
         out => out,
     };
@@ -555,27 +561,35 @@ pub(crate) fn cancelled() -> bool {
     crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
-/// Several picks SMLib refuses to round together, where some of them round a straight concave
-/// edge whose round can carry a flat face of it on ([`solidcore_ops::carried_faces_ordered`]) and
-/// that stands alone among the picks (no other pick takes it or an edge meeting it at a vertex):
-/// the other picks rounded together first, then each of those on its own, picked by its middle, on
+/// Several picks SMLib refuses to blend together (rounds or chamfers), where some of them blend a
+/// straight concave edge whose blend can carry a flat face of it on
+/// ([`solidcore_ops::carried_faces_ordered`], `reach` its radius or larger distance) and that
+/// stands alone among the picks (no other pick takes it or an edge meeting it at a vertex): the
+/// other picks blended together first, then each of those on its own, picked by its middle, on
 /// the body the step before made, so that each can be carried on past its face where SMLib refuses
-/// it ([`fillet_carrying`]). A round of one such edge whose face has an opening under it (a hole
-/// coming up through the floor of a window, by its corner) is built only that way, and it made
-/// SMLib refuse every other round picked with it. Rounds that stand alone meet no other round at a
-/// corner, so in turn they are the rounds SMLib would make together. The result has the history
-/// of the steps composed over `body`, and the picks a step said were removed whole. `Ok(None)`
-/// where no pick is such an edge, where a step fails, or where a step's edge is no longer whole
-/// where it was (an earlier round reached it): the caller keeps SMLib's refusal. A cancellation
-/// from the watch or stop token is returned as an error instead.
-fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Body, Vec<Vec3>)>> {
+/// it. `step` builds one of these: the picks at the points given, and the places in `edges` of the
+/// picks they stand for, in one go ([`fillet_carrying`], [`chamfer_in_one_go`]). A round of one
+/// such edge whose face has an opening under it (a hole coming up through the floor of a window,
+/// by its corner), and a chamfer wider than the strip of floor beside it, are built only that way,
+/// and made SMLib refuse every other blend picked with them. Blends that stand alone meet no other
+/// blend at a corner, so in turn they are the blends SMLib would make together. The result has the
+/// history of the steps composed over `body`, and the picks a step said were removed whole.
+/// `Ok(None)` where no pick is such an edge, where a step fails, or where a step's edge is no
+/// longer whole where it was (an earlier blend reached it): the caller keeps SMLib's refusal. A
+/// cancellation from the watch or stop token is returned as an error instead.
+fn lone_blends_in_turn(
+    body: &Body,
+    edges: &[Vec3],
+    reach: f64,
+    step: impl Fn(&Body, &[Vec3], &[usize]) -> Result<(Body, Vec<Vec3>)>,
+) -> Result<Option<(Body, Vec<Vec3>)>> {
     if cancelled() {
-        return Err(crate::watch::cancelled_error("fillet"));
+        return Err(crate::watch::cancelled_error("blend"));
     }
     let (picked, middles) = match crate::blend_smlib::picked_middles(body, edges) {
         Ok(picked) => picked,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
-        Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+        Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("blend")),
         Err(_) => return Ok(None),
     };
     let Some(form) = body.ops_body() else { return Ok(None) };
@@ -592,9 +606,9 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
             continue;
         }
         if cancelled() {
-            return Err(crate::watch::cancelled_error("fillet"));
+            return Err(crate::watch::cancelled_error("blend"));
         }
-        if carries_a_face(crate::watch::under_stop(|| solidcore_ops::carried_faces_ordered(ops, order, e, radius)))? {
+        if carries_a_face(crate::watch::under_stop(|| solidcore_ops::carried_faces_ordered(ops, order, e, reach)))? {
             lone.push(i);
         }
     }
@@ -616,25 +630,25 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     let mut gone = Vec::new();
     for (k, (at, stands_for)) in steps.iter().enumerate() {
         if cancelled() {
-            return Err(crate::watch::cancelled_error("fillet"));
+            return Err(crate::watch::cancelled_error("blend"));
         }
-        // a lone edge is picked by its middle, which an earlier round must have left on it
+        // a lone edge is picked by its middle, which an earlier blend must have left on it
         if let [mid] = at.as_slice()
             && k > 0
             && !crate::blend_smlib::edge_still_at(&out, *mid)
         {
             return Ok(None);
         }
-        let (next, step_gone) = match attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(&out, at, radius, turn)) {
-            Ok(step) => step,
+        let (next, step_gone) = match step(&out, at, stands_for) {
+            Ok(built) => built,
             Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => {
-                return Err(if e.to_string().contains("cancelled") { e } else { crate::watch::cancelled_error("fillet") });
+                return Err(if e.to_string().contains("cancelled") { e } else { crate::watch::cancelled_error("blend") });
             }
-            Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+            Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("blend")),
             Err(_) => return Ok(None),
         };
         if cancelled() {
-            return Err(crate::watch::cancelled_error("fillet"));
+            return Err(crate::watch::cancelled_error("blend"));
         }
         for (p, &i) in at.iter().zip(stands_for) {
             if step_gone.contains(p)
@@ -653,8 +667,8 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     Ok(Some((out.with_checked_history(history, &crate::record::counts(&[body])), gone)))
 }
 
-/// Whether a pick's round carries a face on, from [`solidcore_ops::carried_faces_ordered`]'s
-/// answer for it ([`lone_rounds_in_turn`]). A cancellation, a reentered call or a spent budget
+/// Whether a pick's blend carries a face on, from [`solidcore_ops::carried_faces_ordered`]'s
+/// answer for it ([`lone_blends_in_turn`]). A cancellation, a reentered call or a spent budget
 /// stops the work, as in [`edges_within`], so the caller does not get SMLib's refusal instead;
 /// any other failure leaves the pick with the rest.
 fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -> Result<bool> {
@@ -2237,7 +2251,9 @@ pub fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Resu
 /// [`chamfer`], and where SMLib refuses the equal chamfer of a single edge as too large or fails
 /// it as an operation, the concave chamfer whose contact line runs off the flat face it rolls on,
 /// built by carrying that face on ([`concave_overflow_round`]) as [`fillet_removing`] builds such
-/// a round; where that does not apply, SMLib's error. The search for the largest chamfer that
+/// a round; where SMLib refuses several edges together, the picks whose chamfer carries a face on
+/// are chamfered one at a time, after the others ([`lone_blends_in_turn`]), as the rounds are;
+/// where none of that applies, SMLib's error. The search for the largest chamfer that
 /// fits ([`chamfer_max_why`]) uses [`chamfer`], without it. The two-distance and
 /// distance-and-angle forms are carried on by [`chamfer_sides_carrying_face`].
 pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
@@ -2251,6 +2267,48 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 
 /// [`chamfer_carrying_face`], each path it tries recorded ([`attempts`]).
 fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    match chamfer_in_one_go(body, edges, distance) {
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => or_refused(e, || {
+            attempts::run_opt("app.chamfer.lone_chamfers_in_turn", || {
+                let built = lone_blends_in_turn(body, edges, distance, |out, at, stands_for| {
+                    let next = chamfer_in_one_go(out, at, distance)?;
+                    if let [i] = stands_for
+                        && let Some(&pick) = edges.get(*i)
+                    {
+                        apart_from_the_others([body, &chamfer_in_one_go(body, &[pick], distance)?], [out, &next])?;
+                    }
+                    Ok((next, Vec::new()))
+                })?;
+                Ok(built.map(|(b, _)| b))
+            })
+        }),
+        out => out,
+    }
+}
+
+/// Whether a chamfer built in turn ([`lone_blends_in_turn`]) is the chamfer it is alone: it
+/// changes the volume of the body the others left (`in_turn`, before and after it) by what it
+/// changes that of the body picked on (`alone`, the same). Where another chamfer took part of the
+/// face it runs up (a wall's foot and rim, whose legs together are longer than the wall), it is
+/// cut off there, and the part would depend on which came first: refused, so that SMLib's refusal
+/// of the picks together stands.
+fn apart_from_the_others(alone: [&Body; 2], in_turn: [&Body; 2]) -> Result<()> {
+    let change = |[before, after]: [&Body; 2]| -> Result<(f64, f64)> {
+        let before = crate::measure(before)?.volume;
+        Ok((crate::measure(after)?.volume - before, before.abs()))
+    };
+    let ((alone, size), (in_turn, _)) = (change(alone)?, change(in_turn)?);
+    // Of the chamfer's own volume, so that a large part does not hide a cut; the body's share is
+    // what rounding leaves in the difference of two such volumes.
+    if (alone - in_turn).abs() <= 1e-6 * alone.abs() + 1e-12 * size {
+        return Ok(());
+    }
+    Err(KernelError::Failed("a chamfer built after the others is cut off by one of them".into()))
+}
+
+/// [`chamfer_carrying_face`] in one go: SMLib's chamfers of `edges`, or where it refuses them,
+/// what carries them on past their faces or cuts them off.
+fn chamfer_in_one_go(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     let counted = solidcore_ops::square_wall_refusals();
     match attempts::run("app.chamfer.smlib", || chamfer(body, edges, distance)) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
@@ -2284,8 +2342,8 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
 /// [`chamfer_sides`], and where SMLib refuses the chamfer of a single edge (by two distances, or
 /// by a distance and an angle) as too large or fails it as an operation, the concave chamfer
 /// whose contact line runs off the flat face it rolls on, built by carrying that face on
-/// ([`concave_overflow_round`]) as [`chamfer_carrying_face`] builds the equal one; where that
-/// does not apply, SMLib's error.
+/// ([`concave_overflow_round`]) as [`chamfer_carrying_face`] builds the equal one, and several
+/// edges refused together in turn as it builds those; where that does not apply, SMLib's error.
 ///
 /// The first distance stays along the face SMLib gives it on the body itself
 /// ([`first_face_normal`]), and the angle is from that face: the body with the face carried on
@@ -2324,21 +2382,71 @@ fn chamfer_sides_in_full(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide
     out
 }
 
+/// How far a chamfer of `d1` and `side` reaches from its edge, for the faces it is carried on by.
+///
+/// The reach sizes only the slab the flat face is carried on as (four times the body's size and
+/// the reach, each way from the edge). By an angle the second side's contact may lie further than
+/// any multiple of the first distance: where it lies past the slab, the chamfer runs off the
+/// slab's square end as it ran off the face, SMLib refuses it on the carried body too, and its
+/// refusal stands.
+fn chamfer_reach(d1: f64, side: ChamferSide) -> f64 {
+    match side {
+        ChamferSide::Distance(d2) => d1.max(d2),
+        ChamferSide::Angle(_) => d1,
+    }
+}
+
 /// [`chamfer_sides_carrying_face`], each path it tries recorded ([`attempts`]).
 fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: FirstFace) -> Result<Body> {
+    match chamfer_sides_in_one_go(body, edges, d1, side, first) {
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => or_refused(e, || {
+            // Each step is on another body than the one before, so each edge keeps the first face
+            // it has on `body`, by that face's normal there; where it cannot be told, SMLib's
+            // refusal stands.
+            let Some(firsts) = first_directions(body, edges, first, true) else { return Ok(None) };
+            attempts::run_opt("app.chamfer_sides.lone_chamfers_in_turn", || {
+                let built = lone_blends_in_turn(body, edges, chamfer_reach(d1, side), |out, at, stands_for| {
+                    let along: Vec<Vec3> = stands_for.iter().filter_map(|&i| firsts.get(i).copied()).collect();
+                    let next = chamfer_sides_each_carrying(out, at, d1, side, &along)?;
+                    if let [i] = stands_for
+                        && let Some(&pick) = edges.get(*i)
+                    {
+                        apart_from_the_others([body, &chamfer_sides_each_carrying(body, &[pick], d1, side, &along)?], [out, &next])?;
+                    }
+                    Ok((next, Vec::new()))
+                })?;
+                Ok(built.map(|(b, _)| b))
+            })
+        }),
+        out => out,
+    }
+}
+
+/// A step of [`chamfer_sides_carrying_face`]'s turns: the chamfers of `edges`, `d1` along the face
+/// of each that leans along its `firsts`. Where SMLib refuses them, a single one is carried on
+/// past its flat face ([`concave_overflow_round`]), several are filled past the walls' rims
+/// ([`filled_past_rim`]).
+fn chamfer_sides_each_carrying(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, firsts: &[Vec3]) -> Result<Body> {
+    let chamfered = |on: &Body| crate::blend_smlib::chamfer_sides_each_along(on, edges, d1, side, firsts);
+    match (chamfered(body), edges) {
+        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
+            or_refused(e, || concave_overflow_round(body, *pick, chamfer_reach(d1, side), Beside::Unread, chamfered))
+        }
+        (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), _) => or_refused(e, || {
+            attempts::run_opt("app.chamfer_sides.filled_past_rim", || filled_past_rim(body, edges, chamfer_reach(d1, side), chamfered))
+        }),
+        (plain, _) => plain,
+    }
+}
+
+/// [`chamfer_sides_carrying_face`] in one go: SMLib's chamfers of `edges`, or where it refuses
+/// them, a single one carried on past its face, or all filled past the walls' rims.
+fn chamfer_sides_in_one_go(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: FirstFace) -> Result<Body> {
     match attempts::run("app.chamfer_sides.smlib", || chamfer_sides(body, edges, d1, side, first)) {
         // As the equal chamfer: past its face SMLib refuses it as too large, and just past the
         // largest that fits it fails it as an operation (its status 1001).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
-            // The reach sizes only the slab the flat face is carried on as (four times the
-            // body's size and the reach, each way from the edge). By an angle the second side's
-            // contact may lie further than any multiple of the first distance: where it lies past
-            // the slab, the chamfer runs off the slab's square end as it ran off the face, SMLib
-            // refuses it on the carried body too, and its refusal stands.
-            let reach = match side {
-                ChamferSide::Distance(d2) => d1.max(d2),
-                ChamferSide::Angle(_) => d1,
-            };
+            let reach = chamfer_reach(d1, side);
             or_refused(e, || {
                 if let [pick] = edges {
                     // Deliberate: where the first face cannot be told, SMLib's refusal stands.
@@ -4061,6 +4169,174 @@ mod tests {
             let (_, _, area) = boss_chamfer_section(d);
             assert!(v > last && (24.0 * area - (v - before)).abs() < 0.01, "{d}: {v}");
             last = v;
+        }
+    }
+
+    /// tangency-labs/solidcraft#20515: a 40 x 30 x 6 block with a pocket 20 x 10 x 2 in its top
+    /// (x 10 to 30, y 10 to 20) and a slot through the pocket's floor from y = 11 to 11 + w, so
+    /// that the floor left along the wall y = 10 is a strip 1 wide. A chamfer of that wall's foot
+    /// wider than 1 runs on past the strip and is cut off at the slot's wall. Picked with another
+    /// edge it was refused, though each builds alone and as features one after the other.
+    ///
+    /// By hand: a chamfer `f` along the floor and `u` up the wall adds the triangle `f u / 2` over
+    /// the pocket's 20, less, over a strip 1 wide, the triangle past it, `(f - 1)^2 u / (2 f)`.
+    /// The body before is 7200 - 400 - 80 w: 6160 at w 8 (a strip along both walls), 6400 at w 5
+    /// (the floor along the wall y = 20 is 4 wide, so its chamfer fits).
+    /// - 1.5 equal: 1.125 - 0.125 = 1 over a strip, 20 mm^3 each, and 22.5 on the wide floor;
+    /// - 2 along the floor and 1 up the wall: 1 - 0.25 = 0.75, 15 mm^3 each;
+    /// - 1.5 at 45 degrees: as 1.5 equal;
+    /// - 1.5 with the block's top edge y = 0 as well: that takes 1.125 x 40 = 45 off.
+    #[test]
+    fn chamfers_wider_than_a_strip_of_floor_build_together_as_one_after_the_other() {
+        let block = |w: f64| {
+            let b = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 6.0)).unwrap();
+            let pocket = crate::box_solid(Vec3::new(10.0, 10.0, 4.0), Vec3::new(30.0, 20.0, 7.0)).unwrap();
+            let slot = crate::box_solid(Vec3::new(10.0, 11.0, -1.0), Vec3::new(30.0, 11.0 + w, 5.0)).unwrap();
+            let b = crate::ops::boolean(&b, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+            crate::ops::boolean(&b, &slot, crate::BoolOp::Cut).unwrap().unwrap()
+        };
+        let [front, back, top] = [Vec3::new(20.0, 10.0, 4.0), Vec3::new(20.0, 20.0, 4.0), Vec3::new(20.0, 0.0, 6.0)];
+        let equal: &dyn Fn(&Body, &[Vec3]) -> Result<Body> = &|b, at| chamfer_carrying_face(b, at, 1.5);
+        let two: &dyn Fn(&Body, &[Vec3]) -> Result<Body> = &|b, at| chamfer_sides_carrying_face(b, at, 2.0, ChamferSide::Distance(1.0), false);
+        let angle: &dyn Fn(&Body, &[Vec3]) -> Result<Body> =
+            &|b, at| chamfer_sides_carrying_face(b, at, 1.5, ChamferSide::Angle(std::f64::consts::FRAC_PI_4), false);
+        for (name, w, picks, make, want) in [
+            ("equal", 8.0, vec![front, back], equal, 6200.0),
+            ("two distances", 8.0, vec![front, back], two, 6190.0),
+            ("an angle", 8.0, vec![front, back], angle, 6200.0),
+            ("one on a wide floor", 5.0, vec![front, back], equal, 6442.5),
+            ("with the top edge", 8.0, vec![front, back, top], equal, 6155.0),
+        ] {
+            let body = block(w);
+            for reversed in [false, true] {
+                let mut at = picks.clone();
+                if reversed {
+                    at.reverse();
+                }
+                let together = make(&body, &at).unwrap_or_else(|e| panic!("{name}, reversed {reversed}: {e}"));
+                let in_turn = at.iter().fold(body.clone(), |b, p| make(&b, &[*p]).unwrap_or_else(|e| panic!("{name}, {p:?} alone: {e}")));
+                for (how, out) in [("together", together), ("one after the other", in_turn)] {
+                    assert!(out.validity().is_empty(), "{name}, {how}, reversed {reversed}: {:?}", out.validity());
+                    let got = crate::measure(&out).unwrap().volume;
+                    assert!((got - want).abs() < 1e-6, "{name}, {how}, reversed {reversed}: {got}, not {want}");
+                }
+            }
+        }
+    }
+
+    /// A pocket's floor chamfered past its rim, picked with an edge beside a strip of floor: the
+    /// floor's edges are built together and clipped at the top, then the strip's edge alone.
+    ///
+    /// A 100 x 30 x 10 plate with a racetrack pocket 0.5 deep (straights 20 long, ends r 6) and,
+    /// apart from it, a pocket 2 deep with a slot through its floor that leaves strips 1 wide.
+    /// By hand, 2 along the floor and 1 up the wall: on the racetrack the section below the top,
+    /// s / 2 + z <= 1 and z <= h = 0.5, is 2 (h - h^2 / 2) = 0.75, over 2 x 20 of straights and
+    /// turned about the ends' axes, by Pappus 2 pi (6 x 0.75 - 2^2 (1 - (1 - h)^3) / 6); over the
+    /// strip the triangle 1 less what runs past it, 0.25, along 20: 15.
+    #[test]
+    fn a_two_distance_chamfer_past_a_pockets_rim_builds_with_an_edge_beside_a_strip() {
+        let (h, r) = (0.5, 6.0);
+        let cut = |b: &Body, tool: &Body| crate::boolean(b, tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 30.0, 10.0)).unwrap();
+        let track = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(20.0, 9.0), b: Vec2::new(40.0, 9.0) },
+                Seg2::Arc { center: Vec2::new(40.0, 15.0), radius: r, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+                Seg2::Line { a: Vec2::new(40.0, 21.0), b: Vec2::new(20.0, 21.0) },
+                Seg2::Arc { center: Vec2::new(20.0, 15.0), radius: r, start: std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+            ],
+        };
+        let floor = 10.0 - h;
+        let racetrack = crate::build::extrude(&Plane::XY, &[Region2 { outer: track, holes: vec![] }], floor, 11.0).unwrap().pop().unwrap();
+        let pocket = crate::box_solid(Vec3::new(60.0, 10.0, 8.0), Vec3::new(80.0, 20.0, 11.0)).unwrap();
+        let slot = crate::box_solid(Vec3::new(60.0, 11.0, -1.0), Vec3::new(80.0, 19.0, 9.0)).unwrap();
+        let body = cut(&cut(&cut(&plate, &racetrack), &pocket), &slot);
+        let picks = [
+            Vec3::new(30.0, 9.0, floor),
+            Vec3::new(46.0, 15.0, floor),
+            Vec3::new(30.0, 21.0, floor),
+            Vec3::new(14.0, 15.0, floor),
+            Vec3::new(70.0, 10.0, 8.0),
+        ];
+        let out = chamfer_sides_carrying_face(&body, &picks, 2.0, ChamferSide::Distance(1.0), false).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let section = 2.0 * (h - h * h / 2.0);
+        let turn = 2.0 * std::f64::consts::PI * (r * section - 4.0 * (1.0 - (1.0 - h).det_powi(3)) / 6.0);
+        let want = 2.0 * 20.0 * section + turn + 15.0;
+        let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
+        assert!((added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+    }
+
+    /// The same on larger blocks: whether the two chamfers cut each other off is told from what they
+    /// take and add, not from the size of the part. A pocket 5 x 14 x 4 in the middle of a block `s`
+    /// x `s` x `s / 2`, and a slot that leaves 4 of its floor along the walls. By hand, at 2 mm the
+    /// legs just meet on the wall and the foot adds what the rim takes (5 x 2 x 2 / 2 = 10 each); 0.05
+    /// more each and they overlap by 0.1, so one cuts 0.1 off the other. The block is flat all round,
+    /// or has a bore or a spline side away from the pocket, whose volume is integrated.
+    #[test]
+    fn a_walls_foot_and_rim_overlap_the_same_on_a_part_of_any_size() {
+        let cut = |b: &Body, tool: &Body| crate::ops::boolean(b, tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let mut wrong = Vec::new();
+        for s in [40.0, 100.0, 400.0, 1000.0] {
+            let (x, y, h) = (s / 2.0 - 2.5, s / 2.0 - 7.0, s / 2.0);
+            let flat = crate::box_solid(Vec3::ZERO, Vec3::new(s, s, h)).unwrap();
+            let bore = crate::cylinder(Vec3::new(s / 8.0, s / 8.0, -1.0), Vec3::Z, s / 16.0, h + 2.0).unwrap();
+            let [a, b, c, d] = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]].map(|[x, y]| Vec2::new(x, y));
+            let side = Seg2::Cubic { p0: b, p1: Vec2::new(1.2 * s, 0.3 * s), p2: Vec2::new(0.9 * s, 0.7 * s), p3: c };
+            let outer = Loop2 { segs: vec![Seg2::Line { a, b }, side, Seg2::Line { a: c, b: d }, Seg2::Line { a: d, b: a }] };
+            let spline = crate::build::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, h).unwrap().remove(0);
+            for (name, block) in [("bore", cut(&flat, &bore)), ("flat", flat), ("spline", spline)] {
+                let pocket = crate::box_solid(Vec3::new(x, y, h - 4.0), Vec3::new(x + 5.0, y + 14.0, h + 1.0)).unwrap();
+                let b = cut(&block, &pocket);
+                let slotted =
+                    |strip: f64| cut(&b, &crate::box_solid(Vec3::new(x, y + strip, -1.0), Vec3::new(x + 5.0, y + 14.0 - strip, h - 1.0)).unwrap());
+                let [foot, rim] = [Vec3::new(s / 2.0, y, h - 4.0), Vec3::new(s / 2.0, y, h)];
+                // a strip of 1: the two chamfers don't meet, and both are built
+                let (wide, narrow) = (slotted(4.0), slotted(1.0));
+                let before = crate::measure(&narrow).unwrap().volume;
+                for at in [[foot, rim], [rim, foot]] {
+                    for d in [2.05, 2.25] {
+                        let out = chamfer_carrying_face(&wide, &at, d);
+                        if !matches!(out, Err(KernelError::TooLarge(_))) {
+                            wrong.push(format!("{name} {s}, {at:?}, {d}: {:?}", out.map(|b| crate::measure(&b).unwrap().volume)));
+                        }
+                    }
+                    let got = chamfer_carrying_face(&narrow, &at, 1.5).map(|b| crate::measure(&b).unwrap().volume - before);
+                    // the foot adds 5 (1.125 - 0.125) and the rim takes 5 x 1.125
+                    if !got.as_ref().is_ok_and(|g| (g + 0.625).abs() < 1e-6 + 1e-12 * before) {
+                        wrong.push(format!("{name} {s}, {at:?}, strip: {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The foot and the rim of one wall, picked together with legs that overlap on it, stay refused:
+    /// one after the other they give two different parts. The block is 40 x 30 x 10 with a pocket
+    /// 20 x 14 x 4 and a slot through its floor that leaves `strip` of it along the walls. By hand
+    /// the two chamfers of `d` are independent while `2 d <= 4`: at 1.5 over a strip of 1 the foot
+    /// adds 20 (1.125 - 0.125) and the rim takes 20 x 1.125, 9440 - 2.5.
+    #[test]
+    fn a_walls_foot_and_rim_chamfered_past_each_other_stay_refused() {
+        let block = |strip: f64| {
+            let b = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+            let pocket = crate::box_solid(Vec3::new(10.0, 8.0, 6.0), Vec3::new(30.0, 22.0, 15.0)).unwrap();
+            let slot = crate::box_solid(Vec3::new(10.0, 8.0 + strip, -1.0), Vec3::new(30.0, 22.0 - strip, 8.0)).unwrap();
+            let b = crate::ops::boolean(&b, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+            crate::ops::boolean(&b, &slot, crate::BoolOp::Cut).unwrap().unwrap()
+        };
+        let [foot, rim] = [Vec3::new(20.0, 8.0, 6.0), Vec3::new(20.0, 8.0, 10.0)];
+        for at in [[foot, rim], [rim, foot]] {
+            let apart = chamfer_carrying_face(&block(1.0), &at, 1.5).unwrap();
+            let got = crate::measure(&apart).unwrap().volume;
+            assert!((got - 9437.5).abs() < 1e-6, "{at:?}: {got}");
+            for d in [2.5, 3.5] {
+                let equal = chamfer_carrying_face(&block(4.0), &at, d);
+                assert!(matches!(equal, Err(KernelError::TooLarge(_))), "{at:?}, {d}: {:?}", equal.as_ref().err());
+                let two = chamfer_sides_carrying_face(&block(4.0), &at, 1.5, ChamferSide::Distance(d), false);
+                assert!(matches!(two, Err(KernelError::TooLarge(_))), "{at:?}, 1.5 by {d}: {:?}", two.as_ref().err());
+            }
         }
     }
 
