@@ -117,6 +117,18 @@ fn the_ranking_follows_the_language_and_the_workspace() {
     assert_eq!(rows, fresh("", drawing));
 }
 
+/// Issue #9080: a typo ranks the command it means, and no unrelated command rides along on a
+/// single word of its name being close to the query.
+#[test]
+fn typo_queries_rank_their_command_without_unrelated_ones() {
+    let rows = fresh("fillet", |_| {});
+    assert!(rows.iter().any(|row| row.0 == "solid.fillet"), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.0 == "settings.profile.delete"), "{rows:?}");
+    let mesure = fresh("mesure", |_| {});
+    assert!(mesure.iter().any(|row| row.0 == "inspect.measure"), "{mesure:?}");
+    assert!(!mesure.iter().any(|row| matches!(row.0, "timeline.suppress" | "render.library.surface.unbind")), "{mesure:?}");
+}
+
 /// The open palette asks for its results at every frame; it ranks the commands once.
 #[test]
 fn the_open_palette_does_not_rank_again_at_every_frame() {

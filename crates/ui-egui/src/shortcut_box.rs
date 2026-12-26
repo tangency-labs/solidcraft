@@ -297,22 +297,73 @@ pub(crate) fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
     Some((id, result))
 }
 
+/// How the query names a command id: `Some(distance)` when it is a prefix of the id
+/// ("sketch.rect" of "sketch.rectangle.center") or every long-enough word of it is a word of
+/// the id ("solid fillet" of "solid.fillet"), `None` when a word of the query is no word of
+/// the id and so the id is not what was meant, however close a label is. The distance is how
+/// many query words are one edit rather than a prefix of an id word.
+fn id_match(q: &str, id: &str) -> Option<usize> {
+    if id.starts_with(q) {
+        return Some(0);
+    }
+    let words: Vec<&str> = id.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mut distance = 0;
+    for word in q.split_whitespace() {
+        let w: Vec<_> = word.chars().collect();
+        // A word of two letters within one edit of an id word is a coincidence.
+        if w.len() < 3 {
+            continue;
+        }
+        let hit = words.iter().any(|candidate| {
+            let c: Vec<_> = candidate.chars().collect();
+            c.starts_with(&w) || (w.len().abs_diff(c.len()) <= 1 && edit_distance(&w, candidate) <= 1)
+        });
+        if !hit {
+            return None;
+        }
+        if !words.iter().any(|candidate| candidate.starts_with(word)) {
+            distance += 1;
+        }
+    }
+    Some(distance)
+}
+
+/// The label of the command a no-match query probably meant, shown as "Did you mean". The query
+/// is compared with command ids as well as labels: an id it names ("sketch.rect" of
+/// "sketch.rectangle.center") suggests that command even when no label is spelled that closely,
+/// while a query that is merely a couple of edits from an unrelated label ("xyzzy nothing")
+/// suggests nothing (#9080). An id match beats an equally close label, a closer match beats a
+/// farther one and, at the same distance, the name of the query's own length wins ("fliet" is
+/// "Fillet", not the shorter "Fit").
 fn closest(query: &str) -> Option<&'static str> {
-    let q: Vec<_> = query.trim().to_lowercase().chars().take(128).collect();
-    let limit = match q.len() {
-        0..=2 => return None,
-        3..=4 => 1,
-        _ => 2,
-    };
-    command_specs()
-        .into_iter()
-        .map(|c| {
-            let label = solidcraft_ui_text::tr_command(c.id, c.label);
-            (edit_distance(&q, label), label)
-        })
-        .filter(|(distance, _)| *distance <= limit)
-        .min()
-        .map(|(_, label)| label)
+    let trimmed = query.trim();
+    if trimmed.chars().count() < 3 {
+        return None;
+    }
+    let q = trimmed.to_lowercase();
+    let chars: Vec<_> = q.chars().take(128).collect();
+    let limit = if chars.len() <= 4 { 1 } else { 2 };
+    let mut best: Option<(usize, usize, bool, &'static str)> = None;
+    for c in command_specs() {
+        let label = solidcraft_ui_text::tr_command(c.id, c.label);
+        let label_distance = edit_distance(&chars, label);
+        let id = id_match(&q, c.id);
+        let by_id = id.is_some_and(|d| d <= label_distance);
+        let distance = if by_id { id.unwrap_or(label_distance) } else { label_distance };
+        if distance > limit {
+            continue;
+        }
+        let target: &str = if by_id { c.id } else { label };
+        let key = (distance, chars.len().abs_diff(target.chars().count()), !by_id, label);
+        let better = match best {
+            Some(previous) => key < previous,
+            None => true,
+        };
+        if better {
+            best = Some(key);
+        }
+    }
+    best.map(|(_, _, _, label)| label)
 }
 
 /// The window being drawn, as [`ShortcutBox::window`] names it.
@@ -1302,10 +1353,21 @@ mod tests {
         solidcraft_engine_app::install();
         assert_eq!(command_score("fillet", "Delete Settings Profile"), 0);
         assert_eq!(command_score("mesure", "Remove Surface Binding"), 0);
+        assert_eq!(command_score("mesure", "Suppress Feature"), 0);
         assert!(command_score("mesure", "Measure") > 0);
         assert!(command_score("ppl", "Press Pull") > 0);
+        // One word of the query one edit from a word of an unrelated name is no evidence (#9080),
+        // and a close spelling never out-ranks a real word-start match.
+        assert_eq!(command_score("xyzzy mesure", "Measure"), 0);
+        assert_eq!(command_score("solid xyzzy", "Solid"), 0);
+        assert!(command_score("mesure", "Measure") < command_score("measure", "Measure"));
+        // The suggestion names an id the query spells ("sketch.rect" is the start of
+        // "sketch.rectangle.center"), a close spelling of a real label, and nothing otherwise.
         assert_eq!(closest("xyzzy nothing"), None);
         assert_eq!(closest("fliet"), Some("Fillet"));
+        assert_eq!(closest("mesure"), Some("Measure"));
+        assert_eq!(closest("sketch.rect"), Some("Center Rectangle"));
+        assert_eq!(closest("solid fillet"), Some("Fillet"));
     }
 
     #[test]

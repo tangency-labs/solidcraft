@@ -76,7 +76,11 @@ fn keyword_score(q: &str, keywords: &str) -> u32 {
     if q.split_whitespace().all(|w| words().any(|k| k.starts_with(w))) { 700 } else { 0 }
 }
 
-/// Longer queries need a contiguous match or a close spelling, not just scattered letters.
+/// Longer queries need a contiguous match or a close spelling, not just scattered letters. A
+/// close spelling counts only when every word of the query long enough to mean something is a
+/// word of the name or one edit from a distinct one: one stray word of the query ("xyzzy" in
+/// "xyzzy mesure") being one edit from some word of a name is no evidence that the command is
+/// what was meant (#9080). The bonus stays below a real substring match (600).
 pub(crate) fn command_score(q: &str, label: &str) -> u32 {
     let rank = score(q, label);
     let len = q.chars().count();
@@ -86,12 +90,26 @@ pub(crate) fn command_score(q: &str, label: &str) -> u32 {
     if len > 32 {
         return 0;
     }
-    let q: Vec<_> = q.chars().collect();
-    if label.split(|c: char| !c.is_alphanumeric()).any(|word| word.chars().count().abs_diff(len) <= 1 && edit_distance(&q, word) == 1) {
-        450
-    } else {
-        0
+    let mut taken: Vec<&str> = Vec::new();
+    let mut checked = 0;
+    for word in q.split_whitespace() {
+        let w: Vec<_> = word.chars().collect();
+        // A word of two or three letters one edit away is a coincidence, not a spelling slip.
+        if w.len() <= 3 {
+            continue;
+        }
+        checked += 1;
+        let hit = label
+            .split(|c: char| !c.is_alphanumeric())
+            .find(|candidate| !taken.contains(candidate) && candidate.chars().count().abs_diff(w.len()) <= 1 && edit_distance(&w, candidate) <= 1);
+        match hit {
+            Some(candidate) => taken.push(candidate),
+            // One word of the query is not a word of this name, however spelled: no match.
+            None => return 0,
+        }
     }
+    // Every word of the query was too short to mean anything: no match either.
+    if checked == 0 { 0 } else { 450 }
 }
 
 /// A row of the box: the command id, its label, its icon, and where it lives on the toolbar
@@ -208,19 +226,26 @@ impl Ranking {
     }
 }
 
-/// Bounded Levenshtein distance also handles transposed/missing letters in a no-match query.
+/// Bounded Damerau-Levenshtein distance (a transposition is one edit, so "fliet" is one slip
+/// from "fillet", not two) also handles transposed/missing letters in a no-match query.
 pub(crate) fn edit_distance(q: &[char], label: &str) -> usize {
-    let mut prev: Vec<_> = (0..=q.len()).collect();
-    for (j, ch) in label.to_lowercase().chars().take(128).enumerate() {
-        let mut next = vec![j + 1];
-        for (i, qc) in q.iter().enumerate() {
-            next.push(
-                (prev.get(i).copied().unwrap_or(128) + usize::from(ch != *qc))
-                    .min(prev.get(i + 1).copied().unwrap_or(128) + 1)
-                    .min(next.last().copied().unwrap_or(128) + 1),
-            );
+    let b: Vec<_> = label.to_lowercase().chars().take(128).collect();
+    let mut two_back: Vec<usize> = Vec::new();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = prev.clone();
+    for (i, qc) in q.iter().enumerate() {
+        cur = vec![i + 1];
+        for (j, bc) in b.iter().enumerate() {
+            let mut d = (prev.get(j).copied().unwrap_or(128) + usize::from(*qc != *bc))
+                .min(prev.get(j + 1).copied().unwrap_or(128) + 1)
+                .min(cur.last().copied().unwrap_or(128) + 1);
+            if i > 0 && j > 0 && *qc == b[j - 1] && q[i - 1] == *bc {
+                d = d.min(two_back.get(j - 1).copied().unwrap_or(128) + 1);
+            }
+            cur.push(d);
         }
-        prev = next;
+        two_back = prev;
+        prev = cur;
     }
     prev.last().copied().unwrap_or(128)
 }
