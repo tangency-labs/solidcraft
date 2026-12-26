@@ -2,7 +2,7 @@
 //! splits, found over the display mesh the viewport shows, so hover, click, box select and the
 //! selection an agent is told about agree (picking, not modelling: see `xtask/src/mesh_decisions.rs`).
 
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::Sel;
 use crate::geom::prelude::*;
@@ -28,8 +28,15 @@ pub fn polyline_mid(pts: &[Vec3]) -> Vec3 {
 /// a mesh of `b` (whose edges are the record's), has. Hover, click and box select all take an
 /// edge's pieces from here, so they agree.
 pub fn edge_pieces(b: &crate::doc::ModelBody, m: &crate::geom::Mesh, edge: usize) -> Vec<usize> {
+    edge_pieces_from(&b.running_on(), m, edge)
+}
+
+/// [`edge_pieces`], the whole edges read from `table`, the body's
+/// [`crate::doc::ModelBody::running_on`]: a pass over many edges of one body (a marquee) reads
+/// the table once and asks it for each edge.
+pub fn edge_pieces_from(table: &solidcraft_kernel::RunningOn, m: &crate::geom::Mesh, edge: usize) -> Vec<usize> {
     let mut pieces = m.circular_rim(edge);
-    pieces.extend(b.whole_edge(edge));
+    pieces.extend(table.whole_edge(edge));
     pieces.sort_unstable();
     pieces.dedup();
     pieces.retain(|&i| m.edges.get(i).is_some());
@@ -46,13 +53,39 @@ pub fn grouped_selection(s: &crate::Session, sel: &Sel) -> Vec<Sel> {
 /// shown, which a joint drag drawn by moving its bodies keeps to the one it began on (asking the
 /// session would place the drag's frame, every moved body again, #6325).
 pub fn grouped_selection_in(st: &crate::doc::ModelState, sel: &Sel) -> Vec<Sel> {
+    Grouping::default().group(st, sel)
+}
+
+/// One pass that groups many picks of one world, as a selection list or the clicks of a
+/// selection: each body's whole-edge table ([`crate::doc::ModelBody::running_on`]) is read once
+/// for the pass. A table a held body could not finish is not kept on the body, so grouping a
+/// selection of many edges would work it out again for each edge (#30729 review); the pass keeps
+/// it until it ends, and a later pass still reads the missing answers again. So are each body's
+/// seam links ([`MeshGeom::surface_patches`]): read for each face of a selection of every face
+/// of a faceted mesh, they made the highlight take seconds (#34268).
+#[derive(Default)]
+pub struct Grouping {
+    running_on: std::collections::HashMap<String, std::sync::Arc<solidcraft_kernel::RunningOn>>,
+    patches: std::collections::HashMap<String, crate::geom::SurfacePatches>,
+}
+
+impl Grouping {
+    /// [`grouped_selection_in`], with this pass's tables.
+    pub fn group(&mut self, st: &crate::doc::ModelState, sel: &Sel) -> Vec<Sel> {
+        grouped_with(st, sel, self)
+    }
+}
+
+/// [`Grouping::group`]: `pass` holds the bodies' tables read so far.
+fn grouped_with(st: &crate::doc::ModelState, sel: &Sel, pass: &mut Grouping) -> Vec<Sel> {
     match sel {
         Sel::Edge { body, index, .. } => {
             if let Some(b) = st.body(body) {
                 let m = b.mesh();
+                let table = pass.running_on.entry(body.clone()).or_insert_with(|| b.running_on());
                 // The picked piece first, then the others in order, as a face pick keeps its
                 // own: Measure takes the first piece of an edge a click selected.
-                let mut pieces = edge_pieces(b, &m, *index);
+                let mut pieces = edge_pieces_from(table, &m, *index);
                 pieces.sort_by_key(|i| usize::from(i != index));
                 return pieces
                     .into_iter()
@@ -63,7 +96,7 @@ pub fn grouped_selection_in(st: &crate::doc::ModelState, sel: &Sel) -> Vec<Sel> 
         Sel::Face { body, index, .. } => {
             if let Some(b) = st.body(body) {
                 let m = b.mesh();
-                let mut patch = m.surface_patch(*index);
+                let mut patch = pass.patches.entry(body.clone()).or_insert_with(|| m.surface_patches()).patch(*index);
                 patch.sort_by_key(|i| usize::from(i != index));
                 return patch
                     .into_iter()

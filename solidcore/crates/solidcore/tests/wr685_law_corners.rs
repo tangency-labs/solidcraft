@@ -23,17 +23,20 @@ use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_solver::p1::FilletSolverType;
 use solidcore::blend::fillet_standard_solver::p1::{CircularCrossSectionFsg, FilletLaw};
 use solidcore::blend::law_corners::{
-    curve_between, find_law_corner_pieces, has_built_law_corners, sphere_zone, ArcApproximation,
-    LawCorner, LawCornerKind, LawCornerPieces,
+    arc_between, curve_between, find_law_corner_pieces, has_built_law_corners, sphere_zone,
+    ArcApproximation, LawCorner, LawCornerKind, LawCornerPieces,
 };
 use solidcore::curve::curve::Curve;
+use solidcore::curve::ellipse::Ellipse;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::geom_utility::p2::ContinuityType;
 use solidcore::geom::vector2d::Point2;
 use solidcore::intersect::point_class::{PointClassType, PointClassification};
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::p1::{
     BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
@@ -187,6 +190,138 @@ fn a_crossing_curve_runs_from_the_edge_s_start_to_its_end() {
     let off = Point3::new(1.0, 2.0, 3.0 + 1e-3);
     assert!(curve_between(&k, &line, a, off, 1e-6).unwrap().is_none());
     assert!(curve_between(&k, &line, a, off, 1e-2).unwrap().is_some());
+}
+
+// ---- the arc of a closed crossing ----------------------------------------------------------
+
+/// The square of side 4 in z = 0, closed, from the origin counter-clockwise: one
+/// parameter unit a side.
+fn square() -> Curve {
+    let at = |x, y| Point3::new(x, y, 0.0);
+    Curve::from(polyline(
+        &[
+            at(0.0, 0.0),
+            at(4.0, 0.0),
+            at(4.0, 4.0),
+            at(0.0, 4.0),
+            at(0.0, 0.0),
+        ],
+        &[0.0, 1.0, 2.0, 3.0, 4.0],
+    ))
+}
+
+/// A corner ball at (x, y, 0).
+fn ball(x: f64, y: f64, radius: f64) -> LawCorner {
+    LawCorner {
+        kind: LawCornerKind::Peak,
+        centre: Point3::new(x, y, 0.0),
+        radius,
+    }
+}
+
+/// The arc of `curve` runs from `from` to `to`, every one of nine points of it `on` the
+/// side expected.
+fn assert_arc(
+    k: &Kernel,
+    curve: &Curve,
+    corner: &LawCorner,
+    from: Point3,
+    to: Point3,
+    on: impl Fn(Point3) -> bool,
+) {
+    let arc = arc_between(k, curve, from, to, corner, 1e-6)
+        .unwrap()
+        .expect("an arc");
+    let ivl = arc.natural_interval();
+    let at = |i: u32| {
+        arc.evaluate_point(k, ivl.min() + ivl.length() * f64::from(i) / 8.0)
+            .unwrap()
+    };
+    assert!(at(0).distance(from) < 1e-6, "{:?}", at(0));
+    assert!(at(8).distance(to) < 1e-6, "{:?}", at(8));
+    for i in 0..=8 {
+        assert!(on(at(i)), "{i}: {:?}", at(i));
+    }
+}
+
+/// The rail points (0, 2) and (2, 0) cut the square into the arc over its start, with
+/// x + y <= 2, and the rest, with x + y >= 2. The ball through both about (1, 1) has radius
+/// sqrt 2: the first arc's middle (0, 0) is on it, the other's (4, 4) is 2 sqrt 2 off.
+/// The ball about (3, 3) through (4, 2) and (2, 4) picks, by the same figures, the arc
+/// between them that does not pass the start.
+#[test]
+fn a_closed_crossing_gives_the_arc_by_the_corner_s_ball() {
+    let k = Kernel::default();
+    let at = |x, y| Point3::new(x, y, 0.0);
+    let corner = ball(1.0, 1.0, 2.0_f64.sqrt());
+    let near = |p: Point3| p.x + p.y <= 2.0 + 1e-6;
+    assert_arc(&k, &square(), &corner, at(0.0, 2.0), at(2.0, 0.0), near);
+    assert_arc(&k, &square(), &corner, at(2.0, 0.0), at(0.0, 2.0), near);
+    let corner = ball(3.0, 3.0, 2.0_f64.sqrt());
+    let near = |p: Point3| p.x + p.y >= 6.0 - 1e-6;
+    assert_arc(&k, &square(), &corner, at(4.0, 2.0), at(2.0, 4.0), near);
+    assert_arc(&k, &square(), &corner, at(2.0, 4.0), at(4.0, 2.0), near);
+}
+
+/// The circle of radius 10 about the origin, cut at 30 and -30 degrees, (sqrt 75, +-5).
+/// The ball about (10, 0) through both has radius r = sqrt((10 - sqrt 75)^2 + 25), about
+/// 5.18: the short arc's middle (10, 0) is r off its sphere, the long one's (-10, 0) is
+/// 20 - r. The short arc runs over the circle's start, where x >= sqrt 75 all along.
+#[test]
+fn a_closed_circle_s_arc_over_its_start_is_one_curve() {
+    let k = Kernel::default();
+    let mut frame = Axis2Placement::default();
+    frame
+        .set_canonical(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+    let circle =
+        Curve::from(Ellipse::create_canonical_circle(&k, &frame, 10.0, None, None).unwrap());
+    let x = 75.0_f64.sqrt();
+    let corner = ball(10.0, 0.0, ((10.0 - x) * (10.0 - x) + 25.0).sqrt());
+    let (from, to) = (Point3::new(x, 5.0, 0.0), Point3::new(x, -5.0, 0.0));
+    let near = |p: Point3| p.x >= x - 1e-6;
+    assert_arc(&k, &circle, &corner, from, to, near);
+    assert_arc(&k, &circle, &corner, to, from, near);
+}
+
+/// A rail point at the curve's start: (0, 0) and (4, 4) cut the square into the arc by
+/// (4, 0), x >= y, and the arc by (0, 4), x <= y. About (4, 0) with radius 4 the sphere
+/// passes through both; (4, 0) is 4 off it and (0, 4) is 4 sqrt 2 - 4, about 1.66.
+#[test]
+fn a_closed_crossing_s_arc_may_end_at_its_start() {
+    let k = Kernel::default();
+    let (from, to) = (Point3::ZERO, Point3::new(4.0, 4.0, 0.0));
+    let corner = ball(4.0, 0.0, 4.0);
+    let near = |p: Point3| p.x <= p.y + 1e-6;
+    assert_arc(&k, &square(), &corner, from, to, near);
+    assert_arc(&k, &square(), &corner, to, from, near);
+}
+
+/// No arc: the ball about the square's center through (0, 2) and (2, 0) is as far from
+/// (0, 0) as from (4, 4), 2 sqrt 2 - 2; rail points at one place; a rail point 1e-3 off
+/// the curve, which a tolerance of 1e-2 takes; a curve that is not closed.
+#[test]
+fn a_closed_crossing_with_no_one_arc_gives_none() {
+    let k = Kernel::default();
+    let at = |x, y| Point3::new(x, y, 0.0);
+    let none = |curve: &Curve, from, to, corner: &LawCorner, tol| {
+        arc_between(&k, curve, from, to, corner, tol)
+            .unwrap()
+            .is_none()
+    };
+    let (one, two) = (at(0.0, 2.0), at(2.0, 0.0));
+    assert!(none(&square(), one, two, &ball(2.0, 2.0, 2.0), 1e-6));
+    let corner = ball(1.0, 1.0, 2.0_f64.sqrt());
+    assert!(none(&square(), two, two, &corner, 1e-6));
+    let off = at(2.0, -1e-3);
+    assert!(none(&square(), one, off, &corner, 1e-6));
+    assert!(!none(&square(), one, off, &corner, 1e-2));
+    let open = Curve::from(BSplineCurve::create_line_segment(3, one, two).unwrap());
+    assert!(none(&open, one, two, &corner, 1e-6));
 }
 
 // ---- each corner's kind, from the round's pieces ------------------------------------------
@@ -805,7 +940,7 @@ fn surface_normal_at(k: &Kernel, b: &Brep, f: FaceId, p: Point3) -> Vec3 {
 
 /// The angle between the lines along `a` and `b`.
 fn line_angle(a: Vec3, b: Vec3) -> f64 {
-    (a.dot(b).abs() / (a.length() * b.length())).min(1.0).acos()
+    det::acos((a.dot(b).abs() / (a.length() * b.length())).min(1.0))
 }
 
 /// jyviko's blend-definition rule (#2243, #2489): each face the blend made is a definition
@@ -1273,9 +1408,9 @@ fn balls_union(length: f64, corner: f64, radii: [f64; 3]) -> f64 {
     let area = |x: f64| {
         simpson(
             |u| {
-                let t = PI / 4.0 * (1.0 - (PI * u).cos());
-                let rho = first_contact(&pieces, x, t.cos() + t.sin());
-                rho.map_or(0.0, |rho| rho * rho * PI * PI / 8.0 * (PI * u).sin())
+                let t = PI / 4.0 * (1.0 - det::cos(PI * u));
+                let rho = first_contact(&pieces, x, det::cos(t) + det::sin(t));
+                rho.map_or(0.0, |rho| rho * rho * PI * PI / 8.0 * det::sin(PI * u))
             },
             0.0,
             1.0,

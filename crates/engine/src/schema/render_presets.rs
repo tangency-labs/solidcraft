@@ -17,7 +17,8 @@ fn no_change() -> Value {
 /// The fields of a render setup, as `render.settings.get` gives them. A `set` patch may give up
 /// to 15 of them; `patched_settings` reads the patched setup as a `RenderSetup`, which refuses any
 /// other key.
-const SETUP_FIELDS: &[&str] = &[
+#[doc(hidden)]
+pub const SETUP_FIELDS: &[&str] = &[
     "backend",
     "mode",
     "camera",
@@ -264,7 +265,3 @@ pub struct QualityOptions {
     /// Whether the profile asks for denoising; `null` when it doesn't say.
     pub denoise: Option<bool>,
 }
-
-#[cfg(test)]
-#[path = "render_presets_tests.rs"]
-mod tests;

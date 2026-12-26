@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 const BOARD: &str = r#"(kicad_pcb
   (version 20250101)
@@ -23,6 +24,57 @@ fn reads_the_board_thickness_without_building_the_board() {
     assert_eq!(kicad_board_thickness(BOARD.as_bytes()), Some(1.6));
     assert_eq!(kicad_board_thickness(b"(kicad_pcb (version 20240108))"), None);
     assert_eq!(kicad_board_thickness(b"not a board"), None);
+}
+
+/// A pad the import draws as a plain rectangle of its size (a skewed trapezoid, a custom pad, a
+/// shape it does not know) is counted in one warning per kind; exact shapes say nothing.
+#[test]
+fn pads_drawn_as_plain_rectangles_are_counted_in_the_warnings() {
+    let pad = |shape: &str, extra: &str| format!(r#"(pad "1" smd {shape} (at 0 0) (size 1 1) {extra} (layers "F.Cu"))"#);
+    let source = format!(
+        r#"(kicad_pcb (general (thickness 1.6))
+      (footprint "test:pads" (layer "F.Cu") (at 5 5)
+        {} {} {} {} {} {} {}))"#,
+        pad("trapezoid", "(rect_delta 0 0.2)"),
+        pad("trapezoid", "(rect_delta 0.1 0)"),
+        pad("trapezoid", "(rect_delta 0 0)"),
+        pad("custom", ""),
+        pad("rect", ""),
+        pad("roundrect", "(roundrect_rratio 0.25)"),
+        pad("hexagon", ""),
+    );
+    let board = parse_kicad_board(source.as_bytes(), "pads.kicad_pcb").unwrap();
+    assert_eq!(
+        board.warnings,
+        [
+            "2 trapezoid pads are drawn as a plain rectangle of their size",
+            "1 custom pad is drawn as a plain rectangle of its size",
+            "1 other-shaped pad is drawn as a plain rectangle of its size",
+        ]
+    );
+}
+
+/// A board thickness outside what the import believes is replaced by 1.6 mm, and the warning
+/// names the value and the replacement; a thickness in range, or none, says nothing.
+#[test]
+fn a_board_thickness_that_is_replaced_is_named_in_the_warnings() {
+    // A caller who gives a thickness replaces the board's anyway: no word about 1.6 mm.
+    for source in ["(kicad_pcb (general (thickness 5000)))", "(kicad_pcb (general (thickness 0.001)))", "(kicad_pcb (general (thickness thick)))"] {
+        let options = KicadOptions { thickness: Some(0.8), ..KicadOptions::default() };
+        let board = parse_kicad_board_with(source.as_bytes(), "given.kicad_pcb", options).unwrap();
+        assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);
+    }
+    let thin = parse_kicad_board(b"(kicad_pcb (general (thickness 0.001)))", "thin.kicad_pcb").unwrap();
+    assert_eq!(thin.thickness, 1.6);
+    assert_eq!(thin.warnings, ["the board's thickness 0.001 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
+    let thick = parse_kicad_board(b"(kicad_pcb (general (thickness 5000)))", "thick.kicad_pcb").unwrap();
+    assert_eq!(thick.warnings, ["the board's thickness 5000 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
+    let text = parse_kicad_board(b"(kicad_pcb (general (thickness thick)))", "text.kicad_pcb").unwrap();
+    assert_eq!(text.warnings, ["the board's thickness could not be read, so 1.6 mm is used"]);
+    for source in ["(kicad_pcb (general (thickness 0.8)))", "(kicad_pcb (general))", "(kicad_pcb)"] {
+        let board = parse_kicad_board(source.as_bytes(), "ok.kicad_pcb").unwrap();
+        assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);
+    }
 }
 
 #[test]
@@ -310,6 +362,45 @@ fn curved_outlines_and_circular_cutouts_make_an_annular_board() {
     assert!((measure.volume - expected).abs() < expected * 0.01, "{measure:?}");
 }
 
+/// KiCad 5 wrote an arc as `(start centre) (end first-point) (angle degrees)`, positive clockwise
+/// on the board as drawn. A 20 by 10 board with 2 mm round corners, drawn that way, is one closed
+/// outline of the area the corners leave: 200 less four corners of 2 * 2 * (1 - pi / 4).
+#[test]
+fn a_kicad_5_boards_rounded_corners_are_arcs_of_its_outline() {
+    let source = r#"(kicad_pcb (version 20171130) (general (thickness 1.6))
+      (gr_line (start 2 0) (end 18 0) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 18 2) (end 18 0) (angle 90) (layer Edge.Cuts) (width 0.1))
+      (gr_line (start 20 2) (end 20 8) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 18 8) (end 20 8) (angle 90) (layer Edge.Cuts) (width 0.1))
+      (gr_line (start 18 10) (end 2 10) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 2 8) (end 2 10) (angle 90) (layer Edge.Cuts) (width 0.1))
+      (gr_line (start 0 8) (end 0 2) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 2 2) (end 0 2) (angle 90) (layer Edge.Cuts) (width 0.1)))"#;
+    let board = parse_kicad_board(source.as_bytes(), "rounded.kicad_pcb").unwrap();
+    assert_eq!(board.warnings, Vec::<String>::new());
+    let [outline] = board.outlines.as_slice() else { panic!("expected one closed outline, got {}", board.outlines.len()) };
+    let twice_area: f64 = outline.iter().zip(outline.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+    let expected = 200.0 - 4.0 * 4.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    // The outline is a polygon whose chords stay within CURVE_TOLERANCE of the arcs.
+    assert!((twice_area.abs() / 2.0 - expected).abs() < 0.2, "area {} not {expected}", twice_area.abs() / 2.0);
+    // A footprint's own arcs are written the same way, in its own frame.
+    let footprint = r#"(kicad_pcb (general (thickness 1.6))
+      (module "m" (layer F.Cu) (at 10 10 90)
+        (fp_arc (start 0 0) (end 2 0) (angle -90) (layer Edge.Cuts) (width 0.1))))"#;
+    let board = parse_kicad_board(footprint.as_bytes(), "arc.kicad_pcb").unwrap();
+    let [arc] = board.footprints[0].graphics.as_slice() else { panic!("expected the footprint's arc") };
+    // From (2, 0) a quarter turn anticlockwise on the board (negative angle), about (0, 0).
+    let [a, m, b] = arc.circular.clone().unwrap().try_into().unwrap();
+    let close = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9;
+    let half = std::f64::consts::FRAC_1_SQRT_2 * 2.0;
+    assert!(close(a, [2.0, 0.0]) && close(m, [half, -half]) && close(b, [0.0, -2.0]), "{:?}", arc.circular);
+    // An angle that is no turn at all is skipped with a word, not drawn as a point.
+    let flat = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_arc (start 2 2) (end 0 2) (angle 0) (layer Edge.Cuts)))"#;
+    let board = parse_kicad_board(flat.as_bytes(), "flat.kicad_pcb").unwrap();
+    assert!(board.warnings.iter().any(|w| w.contains("angle")), "{:?}", board.warnings);
+}
+
 #[test]
 fn drilled_pads_cut_holes_in_the_substrate() {
     let source = r#"(kicad_pcb (general (thickness 1.6))
@@ -379,6 +470,264 @@ fn a_castellated_hole_is_cut_on_every_edge() {
     }
 }
 
+/// A drill across a cutout's edge opens into the cutout, wherever its centre is, and the board's
+/// other drills are kept. As a solid such a board used to lose every drill, and a drill centred on
+/// the edge or in the cutout was not cut, with nothing said.
+#[test]
+fn a_hole_across_a_cutouts_edge_opens_into_it() {
+    let pi = std::f64::consts::PI;
+    // A 0.5 mm radius disc cut 0.2 past its centre keeps r²(π − acos(0.2/r)) + 0.2·√(r² − 0.2²).
+    let most = 0.25 * (pi - 0.4_f64.det_acos()) + 0.2 * 0.21_f64.sqrt();
+    let half = pi * 0.125;
+    let round = "circle (at 0 0) (size 1.6 1.6) (drill 1)";
+    // The slot runs 1 mm past the cutout on both sides: twice a 0.5 × 1 mm piece and a half disc.
+    let slot = "oval (at 0 0) (size 9 2) (drill oval 8 1)";
+    for (what, at, pad, taken) in [
+        ("centred on the board", "11.8 5", round, most),
+        ("centred on the left edge", "12 5", round, half),
+        ("centred on the right edge", "18 5", round, half),
+        ("centred on the top edge", "15 3", round, half),
+        ("centred in the cutout", "12.2 5", round, pi * 0.25 - most),
+        ("on a corner", "12 3", round, pi * 0.1875),
+        ("a slot across the cutout", "15 5", slot, 1.0 + pi * 0.25),
+        ("in the cutout", "15 5", round, 0.0),
+    ] {
+        let source = format!(
+            r#"(kicad_pcb (general (thickness 1.6))
+              (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+              (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
+              (footprint "Connector:Pin" (layer "F.Cu") (at 5 5)
+                (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask")))
+              (footprint "Connector:Cutout" (layer "F.Cu") (at {at})
+                (pad "1" thru_hole {pad} (layers "*.Cu" "*.Mask"))))"#
+        );
+        let expected = (300.0 - 24.0 - pi * 0.25 - taken) * 1.6;
+        let board = parse_kicad_board(source.as_bytes(), "cutout.kicad_pcb").unwrap();
+        let mesh = kicad_board_mesh(&board, 1.6).unwrap();
+        let meshed = solidcraft_kernel::mesh_body(&mesh.positions, &mesh.triangles).unwrap();
+        let (bodies, lost, notes) = board_bodies(&board, 1.6, true).unwrap();
+        assert!(!lost && notes.is_empty(), "{what}: {notes:?}");
+        let [solid] = bodies.as_slice() else { panic!("{what}: one board body") };
+        for (kind, body) in [("mesh", &meshed), ("solid", solid)] {
+            let volume = solidcraft_kernel::measure(body).unwrap().volume;
+            // Far tighter than the least a missing cut would leave (0.35 mm³).
+            assert!((volume - expected).abs() < 0.03, "{what}, {kind}: {volume} against {expected}");
+        }
+    }
+}
+
+/// A drill over the gap between a board and an island in its cutout cuts both, whichever of them
+/// (or neither) its centre is on; a second drill at the same place changes nothing.
+#[test]
+fn a_hole_over_a_gap_cuts_both_sides() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+    let loops = vec![rect(0.0, 0.0, 30.0, 10.0), rect(12.0, 1.0, 18.0, 9.0), rect(13.0, 2.0, 17.0, 8.0)];
+    let area = |region: &Region2| region.outer.signed_area().abs() - region.holes.iter().map(|hole| hole.signed_area().abs()).sum::<f64>();
+    // The part of a disc of radius r beyond a line d from its centre.
+    let beyond = |r: f64, d: f64| r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+    let disc = std::f64::consts::PI * 2.25;
+    // The least a missing cut would leave is 0.26 mm². A notch in an outline is drawn with chords.
+    let near = |a: f64, b: f64| (a - b).abs() < 0.1;
+    for (what, x, d, from_board, from_island) in [
+        ("in the gap", 12.5, 1.6, beyond(0.8, 0.5), beyond(0.8, 0.5)),
+        ("on the island", 13.2, 3.0, beyond(1.5, 1.2), disc - beyond(1.5, 0.2)),
+        ("on the board", 11.8, 3.0, disc - beyond(1.5, 0.2), beyond(1.5, 1.2)),
+    ] {
+        let drill = KicadDrill { center: [x, 5.0], size: [d, d], angle: 0.0, plated: true };
+        for drills in [vec![drill.clone()], vec![drill.clone(), drill.clone()]] {
+            let mut notes = Vec::new();
+            let regions = regions_from_loops_noted(loops.clone(), Some(&drills), &mut notes);
+            assert!(notes.is_empty(), "{what}: {notes:?}");
+            let [board, island] = regions.as_slice() else { panic!("{what}: a board and an island: {regions:?}") };
+            assert!(near(area(board), 300.0 - 48.0 - from_board), "{what}, board: {}", area(board));
+            assert!(near(area(island), 24.0 - from_island), "{what}, island: {}", area(island));
+        }
+    }
+}
+
+/// In the gap round an island, a drill that reaches the island alone cuts it, and one that covers
+/// the whole island takes it away, wherever its centre is.
+#[test]
+fn a_hole_in_a_cutout_cuts_or_removes_an_island() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+    let cut = |island: Loop2, x: f64| {
+        let drill = KicadDrill { center: [x, 5.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+        let mut notes = Vec::new();
+        let loops = vec![rect(0.0, 0.0, 30.0, 10.0), rect(12.0, 1.0, 18.0, 9.0), island];
+        let regions = regions_from_loops_noted(loops.clone(), Some(std::slice::from_ref(&drill)), &mut notes);
+        assert!(notes.is_empty(), "{notes:?}");
+        let barrel = BoardCutter::from_regions(regions_from_loops(loops, None), std::slice::from_ref(&drill)).barrel(&drill, true).unwrap();
+        (regions, barrel)
+    };
+    let (regions, barrel) = cut(rect(14.0, 2.0, 16.0, 8.0), 13.7);
+    let [board, island] = regions.as_slice() else { panic!("a board and an island: {regions:?}") };
+    assert_eq!(board.holes.len(), 1);
+    // The part of a disc of radius 0.5 beyond a line 0.3 from its centre.
+    let taken = 0.25 * 0.6_f64.det_acos() - 0.3 * 0.4;
+    assert!((island.outer.signed_area().abs() - (12.0 - taken)).abs() < 1e-3, "{}", island.outer.signed_area());
+    assert!(!barrel.is_empty(), "its barrel lines the notch");
+    for x in [14.2, 14.4, 14.45] {
+        let (regions, _) = cut(rect(14.0, 4.8, 14.4, 5.2), x);
+        assert_eq!(regions.len(), 1, "x {x}: only the board is left");
+        assert_eq!(regions[0].holes.len(), 1, "x {x}: with its cutout");
+    }
+}
+
+/// Two drills that overlap, one of them across a cutout's edge, both open into the cutout in
+/// either order.
+#[test]
+fn overlapping_holes_at_a_cutout_open_into_it_in_any_order() {
+    let points = |points: &[[f64; 2]]| Loop2::polygon(&points.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    let loops = vec![points(&[[0.0, 0.0], [30.0, 0.0], [30.0, 10.0], [0.0, 10.0]]), points(&[[12.0, 3.0], [18.0, 3.0], [18.0, 7.0], [12.0, 7.0]])];
+    let drill = |x: f64| KicadDrill { center: [x, 5.0], size: [1.0, 1.0], angle: 0.0, plated: false };
+    for drills in [[drill(11.4), drill(12.2)], [drill(12.2), drill(11.4)]] {
+        let mut notes = Vec::new();
+        let regions = regions_from_loops_noted(loops.clone(), Some(&drills), &mut notes);
+        assert!(notes.is_empty(), "{notes:?}");
+        let [board] = regions.as_slice() else { panic!("one board: {regions:?}") };
+        assert_eq!(board.holes.len(), 1, "one opening");
+        assert!(board.holes[0].contains(Vec2::new(11.0, 5.0)));
+    }
+}
+
+/// A drill that overlaps a round cutout by 5 µm, less than the chords its edge is measured with
+/// stand off its arc, still opens into it.
+#[test]
+fn a_hole_that_just_overlaps_a_round_cutout_opens_into_it() {
+    let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 10.0), Vec2::new(0.0, 10.0)]);
+    let cutout = Loop2::circle(Vec2::new(15.0, 5.0), 3.0);
+    for step in 0..12 {
+        let angle = 0.02 + f64::from(step) * 0.02;
+        let center = [15.0 + 3.495 * angle.det_cos(), 5.0 + 3.495 * angle.det_sin()];
+        let drill = KicadDrill { center, size: [1.0, 1.0], angle: 0.0, plated: false };
+        let mut notes = Vec::new();
+        let regions = regions_from_loops_noted(vec![outline.clone(), cutout.clone()], Some(&[drill]), &mut notes);
+        assert!(notes.is_empty(), "{angle}: {notes:?}");
+        assert!(regions.len() == 1 && regions[0].holes.len() == 1, "{angle}: {} holes", regions[0].holes.len());
+    }
+}
+
+/// A mounting hole drawn both as a cutout and as a drill just like it is one hole, with no warning.
+#[test]
+fn a_drill_just_like_its_cutout_changes_nothing() {
+    let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 10.0), Vec2::new(0.0, 10.0)]);
+    let cutout = Loop2::circle(Vec2::new(15.0, 5.0), 1.6);
+    for (x, d) in [(15.0, 3.2), (15.0, 3.19), (15.1, 3.0)] {
+        let drill = KicadDrill { center: [x, 5.0], size: [d, d], angle: 0.0, plated: false };
+        let mut notes = Vec::new();
+        let regions = regions_from_loops_noted(vec![outline.clone(), cutout.clone()], Some(&[drill]), &mut notes);
+        assert!(notes.is_empty(), "{x}, {d}: {notes:?}");
+        assert!(regions.len() == 1 && regions[0].holes.len() == 1, "{x}, {d}: {regions:?}");
+        let area = regions[0].holes[0].signed_area().abs();
+        assert!((area - std::f64::consts::PI * 2.56).abs() < 1e-6, "{x}, {d}: {area}");
+    }
+}
+
+/// One drill that opens two nested C-shaped cutouts leaves the board, the middle and, between the
+/// cutouts, a strip the drill cut open: a hole in the middle stays with it.
+#[test]
+fn a_hole_stays_with_the_piece_it_is_in() {
+    let points = |points: &[[f64; 2]]| Loop2::polygon(&points.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    // A square C, `a` to `a + 1` from the middle (20, 20), with a gap 1 mm wide on the right.
+    let slot = |a: f64| {
+        let (near, far) = (a, a + 1.0);
+        let shape = [
+            [near, 0.5],
+            [near, near],
+            [-near, near],
+            [-near, -near],
+            [near, -near],
+            [near, -0.5],
+            [far, -0.5],
+            [far, -far],
+            [-far, -far],
+            [-far, far],
+            [far, far],
+            [far, 0.5],
+        ];
+        points(&shape.map(|[x, y]| [20.0 + x, 20.0 + y]))
+    };
+    let drill = |x: f64, d: f64| KicadDrill { center: [x, 20.0], size: [d, d], angle: 0.0, plated: false };
+    let loops = vec![points(&[[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]), slot(5.0), slot(7.0)];
+    let mut notes = Vec::new();
+    let mut regions = regions_from_loops_noted(loops, Some(&[drill(20.0, 2.0), drill(26.5, 3.4)]), &mut notes);
+    assert!(notes.is_empty(), "{notes:?}");
+    regions.sort_by(|a, b| b.outer.signed_area().abs().total_cmp(&a.outer.signed_area().abs()));
+    let [board, middle, strip] = regions.as_slice() else { panic!("three pieces: {regions:?}") };
+    assert_eq!([board.holes.len(), middle.holes.len(), strip.holes.len()], [1, 1, 0]);
+}
+
+/// A board in a frame's cutout whose outline has more segments than the kernel's boolean takes
+/// still has its half-holes.
+#[test]
+fn a_very_detailed_island_keeps_its_half_holes() {
+    let square = |a: f64| Loop2::polygon(&[Vec2::new(-a, -a), Vec2::new(a, -a), Vec2::new(a, a), Vec2::new(-a, a)]);
+    let n = 9000;
+    let island: Vec<Vec2> = (0..n)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            Vec2::new(8.0 * angle.det_cos(), 8.0 * angle.det_sin())
+        })
+        .collect();
+    let drill = KicadDrill { center: [8.0, 0.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+    let mut notes = Vec::new();
+    let regions = regions_from_loops_noted(vec![square(15.0), square(12.0), Loop2::polygon(&island)], Some(&[drill]), &mut notes);
+    assert!(notes.is_empty(), "{notes:?}");
+    let [_, board] = regions.as_slice() else { panic!("a frame and a board") };
+    assert!(board.holes.is_empty() && !board.outer.contains(Vec2::new(7.7, 0.0)), "the half-hole is a notch");
+}
+
+/// A plated slot that fits in a cutout has no barrel, though half its length is more than the way
+/// to the cutout's nearest edge.
+#[test]
+fn a_slot_inside_a_cutout_has_no_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+      (gr_rect (start 10 5) (end 14 25) (layer "Edge.Cuts"))
+      (footprint "Connector:Slot" (layer "F.Cu") (at 12 15)
+        (pad "1" thru_hole oval (at 0 0) (size 2 7) (drill oval 1 6) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::All, KicadCopper::Mesh);
+    assert!(pad_barrel_points(&imported).is_empty());
+}
+
+/// The barrel of a via across a cutout's edge lines the notch: none of it stands in the cutout.
+#[test]
+fn a_vias_barrel_stops_at_a_cutouts_edge() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
+      (via (at 12 5) (size 1) (drill 0.5) (layers "F.Cu" "B.Cu")))"#;
+    let imported = import_copper(source, KicadHoles::All, KicadCopper::Mesh);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    let points: Vec<[f64; 3]> = meshes
+        .iter()
+        .filter(|mesh| mesh.name.starts_with("Copper vias"))
+        .flat_map(|mesh| mesh.positions.as_chunks::<3>().0.iter().copied())
+        .collect();
+    assert!(!points.is_empty(), "the via has a barrel");
+    let (x0, x1) = span(&points, 0);
+    assert!((x0 - 11.75).abs() < 5e-3 && (x1 - 12.0).abs() < 1e-5, "X {x0} to {x1}");
+}
+
+/// A drill that cuts a tongue of the board off across a cutout leaves two boards, each with its own
+/// drills.
+#[test]
+fn a_hole_that_cuts_a_tongue_off_leaves_two_boards() {
+    let points = |points: &[[f64; 2]]| Loop2::polygon(&points.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    let board = points(&[[0.0, 0.0], [30.0, 0.0], [30.0, 20.0], [0.0, 20.0]]);
+    // A U around a tongue 4 mm wide, from (13, 14) down to (17, 6).
+    let cutout = points(&[[10.0, 3.0], [20.0, 3.0], [20.0, 14.0], [17.0, 14.0], [17.0, 6.0], [13.0, 6.0], [13.0, 14.0], [10.0, 14.0]]);
+    let drill = |x: f64, y: f64, d: f64| KicadDrill { center: [x, y], size: [d, d], angle: 0.0, plated: false };
+    let drills = [drill(15.0, 7.5, 1.0), drill(5.0, 5.0, 1.0), drill(15.0, 13.0, 5.0), drill(25.0, 5.0, 1.0)];
+    let mut notes = Vec::new();
+    let regions = regions_from_loops_noted(vec![board, cutout], Some(&drills), &mut notes);
+    assert!(notes.is_empty(), "{notes:?}");
+    let [main, tongue] = regions.as_slice() else { panic!("two boards: {regions:?}") };
+    assert_eq!(main.holes.len(), 3, "the cutout and two drills");
+    assert_eq!(tongue.holes.len(), 1, "the drill on the tongue");
+    assert!(tongue.outer.contains(Vec2::new(14.0, 7.0)) && !tongue.outer.contains(Vec2::new(15.0, 13.0)));
+}
+
 /// A slot that lies wholly inside the outline, 0.1 mm from the edge, is a hole; one that reaches
 /// past the edge is a half-hole.
 #[test]
@@ -419,6 +768,11 @@ fn missing_model_warnings_name_the_folder_and_repeats_are_counted() {
             imported.feature.warnings
         );
     }
+    // A folder's name is told as far as a reader needs it, with its end, which tells folders apart.
+    let mut long = |_: &str| Err(format!("/{}/jst/JST_SH.step: No such file or directory (os error 2)", "é".repeat(4000)));
+    let imported = read_kicad(source.as_bytes(), "t.kicad_pcb", &KicadOptions::default(), &mut long).unwrap();
+    let line = imported.feature.warnings.iter().find(|w| w.contains("JST_SH")).unwrap();
+    assert!(line.starts_with("JST_SH.step: not found in …é") && line.ends_with("é/jst (x3)") && line.len() < 1000, "{line}");
     let mut unset = |_: &str| Err("unresolved environment variable `EASYEDA2KICAD`".to_string());
     let imported = read_kicad(source.as_bytes(), "t.kicad_pcb", &KicadOptions::default(), &mut unset).unwrap();
     let lines: Vec<&String> = imported.feature.warnings.iter().filter(|w| w.contains("EASYEDA2KICAD")).collect();
@@ -497,7 +851,21 @@ fn handles_escaped_model_paths_and_kicad_extensions_case_insensitively() {
 fn resolves_project_to_same_stem_board_and_keeps_direct_board() {
     assert_eq!(kicad_board_path(Path::new("folder/demo.kicad_pro")).unwrap(), Path::new("folder/demo.kicad_pcb"));
     assert_eq!(kicad_board_path(Path::new("folder/demo.kicad_pcb")).unwrap(), Path::new("folder/demo.kicad_pcb"));
+    // An uppercase project stands for an uppercase board, as a case-sensitive filesystem has it.
+    assert_eq!(kicad_board_path(Path::new("folder/DEMO.KICAD_PRO")).unwrap(), Path::new("folder/DEMO.KICAD_PCB"));
     assert!(kicad_board_path(Path::new("folder/demo.step")).is_err());
+    // Beside real files, the board next to the project wins, in whichever case it is written.
+    let dir = std::env::temp_dir().join(format!("solidcraft-kicad-project-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pairs = [("DEMO.KICAD_PCB", "DEMO.KICAD_PRO"), ("MIXED.kicad_pcb", "MIXED.KICAD_PRO"), ("UPPER.KICAD_PCB", "UPPER.kicad_pro")];
+    for (board, project) in pairs {
+        std::fs::write(dir.join(board), "(kicad_pcb)").unwrap();
+        std::fs::write(dir.join(project), "{}").unwrap();
+        assert_eq!(kicad_board_path(&dir.join(project)).unwrap(), dir.join(board), "{project} stands for {board}");
+    }
+    assert_eq!(kicad_board_path(&dir.join("gone.kicad_pro")).unwrap(), dir.join("gone.kicad_pcb"), "neither there: the board it is expected to have");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -830,7 +1198,7 @@ fn copper_area(imported: &KicadImport, name: &str, thickness: f64) -> f64 {
 }
 
 #[test]
-fn hidden_text_is_skipped_and_text_boxes_are_warned_about() {
+fn hidden_text_is_skipped_and_drawn_annotations_are_not_warned_about() {
     let hidden = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
       (gr_text "AB" (at 10 5) (layer "F.SilkS") hide
@@ -847,7 +1215,25 @@ fn hidden_text_is_skipped_and_text_boxes_are_warned_about() {
       (gr_text_box "AB" (start 2 2) (end 10 5) (layer "F.SilkS")
         (effects (font (size 1 1) (thickness 0.15)))))"#;
     let imported = read_kicad(boxes.as_bytes(), "boxes.kicad_pcb", &options, &mut load).unwrap();
-    assert!(imported.feature.warnings.iter().any(|w| w.contains("text boxes")), "{:?}", imported.feature.warnings);
+    assert!(imported.feature.warnings.is_empty(), "a text box's text is drawn: {:?}", imported.feature.warnings);
+
+    // Text boxes, the board's and a footprint's, are drawn and not in a warning. These dimensions
+    // have no points, so the import says it cannot lay out their lines.
+    let many = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (gr_text_box "AB" (start 2 2) (end 10 5) (layer "F.SilkS"))
+      (footprint "Lib:Part" (layer "F.Cu") (at 5 5)
+        (fp_text_box "CD" (start 0 0) (end 2 1) (layer "F.SilkS")))
+      (dimension (type aligned) (layer "F.SilkS"))
+      (dimension (type aligned) (layer "F.SilkS"))
+      (dimension (type leader) (layer "F.SilkS")))"#;
+    let board = parse_kicad_board(many.as_bytes(), "many.kicad_pcb").unwrap();
+    assert_eq!(board.warnings, ["3 dimensions are in a form the import cannot lay out, so only their text is drawn"]);
+    let table = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (table (column_count 2) (layer "F.SilkS")))"#;
+    let board = parse_kicad_board(table.as_bytes(), "table.kicad_pcb").unwrap();
+    assert!(board.warnings.is_empty(), "a table is drawn, even one without cells: {:?}", board.warnings);
 }
 
 #[test]
@@ -908,7 +1294,7 @@ fn a_slot_on_a_turned_footprint_lies_along_its_pad() {
         (pad "1" thru_hole oval (at 0 0 90) (size 3 1.5) (drill oval 2 0.8) (layers "*.Cu" "*.Mask"))))"#;
     let board = parse_kicad_board(source.as_bytes(), "slot.kicad_pcb").unwrap();
     let [drill] = board.drills.as_slice() else { panic!("one drill: {:?}", board.drills) };
-    assert!((drill.angle.sin().abs() - 1.0).abs() < 1e-9, "the slot stands up the board: {drill:?}");
+    assert!((drill.angle.det_sin().abs() - 1.0).abs() < 1e-9, "the slot stands up the board: {drill:?}");
     let [outline] = drill_outlines(&board).try_into().unwrap_or_else(|o: Vec<_>| panic!("one outline: {}", o.len()));
     let (xs, ys): (Vec<f64>, Vec<f64>) = outline.iter().map(|p| (p[0], p[1])).unzip();
     let width = xs.iter().cloned().fold(f64::MIN, f64::max) - xs.iter().cloned().fold(f64::MAX, f64::min);
@@ -968,6 +1354,343 @@ fn footprint_text_keeps_its_own_angle_on_a_turned_footprint() {
     assert!(turned[2] - turned[0] > turned[3] - turned[1], "reads level, not up the board: {turned:?}");
 }
 
+/// A text box's text sits inside its box where its justification says: in the middle when it
+/// says nothing, as any KiCad text, or at the corner it names, inside its margins (left, top,
+/// right, bottom). Without margins (before KiCad 8) it has KiCad's default, three quarters of the
+/// text height and half the stroke width, which KiCad 10 writes when it saves such a box (0.85
+/// for 1 mm text and a 0.2 mm stroke). Board Y runs down, world Y up.
+#[test]
+fn text_box_text_sits_in_its_box_by_its_justification() {
+    let middle = front_silk_bounds(&format!(r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (layer "F.SilkS") {FONT})"#));
+    assert!(((middle[0] + middle[2]) * 0.5).abs() < 1e-6 && ((middle[1] + middle[3]) * 0.5).abs() < 1e-6, "{middle:?}");
+    let corner = front_silk_bounds(
+        r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)) (justify left top)))"#,
+    );
+    assert!((corner[0] + 9.25).abs() < 1e-6 && (corner[3] - 1.25).abs() < 1e-6, "top left, the default margin: {corner:?}");
+    let stroked = front_silk_bounds(
+        r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (layer "F.SilkS") (border no) (stroke (width 0.2) (type solid)) (effects (font (size 1 1) (thickness 0.15)) (justify left top)))"#,
+    );
+    assert!((stroked[0] + 9.15).abs() < 1e-6 && (stroked[3] - 1.15).abs() < 1e-6, "the default margin with a stroke: {stroked:?}");
+    let margins = front_silk_bounds(
+        r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (margins 4 1 2 3) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)) (justify left top)))"#,
+    );
+    assert!((margins[0] + 6.0).abs() < 1e-6 && (margins[3] - 1.0).abs() < 1e-6, "inside its margins: {margins:?}");
+    // The same box written as four corners in either order is the same box.
+    let pts = front_silk_bounds(&format!(r#"(gr_text_box "AB" (pts (xy 10 2) (xy 10 -2) (xy -10 -2) (xy -10 2)) (layer "F.SilkS") {FONT})"#));
+    assert!(same_bounds(pts, middle), "{pts:?} {middle:?}");
+}
+
+/// Mirrored text (on the back) still sits inside its box: left-justified, it starts at the box's
+/// right edge, since it reads from the other side of the board. The margins stay on the box's
+/// sides, so the right margin keeps it from that edge, as KiCad 10 draws it.
+#[test]
+fn mirrored_text_box_text_stays_in_its_box() {
+    let source = r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+      (gr_text_box "AB" (start -10 -2) (end 10 2) (margins 3 1 0.5 1) (layer "B.SilkS")
+        (effects (font (size 1 1) (thickness 0.15)) (justify left top mirror))))"#;
+    let options = KicadOptions { copper: KicadCopper::None, silkscreen: true, components: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "mirror.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    let back = bounds(meshes.iter().find(|m| m.name == "Silkscreen B.SilkS").unwrap_or_else(|| panic!("no back silk: {meshes:?}")));
+    assert!(back[0] >= -10.0 - 1e-6 && back[2] <= 10.0 + 1e-6, "inside the box: {back:?}");
+    assert!((back[2] - 9.5).abs() < 1e-6 && (back[3] - 1.0).abs() < 1e-6, "at its top right, inside the right margin: {back:?}");
+}
+
+/// A text box's text is wrapped between words to fit the box's width; a line break in the text
+/// still starts a new line, and a word wider than the box keeps a line of its own.
+#[test]
+fn text_box_text_wraps_between_words_to_its_width() {
+    let text = "ABCD ABCD ABCD ABCD";
+    let wide = front_silk_bounds(&format!(r#"(gr_text_box "{text}" (start -15 -5) (end 15 5) (layer "F.SilkS") {FONT})"#));
+    let narrow = front_silk_bounds(&format!(r#"(gr_text_box "{text}" (start -3 -5) (end 3 5) (layer "F.SilkS") {FONT})"#));
+    assert!(wide[3] - wide[1] < 1.5, "one line in a wide box: {wide:?}");
+    assert!(narrow[2] - narrow[0] <= 6.0 + 1e-6, "fits the box: {narrow:?}");
+    assert!(narrow[3] - narrow[1] > 3.0, "several lines: {narrow:?}");
+    let long = front_silk_bounds(&format!(r#"(gr_text_box "ABCDEFGHIJKL" (start -1 -5) (end 1 5) (layer "F.SilkS") {FONT})"#));
+    assert!(long[2] - long[0] > 2.0 && long[3] - long[1] < 1.5, "one word is not broken: {long:?}");
+    let broken = front_silk_bounds(&format!(r#"(gr_text_box "AB\nAB" (start -15 -5) (end 15 5) (layer "F.SilkS") {FONT})"#));
+    assert!(broken[3] - broken[1] > 1.5, "{broken:?}");
+}
+
+/// A footprint's text box is in the footprint's frame and, unlike a footprint text's, its angle
+/// is too, as KiCad 10 draws it: in a footprint turned a quarter turn, a box round (3, 0) at 90°
+/// is drawn as board text at (0, -3) and 180°. A footprint's table is the same.
+#[test]
+fn footprint_text_box_and_table_turn_with_their_footprint() {
+    let boxed = front_silk_bounds(&format!(
+        r#"(footprint "R" (layer "F.Cu") (at 0 0 90) (fp_text_box "AB" (start 2 -1) (end 4 1) (angle 90) (layer "F.SilkS") {FONT}))"#
+    ));
+    let text = front_silk_bounds(&format!(r#"(gr_text "AB" (at 0 -3 180) (layer "F.SilkS") {FONT})"#));
+    assert!(same_bounds(boxed, text), "{boxed:?} {text:?}");
+    let cell = |border: &str| {
+        format!(
+            r#"(footprint "R" (layer "F.Cu") (at 0 0 90) (table (column_count 1) (layer "F.SilkS") {border} (separators (rows no) (cols no))
+              (cells (table_cell "AB" (start 2 -1) (end 4 1) (margins 0 0 0 0) (span 1 1) (angle 90) (layer "F.SilkS") {FONT}))))"#
+        )
+    };
+    assert!(same_bounds(front_silk_bounds(&cell("(border (external no) (header no))")), text), "the cell's text");
+    let outline = front_silk_bounds(&cell("(border (external yes) (header no) (stroke (width 0.2) (type solid)))"));
+    assert!(same_bounds(outline, [-1.1, 1.9, 1.1, 4.1]), "the outline turned with the footprint: {outline:?}");
+}
+
+/// A text box with a stroke of some width has a border, unless it says `(border no)`; with none,
+/// only its text is drawn.
+#[test]
+fn text_box_border_is_drawn_from_its_stroke() {
+    let bordered = front_silk_bounds(r#"(gr_text_box "" (start -10 -2) (end 10 2) (layer "F.SilkS") (stroke (width 0.2) (type solid)))"#);
+    assert!(same_bounds(bordered, [-10.1, -2.1, 10.1, 2.1]), "{bordered:?}");
+    let plain = front_silk_bounds(&format!(r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (layer "F.SilkS") {FONT})"#));
+    assert!(plain[2] - plain[0] < 5.0, "only the text: {plain:?}");
+    let unbordered = front_silk_bounds(&format!(
+        r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (border no) (layer "F.SilkS") (stroke (width 0.2) (type solid)) {FONT})"#
+    ));
+    assert!(unbordered[2] - unbordered[0] < 5.0, "only the text: {unbordered:?}");
+}
+
+/// A table's lines as the import draws them: each line's points to the micrometre, whether it is
+/// closed, and its width.
+fn table_lines(table: &str) -> Vec<(Vec<[i64; 2]>, bool, f64)> {
+    let source = format!(r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -50 -50) (end 150 150) (layer "Edge.Cuts")) {table})"#);
+    let board = parse_kicad_board(source.as_bytes(), "table.kicad_pcb").unwrap();
+    assert!(board.warnings.is_empty(), "{:?}", board.warnings);
+    let um = |p: &[f64; 2]| p.map(|v| (v * 1000.0).round() as i64);
+    board.graphics.iter().filter(|g| g.layer == "F.SilkS").map(|g| (g.points.iter().map(um).collect(), g.closed, g.width)).collect()
+}
+
+/// A two-by-two table whose first row is one cell merged across both columns (the cell it covers
+/// is `(span 0 0)`), with the given `border` and `separators`.
+fn merged_table(border: &str, separators: &str) -> String {
+    let cell = |text: &str, start: &str, end: &str, span: &str| {
+        format!(r#"(table_cell "{text}" (start {start}) (end {end}) (margins 1 1 1 1) (span {span}) (layer "F.SilkS") {FONT})"#)
+    };
+    format!(
+        r#"(table (column_count 2) (layer "F.SilkS") {border} {separators} (column_widths 10 10) (row_heights 5 5) (cells {} {} {} {}))"#,
+        cell("A", "0 0", "20 5", "2 1"),
+        cell("", "10 0", "20 5", "0 0"),
+        cell("B", "0 5", "10 10", "1 1"),
+        cell("C", "10 5", "20 10", "1 1"),
+    )
+}
+
+/// A table draws its outline as wide as its border's stroke and the lines between its cells as
+/// wide as its separators', and no line crosses a merged cell. Each cell's text is drawn.
+#[test]
+fn table_draws_its_outline_and_the_lines_between_its_cells() {
+    let table = merged_table(
+        "(border (external yes) (header no) (stroke (width 0.2) (type solid)))",
+        "(separators (rows yes) (cols yes) (stroke (width 0.1) (type solid)))",
+    );
+    let lines = table_lines(&table);
+    assert_eq!(
+        lines,
+        [
+            (vec![[0, 0], [20000, 0], [20000, 10000], [0, 10000]], true, 0.2),
+            (vec![[0, 5000], [20000, 5000]], false, 0.1),
+            (vec![[10000, 5000], [10000, 10000]], false, 0.1),
+        ]
+    );
+    let source = format!(r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -50 -50) (end 150 150) (layer "Edge.Cuts")) {table})"#);
+    let board = parse_kicad_board(source.as_bytes(), "table.kicad_pcb").unwrap();
+    let texts: Vec<(&str, [f64; 3])> = board.texts.iter().map(|t| (t.text.as_str(), t.at)).collect();
+    assert_eq!(texts, [("A", [10.0, 2.5, 0.0]), ("B", [5.0, 7.5, 0.0]), ("C", [15.0, 7.5, 0.0])], "each cell's text in its middle");
+
+    // A first cell the import cannot read is skipped, and the rest of the table still draws: the
+    // second row's outline and the line between its cells.
+    let damaged = table.replacen("(start 0 0)", "(start nan 0)", 1);
+    assert_eq!(
+        table_lines(&damaged),
+        [(vec![[0, 5000], [20000, 5000], [20000, 10000], [0, 10000]], true, 0.2), (vec![[10000, 5000], [10000, 10000]], false, 0.1)]
+    );
+}
+
+/// `(header yes)` draws the line under the first row as wide as the border, even without lines
+/// between the rows; without `external` there is no outline; and a stroke KiCad leaves unset
+/// (`-0.000001`) draws nothing, as KiCad shows it.
+#[test]
+fn table_header_line_and_unset_strokes() {
+    let header = merged_table("(border (external no) (header yes) (stroke (width 0.2) (type solid)))", "(separators (rows no) (cols no))");
+    assert_eq!(table_lines(&header), [(vec![[0, 5000], [20000, 5000]], false, 0.2)]);
+    let unset = merged_table("(border (external yes) (header yes) (stroke (width -0.000001) (type solid)))", "(separators (rows no) (cols no))");
+    assert_eq!(table_lines(&unset), []);
+    let none = merged_table("(border (external no) (header no))", "(separators (rows no) (cols no))");
+    assert_eq!(table_lines(&none), []);
+}
+
+/// A cell's text sits inside its margins, written left, top, right, bottom, and wraps to the width
+/// between them. In a table KiCad turned to 270°, every cell has that angle and its turned corners,
+/// and the margins and the lines follow the table's own axes: this is KiCad's own file for a
+/// one-column table whose second row is merged with its third.
+#[test]
+fn table_cell_margins_and_a_turned_table() {
+    let cell = |start: &str, end: &str, margins: &str, angle: &str| {
+        format!(r#"(table_cell "AB" (start {start}) (end {end}) (margins {margins}) (span 1 1) {angle} (layer "F.SilkS") {FONT_LEFT})"#)
+    };
+    let source = |cells: &str| {
+        format!(
+            r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -50 -50) (end 150 150) (layer "Edge.Cuts"))
+              (table (column_count 1) (layer "F.SilkS") (border (external yes) (header yes) (stroke (width 0.2) (type solid)))
+                (separators (rows yes) (cols yes) (stroke (width 0.2) (type solid))) (cells {cells})))"#
+        )
+    };
+    let level = parse_kicad_board(source(&cell("92 88.5", "106.5 94", "4 1 2 3", "")).as_bytes(), "level.kicad_pcb").unwrap();
+    let [text] = level.texts.as_slice() else { panic!("one text: {:?}", level.texts) };
+    assert!(same_bounds([text.at[0], text.at[1], text.at[2], text.wrap.unwrap_or(0.0)], [96.0, 90.25, 0.0, 8.5]), "{text:?}");
+
+    let turned = format!(
+        "{}{}{}",
+        cell("107.5 89.5", "102 104", "4 1 2 3", "(angle 270)"),
+        cell("102 89.5", "91 104", "1 1 1 1", "(angle 270)").replace("(span 1 1)", "(span 1 2)"),
+        cell("96.5 89.5", "91 104", "1 1 1 1", "(angle 270)").replace("(span 1 1)", "(span 0 0)"),
+    );
+    let board = parse_kicad_board(source(&turned).as_bytes(), "turned.kicad_pcb").unwrap();
+    let [first, _] = board.texts.as_slice() else { panic!("two texts: {:?}", board.texts) };
+    // Along the text is down the board, so the left margin is above the text and the top one right of it.
+    assert!(same_bounds([first.at[0], first.at[1], first.at[2], first.wrap.unwrap_or(0.0)], [105.75, 93.5, 270.0, 8.5]), "{first:?}");
+    let um = |p: &[f64; 2]| p.map(|v| (v * 1000.0).round() as i64);
+    let lines: Vec<(Vec<[i64; 2]>, bool)> = board.graphics.iter().map(|g| (g.points.iter().map(um).collect(), g.closed)).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let mut outline = lines[0].0.clone();
+    outline.sort_unstable();
+    assert_eq!(outline, [[91000, 89500], [91000, 104000], [107500, 89500], [107500, 104000]], "the outline: {lines:?}");
+    assert!(lines[0].1);
+    let mut header = lines[1].0.clone();
+    header.sort_unstable();
+    assert_eq!(header, [[102000, 89500], [102000, 104000]], "the line under the first row: {lines:?}");
+}
+
+const DIMENSION_STYLE: &str = "(style (thickness 0.2) (arrow_length 1) (text_position_mode 0) (extension_height 0.5) (extension_offset 0.5))";
+
+/// A dimension draws the text the file keeps in it, where the file places it, and its lines: an
+/// aligned dimension between (-10, 0) and (10, 0), 5 away on the side of its text, with extension
+/// lines from 0.5 off each point to 0.5 past the dimension line, all 0.2 wide.
+#[test]
+fn aligned_dimension_draws_its_text_and_its_lines_on_the_side_of_its_text() {
+    let dimension = |text_y: i32, height: i32| {
+        front_silk_bounds(&format!(
+            r#"(dimension (type aligned) (layer "F.SilkS") (pts (xy -10 0) (xy 10 0)) (height {height})
+              (gr_text "20 mm" (at 0 {text_y}) (layer "F.SilkS") {FONT})
+              (format (units 2) (units_format 1) (precision 2)) {DIMENSION_STYLE})"#
+        ))
+    };
+    let text = front_silk_bounds(&format!(r#"(gr_text "20 mm" (at 0 -6) (layer "F.SilkS") {FONT})"#));
+    let above = dimension(-6, -5);
+    // Board Y runs down: the text at y = -6 is above the points in the world.
+    assert!((above[0] + 10.1).abs() < 0.02 && (above[2] - 10.1).abs() < 0.02, "{above:?}");
+    // Silk lines end square at their points, so the extension lines start at 0.5.
+    assert!((above[1] - 0.5).abs() < 1e-6, "extension lines start 0.5 off the points: {above:?}");
+    assert!((above[3] - text[3]).abs() < 1e-6, "the text tops it, where the file put it: {above:?} {text:?}");
+    // The sign of `height` does not say which side: the text does.
+    assert!(same_bounds(dimension(-6, 5), above), "{:?} {above:?}", dimension(-6, 5));
+    let below = dimension(6, -5);
+    assert!((below[3] + 0.5).abs() < 1e-6, "below the points: {below:?}");
+}
+
+/// A center mark is a cross on its first point with arms as long as its second point is far; it
+/// has no text. A radial dimension's line runs out from the circle by its leader length, with an
+/// arrow on the circle.
+#[test]
+fn center_and_radial_dimensions_draw_their_lines() {
+    let center = front_silk_bounds(r#"(dimension (type center) (layer "F.SilkS") (pts (xy 0 0) (xy 2 0)) (style (thickness 0.2)))"#);
+    assert!(same_bounds(center, [-2.0, -2.0, 2.0, 2.0]), "{center:?}");
+    let radial =
+        front_silk_bounds(&format!(r#"(dimension (type radial) (layer "F.SilkS") (pts (xy 0 0) (xy 3 0)) (leader_length 2) {DIMENSION_STYLE})"#));
+    // The line runs from the circle (x = 3) to the knee (x = 5), square-ended. A barb 1 long at 30°
+    // reaches sin 30° = 0.5 across, plus its half width (0.1) turned by 30°: 0.1 × cos 30°. At the
+    // tip its square end reaches back 0.1 × sin 30° = 0.05 inside the circle.
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    assert!(same_bounds(radial, [3.0 - 0.1 * sin, -(sin + 0.1 * cos), 5.0, sin + 0.1 * cos]), "{radial:?}");
+}
+
+/// An orthogonal dimension at orientation 0 measures across: its line is level, 5 from its first
+/// point on its text's side, and each extension line runs upright from its own point to 0.5 past it.
+/// A leader is a line from its first point, which its arrow marks, to its second.
+#[test]
+fn orthogonal_and_leader_dimensions_draw_their_lines() {
+    let orthogonal = front_silk_bounds(&format!(
+        r#"(dimension (type orthogonal) (layer "F.SilkS") (pts (xy -10 0) (xy 10 3)) (height -5) (orientation 0)
+          (gr_text "20 mm" (at 0 -6) (layer "F.SilkS") {FONT}) {DIMENSION_STYLE})"#
+    ));
+    // World Y is the board's negated: the second point's extension line starts at 3 - 0.5 = 2.5 down.
+    assert!((orthogonal[1] + 2.5).abs() < 1e-6 && (orthogonal[0] + 10.1).abs() < 1e-6 && (orthogonal[2] - 10.1).abs() < 1e-6, "{orthogonal:?}");
+    let leader = front_silk_bounds(&format!(r#"(dimension (type leader) (layer "F.SilkS") (pts (xy 0 0) (xy 6 0)) {DIMENSION_STYLE})"#));
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    assert!(same_bounds(leader, [-0.1 * sin, -(sin + 0.1 * cos), 6.0, sin + 0.1 * cos]), "{leader:?}");
+}
+
+/// Arrows facing `inward` sit outside the dimension line, their barbs pointing away from it: a
+/// barb 1 long at 30° reaches cos 30° past the line's end, plus its square end's 0.1 × sin 30°.
+#[test]
+fn inward_arrows_sit_outside_the_dimension_line() {
+    let style = "(style (thickness 0.2) (arrow_length 1) (text_position_mode 0) (arrow_direction inward))";
+    let inward = front_silk_bounds(&format!(r#"(dimension (type aligned) (layer "F.SilkS") (pts (xy -10 0) (xy 10 0)) {style})"#));
+    let reach = 10.0 + 3f64.sqrt() / 2.0 + 0.1 * 0.5;
+    assert!((inward[0] + reach).abs() < 1e-6 && (inward[2] - reach).abs() < 1e-6, "{inward:?}");
+}
+
+/// With no text to go by, aligned and orthogonal dimensions put a positive height on the same side
+/// of the way from their first point to their second: here, points running down the board, the
+/// line lies at x = -5 for both.
+#[test]
+fn without_text_aligned_and_orthogonal_dimensions_agree_on_their_side() {
+    let dimension = |kind: &str| {
+        front_silk_bounds(&format!(
+            r#"(dimension (type {kind}) (layer "F.SilkS") (pts (xy 0 0) (xy 0 10)) (height 5) (orientation 1) (style (thickness 0.2)))"#
+        ))
+    };
+    let (aligned, orthogonal) = (dimension("aligned"), dimension("orthogonal"));
+    assert!(same_bounds(aligned, orthogonal), "{aligned:?} {orthogonal:?}");
+    assert!((aligned[0] + 5.1).abs() < 1e-6, "{aligned:?}");
+}
+
+/// A footprint's dimension is in board coordinates, as KiCad writes it: neither moved nor turned
+/// with its footprint. One in KiCad 5's form (no `type`) brings its text, and the import says its
+/// lines are not drawn.
+#[test]
+fn footprint_dimensions_and_older_dimensions() {
+    let placed = front_silk_bounds(
+        r#"(footprint "R" (layer "F.Cu") (at 10 5 90) (dimension (type center) (layer "F.SilkS") (pts (xy 0 0) (xy 2 0)) (style (thickness 0.2))))"#,
+    );
+    assert!(same_bounds(placed, [-2.0, -2.0, 2.0, 2.0]), "{placed:?}");
+    // Its text is kept with the board's text but still reads its footprint's variables.
+    let (board, _) = texts_of(
+        r#"(footprint "Lib:Part" (layer "F.Cu") (at 10 5 90)
+          (property "Reference" "R7" (at 0 -3) (layer "F.Fab") (hide yes) (effects (font (size 1 1))))
+          (property "Value" "10k" (at 0 3) (layer "F.Fab") (hide yes) (effects (font (size 1 1))))
+          (dimension (type aligned) (layer "F.SilkS") (pts (xy 0 0) (xy 2 0)) (height 1) (style (thickness 0.2))
+            (gr_text "${REFERENCE} ${VALUE}" (at 1 -2) (layer "F.SilkS") (effects (font (size 1 1))))))"#,
+    );
+    assert_eq!(board, vec!["R7 10k"]);
+    let source = format!(
+        r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+          (dimension 20 (width 0.15) (layer "F.SilkS") (gr_text "20 mm" (at 0 -6) (layer "F.SilkS") {FONT})
+            (feature1 (pts (xy 10 0) (xy 10 -5))) (crossbar (pts (xy 10 -5) (xy -10 -5)))))"#
+    );
+    let board = parse_kicad_board(source.as_bytes(), "old.kicad_pcb").unwrap();
+    assert_eq!(board.texts.len(), 1);
+    assert_eq!(board.warnings, ["1 dimension is in a form the import cannot lay out, so only its text is drawn"]);
+    // A size given but unreadable is not taken as 0: the dimension brings its text only.
+    let source = format!(
+        r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+          (dimension (type aligned) (layer "F.SilkS") (pts (xy 0 0) (xy 2 0)) (height nan) (style (thickness 0.2))
+            (gr_text "2 mm" (at 1 -2) (layer "F.SilkS") {FONT})))"#
+    );
+    let board = parse_kicad_board(source.as_bytes(), "nan.kicad_pcb").unwrap();
+    assert!(board.graphics.iter().all(|g| g.layer == "Edge.Cuts"), "{:?}", board.graphics);
+    assert_eq!(board.texts.len(), 1);
+    assert_eq!(board.warnings, ["1 dimension is in a form the import cannot lay out, so only its text is drawn"]);
+}
+
+/// A dimension on a layer the import does not draw brings nothing, and no warning.
+#[test]
+fn dimension_on_a_drawing_layer_is_not_drawn() {
+    let source = r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+      (dimension (type aligned) (layer "Dwgs.User") (pts (xy 0 0) (xy 2 0)) (height 1) (style (thickness 0.2))
+        (gr_text "2 mm" (at 1 -2) (layer "Dwgs.User") (effects (font (size 1 1))))))"#;
+    let board = parse_kicad_board(source.as_bytes(), "drawing.kicad_pcb").unwrap();
+    assert!(board.graphics.is_empty() && board.texts.is_empty() && board.warnings.is_empty(), "{board:?}");
+}
+
 /// A footprint text turned past a quarter turn is drawn half a turn round so that it reads
 /// upright (KiCad's rule for text that is not unlocked), keeping its anchor and justification:
 /// 180° is drawn as 0°, 270° as 90°. Board text keeps its rotation.
@@ -985,6 +1708,26 @@ fn locked_footprint_text_past_a_quarter_turn_reads_upright() {
     // Board text at 180° is drawn upside down: left-justified, it runs to the left of its anchor.
     let upside_down = board(180, FONT_LEFT);
     assert!(upside_down[2] < 0.5 && upside_down[0] < -5.0, "{upside_down:?}");
+}
+
+/// Bold and italic text, as KiCad 6 writes them (`bold`, `italic`) and as KiCad 7 and later do (`(bold yes)`,
+/// `(italic yes)`): bold text is drawn (the built-in font has no bold face, so in its regular one), and italic text
+/// leans, so its top reaches further right than upright text's.
+#[test]
+fn bold_and_italic_text_is_drawn_in_both_ways_kicad_writes_them() {
+    let text = |flags: &str| {
+        front_silk_bounds(&format!(r#"(gr_text "ABCDEFGH" (at 0 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15) {flags})))"#))
+    };
+    let upright = text("");
+    for bold in ["bold", "(bold yes)"] {
+        assert!(same_bounds(text(bold), upright), "{bold}: {:?} {upright:?}", text(bold));
+    }
+    for italic in ["italic", "(italic yes)", "bold italic", "(bold yes) (italic yes)"] {
+        let leaning = text(italic);
+        assert!(leaning[2] - leaning[0] > upright[2] - upright[0] + 0.1, "{italic}: {leaning:?} {upright:?}");
+    }
+    // `no` is not set.
+    assert!(same_bounds(text("(italic no)"), upright));
 }
 
 /// An unlocked footprint text is drawn at its own rotation, upside down if that is what it says.
@@ -1319,13 +2062,42 @@ fn a_wide_trace_reaches_the_copper_it_ends_on() {
     let imported = read_kicad(source.as_bytes(), "wide.kicad_pcb", &options, &mut load).unwrap();
     let area = layer_area(&imported, "Copper F.Cu", 0.035);
     // The via's ring, the strip from the ring's edge (a hair inside it) to 18, the pad's ring and
-    // the strip from 20 to the pad's edge at 29.
+    // the strip from 20 to the pad's edge at 29. The trace's free ends at 18 and 20 are round, half
+    // a 1 mm circle each (#26652); where the via and the pad cut it, it stops square.
     let ring = std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3);
     let strip = (18.0 - 10.6) * 1.0;
     let pad = std::f64::consts::PI * (1.0 - 0.6 * 0.6);
     let to_pad = (29.0 - 20.0) * 1.0;
-    let want = ring + strip + pad + to_pad;
+    let ends = std::f64::consts::PI * 0.5 * 0.5;
+    let want = ring + strip + pad + to_pad + ends;
     assert!(area > want - 0.02 && area < want + 0.02, "{area} vs {want}");
+}
+
+#[test]
+fn a_trace_ending_on_a_pad_edge_ends_square_clear_of_its_drill() {
+    // The trace stops exactly on the edge of a 2 mm pad, so nothing cuts it there. A round end of
+    // half its 1 mm width would reach x = 9.5, into the 1.2 mm drill that starts at x = 9.4.
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (segment (start 5 5) (end 9 5) (width 1.0) (layer "F.Cu") (net 1))
+      (footprint "test:TH" (layer "F.Cu") (at 10 5)
+        (pad "1" thru_hole rect (at 0 0) (size 2 2) (drill 1.2) (layers "F.Cu" "B.Cu"))))"#;
+    let options = KicadOptions { holes: KicadHoles::All, copper: KicadCopper::Mesh, components: false, silkscreen: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "edge.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    for mesh in meshes.iter().filter(|mesh| mesh.name.starts_with("Copper F.Cu")) {
+        for p in mesh.positions.as_chunks::<3>().0 {
+            let off = (p[0] - 10.0).det_hypot(p[1] + 5.0);
+            assert!(off > 0.6 - 1e-3, "{}: copper at {p:?}, {off} mm from the drill's centre", mesh.name);
+        }
+    }
+    // The pad less its drill, the 4 mm strip up to the pad's edge, and the round half circle at
+    // the trace's free end at x = 5.
+    let pad = 4.0 - std::f64::consts::PI * 0.6 * 0.6;
+    let want = pad + 4.0 + std::f64::consts::PI * 0.5 * 0.5 / 2.0;
+    let area = layer_area(&imported, "Copper F.Cu", 0.035);
+    assert!((area - want).abs() < 0.005, "{area} vs {want}");
 }
 
 #[test]
@@ -1334,8 +2106,8 @@ fn via_regions_keep_analytic_circles() {
     assert_eq!(region.outer.segs.len(), 1);
     assert_eq!(region.holes.len(), 1);
     assert_eq!(region.holes[0].segs.len(), 1);
-    assert!(matches!(region.outer.segs[0], solidcore_record::Seg2::Arc { .. }));
-    assert!(matches!(region.holes[0].segs[0], solidcore_record::Seg2::Arc { .. }));
+    assert!(matches!(region.outer.segs[0], cad_values::Seg2::Arc { .. }));
+    assert!(matches!(region.holes[0].segs[0], cad_values::Seg2::Arc { .. }));
 }
 
 #[test]
@@ -1350,9 +2122,10 @@ fn trace_into_a_via_stops_at_its_drill() {
     let area = copper_area(&imported, "Copper F.Cu", 0.035);
     // The via's ring plus the trace from 10.5 (its 0.3 drill plus half the 0.4 stroke) to 16, with
     // nothing over the hole, not even the stroke's corner. They are one copper surface, so the
-    // piece of the strip that lies inside the ring's annulus counts once.
+    // piece of the strip that lies inside the ring's annulus counts once. Its free end at 16 is
+    // round, half a 0.4 mm circle (#26652).
     let ring = std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3);
-    let strip = 5.5 * 0.4;
+    let strip = 5.5 * 0.4 + std::f64::consts::PI * 0.2 * 0.2 / 2.0;
     assert!(area > ring + strip - 0.05 && area < ring + strip + 1e-6, "{area} vs {}", ring + strip);
 }
 
@@ -1367,10 +2140,421 @@ fn a_trace_crossing_a_hole_is_cut_at_the_hole() {
     let imported = read_kicad(source.as_bytes(), "via.kicad_pcb", &options, &mut load).unwrap();
     let area = copper_area(&imported, "Copper F.Cu", 0.035);
     // The ring plus the trace on either side of the hole (6 → 9.5 and 10.5 → 14), each end of the
-    // strip lying inside the ring's annulus counted once because it is one copper surface.
+    // strip lying inside the ring's annulus counted once because it is one copper surface. The free
+    // ends at 6 and 14 are round, half a 0.4 mm circle each (#26652).
     let ring = std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3);
-    let strip = 2.0 * 3.5 * 0.4;
+    let strip = 2.0 * 3.5 * 0.4 + std::f64::consts::PI * 0.2 * 0.2;
     assert!(area > ring + strip - 0.1 && area < ring + strip + 1e-6, "{area} vs {}", ring + strip);
+}
+
+#[test]
+fn a_through_via_has_its_plated_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (via (at 5 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu") (net 1))
+      (via (at 15 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu") (net 1))
+      (via (at 25 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu") (net 1)))"#;
+    let options = KicadOptions { holes: KicadHoles::All, copper: KicadCopper::Mesh, components: false, silkscreen: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "vias.kicad_pcb", &options, &mut load).unwrap();
+    // Each via: a barrel of radius 0.3 outside and 0.3 − 0.025 = 0.275 inside, 1.6 high,
+    // π(0.3² − 0.275²)·1.6 = 0.023π mm³, and a ring on each face, π(0.6² − 0.3²)·0.035 =
+    // 0.00945π mm³. Three vias: 3·(0.023π + 2·0.00945π) = 0.1257π mm³.
+    let barrels = 3.0 * std::f64::consts::PI * (0.3 * 0.3 - 0.275 * 0.275) * 1.6;
+    let rings = 3.0 * 2.0 * std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3) * 0.035;
+    // Each copper body's volume: its area over a thickness of 1.
+    let volume: f64 = ["Copper vias", "Copper F.Cu", "Copper B.Cu"].iter().map(|name| layer_area(&imported, name, 1.0)).sum();
+    let want = barrels + rings;
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+}
+
+/// Every point of the pad barrels' body (all its pieces), empty when there is none.
+fn pad_barrel_points(imported: &KicadImport) -> Vec<[f64; 3]> {
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    meshes
+        .iter()
+        .filter(|mesh| mesh.name == "Copper pad barrels" || mesh.name.starts_with("Copper pad barrels ("))
+        .flat_map(|mesh| mesh.positions.as_chunks::<3>().0.iter().copied())
+        .collect()
+}
+
+/// The least and greatest of one coordinate of `points`.
+fn span(points: &[[f64; 3]], axis: usize) -> (f64, f64) {
+    points.iter().fold((f64::MAX, f64::MIN), |(low, high), point| (low.min(point[axis]), high.max(point[axis])))
+}
+
+fn import_copper(source: &str, holes: KicadHoles, copper: KicadCopper) -> KicadImport {
+    let options = KicadOptions { holes, copper, components: false, silkscreen: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    read_kicad(source.as_bytes(), "barrels.kicad_pcb", &options, &mut load).unwrap()
+}
+
+#[test]
+fn a_plated_pad_hole_has_its_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Pin" (layer "F.Cu") (at 10 5)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::Pads, KicadCopper::Mesh);
+    let points = pad_barrel_points(&imported);
+    assert!(!points.is_empty(), "the pad's hole has a barrel");
+    // From the back face of the substrate to the front one.
+    let (z0, z1) = span(&points, 2);
+    assert!(z0.abs() < 1e-9 && (z1 - 1.6).abs() < 1e-9, "Z {z0} to {z1}");
+    // A tube about the hole's centre (KiCad's Y is down): outside the 1 mm drill's radius, 0.5,
+    // inside one 0.025 mm wall less, 0.475.
+    let (near, far) = points.iter().fold((f64::MAX, f64::MIN), |(near, far), p| {
+        let d = (p[0] - 10.0).det_hypot(p[1] + 5.0);
+        (near.min(d), far.max(d))
+    });
+    assert!((far - 0.5).abs() < 1e-6 && (near - 0.475).abs() < 1e-6, "radii {near} to {far}");
+    // π(0.5² − 0.475²)·1.6 = 0.039π mm³.
+    let volume = layer_area(&imported, "Copper pad barrels", 1.0);
+    let want = std::f64::consts::PI * (0.5 * 0.5 - 0.475 * 0.475) * 1.6;
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+    // The via barrels' body is the vias' own: a board with no via has none.
+    assert!(layer_area(&imported, "Copper vias", 1.0) == 0.0);
+}
+
+/// A slot's barrel is a stadium tube. The pad of `a_slot_on_a_turned_footprint_lies_along_its_pad`:
+/// its 2 × 0.8 mm slot stands up the board.
+#[test]
+fn a_plated_slot_has_a_stadium_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "S" (layer "F.Cu") (at 0 0 90)
+        (pad "1" thru_hole oval (at 0 0 90) (size 3 1.5) (drill oval 2 0.8) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::Pads, KicadCopper::Mesh);
+    let points = pad_barrel_points(&imported);
+    assert!(!points.is_empty(), "the slot has a barrel");
+    let ((x0, x1), (y0, y1), (z0, z1)) = (span(&points, 0), span(&points, 1), span(&points, 2));
+    // The barrel's outside is the slot itself, 0.8 wide and 2 tall about the origin.
+    assert!((x0 + 0.4).abs() < 1e-3 && (x1 - 0.4).abs() < 1e-3 && (y0 + 1.0).abs() < 1e-3 && (y1 - 1.0).abs() < 1e-3, "{x0}..{x1} × {y0}..{y1}");
+    assert!(z0.abs() < 1e-9 && (z1 - 1.6).abs() < 1e-9, "Z {z0} to {z1}");
+    // Its opening is the slot one wall in: no copper nearer the slot's axis (x = 0, between the
+    // end centres at y = ±0.6) than 0.4 − 0.025 = 0.375. The round ends are drawn as chords, whose
+    // corners are on the arc.
+    let near = points.iter().map(|p| p[0].det_hypot((p[1].abs() - 0.6).max(0.0))).fold(f64::MAX, f64::min);
+    assert!((near - 0.375).abs() < 1e-6, "the opening's half width: {near}");
+    // The stadium ring's area: the two round ends make one ring, π(0.4² − 0.375²), and the two
+    // straight walls are 1.2 long and 0.025 thick. Over the board's 1.6 mm.
+    let want = (std::f64::consts::PI * (0.4 * 0.4 - 0.375 * 0.375) + 2.0 * 1.2 * 0.025) * 1.6;
+    let volume = layer_area(&imported, "Copper pad barrels", 1.0);
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+}
+
+/// Of `HOLES`, only the pin and the mounting hole's pad have a barrel: the via's is the vias' own
+/// body, the peg's hole is unplated, and the castellated pin's is open at the board's edge.
+#[test]
+fn only_drilled_plated_pad_holes_have_a_barrel() {
+    let all = import_copper(HOLES, KicadHoles::All, KicadCopper::Mesh);
+    let points = pad_barrel_points(&all);
+    // The pin at x = 10 (drill 1) and the mounting hole at x = 22 (drill 3.2), both on y = −5,
+    // and the board's half of the castellated pin's at x = 27 on the edge.
+    let ((x0, x1), (y0, y1)) = (span(&points, 0), span(&points, 1));
+    assert!((x0 - 9.5).abs() < 5e-3 && (x1 - 27.5).abs() < 1e-6, "X {x0} to {x1}");
+    // A circle is drawn as chords from its point on +X, so its other sides may fall just short.
+    assert!((y0 + 10.0).abs() < 1e-6 && (y1 + 3.4).abs() < 5e-3, "Y {y0} to {y1}");
+    // Nothing about the unplated peg at x = 15, drill 1.5.
+    assert!(!points.iter().any(|p| (p[0] - 15.0).abs() < 1.0), "the unplated hole has no barrel");
+    let ring = |r: f64| std::f64::consts::PI * (r * r - (r - 0.025) * (r - 0.025)) * 1.6;
+    let (volume, want) = (layer_area(&all, "Copper pad barrels", 1.0), ring(0.5) + ring(1.6) + ring(0.5) / 2.0);
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+    // Only the holes that are drilled: with the mounting holes alone the pin is whole copper, and
+    // with no holes only the castellated half-hole, always cut since it shapes the board, is lined.
+    let mounting = import_copper(HOLES, KicadHoles::Mounting, KicadCopper::Mesh);
+    let (x0, x1) = span(&pad_barrel_points(&mounting), 0);
+    assert!((x0 - 20.4).abs() < 5e-3 && (x1 - 27.5).abs() < 1e-6, "X {x0} to {x1}");
+    let none = pad_barrel_points(&import_copper(HOLES, KicadHoles::None, KicadCopper::Mesh));
+    let (x0, x1) = span(&none, 0);
+    assert!((x0 - 26.5).abs() < 5e-3 && (x1 - 27.5).abs() < 1e-6, "X {x0} to {x1}");
+}
+
+/// A castellated pad's copper stops at the board's edge, as the router that cuts the half-hole
+/// cuts it, on both faces and with modelled copper or the overlay; a pad inside the board keeps
+/// all of its copper.
+#[test]
+fn a_castellated_pads_copper_stops_at_the_boards_edge() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Castellated" (layer "F.Cu") (at 5 10)
+        (pad "1" thru_hole oval (at 0 0) (size 2 3) (drill 1.2) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Pin" (layer "F.Cu") (at 20 5)
+        (pad "1" thru_hole oval (at 0 0) (size 2 3) (drill 1.2) (layers "*.Cu" "*.Mask"))))"#;
+    for copper in [KicadCopper::Mesh, KicadCopper::Overlay] {
+        let imported = import_copper(source, KicadHoles::All, copper);
+        let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+        for name in ["Copper F.Cu pads", "Copper B.Cu pads"] {
+            let points: Vec<[f64; 3]> = meshes
+                .iter()
+                .filter(|mesh| mesh.name == name || mesh.name.starts_with(&format!("{name} (")))
+                .flat_map(|mesh| mesh.positions.as_chunks::<3>().0.iter().copied())
+                .collect();
+            // The edge pad at (5, 10): the board is SolidCraft's y > −10, and its copper reaches
+            // from the edge up to the pad's end at y = −8.5, around the half-hole.
+            let edge: Vec<[f64; 3]> = points.iter().copied().filter(|p| (p[0] - 5.0).abs() < 2.0).collect();
+            let (y0, y1) = span(&edge, 1);
+            assert!((y0 + 10.0).abs() < 1e-6 && (y1 + 8.5).abs() < 1e-3, "{copper:?} {name}: Y {y0} to {y1}");
+            let (x0, x1) = span(&edge, 0);
+            assert!((x0 - 4.0).abs() < 1e-3 && (x1 - 6.0).abs() < 1e-3, "{copper:?} {name}: X {x0} to {x1}");
+            // The pin inside the board keeps its whole pad, 3 mm tall.
+            let (y0, y1) = span(&points.iter().copied().filter(|p| (p[0] - 20.0).abs() < 2.0).collect::<Vec<_>>(), 1);
+            assert!((y1 - y0 - 3.0).abs() < 1e-3, "{copper:?} {name}: pin Y {y0} to {y1}");
+        }
+    }
+}
+
+/// A castellated pad's hole, cut in half by the board's edge, has the half of its barrel on the
+/// board: the tube lining the notch, from the front face to the back one, and nothing past the
+/// edge.
+#[test]
+fn a_castellated_hole_has_the_boards_half_of_its_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Castellated" (layer "F.Cu") (at 5 10)
+        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Slot" (layer "F.Cu") (at 25 0)
+        (pad "1" thru_hole oval (at 0 0) (size 1.6 3) (drill oval 1 2.4) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::All, KicadCopper::Mesh);
+    let points = pad_barrel_points(&imported);
+    let near = |x: f64, y: f64| -> Vec<[f64; 3]> { points.iter().copied().filter(|p| (p[0] - x).abs() < 1.5 && (p[1] - y).abs() < 1.5).collect() };
+    // The edge pin at (5, 10): the board is KiCad's y < 10, SolidCraft's y > −10.
+    let edge = near(5.0, -10.0);
+    assert!(!edge.is_empty(), "the castellated hole has a barrel");
+    let ((y0, y1), (z0, z1)) = (span(&edge, 1), span(&edge, 2));
+    assert!((y0 + 10.0).abs() < 1e-6 && (y1 + 9.5).abs() < 5e-3, "Y {y0} to {y1}");
+    assert!(z0.abs() < 1e-9 && (z1 - 1.6).abs() < 1e-9, "Z {z0} to {z1}");
+    // The slot at (25, 0), its long side across the top edge: the board's half, down to y = −1.2.
+    let slot = near(25.0, 0.0);
+    let (y0, y1) = span(&slot, 1);
+    assert!((y0 + 1.2).abs() < 5e-3 && y1.abs() < 1e-6, "slot Y {y0} to {y1}");
+    // Half a ring each, 1.6 mm tall.
+    let ring = |r: f64| std::f64::consts::PI * (r * r - (r - 0.025) * (r - 0.025)) * 1.6;
+    let slot_ring = |w: f64, h: f64| {
+        let t = 0.025;
+        let stadium = |w: f64, h: f64| std::f64::consts::PI * w * w / 4.0 + w * (h - w);
+        (stadium(w, h) - stadium(w - 2.0 * t, h - 2.0 * t)) * 1.6
+    };
+    let (volume, want) = (layer_area(&imported, "Copper pad barrels", 1.0), ring(0.5) / 2.0 + slot_ring(1.0, 2.4) / 2.0);
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+    assert!(!imported.feature.warnings.iter().any(|w| w.contains("barrel")), "{:?}", imported.feature.warnings);
+}
+
+/// A hole across the edge of a cutout keeps the part of its barrel outside the cutout.
+#[test]
+fn a_barrel_across_a_cutouts_edge_keeps_the_boards_side() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+    let board = regions_from_loops(vec![rect(0.0, -10.0, 30.0, 0.0), rect(12.0, -7.0, 18.0, -3.0)], None);
+    let drill = KicadDrill { center: [11.8, -5.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+    let regions = BoardCutter::from_regions(board, std::slice::from_ref(&drill)).barrel(&drill, true).unwrap();
+    let xs: Vec<f64> = regions.iter().flat_map(|region| region.outer.polyline(1e-3).iter().map(|p| p.x).collect::<Vec<_>>()).collect();
+    let (x0, x1) = xs.iter().fold((f64::MAX, f64::MIN), |(low, high), x| (low.min(*x), high.max(*x)));
+    assert!((x0 - 11.3).abs() < 5e-3 && (x1 - 12.0).abs() < 1e-6, "X {x0} to {x1}");
+    // A disc of radius r cut 0.2 past its centre keeps r²(π − acos(0.2/r)) + 0.2·√(r² − 0.2²).
+    let area: f64 = regions.iter().map(|region| region.outer.signed_area().abs()).sum();
+    let kept = |r: f64| r * r * (std::f64::consts::PI - (0.2 / r).det_acos()) + 0.2 * (r * r - 0.04).sqrt();
+    let want = kept(0.5) - kept(0.475);
+    assert!((area - want).abs() < want * 0.01, "{area} vs {want}");
+}
+
+/// The board leaves a drill centred off it, or in a cutout, uncut: a barrel there would stand in the
+/// solid board, or in the air.
+#[test]
+fn a_hole_the_board_does_not_cut_has_no_barrel() {
+    for (what, x, y) in [("just past the edge", 5.0, 10.1), ("off the board", 5.0, 14.0), ("inside the cutout", 15.0, 5.0)] {
+        let source = format!(
+            r#"(kicad_pcb (general (thickness 1.6))
+              (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+              (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
+              (footprint "Connector:Pin" (layer "F.Cu") (at {x} {y})
+                (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))))"#
+        );
+        let imported = import_copper(&source, KicadHoles::All, KicadCopper::Mesh);
+        assert!(pad_barrel_points(&imported).is_empty(), "{what}");
+    }
+}
+
+/// Holes that run into each other are one opening: no barrel crosses it. A narrow drill inside a
+/// wider one has none, and two overlapping drills keep only the walls of the hole they make.
+#[test]
+fn no_barrel_stands_in_another_hole() {
+    let board = |x: f64, drill: f64| {
+        let source = format!(
+            r#"(kicad_pcb (general (thickness 1.6))
+              (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+              (footprint "Connector:Pin" (layer "F.Cu") (at 10 5)
+                (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))
+                (pad "2" thru_hole circle (at {x} 0) (size 2 2) (drill {drill}) (layers "*.Cu" "*.Mask"))))"#
+        );
+        let options = KicadOptions {
+            holes: KicadHoles::All,
+            copper: KicadCopper::Mesh,
+            components: false,
+            silkscreen: false,
+            representation: KicadRepresentation::Mesh,
+            ..Default::default()
+        };
+        read_kicad(source.as_bytes(), "holes.kicad_pcb", &options, &mut |_: &str| Err("not used".to_string())).unwrap()
+    };
+    let ring = std::f64::consts::PI * (0.5 * 0.5 - 0.475 * 0.475) * 1.6;
+    let stacked = layer_area(&board(0.0, 0.6), "Copper pad barrels", 1.0);
+    assert!((stacked - ring).abs() < ring * 0.01, "{stacked} vs {ring}");
+    // Two 1 mm drills 0.6 mm apart: nothing nearer either centre than the plating's opening.
+    let points = pad_barrel_points(&board(0.6, 1.0));
+    assert!(!points.is_empty());
+    for x in [10.0, 10.6] {
+        let near = points.iter().map(|p| (p[0] - x).det_hypot(p[1] + 5.0)).fold(f64::MAX, f64::min);
+        assert!(near > 0.475 - 1e-3, "{near} from the drill at {x}");
+    }
+}
+
+/// A round pad centred on the board's edge has corners of its outline exactly on that edge, and a
+/// large one may cover drills that overlap: its copper is there, cut to the board, all the same.
+#[test]
+fn a_round_pad_on_the_edge_keeps_its_half() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Castellated" (layer "F.Cu") (at 5 10)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Castellated" (layer "F.Cu") (at 20 10)
+        (pad "1" thru_hole circle (at 0 0) (size 8 8) (drill 1) (layers "*.Cu" "*.Mask"))
+        (pad "2" np_thru_hole circle (at 0 -2) (size 1 1) (drill 1))
+        (pad "3" np_thru_hole circle (at 0.5 -2) (size 1 1) (drill 1))))"#;
+    // Half of π(1² − 0.5²), and half of π(4² − 0.5²) less two 0.5 mm radius discs 0.5 mm apart,
+    // whose overlap is 2r²·acos(d/2r) − d/2·√(4r² − d²).
+    let overlap = 0.5 * 0.5_f64.det_acos() - 0.25 * 0.75_f64.sqrt();
+    let pi = std::f64::consts::PI;
+    let want = pi * 0.75 / 2.0 + pi * (16.0 - 0.25) / 2.0 - (2.0 * pi * 0.25 - overlap);
+    let flat = |mesh: &solidcraft_doc::MeshData| -> f64 {
+        let points = mesh.positions.as_chunks::<3>().0;
+        mesh.triangles
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| points[i as usize]);
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.0
+            })
+            .sum()
+    };
+    let overlay = import_copper(source, KicadHoles::All, KicadCopper::Overlay);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &overlay.feature.kind else { panic!("expected a mesh import") };
+    for name in ["Copper F.Cu pads", "Copper B.Cu pads"] {
+        let area: f64 = meshes.iter().filter(|mesh| mesh.name.starts_with(name)).map(flat).sum();
+        assert!((area - want).abs() < want * 0.01, "{name}: {area} vs {want}");
+    }
+}
+
+/// The pads' barrels are built after all the other copper, so a board that reaches the limit on
+/// copper items loses barrels, with the warning, and none of the copper on its layers.
+#[test]
+fn pad_barrels_never_take_the_place_of_layer_copper() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Pins" (layer "F.Cu") (at 5 5)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))
+        (pad "2" thru_hole circle (at 10 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+    let board = parse_kicad_board_with(source.as_bytes(), "limit.kicad_pcb", KicadOptions { holes: KicadHoles::All, ..Default::default() }).unwrap();
+    let build = |limit: usize| {
+        let mut warnings = Vec::new();
+        let plates = copper_meshes(&board, 1.6, KicadCopper::Mesh, true, limit, &mut warnings);
+        let points = |name: &str| -> usize {
+            plates.iter().filter(|(_, n, _)| n == name).flat_map(|(plate, _, _)| &plate.pieces).map(|piece| piece.regions.len()).sum()
+        };
+        let skipped = warnings.iter().any(|w| w == "additional copper items were skipped");
+        ([points("Copper F.Cu pads"), points("Copper B.Cu pads"), points("Copper pad barrels")], skipped)
+    };
+    // Two pads on two faces are four items; their two barrels are the last two.
+    assert_eq!(build(6), ([2, 2, 2], false));
+    assert_eq!(build(5), ([2, 2, 1], true));
+    assert_eq!(build(4), ([2, 2, 0], true));
+}
+
+/// A hole just inside the tip of a wedge crosses both of its edges between the corners of a coarse
+/// drawing of it, all of which are on the board: its barrel is cut along the edges all the same.
+#[test]
+fn a_barrel_stays_on_the_board_where_only_its_arc_crosses_the_edge() {
+    let wedge = [Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0)])];
+    // The edges are y = ±x: 0.7/√2 = 0.495 from the centre, inside the drill's radius of 0.5.
+    let drill = KicadDrill { center: [0.7, 0.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+    let regions = BoardCutter::from_regions(regions_from_loops(wedge.to_vec(), None), std::slice::from_ref(&drill)).barrel(&drill, true).unwrap();
+    let points: Vec<Vec2> = regions.iter().flat_map(|region| region.outer.polyline(1e-3).iter().copied().collect::<Vec<_>>()).collect();
+    assert!(!points.is_empty(), "the hole has a barrel");
+    for p in &points {
+        assert!(p.y.abs() <= p.x + 1e-6, "({}, {}) is off the board", p.x, p.y);
+    }
+    // It is still the tube round the opening, which the edges do not reach.
+    assert!(matches!(regions.as_slice(), [region] if region.holes.len() == 1), "{} regions", regions.len());
+}
+
+/// A board that had to be built without its drilled holes is solid where they were: no barrel,
+/// a pad's or a via's, stands in it. Where the holes were cut the barrels line them.
+#[test]
+fn a_board_that_lost_its_holes_has_no_barrels() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (via (at 25 5) (size 1) (drill 0.5) (layers "F.Cu" "B.Cu"))
+      (footprint "Connector:Pin" (layer "F.Cu") (at 5 5)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Overlap" (layer "F.Cu") (at 15 5)
+        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))
+        (pad "2" thru_hole circle (at 0.6 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+    for representation in [KicadRepresentation::Brep, KicadRepresentation::Mesh] {
+        let options = KicadOptions {
+            holes: KicadHoles::All,
+            copper: KicadCopper::Mesh,
+            components: false,
+            silkscreen: false,
+            representation,
+            ..Default::default()
+        };
+        let imported = read_kicad(source.as_bytes(), "lost.kicad_pcb", &options, &mut |_: &str| Err("not used".to_string())).unwrap();
+        let lost = imported.feature.warnings.iter().any(|w| w.contains("drilled holes could not be cut"));
+        // The kernel refuses the solid board whose drills overlap; the mesh takes them.
+        assert_eq!(lost, representation == KicadRepresentation::Brep, "{:?}", imported.feature.warnings);
+        assert_eq!(pad_barrel_points(&imported).is_empty(), lost, "{representation:?} pads: {:?}", imported.feature.warnings);
+        assert_eq!(layer_area(&imported, "Copper vias", 1.0) == 0.0, lost, "{representation:?} vias");
+    }
+}
+
+#[test]
+fn overlay_copper_has_no_pad_barrels() {
+    assert!(!pad_barrel_points(&import_copper(HOLES, KicadHoles::All, KicadCopper::Mesh)).is_empty(), "modelled copper has them");
+    let overlay = import_copper(HOLES, KicadHoles::All, KicadCopper::Overlay);
+    assert!(pad_barrel_points(&overlay).is_empty(), "an overlay has no barrel");
+}
+
+/// A drill no wider than two walls (0.05 mm) would be solid copper: it has no barrel, and neither
+/// has one whose numbers cannot be read. Nothing panics.
+#[test]
+fn a_drill_too_small_for_its_plating_has_no_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Pin" (layer "F.Cu") (at 5 5)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Hair" (layer "F.Cu") (at 15 5)
+        (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.05) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Sliver" (layer "F.Cu") (at 25 5)
+        (pad "1" thru_hole oval (at 0 0) (size 3 1) (drill oval 2 0.04) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::All, KicadCopper::Mesh);
+    // Only the 1 mm pin at x = 5.
+    let (x0, x1) = span(&pad_barrel_points(&imported), 0);
+    assert!((x0 - 4.5).abs() < 5e-3 && (x1 - 5.5).abs() < 1e-6, "X {x0} to {x1}");
+    let drill = |size: [f64; 2]| KicadDrill { center: [0.0, 0.0], size, angle: 0.0, plated: true };
+    let square = Loop2::polygon(&[Vec2::new(-9.0, -9.0), Vec2::new(9.0, -9.0), Vec2::new(9.0, 9.0), Vec2::new(-9.0, 9.0)]);
+    let barrel = |drill: &KicadDrill| {
+        BoardCutter::from_regions(vec![Region2 { outer: square.clone(), holes: Vec::new() }], std::slice::from_ref(drill))
+            .barrel(drill, false)
+            .unwrap()
+    };
+    let is_tube = |drill: &KicadDrill| matches!(barrel(drill).as_slice(), [region] if region.holes.len() == 1);
+    assert!(is_tube(&drill([1.0, 1.0])) && is_tube(&drill([2.0, 0.8])));
+    for size in [[0.05, 0.05], [0.04, 2.0], [2.0, 0.05], [0.0, 0.0], [0.0, 1.0], [f64::NAN, 1.0], [1.0, f64::INFINITY], [1e300, 1e300]] {
+        assert!(barrel(&drill(size)).is_empty(), "{size:?}");
+    }
+    // Negative sizes read as their magnitude, as the hole cut through the board does.
+    assert!(is_tube(&drill([-1.0, -1.0])));
+    assert!(barrel(&KicadDrill { center: [f64::NAN, 0.0], ..drill([1.0, 1.0]) }).is_empty());
+    assert!(barrel(&KicadDrill { angle: f64::NAN, ..drill([2.0, 0.8]) }).is_empty());
 }
 
 /// The copper of one layer as area, over every piece of it: copper that touches itself at a single
@@ -1517,7 +2701,7 @@ fn a_pad_offset_moves_the_copper_off_its_hole() {
 
 #[test]
 fn a_stroke_is_one_outline_with_mitered_corners() {
-    let region = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 2.0, false).expect("a stroke outline");
+    let region = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 2.0, false, None).expect("a stroke outline");
     assert!(region.holes.is_empty());
     let outline: Vec<[f64; 2]> = region.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
     let has = |x: f64, y: f64| outline.iter().any(|p| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9);
@@ -1529,7 +2713,7 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
     assert_eq!(outline.len(), 6, "{outline:?}");
 
     // A trace that comes back to its start is a ring, mitred at the seam as well.
-    let ring = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 2.0, true).expect("a ring outline");
+    let ring = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 2.0, true, None).expect("a ring outline");
     assert_eq!(ring.holes.len(), 1, "the inside of the ring is a hole");
     let outer: Vec<[f64; 2]> = ring.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
     let inner: Vec<[f64; 2]> = ring.holes[0].polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
@@ -1539,9 +2723,45 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
     assert_eq!((outer.len(), inner.len()), (4, 4), "{outer:?} {inner:?}");
 }
 
+/// A track has round ends and round outside corners, as KiCad draws it: every point within half its
+/// width of its centre line, and no further (#26652).
+#[test]
+fn a_track_is_round_at_its_ends_and_corners() {
+    let path = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let region = stroke_region(&path, 2.0, false, Some([true, true])).expect("a track outline");
+    assert!(region.holes.is_empty());
+    let outline: Vec<[f64; 2]> = region.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
+    let has = |x: f64, y: f64| outline.iter().any(|p| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9);
+    // Half a circle beyond each end, and the inside of the corner where the legs' edges cross.
+    assert!(has(-1.0, 0.0) && has(10.0, 11.0), "{outline:?}");
+    assert!(has(9.0, 1.0), "{outline:?}");
+    // No point is further than half the width from the centre line: the outside corner is round,
+    // not a miter's point at (11, -1).
+    let off = |p: [f64; 2]| {
+        let along = |a: [f64; 2], b: [f64; 2]| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (p[0] - a[0] - t * dx).det_hypot(p[1] - a[1] - t * dy)
+        };
+        along(path[0], path[1]).min(along(path[1], path[2]))
+    };
+    assert!(outline.iter().all(|&p| (off(p) - 1.0).abs() < 1e-9), "{outline:?}");
+    // Two 2 x 10 stadiums meeting at a right angle: 2 (20 + pi) less their overlap 1 + 3 pi / 4.
+    let area = region.outer.signed_area().abs();
+    let expected = 39.0 + 1.25 * std::f64::consts::PI;
+    assert!((area - expected).abs() < 1e-3, "{area} against {expected}");
+    // Turning the other way, and a single leg: the same round ends.
+    let left = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, -10.0]], 2.0, false, Some([true, true])).expect("a track outline");
+    assert!((left.outer.signed_area().abs() - expected).abs() < 1e-3);
+    let leg = stroke_region(&[[0.0, 0.0], [30.0, 0.0]], 1.0, false, Some([true, true])).expect("a track outline");
+    let area = leg.outer.signed_area().abs();
+    assert!((area - (30.0 + 0.25 * std::f64::consts::PI)).abs() < 1e-3, "{area}");
+}
+
 #[test]
 fn track_legs_that_continue_each_other_are_one_trace() {
     let track = |a: [f64; 2], b: [f64; 2], width: f64, layer: &str| KicadStroke {
+        circular: None,
         layer: layer.to_string(),
         points: vec![a, b],
         closed: false,
@@ -1692,6 +2912,7 @@ fn model_face_colours_become_one_mesh_each() {
         opacity: 1.0,
         faces: vec![solidcraft_kernel::FacePaint { face: 0, color: [0.0, 0.0, 1.0], opacity: 1.0, name: None }],
         name: None,
+        layer: None,
     }));
     let meshes = model_body_meshes("part", &painted, Some([1.0, 0.0, 0.0])).expect("model meshes");
     assert_eq!(meshes.len(), 2, "{:?}", meshes.iter().map(|m| m.color).collect::<Vec<_>>());
@@ -1756,7 +2977,7 @@ fn base64_wrapped(bytes: &[u8]) -> String {
 
 /// A 10 x 20 x 30 mm box as a STEP file, packed the way KiCad embeds it (one zstd frame).
 fn packed_box_step() -> Vec<u8> {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let block = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let text = solidcraft_kernel::step_export(&[&block], "").unwrap();
     ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
 }
@@ -1914,7 +3135,7 @@ fn a_fill_s_bridges_to_its_holes_are_taken_out() {
         .filter(|(_, n)| **n == 1)
         .map(|((p, q), _)| {
             let (p, q) = (points[*p as usize], points[*q as usize]);
-            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+            ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2)).sqrt()
         })
         .sum();
     assert!((open - (64.0 + 16.0)).abs() < 1e-6, "open edges {open} mm: the bridge is drawn");
@@ -2009,6 +3230,114 @@ fn inner_copper_sits_inside_the_board_at_its_own_depth() {
     let ys = |mesh: &solidcraft_doc::MeshData| -> Vec<f64> { mesh.positions.as_chunks::<3>().0.iter().map(|p| p[1]).collect() };
     assert!(ys(body("Copper B.Cu")).iter().all(|y| (*y + 5.0).abs() < 0.2), "B.Cu holds only its own track");
     assert!(ys(body("Copper In2.Cu")).iter().any(|y| *y < -8.0), "the In2 pour is on In2");
+}
+
+/// Each copper layer is as thick as the board's stackup says (KiCad 10's demo boards have 18 µm
+/// outer and 15.2 µm inner foils); a layer the stackup gives no usable thickness keeps 35 µm.
+#[test]
+fn modelled_copper_takes_each_layers_thickness_from_the_stackup() {
+    let stackup = r#"(setup (stackup
+      (layer "F.Cu" (type "copper") (thickness 0.018))
+      (layer "dielectric 1" (type "prepreg") (thickness 0.1))
+      (layer "In1.Cu" (type "copper") (thickness 0.0152))
+      (layer "dielectric 2" (type "core") (thickness 0.78))
+      (layer "In2.Cu" (type "copper") (thickness 0.0152))
+      (layer "dielectric 3" (type "prepreg") (thickness 0.1))
+      (layer "B.Cu" (type "copper") (thickness 0.07))))"#;
+    let source = FOUR_LAYERS.replacen("(gr_rect", &format!("{stackup}\n  (gr_rect"), 1);
+    let (meshes, warnings) = modelled_copper(&source);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let range = |name: &str| z_range(meshes.iter().find(|mesh| mesh.name == name).unwrap_or_else(|| panic!("no {name}")));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-4;
+    let front = range("Copper F.Cu");
+    assert!(near(front.0, 1.6) && near(front.1, 1.618), "{front:?}");
+    let back = range("Copper B.Cu");
+    assert!(near(back.0, -0.07) && near(back.1, 0.0), "{back:?}");
+    for name in ["Copper In1.Cu", "Copper In2.Cu"] {
+        let inner = range(name);
+        assert!(near(inner.1 - inner.0, 0.0152), "{name}: {inner:?}");
+    }
+
+    // A thickness that is missing, unreadable or past any real foil is not read.
+    let odd =
+        stackup.replace("(thickness 0.018)", "(thickness 5)").replace("(thickness 0.07)", "").replacen("(thickness 0.0152)", "(thickness nan)", 1);
+    let board = parse_kicad_board(FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1).as_bytes(), "b.kicad_pcb").unwrap();
+    assert_eq!(board.copper_thicknesses, [("In2.Cu".to_string(), 0.0152)]);
+    // The layers whose thickness is given but cannot be used are named in a warning; B.Cu, which
+    // gives none, is not.
+    assert_eq!(board.unread_copper_thicknesses, ["F.Cu", "In1.Cu"]);
+    let (meshes, warnings) = modelled_copper(&FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1));
+    let front = z_range(meshes.iter().find(|mesh| mesh.name == "Copper F.Cu").unwrap());
+    assert!(near(front.1 - front.0, COPPER_THICKNESS), "{front:?}");
+    assert!(
+        warnings.contains(&"the stackup gives F.Cu, In1.Cu a copper thickness that cannot be used, so it is 0.035 mm".to_string()),
+        "{warnings:?}"
+    );
+    // Two 15.2 µm inner foils do not fit in a 0.02 mm board: they are left out, as on a board
+    // thinner than one foil, rather than drawn inside each other.
+    let options = KicadOptions { copper: KicadCopper::Mesh, components: false, silkscreen: false, thickness: Some(0.02), ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "thin.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
+    assert!(imported.feature.warnings.iter().any(|w| w.contains("do not fit")), "{:?}", imported.feature.warnings);
+
+    // Foils that fit together but would sit in each other where they are placed are left out too:
+    // with no dielectric thicknesses the layers are spaced evenly, and in a 0.12 mm board a 0.09 mm
+    // In1 reaches down into a 0.01 mm In2.
+    let uneven = r#"(setup (stackup
+      (layer "In1.Cu" (type "copper") (thickness 0.09))
+      (layer "dielectric 1" (type "core"))
+      (layer "In2.Cu" (type "copper") (thickness 0.01))))"#;
+    let source = FOUR_LAYERS.replacen("(gr_rect", &format!("{uneven}\n  (gr_rect"), 1);
+    let options = KicadOptions { thickness: Some(0.12), ..options };
+    let imported = read_kicad(source.as_bytes(), "uneven.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
+
+    // One layer written two ways (`In01.Cu`, `In1.Cu`) is one layer: its first usable row counts.
+    let twice = stackup.replacen(
+        r#"(layer "In1.Cu" (type "copper") (thickness 0.0152))"#,
+        r#"(layer "In01.Cu" (type "copper") (thickness 0.02)) (layer "In1.Cu" (type "copper") (thickness 0.0152))"#,
+        1,
+    );
+    let board = parse_kicad_board(FOUR_LAYERS.replacen("(gr_rect", &format!("{twice}\n  (gr_rect"), 1).as_bytes(), "b.kicad_pcb").unwrap();
+    assert_eq!(
+        board.copper_thicknesses.iter().filter(|(name, _)| name.contains("In0") || name == "In1.Cu").count(),
+        1,
+        "{:?}",
+        board.copper_thicknesses
+    );
+    assert!(board.copper_thicknesses.contains(&("In01.Cu".to_string(), 0.02)), "{:?}", board.copper_thicknesses);
+}
+
+/// A pad in a mask opening shows the board's surface finish (`copper_finish`): gold for the gold
+/// finishes, a silver grey for solder levelling, tin, silver and nickel, bare copper under OSP.
+/// KiCad's default `None`, no finish at all and a finish it does not know keep gold.
+#[test]
+fn bare_pads_take_the_colour_of_the_board_finish() {
+    let pads = |finish: &str| {
+        let source = format!(
+            r#"(kicad_pcb (general (thickness 1.6))
+      (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035)) {finish}))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "test:SMD" (layer "F.Cu") (at 15 5)
+        (property "Reference" "R1")
+        (pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu" "F.Paste" "F.Mask"))))"#
+        );
+        let (meshes, _) = modelled_copper(&source);
+        meshes.iter().find(|m| m.name == "Copper F.Cu pads").and_then(|m| m.color)
+    };
+    for finish in ["ENIG", "ENEPIG", "Hard gold", "Immersion gold", "None", "Some new finish"] {
+        assert_eq!(pads(&format!(r#"(copper_finish "{finish}")"#)), Some(PAD_COLOR), "{finish}");
+    }
+    assert_eq!(pads(""), Some(PAD_COLOR), "no finish");
+    for finish in ["HAL SnPb", "HAL lead-free", "Immersion tin", "Immersion silver", "Immersion nickel"] {
+        assert_eq!(pads(&format!(r#"(copper_finish "{finish}")"#)), Some(TIN_COLOR), "{finish}");
+    }
+    for finish in ["OSP", "HT_OSP"] {
+        assert_eq!(pads(&format!(r#"(copper_finish "{finish}")"#)), Some(COPPER_COLOR), "{finish}");
+    }
 }
 
 #[test]
@@ -2116,7 +3445,7 @@ fn footprint_copper_graphics_and_wildcard_pads_reach_the_inner_layers_or_are_rep
     let imported = read_kicad(thin.as_bytes(), "board.kicad_pcb", &modelled, &mut load).unwrap();
     let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
     assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1")), "no inner copper in a board thinner than the foil");
-    assert!(imported.feature.warnings.iter().any(|w| w.contains("thinner")), "{:?}", imported.feature.warnings);
+    assert!(imported.feature.warnings.iter().any(|w| w.contains("do not fit")), "{:?}", imported.feature.warnings);
 }
 
 /// One hole of each kind: a via, a plated pin, a peg's unplated hole, a mounting hole's plated
@@ -2270,7 +3599,7 @@ fn a_plated_half_hole_paints_its_wall_and_a_hole_near_the_edge_only_its_own() {
     // In the board's frame Y is KiCad's turned over: the half-hole is about (5, 0), the near hole
     // about (10, -8.999), and the board's side the near hole almost touches is y = -10.
     let (half, near) = (Vec2::new(5.0, 0.0), Vec2::new(10.0, -8.999));
-    let dist = |p: Vec2, q: Vec2| (p.x - q.x).hypot(p.y - q.y);
+    let dist = |p: Vec2, q: Vec2| (p.x - q.x).det_hypot(p.y - q.y);
     let (mut half_walls, mut near_walls) = (0, 0);
     for (face, source) in body.face_sources().expect("an extrusion knows its faces").iter().enumerate() {
         let Some(solidcraft_kernel::FaceSource::ExtrudeSide { segment, .. }) = source else { continue };
@@ -2334,4 +3663,828 @@ fn an_untented_via_is_bare_metal_on_that_side() {
         let area = layer_area(&imported, layer, thickness);
         assert!((area - rings * ring).abs() < 0.02, "{layer}: {area} vs {} rings", rings);
     }
+}
+
+#[test]
+fn degenerate_edge_cuts_are_warned_and_do_not_become_holes() {
+    for debris in [
+        r#"(gr_line (start 5 5) (end 5 5) (layer "Edge.Cuts"))"#,
+        r#"(gr_rect (start 5 5) (end 5 5) (layer "Edge.Cuts"))"#,
+        r#"(gr_arc (start 5 5) (mid 5.000001 5.000001) (end 5.000002 5) (layer "Edge.Cuts"))"#,
+    ] {
+        let source = format!(r#"(kicad_pcb (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts")) {debris})"#);
+        let board = parse_kicad_board(source.as_bytes(), "debris.kicad_pcb").unwrap();
+        assert_eq!(board.outline_profiles.len(), 1);
+        assert!(board.warnings.iter().any(|w| w.contains("contour")));
+        let (bodies, holes_lost, _) = board_bodies(&board, 1.6, false).unwrap();
+        assert!(!bodies.is_empty() && !holes_lost);
+    }
+}
+
+#[test]
+fn three_arc_outline_bridges_every_small_gap() {
+    // Three 120-degree arcs on radius 10, each translated 0.005 mm
+    // from its predecessor. The final gap is also 0.005 mm.
+    let mut curves = Vec::new();
+    for (i, offset) in [Vec2::ZERO, Vec2::new(0.005, 0.0), Vec2::new(0.0025, 0.004330127018922)].into_iter().enumerate() {
+        curves.push(Seg2::Arc { center: offset, radius: 10.0, start: i as f64 * std::f64::consts::TAU / 3.0, sweep: std::f64::consts::TAU / 3.0 });
+    }
+    let mut warnings = Vec::new();
+    let profiles = join_outline_segments(curves, &mut warnings);
+    assert_eq!(profiles.len(), 1, "{warnings:?}");
+    assert!(profiles[0].joints().all(|(a, b)| a.end() == b.start()));
+    let mut board = parse_kicad_board(b"(kicad_pcb)", "gaps.kicad_pcb").unwrap();
+    board.outline_profiles = profiles;
+    let (bodies, holes_lost, _) = board_bodies(&board, 1.6, false).unwrap();
+    assert!(!bodies.is_empty() && !holes_lost);
+}
+
+#[test]
+fn an_outline_sliver_shorter_than_the_kernel_extrudes_is_welded_shut() {
+    // A tab of two tangent arcs (radii 1 and 3, touching at the origin) with a sliver line a
+    // nanometre long between them, as KiCad's drawing tools leave in a real board. The kernel
+    // refuses a profile with an edge that short ("SMLib extrude: SMLib's result is not a closed
+    // solid"), so the sliver is welded away and the arcs meet where their circles touch.
+    let curves = vec![
+        Seg2::Arc { center: Vec2::new(-10.0, 0.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, -0.000009) },
+        Seg2::Arc { center: Vec2::new(30.0, 0.0), radius: 30.0, start: std::f64::consts::PI + 3.0e-7, sweep: -std::f64::consts::FRAC_PI_2 - 3.0e-7 },
+        Seg2::Line { a: Vec2::new(30.0, 30.0), b: Vec2::new(-10.0, -10.0) },
+    ];
+    let mut warnings = Vec::new();
+    let profiles = join_outline_segments(curves, &mut warnings);
+    assert_eq!(profiles.len(), 1, "{warnings:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let [arc, other, line] = profiles[0].segs.as_slice() else { panic!("the sliver is gone: {:?}", profiles[0].segs) };
+    assert!(matches!((arc, other, line), (Seg2::Arc { .. }, Seg2::Arc { .. }, Seg2::Line { .. })), "{profiles:?}");
+    // The arcs meet exactly where their circles touch: neither keeps an end a nanometre out.
+    assert!(arc.end().dist(Vec2::ZERO) < 1e-9 && other.start().dist(Vec2::ZERO) < 1e-9, "{profiles:?}");
+    assert!(profiles[0].segs.iter().all(|s| s.length() > OUTLINE_MIN_EDGE), "{profiles:?}");
+    let mut board = parse_kicad_board(b"(kicad_pcb)", "sliver.kicad_pcb").unwrap();
+    board.outline_profiles = profiles;
+    let (bodies, holes_lost, _) = board_bodies(&board, 1.6, false).unwrap();
+    assert!(!bodies.is_empty() && !holes_lost);
+}
+
+#[test]
+fn a_nanometre_gap_between_arcs_is_welded_where_their_circles_meet() {
+    // The same tab without the sliver: the two arcs end a nanometre apart, a gap the joining
+    // walks over and the bridge closes with a line as short as the gap — too short for the
+    // kernel. The weld takes the bridge out and the arcs meet at the circles' touch point.
+    let curves = vec![
+        Seg2::Arc { center: Vec2::new(-10.0, 0.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Arc { center: Vec2::new(30.0, 0.0), radius: 30.0, start: std::f64::consts::PI + 3.0e-7, sweep: -std::f64::consts::FRAC_PI_2 - 3.0e-7 },
+        Seg2::Line { a: Vec2::new(30.0, 30.0), b: Vec2::new(-10.0, -10.0) },
+    ];
+    let mut warnings = Vec::new();
+    let profiles = join_outline_segments(curves, &mut warnings);
+    assert_eq!(profiles.len(), 1, "{warnings:?}");
+    assert!(profiles[0].segs.len() == 3, "the bridge is gone: {:?}", profiles[0].segs);
+    assert!(profiles[0].segs.iter().all(|s| s.length() > OUTLINE_MIN_EDGE), "{profiles:?}");
+    let mut board = parse_kicad_board(b"(kicad_pcb)", "gap.kicad_pcb").unwrap();
+    board.outline_profiles = profiles;
+    let (bodies, holes_lost, _) = board_bodies(&board, 1.6, false).unwrap();
+    assert!(!bodies.is_empty() && !holes_lost);
+}
+
+#[test]
+fn arcs_whose_circles_cross_only_far_away_keep_their_short_piece() {
+    // Two arcs on nearly the same circle (centres a nanometre* apart) end a millionth of a
+    // millimetre apart at x = 10, but their circles cross only near (0, ±10): no meeting point
+    // is local to the gap, so the short bridge stays, the kernel refuses the profile, and the
+    // board arrives as the mesh it used to.
+    let curves = vec![
+        Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Arc { center: Vec2::new(0.000001, 0.0), radius: 10.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 },
+        Seg2::Line { a: Vec2::new(0.000001, 10.0), b: Vec2::new(0.0, -10.0) },
+    ];
+    let mut warnings = Vec::new();
+    let profiles = join_outline_segments(curves, &mut warnings);
+    assert_eq!(profiles.len(), 1, "{warnings:?}");
+    // The bridge over the gap is still there, and nothing was welded to a far crossing.
+    assert!(profiles[0].segs.iter().any(|s| s.length() <= OUTLINE_MIN_EDGE), "{profiles:?}");
+    let mut board = parse_kicad_board(b"(kicad_pcb)", "remote.kicad_pcb").unwrap();
+    board.outline_profiles = profiles;
+    assert!(board_bodies(&board, 1.6, false).is_err(), "the kernel refuses the profile, as before");
+}
+
+#[test]
+fn a_board_file_with_a_nanometre_sliver_in_its_outline_opens_as_a_solid() {
+    // The same tab as KiCad writes it. The board's substrate is one solid, not the mesh the
+    // kernel's refusal used to leave.
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_arc (start -10 10) (mid -2.928932 7.071068) (end 0 0) (layer "Edge.Cuts"))
+      (gr_line (start 0 0) (end 0 0.000009) (layer "Edge.Cuts"))
+      (gr_arc (start 0 0.000009) (mid 8.786797 -21.213203) (end 30 -30) (layer "Edge.Cuts"))
+      (gr_line (start 30 -30) (end -10 10) (layer "Edge.Cuts")))"#;
+    let board = parse_kicad_board(source.as_bytes(), "tab.kicad_pcb").unwrap();
+    assert!(board.warnings.is_empty(), "{:?}", board.warnings);
+    assert_eq!(board.outline_profiles.len(), 1);
+    let (bodies, holes_lost, _) = board_bodies(&board, board.thickness, false).unwrap();
+    assert!(!bodies.is_empty() && !holes_lost);
+    let measured = bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).sum::<f64>();
+    // The tab's area is 228.318530 mm² (two tangent-arc flanks and a closing line), so 1.6 mm thick.
+    assert!((measured - 365.309648).abs() < 1e-2, "{measured}");
+}
+
+#[test]
+fn many_edge_circles_exceed_the_polyline_budget() {
+    let mut source = String::from("(kicad_pcb");
+    // A radius-100 circle needs over 700 chords at 0.001 mm tolerance:
+    // 1,000 circles exceed the 500,000 point budget with a small input.
+    for i in 0..1000 {
+        source.push_str(&format!(r#"(gr_circle (center {} 0) (end {} 0) (layer "Edge.Cuts"))"#, i * 300, i * 300 + 100));
+    }
+    source.push(')');
+    let error = parse_kicad_board(source.as_bytes(), "many.kicad_pcb").unwrap_err();
+    assert!(error.to_string().contains("Edge.Cuts polyline points"), "{error}");
+}
+
+#[test]
+fn outline_strokes_charge_the_segment_limit_before_appending() {
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(1.0, 0.0) };
+    let mut out = vec![line; MAX_OUTLINE_SEGMENTS - 2];
+    let stroke = KicadStroke {
+        circular: None,
+        layer: "Edge.Cuts".into(),
+        points: vec![[0.0, 0.0], [2.0, 1.0], [3.0, 4.0]],
+        closed: true,
+        filled: false,
+        width: 0.1,
+    };
+    let m = board_to_world();
+    let error = push_stroke_segments(&stroke, &m, &mut out).unwrap_err();
+    assert!(error.to_string().contains("Edge.Cuts segments"));
+    assert_eq!(out.len(), MAX_OUTLINE_SEGMENTS - 2);
+    let open = KicadStroke { closed: false, ..stroke };
+    push_stroke_segments(&open, &m, &mut out).unwrap();
+    assert_eq!(out.len(), MAX_OUTLINE_SEGMENTS);
+    assert_eq!(
+        &out[MAX_OUTLINE_SEGMENTS - 2..],
+        &[Seg2::Line { a: Vec2::ZERO, b: Vec2::new(2.0, -1.0) }, Seg2::Line { a: Vec2::new(2.0, -1.0), b: Vec2::new(3.0, -4.0) },]
+    );
+    assert!(push_stroke_segments(&open, &m, &mut out).is_err());
+    assert_eq!(out.len(), MAX_OUTLINE_SEGMENTS);
+    for circular in [vec![[0.0, 0.0], [1.0, 0.0]], vec![[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]]] {
+        let curved = KicadStroke { circular: Some(circular), ..open.clone() };
+        let mut expected = Vec::new();
+        push_stroke_segments(&curved, &m, &mut expected).unwrap();
+        assert!(!expected.is_empty());
+        let mut limited = vec![line; MAX_OUTLINE_SEGMENTS - expected.len() + 1];
+        let before = limited.len();
+        assert!(push_stroke_segments(&curved, &m, &mut limited).is_err());
+        assert_eq!(limited.len(), before);
+        limited.pop();
+        push_stroke_segments(&curved, &m, &mut limited).unwrap();
+        assert_eq!(limited.len(), MAX_OUTLINE_SEGMENTS);
+        assert_eq!(&limited[MAX_OUTLINE_SEGMENTS - expected.len()..], expected.as_slice());
+    }
+}
+
+/// A board that is a link beside its project, in the other case: the folder's listing holds
+/// regular files only, so the board is found by opening each name, as before the listing.
+#[cfg(unix)]
+#[test]
+fn a_project_finds_its_board_through_a_link() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-kicad-project-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("real.kicad_pcb"), "(kicad_pcb)").unwrap();
+    std::fs::write(dir.join("demo.kicad_pro"), "{}").unwrap();
+    std::os::unix::fs::symlink(dir.join("real.kicad_pcb"), dir.join("demo.KICAD_PCB")).unwrap();
+    let found = kicad_board_path(&dir.join("demo.kicad_pro")).unwrap();
+    if dir.join("DEMO.KICAD_PRO").exists() {
+        // A disk that ignores case (macOS) opens the link under either name, so the name in the
+        // project's own case, tried first, finds it: the same board.
+        assert_eq!(found, dir.join("demo.kicad_pcb"));
+        assert_eq!(std::fs::read_to_string(&found).unwrap(), "(kicad_pcb)");
+    } else {
+        assert_eq!(found, dir.join("demo.KICAD_PCB"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Inline stackups reproduce the CC0 export measurements, in mm, without board files.
+fn exact_stack_board(rows: &[(&str, f64)], general: f64) -> String {
+    let layers = rows.iter().map(|(name, t)| format!("(layer \"{name}\" (thickness {t}))")).collect::<String>();
+    let tracks = rows
+        .iter()
+        .filter(|(name, _)| name.ends_with(".Cu"))
+        .map(|(name, _)| format!("(segment (start 2 2) (end 8 2) (width 0.3) (layer \"{name}\"))"))
+        .collect::<String>();
+    format!(
+        "(kicad_pcb (version 20240108) (general (thickness {general})) (setup (stackup {layers}))
+        (gr_rect (start 0 0) (end 10 10) (layer \"Edge.Cuts\") (width 0.05)) {tracks})"
+    )
+}
+
+fn exact_stack_meshes(source: &str, exact: bool, thickness: Option<f64>) -> (Vec<solidcraft_doc::MeshData>, Vec<String>) {
+    let options = KicadOptions {
+        stackup_exact: exact,
+        thickness,
+        copper: KicadCopper::Mesh,
+        representation: KicadRepresentation::Mesh,
+        components: false,
+        silkscreen: false,
+        ..Default::default()
+    };
+    let imported = read_kicad(source.as_bytes(), "stack.kicad_pcb", &options, &mut |_| Err("unused".into())).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("mesh import") };
+    (meshes, imported.feature.warnings)
+}
+
+fn assert_stack_band(meshes: &[solidcraft_doc::MeshData], name: &str, expected: (f64, f64)) {
+    let got = z_range(meshes.iter().find(|m| m.name == name).unwrap());
+    assert!((got.0 - expected.0).abs() <= 0.001 && (got.1 - expected.1).abs() <= 0.001, "{name}: {got:?}, expected {expected:?}");
+}
+
+const EXACT_FOUR: &[(&str, f64)] =
+    &[("F.Cu", 0.035), ("dielectric 1", 0.15), ("In1.Cu", 0.035), ("dielectric 2", 1.0), ("In2.Cu", 0.0175), ("dielectric 3", 0.25), ("B.Cu", 0.035)];
+
+#[test]
+fn exact_stackup_substrate_and_outer_foil_follow_measured_dimensions() {
+    // D excludes outer foils and masks; a general 1.6 with a total 1.2 gives D=1.11.
+    for (rows, general, d, front) in [
+        (EXACT_FOUR, 1.5425, 1.4525, 0.035),
+        (&[("F.Cu", 0.07), ("dielectric 1", 1.5), ("B.Cu", 0.035)][..], 1.625, 1.5, 0.07),
+        (&[("F.Cu", 0.035), ("dielectric 1", 1.11), ("B.Cu", 0.035)][..], 1.6, 1.11, 0.035),
+    ] {
+        let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(rows, general), true, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_stack_band(&meshes, "Copper F.Cu", (d, d + front));
+        assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
+        assert!((z_range(&meshes[0]).1 - d).abs() < 0.001);
+    }
+    let (meshes, _) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(2.0));
+    assert!((z_range(&meshes[0]).1 - 2.0).abs() < 0.001);
+    assert_stack_band(&meshes, "Copper In2.Cu", (0.25, 0.2675));
+}
+
+#[test]
+fn exact_stackup_inner_bottoms_are_absolute_measured_bands() {
+    let six = &[
+        ("F.Cu", 0.035),
+        ("dielectric 1", 0.1),
+        ("In1.Cu", 0.0175),
+        ("dielectric 2", 0.3),
+        ("In2.Cu", 0.035),
+        ("dielectric 3", 0.15),
+        ("In3.Cu", 0.035),
+        ("dielectric 4", 0.5),
+        ("In4.Cu", 0.0175),
+        ("dielectric 5", 0.12),
+        ("B.Cu", 0.035),
+    ];
+    for (rows, general, d, bands) in [
+        (EXACT_FOUR, 1.5425, 1.4525, vec![(1, 1.2675, 1.3025), (2, 0.25, 0.2675)]),
+        (&six[..], 1.365, 1.275, vec![(1, 1.1575, 1.175), (2, 0.8225, 0.8575), (3, 0.6375, 0.6725), (4, 0.12, 0.1375)]),
+    ] {
+        // Sum bottom-up: each dielectric plus each inner foil below the chosen foil.
+        let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(rows, general), true, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!((z_range(&meshes[0]).1 - d).abs() < 0.001);
+        assert_stack_band(&meshes, "Copper F.Cu", (d, d + 0.035));
+        assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
+        for (n, lo, hi) in bands {
+            assert_stack_band(&meshes, &format!("Copper In{n}.Cu"), (lo, hi));
+        }
+    }
+}
+
+#[test]
+fn exact_stackup_keeps_inner_foils_inside_a_thinner_typed_board() {
+    // In1 lies at 1.2675 to 1.3025 in the 1.4525 stackup; In2 has room in all but the last.
+    for (typed, in1) in [(1.3, (1.265, 1.3)), (1.0, (0.965, 1.0))] {
+        let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(typed));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!((z_range(&meshes[0]).1 - typed).abs() < 0.001);
+        assert_stack_band(&meshes, "Copper In1.Cu", in1);
+        assert_stack_band(&meshes, "Copper In2.Cu", (0.25, 0.2675));
+    }
+    // With no room for both foils, one beside the other, they are left out with a warning.
+    let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(0.05));
+    assert!(!meshes.iter().any(|m| m.name.starts_with("Copper In")));
+    assert!(warnings.iter().any(|w| w.contains("do not fit")), "{warnings:?}");
+}
+
+#[test]
+fn exact_stackup_says_nothing_of_a_fallback_thickness_it_does_not_use() {
+    let source = exact_stack_board(EXACT_FOUR, 5000.0);
+    let (meshes, warnings) = exact_stack_meshes(&source, true, None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.4525).abs() < 0.001);
+    let (meshes, warnings) = exact_stack_meshes(&source, false, None);
+    assert!(warnings.iter().any(|w| w.contains("so 1.6 mm is used")), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.6).abs() < 0.001);
+}
+
+#[test]
+fn exact_stackup_invalid_input_falls_back_once_with_a_reason() {
+    for (stack, reason) in [
+        ("", "no setup stackup"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric) (layer B.Cu)))", "missing thickness"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness 1) addsublayer) (layer B.Cu)))", "sublayers"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness bad)) (layer B.Cu)))", "unreadable"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness -1)) (layer B.Cu)))", "out of range"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness 0)) (layer B.Cu)))", "zero"),
+    ] {
+        let source = format!("(kicad_pcb (general (thickness 1.6)) {stack})");
+        let off = parse_kicad_board(source.as_bytes(), "b.kicad_pcb").unwrap();
+        let on = parse_kicad_board_with(source.as_bytes(), "b.kicad_pcb", KicadOptions { stackup_exact: true, ..Default::default() }).unwrap();
+        assert_eq!(on.thickness, off.thickness);
+        assert_eq!(on.inner_layers, off.inner_layers);
+        assert_eq!(on.warnings.len(), off.warnings.len() + 1);
+        assert!(on.warnings.last().unwrap().contains(reason), "{:?}", on.warnings);
+    }
+}
+
+#[test]
+fn exact_stackup_caps_individual_values_and_the_total() {
+    for rows in [
+        vec![("F.Cu", 0.035), ("dielectric 1", 2000.0), ("B.Cu", 0.035)],
+        vec![("F.Cu", 0.035), ("dielectric 1", 600.0), ("dielectric 2", 600.0), ("B.Cu", 0.035)],
+        vec![("F.Cu", 0.035), ("dielectric 1", f64::INFINITY), ("B.Cu", 0.035)],
+    ] {
+        let source = exact_stack_board(&rows, 1.6);
+        let board = parse_kicad_board_with(source.as_bytes(), "b.kicad_pcb", KicadOptions { stackup_exact: true, ..Default::default() }).unwrap();
+        assert_eq!(board.thickness, 1.6);
+        assert!(board.warnings.iter().any(|w| w.contains("exact stackup ignored")));
+    }
+}
+
+#[test]
+fn exact_stackup_off_preserves_general_thickness_and_scaled_centres() {
+    let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), false, None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.5425).abs() < 0.001);
+    assert_stack_band(&meshes, "Copper F.Cu", (1.5425, 1.5775));
+    assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
+    // Legacy centres use distance from the front divided by D, scaled by general T.
+    let centre = 1.5425 * (1.0 - (0.15 + 0.035 / 2.0) / 1.4525);
+    assert_stack_band(&meshes, "Copper In1.Cu", (centre - 0.0175, centre + 0.0175));
+}
+
+fn solder_mask_source(items: &str) -> String {
+    format!(
+        r#"(kicad_pcb (general (thickness 1.6))
+        (gr_rect (start 0 0) (end 50 30) (layer "Edge.Cuts")) {items})"#
+    )
+}
+
+fn solder_mask_import(items: &str, holes: KicadHoles) -> KicadImport {
+    let source = solder_mask_source(items);
+    let options = KicadOptions {
+        solder_mask: KicadSolderMask::Mesh,
+        copper: KicadCopper::None,
+        components: false,
+        silkscreen: false,
+        holes,
+        ..Default::default()
+    };
+    let mut load = |_: &str| Err("not used".to_string());
+    read_kicad(source.as_bytes(), "mask.kicad_pcb", &options, &mut load).unwrap()
+}
+
+// Preserve the strict geometric checks on analytic regions. Verify the displayed mesh
+// separately: each circular chord's lost area is bounded by arc length * chord tolerance.
+fn solder_mask_analytic_opening(items: &str, holes: KicadHoles, layer: &str, imported: &KicadImport) -> f64 {
+    let options = KicadOptions { solder_mask: KicadSolderMask::Mesh, holes, ..Default::default() };
+    let mut board = parse_kicad_board_with(solder_mask_source(items).as_bytes(), "mask.kicad_pcb", options).unwrap();
+    keep_holes(&mut board, holes);
+    let base = regions_from_loops_noted(outline_loops(&board).unwrap(), Some(&board.drills), &mut Vec::new());
+    let side = usize::from(layer == "B.Mask");
+    let (regions, skipped) = solder_mask_regions(&board, &base, side, layer).unwrap();
+    assert_eq!(skipped, 0);
+    let analytic = 1500.0 - regions.iter().map(|r| r.area()).sum::<f64>();
+    let sampling_bound: f64 = regions
+        .iter()
+        .flat_map(|r| std::iter::once(&r.outer).chain(r.holes.iter()))
+        .flat_map(|l| &l.segs)
+        .map(|segment| match segment {
+            Seg2::Arc { radius, sweep, .. } => radius.abs() * sweep.abs() * CURVE_TOLERANCE,
+            _ => 0.0,
+        })
+        .sum();
+    let mesh = 1500.0 - layer_area(imported, &format!("Solder mask {layer}"), 0.01);
+    assert!((mesh - analytic).abs() <= sampling_bound + 1e-6, "{layer}: mesh {mesh}, analytic {analytic}, sampling bound {sampling_bound}");
+    println!("{layer}: analytic opening {analytic:.12} mm², mesh {mesh:.12} mm², sampling bound {sampling_bound:.12} mm²");
+    analytic
+}
+
+#[test]
+fn solder_mask_shapes_match_the_cc0_k10_opening_measurements() {
+    // Our CC0 k10-mask-shapes README records KiCad 10.0.8 polygon areas in mm².
+    // Curves are faceted inside their analytic boundary. Straight fills also have exact
+    // hand-derived areas: L = 10*3 + 3*4 = 42; triangle = 5*6/2 = 15; rectangle = 4*3 = 12.
+    let cases = [
+        (
+            "L",
+            r#"(gr_poly (pts (xy 5 5) (xy 15 5) (xy 15 8) (xy 8 8) (xy 8 12) (xy 5 12)) (stroke (width 0)) (fill yes) (layer "F.Mask"))"#,
+            "F.Mask",
+            42.0,
+            Some(42.0),
+        ),
+        (
+            "rectangle",
+            r#"(gr_rect (start 20 5) (end 28 12) (stroke (width 0.2)) (fill yes) (layer "F.Mask"))"#,
+            "F.Mask",
+            59.0312,
+            Some(56.0 + 30.0 * 0.1 + std::f64::consts::PI * 0.01),
+        ),
+        ("disc", r#"(gr_circle (center 36 8.5) (end 39 8.5) (stroke (width 0.2)) (fill yes) (layer "F.Mask"))"#, "F.Mask", 30.1843, None),
+        (
+            "triangle",
+            r#"(gr_poly (pts (xy 42 4) (xy 47 4) (xy 44.5 10)) (stroke (width 0)) (fill yes) (layer "B.Mask"))"#,
+            "B.Mask",
+            15.0,
+            Some(15.0),
+        ),
+        ("line", r#"(gr_line (start 5 16) (end 15 16) (stroke (width 0.5)) (layer "F.Mask"))"#, "F.Mask", 5.1959, None),
+        ("arc", r#"(gr_arc (start 20 20) (mid 22 18) (end 24 20) (stroke (width 0.4)) (layer "F.Mask"))"#, "F.Mask", 2.6354, None),
+        ("ring", r#"(gr_circle (center 30 20) (end 32 20) (stroke (width 0.3)) (fill no) (layer "F.Mask"))"#, "F.Mask", 3.7639, None),
+        (
+            "flipped footprint",
+            r#"(footprint "test:Shapes" (layer "B.Cu") (at 40 22 150)
+          (fp_poly (pts (xy -2 1.5) (xy 2 1.5) (xy 2 -1.5) (xy -2 -1.5)) (stroke (width 0)) (fill yes) (layer "B.Mask")))"#,
+            "B.Mask",
+            12.0,
+            Some(12.0),
+        ),
+    ];
+    for (name, items, side, measured, exact) in cases {
+        let imported = solder_mask_import(items, KicadHoles::None);
+        let opening = solder_mask_analytic_opening(items, KicadHoles::None, side, &imported);
+        assert!((opening - measured).abs() <= measured * 0.001, "{name}: opening {opening}, measured {measured}");
+        if let Some(exact) = exact {
+            assert!((opening - exact).abs() < 0.001, "{name}: opening {opening}, exact {exact}");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_pad_margin_has_round_corners_and_preserves_precedence() {
+    // Expansion of a 1×2 rectangle by r: A = 2 + perimeter*r + pi*r².
+    // Erosion by 0.1 leaves a 0.8×1.8 rectangle. Explicit zero overrides inheritance.
+    for (footprint, pad, margin) in [
+        ("", "", 0.3),
+        ("(solder_mask_margin 0.2)", "", 0.2),
+        ("(solder_mask_margin 0.2)", "(solder_mask_margin 0.1)", 0.1),
+        ("(solder_mask_margin 0.2)", "(solder_mask_margin 0)", 0.0),
+        ("(solder_mask_margin 0.2)", "(solder_mask_margin -0.1)", -0.1),
+    ] {
+        let items = format!(
+            r#"(setup (pad_to_mask_clearance 0.3))
+          (footprint "test:Pad" (layer "F.Cu") (at 10 10) {footprint}
+            (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "*.Mask") {pad}))"#
+        );
+        let imported = solder_mask_import(&items, KicadHoles::None);
+        let exact = if margin < 0.0 { 0.8 * 1.8 } else { 2.0 + 6.0 * margin + std::f64::consts::PI * margin * margin };
+        for side in ["F.Mask", "B.Mask"] {
+            let opening = solder_mask_analytic_opening(&items, KicadHoles::None, side, &imported);
+            assert!((opening - exact).abs() < 0.001, "{side}, margin {margin}: {opening} vs {exact}");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_vias_use_the_setup_and_each_sides_override() {
+    // With holes off, front opens two discs and back one, all radius 0.6 mm.
+    // With holes on, tented vias additionally lose only their radius 0.3 mm drill.
+    let items = r#"(setup (tenting (front no) (back yes)))
+      (via (at 4 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu"))
+      (via (at 10 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu") (tenting (front yes) (back no)))
+      (via (at 16 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu"))"#;
+    for holes in [KicadHoles::None, KicadHoles::All] {
+        let imported = solder_mask_import(items, holes);
+        for (side, open, tented) in [("F.Mask", 2.0, 1.0), ("B.Mask", 1.0, 2.0)] {
+            let exact = std::f64::consts::PI * (open * 0.36 + if holes == KicadHoles::All { tented * 0.09 } else { 0.0 });
+            let opening = solder_mask_analytic_opening(items, holes, side, &imported);
+            assert!((opening - exact).abs() < 0.005, "{holes:?} {side}: {opening} vs {exact}");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_is_closed_on_both_sides_and_uses_the_board_colour() {
+    let imported = solder_mask_import(r#"(gr_rect (start 20 10) (end 25 15) (layer "Edge.Cuts"))"#, KicadHoles::None);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    for side in ["F.Mask", "B.Mask"] {
+        let mesh = meshes.iter().find(|mesh| mesh.name == format!("Solder mask {side}")).unwrap();
+        let positions: Vec<Vec3> = mesh.positions.as_chunks::<3>().0.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+        let triangles = mesh.triangles.as_chunks::<3>().0.to_vec();
+        let body = solidcraft_kernel::mesh_body(&positions, &triangles).unwrap();
+        assert_eq!(mesh.color, Some(DEFAULT_BOARD_COLOR));
+        assert!(body.is_closed_mesh(), "{side}");
+        // Both coats lose the 5×5 mm board cutout and are 0.01 mm thick.
+        assert!((solidcraft_kernel::measure(&body).unwrap().volume - 14.75).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn solder_mask_default_is_identical_to_explicit_none() {
+    assert_eq!(KicadOptions::default().solder_mask, KicadSolderMask::None);
+    let source = BOARD.replace(
+        "(general (thickness 1.6))",
+        r#"(general (thickness 1.6))
+      (gr_rect (start 2 2) (end 4 4) (layer "F.Mask") (fill yes) (stroke (width 0)))"#,
+    );
+    let mut load = |_: &str| Err("not used".to_string());
+    let default = read_kicad(source.as_bytes(), "default.kicad_pcb", &KicadOptions::default(), &mut load).unwrap();
+    let none = KicadOptions { solder_mask: KicadSolderMask::None, ..Default::default() };
+    let explicit = read_kicad(source.as_bytes(), "default.kicad_pcb", &none, &mut load).unwrap();
+    let baseline = read_kicad(BOARD.as_bytes(), "default.kicad_pcb", &KicadOptions::default(), &mut load).unwrap();
+    assert_eq!(default.feature.kind, baseline.feature.kind, "ignored mask graphics leave all existing bodies unchanged");
+    assert_eq!(default.feature.kind, explicit.feature.kind);
+    assert_eq!(default.feature.body_names, explicit.feature.body_names);
+    assert_eq!(default.feature.warnings, explicit.feature.warnings);
+    assert_eq!(default.board_step, explicit.board_step);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &default.feature.kind else { panic!("expected a mesh import") };
+    assert!(meshes.iter().all(|mesh| !mesh.name.starts_with("Solder mask")));
+}
+
+#[test]
+fn solder_mask_minimum_web_width_is_reported_once_without_changing_openings() {
+    // The two 1×2 mm openings stay separate. The setup's minimum web rule is unmeasured,
+    // so it must not fill their 0.1 mm gap or change their combined 4 mm² area.
+    let items = r#"(setup (solder_mask_min_width 0.5))
+      (footprint "test:Pads" (layer "F.Cu") (at 10 10)
+        (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "F.Mask"))
+        (pad "2" smd rect (at 1.1 0) (size 1 2) (layers "F.Cu" "F.Mask")))"#;
+    let imported = solder_mask_import(items, KicadHoles::None);
+    assert_eq!(imported.feature.warnings.iter().filter(|warning| warning.contains("solder_mask_min_width")).count(), 1);
+    assert!((solder_mask_analytic_opening(items, KicadHoles::None, "F.Mask", &imported) - 4.0).abs() < 0.001);
+}
+
+#[test]
+fn solder_mask_stackup_depth_and_measured_outer_faces_do_not_share_copper_planes() {
+    for depth in [0.01, 0.015, 0.02] {
+        let items = format!(
+            r#"(setup (stackup
+          (layer "F.Mask" (type "Top Solder Mask") (thickness {depth}))
+          (layer "B.Mask" (type "Bottom Solder Mask") (thickness {depth}))))"#
+        );
+        let imported = solder_mask_import(&items, KicadHoles::None);
+        let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+        for side in ["F.Mask", "B.Mask"] {
+            let mesh = meshes.iter().find(|mesh| mesh.name == format!("Solder mask {side}")).unwrap();
+            let (low, high) = z_range(mesh);
+            assert!((high - low - depth).abs() < 1e-12, "{side}: {low}..{high}, thickness {depth}");
+            // Our measured STEP face is 0.015 mm beyond the 0.035 mm foil.
+            // The importer keeps its existing 1.6 mm substrate; a one-nanometre separation avoids
+            // coplanar faces when the inward coat face reaches foil or proud pad height.
+            let outer = if side == "F.Mask" { high } else { low };
+            let measured = if side == "F.Mask" { 1.6 + 0.035 + 0.015 } else { -0.035 - 0.015 };
+            assert!((outer - measured).abs() < 2e-6, "{side}: outer {outer} vs measured {measured}");
+            for copper in if side == "F.Mask" { [1.6 + 0.035, 1.6 + 0.04] } else { [-0.035, -0.04] } {
+                assert!((low - copper).abs() > 1e-9 && (high - copper).abs() > 1e-9, "{side}: {low}..{high} shares copper plane {copper}");
+            }
+        }
+    }
+}
+
+#[test]
+fn solder_mask_keeps_three_thousand_round_pad_openings_on_both_faces() {
+    let mut source = String::from(
+        r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 61 51) (layer "Edge.Cuts"))
+      (footprint "test:Grid" (layer "F.Cu") (at 0 0)"#,
+    );
+    for row in 0..50 {
+        for column in 0..60 {
+            source.push_str(&format!(
+                r#"(pad "{}" smd circle (at {} {}) (size 0.5 0.5) (layers "F.Cu" "*.Mask"))"#,
+                row * 60 + column,
+                column + 1,
+                row + 1
+            ));
+        }
+    }
+    source.push_str("))");
+    let options = KicadOptions {
+        solder_mask: KicadSolderMask::Mesh,
+        copper: KicadCopper::None,
+        components: false,
+        silkscreen: false,
+        holes: KicadHoles::None,
+        ..Default::default()
+    };
+    // Check the analytic arrangement too: every isolated pad remains a distinct hole.
+    let board = parse_kicad_board_with(source.as_bytes(), "grid.kicad_pcb", options.clone()).unwrap();
+    let base = regions_from_loops_noted(outline_loops(&board).unwrap(), None, &mut Vec::new());
+    for (side, layer) in ["F.Mask", "B.Mask"].into_iter().enumerate() {
+        let (regions, skipped) = solder_mask_regions(&board, &base, side, layer).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(regions.iter().map(|r| r.holes.len()).sum::<usize>(), 3000);
+        let opening = 61.0 * 51.0 - regions.iter().map(|r| r.area()).sum::<f64>();
+        assert!((opening - 3000.0 * std::f64::consts::PI / 16.0).abs() < 1e-7, "{layer}: {opening}");
+        println!("3000 pads {layer}: analytic opening {opening:.12} mm², expected {:.12} mm², holes 3000", 3000.0 * std::f64::consts::PI / 16.0);
+    }
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "grid.kicad_pcb", &options, &mut load).unwrap();
+    assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+    // 60*50 disjoint discs, radius 0.25: exact opening = 3000*pi/16 mm².
+    // Inscribed chords within tolerance t can lose at most the radial band's area:
+    // 3000*pi*(r²-(r-t)²). This bound comes from geometry, not the measured mesh.
+    let exact = 3000.0 * std::f64::consts::PI * 0.25_f64.det_powi(2);
+    let sampling_bound = 3000.0 * std::f64::consts::PI * (0.25_f64.det_powi(2) - (0.25 - CURVE_TOLERANCE).det_powi(2));
+    for side in ["F.Mask", "B.Mask"] {
+        let opening = 61.0 * 51.0 - layer_area(&imported, &format!("Solder mask {side}"), 0.01);
+        assert!(opening <= exact + 1e-6 && exact - opening <= sampling_bound, "{side}: opening {opening}, exact {exact}, bound {sampling_bound}");
+        println!("3000 pads {side}: mesh opening {opening:.12} mm², exact {exact:.12} mm², sampling bound {sampling_bound:.12} mm²");
+    }
+}
+
+#[test]
+fn solder_mask_unions_a_row_of_touching_openings_and_clips_an_edge_opening() {
+    // Three 2*2 squares at x=10,11,12 unite to a 4*2 rectangle (8 mm²).
+    // The 2*2 square centred on x=0 loses its outside half, opening another 2 mm².
+    let items = r#"(footprint "test:Row" (layer "F.Cu") (at 0 10)
+      (pad "1" smd rect (at 10 0) (size 2 2) (layers "F.Cu" "*.Mask"))
+      (pad "2" smd rect (at 11 0) (size 2 2) (layers "F.Cu" "*.Mask"))
+      (pad "3" smd rect (at 12 0) (size 2 2) (layers "F.Cu" "*.Mask"))
+      (pad "4" smd rect (at 0 0) (size 2 2) (layers "F.Cu" "*.Mask")))"#;
+    let imported = solder_mask_import(items, KicadHoles::None);
+    assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+    for side in ["F.Mask", "B.Mask"] {
+        let opening = 1500.0 - layer_area(&imported, &format!("Solder mask {side}"), 0.01);
+        assert!((opening - 10.0).abs() < 1e-6, "{side}: {opening}");
+        println!("overlap row and edge {side}: opening {opening:.12} mm², expected 10 mm²");
+    }
+}
+
+#[test]
+fn solder_mask_accepts_solid_and_yes_fills_on_board_and_footprint_graphics() {
+    // Every filled 2*3 rectangle opens exactly 6 mm²; zero stroke contributes no area.
+    for fill in ["solid", "yes"] {
+        for footprint in [false, true] {
+            let shape = if footprint { "fp_rect" } else { "gr_rect" };
+            let graphic = format!(r#"({shape} (start 5 5) (end 7 8) (stroke (width 0)) (fill {fill}) (layer "F.Mask"))"#);
+            let items = if footprint { format!(r#"(footprint "test:Fill" (layer "F.Cu") (at 0 0) {graphic})"#) } else { graphic };
+            let imported = solder_mask_import(&items, KicadHoles::None);
+            assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+            let opening = 1500.0 - layer_area(&imported, "Solder mask F.Mask", 0.01);
+            assert!((opening - 6.0).abs() < 1e-6, "{fill}, footprint {footprint}: {opening}");
+            println!("fill {fill}, footprint {footprint}: opening {opening:.12} mm², expected 6 mm²");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_omits_disabled_drills_but_keeps_their_pad_openings() {
+    // A tented plated pad has no mask opening unless its drill is kept.
+    // An explicitly open 2*2 pad opens 4 mm² even when its 1 mm drill is omitted.
+    for open in [false, true] {
+        let layers = if open { r#""*.Cu" "*.Mask""# } else { r#""*.Cu""# };
+        let items = format!(
+            r#"(footprint "test:Plated" (layer "F.Cu") (at 10 10)
+          (pad "1" thru_hole rect (at 0 0) (size 2 2) (drill 1) (layers {layers})))"#
+        );
+        for holes in [KicadHoles::None, KicadHoles::Mounting, KicadHoles::Pads, KicadHoles::All] {
+            let imported = solder_mask_import(&items, holes);
+            assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+            let expected = if open {
+                4.0
+            } else if matches!(holes, KicadHoles::Pads | KicadHoles::All) {
+                std::f64::consts::PI * 0.25
+            } else {
+                0.0
+            };
+            for side in ["F.Mask", "B.Mask"] {
+                let opening = 1500.0 - layer_area(&imported, &format!("Solder mask {side}"), 0.01);
+                // The circular drill's chords stay within CURVE_TOLERANCE of radius 0.5.
+                let tolerance = if expected > 0.0 && !open { std::f64::consts::PI * (0.25 - (0.5 - CURVE_TOLERANCE).det_powi(2)) } else { 1e-6 };
+                assert!((opening - expected).abs() <= tolerance, "{side}, {holes:?}, open {open}: {opening} vs {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn solder_mask_kernel_offset_and_path_buffer_preserve_analytic_areas() {
+    let region =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 2.0), Vec2::new(0.0, 2.0)]), holes: Vec::new() };
+    let grown = solidcraft_kernel::offset_planar_regions(std::slice::from_ref(&region), 0.1).unwrap();
+    // Steiner's formula: area + perimeter*r + pi*r² = 2 + 0.6 + pi*0.01.
+    let area: f64 = grown.iter().map(|r| r.area()).sum();
+    let exact = 2.6 + std::f64::consts::PI * 0.01;
+    assert!((area - exact).abs() < 1e-8, "offset: {area} vs {exact}");
+    let shrunk = solidcraft_kernel::offset_planar_regions(&[region], -0.1).unwrap();
+    assert!((shrunk.iter().map(|r| r.area()).sum::<f64>() - 0.8 * 1.8).abs() < 1e-8);
+    let line = [Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(2.0, 0.0) }];
+    let buffered = solidcraft_kernel::buffer_planar_path(&line, 0.1).unwrap();
+    // A 2*0.2 strip and two half-discs of radius 0.1.
+    let area: f64 = buffered.iter().map(|r| r.area()).sum();
+    let exact = 0.4 + std::f64::consts::PI * 0.01;
+    assert!((area - exact).abs() < 1e-8, "buffer: {area} vs {exact}");
+    assert!(solidcraft_kernel::buffer_planar_path(&line, f64::NAN).is_err());
+}
+
+#[test]
+fn exact_component_models_share_whole_coloured_bodies_and_mesh_placement() {
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap().with_paint(Some(solidcraft_kernel::Paint {
+        opacity: 1.0,
+        faces: vec![solidcraft_kernel::FacePaint { face: 0, color: [0.0, 0.0, 1.0], opacity: 1.0, name: None }],
+        name: None,
+        layer: None,
+    }));
+    let step = solidcraft_kernel::step_export_bodies(
+        &[solidcraft_kernel::ExportBody { name: "box".into(), body: &body, color: Some([1.0, 0.0, 0.0]) }],
+        &Default::default(),
+    )
+    .unwrap();
+    let source = br#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+      (footprint "part" (layer "F.Cu") (at 5 5 90) (property "Reference" "U1")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90))))
+      (footprint "part" (layer "B.Cu") (at 15 10 90) (property "Reference" "U2")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90)))))"#;
+    let read = |mode| {
+        let options = KicadOptions { component_bodies: mode, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+        read_kicad(source, "board.kicad_pcb", &options, &mut |path| Ok(KicadModelFile { path: path.into(), bytes: step.as_bytes().to_vec() }))
+            .unwrap()
+    };
+    let exact = read(KicadComponentBodies::Solid);
+    let mesh = read(KicadOptions::default().component_bodies);
+    assert!(mesh.component_steps.is_empty(), "the default still builds meshes");
+    assert_eq!(exact.component_steps.len(), 1);
+    assert_eq!(exact.plan.slots.len(), 1);
+    assert_eq!(exact.plan.places.len(), 2);
+    let imp = solidcraft_kernel::step_import_shared(exact.component_steps.values().next().unwrap()).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "face colours do not split the solid");
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_mesh());
+    assert!(imp.bodies[0].body.paint().unwrap().faces.iter().any(|f| f.color == [0.0, 0.0, 1.0]));
+    // A 4 × 2 × 1 box has volume 8 mm³; a uniform factor 2 gives 64 mm³.
+    assert!((solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume - 8.0).abs() < 1e-6);
+    let scaled = component_solid_step(&step, [2.0; 3]).unwrap();
+    let scaled = solidcraft_kernel::step_import_shared(&scaled).unwrap();
+    assert!((solidcraft_kernel::measure(&scaled.bodies[0].body).unwrap().volume - 64.0).abs() < 1e-6);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &mesh.feature.kind else { panic!("mesh path") };
+    for place in &exact.plan.places {
+        let moved = solidcraft_kernel::transform_matrix(&imp.bodies[0].body, place.transform).unwrap();
+        let bbox = solidcraft_kernel::measure(&moved).unwrap().bbox;
+        let mesh_place = mesh.plan.places.iter().find(|p| p.name == place.name).unwrap();
+        let points: Vec<_> = meshes
+            .iter()
+            .zip(&mesh.plan.bodies)
+            .filter(|(_, slot)| **slot == Some(mesh_place.slot))
+            .flat_map(|(m, _)| m.positions.as_chunks::<3>().0)
+            .map(|p| solidcraft_doc::apply_point(&mesh_place.transform, Vec3::new(p[0], p[1], p[2])))
+            .collect();
+        for axis in 0..3 {
+            let coord = |p: Vec3| [p.x, p.y, p.z][axis];
+            let low = points.iter().copied().map(coord).fold(f64::INFINITY, f64::min);
+            let high = points.iter().copied().map(coord).fold(f64::NEG_INFINITY, f64::max);
+            assert!((coord(bbox.min) - low).abs() < 1e-6 && (coord(bbox.max) - high).abs() < 1e-6, "{bbox:?}, {low}..{high}");
+        }
+    }
+}
+
+#[test]
+fn solid_component_option_keeps_vrml_and_nonuniform_step_as_meshes() {
+    let source = br#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "part" (layer "F.Cu") (at 5 5)
+        (model "part.wrl") (model "part.step" (scale (xyz 1 2 3)))))"#;
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&body], "").unwrap();
+    let options = KicadOptions { component_bodies: KicadComponentBodies::Solid, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+    let imported = read_kicad(source, "board.kicad_pcb", &options, &mut |path| {
+        Ok(KicadModelFile {
+            path: path.into(),
+            bytes: if path.ends_with("wrl") { b"#VRML V2.0 utf8\nShape { geometry Box { size 2 2 2 } }".to_vec() } else { step.as_bytes().to_vec() },
+        })
+    })
+    .unwrap();
+    assert!(imported.component_steps.is_empty());
+    assert_eq!(imported.plan.slots.len(), 2);
+    assert_eq!(imported.feature.warnings.len(), 1, "{:?}", imported.feature.warnings);
+    assert!(imported.feature.warnings[0].contains("non-uniform scale"));
+}
+
+#[test]
+fn zipped_step_components_keep_their_exact_body() {
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&body], "").unwrap();
+    let source = br#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "part" (at 5 5) (layer "F.Cu") (model "part.stpZ")))"#;
+    let options = KicadOptions { component_bodies: KicadComponentBodies::Solid, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+    let imported = read_kicad(source, "board.kicad_pcb", &options, &mut |path| Ok(KicadModelFile { path: path.into(), bytes: stpz(&step) })).unwrap();
+    assert_eq!(imported.component_steps.len(), 1);
+    let imp = solidcraft_kernel::step_import_shared(imported.component_steps.values().next().unwrap()).unwrap();
+    // 4 × 2 × 1 mm, independent of the zip wrapper.
+    assert!(imp.bodies[0].closed);
+    assert!((solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume - 8.0).abs() < 1e-6);
+}
+
+#[test]
+fn embedded_step_components_keep_their_exact_body() {
+    let source = embedded_board(&base64_wrapped(&packed_box_step()), "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdef");
+    let options = KicadOptions { component_bodies: KicadComponentBodies::Solid, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+    let imported = read_kicad(source.as_bytes(), "board.kicad_pcb", &options, &mut |_| Err("embedded models need no disk lookup".into())).unwrap();
+    assert_eq!(imported.component_steps.len(), 1);
+    let imp = solidcraft_kernel::step_import_shared(imported.component_steps.values().next().unwrap()).unwrap();
+    // The generated embedded box measures 10 × 20 × 30 mm: 6000 mm³.
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_mesh());
+    assert!((solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume - 6000.0).abs() < 1e-6);
 }

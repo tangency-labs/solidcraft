@@ -1,12 +1,12 @@
 //! Fast reference lines, infinite or with a length (#10258). Preview and creation use the same
 //! analytic solutions.
 
+use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
-use super::sketch::{CONNECT_TOL, add_c, curve_ref, edit, ids_of, line_or_axis_ref, line_pts, req_parg, result};
+use super::sketch::{CONNECT_TOL, add_c, curve_ref, edit, ids_of, line_or_axis_ref, line_pts, req_parg, result, untie_offset_corners};
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, expr, num, str_, vec2};
 use crate::schema::sketch_create::{ConstructionLineParams, ConstructionLineResult, CrosshairsParams};
@@ -27,7 +27,7 @@ macro_rules! variant {
         .enabled(in_sketch)
         .contract(&CONTRACT)
         .output(output_schema_for::<ConstructionLineResult>)
-        .params(concat!("Construction line, ", $mode, ". at: point; through?: second point; curve?, curve2?: sketch references; angle?: degrees from sketch X; offset?: positive length (parallel: distance from the reference line; horizontal: distance from sketch X; vertical: distance from sketch Y; the side follows at) and a driving dimension at that value; near?: solution selector, and the side a line with a length runs towards; solution?: zero-based solution index; length?: a segment of this length from `at`, held by a length dimension, instead of an infinite line (horizontal, vertical, angle, parallel, perpendicular); construction?: false makes that segment a normal line. Tangents take circles/arcs, or an open spline/conic endpoint for tangent_at.", created_doc!()))
+        .params(concat!("Construction line, ", $mode, ". at: point; through?: second point; curve?, curve2?: sketch references; angle?: degrees from sketch X; offset?: positive length (parallel: distance from the reference line; horizontal: distance from sketch X; vertical: distance from sketch Y; the side follows at) and a driving dimension at that value; near?: solution selector, and the side a line with a length runs towards; solution?: zero-based solution index; length?: a segment of this length from `at`, held by a length dimension, instead of an infinite line (horizontal, vertical, angle, parallel, perpendicular); construction?: false makes that segment a normal line. Tangents take circles/arcs, or an open spline/conic endpoint for tangent_at", sketch_target_doc!(), created_doc!()))
     };
 }
 
@@ -50,7 +50,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CROSSHAIRS_CONTRACT)
         .output(output_schema_for::<ConstructionLineResult>)
         .params(concat!(
-            "sketch?: the sketch (default: the one being edited). Adds an infinite horizontal and an infinite vertical construction line              through the sketch's origin, both fixed, so they add no degrees of freedom: references to dimension and constrain to",
+            "Adds an infinite horizontal and an infinite vertical construction line through the sketch's origin, both fixed, so they add no degrees of freedom: references to dimension and constrain to",
+            sketch_target_doc!(),
             created_doc!()
         )),
 ];
@@ -169,9 +170,25 @@ fn offset_side(signed: f64) -> f64 {
     if signed < 0.0 { -1.0 } else { 1.0 }
 }
 
+/// What a typed length or offset comes to in millimetres, as the dimension that then holds it reads
+/// it: its parameter is in the design's unit, so in an inch design `2 * 3` is 6 in, as `6` is. Read
+/// as anything else, the line is drawn at one size and the solve moves it to the other.
+fn typed_length(doc: &solidcraft_doc::Document, e: &str, paper: bool) -> solidcraft_doc::Result<f64> {
+    use solidcraft_doc::expr;
+    crate::cmd::features::typed(e)?;
+    if paper || !expr::references(e).is_empty() {
+        return super::sketch::drawn_value(doc, e, expr::Kind::Length, paper);
+    }
+    let unit = expr::length_unit_or_mm(&doc.units);
+    let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+    let defaults = expr::Defaults::for_unit(unit, scale);
+    let none = |name: &str| Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+    expr::eval_with_defaults(e, &none, defaults)?.to_kind_in(expr::Kind::Length, defaults)
+}
+
 /// The typed offset as its driving parameter and the length in millimetres. `name = expression`
 /// defines the user parameter `name`, the same way a dimension does.
-fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str) -> Result<Option<(String, f64)>> {
+fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str, paper: bool) -> Result<Option<(String, f64)>> {
     // `offset` is optional. A missing key and JSON null both mean "through `at`", as `length` does.
     if p.get("offset").is_none_or(Value::is_null) {
         return Ok(None);
@@ -186,15 +203,12 @@ fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str) -> Re
         None => (None, raw.as_str()),
     };
     let rhs = doc.with_design_unit(rhs, solidcraft_doc::expr::Kind::Length);
-    let mm = doc.eval(&rhs, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(CMD, format!("offset: {e}")))?;
+    let mm = typed_length(doc, &rhs, paper).map_err(|e| bad(CMD, format!("offset: {e}")))?;
     if !mm.is_finite() || mm <= 1e-9 || mm >= 1e9 {
         return Err(bad(CMD, "offset must be positive and within the model's size limits"));
     }
     let unit = solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string();
     let stored = if let Some(name) = defines {
-        if let Some(problem) = solidcraft_doc::Document::param_name_problem(name) {
-            return Err(bad(CMD, format!("offset: {problem}")));
-        }
         if doc.param(name).is_some() {
             return Err(bad(CMD, format!("offset: there is already a parameter `{name}`: type `{name}` to use it, or change it in Parameters")));
         }
@@ -203,7 +217,7 @@ fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str) -> Re
     } else {
         rhs
     };
-    Ok(Some((doc.new_model_param(&stored, &unit), mm)))
+    Ok(Some((doc.new_model_param(&stored, &unit)?, mm)))
 }
 
 /// All valid solutions in deterministic order. This reads the sketch and never changes it.
@@ -357,6 +371,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         return Err(bad(CMD, "`mode` does not match this construction command"));
     }
     let p = super::sketch_project::snap_points(s, p, CMD)?;
+    let paper = s.sheet_sketching();
     let (out, info) = edit(s, &p, CMD, true, |sk, doc| {
         let first_new = sk.points.len();
         let at = req_parg(sk, doc, &p, "at", CMD)?;
@@ -370,7 +385,8 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         let angle_expression = if mode == "angle" {
             let e = expr(&p, "angle").ok_or_else(|| bad(CMD, "`angle` must be an angle or expression"))?;
             let e = doc.with_design_unit(e.as_str(), solidcraft_doc::expr::Kind::Angle);
-            let radians = doc.eval(&e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(CMD, format!("angle: {e}")))?;
+            let radians =
+                crate::cmd::features::typed_value(doc, &e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(CMD, format!("angle: {e}")))?;
             if !radians.is_finite() || radians.abs() > 1e9 {
                 return Err(bad(CMD, "angle is outside the supported range"));
             }
@@ -379,7 +395,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         } else {
             None
         };
-        let offset = typed_offset(doc, &p, mode)?;
+        let offset = typed_offset(doc, &p, mode, paper)?;
         if let Some((_, mm)) = &offset {
             params["offset"] = json!(*mm);
         }
@@ -408,7 +424,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             Some(_) => {
                 let e = expr(&p, "length").ok_or_else(|| bad(CMD, "`length` must be a length or expression"))?;
                 let e = doc.with_design_unit(e.as_str(), solidcraft_doc::expr::Kind::Length);
-                let value = doc.eval(&e, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(CMD, format!("length: {e}")))?;
+                let value = typed_length(doc, &e, paper).map_err(|e| bad(CMD, format!("length: {e}")))?;
                 if !(value > 1e-9 && value < 1e8) {
                     return Err(bad(CMD, "length must be positive"));
                 }
@@ -453,7 +469,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             c.infinite = length.is_none();
             c.construction = construction;
         }
-        let mut cons = Vec::new();
+        let (_, mut cons) = untie_offset_corners(sk, l)?;
         let kind = match (mode, reference) {
             ("horizontal", _) => Some(ConstraintKind::Horizontal { l }),
             ("vertical", _) => Some(ConstraintKind::Vertical { l }),
@@ -464,12 +480,12 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             _ => None,
         };
         if let Some(k) = kind {
-            let parameter = angle_expression.map(|e| doc.new_model_param(&e, "deg"));
+            let parameter = angle_expression.map(|e| doc.new_model_param(&e, "deg")).transpose()?;
             cons.push(sk.add_constraint(k, parameter)?);
         }
         if let Some((e, value)) = &length {
             let unit = solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string();
-            let parameter = doc.new_model_param(e, &unit);
+            let parameter = doc.new_model_param(e, &unit)?;
             cons.push(sk.add_constraint(ConstraintKind::Length { l, value: *value }, Some(parameter))?);
         }
         if let ("tangent_two", Some(b)) = (mode, second) {

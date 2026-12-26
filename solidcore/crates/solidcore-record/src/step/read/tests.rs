@@ -457,6 +457,42 @@ fn units_scale_lengths_not_directions() {
 }
 
 #[test]
+fn unit_conversion_refuses_nonfinite_geometry() {
+    let huge = Units {
+        len: 1e308,
+        ang: 1e308,
+    };
+    let ex = file("#10=CARTESIAN_POINT('',(2.,0.,0.));");
+    assert!(Reader::new(&ex, huge).point(10).is_err());
+    assert!(curve_err("#10=CIRCLE('',#4,2.);", 10, huge).is_err());
+    assert!(curve_err("#10=PARABOLA('',#4,2.);", 10, huge).is_err());
+    assert!(surface_err("#10=SPHERICAL_SURFACE('',#4,2.);", 10, huge).is_err());
+    assert!(
+        surface_err(
+            "#10=PLANE('',#4);#11=RECTANGULAR_TRIMMED_SURFACE('',#10,0.,2.,0.,1.,.T.,.T.);",
+            11,
+            huge
+        )
+        .is_err()
+    );
+    // The input-number limit is in file units, so a finite converted value
+    // can be larger than that limit without introducing an infinity.
+    let ex = file("#10=CARTESIAN_POINT('',(2.,0.,0.));");
+    assert_eq!(
+        Reader::new(
+            &ex,
+            Units {
+                len: 1e10,
+                ang: 1.0
+            }
+        )
+        .point(10)
+        .unwrap(),
+        [2e10, 0.0, 0.0]
+    );
+}
+
+#[test]
 fn placements_keep_the_directions_the_file_gives() {
     // Neither normalised nor made orthogonal (was: axis (0,0,1), ref_direction (1,0,0)).
     let ex = file(&format!(
@@ -717,6 +753,15 @@ fn analytic_surfaces() {
         *surface("#10=CONICAL_SURFACE('',#4,0.,0.5);", 10, MM),
         Surface::Cone { radius, .. } if radius == 0.0
     ));
+    // A zero semi-angle is the cylinder the same formula gives, read as written (#33823).
+    assert_eq!(
+        *surface("#10=CONICAL_SURFACE('',#4,5.,0.);", 10, MM),
+        Surface::Cone {
+            position: WORLD,
+            radius: 5.0,
+            semi_angle: 0.0
+        }
+    );
     assert_eq!(
         *surface("#10=SPHERICAL_SURFACE('',#4,3.);", 10, MM),
         Surface::Sphere {
@@ -1129,15 +1174,11 @@ fn surface_refusals_say_why() {
         ),
         (
             "#10=CONICAL_SURFACE('',#4,1.,2.);",
-            "cone with a negative radius or a semi angle outside (0, 90°)",
+            "cone with a negative radius or a semi angle outside (-90°, 90°)",
         ),
         (
             "#10=CONICAL_SURFACE('',#4,-1.,0.5);",
-            "cone with a negative radius or a semi angle outside (0, 90°)",
-        ),
-        (
-            "#10=CONICAL_SURFACE('',#4,1.,0.);",
-            "cone with a negative radius or a semi angle outside (0, 90°)",
+            "cone with a negative radius or a semi angle outside (-90°, 90°)",
         ),
         (
             "#10=TOROIDAL_SURFACE('',#4,1.,-2.);",

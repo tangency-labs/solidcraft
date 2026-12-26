@@ -1,0 +1,53 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.slot.center_point",
+      "params": {
+        "center": [
+          0,
+          0
+        ],
+        "end": [
+          25.4,
+          0
+        ],
+        "width": "$V"
+      }
+    },
+    "field": ".width",
+    "read": {
+      "bbox": "y",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

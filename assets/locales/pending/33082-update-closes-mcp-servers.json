@@ -1,0 +1,110 @@
+{
+  "en": {
+    "update.close_others_and_update": "Close them and update",
+    "update.closing_others": "Closing the SolidCraft MCP servers that AI apps keep running from this installation. AI apps start them again when they need them.",
+    "update.others_running": "Still running from this installation: {what}. The update can't replace SolidCraft while they run. Close them and update asks them to close; a SolidCraft window asks about unsaved designs first.",
+    "update.running_servers": "{count} MCP servers",
+    "update.running_servers_one": "1 MCP server",
+    "update.running_started_by": "{what} (started by {clients})",
+    "update.running_windows": "{count} SolidCraft windows",
+    "update.running_windows_one": "1 SolidCraft window",
+    "update.update_when_closed": "Update when they're closed",
+    "update.others_running_close_yourself": "Still running from this installation: {what}. The update can't replace SolidCraft while they run. Close those SolidCraft windows yourself, so each can ask about its unsaved designs; Update when they're closed ends the MCP servers and waits up to a minute for the windows."
+  },
+  "uk": {
+    "update.close_others_and_update": "Закрити їх і оновити",
+    "update.closing_others": "Закриваються сервери MCP SolidCraft, які застосунки ШІ продовжують запускати з цього встановлення. Застосунки ШІ знову запустять їх, коли вони знадобляться.",
+    "update.others_running": "З цього встановлення все ще працює: {what}. Оновлення не може замінити SolidCraft, поки вони працюють. «Закрити їх і оновити» попросить їх закритися; вікно SolidCraft спочатку запитає про незбережені проєкти.",
+    "update.running_servers": "Сервери MCP: {count}",
+    "update.running_servers_one": "1 сервер MCP",
+    "update.running_started_by": "{what} (запущено: {clients})",
+    "update.running_windows": "Вікна SolidCraft: {count}",
+    "update.running_windows_one": "1 вікно SolidCraft",
+    "update.update_when_closed": "Оновити після закриття",
+    "update.others_running_close_yourself": "З цього встановлення все ще працює: {what}. Оновлення не може замінити SolidCraft, поки вони працюють. Закрийте ці вікна SolidCraft самостійно, щоб кожне могло запитати про незбережені проєкти; «Оновити після закриття» завершить сервери MCP і зачекає на вікна до хвилини."
+  },
+  "ar": {
+    "update.close_others_and_update": "أغلقها وحدّث",
+    "update.closing_others": "يجري إغلاق خوادم MCP الخاصة بـ SolidCraft التي تُبقيها تطبيقات الذكاء الاصطناعي قيد التشغيل من هذا التثبيت. تشغّلها تطبيقات الذكاء الاصطناعي مجددًا عندما تحتاج إليها.",
+    "update.others_running": "لا يزال قيد التشغيل من هذا التثبيت: {what}. لا يستطيع التحديث استبدال SolidCraft أثناء تشغيلها. «أغلقها وحدّث» يطلب منها الإغلاق؛ وتسأل نافذة SolidCraft أولًا عن التصاميم غير المحفوظة.",
+    "update.running_servers": "خوادم MCP: {count}",
+    "update.running_servers_one": "خادم MCP واحد",
+    "update.running_started_by": "{what} (شغّلها {clients})",
+    "update.running_windows": "نوافذ SolidCraft: {count}",
+    "update.running_windows_one": "نافذة SolidCraft واحدة",
+    "update.update_when_closed": "حدّث بعد إغلاقها",
+    "update.others_running_close_yourself": "لا يزال قيد التشغيل من هذا التثبيت: {what}. لا يستطيع التحديث استبدال SolidCraft أثناء تشغيلها. أغلق نوافذ SolidCraft هذه بنفسك لتسأل كل منها عن تصاميمها غير المحفوظة؛ «حدّث بعد إغلاقها» ينهي خوادم MCP وينتظر النوافذ حتى دقيقة."
+  },
+  "de": {
+    "update.close_others_and_update": "Schließen und aktualisieren",
+    "update.closing_others": "Die SolidCraft-MCP-Server, die KI-Apps aus dieser Installation laufen lassen, werden geschlossen. KI-Apps starten sie wieder, wenn sie sie brauchen.",
+    "update.others_running": "Aus dieser Installation läuft noch: {what}. Solange sie laufen, kann das Update SolidCraft nicht ersetzen. „Schließen und aktualisieren“ bittet sie, sich zu schließen; ein SolidCraft-Fenster fragt zuerst nach ungespeicherten Konstruktionen.",
+    "update.running_servers": "{count} MCP-Server",
+    "update.running_servers_one": "1 MCP-Server",
+    "update.running_started_by": "{what} (gestartet von {clients})",
+    "update.running_windows": "{count} SolidCraft-Fenster",
+    "update.running_windows_one": "1 SolidCraft-Fenster",
+    "update.update_when_closed": "Aktualisieren, wenn sie geschlossen sind",
+    "update.others_running_close_yourself": "Aus dieser Installation läuft noch: {what}. Solange sie laufen, kann das Update SolidCraft nicht ersetzen. Schließen Sie diese SolidCraft-Fenster selbst, damit jedes nach ungespeicherten Konstruktionen fragen kann; „Aktualisieren, wenn sie geschlossen sind“ beendet die MCP-Server und wartet bis zu einer Minute auf die Fenster."
+  },
+  "he": {
+    "update.close_others_and_update": "לסגור ולעדכן",
+    "update.closing_others": "סוגר את שרתי ה-MCP של SolidCraft שאפליקציות בינה מלאכותית משאירות פועלים מהתקנה זו. אפליקציות הבינה המלאכותית מפעילות אותם שוב כשהן צריכות אותם.",
+    "update.others_running": "עדיין פועלים מהתקנה זו: {what}. העדכון לא יכול להחליף את SolidCraft בזמן שהם פועלים. \"לסגור ולעדכן\" מבקש מהם להיסגר; חלון SolidCraft שואל קודם על תכנונים שלא נשמרו.",
+    "update.running_servers": "{count} שרתי MCP",
+    "update.running_servers_one": "שרת MCP אחד",
+    "update.running_started_by": "{what} (הופעלו על ידי {clients})",
+    "update.running_windows": "{count} חלונות SolidCraft",
+    "update.running_windows_one": "חלון SolidCraft אחד",
+    "update.update_when_closed": "לעדכן כשייסגרו",
+    "update.others_running_close_yourself": "עדיין פועלים מהתקנה זו: {what}. העדכון לא יכול להחליף את SolidCraft בזמן שהם פועלים. סגרו בעצמכם את חלונות SolidCraft האלה, כדי שכל אחד ישאל על תכנונים שלא נשמרו; \"לעדכן כשייסגרו\" מסיים את שרתי ה-MCP וממתין לחלונות עד דקה."
+  },
+  "ja": {
+    "update.close_others_and_update": "閉じて更新",
+    "update.closing_others": "AI アプリがこのインストールから実行し続けている SolidCraft の MCP サーバーを閉じています。AI アプリは必要なときに再び起動します。",
+    "update.others_running": "このインストールからまだ実行中: {what}。実行中は更新で SolidCraft を置き換えられません。「閉じて更新」で閉じるよう求めます。SolidCraft のウィンドウは先に未保存のデザインについて確認します。",
+    "update.running_servers": "MCP サーバー {count} 個",
+    "update.running_servers_one": "MCP サーバー 1 個",
+    "update.running_started_by": "{what}（{clients} が起動）",
+    "update.running_windows": "SolidCraft ウィンドウ {count} 個",
+    "update.running_windows_one": "SolidCraft ウィンドウ 1 個",
+    "update.update_when_closed": "閉じたら更新",
+    "update.others_running_close_yourself": "このインストールからまだ実行中です: {what}。実行中は更新で SolidCraft を置き換えられません。未保存の設計について各ウィンドウが確認できるよう、これらの SolidCraft ウィンドウはご自身で閉じてください。「閉じたら更新」は MCP サーバーを終了し、ウィンドウが閉じるのを最大 1 分待ちます。"
+  },
+  "ko": {
+    "update.close_others_and_update": "닫고 업데이트",
+    "update.closing_others": "AI 앱이 이 설치에서 계속 실행 중인 SolidCraft MCP 서버를 닫는 중입니다. AI 앱은 필요할 때 다시 시작합니다.",
+    "update.others_running": "이 설치에서 아직 실행 중: {what}. 실행 중에는 업데이트가 SolidCraft를 교체할 수 없습니다. \"닫고 업데이트\"는 닫도록 요청하며, SolidCraft 창은 먼저 저장하지 않은 디자인에 대해 묻습니다.",
+    "update.running_servers": "MCP 서버 {count}개",
+    "update.running_servers_one": "MCP 서버 1개",
+    "update.running_started_by": "{what} ({clients}에서 시작)",
+    "update.running_windows": "SolidCraft 창 {count}개",
+    "update.running_windows_one": "SolidCraft 창 1개",
+    "update.update_when_closed": "닫히면 업데이트",
+    "update.others_running_close_yourself": "이 설치에서 아직 실행 중: {what}. 실행 중에는 업데이트가 SolidCraft를 교체할 수 없습니다. 각 창이 저장하지 않은 디자인을 물어볼 수 있도록 SolidCraft 창은 직접 닫으세요. \"닫히면 업데이트\"는 MCP 서버를 종료하고 창이 닫히기를 최대 1분 기다립니다."
+  },
+  "vi": {
+    "update.close_others_and_update": "Đóng chúng và cập nhật",
+    "update.closing_others": "Đang đóng các máy chủ MCP của SolidCraft mà ứng dụng AI vẫn chạy từ bản cài đặt này. Ứng dụng AI sẽ khởi động lại chúng khi cần.",
+    "update.others_running": "Vẫn đang chạy từ bản cài đặt này: {what}. Bản cập nhật không thể thay thế SolidCraft khi chúng đang chạy. \"Đóng chúng và cập nhật\" yêu cầu chúng đóng; cửa sổ SolidCraft sẽ hỏi về các thiết kế chưa lưu trước.",
+    "update.running_servers": "{count} máy chủ MCP",
+    "update.running_servers_one": "1 máy chủ MCP",
+    "update.running_started_by": "{what} (do {clients} khởi động)",
+    "update.running_windows": "{count} cửa sổ SolidCraft",
+    "update.running_windows_one": "1 cửa sổ SolidCraft",
+    "update.update_when_closed": "Cập nhật khi đã đóng",
+    "update.others_running_close_yourself": "Vẫn đang chạy từ bản cài đặt này: {what}. Bản cập nhật không thể thay SolidCraft khi chúng đang chạy. Hãy tự đóng các cửa sổ SolidCraft đó để mỗi cửa sổ có thể hỏi về các thiết kế chưa lưu; \"Cập nhật khi đã đóng\" sẽ dừng các máy chủ MCP và chờ các cửa sổ tối đa một phút."
+  },
+  "zh": {
+    "update.close_others_and_update": "关闭它们并更新",
+    "update.closing_others": "正在关闭 AI 应用从此安装中持续运行的 SolidCraft MCP 服务器。AI 应用需要时会重新启动它们。",
+    "update.others_running": "此安装中仍在运行：{what}。它们运行时，更新无法替换 SolidCraft。“关闭它们并更新”会请求它们关闭；SolidCraft 窗口会先询问未保存的设计。",
+    "update.running_servers": "{count} 个 MCP 服务器",
+    "update.running_servers_one": "1 个 MCP 服务器",
+    "update.running_started_by": "{what}（由 {clients} 启动）",
+    "update.running_windows": "{count} 个 SolidCraft 窗口",
+    "update.running_windows_one": "1 个 SolidCraft 窗口",
+    "update.update_when_closed": "关闭后更新",
+    "update.others_running_close_yourself": "此安装中仍在运行：{what}。它们运行时，更新无法替换 SolidCraft。请自行关闭这些 SolidCraft 窗口，以便每个窗口询问未保存的设计；“关闭后更新”会结束 MCP 服务器，并最多等待一分钟让窗口关闭。"
+  }
+}

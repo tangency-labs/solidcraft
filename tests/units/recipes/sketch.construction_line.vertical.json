@@ -1,0 +1,79 @@
+[
+  {
+    "call": {
+      "command": "sketch.construction_line.vertical",
+      "params": {
+        "at": [
+          100,
+          0
+        ],
+        "length": "$V"
+      }
+    },
+    "field": ".length",
+    "read": {
+      "path": "curves.0.end_at.1",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.5
+  },
+  {
+    "call": {
+      "command": "sketch.construction_line.vertical",
+      "params": {
+        "at": [
+          100,
+          0
+        ],
+        "length": "1 in",
+        "offset": "$V"
+      }
+    },
+    "field": ".offset",
+    "read": {
+      "path": "curves.0.start_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

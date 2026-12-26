@@ -1,15 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*", "xtask"]
+members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 # Third-party code kept with local fixes (vendor/), and the vendored SolidCore kernel (solidcore/);
 # neither is linted as ours. See CONTRIBUTING.md, "How the code is laid out".
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.51.1"
+version = "0.73.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.95"
+rust-version = "1.98"
 authors = ["SolidCraft contributors"]
 repository = "https://github.com/bherbruck/solidcraft"
 
@@ -18,28 +18,74 @@ robust = "1.2"
 # internal
 craft-plugin = { path = "crates/craft-plugin" }
 craft-plugin-wasm = { path = "crates/craft-plugin-wasm" }
+# the one embedded script runtime: Rhai in a sandbox (docs/design/scripting.md)
+craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
+solidcraft-math = { path = "crates/math" }
+solidcraft-smlib = { path = "crates/smlib" }
 solidcraft-profile = { path = "crates/profile" }
-solidcraft-develop = { path = "crates/develop" }
-solidcraft-sketch = { path = "crates/sketch" }
-solidcraft-kernel = { path = "crates/kernel" }
+solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal", default-features = false }
+solidcraft-feature-drawing = { path = "crates/feature-drawing" }
+solidcraft-feature-holes = { path = "crates/feature-holes", default-features = false }
+solidcraft-feature-frames = { path = "crates/feature-frames", default-features = false }
+solidcraft-feature-route = { path = "crates/feature-route" }
+solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid", default-features = false }
+# Without its default `mesh-convert` (Convert Mesh's Standard method, which still needs
+# solidcore): solidcraft-doc's `mesh-convert` turns it on, and the app roots turn that on.
+solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-features = false, features = ["parallel"] }
+solidcraft-feature-fabrication = { path = "crates/feature-fabrication", default-features = false }
+solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", default-features = false }
+solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
+# the curved-face weld bead builder (feature-weld's fillets on planes and cylinders)
+solidcraft-weld-curved = { path = "crates/weld-curved", default-features = false }
+solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
+solidcraft-feature-cam = { path = "crates/feature-cam" }
+solidcraft-feature-forms = { path = "crates/feature-forms", default-features = false }
+solidcraft-feature-contact = { path = "crates/feature-contact", default-features = false }
+solidcraft-sketch = { path = "crates/sketch", default-features = false }
+# The kernel router, and each crate that calls the kernel (the feature-*, sketch, io, exchange,
+# cadmpeg, doc, engine and mcp lines here), without their default `solidcore` feature: each app root
+# turns solidcore on in its own defaults, so the roots' `--no-default-features --features
+# kernel-stub` build has no solidcore crate in it (`cargo xtask kernel-stub`, docs/design/
+# kernel-layer.md §3). A crate's own build and tests take its defaults, solidcore included.
+solidcraft-kernel = { path = "crates/kernel", default-features = false }
+# solidcore's adapter behind the router (docs/design/kernel-layer.md §1, §12 step 10): only crates/kernel names it
+solidcraft-kernel-solidcore = { path = "crates/kernel-solidcore" }
+solidcraft-kernel-services = { path = "crates/kernel/services" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
-solidcraft-smlib = { path = "crates/smlib" }
+# A kernel of its own built against the kernel interface alone (tests of the seam)
+solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
 solidcraft-gpu = { path = "crates/gpu" }
-solidcraft-doc = { path = "crates/doc" }
+# Without its default `mesh-convert`: only the app roots (and tests) turn it on, so the kernel stub
+# build (`cargo xtask kernel-stub`) can leave it out.
+solidcraft-doc = { path = "crates/doc", default-features = false }
 # Versioned file formats: the format tag, the version registry and its upgrade, a newer file told
 solidcraft-format = { path = "crates/format" }
-solidcraft-io = { path = "crates/io" }
+solidcraft-io = { path = "crates/io", default-features = false }
+# FreeCAD, Rhino, OpenUSD and IGES read through cadmpeg (RFC 0021)
+# Without its default `cadir` (exact shapes through solidcore-cadir): solidcraft-io's `cadir` turns
+# it on, and the app roots turn that on, so the kernel stub build can leave it out.
+solidcraft-cadmpeg = { path = "crates/cadmpeg", default-features = false }
+solidcraft-exchange = { path = "crates/exchange", default-features = false }
 # A saved design's picture and summary for file browsers, without the kernel (apps/solidcraft-quicklook)
 solidcraft-design-preview = { path = "crates/design-preview" }
+# A PNG or JPEG file's header and EXIF orientation, read the same way by doc and render (#19106)
+solidcraft-image-orientation = { path = "crates/image-orientation" }
 solidcraft-icon-svg = { path = "crates/icon-svg" }
-solidcraft-engine = { path = "crates/engine" }
+# Without its defaults, `plugins` included: a crate that only runs commands (engine-cam,
+# engine-app, a headless program built on them) compiles no WebAssembly runtime (wasmtime,
+# cranelift, #34335). The crates that load plugins (ui-egui, mcp, the solidcraft and
+# solidcraft-cli apps) ask for `plugins` on their own line.
+solidcraft-engine = { path = "crates/engine", default-features = false }
+solidcraft-engine-app = { path = "crates/engine-app", default-features = false }
+solidcraft-engine-cam = { path = "crates/engine-cam", default-features = false }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
+solidcraft-ui-intent = { path = "crates/ui-intent" }
 solidcraft-ui-kit = { path = "crates/ui-kit" }
 # The app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values
 solidcraft-panel-layout = { path = "crates/panel-layout" }
@@ -48,28 +94,50 @@ solidcraft-ui-registry = { path = "crates/ui-registry" }
 solidcraft-color = { path = "crates/color" }
 solidcraft-display-units = { path = "crates/display-units" }
 solidcraft-ui-text = { path = "crates/ui-text" }
+solidcraft-ui-text-macros = { path = "crates/ui-text-macros" }
+solidcraft-ui-kit-macros = { path = "crates/ui-kit-macros" }
 solidcraft-theme = { path = "crates/theme" }
 solidcraft-viewport = { path = "crates/viewport" }
 solidcraft-views = { path = "crates/views" }
 solidcraft-viewport-egui = { path = "crates/viewport-egui" }
 solidcraft-viewport-gpu = { path = "crates/viewport-gpu" }
+solidcraft-window-gpu = { path = "crates/window-gpu" }
 solidcraft-space-mouse = { path = "crates/space-mouse" }
-solidcraft-mcp = { path = "crates/mcp" }
+solidcraft-mcp = { path = "crates/mcp", default-features = false }
 solidcraft-mcp-server = { path = "crates/mcp-server" }
 solidcraft-control = { path = "crates/control" }
 solidcraft-control-egui = { path = "crates/control-egui" }
 solidcraft-derive = { path = "crates/derive" }
 solidcraft-3dx-client = { path = "crates/threedx-client" }
+solidcraft-bookmarks = { path = "crates/bookmarks" }
 # The Rust port of NVIDIA's SMLib (Apache-2.0), the B-rep kernel behind crates/smlib. Vendored with
 # `git subtree` at solidcore: that tree is the source of truth, and
 # .github/workflows/solidcore-mirror.yml pushes changes in it back to its own repository (#13153).
 solidcore = { path = "solidcore/crates/solidcore" }
+# The kernel crates behind the facade (solidcore/layers.toml); only solidcore names them.
+solidcore-kernel = { path = "solidcore/crates/solidcore-kernel" }
+# Plain CAD values no kernel owns (points, planes, profiles): kernel-neutral, kept in the solidcore
+# subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
+cad-values = { path = "solidcore/crates/cad-values" }
+cad-refusals = { path = "solidcore/crates/cad-refusals" }
+# A failure's plain data (its kinds, code and class), the same for every kernel (RFC 0024 §14.2): neutral, no kernel.
+solidcore-failure = { path = "solidcore/crates/solidcore-failure" }
+# A weld bead operation's plain values (docs/design/kernel-layer.md §3): neutral, no kernel.
+solidcore-weld-values = { path = "solidcore/crates/solidcore-weld-values" }
+cad-mesh = { path = "solidcore/crates/cad-mesh" }
+# The placement maths kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
+cad-geom = { path = "solidcore/crates/cad-geom" }
+# The B-spline basis kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
+solidcore-nurbs = { path = "solidcore/crates/solidcore-nurbs" }
 # Geometry as data (solidcore's layers §1, "Record"): the B-rep record, its structural validation
 # and the native body file. Vendored with solidcore, in the same subtree.
 solidcore-record = { path = "solidcore/crates/solidcore-record" }
 # The modelling layer (solidcore's layers §1, "Ops"): the record-level calls SolidCraft makes into the
 # kernel, converting through solidcore-convert.
-solidcore-ops = { path = "solidcore/crates/solidcore-ops" }
+# `all-fixes`: every kernel call runs with solidcore's fixes, the first of a process included.
+solidcore-ops = { path = "solidcore/crates/solidcore-ops", features = ["all-fixes"] }
+# Records to kernel bodies and back (solidcore's layers §1, "Convert"): stage A, the feature crates' converters name it.
+solidcore-convert = { path = "solidcore/crates/solidcore-convert" }
 # STEP import and export (vendored with solidcore): the Part 21 parser is solidcore-record's.
 solidcore-step = { path = "solidcore/crates/solidcore-step" }
 # CADIR (cadmpeg's neutral CAD model) read into B-rep records, as the STEP reader assembles them.
@@ -78,6 +146,8 @@ solidcore-cadir = { path = "solidcore/crates/solidcore-cadir" }
 # subtree (RFC 0003, item 1.1), with the display mesh and its levels of detail, the types
 # SolidCraft's meshes are. Vendored with solidcore, in the same subtree.
 solidcore-tess = { path = "solidcore/crates/solidcore-tess" }
+# Threads that a call waits for, shared out the one way (std threads, the browser's worker pool, or none).
+solidcore-par = { path = "solidcore/crates/solidcore-par" }
 # test tooling: a dev-dependency only (xtask/src/layers.rs)
 solidcraft-testkit = { path = "crates/testkit" }
 
@@ -121,6 +191,10 @@ sysinfo = { version = "0.40.1", default-features = false, features = ["system"] 
 
 # packages (3MF)
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Blender documents use gzip or Zstandard framing. Both pure-Rust decoders are
+# already transitive dependencies; flate2 (listed with the sheet PDFs below) is
+# MIT/Apache-2.0, ruzstd MIT.
+ruzstd = "0.9"
 quick-xml = "0.41"
 # STEP text in a legacy encoding (GBK, Shift_JIS, …) instead of Part 21 escapes (#2344): detect
 # and decode it. Both MIT OR Apache-2.0 (encoding_rs adds BSD-3-Clause data); encoding_rs is
@@ -129,19 +203,11 @@ chardetng = "0.1"
 encoding_rs = "0.8"
 # glTF 2.0 import (MIT OR Apache-2.0): the document model and GLB container only; buffers are
 # read by crates/io itself, so no image decoding or file access comes with it.
-gltf = { version = "1.4", default-features = false, features = ["names"] }
+# "extras" lets the validator recognize application-specific vertex attributes such as _TEMPERATURE.
+gltf = { version = "1.4", default-features = false, features = ["extras", "names"] }
 # The computer's name in a design's "open elsewhere" lock file (MIT OR Apache-2.0; already in the
 # tree through x11rb).
 gethostname = "1"
-
-# FreeCAD and Rhino import (Apache-2.0, pure Rust; native and browser builds).
-# Pinned: its IR and codec APIs change between minor versions. Open formats only: no default
-# features, so cadmpeg's codecs for commercial formats (f3d, sldprt, inventor, catia, creo, nx)
-# and its ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
-# `iges` writes IGES when "Export STEP and IGES with cadmpeg" is on (no IGES import route).
-cadmpeg-core = "=0.6.12"
-cadmpeg-ir = "=0.6.12"
-cadmpeg-registry = { version = "=0.6.12", default-features = false, features = ["fcstd", "iges", "rhino", "step", "usd"] }
 
 # fonts (sketch text outlines; MIT OR Apache-2.0, pure Rust)
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "variable-fonts"] }
@@ -169,19 +235,103 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 resvg = { version = "0.50", default-features = false }
 # build scripts: reads the icon palette (MIT OR Apache-2.0)
 toml = "1"
+# the one embedded script language, used only by crates/script (docs/design/scripting.md; MIT OR
+# Apache-2.0, pure Rust, builds for wasm). No clock (it panics on wasm) and no custom syntax.
+# Modules stay on for command namespaces (the engine installs no module resolver and disables
+# `import`), closures for `list.filter(|x| ...)`. Never `unchecked`: the limits need it off.
+rhai = { version = "1.27", default-features = false, features = ["std", "sync", "no_time", "no_custom_syntax"] }
+# TypeScript code mode (RFC #32260), used only by crates/script: QuickJS-NG through rquickjs (MIT;
+# the C engine is compiled with the crate's own wasm libc for the web build, which needs clang), and
+# oxc's TypeScript parser (MIT), which the stripper uses to blank types in place. Only `std` (eval
+# file names): no module loader, no quickjs-libc (no file, network or process), no `parallel`.
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
+oxc_allocator = "=0.161.0"
+oxc_ast = "=0.161.0"
+oxc_ast_visit = "=0.161.0"
+oxc_parser = "=0.161.0"
+oxc_span = "=0.161.0"
+oxc_syntax = "=0.161.0"
 
 # ui
 # default_fonts: the built-in Hack is the UI's symbol fallback (#2955); 0.37 no longer turns it on.
-egui = { version = "0.37", features = ["default_fonts"] }
-eframe = { version = "0.37", default-features = false, features = ["persistence"] }
+egui = { version = "0.38", features = ["default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["persistence"] }
 # Instant/SystemTime that also work in the browser (std panics on wasm32-unknown-unknown).
 web-time = "1"
-egui-wgpu = "0.37"
+egui-wgpu = "0.38"
 # the wgpu egui-wgpu uses, for compute (crates/gpu); backends come from the apps' features
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 naga = { version = "30", default-features = false }
 pollster = "0.4"
 rfd = "0.17"
+
+# Third-party crates that used to be declared crate by crate (docs/dependencies.md). Each entry
+# holds the version only; the crates that use it keep their own features. getrandom 0.3 stays
+# in crates/control: the table has one entry per name, and the doc and ui-egui crates use 0.2.
+# The cadmpeg crates stay in crates/cadmpeg: only it and solidcore-cadir may name them
+# (`cargo xtask layers`), and both pin the same exact version.
+arboard = { version = "3.6", default-features = false }
+backtrace = "0.3"
+block2 = "0.6"
+cap-std = "4"
+cavalier_contours = { version = "0.9.0", default-features = false }
+dhat = "0.3.3"
+egui-winit = { version = "0.38", default-features = false }
+either = { version = "1", default-features = false }
+getrandom = "0.2"
+harfrust = "0.12"
+hidapi = { version = "2.6.7", default-features = false }
+interprocess = "2.4"
+js-sys = "0.3"
+keyring = { version = "3.6", default-features = false }
+libc = "0.2"
+memchr = "2"
+minisign-verify = "0.3"
+muda = { version = "0.21.2", default-features = false }
+num-traits = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false }
+objc2-core-foundation = { version = "0.3", default-features = false }
+objc2-core-graphics = { version = "0.3", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false }
+objc2-metal = { version = "0.3", default-features = false }
+objc2-quartz-core = { version = "0.3", default-features = false }
+objc2-quick-look-thumbnailing = { version = "0.3", default-features = false }
+objc2-quick-look-ui = { version = "0.3", default-features = false }
+object = "0.40"
+percent-encoding = "2"
+proptest = { version = "1", default-features = false }
+rand = "0.8"
+raw-window-handle = "0.6"
+ron = "0.12"
+rustc-demangle = "0.1"
+rustix = { version = "1", default-features = false }
+rustls = { version = "0.23", default-features = false }
+same-file = "1.0.6"
+signal-hook = { version = "0.4.5", default-features = false }
+smallvec = "1"
+smed-client = "0.2.1"
+syn2 = { package = "syn", version = "2" }
+syn3 = { package = "syn", version = "3" }
+sys-locale = "0.3.2"
+tempfile = "3.27"
+toml_edit = "0.25"
+trash = "5.2.9"
+unicode-bidi = "0.3"
+unicode-normalization = { version = "0.1.26", default-features = false }
+unicode-properties = { version = "0.1.5", default-features = false }
+ureq = { version = "3.4", default-features = false }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wasmtime = { version = "48.0.12", default-features = false }
+wat = "1"
+web-sys = "0.3"
+windows-sys = "0.61"
+winit = { version = "0.30", default-features = false }
+winreg = "0.56"
+wit-component = { version = "0.254", default-features = false }
+x11rb = { version = "0.13", default-features = false }
+zbus = { version = "5", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -206,6 +356,35 @@ print_stderr = "deny"
 opt-level = 2
 debug = false
 
+# cavalier_contours checks its own boolean's intermediate slices with debug assertions, and
+# hostile Gerber input trips one (io's `gerber::tests::hostile_input_never_panics`). CI's `ci`
+# profile and the release builds have no debug assertions, so the dev build leaves them out of
+# this crate too.
+[profile.dev.package.cavalier_contours]
+debug-assertions = false
+
+# cadmpeg (FreeCAD, Rhino and OpenUSD import; STEP and IGES export) at opt-level 1 in dev builds:
+# 332 CPU-s to compile instead of 517 at opt-level 2, and decoding the FreeCAD and Rhino fixtures
+# takes the same time (104 ms at 2, 101 ms at 1; opt-level 0 took 745 ms). At opt-level 1 the
+# registry reuses the codecs' generic code instead of compiling its own copy (80 s to 4 s).
+# Dev builds only: the `ci` profile keeps opt-level 2 below.
+[profile.dev.package.cadmpeg-ir]
+opt-level = 1
+[profile.dev.package.cadmpeg-registry]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-freecad]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-iges]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-rhino]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-step]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-usd]
+opt-level = 1
+[profile.dev.package.cadmpeg-measure]
+opt-level = 1
+
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
@@ -226,6 +405,31 @@ opt-level = 2
 # downloads. Our own crates keep theirs, so a backtrace still names file:line in them.
 debug = false
 
+# The engine without optimisation: it and what waits for it are the end of the build. In five pairs
+# of runs a merge batch's build took 15.6 min instead of 19.5. All tests together need about 13 %
+# more processor time, so build and tests end about 2 min sooner. The app (solidcraft-ui-egui) stays
+# at 1: its own tests would take about 40 % longer.
+[profile.ci.package.solidcraft-engine]
+opt-level = 0
+
+# The `ci` profile inherits dev's per-crate settings; CI keeps cadmpeg at opt-level 2, as before.
+[profile.ci.package.cadmpeg-ir]
+opt-level = 2
+[profile.ci.package.cadmpeg-registry]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-freecad]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-iges]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-rhino]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-step]
+opt-level = 2
+[profile.ci.package.cadmpeg-codec-usd]
+opt-level = 2
+[profile.ci.package.cadmpeg-measure]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -243,9 +447,113 @@ inherits = "release"
 lto = false
 incremental = true
 
+# The browser build's release profile (apps/solidcraft-web/index.html picks it): every visit
+# downloads the wasm, so most crates are built for size. The crates below do the geometry, solve
+# sketches and draw the view and the interface, so they stay built for speed. Native builds use
+# `release`.
+[profile.web-release]
+inherits = "release"
+opt-level = "s"
+# No line tables: wasm-bindgen and wasm-opt drop them, so the shipped files never had them, and
+# the web build installs no crash hook that would read them. Without them the wasm the linker
+# writes is 304 MB instead of 1.08 GB, and the link needs about 5 GB less memory.
+debug = false
+
+[profile.web-release.package.solidcore]
+opt-level = 3
+[profile.web-release.package.solidcore-kernel]
+opt-level = 3
+[profile.web-release.package.solidcore-sweep]
+opt-level = 3
+[profile.web-release.package.solidcore-blend]
+opt-level = 3
+[profile.web-release.package.solidcore-offset]
+opt-level = 3
+[profile.web-release.package.solidcore-deform]
+opt-level = 3
+[profile.web-release.package.solidcore-forms]
+opt-level = 3
+[profile.web-release.package.solidcore-faceted]
+opt-level = 3
+[profile.web-release.package.solidcore-hlr]
+opt-level = 3
+[profile.web-release.package.solidcore-develop]
+opt-level = 3
+[profile.web-release.package.solidcore-threads]
+opt-level = 3
+[profile.web-release.package.solidcore-local]
+opt-level = 3
+[profile.web-release.package.solidcore-meshfit]
+opt-level = 3
+[profile.web-release.package.solidcore-cadir]
+opt-level = 3
+[profile.web-release.package.solidcore-convert]
+opt-level = 3
+[profile.web-release.package.solidcore-ops]
+opt-level = 3
+[profile.web-release.package.solidcore-record]
+opt-level = 3
+[profile.web-release.package.solidcore-step]
+opt-level = 3
+[profile.web-release.package.solidcore-tess]
+opt-level = 3
+[profile.web-release.package.solidcraft-kernel]
+opt-level = 3
+[profile.web-release.package.solidcraft-kernel-solidcore]
+opt-level = 3
+# The feature crates that hold geometry maths.
+[profile.web-release.package.solidcraft-feature-sheet-metal]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-cam]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-forms]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-cell-grid]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-contact]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-drawing]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-fabrication]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-frames]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-holes]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-plastic]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-shaft-spline]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-weld]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-mesh-fit]
+opt-level = 3
+[profile.web-release.package.solidcraft-geom]
+opt-level = 3
+[profile.web-release.package.solidcraft-math]
+opt-level = 3
+[profile.web-release.package.solidcraft-smlib]
+opt-level = 3
+[profile.web-release.package.solidcraft-render]
+opt-level = 3
+[profile.web-release.package.solidcraft-sketch]
+opt-level = 3
+[profile.web-release.package.egui]
+opt-level = 3
+[profile.web-release.package.epaint]
+opt-level = 3
+[profile.web-release.package.emath]
+opt-level = 3
+
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]
-# egui 0.37.0, vendored with `git subtree` so SolidCraft can carry its own changes (vendor/README.md).
+# wgpu 30.0.2 opens an empty Vulkan descriptor pool, which crashes older Intel drivers
+# (#10670). Use wgpu's v30 backport (gfx-rs/wgpu#10985) until the next 30.x release.
+# Keep direct users of naga on the same source as wgpu.
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "b658cd09d1bbf66c65bd7cdcbd74647982ed9930" }
+naga = { git = "https://github.com/gfx-rs/wgpu", rev = "b658cd09d1bbf66c65bd7cdcbd74647982ed9930" }
+
+# egui 0.38.1, vendored with `git subtree` so SolidCraft can carry its own changes (vendor/README.md).
 # egui-wgpu keeps OpenGL pipelines, resolve textures and CAD callbacks at the same safe sample count.
 ecolor = { path = "vendor/egui/crates/ecolor" }
 eframe = { path = "vendor/egui/crates/eframe" }

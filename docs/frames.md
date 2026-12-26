@@ -19,7 +19,7 @@ copes with printable DXF templates. Welds and the cut list follow.
    line or arc. Enable **One Continuous Member** to make a connected tangent line–arc–line run
    into one tube. Select its segments in path order. Repeat for another physical member.
 4. **Trim them**: **Trim/Extend** (WELDMENTS › MODIFY, `frame.trim`) butts members against the
-   members they meet, or trims or extends them to a plane or face (below).
+   members they meet, or trims or extends them to a plane, face, line or point (below).
 
 ```json
 {"command": "frame.member", "params": {"sketch": "Frame", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}}
@@ -148,10 +148,12 @@ members and point pairs retain Auto, corner, fitting and gap behavior described 
   dimension of the profile, the **Anchor**, **Mirror** or **Angle** keeps them and moves the
   member to keep them (Bottom Middle with Offset B `50 mm` on a 40 mm tube, then a height of
   60 mm: the tube's bottom stays 50 mm from its line; Anchor **Top Middle** then puts its top
-  there). They are saved as the member's `locate` (the point of the section on the line), so
-  **Edit Feature** shows a member made with `locate` as the offsets from its anchor, and a
-  member placed by its anchor alone with both offsets empty (OK then adds no `locate`). Offsets that
-  cannot be applied (the point on the line would be past the largest profile, 10000 mm, or the
+  there). They are saved as the member's `offset`, measured from the anchor, so the member also
+  keeps them when a parameter changes the size of its section later. **Edit Feature** shows a member
+  made with `locate` as the offsets from its anchor too; it keeps its `locate` until you type an
+  offset or change its **Anchor** or the size of its profile. A member placed by its anchor alone has both offsets
+  empty. Offsets that
+  cannot be applied (more than 20000 mm, or the
   section cannot be laid out) are refused at **OK**, naming Offset A and Offset B; a value that
   is not a length yet leaves the section where it was until it is one.
 - **Hot points**: while the dialog is open, the view draws the section at the start of the first
@@ -183,13 +185,15 @@ members and point pairs retain Auto, corner, fitting and gap behavior described 
   lines, **Anchor**, **Angle**, **Mirror** and **Name** (uprights turned one way, rails another).
   **New Group** starts an empty group and shows it; click a group to show and edit it, **Remove
   Group** removes the one shown. A line belongs to one group only.
-  Several groups currently require **None**, with no corner overrides, point pairs, **Flip**,
-  **Fit Ends**, **Coped** or weld gap. Unsupported combinations report an error and keep the
-  selected settings; they are not silently dropped. Use separate Frame Members for joined
-  corners or point pairs. A single group uses the normal flat form and retains all corner,
-  pair and finishing options. Later flat frames can fit their ends to earlier grouped members,
-  using each group's actual anchor, mirror and rotation. **Offset A**, **Offset B** and the hot
-  points act on the group shown and are kept with it.
+  With a **Corner Type** other than None, or Corner Overrides, the groups are one frame: their
+  corners are finished across the groups exactly as in a frame of one group, and a Corner Override
+  between a member of one group and a member of another sets that one joint's type, Flip and
+  **Gap**. The groups then share one section, so they must agree on **Mirror** (turn a group with
+  **Angle** instead). Under None each group is laid on its own, as before, and **Flip**, **Fit
+  Ends**, **Coped** and the weld gap are refused. Point pairs still need a Frame Member of their
+  own. Later flat frames can fit their ends to earlier grouped members, using each group's actual
+  anchor, mirror and rotation. **Offset A**, **Offset B** and the hot points act on the group shown
+  and are kept with it.
 - The preview shows the members as you change the values. **Edit Feature** reopens the dialog with
   the feature's values; the members keep their names through the edit, and a new **Name**
   renames them all. A member made with a whole profile sketch keeps it (the **Section** row shows
@@ -249,7 +253,9 @@ A corner sharper than 5 degrees inside is refused: "Corner at (x, y, z) is too s
   largest piece on its own side of the through member, and a member that lies wholly inside the
   through member is refused.
 
-**Corner Overrides** (`corners`) give single corners their own type, member order and weld gap.
+**Corner Overrides** (`corners`) give single corners their own type, member order, weld gap and
+Coped (`coped` on the entry; empty: the frame's), so one butt can be coped and the next left plain.
+Where three or more members end, the corner's Coped goes for the ones fitted against its first two as well.
 Each is saved by the ids of the members that meet there, in order (a line's id, or a pair's
 `pair1`, `pair2`…; a point where three or more end takes an override only under Auto), not by the
 point, so it survives a dimension change while the members still meet. The first member runs
@@ -270,7 +276,10 @@ where three or more end.
 In the dialog, a box drag in the view picks the frame sketch's straight lines (not construction,
 projected lines or arcs), and the corner points when Corner Overrides is active (Shift adds). Each
 override is one row, **Corner 1**, **Corner 2**… in pick order: its type, its **Flip** (greyed for
-None and Mitre) and a bin that removes it, with a **Gap** row under it. The arrow on the Corner
+None and Mitre) and a bin that removes it, with a **Gap** row and a **Coped** row under it (Coped
+greyed but for a Butt or Auto corner; left alone it follows the frame's Coped, and it is saved only
+where it differs). With two or more corners picked, **All n corners** rows above them give
+them all one type, Gap and Coped at once (the type shows a dash while they differ). The arrow on the Corner
 Overrides line folds the rows away; picking another corner opens them again. Pointing at an overridden corner in the view lights
 its row (or the Corner Overrides line while the rows are folded).
 
@@ -337,6 +346,16 @@ is fitted to the sketch tubes and the first.
 In the dialog a point-to-point tube is one **Path** row ("Tube n: a → b"). A first point waits with the
 prompt "Pick the second point" and is not a row yet.
 
+Pointing at a **Path** row lights its member in the view, and pointing at a member lights its row,
+scrolled into view while the list is open. The Endplate Connector's **Member Ends** rows and their
+plates light each other the same way. In both lists a click in the view on something already picked,
+or on its member or plate, keeps it and marks its row until the pointer is on another row or item;
+a member stands for its whole row, a tube between two points too. The row's ✕, or Ctrl+click in the
+view (Shift+click too, unless Preferences make Shift only add), takes it out. Ctrl also hides the
+preview, so a Ctrl+click lands on what the member or plate covers: the sketch line or the end face.
+A curved path lights only through its first curve's row, and a continuous path through none. Like every list of picked
+items, these show ten rows before they scroll.
+
 **Lined-up sections.** Under Auto the sections of all tubes are lined up: up is the sketch's normal
 and the outer tubes run round the outline anticlockwise, so square and rectangular sections meet wall
 to wall in any plane. A tube drawn against that direction is reversed; its face names stay the same.
@@ -367,7 +386,10 @@ later piece is named `<tube's name> · <name of the tube that cut it>`, its id `
 line or pair id, X the cutting tube's; where the cutting tube is a piece of a crossing, X and the
 name are its line's, so a crossing elsewhere on that line renames nothing). A piece wholly inside the
 cutting tube is dropped; one that sticks out is kept. With Fit Ends to Earlier Frames, every tube
-also gives way where it overlaps an earlier Frame Member's tube or a copy of one, which never changes. X is then `<feature id>:<member
+also gives way where it overlaps an earlier Frame Member's tube or a copy of one, which never changes; a
+piece split off there that lies wholly past its line's start or end (a corner or a fit inside the earlier
+tube built the member on through it and out) is dropped too, so nothing sticks out of the frame, unless every
+piece lies past: then all are kept, as the member is never dropped whole this way. X is then `<feature id>:<member
 id>` for an earlier Frame Member's own tube, so renaming that tube keeps the piece's id, or the body
 name of a Move, Mirror or Pattern copy; the piece's name uses the tube's body name either way.
 None leaves overlaps as they are. Split pieces behave like crossing pieces: their names are pinned
@@ -385,7 +407,12 @@ inside an earlier tube, or on two of them, is fitted rather than jointed, and br
 corner are fitted to each other. So is a corner of tubes in no sketch plane that lies inside an earlier
 tube or one of this frame's own sketch tubes. On a Mitre or Butt frame only free ends (ends at
 no corner) are fitted, to this frame's tubes before them in drawing order too, whether or not an
-earlier Frame Member exists; None never fits. Earlier tubes are never changed. A tube whose end is fitted
+earlier Frame Member exists; None never fits. An open section's free end that meets or nears an earlier
+member is built on across its open side to the leg or web beyond. So is a box tube's, round tube's or
+bar's free end that, as drawn, meets an earlier open section (an angle, a channel, an I-beam), where that
+changes its fit: a box tube at an angle to an I-beam lies flat on its web. Such an end that meets nothing
+as drawn, however near, is left as drawn, and one meeting only earlier box tubes, round tubes or bars is
+only cut. Earlier tubes are never changed. A tube whose end is fitted
 so deep that its middle lies inside the earlier tube keeps what comes out of it; one wholly inside fails.
 
 **Overrides.** Under Auto a `corners` entry may name any points where two or more tubes meet:
@@ -471,7 +498,7 @@ tubes that overlap takes no `gap`: an overlap is notched, not welded".
 
 **Member order.** An override is saved as `{"members": [{"line": "l1"}, {"line": "l2"}], "kind":
 "butt", "gap": "2 mm"}`: its members in order (a line's id or a pair's `pair1`…), its `kind` (`auto`,
-`none`, `mitre` or `butt`) and its `gap` only when it has one. The order is fixed and decides the
+`none`, `mitre` or `butt`), and its `gap` and `coped` only when it has them. The order is fixed and decides the
 build, whatever later sketch edits do to the members' lengths:
 
 - Two members: the first runs through a Butt (coped or not) and is Auto's long tube at a butt or
@@ -508,9 +535,10 @@ are its UI) sets, changes or removes one override of a Frame Member in place, as
 - `members`: 2 to 1000 line or pair ids (or `{feature?, line}`), in order, which must meet at a
   corner, crossing or overlap of the frame ("a corner override is not at a corner of the frame"). A
   piece of a crossing (`L>X`) is refused, as in `frame.member`: name its line.
-- `kind`: `auto` (the default), `none`, `mitre` or `butt`. `flip` and `gap` as above.
+- `kind`: `auto` (the default), `none`, `mitre` or `butt`. `flip` and `gap` as above. `coped`: a butt
+  here copes the butting tube, and every further member fitted there (default: the frame's `coped`).
 - `remove: true` takes away the override of these members (in any order), and the corner goes back
-  to the frame's own rules; `kind`, `flip` or `gap` with it is refused. It also removes an override
+  to the frame's own rules; `kind`, `flip`, `gap` or `coped` with it is refused. It also removes an override
   whose members no longer meet after a sketch edit.
 
 It replaces the override of the same members (in any order) or adds one, and returns the edited
@@ -563,6 +591,10 @@ placement axes, expressions and hole-pattern limits.
   with the section when its size changes; a located point does not, so a member stays attached at
   the same point of its section (`[0, 0]` keeps an angle's heel on the line whatever its leg
   lengths). Edit Feature keeps it.
+- `offset`: `[a, b]`, how far the profile is moved from its `anchor`, in mm along its own axes as
+  drawn (Offset A and Offset B). It is measured from the anchor at every rebuild: a beam whose top is
+  30 mm below its line (`"anchor": "top", "offset": [0, -30]`) stays there when its height changes.
+  Give `locate` or `offset`, not both.
 - **Orientation**: the profile's y points up (world +Z) as far as the line allows and its x is
   square to the line and to y (x × y runs along the line, so on a line along +X the profile's x is
   world +Y); a vertical member's x is world +X. `angle` (an angle expression) turns the profile
@@ -583,11 +615,22 @@ placement axes, expressions and hole-pattern limits.
   A continuous member uses `names: {"$path": "Main hoop"}` so its name survives reversing
   the path or changing the first selected segment.
 
-- `groups` (`[{lines, anchor?, locate?, angle?, mirror?, body_name?}]`): several groups of lines
+- `groups` (`[{lines, anchor?, locate?, offset?, angle?, mirror?, body_name?}]`): several groups of lines
   in the feature's one profile, each placed and named its own way. Each group lists its lines, and
-  no line is in two groups. With `groups`, give `lines`, `anchor`, `locate`, `angle`, `mirror` and
-  `body_name` in each group, not beside them. A feature with one group saves as before, so designs without
-  groups don't change.
+  no line is in two groups. With `groups`, give `lines`, `anchor`, `locate`, `offset`, `angle`, `mirror`
+  and `body_name` in each group, not beside them. A feature with one group saves as before, so designs without
+  groups don't change. `corner`, `corners`, `flip`, `fit_ends`, `coped` and `gap` stay beside the
+  groups and finish the whole frame (a `corners` entry may list lines of different groups); with
+  them every group has the same `mirror`.
+- **End finishes.** Each build records how it finished both ends of every body it made, at its line's start and
+  end (`ModelState::member_ends`, by the feature): `plane` (a mitre, butt or angled butt cut, set back by the
+  weld gap: its origin and its normal, pointing into the member), `coped` (a Coped Butt's short tube), `fitted`
+  (cut to the tubes it meets: a butt's short tube under Auto, a T-junction, a third end at a point, a crossing,
+  an end fitted to an earlier frame, or the end of a piece where an overlapping tube split it) or `square`. A cut
+  list reads its end angles from it. An overlap notch is not recorded, nor an end an overlap cuts away: that
+  end keeps its own finish. Later features (End Cap, cuts, Trim/Extend) do not change the record: a member
+  `frame.trim` trims or extends keeps its new end planes on its member record (`ModelState::frame_member`, normals
+  out of the member). Stock along a path or an arc records no ends.
 
 ### A bent chassis tube
 
@@ -651,6 +694,28 @@ terminal frames. A continuous member consisting of one straight line retains bot
 (`path` for a face in another occurrence). Give the inset as `offset` (a length) or `ratio`, not
 both. **Edit Feature** reopens the dialog with the faces and values.
 
+## A member's own turn
+
+In **Edit Frame Member**, each line of the Path list has a small angle box and a ↻ button: the box
+is that member's own turn and ↻ turns it another 90°. A turn other than 0 shows in the accent
+colour. The command takes it as `turns`, by line or pair id, in degrees, and saves it in the
+feature, so it lasts through save, undo and edits.
+
+- The row's turn is **about the centre of the profile's box**, as Rotate Member turns a member: the
+  member stays where it is, and a channel turned 180° keeps its place with its open side flipped.
+- The group's **Angle** turns the profile **about the anchor** (the point on the line). The two
+  orientations add, but the pivots differ: with an anchor off the centre, a 90° row turn moves the
+  section off its line's corner.
+- The turn is applied before corners, crossings and fits, so members that butt, mitre or are
+  fitted against the turned member meet its real faces; Trim/Extend, Fit Ends to Earlier Frames and
+  the Endplate Connector see it turned. A Rotate step's turn adds to it.
+- Straight members only, as for Rotate Member: a turn on an arc, or on a continuous member other than one straight line,
+  is refused (not supported yet), and the dialog shows no box on arc rows or a continuous member's rows.
+
+```json
+{"command": "frame.member", "params": {"sketch": "Frame", "profile": {"kind": "channel", "height": 200, "width": 90, "web": 7, "flange": 14}, "anchor": "top_right", "turns": {"l1": 180, "l3": 180}}}
+```
+
 ## Rotate Member
 
 **Rotate Member** (WELDMENTS › MODIFY, `frame.rotate_member`) turns one member about its own line
@@ -666,8 +731,16 @@ centre of its profile's bounding box, so it stays where it is.
   may be a straight edge, a sketch line or an axis; a line along the member, or a curve, is refused.
 - A side can lie parallel to a line in two ways, 180° apart. The command takes the one nearest the
   member's current turn; to get the other, type the angle yourself and add 180.
+- **Line 1** and **Line 2** move the turned member square to its own line, without tilting it, until its outside just
+  touches both, seen along the member. It stays on the side of each line its centre is on. With only one of them
+  picked, the Parallel To line is the second; with no Parallel To either, the member moves straight to the one line.
+  The outside is the profile's real outline, rounded corners included. Lines that are parallel, run along the member
+  or pass through its centre are refused.
+- The move is worked out once and stored as **Move Across** and **Move Up**, along the profile's x and y as they lie
+  before this turn; the lines are not stored. Edit the two lengths, or set them to 0 to put the member back on its
+  line. Its corners, trims, end caps and connectors follow it.
 - Each OK adds one **Rotate** step to the timeline after the Frame Member. A later step for the
-  same member wins over an earlier one. A step whose angle does not evaluate reports its error
+  same member wins over an earlier one, its move included. A step whose angle or move does not evaluate reports its error
   alone, and the member stays as the steps before it left it.
 - Names don't change: the member keeps its body name, and its end caps and other references follow.
 - Members inside components are not supported yet: the command refuses a member in another
@@ -680,17 +753,14 @@ centre of its profile's bounding box, so it stays where it is.
 
 `face` is a pick as the view makes it (a world point on the face, its body and face index);
 `parallel_to` is a `{sketch, curve}` line or an edge or axis pick. Give `angle` or `parallel_to`;
-when both are given, `parallel_to` wins. **Edit Feature** reopens the step with its angle.
+when both are given, `parallel_to` wins. `line_1` and `line_2` take the same picks as `parallel_to`; without them
+`move_across` and `move_up` give the move (default 0). **Edit Feature** reopens the step with its angle and move.
 
 ## Trim/Extend
 
-General Trim/Extend currently accepts unjointed Frame Members: **None**, without corner overrides,
-**Fit Ends** or **Coped**. It refuses members made with Auto, Mitre, Butt, overrides, fitted ends
-or copes, both as members to trim and as member targets. Rebuilding their original stock would
-discard their existing cuts. Their ordinary Frame Member and Multi-Trim Corner operations stay
-available. A planar face on such a member can still be used as a plane target.
-
-**Trim/Extend** (WELDMENTS › MODIFY, `frame.trim`) moves the ends of members to what they meet:
+**Trim/Extend** (WELDMENTS › MODIFY, `frame.trim`) moves the ends of members to what they meet.
+It takes jointed, fitted, coped and split members as well as plain ones, both to trim and as
+targets: the end it moves is rebuilt, and the member's other end keeps its corner cut, fit or cope.
 
 - **Another member** (a butt joint): the end stops flat against that member's side. The side is
   worked out from the other member's line and profile, not from a face of its body, so the joint
@@ -699,6 +769,14 @@ available. A planar face on such a member can still be used as a plane target.
   face that slants across the member cuts its end at that slant. A face is attached as a sketch on
   it is, so the trim follows the face: make the plate under a post thicker and the post stands on
   its new top.
+- **A straight line**: a straight model edge (a member's too), a sketch line or an axis. The end is
+  cut in the plane through the line that comes nearest square to the member: square to it when
+  the line is, otherwise slanted through it. Trim a tube that meets an I-beam at an angle to the
+  edge along the beam's web and its whole end lies on the web.
+- **A point**: a vertex (a member's corner too), a sketch point, a construction point or the
+  origin. The end is cut square to the member through the point.
+- **A curved face or a body**: the end is run on past it and cut by the face's surface, or
+  coped to the body's real shape.
 
 A member trims or extends alike: an end short of its target grows to it. Each member keeps its
 body and its name, and later trims see it as it now is (trim the cross members to rails that were
@@ -707,6 +785,8 @@ themselves trimmed to the posts).
 ```json
 {"command": "frame.trim", "params": {"members": ["Rail", "Rail (2)", "Rail (3)", "Rail (4)"], "to": ["Post", "Post (2)", "Post (3)", "Post (4)"]}}
 {"command": "frame.trim", "params": {"members": ["Brace"], "to": {"plane": {"face": [0, 200, 500]}}, "gap": "1.5 mm"}}
+{"command": "frame.trim", "params": {"members": ["Tube"], "to": {"line": {"edge": [400, 2.25, 38.5]}}}}
+{"command": "frame.trim", "params": {"members": ["Rail"], "to": {"point": {"construct_point": "Stop"}}}}
 ```
 
 - `members`: the members to trim, each a member's body name or `{feature, line}` (its Frame Member
@@ -716,7 +796,15 @@ themselves trimmed to the posts).
   `side` one of `right`, `left`, `top`, `bottom` of its profile; by default the side the trimmed
   member meets), or `{plane}` as `sketch.create` takes it (`XY`, a construction plane,
   `{origin, normal}`, or `{face: [x, y, z]}` for a planar face, with `body`, `index` and `path` for
-  the exact face picked).
+  the exact face picked), or:
+  - `{line: …}`: a straight line, as `construct` reads one: `{edge: [x, y, z]}` (a straight model
+    edge through or nearest the point), `{sketch, curve}` (a sketch line) or `{axis: name}`;
+  - `{point: …}`: a point, as `construct` reads one: `{vertex: [x, y, z]}`, `{sketch, point}`,
+    `{construct_point: name}`, `{type: "origin"}` or a snap point;
+  - `{surface: {face: [x, y, z]}}`: a face, flat or curved, whose surface cuts the end;
+  - `{body: name}`: a body (a member's too) the end is coped to.
+
+  Edit Feature gives saved lines and points back as saved (`{type, …}`), and takes them so.
 - `end`: `auto` (the default: for each target, the end of the member nearer it), `start` or `end`.
 - `gap`: the weld gap between each end and its target, a length expression (default 0, at most
   1 m).
@@ -725,7 +813,9 @@ A member meets a member target when the line through the middle of its profile p
 target's profile and along the target's length; a plane it crosses. With several targets, each
 moves the end it meets, so one trim can butt every rail of a frame against its posts. It is refused,
 with the reason, when a member meets none of the targets, when two targets would move the same end
-(trim them in separate features), when a chosen side faces away from the member, and when the
+(trim them in separate features), when a chosen side faces away from the member, when a line target
+runs along the member (it gives no end) or is a round edge (only a straight edge is a line), when a
+curved face or body doesn't cut across the member's whole section, and when the
 member's body was changed after it was made (a hole drilled in it, say): a trim rebuilds the member
 from its line and profile, and would lose that change, so trim it before the features that change
 it. A changed member is also refused as a member target, because its sketch line and profile
@@ -737,11 +827,20 @@ are not supported yet.
 ### The Trim/Extend dialog
 
 - **Members**: pick the members to trim (their bodies or faces of them).
-- **To**: pick members, planar faces or planes. A face of an unmodified member selects that
-  member; a face on a modified member is kept as a planar-face target.
+- **To**: what each pick means:
+  - a member's body, or a face of an unmodified member: butt that member;
+  - a face on a modified member or on any other body: that face's plane, or its surface when it
+    is curved;
+  - a body that isn't a member: coped to it;
+  - a straight edge, of a member or any other body: that edge's line; a curved edge of an
+    unmodified member: butt that member;
+  - a corner (vertex), of a member or any other body: that point;
+  - a window: the edges it takes are lines, except that several edges of one unmodified member
+    are that member, so a window over the posts butts the rails against them;
+  - a plane, a sketch line or axis, a sketch or construction point: the plane, line or point.
 - **End** (Nearer End, Start, End) and **Gap** as above.
 - **Edit Feature** reopens the dialog with the trim's picks and values. Targets a pick can't show
-  (a member's chosen side, a face, a plane given by its origin and normal) are listed as **Keep:
+  (a member's chosen side, a face, a line, a plane given by its origin and normal) are listed as **Keep:
   n more targets**, kept while ticked; untick it to drop them all and pick again.
 
 ## Built-in profiles
@@ -825,3 +924,32 @@ Face indices in this example are illustrative: obtain the current exact picks fr
 The entire contact strip must fit on material on both finite faces. Oversize legs/thickness, holes crossing a contact strip, parallel faces and lost or replaced supports return an error. The supporting bodies stay separate and unchanged; the gusset is not a weld or a strength calculation. The first tool requires planar faces. Curved/coped supports and fastener patterns remain separate work.
 
 Edit Feature restores both exact picks and dimensions; preview, undo/redo and save/reopen use the same command. Frame-member supports also retain the producing sketch line, so another line cannot silently take over an attachment through a reused body name.
+
+## Joint plates
+
+`frame.joint_plate` lays a flat plate over the frame members meeting at a joint, such as the node
+of a truss where braces meet a chord. Pick a planar face of one member on the side the plate goes,
+and the 2 to 6 member bodies meeting there. The plate sits on the highest member face; its outline
+runs from member to member, each corner `reach` from the joint along its member. With
+`sides: both` a second plate goes under the lowest face. A member whose face stops 0.5 mm or more
+short of a plate gets a packer filling the gap; a thinner gap gets none and is reported. Hole
+lines along each member (`lines: one|two`) are cut through the plate and the packers, and
+`fit_holes` sets each member's reach to the shortest that fits that many holes. A member's holes
+stop `edge_distance` short of its own end, where the plate reaches past it. One feature can
+plate up to 64 joints; the bodies are named `Joint plate`, `Joint plate (2)`… with each joint's
+packers, `Joint plate packer N`, after its plates.
+
+```json
+{"command":"frame.joint_plate","params":{"joints":[{"face":{"body":"Chord","index":3,"face":[-400,0,50]},"members":[{"body":"Chord"},{"body":"Brace"},{"body":"Brace (2)"}]}],"reach":"260 mm","thickness":"10 mm","sides":"one","lines":"one","pitch":"60 mm"}}
+```
+
+The other settings are `edges` (`straight` or `arc`), `cutback` (corner cut-back), `setback`
+(edge set-back), `pattern` (`opposite` or `staggered` for two lines), `hole_diameter`,
+`edge_distance`, `gauge`, `end_clearance` and a member's own `reach`. `frame.joint_plate.check`
+`{feature}` reads a joint plate's layout without changing anything: the packers it adds, gaps too
+thin to pack, an arc refused or a cut-back limited, and members that can't fit their holes.
+
+The members must be rectangular or square hollow sections, square to the plate (not turned about
+their axes), parallel to it and meeting at one point within 0.5 mm. For now a joint plate makes
+no holes in the members, no welds and follows no rule set: hole sizes and distances are what you
+enter.

@@ -1,0 +1,52 @@
+[
+  {
+    "call": {
+      "command": "solid.boundary_fill",
+      "params": {
+        "cells": [
+          [
+            12.7,
+            "$V",
+            12.7
+          ]
+        ],
+        "tools": [
+          "A"
+        ]
+      }
+    },
+    "field": ".cells[]",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.boundary_fill): invalid parameters for `solid.boundary_fill`: `cells` must list 1…1000 points [x, y, z], one inside each cell"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

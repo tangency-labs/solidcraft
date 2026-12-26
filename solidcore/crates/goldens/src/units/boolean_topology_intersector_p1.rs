@@ -33,8 +33,7 @@
 //! partly filled outputs with an error.
 //!
 //! **Ordering.** `GetMappedBrepObjects` and `GetSubset` list objects in pointer-hash
-//! order upstream; both sides sort those lists by handle (plan hazard `ptr-hash`, see
-//! `plan/findings.md`).
+//! order upstream; both sides sort those lists by handle (plan hazard `ptr-hash`).
 //!
 //! **Deferred.** Everything that reaches `SmBrep::GetEdges` / `GetVertices`
 //! (`topology.brep_p1`: the common edge/vertex lists, the shell-vertex and wire/lamina
@@ -61,7 +60,9 @@ use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::{ObjectRef, ShapeMember};
 use solidcore::geom::solution_array::{ObjectKind, Solution, SolutionArray, SolutionObject};
-use solidcore::geom::tol::{update_object_tolerance, zone_tol3d, TopologyToUpdate, UNINIT_TOL};
+use solidcore::geom::tol::{
+    update_object_tolerance_within, zone_tol3d, TopologyToUpdate, UNINIT_TOL,
+};
 use solidcore::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use solidcore::intersect::curve_class::p5::ClassGeometryMut;
 use solidcore::intersect::curve_class::p6::{MergeContext, MergeIntervalBrep};
@@ -1576,6 +1577,20 @@ impl solidcore::topology::proto_topology::p3::BrepGlue<H> for Two {
     fn delete_edge(&mut self, k: &mut Kernel, brep: H, edge: H) -> solidcore::Result<()> {
         IntersectorBrep::brep_delete_edge(self, k, brep, edge)
     }
+    fn collapse_closed_edge(&mut self, k: &mut Kernel, brep: H, edge: H) -> solidcore::Result<()> {
+        if brep.kind != K_BREP || edge.kind != K_EDGE || edge.b != brep.b {
+            return Err(invalid("collapse closed edge owner mismatch"));
+        }
+        let slot = usize::try_from(brep.b).map_err(|_| invalid("bad B-rep"))?;
+        let b = self
+            .breps
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| invalid("absent B-rep"))?;
+        let mut state = solidcore::topology::brep::p2::ArenaNotifyState::new(b);
+        let mut env = state.env(None);
+        solidcore::topology::brep::p3::collapse_closed_edge(k, b, &mut env, eid(edge))
+    }
 }
 
 impl IntersectorBrep<H> for Two {
@@ -1785,6 +1800,7 @@ impl IntersectorBrep<H> for Two {
         this_gap: f64,
         this_tol: f64,
         check_gaps: bool,
+        neighbour_tol: f64,
     ) -> solidcore::Result<()> {
         let target = match topo.kind {
             K_VERTEX => TopologyToUpdate::Vertex(vid(topo)),
@@ -1793,7 +1809,15 @@ impl IntersectorBrep<H> for Two {
             _ => return Err(invalid("UpdateObjectTolerance of a non-topology object")),
         };
         let b = self.brep_m(topo)?;
-        update_object_tolerance(k, b, Some(target), this_gap, this_tol, check_gaps)
+        update_object_tolerance_within(
+            k,
+            b,
+            Some(target),
+            this_gap,
+            this_tol,
+            check_gaps,
+            neighbour_tol,
+        )
     }
     fn vertex_is_shell_vertex(&self, vertex: H) -> solidcore::Result<bool> {
         vx::is_shell_vertex(self.brep_r(vertex)?, vid(vertex))

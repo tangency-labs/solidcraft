@@ -1,5 +1,5 @@
 //! The record queries' cases, on records built as producers make them (moved with the queries
-//! from SolidCraft's `crates/develop`).
+//! from SolidCraft's `crates/feature-sheet-metal`).
 #![allow(
     clippy::disallowed_methods, // closed-form oracles and the forms' set-up, not ops geometry
     clippy::float_arithmetic,
@@ -18,6 +18,7 @@ use solidcore_record::brep::*;
 use solidcore_record::Vec3;
 
 use super::*;
+use solidcore::math::det;
 
 /// A record vector's length.
 fn len(v: Vec3) -> f64 {
@@ -468,13 +469,15 @@ fn queries_find_a_tetrahedrons_faces_from_its_record() {
     assert!(len(Vec3::new(n.x, n.y, n.z + 1.)) < 1e-12, "{n:?}");
     // From inside: down to the floor 0.1 away, and along x to the slanted face x + y + z = 1.
     let o = Vec3::new(0.1, 0.1, 0.1);
-    let down = q.ray(o, Vec3::new(0., 0., -1.), 1e-9).unwrap();
+    let down = q
+        .ray(o, Vec3::new(0., 0., -1.), 1e-9, f64::INFINITY)
+        .unwrap();
     assert!(
         down.first()
             .is_some_and(|h| h.1 == 0 && (h.0 - 0.1).abs() < 1e-12),
         "{down:?}"
     );
-    let along = q.ray(o, Vec3::X, 1e-9).unwrap();
+    let along = q.ray(o, Vec3::X, 1e-9, f64::INFINITY).unwrap();
     assert!(
         along
             .first()
@@ -546,7 +549,9 @@ fn queries_read_a_tube_side_on_its_form() {
         !q.face_contains(0, Vec3::new(1., 4., 9.), 1e-9),
         "past the top circle"
     );
-    let hit = q.ray(Vec3::new(1., 2., 5.5), Vec3::Y, 1e-9).unwrap();
+    let hit = q
+        .ray(Vec3::new(1., 2., 5.5), Vec3::Y, 1e-9, f64::INFINITY)
+        .unwrap();
     assert!(
         hit.first()
             .is_some_and(|h| h.1 == 0 && (h.0 - 2.0).abs() < 1e-12),
@@ -588,7 +593,7 @@ fn a_point_a_hair_inside_a_round_trim_is_on_its_face() {
     let q = Query::new(&b);
     assert!(q.face_contains(0, Vec3::ZERO, 1e-9), "the center");
     for k in 0..360 {
-        let (s, c) = f64::from(k).to_radians().sin_cos();
+        let (s, c) = det::sin_cos(f64::from(k).to_radians());
         let at = |r: f64| Vec3::new(r * c, r * s, 0.);
         assert!(
             q.face_contains(0, at(100. - 1e-6), 1e-9),
@@ -661,15 +666,39 @@ fn a_faces_boundary_is_measured_in_space() {
     );
 }
 
-/// A ray is not met with a torus face exactly yet, so it names the face instead of an answer that
-/// would leave the face out.
+/// A ray is not met with a torus face exactly yet, so one that may reach it names the face instead
+/// of an answer that would leave the face out; one passing clear of the torus's sphere (radius
+/// 5 + 1 about the origin) cannot meet it, and is answered.
 #[test]
 fn a_ray_names_a_face_it_cannot_meet_exactly() {
     let b = closed_band();
+    let q = Query::new(&b);
     assert_eq!(
-        Query::new(&b).ray(Vec3::new(0., 0., 0.5), Vec3::X, 1e-9),
+        q.ray(Vec3::new(0., 0., 0.5), Vec3::X, 1e-9, f64::INFINITY),
         Err(0)
     );
+    assert_eq!(
+        q.ray(Vec3::new(-20., 0., 10.), Vec3::X, 1e-9, f64::INFINITY),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        q.ray(Vec3::new(-20., 0., 5.5), Vec3::X, 1e-9, f64::INFINITY),
+        Err(0)
+    );
+    // Toward it, but stopping short of its sphere (which starts 14 along): answered.
+    assert_eq!(
+        q.ray(Vec3::new(-20., 0., 0.5), Vec3::X, 1e-9, 10.),
+        Ok(Vec::new())
+    );
+    // From inside its sphere, the first ray's start, with nothing past `accept` and within
+    // `reach` (or a bound that is no number): no meeting can count, so none is answered.
+    for (accept, reach) in [(1e-3, 0.), (1e-3, 1e-3), (1e-3, f64::NAN), (f64::NAN, 1.)] {
+        assert_eq!(
+            q.ray(Vec3::new(0., 0., 0.5), Vec3::X, accept, reach),
+            Ok(Vec::new()),
+            "{accept} {reach}"
+        );
+    }
 }
 
 /// A tetrahedron seen from above: its slanted face faces the viewer, its floor faces away and its
@@ -757,5 +786,187 @@ fn a_tubes_outline_across_its_axis_is_its_rims_near_halves() {
             (first.ends[1].y - second.ends[0].y).abs() > 3.9,
             "{first:?} {second:?}"
         );
+    }
+}
+
+/// A distance measured from an edge's points taken once is the one measured from scratch, bit for
+/// bit, at each sag the points are taken at: the tube's circles and seam, from points around
+/// them, on them, past their ends, far off and not a number; an edge the record lacks has none
+/// either way.
+#[test]
+fn a_distance_from_an_edges_points_taken_once_is_the_same() {
+    let b = tube();
+    let q = Query::new(&b);
+    let mut seed = 28_830u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64 * 16.0 - 4.0
+    };
+    let mut points: Vec<Vec3> = (0..200)
+        .map(|_| Vec3::new(next(), next(), next()))
+        .collect();
+    points.extend([
+        Vec3::new(3., 2., 3.),
+        Vec3::new(1., 2., 5.5),
+        Vec3::new(3., 2., 9.),
+        Vec3::new(1e300, -1e300, 0.),
+        Vec3::new(f64::NAN, 2., 3.),
+        Vec3::new(f64::INFINITY, 2., 3.),
+    ]);
+    for sag in [1e-6, 1e-4, 1e-2, 0.5] {
+        for e in 0..3 {
+            let sampled = q.edge_points(e, sag).unwrap();
+            for &p in &points {
+                let from = q.edge_distance_from(e, &sampled, p).map(f64::to_bits);
+                assert_eq!(
+                    from,
+                    q.edge_distance(e, p, sag).map(f64::to_bits),
+                    "edge {e} at {p:?}, sag {sag}"
+                );
+            }
+        }
+        assert_eq!(q.edge_distance(7, Vec3::new(1., 2., 3.), sag), None);
+    }
+    assert_eq!(q.edge_distance_from(7, &[], Vec3::new(1., 2., 3.)), None);
+}
+
+/// On an unfilleted T-junction (2 mm plate + 2 mm rib), the shrinking ball from `(0, 0, 0)` on
+/// the bottom face settles at exact radius `r = 1.25 mm` (diameter `2.50 mm`), touching the two
+/// concave root edges `(±1, 0, 2)`.
+#[test]
+fn t_junction_shrinking_ball_reaches_exact_2_50mm() {
+    let plate = crate::make_box([-15.0, -10.0, 0.0], [30.0, 20.0, 2.0]).unwrap();
+    let rib = crate::make_box([-1.0, -10.0, 2.0], [2.0, 20.0, 8.0]).unwrap();
+    let body = crate::boolean::boolean(plate, rib, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let rec = body.to_record().unwrap().0;
+    let q = Query::new(&rec);
+    for (f, face) in rec.faces.iter().enumerate() {
+        let ok = matches!(
+            face.surface,
+            Surface::Plane { .. } | Surface::PlaneThrough { .. }
+        );
+        assert!(ok, "face {f} surface is not Plane: {:?}", face.surface);
+    }
+    let p = Vec3::new(0.0, 0.0, 0.0);
+    let n = Vec3::new(0.0, 0.0, 1.0);
+    let accept = 1e-6;
+    let (hits, untested) = q.ray_known(p, n, accept, f64::INFINITY);
+    assert!(untested.is_none(), "hits={hits:?} untested={untested:?}");
+    let ray_t = hits[0].0;
+    assert!((ray_t - 10.0).abs() < 1e-6, "ray_t={ray_t}, hits={hits:?}");
+    // Also test a point on x = -15 (left end) and y = -10 (T-shaped front face).
+    for (pt, dir) in [
+        (Vec3::new(-15.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)),
+        (Vec3::new(0.0, -10.0, 1.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+    ] {
+        let (h, u) = q.ray_known(pt, dir, accept, f64::INFINITY);
+        assert!(
+            u.is_none(),
+            "ray from {pt:?} along {dir:?}: hits={h:?} untested={u:?}"
+        );
+        let r0 = 0.5 * h[0].0;
+        let c0 = Vec3::new(pt.x + dir.x * r0, pt.y + dir.y * r0, pt.z + dir.z * r0);
+        let (b0, bu) = q.closest_in_ball_known(c0, r0, accept);
+        assert!(
+            bu.is_empty(),
+            "ball from {pt:?} r={r0}: best={b0:?} untested={bu:?}"
+        );
+    }
+    let shrink = |q_pt: Vec3, r: f64| -> Option<f64> {
+        let (dx, dy, dz) = (q_pt.x - p.x, q_pt.y - p.y, q_pt.z - p.z);
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let proj = n.x * dx + n.y * dy + n.z * dz;
+        if !(d2 > accept * accept && proj > accept) {
+            return None;
+        }
+        let next = d2 / (2.0 * proj);
+        (next.is_finite() && next > 0.0 && next < r).then_some(next)
+    };
+    let mut r = 0.5 * ray_t;
+    for _ in 0..32 {
+        let tol = (1e-4 * r).max(1e-5);
+        let c = Vec3::new(p.x + n.x * r, p.y + n.y * r, p.z + n.z * r);
+        let (best, u) = q.closest_in_ball_known(c, r, accept);
+        assert!(u.is_empty(), "r={r} best={best:?} untested={u:?}");
+        let Some((d, _, pt)) = best else { break };
+        if d >= r - tol {
+            break;
+        }
+        let Some(r_next) = shrink(pt, r) else {
+            break;
+        };
+        r = r_next;
+    }
+    assert!((2.0 * r - 2.5).abs() < 1e-3, "diameter = {}", 2.0 * r);
+}
+
+/// On the tube's cylinder face (frame origin at z = 3, rims at z = 3 and z = 8, standard
+/// angle-in-u NURBS), `cylinder_angle_in_v` is `Some(false)` and `cylinder_axial_extent` reports
+/// `[0.0, 5.0]` from the frame origin within tolerance.
+#[test]
+fn cylinder_axial_extent_and_angle_in_v_read_a_tube_face() {
+    let b = tube();
+    let q = Query::new(&b);
+    assert_eq!(q.cylinder_angle_in_v(0), Some(false));
+    let ext = q.cylinder_axial_extent(0, 1e-5).unwrap();
+    assert!(ext.within_tolerance, "{ext:?}");
+    assert!(
+        ext.range[0].abs() < 1e-9 && (ext.range[1] - 5.0).abs() < 1e-9,
+        "{ext:?}"
+    );
+}
+
+/// `sharp_edge_side` distinguishes outward, inward, and unreadable/unclassifiable edges instead of
+/// collapsing failures and smooth edges into inward.
+#[test]
+fn sharp_edge_side_classifies_outward_inward_and_unreadable() {
+    let b = tetra();
+    let q = Query::new(&b);
+    for e in 0..b.edges.len() {
+        assert_eq!(q.sharp_edge_side(e, 0.05, 1e-6), Some(true), "edge {e}");
+    }
+    assert_eq!(q.sharp_edge_side(b.edges.len(), 0.05, 1e-6), None);
+    for angle in [0.0, f64::NAN, std::f64::consts::PI, 2.5] {
+        assert_eq!(q.sharp_edge_side(0, angle, 1e-6), None, "angle {angle}");
+    }
+
+    let mut inverted = tetra();
+    for shell in &mut inverted.shells {
+        if let Shell::Faces { faces, .. } = shell {
+            for f in faces {
+                f.forward = !f.forward;
+            }
+        }
+    }
+    let qi = Query::new(&inverted);
+    for e in 0..inverted.edges.len() {
+        assert_eq!(qi.sharp_edge_side(e, 0.05, 1e-6), Some(false), "edge {e}");
+    }
+
+    let mut bad_interval = tetra();
+    bad_interval.edges[0].interval = [f64::NAN, 1.0];
+    assert_eq!(
+        Query::new(&bad_interval).sharp_edge_side(0, 0.05, 1e-6),
+        None
+    );
+
+    let mut moved_face = tetra();
+    let f = moved_face.edges[0].uses[0].face as usize;
+    moved_face.faces[f].surface = Surface::Plane {
+        origin: [0., 0., 100.],
+        u_axis: [1., 0., 0.],
+        v_axis: [0., 1., 0.],
+    };
+    assert_eq!(Query::new(&moved_face).sharp_edge_side(0, 0.05, 1e-6), None);
+
+    let t = tube();
+    let qt = Query::new(&t);
+    for e in 0..t.edges.len() {
+        assert_eq!(qt.sharp_edge_side(e, 0.05, 1e-6), None, "tube edge {e}");
     }
 }

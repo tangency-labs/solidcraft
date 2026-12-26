@@ -11,7 +11,7 @@ fn main() {
         .and_then(|f| std::fs::read(f).ok())
         .and_then(|b| {
             let index = args.get(1)?.parse::<usize>().ok()?;
-            step_export::import(&b, &step_export::Limits::default())
+            solidcore_step_export::import(&b, &solidcore_step_export::Limits::default())
                 .ok()?
                 .bodies
                 .into_iter()

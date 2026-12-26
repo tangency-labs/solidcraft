@@ -1,0 +1,42 @@
+{
+  "en": {
+    "appearance.source_assigned": "Assigned",
+    "appearance.source_imported": "Imported",
+    "appearance.source_material": "Physical material"
+  },
+  "ar": {
+    "appearance.source_assigned": "معيّن",
+    "appearance.source_imported": "مستورد",
+    "appearance.source_material": "المادة الفيزيائية"
+  },
+  "de": {
+    "appearance.source_assigned": "Zugewiesen",
+    "appearance.source_imported": "Importiert",
+    "appearance.source_material": "Physikalisches Material"
+  },
+  "he": {
+    "appearance.source_assigned": "הוקצה",
+    "appearance.source_imported": "מיובא",
+    "appearance.source_material": "חומר פיזיקלי"
+  },
+  "ja": {
+    "appearance.source_assigned": "割り当て済み",
+    "appearance.source_imported": "インポート",
+    "appearance.source_material": "物理マテリアル"
+  },
+  "ko": {
+    "appearance.source_assigned": "지정됨",
+    "appearance.source_imported": "가져옴",
+    "appearance.source_material": "물리 재질"
+  },
+  "vi": {
+    "appearance.source_assigned": "Đã gán",
+    "appearance.source_imported": "Đã nhập",
+    "appearance.source_material": "Vật liệu vật lý"
+  },
+  "zh": {
+    "appearance.source_assigned": "已指定",
+    "appearance.source_imported": "已导入",
+    "appearance.source_material": "物理材质"
+  }
+}

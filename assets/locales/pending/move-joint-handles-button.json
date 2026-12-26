@@ -1,0 +1,42 @@
+{
+  "en": {
+    "move.joint_handles": "Joint Handles",
+    "move.joint_handles_hint": "Move the part along its joint with handles in the view, for this move only.",
+    "move.constrained_by_joint": "Constrained by joint"
+  },
+  "ar": {
+    "move.joint_handles": "مقابض المفصل",
+    "move.joint_handles_hint": "حرّك الجزء على طول مفصله بمقابض في العرض، لهذه الحركة فقط.",
+    "move.constrained_by_joint": "مقيّد بمفصل"
+  },
+  "de": {
+    "move.joint_handles": "Gelenkgriffe",
+    "move.joint_handles_hint": "Das Teil mit Griffen in der Ansicht entlang seines Gelenks bewegen, nur für diese Bewegung.",
+    "move.constrained_by_joint": "Durch Gelenk eingeschränkt"
+  },
+  "he": {
+    "move.joint_handles": "ידיות מפרק",
+    "move.joint_handles_hint": "הזזת החלק לאורך המפרק שלו עם ידיות בתצוגה, להזזה זו בלבד.",
+    "move.constrained_by_joint": "מוגבל על ידי מפרק"
+  },
+  "ja": {
+    "move.joint_handles": "ジョイントハンドル",
+    "move.joint_handles_hint": "この移動に限り、ビュー内のハンドルで部品をジョイントに沿って移動します。",
+    "move.constrained_by_joint": "ジョイントで拘束"
+  },
+  "ko": {
+    "move.joint_handles": "조인트 핸들",
+    "move.joint_handles_hint": "이번 이동에 한해 뷰의 핸들로 부품을 조인트를 따라 이동합니다.",
+    "move.constrained_by_joint": "조인트로 구속됨"
+  },
+  "vi": {
+    "move.joint_handles": "Tay nắm khớp",
+    "move.joint_handles_hint": "Di chuyển chi tiết dọc theo khớp bằng tay nắm trong khung nhìn, chỉ cho lần di chuyển này.",
+    "move.constrained_by_joint": "Bị ràng buộc bởi khớp"
+  },
+  "zh": {
+    "move.joint_handles": "关节手柄",
+    "move.joint_handles_hint": "仅针对本次移动，使用视图中的手柄沿关节移动零件。",
+    "move.constrained_by_joint": "受关节约束"
+  }
+}

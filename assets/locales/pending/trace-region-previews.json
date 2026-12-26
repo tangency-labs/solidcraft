@@ -1,0 +1,38 @@
+{
+  "en": {
+    "browser.trace_preview_failed": "The region preview could not be prepared. Trace still checks the image.",
+    "browser.trace_preview_loading": "Updating region preview…"
+  },
+  "ar": {
+    "browser.trace_preview_failed": "تعذّر إعداد معاينة المنطقة. لا يزال التتبع يتحقق من الصورة.",
+    "browser.trace_preview_loading": "جارٍ تحديث معاينة المنطقة…"
+  },
+  "de": {
+    "browser.trace_preview_failed": "Die Bereichsvorschau konnte nicht vorbereitet werden. Beim Nachzeichnen wird das Bild weiterhin geprüft.",
+    "browser.trace_preview_loading": "Bereichsvorschau wird aktualisiert…"
+  },
+  "fr": {
+    "browser.trace_preview_failed": "La prévisualisation de la région n’a pas pu être préparée. Le tracé vérifie toujours l’image.",
+    "browser.trace_preview_loading": "Actualisation de la prévisualisation…"
+  },
+  "he": {
+    "browser.trace_preview_failed": "לא ניתן היה להכין את התצוגה המקדימה של האזור. פעולת המעקב עדיין בודקת את התמונה.",
+    "browser.trace_preview_loading": "מעדכן את התצוגה המקדימה של האזור…"
+  },
+  "ja": {
+    "browser.trace_preview_failed": "領域のプレビューを準備できませんでした。トレース時には引き続き画像を検証します。",
+    "browser.trace_preview_loading": "領域のプレビューを更新中…"
+  },
+  "ko": {
+    "browser.trace_preview_failed": "영역 미리보기를 준비하지 못했습니다. 추적할 때는 계속 이미지를 검사합니다.",
+    "browser.trace_preview_loading": "영역 미리보기 업데이트 중…"
+  },
+  "vi": {
+    "browser.trace_preview_failed": "Không thể chuẩn bị bản xem trước vùng. Khi đồ lại, ảnh vẫn được kiểm tra.",
+    "browser.trace_preview_loading": "Đang cập nhật bản xem trước vùng…"
+  },
+  "zh": {
+    "browser.trace_preview_failed": "无法准备区域预览。描摹时仍会检查图像。",
+    "browser.trace_preview_loading": "正在更新区域预览…"
+  }
+}

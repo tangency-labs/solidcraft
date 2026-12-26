@@ -94,6 +94,8 @@ pub(crate) struct State {
     /// SolidCraft: the owned windows that share this window's full-screen space, each with the
     /// collection behaviour it had before (`owned_windows_join_full_screen`).
     owned_in_full_screen: RefCell<Vec<(Weak<NSWindow>, NSWindowCollectionBehavior)>>,
+    /// SolidCraft: created hidden with `with_active(false)`, so its first show takes no focus.
+    show_inactive: Cell<bool>,
 
     // During `windowDidResize`, we use this to only send Moved if the position changed.
     //
@@ -907,6 +909,7 @@ impl WindowDelegate {
             owned_hidden: RefCell::new(Vec::new()),
             owned_anchor: Cell::new(None),
             owned_in_full_screen: RefCell::new(Vec::new()),
+            show_inactive: Cell::new(!attrs.active && !attrs.visible),
             previous_scale_factor: Cell::new(scale_factor),
             resize_increments: Cell::new(resize_increments),
             decorations: Cell::new(attrs.decorations),
@@ -1089,6 +1092,7 @@ impl WindowDelegate {
 
     pub fn set_visible(&self, visible: bool) {
         match visible {
+            true if self.ivars().show_inactive.take() => self.window().orderFront(None),
             true => self.window().makeKeyAndOrderFront(None),
             false => self.window().orderOut(None),
         }

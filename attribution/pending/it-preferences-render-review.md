@@ -1,0 +1,1 @@
+| assets/locales/pending/it-preferences-render-review.json | Ehuntabi | Original Italian translation of 90 messages, written with Claude Code from the meaning of each English string; not yet reviewed by a speaker with CAD vocabulary; no commercial CAD text used | MIT OR Apache-2.0 |

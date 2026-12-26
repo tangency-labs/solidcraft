@@ -19,9 +19,13 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod layers;
+
 const USAGE: &str = "usage:
   cargo xtask rm <path>...            delete files or directory trees
   cargo xtask worktree-rm <dir>...    delete git worktrees, then `git worktree prune`
+  cargo xtask layers [--update | --print-violations]
+                                      check layers.toml, its ratchet and the facade
   options: -n / --dry-run             print what would be deleted";
 
 fn main() -> ExitCode {
@@ -32,6 +36,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let result = match cmd.to_str() {
+        Some("layers") => layers::run(&args),
         Some("rm") => rm(&args, dry_run),
         Some("worktree-rm") => worktree_rm(&args, dry_run),
         _ => {

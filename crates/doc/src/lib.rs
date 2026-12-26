@@ -5,9 +5,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+pub mod annotations;
 pub mod appearance;
 pub mod appearance_pack;
 mod assembly;
+pub mod bend_notes;
 pub mod blob;
 mod body_transfer;
 mod body_transfer_sheet;
@@ -15,20 +17,28 @@ pub mod bom;
 mod browser_tree;
 pub mod newer_file;
 pub mod pbr_appearance;
+pub use body_transfer::carried_between;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
 pub mod canvas;
 mod clipboard;
 pub use clipboard::ClonePlacements;
+pub use clipboard::FaceMap;
+pub use clipboard::FrozenFaces;
 pub use clipboard::clone_expression;
+pub use clipboard::plane_expressions;
+pub use clipboard::remap_plane_clone;
 pub use clipboard::remap_topology;
 pub use clipboard::remap_topology_faces;
 pub mod component_color;
 mod component_removal;
 pub use component_removal::RemovedTree;
+mod component_start;
 pub mod config;
 pub mod construct;
 pub mod csv;
+pub mod design_notes;
+pub mod display_opacity;
 pub mod display_quality;
 pub mod display_units;
 mod document;
@@ -36,24 +46,33 @@ pub mod dogbone;
 pub mod drafting_profile;
 pub mod drawing;
 pub mod drawing_view;
+mod driven_own;
 pub mod end_cap;
+pub mod end_plate;
+pub mod end_plate_mating;
 mod envelope;
 mod eval;
 pub mod expr;
 pub mod face_anchor;
+pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
 mod flush_join;
+pub use face_anchor::After;
 pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
+pub use face_anchor::feature_face_anchor_bodies;
+pub use face_anchor::feature_face_anchor_targets;
 pub mod format;
 mod format_offsets;
+pub mod forms;
 pub mod frame;
 pub mod frame_cope;
 pub mod frame_corners;
 pub mod frame_layout;
 mod frame_multi_trim;
 mod frame_plate;
+mod frame_source;
 pub mod gpu_plan;
 pub mod gusset;
 pub mod hardware_catalog;
@@ -62,29 +81,43 @@ pub mod hole_reference;
 pub mod ids;
 pub mod import_defects;
 mod inline_params;
+pub use format_offsets::linked_faces_selection_from_value;
 pub use format_offsets::sided_curves_selection_from_value;
 pub use format_offsets::text_regions_selection_from_value;
 pub use format_offsets::whole_profile_selection_from_value;
+pub use frame_source::FrameSource;
+pub use frame_source::{fill_frame_after_edit, fill_frame_after_move, fill_tools, frame_source};
 pub use inline_params::Defined;
+pub mod joint_plate;
 pub mod joints;
+pub mod json_budget;
 pub mod json_layout;
+pub mod kernel_stamp;
+pub mod library_origin;
 mod lineage;
+pub mod markup_image;
+mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;
+pub mod model_ref;
 pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
 pub use notes::Note;
+pub mod bump_note;
 mod name_lookup;
 mod names;
 pub mod naming;
+pub mod occurrence_mirror;
 mod occurrence_tree;
+pub mod old_cap_names;
 mod params;
+pub mod parting_draft;
+mod pattern_pieces;
+pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;
-pub mod pipe_thread_catalog;
-pub mod pipe_thread_sizes;
 pub mod plugin_data;
 pub mod point_cloud;
 mod point_cloud_complex;
@@ -93,24 +126,28 @@ mod point_expr;
 mod points;
 mod profile_refs;
 pub mod progress;
-mod thread_catalog;
+mod refused_faces;
+pub mod routes;
 pub mod worker_scope;
-pub use thread_catalog::DRILL_ALLOWANCE;
-pub use thread_catalog::TaperDrill;
-pub use thread_catalog::TappedThread;
-pub use thread_catalog::TappedThreadFamily;
-pub use thread_catalog::metric_tap_drill;
-pub use thread_catalog::parse_tapped_thread;
-pub use thread_catalog::tapped_thread_sizes;
-pub use thread_catalog::untabulated_taper_tap;
+pub use thread_forms::ScrewThread;
+pub use thread_forms::read_thread;
+pub use thread_forms::series_sizes;
+pub use thread_forms::tapped_thread;
+pub use thread_forms::thread_series;
 mod walk;
-pub mod weld;
+pub use profile_refs::MAX_SIDED_PROFILES;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
-pub use profile_refs::capture_profile_selection;
+pub use profile_refs::crossing_loop_notes;
 pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
+pub use profile_refs::{capture_patch_loops, patch_loop_mostly_new, patch_loops};
+pub use profile_refs::{capture_profile_selection, picked_sides};
+pub use profile_refs::{default_profile_selection, material_profiles};
+pub use saved_radii::SavedRadii;
 pub mod plastic;
+mod plugin_screen;
+pub use plugin_screen::PluginScreen;
 mod print_face;
 pub use print_face::PrintFace;
 pub mod project;
@@ -123,22 +160,29 @@ pub mod render_resources;
 pub mod render_settings;
 pub mod render_surface;
 pub mod render_texture_resources;
+pub mod saved_radii;
 pub mod saved_sections;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
 pub mod sheet;
 mod sheet_hardware;
 pub mod sheet_library;
+mod sheet_plain_threads;
 mod sheet_surface;
 mod sheet_surface_bead;
 mod sheet_surface_convert;
 mod sheet_surface_cuts;
 mod sheet_surface_features;
 mod sheet_surface_fold;
+mod sheet_surface_jog;
+mod sheet_surface_junction;
 mod sheet_surface_perforation;
+mod sheet_surface_profile;
 mod sheet_surface_shadow;
+mod sheet_surface_split;
 mod sheet_surface_tab;
 pub mod sketch_equation;
+pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
 pub use sheet_surface_convert::ConvertRule;
@@ -152,20 +196,34 @@ pub use sheet_surface_convert::SurfaceConversion;
 pub use sheet_surface_convert::SurfaceSheet;
 pub use sheet_surface_convert::convert_surfaces;
 pub use sheet_surface_convert::measure_sheet_body;
+pub use sheet_surface_convert::measure_sheet_to_recognize;
+pub use sheet_surface_convert::recognized_gap;
 pub use sheet_surface_cuts::Countersink;
 pub use sheet_surface_cuts::Loose;
 pub use sheet_surface_cuts::Recess;
-pub use sheet_surface_features::OUTSIDE_BEND_OPEN;
 pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName};
+pub use sheet_surface_features::{HEM_STOPS_AT_BEND, OUTSIDE_BEND_OPEN};
+pub use sheet_surface_profile::PROFILE_OFF_PLANE;
+pub use surface_sheets::SurfaceSheets;
+mod surface_sheets;
+mod symmetric_thicken_skin_names;
+mod tangent_draft;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
-pub mod weld_fusion;
-pub mod weld_groove;
-pub mod weld_projection;
-pub mod weld_seam;
-pub mod weld_spot;
-pub mod weld_stake;
+pub mod tspline_surface;
+pub mod weld_beads;
+pub mod weld_copy;
+pub mod weld_follow;
+// The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
+pub use solidcraft_feature_weld::{
+    weld, weld_build, weld_contact, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
+    weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projection, weld_seam, weld_spot, weld_stake, weld_stud,
+    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance, weld_touch,
+};
+pub mod weld_import;
+pub mod weld_import_place;
+pub mod weld_path;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;
@@ -173,16 +231,23 @@ pub use assembly::ExpressedMove;
 pub use assembly::ExpressedShift;
 pub use assembly::IDENTITY;
 pub use assembly::MAX_EXPRESSED_MOVES;
+pub use assembly::MAX_OCCURRENCES;
 pub use assembly::MAX_PLACEMENT_DEPTH;
 pub use assembly::MAX_PLACEMENTS;
 pub use assembly::Mat;
 pub use assembly::MoveSpace;
 pub use assembly::Occurrence;
+pub use assembly::OccurrenceBatch;
+pub use assembly::SharedMat;
+pub use assembly::WorldNameIndex;
 pub use assembly::WorldNames;
 pub use assembly::apply_point;
 pub use assembly::apply_vector;
 pub use assembly::capture_sketch_plane_placement;
 pub use assembly::eval_captured_joint;
+pub use assembly::exact_placement;
+pub use assembly::is_composed_placement;
+pub use assembly::is_direction;
 pub use assembly::is_identity;
 pub use assembly::is_placement;
 pub use assembly::map_dir_expr;
@@ -195,16 +260,24 @@ pub use assembly::mat_mul;
 pub use assembly::mat_volume_scale;
 pub use assembly::reframe_plane_placements;
 pub use assembly::rigid;
+pub use assembly::{ROTATION_TOLERANCE, check_box_turn, is_turn, nearest_rotation, normalise_box_turn, rotation_deviation};
 pub use document::*;
+pub use eval::EdgeMeasure;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;
 pub use eval::ExtrudeEnds;
+pub use eval::FeatureChecksProgress;
 pub use eval::FeatureResult;
+pub use eval::GrownFaces;
 pub use eval::KeptResults;
 pub use eval::KeptSeparate;
+pub use eval::MAX_PATTERN_INSTANCES;
+pub use eval::MissingBody;
 pub use eval::Model;
 pub use eval::ModelBody;
 pub use eval::ModelState;
+pub use eval::ObjectEnd;
+pub use eval::PatternBodyLayout;
 pub use eval::PatternRow;
 pub use eval::PatternRowValues;
 pub use eval::PendingChecks;
@@ -214,19 +287,36 @@ pub use eval::RevolveExtent;
 pub use eval::SavedModel;
 pub use eval::SketchCopy;
 pub use eval::SolvedSketch;
+pub use eval::THREAD_CLEARANCE_COSMETIC;
+pub use eval::THREAD_CLEARANCE_NEGATIVE;
+pub use eval::THREAD_CLEARANCE_TAPER;
+pub use eval::THREAD_OFFSET_NEGATIVE;
+pub use eval::THREAD_OFFSET_WITH_TIP;
 pub use eval::ThreadInfo;
+pub use eval::align_motion;
+pub use eval::blend_edge_by_name;
 pub use eval::blend_target;
+pub use eval::bodies_centre;
+pub use eval::body_frame_in;
 pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
 pub use eval::curve_pick_error;
+pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
 pub use eval::edge_names_for;
+pub use eval::edge_path_names;
+pub use eval::edge_path_points;
 pub use eval::edge_refs;
+pub use eval::emboss_apart;
+pub use eval::emboss_box;
+pub use eval::emboss_middle;
 pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;
-pub use eval::feature_operation;
+pub use eval::feature_pattern_matrices;
+pub use eval::followed_setbacks;
+pub use eval::followed_turn_point;
 pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
 pub use eval::hole_on_surface;
@@ -234,16 +324,31 @@ pub use eval::hole_start;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::living_hinge::HingeReport;
+pub use eval::living_hinge::MAX_CUT_SLOTS;
+pub use eval::living_hinge::SLOW_CUT_SLOTS;
+pub use eval::loft_shape::{
+    LoftHandleAt, LoftHandleConnector, LoftHandleEnd, LoftHandleLabel, LoftHandlePoint, LoftHandleSection, LoftHandles, loft_handles,
+};
+pub use eval::lost_blend_picks;
 pub use eval::map_wire;
-pub use eval::metric_thread_sizes;
+pub use eval::mesh_content_digest;
+pub use eval::missing_copied_bodies;
 pub use eval::object_height;
-pub use eval::parse_metric_thread;
+pub use eval::offset_face_names_one_piece;
+pub use eval::on_a_face_exactly;
+pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
+pub use eval::pattern_row_shown;
 pub use eval::reconcile_component_patterns;
+pub use eval::refined_symmetric_uses_half_walls;
+pub use eval::resolve_sketch_pattern_rows;
+pub use eval::revolve_axis_profiles;
 pub use eval::revolve_extent;
 pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
+pub use eval::revolve_to_plane_point;
 pub use eval::same_extrude_from_face;
 pub use eval::second_side;
 pub use eval::select_profiles;
@@ -255,24 +360,52 @@ pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
+pub use eval::surface_edge_names;
+pub use eval::swept_cable_body;
+pub use eval::tab_slot::TabSlotJoint;
+pub use eval::tab_slot::TabSlotLeftOut;
+pub use eval::tab_slot::TabSlotReport;
+pub use eval::tab_slot::offset_plate_text as tab_slot_offset_plate_text;
 pub use eval::tangent_face_chain;
+pub use eval::thin_wall_paths;
 pub use eval::through_all_distance;
+pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
+pub use eval::to_object_body;
+pub use eval::turned_profile_frame;
 pub use eval::with_placed_copies;
 pub use eval::world_body_paths;
 pub use eval::world_state;
+pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
+pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
+pub use eval::{BlendPick, blend_picks};
+pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
+#[doc(hidden)]
+pub use eval::{SpoiledImports, with_spoiled_imports};
+#[doc(hidden)]
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
+pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
+pub use eval::{installation_now, solved_shape};
+pub use eval::{pattern_marker_info, pattern_marker_info_within};
+pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
+pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
+pub use lineage::SplitBody;
+pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
 pub use names::FeatureName;
 pub use names::SketchId;
 pub use names::copy_name;
+pub use params::DrivenParam;
 pub use params::ParamRow;
 pub use params::ParamUser;
+pub use params::UserParameterGroup;
+pub use params::UserParameterGroups;
 pub use params::cycles;
 pub use params::name_words_match;
 pub use points::Dir;
@@ -287,7 +420,7 @@ pub use shaft_spline::SplineMaster;
 pub use shaft_spline::SplineNumbers;
 pub use shaft_spline::SplinePlan;
 pub use shaft_spline::SplineRefusal;
-pub use solidcraft_develop as develop;
+pub use solidcraft_feature_sheet_metal as develop;
 pub use solidcraft_kernel as kernel;
 pub use solidcraft_sketch as sketch;
 
@@ -297,6 +430,8 @@ pub enum DocError {
     Expr(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("the {axis} axis does not lie in the sketch plane")]
+    WorldRevolveAxisOutsideSketchPlane { axis: &'static str },
     #[error("unknown {0}")]
     Unknown(String),
     #[error(transparent)]
@@ -317,6 +452,144 @@ pub enum DocError {
     /// more: the sketch fails, naming them as the user sees them. `feature` as for `Reselect`.
     #[error("{}", lost_projections_message(feature, links))]
     LostProjections { feature: String, links: Vec<LostProjection> },
+    /// A loft connector's point on a section names a curve or an edge the section no longer has
+    /// (deleted, or no longer part of the section): the loft fails rather than drop the
+    /// connector, and the user moves or removes it (#16528). `connector` and `section` count from
+    /// 0; `what` is the curve or edge, as the user sees it.
+    #[error("loft connector {} has no point on section {}: {what} is not on the section any more; move the connector or remove it", .connector + 1, .section + 1)]
+    LoftConnectorLost { connector: usize, section: usize, what: String },
+    /// A feature refused some faces of its body: `message` says why in words, as the feature's
+    /// error always reads; `faces` lists them, grouped by why, for a dialog to list and light;
+    /// `code`, the failure code of the kernel call that refused them, where one did.
+    #[error("{message}")]
+    RefusedFaces { message: String, faces: Box<RefusedFaces>, code: Option<solidcraft_kernel::ErrorCode> },
+}
+
+/// Faces a feature refused ([`DocError::RefusedFaces`]), as faces of the body before the feature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFaces {
+    /// The body the faces are on.
+    pub body: String,
+    /// What the feature was asked to do, for the short line a dialog shows above the list
+    /// ("Can't draft one face at 20°."); the error's own words stay its message.
+    pub head: RefusedHead,
+    pub groups: Vec<RefusedGroup>,
+}
+
+/// What a feature that refused faces was asked to do ([`RefusedFaces`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum RefusedHead {
+    /// Both sides refused faces at different angles (degrees). Positive groups come first.
+    Parting { positive_groups: usize, positive: f64, negative: f64 },
+    /// Draft faces by `degrees`.
+    Draft { degrees: f64 },
+    /// Draft the walls by `degrees` with Enlarge (Parting Draft).
+    Enlarge { degrees: f64 },
+    /// Keep the faces undrafted (Parting Draft: every face listed was picked in Keep undrafted
+    /// and can't stay as drawn).
+    Keep,
+}
+
+/// The faces refused for one reason ([`RefusedFaces`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedGroup {
+    /// Why: a dialog says it, and what to do, in its own words.
+    pub why: RefusedWhy,
+    pub faces: Vec<RefusedFace>,
+    /// The features the refusing feature could be moved before in the History, so that these
+    /// faces come after it (Parting Draft: the later features that made them); empty where
+    /// moving it isn't the advice.
+    pub move_before: Vec<String>,
+    /// The features whose corners these faces round and that can draw them square instead, to
+    /// round them after the refusing feature (Parting Draft: the body's own feature or a join,
+    /// for corner rounds that aren't full rounds); empty where that isn't the advice.
+    pub draw_square: Vec<String>,
+    /// Where some of these faces can't be helped yet (Parting Draft: full rounds of the body's
+    /// own feature or a join, which must get smaller to follow the drafted walls): the features
+    /// that made them, empty when none is known; `None` where every face has advice.
+    pub cannot_follow: Option<Vec<String>>,
+}
+
+/// Why faces were refused ([`RefusedGroup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusedWhy {
+    /// The face closes to nothing between the faces beside it as they move.
+    Closes,
+    /// An edge of the face closes to nothing as the faces move.
+    EdgeVanishes,
+    /// The moved faces' outlines cross.
+    LoopsCross,
+    /// A gap in the moved faces' outlines can't be bridged.
+    LoopGap,
+    /// The body built fails the kernel's check.
+    FailsCheck,
+    /// The body built isn't one solid.
+    NotManifold,
+    /// The kernel refused the face for a reason it doesn't name.
+    Other,
+    /// Part of the face has negative draft: it leans back toward the parting plane (an undercut).
+    Undercut,
+    /// Kept undrafted, but tangent to a drafted wall: it can't stay as drawn.
+    KeptTangent,
+    /// A hole or inside round whose axis runs across the pull.
+    HoleAcross,
+    /// Already leans away from the parting plane, but by less than the angle.
+    DraftedLess,
+    /// A wall almost square to the pull, but not exactly.
+    NearlySquare,
+    /// A freeform face (a spline: a loft's, a sweep's or a Form's side) with less than the angle
+    /// somewhere: Parting Draft tilts only planes, cylinders and cones.
+    FreeformLess,
+    /// A round with less than the angle somewhere that can't follow the drafted walls.
+    TooLittle,
+    /// Its draft can't be checked (a surface the kernel can't bound).
+    Unproved,
+    /// Enlarged walls would run into each other: the face whose moved outline crossed, one
+    /// involved (the kernel doesn't name the other).
+    GrowsInto,
+    /// As [`RefusedWhy::GrowsInto`], where that face is a floor (a top or a bottom) the
+    /// features that would grow into each other stand on.
+    GrowsIntoOnFloor,
+    /// As [`RefusedWhy::GrowsInto`], where the kernel names no face of the body: the group lists
+    /// none.
+    GrowsIntoUnlisted,
+}
+
+/// What kind of face a refused face is ([`RefusedFace`]), in the words a dialog lists it by:
+/// from its surface and how it lies against the pull, as the kernel reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusedKind {
+    /// A plane along the pull.
+    Wall,
+    /// A plane at a slant to the pull (one already tilted).
+    TaperedWall,
+    /// A plane across the pull, or a surface with no analytic form.
+    Face,
+    /// A cylinder across the pull with the material outside it: a hole or an inside round.
+    HoleWall,
+    /// A cylinder or cone along the pull: a hole's wall or a boss's (the kernel doesn't say
+    /// which side its material is on yet).
+    RoundWall,
+    /// A fillet or edge round, a torus, or any other cylinder.
+    Round,
+    /// A sphere: where three rounds meet.
+    CornerRound,
+}
+
+/// One refused face ([`RefusedGroup`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFace {
+    /// The face, in the body's face order.
+    pub face: usize,
+    /// Its name in the design (`F15:side`), for hover text and copied details.
+    pub name: String,
+    /// The feature that made it, when the design has it.
+    pub feature: Option<String>,
+    /// What kind of face it is.
+    pub kind: RefusedKind,
 }
 
 /// A projection of a sketch whose named face or edge is gone ([`DocError::LostProjections`]).
@@ -380,9 +653,18 @@ impl DocError {
     }
 }
 
+/// How the edge a round or chamfer beside a patch asks for is named in an upgraded design, before the
+/// patches' names and a `)` (`format/v99/patch-3d-loop-arc-names.rs`).
+pub(crate) const LOST_CHAIN: &str = "lost-tangent-chain(";
+
 /// What a feature that lost a reference says ([`DocError::Reselect`]).
 fn reselect_message(feature: &str, reference: &str) -> String {
     let feature = if feature.is_empty() { "this feature" } else { feature };
+    if let Some(patches) = reference.split_once(LOST_CHAIN).and_then(|(_, rest)| rest.strip_suffix(')')) {
+        return format!(
+            "{feature}: it was saved with a side of `{patches}` and with other edges it followed round their outlines, and can't keep both; edit it and select the rest of those outlines"
+        );
+    }
     format!("{feature}: the reference `{reference}` no longer exists as it was picked; reselect it")
 }
 
@@ -400,6 +682,12 @@ const LOST_MORE: &str = " and ";
 const LOST_SEVERAL_END: &str = "; delete each projection or project it again";
 /// The projections a lost-projections message lists by name; the rest are counted.
 const LOST_LISTED: usize = 3;
+
+/// The text holds a lost-projections message ([`DocError::LostProjections`]) wherever it sits in
+/// it: a feature's error in a reply, a list of the features that fail.
+pub fn mentions_lost_projection(text: &str) -> bool {
+    text.contains(LOST_ONE) || text.contains(LOST_SEVERAL_END)
+}
 
 /// What a sketch whose projections are lost says ([`DocError::LostProjections`]).
 fn lost_projections_message(feature: &str, links: &[LostProjection]) -> String {
@@ -447,6 +735,262 @@ pub fn lost_projection_parts(text: &str) -> Option<LostProjectionsText<'_>> {
     Some(LostProjectionsText { feature: rest.get(..at)?, count: 1, listed: rest.get(at + 2..)?, more: 0 })
 }
 
+/// Which of the profile fallback notes a text holds ([`profile_fallback_parts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileFallbackKind {
+    /// A loop of curves now cuts the picked region; its pieces are taken.
+    CutByCurve,
+    /// The closest loop by shared curves is taken, with a list of what changed.
+    SharedCurves,
+    /// A hairline piece the profile search no longer routes through was left out.
+    Hairline,
+    /// A sided pick whose region was cut; its pieces are taken.
+    SidedCut,
+    /// A sided pick whose closest loop by shared curves is taken.
+    SidedShared,
+    /// A loop none of whose curves is drawn any more was left out.
+    Gone,
+}
+
+/// A profile fallback note read back from a feature's warning text, with the untouched text
+/// before and after it (several notes from one evaluation are joined with `"; "`). `None` for
+/// any other message. The curve ids are returned exactly as written, so a translation can keep
+/// them while translating the wording around them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileFallbackText<'a> {
+    pub kind: ProfileFallbackKind,
+    pub before: &'a str,
+    pub after: &'a str,
+    pub sketch: &'a str,
+    /// Backtick-quoted curve ids the saved loop named.
+    pub curves: &'a str,
+    /// The `no longer on it` / `new` changes of [`ProfileFallbackKind::SharedCurves`].
+    pub changes: &'a str,
+    /// The curves left out by [`ProfileFallbackKind::Hairline`].
+    pub gone: &'a str,
+    /// The saved sides (`inside \`l1\`, outside \`l2\``) of a sided fallback.
+    pub sides: &'a str,
+    pub count: usize,
+    pub shared: usize,
+    pub total: usize,
+}
+
+fn profile_fallback_number(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// A saved side clause always starts with one of the sided-pick wordings and names a curve.
+fn profile_fallback_looks_sided(text: &str) -> bool {
+    ["inside ", "outside ", "left of ", "right of ", "on both sides of "].iter().any(|prefix| text.starts_with(prefix)) && text.contains('`')
+}
+
+/// A note's own text ends at its terminator. A later note's marker inside that span means the
+/// terminator belongs to the later warning, so this candidate must be rejected and the next note
+/// start tried; the rejected prefix then stays in `before`.
+fn profile_fallback_crosses_note(between: &str) -> bool {
+    between.contains("; no profile of ") || between.contains("; the profile of ")
+}
+
+/// Find the last occurrence of `needle` outside backticks. Curve ids are entered as given, so one
+/// may itself contain the phrase inside its quotes; a sketch name may contain it unquoted too, and
+/// only the last unquoted clause belongs to the note. Compare bytes, never slice `str` at an
+/// arbitrary offset: a UTF-8 name such as `Équerre` must not panic the parser.
+fn profile_fallback_clause_at(text: &str, needle: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let pat = needle.as_bytes();
+    let mut quoted = false;
+    let mut found = None;
+    let mut at = 0;
+    while at + pat.len() <= bytes.len() {
+        if bytes[at] == b'`' {
+            quoted = !quoted;
+            at += 1;
+        } else if !quoted && &bytes[at..at + pat.len()] == pat {
+            found = Some(at);
+            // Advance one byte, not `pat.len()`: consecutive needles can share a space
+            // (`Plate bounded by bounded by `), and the last one is the structural clause.
+            // Byte indexing never slices `str`, so stepping into a UTF-8 name is safe.
+            at += 1;
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// Read a cut / sided-cut note that starts at `start`. Every terminator is tried in order so a
+/// phrase inside a sketch name cannot steal the structural one.
+fn profile_fallback_cut_note(text: &str, start: usize) -> Option<ProfileFallbackText<'_>> {
+    const CUT: &str = " is cut by another curve now; using the ";
+    const PIECES: &str = " pieces inside it (";
+    const MARKER: &str = "the profile of ";
+    let body = start + MARKER.len();
+    for (rel, _) in text[body..].match_indices(CUT) {
+        let at = body + rel;
+        let between = &text[body..at];
+        if profile_fallback_crosses_note(between) {
+            continue;
+        }
+        // Choose the structural clause nearest the cut terminator: a sketch name can itself
+        // contain ` bounded by ` / ` that lies ` wording, and only the last one is structural.
+        let sided = profile_fallback_clause_at(between, " that lies ");
+        let bounded = profile_fallback_clause_at(between, " bounded by ");
+        let (kind, sketch, curves, sides) = match (bounded, sided) {
+            (bounded, Some(sided)) if bounded.is_none_or(|b| sided > b) => {
+                let (sketch, sides) = between.split_at(sided);
+                let sides = &sides[" that lies ".len()..];
+                if sketch.is_empty() || !profile_fallback_looks_sided(sides) {
+                    continue;
+                }
+                (ProfileFallbackKind::SidedCut, sketch, "", sides)
+            }
+            (Some(bounded), _) => {
+                let (sketch, curves) = between.split_at(bounded);
+                let curves = &curves[" bounded by ".len()..];
+                if sketch.is_empty() || !curves.starts_with('`') {
+                    continue;
+                }
+                (ProfileFallbackKind::CutByCurve, sketch, curves, "")
+            }
+            _ => continue,
+        };
+        if sketch.is_empty() {
+            continue;
+        }
+        let Some((count, tail)) = text[at + CUT.len()..].split_once(PIECES) else { continue };
+        let Some(count) = profile_fallback_number(count) else { continue };
+        let Some(after) = tail.strip_prefix("islands inside it stay holes").and_then(|after| after.strip_prefix(')')) else { continue };
+        return Some(ProfileFallbackText {
+            kind,
+            before: &text[..start],
+            after,
+            sketch,
+            curves,
+            changes: "",
+            gone: "",
+            sides,
+            count,
+            shared: 0,
+            total: 0,
+        });
+    }
+    None
+}
+
+/// Read a shared / hairline / sided-shared note that starts at `start`. Terminators are tried in
+/// position order, so a ` any more (` inside a sketch name cannot hide the structural one.
+fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileFallbackText<'_>> {
+    const MORE: &str = " any more (";
+    const SIDED_MORE: &str = " any more; using the profile that lies the same way on ";
+    const HAIRLINE: &str = " no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves";
+    const GONE: &str = "each of those curves deleted or made construction); leaving it out of the feature";
+    const SHARED: &str = "); using the profile that shares ";
+    const CUT: &str = " is cut by another curve now; using the ";
+    const MARKER: &str = "no profile of ";
+    let body = start + MARKER.len();
+
+    let mut ends: Vec<(usize, bool)> = Vec::new();
+    ends.extend(text[body..].match_indices(MORE).map(|(rel, _)| (body + rel, false)));
+    ends.extend(text[body..].match_indices(SIDED_MORE).map(|(rel, _)| (body + rel, true)));
+    ends.sort_unstable_by_key(|&(at, _)| at);
+
+    for (at, sided) in ends {
+        let between = &text[body..at];
+        if profile_fallback_crosses_note(between) {
+            continue;
+        }
+        if sided {
+            let Some((sketch, sides)) = between.rsplit_once(" lies ").filter(|(_, sides)| profile_fallback_looks_sided(sides)) else { continue };
+            if sketch.is_empty() {
+                continue;
+            }
+            let Some((shared, tail)) = text[at + SIDED_MORE.len()..].split_once(" of those ") else { continue };
+            let Some((total, after)) = tail.split_once(" curves") else { continue };
+            let (Some(shared), Some(total)) = (profile_fallback_number(shared), profile_fallback_number(total)) else { continue };
+            return Some(ProfileFallbackText {
+                kind: ProfileFallbackKind::SidedShared,
+                before: &text[..start],
+                after,
+                sketch,
+                curves: "",
+                changes: "",
+                gone: "",
+                sides,
+                count: 0,
+                shared,
+                total,
+            });
+        }
+        let Some((sketch, curves)) = between.rsplit_once(" is bounded by exactly ").filter(|(_, curves)| curves.starts_with('`')) else { continue };
+        if sketch.is_empty() {
+            continue;
+        }
+        let tail = &text[at + MORE.len()..];
+        // Read first: the other tails are searched for, so they could reach into a later note.
+        if let Some(after) = tail.strip_prefix(GONE) {
+            return Some(ProfileFallbackText {
+                kind: ProfileFallbackKind::Gone,
+                before: &text[..start],
+                after,
+                sketch,
+                curves,
+                changes: "",
+                gone: "",
+                sides: "",
+                count: 0,
+                shared: 0,
+                total: 0,
+            });
+        }
+        let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE)
+            && !gone.contains(SHARED)
+            && !gone.contains(MARKER)
+            && !gone.contains(CUT)
+            && !gone.contains(SIDED_MORE)
+        {
+            (ProfileFallbackKind::Hairline, "", gone, 0, 0, after)
+        } else {
+            let Some((changes, tail)) = tail.split_once(SHARED) else { continue };
+            let Some((shared, tail)) = tail.split_once(" of its ") else { continue };
+            let Some((total, after)) = tail.split_once(" curves") else { continue };
+            let (Some(shared), Some(total)) = (profile_fallback_number(shared), profile_fallback_number(total)) else { continue };
+            (ProfileFallbackKind::SharedCurves, changes, "", shared, total, after)
+        };
+        return Some(ProfileFallbackText { kind, before: &text[..start], after, sketch, curves, changes, gone, sides: "", count: 0, shared, total });
+    }
+    None
+}
+
+/// The profile fallback notes a feature warns with, read back from their English wording so the
+/// interface can say the same thing in its own language while keeping curve ids and names as
+/// given. A sketch name may itself contain the wording, so each note's start is the last matching
+/// marker before the phrase that identifies it; the text outside the note is returned untouched.
+pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
+    const START_CUT: &str = "the profile of ";
+    const START_NO_PROFILE: &str = "no profile of ";
+
+    // Select by position, not by parser priority: a note joined before a cut note must be read
+    // first so that the interface loop can translate every note in its original order.
+    let cut_starts = text.match_indices(START_CUT).filter_map(|(at, _)| text[..at].strip_suffix("no profile of ").is_none().then_some(at));
+    let no_profile_starts = text.match_indices(START_NO_PROFILE).map(|(at, _)| at);
+    let mut starts: Vec<usize> = cut_starts.chain(no_profile_starts).filter(|&at| at == 0 || text[..at].ends_with("; ")).collect();
+    starts.sort_unstable();
+
+    for start in starts {
+        if text[start..].starts_with(START_CUT) {
+            if let Some(note) = profile_fallback_cut_note(text, start) {
+                return Some(note);
+            }
+        } else if let Some(note) = profile_fallback_no_profile_note(text, start) {
+            return Some(note);
+        }
+    }
+    None
+}
+
 pub type Result<T> = std::result::Result<T, DocError>;
 
 #[cfg(test)]
@@ -456,15 +1000,31 @@ mod drafting_profile_tests;
 #[cfg(test)]
 mod feature_walk_tests;
 #[cfg(test)]
+mod living_hinge_tests;
+#[cfg(test)]
 mod named_projection_tests;
 #[cfg(test)]
 mod old_cap_anchor_tests;
 #[cfg(test)]
+mod param_lookup_tests;
+#[cfg(test)]
+mod profile_fallback_l10n_tests;
+#[cfg(test)]
+mod prune_params_tests;
+#[cfg(test)]
 mod saved_text_font_tests;
+#[cfg(test)]
+mod tab_slot_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tolerance_tests;
 
 mod anchor_frame;
-pub use anchor_frame::state_in_face_anchor_frame;
+pub use anchor_frame::{state_for_face_anchor_bodies, state_for_face_anchor_only, state_in_face_anchor_frame};
+
+/// Shared compile-time input: `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
+pub const SURF_027_BASE_COLOR: &[u8] = include_bytes!("../inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");
+/// Path for file-based readers of `crates/doc/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png`.
+pub const SURF_027_BASE_COLOR_PATH: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/assets/render/starter/materials/exports/SURF-027/base_color.png");

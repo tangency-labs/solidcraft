@@ -1,0 +1,23 @@
+{
+  "ar": {
+    "cmd.model.select": "البحث عن الأوجه أو الحواف"
+  },
+  "en": {
+    "cmd.model.select": "Find Faces or Edges"
+  },
+  "en-GB": {
+    "cmd.model.select": "Find Faces or Edges"
+  },
+  "he": {
+    "cmd.model.select": "חיפוש פאות או מקצועות"
+  },
+  "ja": {
+    "cmd.model.select": "面またはエッジを検索"
+  },
+  "vi": {
+    "cmd.model.select": "Tìm bề mặt hoặc cạnh"
+  },
+  "zh": {
+    "cmd.model.select": "查找面或边"
+  }
+}

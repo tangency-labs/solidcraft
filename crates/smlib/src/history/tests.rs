@@ -96,6 +96,47 @@ fn a_fillet_face_comes_from_its_edge() {
     assert!(h.faces[..6].iter().all(|f| f.origins.len() == 1));
 }
 
+/// A block whose floor (face 1, between the wall 0, the side 2 and the ends 3 and 4) is
+/// narrower than a concave chamfer of its edge with the wall (edge 0): the chamfer fills the
+/// floor up to the side and the ends, taking up every other edge of the floor (1 to 3), and no
+/// result face comes from the floor. The chamfer face (6) meets every face the floor bordered,
+/// so the floor lies under it and it comes from the picked edge.
+#[test]
+fn a_chamfer_that_took_up_its_floor_comes_from_its_edge() {
+    let kept = |i: usize| FaceProv { origins: vec![face(0, i)], change: Change::Modified };
+    let mut faces: Vec<FaceProv> = [0, 2, 3, 4, 5].into_iter().map(kept).collect();
+    faces.push(FaceProv { origins: vec![], change: Change::Generated });
+    let edge = |a: usize, b: usize| EdgeProv { faces: vec![a, b], origins: vec![] };
+    // result faces: 0 the wall, 1 the side, 2 and 3 the ends, 4 the bottom, 5 the chamfer
+    let mut h = History { operands: 1, faces, edges: vec![edge(0, 5), edge(1, 5), edge(2, 5), edge(3, 5), edge(1, 4)] };
+    let operand = vec![edge(0, 1), edge(1, 2), edge(1, 3), edge(1, 4), edge(2, 5)];
+    blends(&mut h, &operand, &[0], &[1, 2, 3]);
+    assert_eq!(h.faces[5].origins, vec![FaceOrigin::Edge { operand: 0, edge: 0 }]);
+    assert!(h.faces[..5].iter().all(|f| f.origins.len() == 1));
+}
+
+/// Two concave chamfers (edges 0 and 1, of the floors 2 and 6 with the wall 0) each fill their
+/// floor, and both floors bordered the same faces (0, 1, 3 and 7), which both chamfer faces meet.
+/// Each chamfer face holds an edge from one edge of its own floor (2 with 1, 6 with 3), so it lies
+/// under that floor and comes from its own edge alone: a floor it does not hold an edge of is not
+/// put under it.
+#[test]
+fn two_chamfers_that_took_up_floors_beside_the_same_faces_each_come_from_their_own_edge() {
+    let kept = |i: usize| FaceProv { origins: vec![face(0, i)], change: Change::Modified };
+    let mut faces: Vec<FaceProv> = [0, 1, 3, 7].into_iter().map(kept).collect();
+    faces.push(FaceProv { origins: vec![], change: Change::Generated });
+    faces.push(FaceProv { origins: vec![], change: Change::Generated });
+    let edge = |a: usize, b: usize| EdgeProv { faces: vec![a, b], origins: vec![] };
+    let from = |a: usize, b: usize, e: usize| EdgeProv { faces: vec![a, b], origins: vec![EdgeOrigin::Edge { operand: 0, edge: e }] };
+    // result faces: 0, 1, 2 and 3 from 0, 1, 3 and 7; 4 and 5 the chamfers
+    let edges = vec![edge(0, 4), from(1, 4, 2), edge(2, 4), edge(3, 4), edge(0, 5), edge(1, 5), from(2, 5, 6), edge(3, 5)];
+    let mut h = History { operands: 1, faces, edges };
+    let operand = vec![edge(2, 0), edge(6, 0), edge(2, 1), edge(2, 3), edge(2, 7), edge(6, 1), edge(6, 3), edge(6, 7)];
+    blends(&mut h, &operand, &[0, 1], &[3, 4, 5, 7]);
+    assert_eq!(h.faces[4].origins, vec![FaceOrigin::Edge { operand: 0, edge: 0 }]);
+    assert_eq!(h.faces[5].origins, vec![FaceOrigin::Edge { operand: 0, edge: 1 }]);
+}
+
 #[test]
 fn a_tagged_body_is_its_own_history() {
     let b = Brep::make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap();

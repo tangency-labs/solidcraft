@@ -9,6 +9,7 @@ use crate::geom::{Associated, Curve, CurveForm, KnotSpec, Logical, P3, Preferred
 use crate::p21::{self, Exchange};
 use crate::read::{Reader, Units};
 use crate::write::{GeomWriter, Writer, real, string};
+use solidcore::math::det;
 
 const MM: Units = Units { len: 1.0, ang: 1.0 };
 
@@ -133,7 +134,7 @@ fn circle_and_ellipse() {
 #[test]
 fn hyperbola_and_parabola() {
     let h = curve("#10=HYPERBOLA('',#4,2.,3.);", 10, MM);
-    at_curve(&h, 1.0, [2.0 * 1f64.cosh(), 3.0 * 1f64.sinh(), 0.0]);
+    at_curve(&h, 1.0, [2.0 * det::cosh(1f64), 3.0 * det::sinh(1f64), 0.0]);
     round_trip_curve(&h, &TS);
     let p = curve("#10=PARABOLA('',#4,0.5);", 10, MM);
     at_curve(&p, 2.0, [2.0, 2.0, 0.0]);
@@ -174,7 +175,7 @@ fn rational_bspline_curve_is_an_exact_quarter_circle() {
     assert!(b.weights.is_some());
     for t in [0.1, 0.5, 0.9] {
         let p = c.point(t).unwrap_or_default();
-        assert!((p[0].hypot(p[1]) - 1.0).abs() < 1e-12, "{p:?}");
+        assert!((det::hypot(p[0], p[1]) - 1.0).abs() < 1e-12, "{p:?}");
     }
     round_trip_curve(&c, &[0.0, 0.3, 0.7, 1.0]);
 }
@@ -298,6 +299,29 @@ fn analytic_surfaces() {
 }
 
 #[test]
+fn a_cone_of_zero_or_tiny_semi_angle_reads_as_written() {
+    // ISO 10303-42 rules only a cone's radius (>= 0), not its semi-angle: a zero semi-angle is
+    // the cylinder the same formula gives, and a rounding error from zero is a cone the
+    // topology layer may read as its cylinder (#33823). Both are read as written.
+    let z = surface("#10=CONICAL_SURFACE('',#4,5.,0.);", 10, MM);
+    assert!(matches!(*z, Surface::Cone { radius, semi_angle, .. } if radius == 5.0 && semi_angle == 0.0));
+    at_surface(&z, FRAC_PI_2, 7.0, [0.0, 5.0, 7.0]);
+    let t = surface("#10=CONICAL_SURFACE('',#4,5.,3.49e-14);", 10, MM);
+    assert!(matches!(*t, Surface::Cone { radius: 5.0, .. }));
+    at_surface(&t, FRAC_PI_2, 7.0, [0.0, 5.0, 7.0]);
+    // Still refused: a negative radius, and a semi-angle at or past 90° either way.
+    for c in [
+        "#10=CONICAL_SURFACE('',#4,-1.,0.5);",
+        "#10=CONICAL_SURFACE('',#4,1.,2.);",
+        "#10=CONICAL_SURFACE('',#4,1.,-2.);",
+        "#10=CONICAL_SURFACE('',#4,1.,1.5707963267948966);",
+    ] {
+        let ex = file(&format!("{BASE}{c}"));
+        assert!(Reader::new(&ex, MM).surface(10).is_err(), "{c}");
+    }
+}
+
+#[test]
 fn units_scale_lengths_and_angles() {
     let units = Units { len: 25.4, ang: PI / 180.0 };
     let k = surface("#10=CONICAL_SURFACE('',#4,1.,45.);", 10, units);
@@ -383,8 +407,13 @@ fn offset_curve_reads_and_round_trips() {
 /// The `closed_curve` and `self_intersect` a record spline is written with (the last two logicals
 /// of its B_SPLINE_CURVE_WITH_KNOTS).
 fn written_flags(c: &solidcore_record::brep::Curve) -> String {
+    written_flags_at(c, 0.0)
+}
+
+/// [`written_flags`] with the model tolerance `tolerance`.
+fn written_flags_at(c: &solidcore_record::brep::Curve, tolerance: f64) -> String {
     let mut w = Writer::new();
-    let curve = crate::write::topology::curve(c).unwrap_or_else(|e| panic!("{e}"));
+    let curve = crate::write::topology::curve(c, tolerance).unwrap_or_else(|e| panic!("{e}"));
     GeomWriter::new(&mut w).curve(&curve);
     let text = w.data();
     // The two logicals after the form (`.UNSPECIFIED.` for every curve written here).
@@ -417,19 +446,264 @@ fn exported_spline_curves_say_when_they_are_closed() {
     assert_eq!(written_flags(&open), ".F.,.U.");
 }
 
+/// The full unit circle about z as a quadratic rational B-spline: its knots and its nine
+/// homogeneous control points `[x w, y w, z w, w]` (the corners `(±1, ±1)` weigh `1/√2`).
+fn unit_circle() -> (Vec<f64>, Vec<[f64; 4]>) {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let homogeneous = vec![
+        [1.0, 0.0, 0.0, 1.0],
+        [s, s, 0.0, s],
+        [0.0, 1.0, 0.0, 1.0],
+        [-s, s, 0.0, s],
+        [-1.0, 0.0, 0.0, 1.0],
+        [-s, -s, 0.0, s],
+        [0.0, -1.0, 0.0, 1.0],
+        [s, -s, 0.0, s],
+        [1.0, 0.0, 0.0, 1.0],
+    ];
+    (vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0], homogeneous)
+}
+
+/// The profile control points `(ρ_j, z_j)` with weights `w_j`, turned about z by [`unit_circle`]:
+/// the surface of revolution's net, `H_ij = (ρ_j x_i, ρ_j y_i, z_j, 1) · w_i w_j` (the circle's
+/// points `(x_i, y_i)` and weights `w_i`), the angle along u.
+fn turned(profile: &[([f64; 2], f64)]) -> Vec<Vec<[f64; 4]>> {
+    let (_, circle) = unit_circle();
+    circle
+        .iter()
+        .map(|c| {
+            let (x, y, w) = (c[0] / c[3], c[1] / c[3], c[3]);
+            profile.iter().map(|([rho, z], v)| [rho * x * w * v, rho * y * w * v, z * w * v, w * v]).collect()
+        })
+        .collect()
+}
+
+/// `[u, v]` transposed: `points[i][j]` as `points[j][i]`.
+fn transposed<T: Copy>(rows: &[Vec<T>]) -> Vec<Vec<T>> {
+    let n = rows.first().map_or(0, Vec::len);
+    (0..n).map(|j| rows.iter().map(|r| r[j]).collect()).collect()
+}
+
+/// The `u_closed`, `v_closed` and `self_intersect` a record surface is written with at the model
+/// tolerance `tolerance` (the three logicals after its `.UNSPECIFIED.` form).
+fn surface_flags(s: &solidcore_record::brep::Surface, tolerance: f64) -> String {
+    let mut w = Writer::new();
+    let (surface, _) = crate::write::topology::surface(s, tolerance).unwrap_or_else(|e| panic!("{e}"));
+    GeomWriter::new(&mut w).surface(&surface);
+    let text = w.data();
+    let after = text.split(".UNSPECIFIED.,").nth(1).unwrap_or_else(|| panic!("{text}"));
+    after.get(..11).unwrap_or_else(|| panic!("{text}")).to_string()
+}
+
+/// ISO 10303-42: a surface is closed in u when `S(u_lo, v) = S(u_hi, v)` for every v (likewise in
+/// v). Every case's verdict follows from its net (#34070):
+#[test]
+fn exported_spline_surfaces_say_where_they_are_closed() {
+    use solidcore_record::brep::Surface as S;
+    let (circle_knots, _) = unit_circle();
+    let line = vec![0.0, 0.0, 1.0, 1.0];
+    let quadratic = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    fn rational(u_knots: &[f64], v_knots: &[f64], homogeneous: Vec<Vec<[f64; 4]>>) -> solidcore_record::brep::Surface {
+        solidcore_record::brep::Surface::RationalSpline { u_knots: u_knots.to_vec(), v_knots: v_knots.to_vec(), homogeneous }
+    }
+
+    // A cylinder band of radius 3 and height 5 (#34070's revolve): the circle's first and last
+    // rows are one row, so u closes; along v the rims z = 0 and z = 5 are 5 apart.
+    let band = turned(&[([3.0, 0.0], 1.0), ([3.0, 5.0], 1.0)]);
+    assert_eq!(surface_flags(&rational(&circle_knots, &line, band.clone()), 0.0), ".T.,.F.,.U.");
+    // The same net with u and v swapped closes in v only.
+    assert_eq!(surface_flags(&rational(&line, &circle_knots, transposed(&band)), 0.0), ".F.,.T.,.U.");
+
+    // A torus (major radius 4, tube radius 1): the tube's circle turned about z closes both ways.
+    let (_, tube) = unit_circle();
+    let profile: Vec<([f64; 2], f64)> = tube.iter().map(|h| ([4.0 + h[0] / h[3], h[1] / h[3]], h[3])).collect();
+    assert_eq!(surface_flags(&rational(&circle_knots, &circle_knots, turned(&profile)), 0.0), ".T.,.T.,.U.");
+
+    // A pole: the profile runs from the axis point (0, 0, 5) to the rim of radius 3 at z = 0. The
+    // boundary at v = 0 is the pole, at v = 1 the rim: closed around (u), open along (v).
+    let cone = turned(&[([0.0, 5.0], 1.0), ([3.0, 0.0], 1.0)]);
+    assert_eq!(surface_flags(&rational(&circle_knots, &line, cone), 0.0), ".T.,.F.,.U.");
+    // A profile from the origin out to (1, 1) and back to the origin: both v boundaries are the
+    // one point, so it closes in v as well as around.
+    let lens = turned(&[([0.0, 0.0], 1.0), ([1.0, 1.0], 1.0), ([0.0, 0.0], 1.0)]);
+    assert_eq!(surface_flags(&rational(&circle_knots, &quadratic, lens), 0.0), ".T.,.T.,.U.");
+
+    // An open bilinear patch: its opposite boundaries are 1 apart in each direction.
+    let patch = S::Spline {
+        u_knots: line.clone(),
+        v_knots: line.clone(),
+        points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 1.0]]],
+    };
+    assert_eq!(surface_flags(&patch, 0.0), ".F.,.F.,.U.");
+
+    // Proportional weights: the last row is the first with every weight doubled, the same points
+    // `Σ N_j 2 w_j P_j / Σ N_j 2 w_j`, so u closes: the bound `max |p − q| + (ρ − 1) R` is 0 but
+    // for the rounding of the weights' ratios (about 1e-15 here), within a tolerance of 1e-9.
+    let doubled = vec![
+        vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]],
+        vec![[0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]],
+        vec![[0.0, 0.0, 0.0, 2.0], [2.0, 0.0, 0.0, 2.0]],
+    ];
+    assert_eq!(surface_flags(&rational(&[0.0, 0.0, 0.5, 1.0, 1.0], &line, doubled), 1e-9), ".T.,.F.,.U.");
+
+    // The weight term of the bound: the last row's first weight 2 (1 + δ), δ = 1e-3, so the ratios
+    // are 1 / (2 (1 + δ)) and 1/2, ρ = 1 + δ, R = |(1, 0, 0) − (0, 0, 0)| = 1 and the bound is δ.
+    // The boundary curves are x = v and x = 2v / (2 (1 + δ)(1 − v) + 2v); at the sample v = 1/2
+    // they are 1/2 and 1 / (2 + δ), 2.4988e-4 apart (and equal at v = 0 and 1). So u is `.T.` at a
+    // tolerance of 1.1e-3 (above the bound), `.U.` at 5e-4 (the bound is above it, no sample is),
+    // and `.F.` at 2e-4 (the sample at v = 1/2 is above it).
+    let delta = 1e-3;
+    let skewed = |tolerance| {
+        let net = vec![
+            vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]],
+            vec![[0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]],
+            vec![[0.0, 0.0, 0.0, 2.0 * (1.0 + delta)], [2.0, 0.0, 0.0, 2.0]],
+        ];
+        surface_flags(&rational(&[0.0, 0.0, 0.5, 1.0, 1.0], &line, net), tolerance)
+    };
+    assert_eq!(skewed(1.1e-3), ".T.,.F.,.U.");
+    assert_eq!(skewed(5e-4), ".U.,.F.,.U.");
+    assert_eq!(skewed(2e-4), ".F.,.F.,.U.");
+
+    // Periodic (unclamped, uniform) cubic knots 0..=10 over seven rows, the domain [3, 7]: wrapped
+    // (rows 4, 5, 6 repeat rows 0, 1, 2) the ends are both `(Q0 + 4 Q1 + Q2) / 6`; with rows 4, 5,
+    // 6 at (2, 0), (0, 2), (−2, 0) instead, `S(7) = (0, 4/3)` is not `S(3) = (0, 2/3)`. Neither is
+    // decided: u is not clamped exactly, so its end rows are not its boundary curves, and the
+    // kernel's bound certifies nothing in either direction. v (clamped, its rims z = 0 and z = 1)
+    // is shown open by its samples, taken across the periodic u.
+    let periodic: Vec<f64> = (0..=10).map(f64::from).collect();
+    fn loop_of(q: &[[f64; 2]]) -> Vec<Vec<[f64; 3]>> {
+        q.iter().map(|[x, y]| vec![[*x, *y, 0.0], [*x, *y, 1.0]]).collect()
+    }
+    let wrapped = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
+    let unwrapped = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [2.0, 0.0], [0.0, 2.0], [-2.0, 0.0]];
+    let spline = |points: Vec<Vec<[f64; 3]>>| S::Spline { u_knots: periodic.clone(), v_knots: line.clone(), points };
+    assert_eq!(surface_flags(&spline(loop_of(&wrapped)), 0.0), ".U.,.F.,.U.");
+    assert_eq!(surface_flags(&spline(loop_of(&unwrapped)), 0.0), ".U.,.F.,.U.");
+
+    // Large coordinates: rows 1e-4 apart at x = 1e9. The samples' rounding there is about 1e-5
+    // (γ_17 of 1e9, twice over, × √3), so the gap of 1e-4 still shows u open at a tolerance of
+    // 1e-7, and the certified bound (1e-4 and its rounding) closes it at 1e-3.
+    let far = |x: f64| S::Spline {
+        u_knots: line.clone(),
+        v_knots: line.clone(),
+        points: vec![vec![[x, 0.0, 0.0], [x, 0.0, 1.0]], vec![[x, 1e-4, 0.0], [x, 1e-4, 1.0]]],
+    };
+    assert_eq!(surface_flags(&far(1e9), 1e-7), ".F.,.F.,.U.");
+    assert_eq!(surface_flags(&far(1e9), 1e-3), ".T.,.F.,.U.");
+    assert_eq!(surface_flags(&far(0.0), 1e-7), ".F.,.F.,.U.");
+
+    // The model's tolerance: the last row 1e-7 off the first (in x). The boundary curves are 1e-7
+    // apart everywhere: closed at a tolerance of 1e-6, open at none (the float floor, 1e-12).
+    let near = S::Spline {
+        u_knots: quadratic.clone(),
+        v_knots: line.clone(),
+        points: vec![vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], vec![[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]], vec![[1e-7, 0.0, 0.0], [1e-7, 0.0, 1.0]]],
+    };
+    assert_eq!(surface_flags(&near, 1e-6), ".T.,.F.,.U.");
+    assert_eq!(surface_flags(&near, 0.0), ".F.,.F.,.U.");
+
+    // Unknown when the net cannot tell: both u rows trace the segment (0, 0, 0)–(4, 0, 0) as x = 4v,
+    // one as (0, 2, 4) with weights (1, 1, 1), the other as (0, 1, 4) with weights (1, 2, 3)
+    // (`x = (4v (1 − v) + 12 v²) / (1 + 2v) = 4v`): the rows differ, no sampled point does.
+    let same_line = vec![
+        vec![[0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0], [4.0, 0.0, 0.0, 1.0]],
+        vec![[0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 2.0], [12.0, 0.0, 0.0, 3.0]],
+    ];
+    assert_eq!(surface_flags(&rational(&line, &quadratic, same_line), 0.0), ".U.,.F.,.U.");
+}
+
+/// A curve's `closed_curve`: its ends, the first and last control points where its knots are
+/// clamped exactly, against the model tolerance; unclamped (periodic) knots are not decided.
+#[test]
+fn exported_spline_curves_close_at_the_model_tolerance() {
+    use solidcore_record::brep::Curve as B;
+    // Uniform cubic knots 0..=10 over seven points, the domain [3, 7] (see the surface test): its
+    // ends are not its first and last control points, so neither curve is decided.
+    let knots: Vec<f64> = (0..=10).map(f64::from).collect();
+    let wrapped = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
+    assert_eq!(written_flags(&B::Spline { knots: knots.clone(), points: wrapped }), ".U.,.U.");
+    let unwrapped = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [-2.0, 0.0, 0.0]];
+    assert_eq!(written_flags(&B::Spline { knots, points: unwrapped }), ".U.,.U.");
+    // Ends 1e-7 apart: closed at a model tolerance of 1e-6, not at none.
+    let near = B::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1e-7, 0.0, 0.0]] };
+    assert_eq!(written_flags_at(&near, 1e-6), ".T.,.U.");
+    assert_eq!(written_flags_at(&near, 0.0), ".F.,.U.");
+}
+
+/// The `closed_curve` and `self_intersect` a record pcurve is written with, its (u, v) unchanged.
+fn pcurve_flags(c: &solidcore_record::brep::Curve2) -> String {
+    let mut w = Writer::new();
+    let curve = crate::write::topology::pcurve(c, crate::write::topology::Map::IDENTITY).unwrap_or_else(|e| panic!("{e}"));
+    GeomWriter::new(&mut w).curve(&curve);
+    let text = w.data();
+    let after = text.split(".UNSPECIFIED.,").nth(1).unwrap_or_else(|| panic!("{text}"));
+    after.get(..7).unwrap_or_else(|| panic!("{text}")).to_string()
+}
+
+/// The arc of `turn` radians on the circle of `radius` about `centre` as a quadratic rational
+/// pcurve: `spans` equal arcs, each `cos(half its angle)` in its middle weight, its middle point at
+/// `radius / cos(half its angle)`. Every point is computed from its angle, so a full turn's last
+/// point misses its first by the rounding of `sin 2π`.
+fn arc_pcurve(centre: [f64; 2], radius: f64, turn: f64) -> solidcore_record::brep::Curve2 {
+    let spans = 4;
+    let half = turn / f64::from(2 * spans);
+    let homogeneous = (0..=2 * spans)
+        .map(|i| {
+            let (a, w) = (half * f64::from(i), if i % 2 == 1 { det::cos(half) } else { 1.0 });
+            let r = radius / w;
+            [(centre[0] + r * det::cos(a)) * w, (centre[1] + r * det::sin(a)) * w, w]
+        })
+        .collect();
+    let mut knots = vec![0.0; 3];
+    for i in 1..spans {
+        knots.extend([f64::from(i) / f64::from(spans); 2]);
+    }
+    knots.extend([1.0; 3]);
+    solidcore_record::brep::Curve2::RationalSpline { knots, homogeneous }
+}
+
+/// #36250: a full circle's pcurve is closed although its ends differ by the rounding of the points
+/// themselves, at any size and place; an arc short of a full turn by far more than that is open.
+#[test]
+fn a_full_circle_s_pcurve_is_written_closed_and_an_arc_open() {
+    use solidcore_record::brep::Curve2;
+    // The rim of `tests/step-conformance/cylinder.step`: from (10, 0) to (10, -2.449e-15).
+    let Curve2::RationalSpline { homogeneous, .. } = arc_pcurve([0.0; 2], 10.0, 2.0 * PI) else { panic!("rational") };
+    let (first, last) = (homogeneous[0], homogeneous[8]);
+    assert!(first != last && (first[1] - last[1]).abs() < 1e-14, "{first:?} {last:?}");
+    for (centre, radius) in [([0.0, 0.0], 10.0), ([0.0, 0.0], 1e-3), ([0.0, 0.0], 1e4), ([1e3, -2e3], 1e-2), ([1e3, -2e3], 50.0)] {
+        assert_eq!(pcurve_flags(&arc_pcurve(centre, radius, 2.0 * PI)), ".T.,.U.", "full circle {centre:?} {radius}");
+        // Short by 1e-5 rad: the ends are 1e-5 of the radius apart.
+        assert_eq!(pcurve_flags(&arc_pcurve(centre, radius, 2.0 * PI - 1e-5)), ".F.,.U.", "open arc {centre:?} {radius}");
+    }
+}
+
+/// A pcurve that goes somewhere is open however short it is beside its distance from the origin:
+/// its ends are its own range apart. The seam-to-seam line of a full turn is open too.
+#[test]
+fn a_short_pcurve_far_from_the_origin_is_written_open() {
+    use solidcore_record::brep::Curve2;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] };
+    // 1e-10 long at 1000: within 1e-12 of its coordinates, but all of its own range.
+    assert_eq!(pcurve_flags(&line([1000.0, 0.0], [1000.0 + 1e-10, 0.0])), ".F.,.F.");
+    assert_eq!(pcurve_flags(&line([0.0, 0.0], [1e-13, 0.0])), ".F.,.F.");
+    assert_eq!(pcurve_flags(&line([0.0, 5.0], [2.0 * PI, 5.0])), ".F.,.F.");
+}
+
 #[test]
 fn topology_curve_normalizes_minor_major_ellipse() {
     use solidcore_record::brep::{Curve as BCurve, Frame, Surface as BSurface};
     let frame = Frame { origin: [1.0, 2.0, 3.0], x_axis: [0.0, 1.0, 0.0], y_axis: [0.0, 0.0, 1.0] };
     let record = BCurve::Ellipse { frame, radii: [5.0, 8.0] };
-    let step_curve = crate::write::topology::curve(&record).unwrap_or_else(|e| panic!("{e}"));
+    let step_curve = crate::write::topology::curve(&record, 0.0).unwrap_or_else(|e| panic!("{e}"));
     let Curve::Ellipse { position, semi_axis_1, semi_axis_2 } = step_curve else { panic!("{step_curve:?}") };
     assert_eq!((semi_axis_1, semi_axis_2), (8.0, 5.0));
     assert!(close(position.origin, [1.0, 2.0, 3.0]));
     assert!(close(position.axis, [1.0, 0.0, 0.0]));
     assert!(close(position.ref_direction, [0.0, 0.0, 1.0]));
     for t in [0.0, 0.4, FRAC_PI_2, 2.1, PI] {
-        let want = [1.0, 2.0 + 5.0 * t.cos(), 3.0 + 8.0 * t.sin()];
+        let want = [1.0, 2.0 + 5.0 * det::cos(t), 3.0 + 8.0 * det::sin(t)];
         let got = step_curve.point(t - FRAC_PI_2).unwrap_or_else(|| panic!("no point at {t}"));
         assert!(close(got, want), "t={t}: got {got:?}, want {want:?}");
     }
@@ -438,12 +712,12 @@ fn topology_curve_normalizes_minor_major_ellipse() {
     let profile = BCurve::Ellipse { frame: pf, radii: [2.0, 4.0] };
     let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     let rev = BSurface::PlacedRevolution { profile: Box::new(profile), origin: [0.0; 3], axis: [0.0, 0.0, 1.0], matrix: identity, forward: true };
-    let (step_surf, map) = crate::write::topology::surface(&rev).unwrap_or_else(|e| panic!("{e}"));
+    let (step_surf, map) = crate::write::topology::surface(&rev, 0.0).unwrap_or_else(|e| panic!("{e}"));
     let Surface::Revolution { profile: rev_profile, .. } = &step_surf else { panic!("{step_surf:?}") };
     assert!(matches!(**rev_profile, Curve::Ellipse { semi_axis_1, semi_axis_2, .. } if semi_axis_1 == 4.0 && semi_axis_2 == 2.0));
     for (t, ang) in [(0.0_f64, 0.3_f64), (FRAC_PI_4, 1.1), (FRAC_PI_2, 2.0)] {
-        let r = 10.0 + 2.0 * t.cos();
-        let want = [r * ang.cos(), r * ang.sin(), 4.0 * t.sin()];
+        let r = 10.0 + 2.0 * det::cos(t);
+        let want = [r * det::cos(ang), r * det::sin(ang), 4.0 * det::sin(t)];
         let [u, v] = map.apply([t, ang]);
         let got = step_surf.point(u, v).unwrap_or_else(|| panic!("no point at ({u}, {v})"));
         assert!(close(got, want), "t={t}, ang={ang}: got {got:?}, want {want:?}");
@@ -504,11 +778,12 @@ fn curve_replica_round_trips() {
 }
 
 /// A SURFACE_REPLICA (#2340) is its parent moved, as the same kind of surface with the parent's
-/// parameters, whether the operator is written with its description or without it. The operator
-/// turns x' = +Y, z' = +Z (so y' = -X) about the origin (5, 0, 0).
+/// parameters, whether the operator is written with both its names and its description, with
+/// its description or without it. The operator turns x' = +Y, z' = +Z (so y' = -X) about the
+/// origin (5, 0, 0).
 #[test]
 fn surface_replica_is_its_parent_moved() {
-    for op in ["('','',#5,$,#20,1.,#2)", "('',#5,$,#20,1.,#2)"] {
+    for op in ["('','','',#5,$,#20,1.,#2)", "('','',#5,$,#20,1.,#2)", "('',#5,$,#20,1.,#2)"] {
         let moved = format!("#20=CARTESIAN_POINT('',(5.,0.,0.));#21=CARTESIAN_TRANSFORMATION_OPERATOR_3D{op};");
         let p = surface(&format!("{moved}#10=PLANE('',#4);#11=SURFACE_REPLICA('',#10,#21);"), 11, MM);
         assert!(matches!(*p, Surface::Plane { .. }), "{p:?}");
@@ -525,6 +800,30 @@ fn surface_replica_is_its_parent_moved() {
         MM,
     );
     at_surface(&s, 0.0, 0.0, [25.0, 0.0, 0.0]);
+}
+
+/// A SURFACE_REPLICA of a swept surface is the sweep of its profile moved as a CURVE_REPLICA
+/// moves it, about the moved axis or along the turned direction, with the parent's parameters:
+/// the torus and the extruded circle of `swept_surfaces`, turned x' = +Y about (5, 0, 0), then
+/// also scaled by 2.
+#[test]
+fn surface_replica_of_a_swept_surface_moves_its_profile() {
+    let rev = "#10=CARTESIAN_POINT('',(10.,0.,0.));#11=AXIS2_PLACEMENT_3D('',#10,#5,#3);#12=CIRCLE('',#11,2.);\
+               #13=AXIS1_PLACEMENT('',#1,#2);#14=SURFACE_OF_REVOLUTION('',#12,#13);";
+    let ext = "#15=CIRCLE('',#4,3.);#16=VECTOR('',#2,4.);#17=SURFACE_OF_LINEAR_EXTRUSION('',#15,#16);";
+    let turned = "#20=CARTESIAN_POINT('',(5.,0.,0.));#21=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',#5,$,#20,1.,#2);";
+    let r = surface(&format!("{turned}{rev}#30=SURFACE_REPLICA('',#14,#21);"), 30, MM);
+    assert!(matches!(*r, Surface::Revolution { .. }), "{r:?}");
+    at_surface(&r, 0.0, 0.0, [5.0, 12.0, 0.0]);
+    at_surface(&r, FRAC_PI_2, 0.0, [-7.0, 0.0, 0.0]);
+    let e = surface(&format!("{turned}{ext}#30=SURFACE_REPLICA('',#17,#21);"), 30, MM);
+    assert!(matches!(*e, Surface::Extrusion { .. }), "{e:?}");
+    at_surface(&e, FRAC_PI_2, 0.5, [2.0, 0.0, 2.0]);
+    let r = surface(&format!("{TURNED}{rev}#30=SURFACE_REPLICA('',#14,#21);"), 30, MM);
+    at_surface(&r, 0.0, 0.0, [5.0, 24.0, 0.0]);
+    at_surface(&r, FRAC_PI_2, 0.0, [-19.0, 0.0, 0.0]);
+    let e = surface(&format!("{TURNED}{ext}#30=SURFACE_REPLICA('',#17,#21);"), 30, MM);
+    at_surface(&e, FRAC_PI_2, 0.5, [-1.0, 0.0, 4.0]);
 }
 
 /// An operator that leaves `axis1` out takes +X for it (+Y when `axis3` is along X), as
@@ -753,4 +1052,71 @@ fn corpus_geometry_reads_and_round_trips() {
         failed += mismatched + errors.values().sum::<usize>();
     }
     assert_eq!(failed, 0);
+}
+
+#[test]
+fn zero_support_endpoint_controls_are_removed_exactly() {
+    // A bilinear unit square. The off-plane row has zero-width basis support;
+    // split equal knots describe exactly the same expanded vector.
+    for (net, mults, knots) in [
+        ("(#9,#9),(#10,#11),(#12,#13)", "3,2", "0.,1."),
+        ("(#10,#11),(#12,#13),(#9,#9)", "2,3", "0.,1."),
+        ("(#9,#9),(#10,#11),(#12,#13)", "1,2,2", "0.,0.,1."),
+    ] {
+        let data = format!(
+            "#9=CARTESIAN_POINT('',(99.,99.,99.));
+#10=CARTESIAN_POINT('',(0.,0.,0.));#11=CARTESIAN_POINT('',(0.,1.,0.));
+#12=CARTESIAN_POINT('',(1.,0.,0.));#13=CARTESIAN_POINT('',(1.,1.,0.));
+#20=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,({net}),.UNSPECIFIED.,.F.,.F.,.F.,({mults}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.);"
+        );
+        let s = surface(&data, 20, MM);
+        let Surface::BSpline(b) = &*s else { panic!("spline") };
+        assert_eq!(b.u_knots, vec![0.0, 1.0]);
+        assert_eq!(b.u_multiplicities, vec![2, 2]);
+        assert_eq!(b.points.len(), 2);
+        for (u, v) in [(0., 0.), (0.25, 0.5), (0.5, 0.75), (1., 1.)] {
+            // Tensor product of (1-u,u) and (1-v,v): S=(u,v,0).
+            assert_eq!(s.point(u, v), Some([u, v, 0.]));
+        }
+    }
+    // Quadratic rational curve: unit weights on the active Bezier controls,
+    // arbitrary weight on the unused control. B(t)=(2t,t^2,0).
+    let c = curve(
+        "#9=CARTESIAN_POINT('',(99.,99.,99.));
+#10=CARTESIAN_POINT('',(0.,0.,0.));#11=CARTESIAN_POINT('',(1.,0.,0.));#12=CARTESIAN_POINT('',(2.,1.,0.));
+#20=(BOUNDED_CURVE() B_SPLINE_CURVE(2,(#9,#10,#11,#12),.UNSPECIFIED.,.F.,.F.)
+B_SPLINE_CURVE_WITH_KNOTS((4,3),(0.,1.),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM()
+RATIONAL_B_SPLINE_CURVE((7.,1.,1.,1.)) REPRESENTATION_ITEM(''));
+",
+        20,
+        MM,
+    );
+    let Curve::BSpline(b) = &*c else { panic!("spline") };
+    assert_eq!(b.multiplicities, vec![3, 3]);
+    assert_eq!(b.weights, Some(vec![1., 1., 1.]));
+    for t in [0., 0.25, 0.5, 0.75, 1.] {
+        assert_eq!(c.point(t), Some([2. * t, t * t, 0.]));
+    }
+}
+
+#[test]
+fn zero_support_normalization_keeps_invalid_knots_refused() {
+    for (mults, knots, reason) in [
+        ("0,4", "0.,1.", "bad knot multiplicity"),
+        ("2,2", "1.,0.", "must not decrease"),
+        ("3,2", "0.,1.", "do not match"),
+        ("1,3,1", "0.,0.5,1.", "interior exceeds"),
+        // More knots than two control points of degree 1 can have (#32001).
+        ("1,1,1,1,1", "0.,1.,2.,3.,4.", "too many knots"),
+        ("2,2", "0.,1.,2.,3.,4.", "too many knots"),
+        ("4294967298,2", "0.,1.", "bad knot multiplicity"),
+    ] {
+        let ex = file(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=CARTESIAN_POINT('',(1.,0.,0.));
+#3=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.);"
+        ));
+        let error = Reader::new(&ex, MM).curve(3).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
 }

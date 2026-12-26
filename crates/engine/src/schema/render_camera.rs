@@ -33,9 +33,16 @@ const MAX_ASPECT: f64 = 1e6;
 ///
 /// It is not the view commands' `types::CameraParam`: those read a camera more loosely and
 /// refuse an explicit `up`, while a render camera keeps both `roll` and `up`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderCamera(pub solidcraft_viewport::Camera);
+
+/// Given back with `frame` always there, `null` when it has none, as every view camera is
+/// (`solidcraft_viewport::stated_frame`).
+impl Serialize for RenderCamera {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        solidcraft_viewport::serialize_captured(&self.0, s)
+    }
+}
 
 impl JsonSchema for RenderCamera {
     fn schema_name() -> Cow<'static, str> {
@@ -59,13 +66,13 @@ impl JsonSchema for RenderCamera {
         let coordinate = sized(json!({"type": "number"}), MAX_LENGTH_MM);
         let mut roll = angle("Turn about the viewing direction; 0 keeps the up axis upright. Default: 0.");
         roll["default"] = json!(0.0);
-        let mut distance = json!({"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0});
+        let mut distance = json!({"description": "From the target to the eye, in mm. With fov: 0, the visible height is 0.8 times distance; mm per pixel is that height divided by the image height in pixels.", "type": "number", "exclusiveMinimum": 0});
         if given {
             distance["maximum"] = json!(MAX_LENGTH_MM);
         }
         let bounds = if given { " Lengths are at most 1e9 mm in size, and angles at most 1e6 radians." } else { "" };
         json_schema!({
-            "description": format!("A render camera orbiting a target point. Lengths are in mm and angles in radians, measured in the frame of the up axis.{bounds}"),
+            "description": format!("A render camera orbiting a target point. Lengths are in mm and angles in radians, about the design frame in `frame` when there is one, else about the up axis.{bounds}"),
             "type": "object",
             "properties": {
                 "target": {
@@ -79,8 +86,9 @@ impl JsonSchema for RenderCamera {
                 "pitch": angle("Elevation above the ground plane: π/2 looks straight down."),
                 "roll": roll,
                 "distance": distance,
-                "fov": {"description": "Vertical field of view; 0 is orthographic.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI},
-                "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"}
+                "fov": {"description": "Vertical field of view in radians; 0 is orthographic, with visible height 0.8 times distance.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI},
+                "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"},
+                "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two principal world axes at right angles, or null for none (the up axis). A render camera is kept as given, not turned into the design's frame, so omitted is null, as in render setups saved before frames. Every camera given back has it. A given camera with a bad `frame` is refused.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance", "fov"],
             "additionalProperties": false
@@ -123,8 +131,8 @@ fn name_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = camera_required)]
 pub struct SetParams {
-    /// The camera: `target`, `yaw`, `pitch`, `distance` and `fov`, and optionally `roll` and
-    /// `up`.
+    /// The camera: `target`, `yaw`, `pitch`, `distance` and `fov`, and optionally `roll`, `up`
+    /// and `frame`.
     // Optional in the type, required in the schema: left out, the handler refuses the call
     // with its own message.
     #[serde(default, deserialize_with = "render_camera")]
@@ -135,7 +143,10 @@ pub struct SetParams {
 /// A camera as `render.camera.set` reads it: a render setup holding only that camera, decoded
 /// and checked as a saved one is, with the same messages.
 fn render_camera<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RenderCamera>, D::Error> {
-    let setup: RenderSetup = serde_json::from_value(json!({"camera": Value::deserialize(d)?})).map_err(|e| D::Error::custom(whole(e)))?;
+    let camera = Value::deserialize(d)?;
+    // A saved setup reads a bad frame as none; a camera given now is refused for one.
+    solidcraft_viewport::stated_frame(&camera).map_err(|e| D::Error::custom(whole(e)))?;
+    let setup: RenderSetup = serde_json::from_value(json!({"camera": camera})).map_err(|e| D::Error::custom(whole(e)))?;
     setup.validate().map_err(|e| D::Error::custom(whole(e)))?;
     Ok(Some(RenderCamera(setup.camera)))
 }
@@ -259,7 +270,3 @@ pub struct CameraApplied {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "render_camera_tests.rs"]
-mod tests;

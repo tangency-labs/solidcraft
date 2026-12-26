@@ -1,100 +1,18 @@
 //! URDF export (#719, docs/urdf.md): files, names, limits, mass and forward kinematics against
 //! the joint solver.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::{Mat, joints, mat_mul};
 use solidcraft_io::urdf::{CollisionGeom, Step, UrdfModel, UrdfOptions, UrdfPackage};
 
 use crate::Session;
 
-pub(super) fn run(s: &mut Session, id: &str, p: Value) -> Value {
-    match s.execute(id, &p) {
-        Ok(v) => v,
-        Err(e) => panic!("{id} {p}: {e}"),
-    }
-}
-
-pub(super) fn occ(s: &Session, component: &str) -> u64 {
-    let c = s.doc.find_component(component).unwrap_or(0);
-    s.doc.occurrence_of(c).map(|o| o.id).unwrap_or(0)
-}
-
-pub(super) fn ground(s: &mut Session, component: &str, grounded: bool) {
-    let o = occ(s, component);
-    run(s, "occurrence.ground", json!({"occurrence": o, "grounded": grounded}));
-}
-
-/// A hinge leaf: a 40 x 30 x 3 plate and an r4 knuckle along X at y = 33, z = 4.
-pub(super) fn leaf(s: &mut Session, name: &str) {
-    run(s, "component.activate", json!({"component": "root"}));
-    run(s, "component.create", json!({"name": name}));
-    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 3, "corner": [0, 0, 0]}));
-    run(s, "solid.cylinder", json!({"base": [0, 33, 4], "axis": [1, 0, 0], "radius": 4, "height": 40, "operation": "new"}));
-}
-
-/// LeafA (grounded) and LeafB on a revolute joint "Hinge" without limits.
-pub(super) fn hinge() -> Session {
-    let mut s = Session::default();
-    leaf(&mut s, "LeafA");
-    leaf(&mut s, "LeafB");
-    ground(&mut s, "LeafA", true);
-    run(
-        &mut s,
-        "joint.create",
-        json!({"type": "revolute", "a": {"occurrence": "LeafA", "circle": [1, 37, 4]}, "b": {"occurrence": "LeafB", "circle": [1, 37, 4]}, "flip": true, "name": "Hinge"}),
-    );
-    s
-}
-
-/// 10 mm cubes in components A (grounded, at the origin) and B (at x = 20).
-pub(super) fn two_cubes() -> Session {
-    let mut s = Session::default();
-    for (name, x) in [("A", 0), ("B", 20)] {
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        run(&mut s, "component.create", json!({"name": name}));
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
-    }
-    ground(&mut s, "A", true);
-    s
-}
-
-/// B's bottom face on A's top face.
-pub(super) fn joint(s: &mut Session, kind: &str, name: &str, limits: Value) {
-    run(s, "joint.create", json!({"type": kind, "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "limits": limits, "name": name}));
-}
-
-fn package(s: &Session) -> UrdfPackage {
-    match solidcraft_io::urdf(&s.doc, &s.doc.painted(&s.model.state()), "t", &UrdfOptions::default()) {
-        Ok(p) => p,
-        Err(e) => panic!("urdf: {e}"),
-    }
-}
-
-fn close(a: &Mat, b: &Mat) -> bool {
-    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9)
-}
-
-/// Every placement's link, composed at the design's current joint values, sits where SolidCraft
-/// places it.
-fn assert_fk(m: &UrdfModel, s: &Session, what: &str) {
-    let vals = joints::joint_values(&s.doc.assembly);
-    let frames = m.link_frames(|j| j.source.and_then(|(id, k)| vals.get(&id)?.get(k).copied()).unwrap_or(0.0));
-    let placements = s.doc.placements();
-    let mut seen = 0;
-    for (l, f) in m.links.iter().zip(&frames) {
-        if l.path.is_empty() {
-            continue;
-        }
-        let Some((_, _, want)) = placements.iter().find(|p| p.1 == l.path) else { panic!("{what}: {} has no placement", l.name) };
-        let got = mat_mul(f, &l.mesh_origin);
-        assert!(close(&got, want), "{what}: {} at {got:?}, SolidCraft has {want:?}", l.name);
-        seen += 1;
-    }
-    assert_eq!(seen, placements.len() - 1, "{what}: a link per placement");
-}
+include!("urdf_test_helpers.rs");
 
 pub(super) fn temp(tag: &str) -> PathBuf {
     let d = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-urdf-{tag}-{}", std::process::id()));
@@ -112,7 +30,7 @@ fn stl_volume(bytes: &[u8]) -> Option<f64> {
         for (k, p) in t.iter().enumerate() {
             let n = mesh.positions.len() as u32;
             tri[k] = *index.entry(p.map(f32::to_bits)).or_insert_with(|| {
-                mesh.positions.push(solidcore_record::Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+                mesh.positions.push(cad_values::Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
                 n
             });
         }
@@ -175,6 +93,91 @@ fn urdf_writes_decals_as_textured_visuals() {
     back.sort();
     assert_eq!(back, front, "the back quad has the front's corners");
     assert!(corners[..4].iter().all(|p| (p[2] - 10.2).abs() < 1e-9) && corners[4..].iter().all(|p| (p[2] - 9.8).abs() < 1e-9), "{corners:?}");
+}
+
+/// A photo stored on its side with an EXIF orientation is exported as SolidCraft shows it
+/// (#19112): its picture is written upright, as a PNG, on a quad of the upright shape, so a reader
+/// that ignores the tag shows it as SolidCraft does.
+#[test]
+fn urdf_writes_a_turned_photo_decal_upright() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    // 32 x 16 as stored with orientation 6: it shows 16 x 32, 8 mm wide and 16 high.
+    let photo = crate::tests::image_file(&crate::drawing_pictures::tests::photo(6, true));
+    run(&mut s, "canvas.insert", json!({"path": photo, "plane": "XY", "width": 8, "name": "Tag"}));
+    let d = temp("turned-decal");
+    let r = run(&mut s, "file.export", json!({"path": d.join("t.urdf").to_string_lossy(), "images": true}));
+    let written = image::open(d.join("t-B-Tag.png")).unwrap_or_else(|e| panic!("{e}: {r}")).to_rgb8();
+    assert_eq!(written.dimensions(), (16, 32), "upright");
+    // The stored quarters as orientation 6 shows them: top-left, top-right, bottom-left, bottom-right.
+    use crate::drawing_pictures::tests::QUARTERS;
+    let corners = [(0, 0), (15, 0), (0, 31), (15, 31)].map(|(x, y)| written.get_pixel(x, y).0);
+    assert_eq!(corners, [QUARTERS[2], QUARTERS[0], QUARTERS[3], QUARTERS[1]]);
+    let dae = std::fs::read_to_string(d.join("t-B-Tag.dae")).unwrap();
+    let positions: Vec<f64> = dae
+        .split(r#"<float_array id="decal-positions-array" count="24">"#)
+        .nth(1)
+        .and_then(|x| x.split('<').next())
+        .map(|x| x.split_whitespace().filter_map(|v| v.parse().ok()).collect())
+        .unwrap_or_default();
+    let span = |axis: usize| {
+        let values: Vec<f64> = positions.chunks(3).take(4).map(|p| p[axis] * 1e3).collect();
+        values.iter().copied().fold(f64::NEG_INFINITY, f64::max) - values.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    assert!((span(0) - 8.0).abs() < 1e-6 && (span(1) - 16.0).abs() < 1e-6, "8 mm wide, 16 high: {positions:?}");
+}
+
+/// A turned photo larger than tracing reads is still exported upright (#19112): 6400 x 6300 as stored with
+/// orientation 6 is 161 MB decoded, over tracing's 40 megapixels but within what the view reads.
+#[test]
+fn urdf_writes_a_large_turned_photo_upright() {
+    use std::io::Write;
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    let (w, h) = (6400u32, 6300u32);
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    // A big-endian TIFF block whose IFD0 has one entry: Orientation (0x0112) = 6.
+    let exif = [b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06".as_slice(), &[0; 6]].concat();
+    writer.write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif).unwrap();
+    // One colour, row by row: a small file, and no whole picture held here.
+    let row = [90u8, 120, 200, 255].repeat(w as usize);
+    let mut stream = writer.stream_writer().unwrap();
+    for _ in 0..h {
+        stream.write_all(&row).unwrap();
+    }
+    stream.finish().unwrap();
+    writer.finish().unwrap();
+    run(&mut s, "canvas.insert", json!({"path": crate::tests::image_file(&file), "plane": "XY", "width": 63, "name": "Big"}));
+    let d = temp("large-turned-decal");
+    let r = run(&mut s, "file.export", json!({"path": d.join("t.urdf").to_string_lossy(), "images": true}));
+    // The canvas's opacity warning is expected; the picture itself is neither left out nor written as stored.
+    let failed = |w: &str| w.contains("`Big`") && (w.contains("left out") || w.contains("written as stored"));
+    assert!(r["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().is_some_and(failed)), "{r}");
+    let written = image::ImageReader::open(d.join("t-B-Big.png")).unwrap().into_dimensions().unwrap_or_else(|e| panic!("{e}: {r}"));
+    assert_eq!(written, (h, w), "upright");
+}
+
+/// A turned photo whose pixels can't be decoded is written as it is stored, with a warning, as before
+/// orientations were read (#19112): never left out.
+#[test]
+fn urdf_writes_an_undecodable_turned_photo_as_stored() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    // The 32 x 16 PNG with orientation 6, cut off halfway through its pixel data.
+    let whole = crate::drawing_pictures::tests::photo(6, true);
+    let idat = whole.windows(4).position(|w| w == b"IDAT").unwrap();
+    let length = u32::from_be_bytes(whole[idat - 4..idat].try_into().unwrap()) as usize;
+    let cut = whole[..idat + 4 + length / 2].to_vec();
+    run(&mut s, "canvas.insert", json!({"path": crate::tests::image_file(&cut), "plane": "XY", "width": 8, "name": "Cut"}));
+    let d = temp("undecodable-turned-decal");
+    let r = run(&mut s, "file.export", json!({"path": d.join("t.urdf").to_string_lossy(), "images": true}));
+    let warned = r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("`Cut`") && w.contains("written as stored")));
+    assert!(warned, "{r}");
+    assert_eq!(std::fs::read(d.join("t-B-Cut.png")).unwrap_or_else(|e| panic!("{e}: {r}")), cut, "its own bytes");
 }
 
 fn names(m: &UrdfModel) -> (Vec<&str>, Vec<&str>) {
@@ -393,17 +396,19 @@ fn urdf_keeps_uncaptured_moves_when_the_joint_is_broken() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A group the solver leaves where it is (grounded A elsewhere, C and D only joined to each
-/// other) keeps an uncaptured move of C: no joint puts C back.
+/// A group nothing fixed reaches (grounded A elsewhere, C and D only joined to each other) is
+/// placed by its own joint, so an uncaptured move of C is ignored as for any part the solver
+/// places: that joint puts C back, and the export says the move was not captured (#26373).
 #[test]
-fn urdf_keeps_uncaptured_moves_the_solver_does_not_undo() {
+fn urdf_ignores_uncaptured_moves_in_a_group_nothing_fixed_reaches() {
     let mut s = two_cubes();
     for (name, x) in [("C", 40), ("D", 60)] {
         run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "component.create", json!({"name": name}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
     }
-    // A and B are joined, so the solver walks from grounded A and never anchors C.
+    // A and B are joined, so the solver walks from grounded A; C and D are joined only to each
+    // other, so their own joint holds C and places D.
     joint(&mut s, "revolute", "Turn", Value::Null);
     run(&mut s, "joint.create", json!({"type": "revolute", "a": {"face": [45, 5, 10]}, "b": {"face": [65, 5, 0]}, "name": "Pair"}));
     let d = temp("pending-floating");
@@ -413,8 +418,8 @@ fn urdf_keeps_uncaptured_moves_the_solver_does_not_undo() {
     let c = occ(&s, "C");
     run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 0, 30], "capture": false}));
     let r = run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
-    assert_ne!(std::fs::read_to_string(&path).unwrap(), before, "C exports where it is shown");
-    assert!(r["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap_or("").contains("not captured")), "{r}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "C exports where its joint puts it");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("not captured")), "{r}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -461,13 +466,13 @@ fn urdf_inertial_is_mass_weighted() {
     let Some(i) = l.inertial else { panic!("no inertial") };
     let m = 0.0027;
     assert!((i.mass - m).abs() < 1e-12, "{}", i.mass);
-    let ixx = m * (0.01f64.powi(2) * 2.0) / 12.0;
+    let ixx = m * (0.01f64.det_powi(2) * 2.0) / 12.0;
     for k in 0..3 {
         assert!((i.inertia[k][k] - ixx).abs() < 1e-12 * ixx.max(1.0) + 1e-15, "{:?}", i.inertia);
     }
     assert!(i.inertia[0][1].abs() < 1e-15);
     // The centre of mass is the cube's centre, in the link frame.
-    assert!(i.com.dist(solidcraft_doc::apply_point(&l.mesh_origin, solidcore_record::Vec3::new(105.0, 5.0, 5.0))) < 1e-9, "{:?}", i.com);
+    assert!(i.com.dist(solidcraft_doc::apply_point(&l.mesh_origin, cad_values::Vec3::new(105.0, 5.0, 5.0))) < 1e-9, "{:?}", i.com);
 }
 
 #[test]
@@ -841,7 +846,18 @@ pub(super) fn fan(kinds: &[&str]) -> Session {
 pub(super) fn link(s: &mut Session, a: &str, b: &str, ratio: f64, offset: f64) {
     let id = |s: &Session, n: &str| s.doc.assembly.joints.iter().find(|j| j.name == n).map_or(0, |j| j.id);
     let (a, b) = (id(s, a), id(s, b));
-    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new() });
+    s.doc_mut().assembly.links.push(joints::MotionLink {
+        a,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio,
+        offset,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+        offset_expr: None,
+    });
 }
 
 fn mimic_package(s: &Session) -> UrdfPackage {
@@ -961,7 +977,18 @@ fn a_driver_that_closes_a_loop_leaves_the_follower_free_and_warns() {
     );
     let id = s.doc.assembly.joints.iter().find(|j| j.name == "Closing").map_or(0, |j| j.id);
     let j1 = s.doc.assembly.joints.iter().find(|j| j.name == "J1").map_or(0, |j| j.id);
-    s.doc_mut().assembly.links.push(joints::MotionLink { a: id, ia: 0, b: j1, ib: 0, ratio: 2.0, offset: 0.0, coupling: None, lift: Vec::new() });
+    s.doc_mut().assembly.links.push(joints::MotionLink {
+        a: id,
+        ia: 0,
+        b: j1,
+        ib: 0,
+        ratio: 2.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+        offset_expr: None,
+    });
     let p = mimic_package(&s);
     assert!(!p.xml.contains("<mimic"), "{}", p.xml);
     assert!(p.warnings.iter().any(|w| w.contains("J1") && w.contains("free")), "{:?}", p.warnings);
@@ -1141,6 +1168,48 @@ fn inertial_of(p: &UrdfPackage, link: &str) -> solidcraft_io::urdf::Inertial {
 }
 
 #[test]
+fn curved_body_mass_is_independent_of_export_quality() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 90, "body_name": "Shaft"}));
+    let state = s.doc.painted(&s.model.state());
+    let want = std::f64::consts::PI * 16.0 * 90.0 * s.doc.density("Shaft") * 1e-6;
+    let mut first = None;
+    for quality in [solidcraft_io::MeshQuality::Chord(1.0), solidcraft_io::MeshQuality::Fine] {
+        let p = solidcraft_io::urdf(&s.doc, &state, "shaft", &UrdfOptions { quality, ..Default::default() }).unwrap();
+        let actual = inertial_of(&p, "base_link");
+        assert!((actual.mass - want).abs() < want * 1e-6, "{actual:?}, {want}");
+        assert!((actual.com.z - 45.0).abs() < 1e-6, "{actual:?}");
+        if let Some(previous) = first {
+            let previous: solidcraft_io::urdf::Inertial = previous;
+            assert_eq!(actual.mass, previous.mass);
+            assert_eq!(actual.com, previous.com);
+            assert_eq!(actual.inertia, previous.inertia);
+        }
+        first = Some(actual);
+    }
+}
+
+#[test]
+fn a_cylinders_urdf_inertia_matches_its_solid_at_either_location() {
+    let (radius, height) = (10.0_f64, 30.0);
+    for base in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "base": base, "axis": [0, 0, 1], "body_name": "Shaft"}));
+        let link = inertial_of(&package(&s), "base_link");
+        let mass = std::f64::consts::PI * radius.det_powi(2) * height * s.doc.density("Shaft") * 1e-6;
+        // For a solid cylinder about its centre, in kg m².
+        let axial = mass * radius.det_powi(2) / 2.0 * 1e-6;
+        let transverse = mass * (3.0 * radius.det_powi(2) + height.det_powi(2)) / 12.0 * 1e-6;
+        let expected = [[transverse, 0.0, 0.0], [0.0, transverse, 0.0], [0.0, 0.0, axial]];
+        for (row, want) in link.inertia.iter().zip(expected) {
+            for (actual, want) in row.iter().zip(want) {
+                assert!((actual - want).abs() < axial * 1e-6, "base {base:?}: {actual} versus {want}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_mass_override_scales_inertia_and_keeps_the_centre() {
     let mut s = two_cubes();
     let before = inertial_of(&package(&s), "B");
@@ -1161,13 +1230,13 @@ fn a_full_override_replaces_all_three() {
     run(&mut s, "component.physical_override", json!({"component": "B", "mass": 3.0, "com": [21, 2, 3], "inertia": [1.0, 2.0, 3.0, 0.1, 0.2, 0.3]}));
     let i = inertial_of(&package(&s), "B");
     assert_eq!(i.mass, 3.0);
-    let off = i.com - solidcore_record::Vec3::new(21.0, 2.0, 3.0);
+    let off = i.com - cad_values::Vec3::new(21.0, 2.0, 3.0);
     assert!(off.dot(off) < 1e-18, "{:?}", i.com);
     assert_eq!(i.inertia, [[1.0, 0.1, 0.2], [0.1, 2.0, 0.3], [0.2, 0.3, 3.0]]);
 }
 
 /// A link's centre of mass (mm) and inertia, in world axes.
-fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (solidcore_record::Vec3, [[f64; 3]; 3]) {
+fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (cad_values::Vec3, [[f64; 3]; 3]) {
     let i = inertial_of(p, link);
     let f = frame_of(p, s, link);
     let com = solidcraft_doc::apply_point(&f, i.com);
@@ -1187,7 +1256,7 @@ fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (solidcore_record
 
 fn assert_world_inertial(p: &UrdfPackage, s: &Session, link: &str, com: [f64; 3], diagonal: [f64; 3]) {
     let (c, i) = world_inertial(p, s, link);
-    let off = c - solidcore_record::Vec3::new(com[0], com[1], com[2]);
+    let off = c - cad_values::Vec3::new(com[0], com[1], com[2]);
     assert!(off.dot(off) < 1e-16, "{link}: centre {c:?}, expected {com:?}");
     for k in 0..3 {
         assert!((i[k][k] - diagonal[k]).abs() < 1e-9, "{link}: {i:?}, expected {diagonal:?}");
@@ -1277,9 +1346,20 @@ fn physical_override_refuses_hostile_values() {
         json!({"component": "B", "mass": 1.0, "inertia": [0, 1, 1, 0, 0, 0]}),
         json!({"component": "B", "com": [1, 2, 3]}),
         json!({"component": "Nobody", "mass": 1.0}),
+        // A number a design file cannot hold (more than 1e9 either way) saved, and the design
+        // then did not open again: "damaged design: the number 10000000000 is out of range".
+        json!({"component": "B", "mass": 1.0, "com": [1e10, 5, 5]}),
+        json!({"component": "B", "mass": 1.0, "com": [0, -1e300, 0]}),
+        json!({"component": "B", "mass": 1.0, "inertia": [1e10, 1, 1, 0, 0, 0]}),
+        json!({"component": "B", "mass": 1.0, "inertia": [1, 1, 1, 0, -1e10, 0]}),
     ] {
+        let saved = s.doc.to_json();
         assert!(s.execute("component.physical_override", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), saved, "{p}: a refused call changed the design");
     }
+    // The file's own limit is a number it holds.
+    run(&mut s, "component.physical_override", json!({"component": "B", "mass": 1.0, "com": [1e9, -1e9, 0], "inertia": [1e9, 1, 1, 0, -1e9, 0]}));
+    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "a design with the override at the limit opens again");
 }
 
 #[test]
@@ -1331,6 +1411,21 @@ fn auto_removes_the_entry() {
     run(&mut s, "body.collision", json!({"body": "Block", "shape": "sphere"}));
     run(&mut s, "body.collision", json!({"body": "Block", "shape": "auto"}));
     assert!(s.doc.collision_shapes.is_empty());
+}
+
+/// A link whose only body is left out of the mass (`body.mass`: a cable drawn along its route)
+/// still draws it and collides with it, but carries the export's token mass, as a link with no
+/// closed body does, and no warning; the other link weighs what it did.
+#[test]
+fn a_link_holding_only_a_body_left_out_of_the_mass_gets_the_token_mass() {
+    let mut s = two_cubes();
+    let a = inertial_of(&package(&s), "A").mass;
+    run(&mut s, "body.mass", json!({"component": "B", "include": false}));
+    let p = package(&s);
+    assert_eq!(inertial_of(&p, "B").mass, 1e-6, "{}", p.xml);
+    assert_eq!(inertial_of(&p, "A").mass, a);
+    assert!(matches!(collisions_of(&p, "B"), [CollisionGeom::Mesh { file, .. }] if file == "t-B.stl"), "{}", p.xml);
+    assert!(!p.warnings.iter().any(|w| w.contains("mass")), "{:?}", p.warnings);
 }
 
 #[test]
@@ -1532,6 +1627,53 @@ fn a_folder_prefix_creates_the_folder_and_the_meshes_are_in_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn urdf_export_refuses_a_file_only_grant_before_writing_any_files() {
+    let runtime = tempfile::tempdir().unwrap();
+    let grant = runtime.path().join("doc/test-grant");
+    std::fs::create_dir_all(&grant).unwrap();
+    let path = grant.join("robot.urdf");
+    let mut session = two_cubes();
+
+    let result = solidcraft_io::safe_write::with_test_document_portal_runtime_dir(runtime.path(), || {
+        session.execute("file.export", &json!({"path": path.to_string_lossy()}))
+    });
+    let files: Vec<_> = std::fs::read_dir(&grant).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(
+        matches!(&result, Err(crate::EngineError::BadParams { cmd, msg }) if cmd == "file.export" && msg.contains("Save the URDF in Documents"))
+            && files.is_empty(),
+        "expected an export refusal and an empty folder, got {result:?} and {files:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn default_meshes_stay_in_relative_and_symlinked_export_folders() {
+    let cwd = std::env::current_dir().unwrap();
+    let temp = tempfile::tempdir_in(&cwd).unwrap();
+    let relative = temp.path().join("relative");
+    let linked = temp.path().join("linked");
+    let physical = temp.path().join("physical");
+    std::fs::create_dir(&relative).unwrap();
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &linked).unwrap();
+
+    let mut session = two_cubes();
+    for (destination, folder) in [(relative.strip_prefix(&cwd).unwrap(), &relative), (linked.as_path(), &physical)] {
+        let path = destination.join("robot.urdf");
+        run(&mut session, "file.export", json!({"path": path.to_string_lossy()}));
+        let xml = std::fs::read_to_string(folder.join("robot.urdf")).unwrap();
+        assert!(xml.contains(r#"filename="robot-A.stl""#), "{xml}");
+        assert!(xml.contains(r#"filename="robot-B.stl""#), "{xml}");
+        let mut files: Vec<_> = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["robot-A.stl", "robot-B.stl", "robot.urdf"]);
+    }
+    assert!(!temp.path().join("robot-A.stl").exists());
+    assert!(!temp.path().join("robot-B.stl").exists());
+}
+
 #[test]
 fn a_nested_folder_prefix_without_a_trailing_slash_is_a_name_start_in_that_folder() {
     let (dir, _, xml) = export_with_prefix("prefix-name", "robot.urdf", "out/parts/v1_");
@@ -1674,7 +1816,7 @@ fn file_export_urdf_takes_the_mesh_chord() {
     run(&mut s, "solid.cylinder", json!({"diameter": 3, "height": 14, "body_name": "Screw"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 5.5, "height": 1.65, "base": [0, 0, 14], "operation": "join", "targets": ["Screw"]}));
     s.param_check = crate::schema::ParamCheck::Strict;
-    let exact = std::f64::consts::PI * (1.5f64.powi(2) * 14.0 + 2.75f64.powi(2) * 1.65);
+    let exact = std::f64::consts::PI * (1.5f64.det_powi(2) * 14.0 + 2.75f64.det_powi(2) * 1.65);
     let export = |s: &mut Session, tag: &str, extra: Value| {
         let dir = temp(tag);
         let mut p = json!({"path": dir.join("screw.urdf").to_string_lossy()});
@@ -1694,7 +1836,7 @@ fn file_export_urdf_takes_the_mesh_chord() {
     assert!(fine > standard, "fine: {fine} triangles, standard {standard}");
     // Facets stand at most 0.05 mm inside the round faces: the volume lost is under that much
     // all over the area of the round faces (and the head's ring).
-    let round = std::f64::consts::PI * (3.0 * 14.0 + 5.5 * 1.65 + 2.75f64.powi(2) - 1.5f64.powi(2));
+    let round = std::f64::consts::PI * (3.0 * 14.0 + 5.5 * 1.65 + 2.75f64.det_powi(2) - 1.5f64.det_powi(2));
     for (what, v) in [("standard", standard_volume), ("chord 0.05", coarse_volume)] {
         assert!(v <= exact * (1.0 + 1e-6) && v > exact - 0.05 * round, "{what}: {v} mm³, exact {exact}");
     }
@@ -1750,7 +1892,7 @@ pub(super) fn m4_shift(v: [f64; 3]) -> M4 {
 /// Rotation by `angle` about the unit `axis` (Rodrigues).
 pub(super) fn m4_rot(axis: [f64; 3], angle: f64) -> M4 {
     let [x, y, z] = axis;
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     let t = 1.0 - c;
     [
         [t * x * x + c, t * x * y - s * z, t * x * z + s * y, 0.0],
@@ -2053,7 +2195,7 @@ fn cubes_with(kind: &str, name: &str) -> Vec<(&'static str, Value)> {
 
 /// The angle a rotation turns by.
 fn turn_of(r: &M4) -> f64 {
-    ((r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0).acos()
+    ((r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos()
 }
 
 /// The rotation from the link's rest pose to its pose at `q`.
@@ -2248,7 +2390,7 @@ fn drop_height(robot: &XRobot, dir: &std::path::Path, xy: [f64; 2], r: f64) -> O
                 Some(XGeom::Sphere(radius)) => {
                     let h = norm(sub([xy[0], xy[1], 0.0], [centre[0], centre[1], 0.0]));
                     if h <= radius + r {
-                        keep(centre[2] + ((radius + r).powi(2) - h * h).sqrt());
+                        keep(centre[2] + ((radius + r).det_powi(2) - h * h).sqrt());
                     }
                 }
                 Some(XGeom::Box(size)) => {
@@ -2267,7 +2409,7 @@ fn drop_height(robot: &XRobot, dir: &std::path::Path, xy: [f64; 2], r: f64) -> O
                         for k in 0..64 {
                             let p = |k: usize| {
                                 let t = k as f64 * std::f64::consts::TAU / 64.0;
-                                [radius * t.cos(), radius * t.sin(), z]
+                                [radius * t.det_cos(), radius * t.det_sin(), z]
                             };
                             tris.push([[0.0, 0.0, z], p(k), p(k + 1)].map(|p| m4_apply(&frame, p)));
                         }
@@ -2319,5 +2461,88 @@ fn checker_a_dropped_ball_lands_on_each_collision_shape() {
             _ => panic!("shape {k}: lands at {got:?}, expected {want:?}"),
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The one-link SDF model (`static: false`) weighs the exact solids, as URDF and Mass Properties
+/// do, not the STL triangles it draws: a cylinder is not lighter for being a polygon, and a
+/// perforated sheet weighs without its holes, where its moved and turned component shows it.
+#[test]
+fn the_one_link_sdf_model_weighs_the_exact_bodies() {
+    use std::f64::consts::PI;
+    let number = |xml: &str, tag: &str| -> f64 {
+        let text = xml.split(&format!("<{tag}>")).nth(1).and_then(|x| x.split('<').next()).unwrap_or_default();
+        text.trim().parse().unwrap_or_else(|e| panic!("<{tag}> {text}: {e}"))
+    };
+    let export = |s: &mut Session, tag: &str| -> (f64, [f64; 3], [f64; 3]) {
+        let dir = temp(tag);
+        let model = dir.join("Model");
+        run(s, "file.export_sdf", json!({"path": model, "static": false}));
+        let xml = std::fs::read_to_string(model.join("model.sdf")).unwrap_or_else(|e| panic!("{e}"));
+        let inertial = xml.split("<inertial>").nth(1).and_then(|x| x.split("</inertial>").next()).unwrap_or_default().to_string();
+        let pose: Vec<f64> = inertial
+            .split("<pose>")
+            .nth(1)
+            .and_then(|x| x.split('<').next())
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (number(&inertial, "mass"), [pose[0], pose[1], pose[2]], [number(&inertial, "ixx"), number(&inertial, "iyy"), number(&inertial, "izz")])
+    };
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() <= want.abs() * 1e-9 + 1e-12, "{what}: {got}, not {want}");
+
+    // A steel cylinder, r 10 mm and h 20 mm, on the origin.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 20, "body_name": "Rod"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rod"], "material": "Steel"}));
+    let (mass, com, inertia) = export(&mut s, "sdf-exact-rod");
+    let m = PI * 100.0 * 20.0 * 7.85e-6;
+    near(mass, m, "mass");
+    near(com[2], 0.010, "com z");
+    near(inertia[0], m * (3.0 * 0.01 * 0.01 + 0.02 * 0.02) / 12.0, "ixx");
+    near(inertia[2], m * 0.01 * 0.01 / 2.0, "izz");
+
+    // A 20 x 10 x 0.8 sheet with two radius-1 holes at (2, 2) and (12, 2), in a component turned
+    // a quarter about Z and moved by (20, 0, 10).
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Panel 0.8", "thickness": "0.8", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Panel"}));
+    run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Panel"], "material": "Steel"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c["occurrence"], "translate": [20, 0, 10], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let (mass, com, _) = export(&mut s, "sdf-exact-plate");
+    let removed = 2.0 * PI * 0.8;
+    let volume = 160.0 - removed;
+    let local = [(160.0 * 10.0 - removed * 7.0) / volume, (160.0 * 5.0 - removed * 2.0) / volume];
+    near(mass, volume * 7.85e-6, "sheet mass");
+    near(com[0], (20.0 - local[1]) * 1e-3, "sheet com x");
+    near(com[1], local[0] * 1e-3, "sheet com y");
+    near(com[2], 0.0104, "sheet com z");
+}
+
+/// A closed body that can't be weighed (a perforation hole on a roll) keeps its collision in the
+/// one-link SDF model, and the export says why it adds no mass.
+#[test]
+fn the_one_link_sdf_model_collides_a_body_it_cannot_weigh() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 1.5, "k_factor": 0.5, "bend_radius": 1.5, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trough"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [56, 0], "end": [-56, 0], "through": [0, -56], "id": "a1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Trough", "curves": ["a1"], "distance": 100, "rule": "R", "flip": true}));
+    run(&mut s, "sheet.perforate", json!({"diameter": 4, "pitch": 20, "margin": 5, "pattern": "square"}));
+    let dir = temp("sdf-roll");
+    let model = dir.join("Model");
+    let r = run(&mut s, "file.export_sdf", json!({"path": model, "static": false}));
+    let xml = std::fs::read_to_string(model.join("model.sdf")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(xml.contains("<collision name="), "{xml}");
+    assert!(r.to_string().contains("on a roll"), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }

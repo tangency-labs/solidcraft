@@ -52,7 +52,3 @@ pub enum ShotOperation {
     Rename,
     Remove,
 }
-
-#[cfg(test)]
-#[path = "render_shots_tests.rs"]
-mod tests;

@@ -1,0 +1,93 @@
+{
+  "en": {
+    "ui.weld.face.standard": "Standard",
+    "ui.weld.process.23": "23 · Projection welding",
+    "ui.weld.builds_as.resistance": "Builds as a resistance weld",
+    "ui.weld.builds_as.projection": "Builds as a projection weld (dimple on the picked sheet)",
+    "ui.weld.builds_as.fusion": "Builds as a fusion weld (cap and fusion zone)",
+    "ui.weld.builds_as.fusion_seam": "Builds as a fusion seam; over a web it builds as a stake weld",
+    "ui.weld.builds_as.none": "This process does not build a bead yet",
+    "ui.weld.passes_layout": "Passes per layer",
+    "ui.weld.passes_layout.hint": "Root first, e.g. 1, 2, 3",
+    "ui.weld.passes_layout.invalid": "Passes per layer: whole numbers above zero, e.g. 1, 2, 3",
+    "ui.weld.path.one_sketch": "A floating weld runs along the curves of one sketch: pick them all in one sketch."
+  },
+  "ar": {
+    "ui.weld.face.standard": "قياسي",
+    "ui.weld.process.23": "23 · لحام بالنتوءات",
+    "ui.weld.builds_as.resistance": "يُبنى كلحام مقاومة",
+    "ui.weld.builds_as.projection": "يُبنى كلحام بالنتوءات (نتوء على اللوح المختار)",
+    "ui.weld.builds_as.fusion": "يُبنى كلحام انصهار (غطاء ومنطقة انصهار)",
+    "ui.weld.builds_as.fusion_seam": "يُبنى كدرزة انصهار؛ وفوق جدار يُبنى كلحام وتدي",
+    "ui.weld.builds_as.none": "هذه العملية لا تبني درزة بعد",
+    "ui.weld.passes_layout": "التمريرات في كل طبقة",
+    "ui.weld.passes_layout.hint": "الجذر أولًا، مثل 1، 2، 3",
+    "ui.weld.passes_layout.invalid": "التمريرات في كل طبقة: أعداد صحيحة أكبر من صفر، مثل 1، 2، 3",
+    "ui.weld.path.one_sketch": "يمتد اللحام العائم على منحنيات رسم واحد: اختر كلها في رسم واحد."
+  },
+  "he": {
+    "ui.weld.face.standard": "תקני",
+    "ui.weld.process.23": "23 · ריתוך בליטות",
+    "ui.weld.builds_as.resistance": "נבנה כריתוך התנגדות",
+    "ui.weld.builds_as.projection": "נבנה כריתוך בליטות (גומה בגיליון שנבחר)",
+    "ui.weld.builds_as.fusion": "נבנה כריתוך היתוך (כיסוי ואזור היתוך)",
+    "ui.weld.builds_as.fusion_seam": "נבנה כתפר היתוך; מעל דופן הוא נבנה כריתוך יתד",
+    "ui.weld.builds_as.none": "תהליך זה עדיין אינו בונה תפר",
+    "ui.weld.passes_layout": "מעברים בכל שכבה",
+    "ui.weld.passes_layout.hint": "השורש קודם, למשל 1, 2, 3",
+    "ui.weld.passes_layout.invalid": "מעברים בכל שכבה: מספרים שלמים גדולים מאפס, למשל 1, 2, 3",
+    "ui.weld.path.one_sketch": "ריתוך צף נמשך לאורך העקומות של סקיצה אחת: בחרו את כולן בסקיצה אחת."
+  },
+  "ja": {
+    "ui.weld.face.standard": "標準",
+    "ui.weld.process.23": "23 · プロジェクション溶接",
+    "ui.weld.builds_as.resistance": "抵抗溶接として作成されます",
+    "ui.weld.builds_as.projection": "プロジェクション溶接として作成されます（選んだ板にディンプル）",
+    "ui.weld.builds_as.fusion": "融接として作成されます（キャップと溶融部）",
+    "ui.weld.builds_as.fusion_seam": "融接シームとして作成されます。ウェブの上ではステーク溶接として作成されます",
+    "ui.weld.builds_as.none": "このプロセスではまだビードを作成しません",
+    "ui.weld.passes_layout": "層ごとのパス数",
+    "ui.weld.passes_layout.hint": "ルートから順に、例：1, 2, 3",
+    "ui.weld.passes_layout.invalid": "層ごとのパス数：0より大きい整数、例：1, 2, 3",
+    "ui.weld.path.one_sketch": "フローティング溶接は1つのスケッチの曲線に沿って走ります。すべて同じスケッチから選んでください。"
+  },
+  "vi": {
+    "ui.weld.face.standard": "Tiêu chuẩn",
+    "ui.weld.process.23": "23 · Hàn điểm lồi",
+    "ui.weld.builds_as.resistance": "Dựng như mối hàn điện trở",
+    "ui.weld.builds_as.projection": "Dựng như mối hàn điểm lồi (vết lồi trên tấm đã chọn)",
+    "ui.weld.builds_as.fusion": "Dựng như mối hàn nóng chảy (lớp phủ và vùng nóng chảy)",
+    "ui.weld.builds_as.fusion_seam": "Dựng như đường hàn nóng chảy; trên một vách nó được dựng như mối hàn cọc",
+    "ui.weld.builds_as.none": "Quy trình này chưa dựng đường hàn",
+    "ui.weld.passes_layout": "Số lượt mỗi lớp",
+    "ui.weld.passes_layout.hint": "Lớp chân trước, ví dụ 1, 2, 3",
+    "ui.weld.passes_layout.invalid": "Số lượt mỗi lớp: số nguyên lớn hơn không, ví dụ 1, 2, 3",
+    "ui.weld.path.one_sketch": "Mối hàn tự do chạy dọc các đường cong của một bản phác thảo: hãy chọn tất cả trong cùng một bản phác thảo."
+  },
+  "zh": {
+    "ui.weld.face.standard": "标准",
+    "ui.weld.process.23": "23 · 凸焊",
+    "ui.weld.builds_as.resistance": "按电阻焊建立",
+    "ui.weld.builds_as.projection": "按凸焊建立（在所选板上做凸点）",
+    "ui.weld.builds_as.fusion": "按熔焊建立（盖面与熔合区）",
+    "ui.weld.builds_as.fusion_seam": "按熔焊缝建立；在腹板上方时按桩焊建立",
+    "ui.weld.builds_as.none": "此工艺尚不建立焊道",
+    "ui.weld.passes_layout": "每层焊道数",
+    "ui.weld.passes_layout.hint": "从根部开始，例如 1, 2, 3",
+    "ui.weld.passes_layout.invalid": "每层焊道数：大于零的整数，例如 1, 2, 3",
+    "ui.weld.path.one_sketch": "浮动焊缝沿一个草图的曲线延伸：请在同一个草图中选取所有曲线。"
+  },
+  "de": {
+    "ui.weld.face.standard": "Standard",
+    "ui.weld.passes_layout": "Raupen pro Lage",
+    "ui.weld.passes_layout.hint": "Wurzel zuerst, z. B. 1, 2, 3",
+    "ui.weld.passes_layout.invalid": "Raupen pro Lage: ganze Zahlen größer null, z. B. 1, 2, 3",
+    "ui.weld.path.one_sketch": "Eine frei liegende Schweißnaht verläuft entlang der Kurven einer einzigen Skizze: Wählen Sie alle Kurven in derselben Skizze.",
+    "ui.weld.builds_as.fusion": "Wird als Schmelzschweißnaht erzeugt (Schweißkappe und Schmelzzone)",
+    "ui.weld.builds_as.fusion_seam": "Wird als Schmelzschweißnaht erzeugt; über einem Steg als Durchschweißnaht",
+    "ui.weld.builds_as.none": "Dieses Verfahren erzeugt noch keine Schweißraupe",
+    "ui.weld.builds_as.projection": "Wird als Buckelschweißnaht erzeugt (Buckelprägung im ausgewählten Blech)",
+    "ui.weld.builds_as.resistance": "Wird als Widerstandsschweißnaht erzeugt",
+    "ui.weld.process.23": "23 · Buckelschweißen"
+  }
+}

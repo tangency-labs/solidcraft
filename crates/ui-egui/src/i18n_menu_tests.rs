@@ -32,7 +32,7 @@ fn take(app: &SolveApp, out: &mut BTreeSet<String>) {
     let bodies: Vec<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
     let features: Vec<u64> = app.session.doc.features.iter().map(|f| f.id).collect();
     let components: Vec<u64> = app.session.doc.components.iter().map(|c| c.id).collect();
-    let groups: Vec<u64> = app.session.doc.browser_groups.iter().map(|g| g.id).collect();
+    let groups: Vec<_> = app.session.doc.browser_groups.iter().map(|g| g.id).collect();
 
     for target in [
         Target::Viewport,
@@ -72,7 +72,7 @@ fn take(app: &SolveApp, out: &mut BTreeSet<String>) {
         take_items(out, &context_menu::items(app, &Target::Group { id: *id, scope: "c0".into() }));
         take_items(out, &browser::group_items(app, *id, "c0"));
     }
-    for spec in solidcraft_engine::command_specs().iter() {
+    for spec in solidcraft_engine_app::command_specs().iter() {
         let target = Target::ToolbarCommand { id: spec.id.to_string() };
         take_items(out, &context_menu::items(app, &target));
     }
@@ -143,7 +143,7 @@ fn command_done_echo_follows_the_language_preference_without_a_render_scope() {
     app.run("solid.box", json!({ "length": 5, "width": 5, "height": 5 })).expect("box");
     let echo = app.session.log.last().expect("the echo is logged");
     let zh = solidcraft_ui_text::Locale::for_language("zh");
-    let expected = zh.format("ui.command_done", &[("command", zh.label(crate::command_label("solid.box")))]);
+    let expected = tr!(zh, "ui.command_done", command = zh.label(crate::command_label("solid.box")));
     assert_eq!(echo, &expected);
     assert!(echo.contains("完成"), "{echo}");
     assert!(!echo.ends_with("done"), "{echo}");

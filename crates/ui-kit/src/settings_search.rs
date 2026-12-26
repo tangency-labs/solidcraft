@@ -652,6 +652,18 @@ fn keywords(text: &str) -> &'static [&'static str] {
         return sketch;
     }
     match fold(text).as_str() {
+        "file size limits" => &["largest file to open"],
+        "file size limits: step and import" => &[
+            "largest file to open",
+            "largest file to open: step and import",
+            "import limit",
+            "import size",
+            "step limit",
+            "import memory limit",
+            "fcstd",
+            "freecad",
+        ],
+        "file size limits: design" => &["largest file to open", "largest file to open: design"],
         "design" => &["design defaults"],
         "step values with arrows and wheel" => &["step values with the arrow keys and the wheel"],
         "show values beside their handles" => &["show values beside their handles in the view"],
@@ -687,7 +699,14 @@ fn keywords(text: &str) -> &'static [&'static str] {
         "anti-aliasing" | "antialiasing" => &["antialiasing", "msaa"],
         "curved surfaces" => &["display quality"],
         "perspective" => &["perspective view"],
-        "quick measurement" => &["quick measurement in the view's corner"],
+        "quick measurement" => &[
+            "quick measurement in the view's corner",
+            "quickmeasure",
+            "measure on selection",
+            "edge length",
+            "selection measurements",
+            "automatic measurement",
+        ],
         "analysis" => &["show viewport analysis status"],
         "section" => &["show viewport section status"],
         "live details" => &["live viewport details"],
@@ -934,13 +953,26 @@ mod tests {
     const PAGE_LAYOUT: usize = 2;
     const PAGE_GRAPHICS: usize = 3;
 
+    #[test]
+    fn file_size_limits_keep_the_old_names_and_distinguish_the_import_field() {
+        let import = "File size limits: STEP and import";
+        let design = "File size limits: Design";
+        for query in ["size", "limit", "file", "largest file to open"] {
+            assert!(matches_text(query, &[import]) && matches_text(query, &[design]), "{query}");
+        }
+        for query in ["STEP", "import", "import limit", "memory limit", "largest file to open: step", "FCStd"] {
+            assert!(matches_text(query, &[import]) && !matches_text(query, &[design]), "{query}");
+        }
+        assert!(matches_text("largest file to open: design", &[design]));
+    }
+
     /// A renamed setting is still found by its old label in the user's language, not only in English.
     #[test]
     fn search_finds_a_renamed_setting_by_its_old_localized_label() {
         // The kit's own test catalog holds the setting's current and former labels.
         crate::test_support::install_catalog();
         let _language = solidcraft_ui_text::scope("de");
-        let label = solidcraft_ui_text::tr("prefs.sketch.state_icons");
+        let label = solidcraft_ui_text::tr_by_id("prefs.sketch.state_icons");
         assert!(matches_text("Skizzensymbole", &[label]), "{label} is the former Skizzensymbole in der Farbe ihres Zustands");
         assert!(!matches_text("Qqqq", &[label]));
     }
@@ -1007,6 +1039,34 @@ mod tests {
                 };
                 assert_eq!(solidcraft_ui_registry::handle_at("prefs:revealed"), Some(response.rect.center()));
             });
+            // Past its time on egui's frame clock, the row draws on with no outline and no handle.
+            set_reveal(
+                &ctx,
+                Some(Reveal { page: PAGE_LAYOUT, label: "Quality".into(), until: ctx.input(|i| i.time) * 1000.0 - 1.0, prefix: "prefs".into() }),
+            );
+            solidcraft_ui_registry::clear_handles();
+            crate::test_support::raw_frame(&ctx, Default::default(), |ui| {
+                let _search = begin(ui, "", "prefs");
+                begin_page(ui, PAGE_LAYOUT, "Layout");
+                let card = Card {
+                    label: "Quality",
+                    sub: None,
+                    selected: false,
+                    enabled: false,
+                    options: None,
+                    check: false,
+                    aspect: 1.0,
+                    figure: &|_, _| {},
+                };
+                let response = match kind {
+                    0 => crate::picture_card(ui, &card, 100.0),
+                    1 => crate::toggle_tile(ui, &card, 100.0),
+                    2 => crate::preset_card(ui, "Quality", "", false, false, &|_, _, _| {}, 100.0),
+                    _ => crate::settings_chip(ui, "Quality", Default::default()),
+                };
+                assert!(!response.clicked());
+            });
+            assert_eq!(solidcraft_ui_registry::handle_at("prefs:revealed"), None, "the outline's time is up");
         }
     }
 

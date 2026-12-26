@@ -9,7 +9,6 @@ use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 
 use crate::SolveApp;
 use solidcraft_theme::Tokens;
-use solidcraft_ui_text::tr;
 
 /// Weight of the newest frame in the running mean (roughly the last 20 frames count).
 const NEWEST: f64 = 0.05;
@@ -168,6 +167,27 @@ pub(crate) fn beside_panes(mut readout: Rect, view: Rect, panes: &[Rect]) -> Rec
     readout
 }
 
+/// Move a bottom-right readout or panel clear of covering panes, the navigation bar, a
+/// bottom-right view navigator, and its view-angles chip, rechecking panes after vertical moves
+/// so moving above the navigator never slides it under a floating dialog (#28233).
+pub(crate) fn clear_corner_controls(app: &SolveApp, ctx: &egui::Context, mut readout: Rect, bounds: Rect) -> Rect {
+    let covered = crate::shell::covered_rects(app);
+    let viewport = app.viewport.rect.unwrap_or(bounds);
+    readout = beside_panes(readout, bounds, &covered);
+    if let Some(nav) = app.viewport.layout.as_ref().map(|l| l.navigation).filter(|n| n.is_positive() && readout.intersects(n.expand(4.0))) {
+        readout = readout.translate(vec2(0.0, nav.top() - 6.0 - readout.bottom()));
+    }
+    if let Some(axis) = app.viewport.layout.as_ref().map(|l| l.axis_view).filter(|a| a.is_positive() && readout.intersects(a.expand(4.0))) {
+        readout = readout.translate(vec2(0.0, axis.top() - 6.0 - readout.bottom()));
+    }
+    if app.preferences.show_view_angles
+        && let Some(chip) = crate::view_angles::readout_rect(ctx, viewport).filter(|chip| chip.is_positive() && readout.intersects(chip.expand(4.0)))
+    {
+        readout = readout.translate(vec2(0.0, chip.top() - 6.0 - readout.bottom()));
+    }
+    beside_panes(readout, bounds, &covered)
+}
+
 /// Records this frame and paints the readout in the view's bottom-right corner, left of a pane over
 /// that corner, with the details above it when they are on. The readout asks for no frames of its
 /// own, so it shows how often the view is really drawn and leaves an idle window idle (a readout
@@ -217,16 +237,12 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, 
     let widest = painter.layout_no_wrap(WIDEST.to_string(), font.clone(), t.text).size().x;
     let size = vec2(galley.size().x.max(widest), galley.size().y) + vec2(16.0, 8.0);
     let r = Rect::from_min_size(pos2(rect.right() - MARGIN - size.x, rect.bottom() - MARGIN - size.y), size);
-    // Just left of a pane over the view's right side (the Assistant, a dialog), not under it (#6755).
-    let mut r = beside_panes(r, rect, &crate::shell::covered_rects(app));
-    // Above the navigation bar where a narrow view brings the two together.
-    if let Some(nav) = app.viewport.layout.as_ref().map(|l| l.navigation)
-        && r.intersects(nav.expand(4.0))
-    {
-        r = r.translate(vec2(0.0, nav.top() - 6.0 - r.bottom()));
-    }
+    // Just left of a pane over the view's right side (the Assistant, a dialog), not under it
+    // (#6755), and above the navigation bar, a bottom-right view navigator, and its view-angles
+    // readout when they meet (#28233).
+    let r = clear_corner_controls(app, ctx, r, rect);
     let id = egui::Id::unique("sc_frame_rate");
-    let clicked = ui.interact(r, id, Sense::click()).backing_on_hover_text(tr("perf.click_for_details")).clicked();
+    let clicked = ui.interact(r, id, Sense::click()).backing_on_hover_text(tr!("perf.click_for_details")).clicked();
     if clicked {
         app.preferences.frame_rate_details = !app.preferences.frame_rate_details;
     }
@@ -250,7 +266,7 @@ fn details(app: &SolveApp, painter: &egui::Painter, view: Rect, below: Rect, dra
     let lines = if drawn.gpu.is_some() { 8.0 } else { 7.0 } + 0.8;
     let w = 300.0_f32.min(below.right() - view.left() - MARGIN);
     let h = pad * 2.0 + row + label_h + graph_h + 6.0 + hist_h + row + lines * row;
-    if w < 160.0 || h > view.height() - below.height() - 30.0 {
+    if w < 160.0 || h > view.height() - below.height() - 30.0 || below.top() - 6.0 - h < view.top() {
         return None;
     }
     let panel = Rect::from_min_size(pos2(below.right() - w, below.top() - 6.0 - h), vec2(w, h));
@@ -265,7 +281,7 @@ fn details(app: &SolveApp, painter: &egui::Painter, view: Rect, below: Rect, dra
 
     // Heading: the slowest frames, which the mean hides.
     let heading = match app.frame_rate.slowest() {
-        Some((low, worst)) => format!("{} {:.0} FPS · {} {worst:.1} ms", tr("perf.low_1"), 1000.0 / low.max(0.01), tr("perf.worst")),
+        Some((low, worst)) => format!("{} {:.0} FPS · {} {worst:.1} ms", tr!("perf.low_1"), 1000.0 / low.max(0.01), tr!("perf.worst")),
         None => String::new(),
     };
     text(pos2(inner.left(), y), Align2::LEFT_TOP, &heading, font, t.text);
@@ -303,7 +319,7 @@ fn details(app: &SolveApp, painter: &egui::Painter, view: Rect, below: Rect, dra
             })
             .collect();
         painter.add(egui::Shape::line(pts, Stroke::new(1.5, t.text.gamma_multiply(0.8))));
-        text(pos2(graph.left(), graph.top() - 1.0), Align2::LEFT_BOTTOM, &format!("— {} {}", grouped(most), tr("perf.triangles")), &small, t.text);
+        text(pos2(graph.left(), graph.top() - 1.0), Align2::LEFT_BOTTOM, &format!("— {} {}", grouped(most), tr!("perf.triangles")), &small, t.text);
     }
     text(pos2(graph.right(), graph.top() - 1.0), Align2::RIGHT_BOTTOM, &format!("↑ {top_ms:.0} ms"), &small, t.text_dim);
     y = graph.bottom() + 6.0;
@@ -336,22 +352,22 @@ fn details(app: &SolveApp, painter: &egui::Painter, view: Rect, below: Rect, dra
         text(pos2(inner.right(), y), Align2::RIGHT_TOP, &v, font, t.text);
         y += row;
     };
-    kv(tr("perf.triangles"), grouped(drawn.triangles));
-    kv(tr("perf.line_segments"), grouped(drawn.line_segments));
-    kv(tr("perf.draw_calls"), grouped(u64::from(drawn.draw_calls)));
+    kv(tr!("perf.triangles"), grouped(drawn.triangles));
+    kv(tr!("perf.line_segments"), grouped(drawn.line_segments));
+    kv(tr!("perf.draw_calls"), grouped(u64::from(drawn.draw_calls)));
     let px = view.size() * painter.ctx().pixels_per_point();
     let msaa = app.viewport.gpu.map_or(1, |g| g.samples);
     let ss = if drawn.supersampled { " · SSAA" } else { "" };
-    kv(tr("perf.viewport"), format!("{:.0}×{:.0} · MSAA {msaa}×{ss}", px.x, px.y));
-    kv(tr("perf.ui_time"), format!("{:.1} ms", app.frame_ms));
-    kv(tr("perf.scene_build"), format!("{:.1} ms", app.viewport.build_ms));
+    kv(tr!("perf.viewport"), format!("{:.0}×{:.0} · MSAA {msaa}×{ss}", px.x, px.y));
+    kv(tr!("perf.ui_time"), format!("{:.1} ms", app.frame_ms));
+    kv(tr!("perf.scene_build"), format!("{:.1} ms", app.viewport.build_ms));
     // The view's own passes on the GPU (start of the first to end of the last), and the longest.
     if let Some(gpu) = drawn.gpu {
-        kv(tr("perf.gpu_time"), gpu_time(&gpu));
+        kv(tr!("perf.gpu_time"), gpu_time(&gpu));
     }
     // The adapter's name can be long: on a line of its own, cut to the panel's width.
     let (backend, adapter) = app.viewport.adapter.split_once(" · ").unwrap_or(("CPU", ""));
-    kv(tr("perf.renderer"), backend.to_string());
+    kv(tr!("perf.renderer"), backend.to_string());
     let room = (inner.width() / 6.0) as usize;
     let adapter: String =
         if adapter.chars().count() > room { adapter.chars().take(room.saturating_sub(1)).chain(['…']).collect() } else { adapter.to_string() };
@@ -431,11 +447,12 @@ mod tests {
             for _ in 0..frames {
                 time += dt;
                 let raw = egui::RawInput { time: Some(time), ..Default::default() };
-                let _ = ctx.run_ui(raw, |ui| {
+                ctx.run_ui(raw, |ui| {
                     let rect = ui.max_rect();
                     let painter = ui.painter().clone();
                     super::paint(app, ui, &painter, rect);
-                });
+                })
+                .drop_without_applying_deltas();
             }
             let label = app.frame_rate.label();
             (crate::scenario::rect_of("viewport:frame_rate").map(|r| r.width()), label)
@@ -564,6 +581,42 @@ mod tests {
         assert_eq!(super::beside_panes(readout, view, &[nan]), readout);
         let everything = view.expand(10.0);
         assert_eq!(super::beside_panes(readout, view, &[everything]).left(), 12.0, "stops at the view's left edge");
+    }
+
+    /// With a bottom-right navigator, the frame-rate readout clears both the View angles chip
+    /// (even when the bottom readout area is trimmed by History) and any floating dialog sitting
+    /// above the navigator (#28233).
+    #[test]
+    fn bottom_right_navigator_clears_view_angles_chip_and_dialogs() {
+        use crate::scenario::{Harness, rect_of};
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.call(
+            "ui.prefs",
+            json!({
+                "navigator_position": "bottom_right",
+                "show_view_angles": true,
+                "show_frame_rate": true,
+            }),
+        );
+        h.settle();
+        let axis = rect_of("axis_view:outer").expect("bottom-right navigator");
+        let chip = rect_of("view_angles:readout").expect("view angles readout above navigator");
+        let fps = rect_of("viewport:frame_rate").expect("frame-rate readout");
+        assert!(!fps.intersects(axis), "fps {fps:?} clears navigator {axis:?}");
+        assert!(!fps.intersects(chip), "fps {fps:?} clears view angles chip {chip:?}");
+        assert!(fps.bottom() <= chip.top(), "fps {fps:?} sits above chip {chip:?}");
+        // A floating dialog spanning the vertical band above the navigator shifts the moved
+        // readout left so it does not slide under the dialog.
+        let bounds = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1280.0, 660.0));
+        let dialog = egui::Rect::from_min_max(egui::pos2(960.0, chip.top() - 80.0), egui::pos2(1272.0, chip.top() - 4.0));
+        h.app.viewport.dialog_rect = Some(dialog);
+        let at = egui::Rect::from_min_max(egui::pos2(1140.0, bounds.bottom() - 36.0), egui::pos2(1268.0, bounds.bottom() - 12.0));
+        let placed = super::clear_corner_controls(&h.app, &h.ctx, at, bounds);
+        assert!(!placed.intersects(axis), "placed {placed:?} clears navigator {axis:?}");
+        assert!(!placed.intersects(chip), "placed {placed:?} clears chip {chip:?}");
+        assert!(!placed.intersects(dialog), "placed {placed:?} clears floating dialog {dialog:?}");
     }
 
     #[test]

@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.drawing_panel.scale_other": "Other…",
+    "ui.drawing_panel.scale_typed": "Scale to use"
+  },
+  "ar": {
+    "ui.drawing_panel.scale_other": "أخرى…",
+    "ui.drawing_panel.scale_typed": "المقياس المطلوب"
+  },
+  "de": {
+    "ui.drawing_panel.scale_other": "Anderer …",
+    "ui.drawing_panel.scale_typed": "Gewünschter Maßstab"
+  },
+  "he": {
+    "ui.drawing_panel.scale_other": "אחר…",
+    "ui.drawing_panel.scale_typed": "קנה המידה הרצוי"
+  },
+  "ja": {
+    "ui.drawing_panel.scale_other": "その他…",
+    "ui.drawing_panel.scale_typed": "使用する尺度"
+  },
+  "ko": {
+    "ui.drawing_panel.scale_other": "기타…",
+    "ui.drawing_panel.scale_typed": "사용할 축척"
+  },
+  "vi": {
+    "ui.drawing_panel.scale_other": "Khác…",
+    "ui.drawing_panel.scale_typed": "Tỷ lệ cần dùng"
+  },
+  "zh": {
+    "ui.drawing_panel.scale_other": "其他…",
+    "ui.drawing_panel.scale_typed": "要使用的比例"
+  }
+}

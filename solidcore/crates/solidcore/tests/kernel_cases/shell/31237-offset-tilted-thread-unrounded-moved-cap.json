@@ -1,0 +1,122 @@
+{
+  "case": "31237-offset-tilted-thread-unrounded-moved-cap",
+  "area": "shell",
+  "records": "31237-offset-tilted-thread-unrounded-moved-cap.bodies.json.gz",
+  "bodies": {
+    "b1": {
+      "trusted": true,
+      "keeping_splines": true
+    }
+  },
+  "calls": [
+    {
+      "op": "offset_faces",
+      "inputs": [
+        "b1"
+      ],
+      "params": {
+        "distance": -0.2,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "index": 3
+            },
+            {
+              "index": 4
+            },
+            {
+              "index": 5
+            },
+            {
+              "index": 6
+            },
+            {
+              "index": 7
+            },
+            {
+              "index": 8
+            },
+            {
+              "index": 9
+            },
+            {
+              "index": 11
+            },
+            {
+              "index": 12
+            },
+            {
+              "index": 13
+            },
+            {
+              "index": 14
+            },
+            {
+              "index": 15
+            },
+            {
+              "index": 16
+            },
+            {
+              "index": 17
+            },
+            {
+              "index": 18
+            },
+            {
+              "index": 19
+            },
+            {
+              "index": 20
+            },
+            {
+              "index": 21
+            },
+            {
+              "index": 22
+            },
+            {
+              "index": 23
+            },
+            {
+              "index": 24
+            },
+            {
+              "index": 25
+            },
+            {
+              "index": 26
+            },
+            {
+              "index": 10
+            }
+          ]
+        }
+      },
+      "outputs": [
+        "b2"
+      ]
+    }
+  ],
+  "result": [
+    {
+      "made": "b2"
+    }
+  ],
+  "operation_expressible": true,
+  "sources": [
+    "tangency-labs/solidcraft#31237"
+  ],
+  "expressible": true,
+  "expected": {
+    "source": "analytic",
+    "body_count": 1,
+    "valid_after_reimport": true,
+    "volume_mm3": 109922.05174487528,
+    "tolerance": {
+      "abs_mm": 581.2527603782073
+    }
+  },
+  "what": "Inset the unrounded thread and move the selected flat end inward to z = 169.8 mm. The unchanged shoulder contributes pi * 15^2 * 150 mm^3. Over the remaining 14.8 mm, cylinders of radii 8.44 mm and 9.81 mm bound the solid. The companion reimport test checks both signed land radii and the shoulder and cap positions."
+}

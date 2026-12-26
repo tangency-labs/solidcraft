@@ -1,0 +1,26 @@
+{
+  "en": {
+    "sdf_export.gravity": "Gravity on the links",
+    "sdf_export.gravity_help": "On by default, as in SDFormat: the parts fall and settle under gravity. Untick it so Gazebo leaves each link where its joints hold it."
+  },
+  "ar": {
+    "sdf_export.gravity": "الجاذبية على الوصلات",
+    "sdf_export.gravity_help": "مفعّلة افتراضيًا كما في SDFormat: تسقط الأجزاء وتستقر تحت تأثير الجاذبية. ألغِ تحديدها ليترك Gazebo كل وصلة حيث تثبّتها مفاصلها."
+  },
+  "he": {
+    "sdf_export.gravity": "כבידה על החוליות",
+    "sdf_export.gravity_help": "פעילה כברירת מחדל, כמו ב-SDFormat: החלקים נופלים ומתייצבים תחת כבידה. בטלו את הסימון כדי ש-Gazebo ישאיר כל חוליה במקום שבו המפרקים שלה מחזיקים אותה."
+  },
+  "ja": {
+    "sdf_export.gravity": "リンクに重力をかける",
+    "sdf_export.gravity_help": "SDFormat と同じく既定ではオンです。部品は重力で落ちて落ち着きます。チェックを外すと、Gazebo は各リンクをジョイントが保持する位置にそのまま置きます。"
+  },
+  "vi": {
+    "sdf_export.gravity": "Trọng lực lên các khâu",
+    "sdf_export.gravity_help": "Bật theo mặc định, như trong SDFormat: các bộ phận rơi xuống và ổn định dưới tác dụng của trọng lực. Bỏ đánh dấu để Gazebo giữ mỗi khâu ở nơi các khớp của nó giữ."
+  },
+  "zh": {
+    "sdf_export.gravity": "连杆受重力",
+    "sdf_export.gravity_help": "默认开启，与 SDFormat 一致：零件会在重力作用下下落并静止。取消勾选后，Gazebo 会让每个连杆停留在其关节所固定的位置。"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "es": {
+    "Center Line": "Línea central",
+    "cmd.drawing.center_circle.add": "Añadir círculo central",
+    "cmd.drawing.center_circle.edit": "Editar círculo central",
+    "cmd.drawing.center_circle.inspect": "Inspeccionar círculo central",
+    "cmd.drawing.center_circle.remove": "Eliminar círculo central",
+    "cmd.drawing.center_marks.from_holes": "Añadir marcas centrales desde agujeros",
+    "cmd.file_export_face_dxf": "Exportar cara como DXF",
+    "report.kernel_case": "Incluir la geometría de la operación que falla (caso del kernel)",
+    "report.kernel_case_building": "Preparando el caso del kernel…",
+    "report.kernel_case_cancel": "Cancelar",
+    "report.kernel_case_elsewhere": "Vuelve a {name} para incluir su caso del kernel.",
+    "report.kernel_case_none": "Este fallo no es del kernel de geometría (o la operación se construye ahora), así que no hay caso del kernel que incluir.",
+    "report.kernel_case_note": "Solo las formas que tomó la operación que falla, no todo tu diseño, para poder reproducir el fallo solo en el kernel de geometría. Se envía de forma privada al equipo de SolidCraft con tu informe.",
+    "ui.drawing_centre_line_tool.circle": "{count} agujeros: un círculo de paso que pasa por ellos.",
+    "ui.drawing_centre_line_tool.holes": "{count} agujeros",
+    "ui.drawing_centre_line_tool.line": "2 agujeros: una marca central en cada uno y una línea central entre ellos.",
+    "ui.drawing_centre_line_tool.none": "Aún no hay agujeros elegidos.",
+    "ui.drawing_centre_line_tool.not_round": "Elige un círculo o un arco.",
+    "ui.drawing_centre_line_tool.one": "1 agujero: elige otro para una línea central.",
+    "ui.drawing_centre_line_tool.one_view": "Elige agujeros de una sola vista: este agujero está en otra vista.",
+    "ui.drawing_centre_line_tool.overshoot": "Prolongación",
+    "ui.drawing_centre_line_tool.pick": "Haz clic en agujeros de una vista del dibujo. 2 agujeros crean una marca central en cada uno y una línea central entre ellos; 3 o más, un círculo de paso.",
+    "ui.drawing_panel.center_line": "Línea central",
+    "ui.exportFaceDxf": "Exportar cara como DXF…",
+    "ui.insert_keep_z": "Conservar Z (boceto 3D)",
+    "ui.insert_keep_z_tip": "Lee el DXF en 3D: las líneas, puntos y polilíneas conservan su Z y entran como líneas 3D en un boceto 3D, un boceto por capa. Se omiten arcos, círculos, splines y texto. Desactivado, aplana el dibujo sobre el plano del boceto.",
+    "ui.weld.notice.stops_at_gap": "El cordón se detiene en un hueco de la unión (un agujero, entalladura o muesca): construido en {stretches} tramos, {length} mm en total."
+  }
+}

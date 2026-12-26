@@ -1,0 +1,375 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b3": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 25.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "nurbs": {
+       "degree": 3,
+       "knots": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        2.3644462148286856,
+        2.3644462148286856,
+        2.3644462148286856,
+        3.7288924296573707,
+        3.7288924296573707,
+        3.7288924296573707,
+        4.72889242965737,
+        4.72889242965737,
+        4.72889242965737,
+        5.72247296245332,
+        5.72247296245332,
+        5.72247296245332,
+        7.011354564409313,
+        7.011354564409313,
+        7.011354564409313,
+        8.300236166365305,
+        8.300236166365305,
+        8.300236166365305,
+        9.293816699161257,
+        9.293816699161257,
+        9.293816699161257,
+        9.293816699161257
+       ],
+       "points": [
+        [
+         30.0,
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         30.673825483413076,
+         5.32064353123241,
+         0.0,
+         1.0
+        ],
+        [
+         27.23978185386842,
+         11.828872446190253,
+         0.0,
+         1.0
+        ],
+        [
+         22.7,
+         15.1,
+         0.0,
+         1.0
+        ],
+        [
+         16.50571183334128,
+         19.563277609017522,
+         0.0,
+         1.0
+        ],
+        [
+         8.252855916670642,
+         18.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         18.0,
+         0.0,
+         1.0
+        ],
+        [
+         -8.252855916670642,
+         18.0,
+         0.0,
+         1.0
+        ],
+        [
+         -16.50571183334128,
+         19.563277609017522,
+         0.0,
+         1.0
+        ],
+        [
+         -22.7,
+         15.1,
+         0.0,
+         1.0
+        ],
+        [
+         -27.23978185386842,
+         11.828872446190253,
+         0.0,
+         1.0
+        ],
+        [
+         -30.673825483413076,
+         5.32064353123241,
+         0.0,
+         1.0
+        ],
+        [
+         -30.0,
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         -29.330500117178946,
+         -5.286487834579224,
+         0.0,
+         1.0
+        ],
+        [
+         -24.60570250002315,
+         -9.400588676408523,
+         0.0,
+         1.0
+        ],
+        [
+         -19.7,
+         -13.1,
+         0.0,
+         1.0
+        ],
+        [
+         -13.336278602242025,
+         -17.898909636068662,
+         0.0,
+         1.0
+        ],
+        [
+         -6.668139301121012,
+         -22.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -22.0,
+         0.0,
+         1.0
+        ],
+        [
+         6.668139301121012,
+         -22.0,
+         0.0,
+         1.0
+        ],
+        [
+         13.336278602242025,
+         -17.898909636068662,
+         0.0,
+         1.0
+        ],
+        [
+         19.7,
+         -13.1,
+         0.0,
+         1.0
+        ],
+        [
+         24.60570250002315,
+         -9.400588676408523,
+         0.0,
+         1.0
+        ],
+        [
+         29.330500117178946,
+         -5.286487834579224,
+         0.0,
+         1.0
+        ],
+        [
+         30.0,
+         0.0,
+         0.0,
+         1.0
+        ]
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 3.8,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        26.8,
+        -1.9,
+        25.0
+       ],
+       "end": 6.896285307179586,
+       "radius": 1.9,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.6131
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b3",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b5"
+   ],
+   "params": {
+    "op": "union"
+   }
+  },
+  {
+   "inputs": [
+    "b5"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b7"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b7"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b8"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b8"
+   ],
+   "op": "blend_dropping",
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         30.0,
+         0.0,
+         25.0
+        ],
+        [
+         30.0,
+         0.0,
+         25.0
+        ]
+       ],
+       "index": 2
+      }
+     ],
+     "points": [
+      [
+       -30.0484654903034,
+       1.7175341311396188,
+       25.0
+      ]
+     ],
+     "tolerance": 3.88652722424252
+    },
+    "kind": "round",
+    "sizes": [
+     0.8
+    ],
+    "turn": "auto"
+   },
+   "outputs": [
+    "b9"
+   ]
+  }
+ ],
+ "case": "24997-round-spline-rim-beside-a-boss-r0-8",
+ "expected": {
+  "body_count": 1,
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#24997",
+   "tangency-labs/solidcore#3466"
+  ],
+  "valid_after_reimport": true,
+  "method": "V0 = 25 S + pi 1.9^2 3.8 = 46904.150154 mm3, S = 1874.442151 the outline's area (Green's theorem on the eight cubic Bezier spans, 40-point Gauss-Legendre, exact for their degree-5 integrand). The R0.8 round of the 90-degree rim takes off the section (1 - pi/4) r^2 = 0.137345 swept along the outline at its centroid's offset 0.8 (5/6 - pi/4)/(1 - pi/4) = 0.178710 in: the swept length is L - 2 pi 0.178710, L = 159.823553 the outline's length (the same quadrature), valid as the outline's least radius of curvature, 10.21, is past the round's 0.8 (a closed curve of turning 2 pi offset in by d is 2 pi d shorter). That is 21.796787. Within the boss's column the part is kept: there the round would take off, at in-distance delta from the outline, the height r - sqrt(r^2 - (r - delta)^2) for delta < r, integrated over the boss's disc (polar, 60-point Gauss-Legendre in the radius by 720 angles, delta by Newton on the spans): 0.000120. So V = 46904.150154 - 21.796787 + 0.000120 = 46882.353487; the interval is that within 1e-3.",
+  "volume_mm3": [
+   46882.3525,
+   46882.3545
+  ]
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "24997-round-spline-rim-beside-a-boss-r0-8.bodies.json.gz",
+ "result": [
+  {
+   "body": "part",
+   "made": "b9"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#24997"
+ ],
+ "ungraded": [],
+ "what": "a 25 mm extrusion of a closed periodic cubic spline outline (eight Bezier spans through (30, 0), (22.7, 15.1), (0, 18), (-22.7, 15.1), (-30, 0), (-19.7, -13.1), (0, -22), (19.7, -13.1), its seam at (30, 0)) with a boss R1.9, 3.8 tall, joined on the top face about (26.8, -1.9), then a round of the top face's outer rim, one closed spline edge. The boss is nearer the rim than tangency-labs/solidcraft#24997 says: the distance from its axis to the outline, minimised over the eight spans, is 2.6018786 at the outline point (29.1911, -2.9258), so its base circle comes within 0.7018786 of the rim. An R0.8 round's rail on the top runs 0.8 in from the rim, past the boss's base circle for a short arc near (29.19, -2.93): the round runs off the top into the boss's foot. It was refused there, naming the largest radius whose rail stays on the top (0.69); since tangency-labs/solidcore#3466 the round keeps its radius and the boss's wall, carried on down into the part, cuts it off: the boss stays whole.",
+ "why_not": []
+}

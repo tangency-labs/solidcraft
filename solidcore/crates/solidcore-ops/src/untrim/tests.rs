@@ -198,3 +198,55 @@ fn lists_out_of_id_order_untrim_the_face_asked() {
     let kept = untrim_face(&b, &o, top, Holes::Along(&[]), true, false).unwrap();
     one_face("the reversed top, hole kept", &kept, HOLED);
 }
+
+/// The quarter cylinder (r 10, 20 high, angles 0 to 90 degrees) with its outer boundary full:
+/// the cylinder closes round its axis, so the face goes all the way round, its height kept:
+/// 2 pi 10 20 = 400 pi. With its window kept, the window is what the quarter with the window
+/// lacks of the quarter without it (100 pi less that face's area), and the full face lacks the
+/// same: 400 pi - (100 pi - kept). The span asked as before is unchanged: 100 pi.
+#[test]
+fn a_quarter_cylinder_goes_all_the_way_round() {
+    let (b, o) = operand(QUARTER, "b10");
+    let full = untrim_face(&b, &o, 0, Holes::All, Outer::Full, true).unwrap();
+    one_face("full", &full, 400.0 * PI);
+    let span = untrim_face(&b, &o, 0, Holes::All, Outer::Span, true).unwrap();
+    one_face("span", &span, 100.0 * PI);
+    let kept = area(&untrim_face(&b, &o, 0, Holes::Along(&[]), Outer::Span, true).unwrap());
+    let windowed = untrim_face(&b, &o, 0, Holes::Along(&[]), Outer::Full, true).unwrap();
+    one_face(
+        "full, window kept",
+        &windowed,
+        400.0 * PI - (100.0 * PI - kept),
+    );
+    // copied out of the body too
+    let copied = untrim_face(&b, &o, 0, Holes::All, Outer::Full, false).unwrap();
+    one_face("full, copied", &copied, 400.0 * PI);
+}
+
+/// A plane never closes: full is the span, the square of the sheet.
+#[test]
+fn a_planes_full_boundary_is_its_span() {
+    let (b, o) = sheet();
+    let full = untrim_face(&b, &o, 0, Holes::All, Outer::Full, true).unwrap();
+    one_face("plane, full", &full, SQUARE);
+}
+
+/// Where the kernel cannot grow the face's surface (`closed_whole` fails as a call upstream
+/// would, `SM_ERR`), Full is refused and says why, pointing at the span; nothing grown is no
+/// refusal; a stop is the kernel's own error, never that refusal.
+#[test]
+fn a_surface_full_cannot_grow_is_refused_with_why() {
+    use solidcore::SolidError;
+    let refused = grown_or_refused(Err(SolidError::sm_err("closed_whole"))).unwrap();
+    let e = refused.err().unwrap();
+    assert_eq!(e, Error::Unsupported(NOT_GROWN));
+    assert_eq!(
+        e.to_string(),
+        "not supported yet: growing this face's surface to its full turn (outer: true restores its span)"
+    );
+    assert!(matches!(grown_or_refused(Ok(None)), Ok(Ok(None))));
+    assert!(matches!(
+        grown_or_refused(Err(SolidError::cancelled("closed_whole"))),
+        Err(SolidError::Cancelled { .. })
+    ));
+}

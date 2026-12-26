@@ -1,0 +1,26 @@
+{
+  "en": {
+    "file_load.provisional_waits": "Rebuilding {name}… Showing the saved model. What you do meanwhile runs once this version of SolidCraft has rebuilt it.",
+    "file_load.waits_for_rebuild": "Waiting for {name} to finish rebuilding: this runs then."
+  },
+  "ar": {
+    "file_load.provisional_waits": "جارٍ إعادة بناء {name}… يُعرض النموذج المحفوظ. ما تفعله في هذه الأثناء يُنفَّذ بعد أن يُكمل هذا الإصدار من SolidCraft إعادة بنائه.",
+    "file_load.waits_for_rebuild": "بانتظار انتهاء إعادة بناء {name}: يُنفَّذ هذا عندها."
+  },
+  "he": {
+    "file_load.provisional_waits": "בונה מחדש את {name}… המודל השמור מוצג. מה שתעשה בינתיים יתבצע כשגרסה זו של SolidCraft תסיים לבנות אותו מחדש.",
+    "file_load.waits_for_rebuild": "ממתין לסיום הבנייה מחדש של {name}: הפעולה תתבצע אז."
+  },
+  "ja": {
+    "file_load.provisional_waits": "{name} を再構築しています… 保存されたモデルを表示しています。その間の操作は、このバージョンの SolidCraft が再構築を終えてから実行されます。",
+    "file_load.waits_for_rebuild": "{name} の再構築が終わるのを待っています。終わり次第実行します。"
+  },
+  "vi": {
+    "file_load.provisional_waits": "Đang dựng lại {name}… Đang hiển thị mô hình đã lưu. Những gì bạn làm trong lúc này sẽ chạy khi phiên bản SolidCraft này dựng lại xong.",
+    "file_load.waits_for_rebuild": "Đang chờ {name} dựng lại xong: thao tác này sẽ chạy khi đó."
+  },
+  "zh": {
+    "file_load.provisional_waits": "正在重建 {name}… 正在显示已保存的模型。在此期间的操作将在此版本的 SolidCraft 完成重建后执行。",
+    "file_load.waits_for_rebuild": "正在等待 {name} 完成重建：完成后执行此操作。"
+  }
+}

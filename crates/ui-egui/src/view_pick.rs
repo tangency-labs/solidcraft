@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::{Value, json};
 
-use solidcore_record::Vec3;
+use cad_geom::cover::Cover;
+use cad_values::{Plane, Vec3};
 use solidcraft_engine::SectionPlane;
 use solidcraft_engine::doc::{apply_point, is_identity};
 use solidcraft_engine::geom::Mesh;
@@ -96,6 +97,20 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     };
     let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
     let include_ghosted = p.get("include_ghosted").and_then(Value::as_bool).unwrap_or(false);
+    // `bodies` (#24499): only these of the shown bodies, as the headless picker takes them (a name
+    // or a list of names; one that is no body is refused with the same words). Absent or `null`:
+    // every shown body; an empty list names none, so the pixels and rays meet no body.
+    let only: Option<Vec<String>> = if p.get("bodies").is_none_or(Value::is_null) {
+        None
+    } else {
+        let names = solidcraft_engine::params::string_list("view.pick", p, "bodies").map_err(|e| e.to_string())?;
+        let world = app.session.world_state().map_err(|e| e.to_string())?;
+        if let Some(n) = names.iter().find(|n| world.body(n).is_none()) {
+            let refused = solidcraft_engine::cmd::no_body(n, world.bodies.iter().map(|b| b.name.as_str()));
+            return Err(solidcraft_engine::params::bad("view.pick", refused).to_string());
+        }
+        Some(names)
+    };
 
     // The projection the pixels live in: the window's, or a model render's own w×h.
     let (proj, ppp) = if frame {
@@ -147,9 +162,16 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 
     // What the viewport shows now, and what a pick may not answer for.
     let st = crate::open_meshing::shown_world(app);
+    let sketch_plane = solidcraft_engine::point_cloud_pick::requested_sketch_plane(&st, p)?;
     let bounds = crate::viewport::body_bounds(app, &st);
     let active_bodies = crate::viewport::active_body_names(app);
-    let replaced: &[String] = app.preview.effective_replaced();
+    // A body `bodies` leaves out is passed over as one a preview stands in for: no face, cut cap,
+    // edge or vertex of it answers or hides anything.
+    let mut skipped: Vec<String> = app.preview.effective_replaced().to_vec();
+    if let Some(only) = &only {
+        skipped.extend(st.bodies.iter().filter(|b| !only.contains(&b.name)).map(|b| b.name.clone()));
+    }
+    let replaced: &[String] = &skipped;
     let section = crate::viewport::section_planes(app);
     let wireframe = app.ui.visual_style == 2;
     let slack = crate::viewport::scene_pick_slack(app);
@@ -158,13 +180,27 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 
     let mut hits: Vec<Value> = Vec::with_capacity(inputs.len());
     for input in &inputs {
-        let mut cands = face_candidates(app, &st, &bounds, input, &active_bodies, replaced, include_ghosted);
-        cands.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let mut cands = face_candidates(app, &st, &bounds, input, &active_bodies, replaced, include_ghosted, None).unwrap_or_default();
+        // A disabled placement's faces come after every enabled face, as the mouse picker
+        // takes them: they neither hide nor are picked while an enabled face lies along the ray.
+        sort_enabled_first(app, &mut cands);
         // A section hides the material on the side any plane's normal points at: faces there do
         // not stop a pick, and the cut cap answers where the cut crosses material.
-        let kept: Vec<&Cand> = cands.iter().filter(|c| section_keeps(&section, c.point)).collect();
+        let mut kept: Vec<&Cand> = cands.iter().filter(|c| section_keeps(&section, c.point)).collect();
         let cap = section_cap(app, &st, &bounds, input, &section, kept.first().map(|c| c.t), include_ghosted, replaced, &active_bodies);
-        let face_t = kept.first().map(|c| c.t).or(cap.as_ref().map(|c| c.t));
+        // Only an enabled face hides edges and vertices: a disabled placement is see-through.
+        let off = app.session.disabled_bodies();
+        let cover = match (kept.iter().find(|c| !off.contains(&c.body)), &cap) {
+            (Some(c), _) => {
+                let (body, face) = (st.body(&c.body), c.face);
+                Some(Cover::new(input.o, input.d, c.t, move || crate::viewport::cover_plane(body?, face)))
+            }
+            (None, Some(cap)) => {
+                let plane = cap.plane;
+                Some(Cover::new(input.o, input.d, cap.t, move || Plane::from_normal(plane.origin, plane.normal)))
+            }
+            (None, None) => None,
+        };
         let (edge, vertex) = match (edges_on, input.pixel) {
             (true, Some(pos)) => near_edges(
                 app,
@@ -173,7 +209,7 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 &proj,
                 input,
                 pos,
-                face_t,
+                cover.as_ref(),
                 edge_px,
                 &active_bodies,
                 replaced,
@@ -184,6 +220,19 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
             ),
             _ => (None, None),
         };
+        // An edge or vertex of a disabled placement under the pixel is picked, as the mouse
+        // picker takes it: the hit answers on that placement's face, which carries it.
+        let on_disabled = edge.as_ref().map(|e| &e.body).or(vertex.as_ref().map(|v| &v.body)).filter(|b| off.contains(*b));
+        if let Some(body) = on_disabled
+            && kept.first().is_some_and(|c| &c.body != body)
+            && let Some(i) = kept.iter().position(|c| &c.body == body)
+        {
+            let c = kept.remove(i);
+            kept.insert(0, c);
+        }
+        // Its edge or vertex with no face of it along the ray (right on its outline): answered
+        // on its own, as a pixel off every face is.
+        let edge_only = on_disabled.filter(|body| kept.first().is_some_and(|c| &c.body != *body)).cloned();
         // Whatever is nearest in front hides the cloud: the first kept face or the section's cap.
         let cover_t = match (kept.first().map(|c| c.t), cap.as_ref().map(|c| c.t)) {
             (Some(f), Some(c)) => Some(f.min(c)),
@@ -198,9 +247,17 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                     rows.push((cap.t, cap_json(input, cap)));
                 }
                 rows.extend(kept.iter().map(|c| (c.t, hit_json(input, c, &occ, &comps, None, None))));
-                rows.extend(cloud_hits.into_iter().map(|(h, px)| (h.depth, cloud_json(input, &h, px))));
+                rows.extend(cloud_hits.into_iter().map(|(h, px)| (h.depth, cloud_json(input, &h, px, sketch_plane.as_ref()))));
                 rows.sort_by(|a, b| a.0.total_cmp(&b.0));
                 Value::Array(rows.into_iter().map(|(_, v)| v).collect())
+            }
+            (false, _, _) if edge_only.is_some() => {
+                let body = edge_only.unwrap_or_default();
+                json!({
+                    "pixel": input.raw, "body": body, "face": null,
+                    "edge": edge.as_ref().filter(|e| e.body == body).map(edge_json),
+                    "vertex": vertex.as_ref().filter(|v| v.body == body).map(vertex_json),
+                })
             }
             (false, cap, kept) => {
                 let surface = match (cap, kept.first()) {
@@ -210,8 +267,8 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                     (None, None) => None,
                 };
                 match (cloud_hits.into_iter().next(), surface) {
-                    (Some((ch, px)), Some((st_t, _))) if wireframe || ch.depth <= st_t + slack => cloud_json(input, &ch, px),
-                    (Some((ch, px)), None) => cloud_json(input, &ch, px),
+                    (Some((ch, px)), Some((st_t, _))) if wireframe || ch.depth <= st_t + slack => cloud_json(input, &ch, px, sketch_plane.as_ref()),
+                    (Some((ch, px)), None) => cloud_json(input, &ch, px, sketch_plane.as_ref()),
                     (_, Some((_, v))) => v,
                     (None, None) => match (&edge, &vertex) {
                         (None, None) => Value::Null,
@@ -235,6 +292,27 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     }))
 }
 
+/// The face visibly under the brush, or no answer yet while its pick index builds.
+pub(crate) fn brush_face(
+    app: &SolveApp,
+    world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    proj: &crate::viewport::Proj,
+    pos: Pos2,
+    section: &[SectionPlane],
+    ctx: &egui::Context,
+) -> Option<Option<crate::viewport::Hit>> {
+    let (o, d) = proj.ray(pos);
+    let input = Input { raw: &Value::Null, pixel: Some(pos), o, d };
+    let bounds = crate::viewport::body_bounds(app, world);
+    let active = crate::viewport::active_body_names(app);
+    let replaced = app.preview.effective_replaced();
+    let hit = face_candidates(app, world, &bounds, &input, &active, replaced, false, Some(ctx))?
+        .into_iter()
+        .filter(|hit| section_keeps(section, o + d * hit.t))
+        .min_by(|a, b| a.t.total_cmp(&b.t));
+    Some(hit.map(|hit| crate::viewport::Hit::Face { body: hit.body, index: hit.face, point: o + d * hit.t }))
+}
+
 /// The nearest face of every pickable body along the ray, nearest first. Bodies the
 /// viewport hides, ghosts (unless asked for) or stands in for with a preview are skipped,
 /// exactly as the mouse picker skips them.
@@ -246,16 +324,21 @@ fn face_candidates(
     active_bodies: &Option<crate::viewport::ActiveBodyNames>,
     replaced: &[String],
     include_ghosted: bool,
-) -> Vec<Cand> {
+    feedback: Option<&egui::Context>,
+) -> Option<Vec<Cand>> {
     let mut out = Vec::new();
     for (i, b) in st.bodies.iter().enumerate() {
         if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
         }
-        let ghosted = crate::viewport::body_faded(app, b, active_bodies);
+        let ghosted = crate::viewport::body_out_of_scope(app, b, active_bodies);
         // Ghost Frame Members lets clicks through a member's faces, as the mouse picker does, and so
         // does an Isolate's wireframe: only its edges are drawn.
-        if (ghosted && !include_ghosted) || crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) {
+        if (ghosted && !include_ghosted)
+            || crate::viewport::frame_ghosted(app, b)
+            || crate::viewport::wire_ghost(app, b)
+            || crate::viewport::bead_passes_click(app, b)
+        {
             continue;
         }
         if let Some((_, bb)) = bounds.get(i) {
@@ -268,11 +351,21 @@ fn face_candidates(
         // there (a rigid move keeps distances along it), so no moved copy of the mesh is made.
         let (m, place) = b.mesh_in_place();
         let Some((lo, ld)) = crate::viewport::local_ray(&place, input.o, input.d) else { continue };
-        let Some((t, ti)) = crate::pick_index::raycast(app.viewport.pick_index.of(&m).as_deref(), &m, lo, ld) else { continue };
+        let index = app.viewport.pick_index.of(&m);
+        if crate::viewport::postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
+            return None;
+        }
+        let Some((t, ti)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { continue };
         let Some((point, normal)) = refine(&m, ti, t, lo, ld, &place) else { continue };
         out.push(Cand { body: b.name.clone(), face: m.tri_face.get(ti).copied().unwrap_or(0) as usize, point, normal, t, ghosted });
     }
-    out
+    Some(out)
+}
+
+/// Face candidates nearest first, those of disabled placements after every enabled one.
+fn sort_enabled_first(app: &SolveApp, cands: &mut [Cand]) {
+    let off = app.session.disabled_bodies();
+    cands.sort_by(|a, b| off.contains(&a.body).cmp(&off.contains(&b.body)).then(a.t.total_cmp(&b.t)));
 }
 
 /// The hit point and outward surface normal in world space. A flat face (constant mesh
@@ -362,6 +455,13 @@ pub(crate) struct CapHit {
     pub plane: SectionPlane,
 }
 
+impl CapHit {
+    /// The cap's point on the ray of `input`, which it was found along.
+    fn point(&self, input: &Input) -> Vec3 {
+        input.o + input.d * self.t
+    }
+}
+
 /// Whether the section's cut crosses material at the ray (where a cut cap answers): where the
 /// ray comes into what the section keeps lies inside a body, told by an odd number of mesh crossings
 /// before it. The walk re-raycasts each body past every crossing it finds, bounded per body.
@@ -388,11 +488,29 @@ fn section_cap(
 /// The section plane whose cut face lies under the viewport point `pos` (window points), nearer
 /// than any face the section keeps.
 pub(crate) fn section_plane_at(app: &SolveApp, pos: Pos2) -> Option<SectionPlane> {
+    let proj = crate::viewport::projection(app, app.viewport.rect?);
+    cap_at(app, &proj, pos, false).map(|(cap, _)| cap.plane)
+}
+
+/// The point of a section's cut face under the viewport point `pos` (window points): where the
+/// pointer's ray crosses the section plane inside a body, nearer than any face the section keeps.
+/// The mouse picker answers no hit there (the cut face is no face of the body), so what turns the
+/// view around the point under the pointer asks here. As for the picker, a body outside the active
+/// component (drawn faded) has a cut face too, and the Render workspace's gray canvas has none.
+pub(crate) fn section_cap_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: Pos2) -> Option<Vec3> {
+    if crate::viewport::off_render_image(app, proj, pos) {
+        return None;
+    }
+    cap_at(app, proj, pos, true).map(|(_, point)| point)
+}
+
+/// The cut cap under the viewport point `pos` and its point there, nearer than any face the
+/// section keeps. `include_ghosted` counts the bodies outside the active component too.
+fn cap_at(app: &SolveApp, proj: &crate::viewport::Proj, pos: Pos2, include_ghosted: bool) -> Option<(CapHit, Vec3)> {
     let section = crate::viewport::section_planes(app);
     if section.is_empty() {
         return None;
     }
-    let proj = crate::viewport::projection(app, app.viewport.rect?);
     let (o, d) = proj.ray(pos);
     let raw = Value::Null;
     let input = Input { raw: &raw, pixel: Some(pos), o, d };
@@ -400,10 +518,12 @@ pub(crate) fn section_plane_at(app: &SolveApp, pos: Pos2) -> Option<SectionPlane
     let bounds = crate::viewport::body_bounds(app, &st);
     let active_bodies = crate::viewport::active_body_names(app);
     let replaced = app.preview.effective_replaced();
-    let mut cands = face_candidates(app, &st, &bounds, &input, &active_bodies, replaced, false);
-    cands.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let mut cands = face_candidates(app, &st, &bounds, &input, &active_bodies, replaced, include_ghosted, None)?;
+    sort_enabled_first(app, &mut cands);
     let first_kept = cands.iter().find(|c| section_keeps(&section, c.point)).map(|c| c.t);
-    section_cap(app, &st, &bounds, &input, &section, first_kept, false, replaced, &active_bodies).map(|c| c.plane)
+    let cap = section_cap(app, &st, &bounds, &input, &section, first_kept, include_ghosted, replaced, &active_bodies)?;
+    let point = cap.point(&input);
+    Some((cap, point))
 }
 
 /// The body the ray `o + d·t` is inside of at `t_cap` (where it crosses the section plane): an
@@ -427,12 +547,12 @@ pub(crate) fn body_cut_at(
         if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
         }
-        if !include_ghosted && crate::viewport::body_faded(app, b, active_bodies) {
+        if !include_ghosted && crate::viewport::body_out_of_scope(app, b, active_bodies) {
             continue;
         }
         // Ghost Frame Members lets picks through a member, its cut too, as `face_candidates` does;
         // an Isolate's wireframe has no faces to cut.
-        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) {
+        if crate::viewport::frame_ghosted(app, b) || crate::viewport::wire_ghost(app, b) || crate::viewport::bead_passes_click(app, b) {
             continue;
         }
         // A sheet or an open shell has no inside to cut: a ray crossing it once is not within
@@ -480,7 +600,7 @@ fn near_edges(
     proj: &crate::viewport::Proj,
     input: &Input,
     pos: Pos2,
-    face_t: Option<f64>,
+    cover: Option<&Cover>,
     edge_px: f32,
     active_bodies: &Option<crate::viewport::ActiveBodyNames>,
     replaced: &[String],
@@ -496,14 +616,14 @@ fn near_edges(
     let kept = |p: Vec3| section_keeps(section, p);
     // `slack` is the body's own: what counts as lying on the face in front depends on how
     // coarsely that body is meshed, never on where the camera stands.
-    let visible = |p: Vec3, slack: f64| kept(p) && (wireframe || face_t.is_none_or(|t| (p - input.o).dot(input.d) <= t + slack));
+    let visible = |p: Vec3, slack: f64| kept(p) && (wireframe || cover.is_none_or(|c| !c.hides(p, slack)));
     let mut best_e: Option<EdgeHit> = None;
     let mut best_v: Option<VertexHit> = None;
     for (i, b) in st.bodies.iter().enumerate() {
         if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
             continue;
         }
-        if !include_ghosted && crate::viewport::body_faded(app, b, active_bodies) {
+        if (!include_ghosted && crate::viewport::body_out_of_scope(app, b, active_bodies)) || crate::viewport::bead_passes_click(app, b) {
             continue;
         }
         // A frame member Ghost Frame Members draws see-through: its vertices, not its edges.
@@ -520,24 +640,35 @@ fn near_edges(
         let moved = !is_identity(&place);
         let at = |p: Vec3| if moved { apply_point(&place, p) } else { p };
         let near = crate::pick_index::segments_near(app.viewport.pick_index.of(&m).as_deref(), &m, lo, ld, reach);
+        // The body's running-on table, asked for once per pick: a table the body does not keep
+        // (a held body's face sense unknown) is not worked out again for each end (#30729 review).
+        let running_on = std::cell::OnceCell::new();
         let mut last_edge = None;
         for (ei, si) in near {
             let Some(e) = m.edges.get(ei) else { continue };
-            if !m.edge_pickable(ei) {
+            let pickable = m.edge_pickable(ei);
+            if !pickable && !crate::viewport::seam_ends_are_vertices(&m, ei) {
                 continue;
             }
             if last_edge != Some(ei) {
                 last_edge = Some(ei);
-                for v in [e.first(), e.last()].into_iter().flatten().map(|v| at(*v)) {
+                // Whether an end is a vertex at all reads the body's exact faces: asked only for
+                // an end within reach (as hover does).
+                for (end, p) in [e.first(), e.last()].into_iter().enumerate() {
+                    let Some(v) = p.map(|p| at(*p)) else { continue };
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
-                        if dd <= edge_px + 1.0 && visible(v, body_slack) && best_v.as_ref().is_none_or(|x| dd < x.dist_px) {
+                        if dd <= edge_px + 1.0
+                            && visible(v, body_slack)
+                            && best_v.as_ref().is_none_or(|x| dd < x.dist_px)
+                            && !running_on.get_or_init(|| b.running_on()).at(ei, end)
+                        {
                             best_v = Some(VertexHit { body: b.name.clone(), dist_px: dd, point: v });
                         }
                     }
                 }
             }
-            if frame_ghosted {
+            if frame_ghosted || !pickable {
                 continue;
             }
             let (Some(p0), Some(p1)) = (e.get(si).map(|p| at(*p)), e.get(si + 1).map(|p| at(*p))) else { continue };
@@ -570,7 +701,7 @@ struct VertexHit {
 }
 
 /// Where on the screen segment `a`–`b` the pixel `p` lies closest, as a 0..1 parameter.
-fn seg_param(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+pub(crate) fn seg_param(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let l2 = ab.length_sq();
     if l2 < 1e-9 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) }
@@ -648,7 +779,7 @@ fn hit_json(
 }
 
 fn cap_json(input: &Input, cap: &CapHit) -> Value {
-    let point = input.o + input.d * cap.t;
+    let point = cap.point(input);
     json!({
         "pixel": input.raw, "body": cap.body, "face": null, "section_cap": true, "section_plane": cap.plane.id,
         "point": v3(point), "normal": v3(cap.plane.normal), "depth": cap.t,
@@ -663,7 +794,12 @@ fn vertex_json(v: &VertexHit) -> Value {
     json!({ "point": v3(v.point), "distance_px": v.dist_px })
 }
 
-fn cloud_json(input: &Input, h: &solidcraft_engine::point_cloud_pick::CloudPickHit, dist_px: Option<f32>) -> Value {
+fn cloud_json(
+    input: &Input,
+    h: &solidcraft_engine::point_cloud_pick::CloudPickHit,
+    dist_px: Option<f32>,
+    sketch_plane: Option<&cad_values::Plane>,
+) -> Value {
     let mut j = json!({
         "pixel": input.raw,
         "body": null,
@@ -679,6 +815,7 @@ fn cloud_json(input: &Input, h: &solidcraft_engine::point_cloud_pick::CloudPickH
     } else {
         j["distance_mm"] = json!(h.ray_dist);
     }
+    solidcraft_engine::point_cloud_pick::add_sketch_projection(&mut j, h.point, sketch_plane);
     j
 }
 

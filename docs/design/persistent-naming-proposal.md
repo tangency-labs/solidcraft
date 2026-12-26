@@ -196,7 +196,7 @@ The details are in the
 
 Classify every reference resolution the engine performs: exact, merged, pieces, lineage guess,
 geometry only, or lost. "Geometry only" is the class that can be silently wrong. Count it in the
-naming tests (`crates/engine/src/naming_history_tests.rs`, from #23) and in the action-matrix
+naming tests (`crates/engine/tests/unit/naming_history_tests.rs`, from #23) and in the action-matrix
 corpus, and ratchet it down to zero for references that have a name. The count changes no
 behavior, so it can land first and show what each later change buys.
 

@@ -21,7 +21,7 @@
 //! **Guards.** Generated cases avoid inputs upstream does not handle safely. A plane fit
 //! whose loop tessellation has zero area (curves far from the origin relative to their
 //! size) makes upstream
-//! `FindOuterLoops` read past its arrays (`plan/upstream-issues.md` UB-119); the port
+//! `FindOuterLoops` read past its arrays (UB-119); the port
 //! refuses it (`InvalidInput` from `topology::trimming_tools`) and the case defers as
 //! `cpp-guard:ub-119`.
 //!
@@ -64,6 +64,7 @@ use super::topology_vertexuse::{BssIn, CrvIn, SrfIn};
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// The unit runner.
 pub struct Runner;
@@ -291,7 +292,7 @@ fn status<T>(r: &Result<T, SolidError>) -> Result<f64, Fail> {
     match r {
         Ok(_) => Ok(0.0),
         // the port's refusal of FindOuterLoops' zero-area loop: upstream reads past its
-        // arrays there (plan/upstream-issues.md UB-119) and goes on with garbage counts,
+        // arrays there (UB-119) and goes on with garbage counts,
         // so the case is not comparable (the shim cannot tell it beforehand)
         Err(SolidError::InvalidInput {
             operation: "topology::trimming_tools",
@@ -1337,7 +1338,7 @@ fn gen_inputs(rng: &mut Rng) -> Inputs {
                 .map(|i| {
                     let t = std::f64::consts::TAU * i as f64 / k as f64;
                     let r = scale * rng.uniform(0.5, 1.5);
-                    [c[0] + r * t.cos(), c[1] + r * t.sin(), c[2]]
+                    [c[0] + r * det::cos(t), c[1] + r * det::sin(t), c[2]]
                 })
                 .collect();
             let curves = polygon(&pts, rng.chance(0.3));

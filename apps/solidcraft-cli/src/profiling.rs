@@ -8,6 +8,32 @@ use solidcraft_engine::profile;
 /// Rows the table prints.
 const TOP: usize = 30;
 
+/// Whether the command records a profile because the CLI was asked to ([`start`]). The profiler
+/// itself is process-wide and is switched on by others too (each kernel case records its own
+/// work), so what follows from the ask alone (a design evaluated rather than opened from the
+/// model it keeps) reads this, not whether the profiler happens to be on.
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this command records a profile it was asked for (`--profile`, `--profile-out`,
+/// `SOLIDCRAFT_PROFILE`), from [`start`] until [`Profiling::finish`].
+pub fn asked() -> bool {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// For tests: the command records a profile it was asked for while the guard lives, with the
+/// profiler left as it is.
+#[cfg(test)]
+pub(crate) fn asked_for_test() -> impl Drop {
+    struct Asked;
+    impl Drop for Asked {
+        fn drop(&mut self) {
+            ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Asked
+}
+
 /// A recording that prints its table when finished.
 pub struct Profiling {
     trace: Option<String>,
@@ -15,6 +41,11 @@ pub struct Profiling {
 
 /// Start recording when `args` (after the command) ask for it, or `SOLIDCRAFT_PROFILE` does.
 pub fn start(args: &[String]) -> Result<Option<Profiling>, String> {
+    // Refused here: the recording starts before the command reads its options, and would write
+    // the first file of a run that is refused.
+    if args.iter().filter(|a| *a == "--profile-out").count() > 1 {
+        return Err("--profile-out may be given only once".into());
+    }
     let trace = match args.iter().position(|a| a == "--profile-out") {
         Some(i) => match args.get(i + 1) {
             Some(f) if !f.starts_with("--") => Some(f.clone()),
@@ -31,6 +62,7 @@ pub fn start(args: &[String]) -> Result<Option<Profiling>, String> {
     }
     profile::reset();
     profile::set_enabled(true);
+    ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(Some(Profiling { trace }))
 }
 
@@ -38,6 +70,7 @@ impl Profiling {
     /// Stop recording, print the table on stderr and write the trace.
     pub fn finish(self) -> Result<(), String> {
         profile::set_enabled(false);
+        ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
         // Every line of the table ends in a line break, and `note!` adds the last one back.
         solidcraft_engine::note!("{}", profile::report().table(TOP).trim_end_matches('\n'));
         if let Some(path) = self.trace {

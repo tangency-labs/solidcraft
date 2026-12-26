@@ -22,6 +22,7 @@ use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::topology_traverser::face_edges;
 use solidcore::topology::Brep;
+use solidcore::math::det;
 
 /// A row with corner-patch sides on plane faces.
 struct Row {
@@ -38,10 +39,10 @@ struct Row {
 fn angle_rounding_bounds_acos() {
     // the floor is the half-order loss of acos next to 1
     let c = 1.0 - SEAM_DOT_ROUNDING;
-    assert!(c.acos() <= seam_angle_rounding(0.0));
+    assert!(det::acos(c) <= seam_angle_rounding(0.0));
     // away from 0 it is the first-order bound, and smaller
     assert!(seam_angle_rounding(6.8e-4) < 5e-12);
-    assert!(seam_angle_rounding(6.8e-4) >= SEAM_DOT_ROUNDING / (6.8e-4_f64).sin());
+    assert!(seam_angle_rounding(6.8e-4) >= SEAM_DOT_ROUNDING / det::sin(6.8e-4_f64));
 }
 
 /// The row's input, read as the goldens gate reads it (upstream file paths resolved).
@@ -177,7 +178,8 @@ fn check(name: &str) {
     );
 }
 
-/// The 24 rows with corner-patch sides on plane faces.
+/// The 24 rows with corner-patch sides on plane faces (one, `source-file-box_diff_cyl`, with
+/// none since #30744: see its row).
 const ROWS: &[Row] = &[
     Row { name: "corner3x2-union-inset-side-step-edges1-14-r1", enclosed: false, face_sides: 1 },
     Row { name: "corner3x2-union-inset-side-step-edges1-18-r1", enclosed: false, face_sides: 1 },
@@ -196,7 +198,14 @@ const ROWS: &[Row] = &[
     Row { name: "curve-sih-box_diff_cyl-all-edges-r0.5", enclosed: true, face_sides: 4 },
     Row { name: "curve-sih-box_diff_cyl-all-edges-r1.0", enclosed: true, face_sides: 4 },
     Row { name: "curve-sih-box_diff_cyl-all-edges-step2", enclosed: true, face_sides: 4 },
-    Row { name: "source-file-box_diff_cyl-all-edges", enclosed: true, face_sides: 2 },
+    // 0 since #30744: at two of its four r0.1 corners the opposite radius was below the
+    // equal flanking radius by 4.8e-14 and 3.3e-14 (start 0.10000000000008782 or
+    // 0.09999999999999964, opposite 0.10000000000004025 or 0.09999999999999938), rounding
+    // within #30744's 1e-8 relative radius tolerance (1e-9 here). These two corners used to
+    // refuse the variable-radius fillet and take the face-sided patch, its two sides on plane
+    // faces. Now all four take the constant r0.1 law, like the other two corners always did.
+    // The row keeps its Level 2, manifold, mass and volume enclosure checks.
+    Row { name: "source-file-box_diff_cyl-all-edges", enclosed: true, face_sides: 0 },
     Row { name: "stubs3-union-inset-side-step-edges16-22-r1", enclosed: false, face_sides: 1 },
     Row { name: "stubs3-union-inset-side-step-edges17-22-r1", enclosed: false, face_sides: 1 },
     Row { name: "stubs3-union-overhang-corner-edges14-22-r1", enclosed: false, face_sides: 1 },

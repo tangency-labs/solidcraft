@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.design_properties.also_save_3mf": "Also save as 3MF",
+    "ui.design_properties.also_save_step": "Also save as STEP",
+    "ui.design_properties.also_save_stl": "Also save as STL",
+    "ui.design_properties.also_save_tip": "For this design only: each time you save it to its file, also export the whole design in this format to the same folder with the same name (Bracket.sc also writes Bracket.stl, Bracket.3mf or Bracket.step). A file already there with that name is overwritten. Nothing is written while the design has no file, or by autosave.",
+    "ui.also_save_failed": "Saved, but {format} was not written to {path}: {error}"
+  },
+  "ar": {
+    "ui.design_properties.also_save_3mf": "الحفظ أيضًا بتنسيق 3MF",
+    "ui.design_properties.also_save_step": "الحفظ أيضًا بتنسيق STEP",
+    "ui.design_properties.also_save_stl": "الحفظ أيضًا بتنسيق STL",
+    "ui.design_properties.also_save_tip": "لهذا التصميم فقط: في كل مرة تحفظه في ملفه، يُصدَّر التصميم كاملًا أيضًا بهذا التنسيق إلى المجلد نفسه وبالاسم نفسه (Bracket.sc يكتب أيضًا Bracket.stl أو Bracket.3mf أو Bracket.step). يُستبدل أي ملف موجود بهذا الاسم. لا يُكتب شيء ما دام التصميم بلا ملف، ولا عند الحفظ التلقائي.",
+    "ui.also_save_failed": "تم الحفظ، لكن لم يُكتب {format} إلى {path}: {error}"
+  },
+  "de": {
+    "ui.design_properties.also_save_3mf": "Auch als 3MF speichern",
+    "ui.design_properties.also_save_step": "Auch als STEP speichern",
+    "ui.design_properties.also_save_stl": "Auch als STL speichern",
+    "ui.design_properties.also_save_tip": "Nur für dieses Design: Bei jedem Speichern in seine Datei wird das ganze Design zusätzlich in diesem Format mit demselben Namen im selben Ordner exportiert (Bracket.sc schreibt auch Bracket.stl, Bracket.3mf oder Bracket.step). Eine dort vorhandene Datei mit diesem Namen wird überschrieben. Solange das Design keine Datei hat, und bei der automatischen Sicherung, wird nichts geschrieben.",
+    "ui.also_save_failed": "Gespeichert, aber {format} wurde nicht nach {path} geschrieben: {error}"
+  },
+  "he": {
+    "ui.design_properties.also_save_3mf": "שמירה גם כ-3MF",
+    "ui.design_properties.also_save_step": "שמירה גם כ-STEP",
+    "ui.design_properties.also_save_stl": "שמירה גם כ-STL",
+    "ui.design_properties.also_save_tip": "לעיצוב זה בלבד: בכל שמירה לקובץ שלו, העיצוב כולו מיוצא גם בתבנית זו לאותה תיקייה ובאותו שם (Bracket.sc כותב גם Bracket.stl, Bracket.3mf או Bracket.step). קובץ קיים בשם זה יוחלף. דבר אינו נכתב כל עוד לעיצוב אין קובץ, וגם לא בשמירה אוטומטית.",
+    "ui.also_save_failed": "נשמר, אך {format} לא נכתב אל {path}: {error}"
+  },
+  "ja": {
+    "ui.design_properties.also_save_3mf": "3MF でも保存",
+    "ui.design_properties.also_save_step": "STEP でも保存",
+    "ui.design_properties.also_save_stl": "STL でも保存",
+    "ui.design_properties.also_save_tip": "このデザインのみ: ファイルに保存するたびに、デザイン全体をこの形式でも同じフォルダーに同じ名前でエクスポートします（Bracket.sc なら Bracket.stl、Bracket.3mf、Bracket.step）。同じ名前の既存ファイルは上書きされます。デザインにまだファイルがない間と自動保存では何も書き出しません。",
+    "ui.also_save_failed": "保存しましたが、{format} を {path} に書き込めませんでした: {error}"
+  },
+  "ko": {
+    "ui.design_properties.also_save_3mf": "3MF로도 저장",
+    "ui.design_properties.also_save_step": "STEP으로도 저장",
+    "ui.design_properties.also_save_stl": "STL로도 저장",
+    "ui.design_properties.also_save_tip": "이 디자인에만 해당: 파일에 저장할 때마다 전체 디자인을 이 형식으로도 같은 폴더에 같은 이름으로 내보냅니다(Bracket.sc는 Bracket.stl, Bracket.3mf 또는 Bracket.step도 씀). 같은 이름의 기존 파일은 덮어씁니다. 디자인에 아직 파일이 없을 때와 자동 저장에서는 아무것도 쓰지 않습니다.",
+    "ui.also_save_failed": "저장했지만 {format}을(를) {path}에 쓰지 못했습니다: {error}"
+  },
+  "vi": {
+    "ui.design_properties.also_save_3mf": "Lưu thêm dạng 3MF",
+    "ui.design_properties.also_save_step": "Lưu thêm dạng STEP",
+    "ui.design_properties.also_save_stl": "Lưu thêm dạng STL",
+    "ui.design_properties.also_save_tip": "Chỉ cho thiết kế này: mỗi lần lưu vào tệp của nó, toàn bộ thiết kế cũng được xuất ở định dạng này vào cùng thư mục với cùng tên (Bracket.sc cũng ghi Bracket.stl, Bracket.3mf hoặc Bracket.step). Tệp đã có với tên đó sẽ bị ghi đè. Không ghi gì khi thiết kế chưa có tệp, hoặc khi tự động lưu.",
+    "ui.also_save_failed": "Đã lưu, nhưng {format} không được ghi vào {path}: {error}"
+  },
+  "zh": {
+    "ui.design_properties.also_save_3mf": "同时保存为 3MF",
+    "ui.design_properties.also_save_step": "同时保存为 STEP",
+    "ui.design_properties.also_save_stl": "同时保存为 STL",
+    "ui.design_properties.also_save_tip": "仅限此设计：每次将其保存到文件时，也以此格式将整个设计导出到同一文件夹，名称相同（Bracket.sc 还会写入 Bracket.stl、Bracket.3mf 或 Bracket.step）。该名称的现有文件会被覆盖。设计尚无文件时以及自动保存时不写入任何内容。",
+    "ui.also_save_failed": "已保存，但 {format} 未写入 {path}：{error}"
+  }
+}

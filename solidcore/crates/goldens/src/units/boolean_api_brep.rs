@@ -122,6 +122,7 @@ use solidcore::{EntityRef, SolidError};
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 240;
@@ -668,6 +669,7 @@ fn count(n: usize) -> Result<i64, HarnessError> {
 /// `faces edges vertices regions manifold_solid` of a B-rep, then per region
 /// `is_void is_infinite shells` and per shell `faceuses mate_region` (the shim's `put_brep`).
 fn put_brep(o: &mut Vec<i64>, b: &Brep) -> Result<(), Stop> {
+    crate::soundness::measure_copy(b);
     let regions = brep_p1::regions(b, None).map_err(|e| stop("GetRegions", &e))?;
     let manifold = brep_p2::is_manifold_solid(b).map_err(|e| stop("IsManifoldSolid", &e))?;
     o.push(count(b.face_list().len())?);
@@ -1596,8 +1598,8 @@ fn rust_call_with(k: &mut Kernel, i: &Inputs, seen: &dyn Fn(&SolidError)) -> Res
 /// upstream `SmApiCreateSphere` takes tens of seconds at radius `~5e-5`.
 fn gen_scale(rng: &mut Rng) -> f64 {
     match rng.below(10) {
-        0 => 10f64.powi(-(rng.range_i64(2, 3) as i32)),
-        1 => 10f64.powi(rng.range_i64(2, 4) as i32),
+        0 => det::powi(10f64, -(rng.range_i64(2, 3) as i32)),
+        1 => det::powi(10f64, rng.range_i64(2, 4) as i32),
         _ => rng.uniform(0.5, 20.0),
     }
 }

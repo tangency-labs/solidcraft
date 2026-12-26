@@ -9,7 +9,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 use solidcraft_doc::drawing::centre_line::CentreLine;
-use solidcraft_doc::drawing::dimension::{Reference, Status};
+use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::ids;
 use std::sync::Arc;
 
@@ -27,14 +27,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<LineResult>)
-        .params("view: saved view id; a and b: model point picks; overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: model point picks; overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
     CommandSpec::new(EDIT, "Edit Center Line", crate::checked!("drawing.center_line.edit", edit))
         .icon("edit")
         .in_drawing()
         .doc_only()
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<ChangeResult>)
-        .params("line: id; overshoot_mm: extension on paper at each end. One undo step if changed."),
+        .params("line: id; overshoot_mm: extension on paper at each end; end?: one end only, a or b, as a drag on it sets it. One undo step if changed."),
     CommandSpec::new(INSPECT, "Inspect Center Line", crate::checked!("drawing.center_line.inspect", inspect))
         .icon("inspect")
         .in_drawing()
@@ -54,16 +54,16 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
     let record = s.drawing(ADD)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, "centre lines", ADD)?;
     let resolve = |pick: &crate::schema::drawing_dimension::CornerParam| {
         s.doc.corner_reference(&s.model, &pick.pick, &pick.path).map_err(|e| bad(ADD, e.to_string()))
     };
     let (a, b) = (resolve(&request.a)?, resolve(&request.b)?);
-    check_drawn(s, &record, view, [Reference::Point(&a), Reference::Point(&b)], ADD)?;
+    check_drawn(s, &record, view, a.references().into_iter().chain(b.references()), ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
-    let line = CentreLine { id, view, a, b, overshoot_mm: request.overshoot_mm };
+    let line = CentreLine { id, view, a, b, overshoot_mm: request.overshoot_mm, end_overshoot_mm: None };
     let mut probe = (*record).clone();
     probe.add_centre_lines([Arc::new(line.clone())]);
     probe.validate().map_err(|e| bad(ADD, e.to_string()))?;
@@ -94,11 +94,15 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = s.edit_drawing(EDIT, |d| {
         let index = d.centre_line_index(id).ok_or_else(|| bad(EDIT, format!("no centre line {}", ids::encode(id))))?;
         let line = d.centre_lines.get_mut(index).map(Arc::make_mut).ok_or_else(|| bad(EDIT, "centre line no longer exists"))?;
-        if line.overshoot_mm == request.overshoot_mm {
-            return Ok(Vec::new());
+        let before = (line.overshoot_mm, line.end_overshoot_mm);
+        match request.end {
+            Some(end) => line.set_end(end.0, request.overshoot_mm),
+            None => {
+                line.overshoot_mm = request.overshoot_mm;
+                line.end_overshoot_mm = None;
+            }
         }
-        line.overshoot_mm = request.overshoot_mm;
-        Ok(vec!["overshoot_mm".into()])
+        Ok(super::drawing_centre_mark::changed_overshoot(before, (line.overshoot_mm, line.end_overshoot_mm)))
     })?;
     change_reply(id, changed)
 }
@@ -143,7 +147,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         points: r.points.map(|points| points.map(|p| [p.x, p.y, p.z])),
         exact: r.exact,
         candidates,
-        warnings: centre_warning(s, d, line.view, [Reference::Point(&line.a), Reference::Point(&line.b)]),
+        warnings: centre_warning(s, d, line.view, line.a.references().into_iter().chain(line.b.references())),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(EngineError::from)

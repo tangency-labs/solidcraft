@@ -1,12 +1,16 @@
 //! The largest files SolidCraft reads (#4086). [`crate::MAX_STEP_BYTES`] and
 //! [`crate::MAX_DESIGN_BYTES`] are the defaults; the desktop app may raise them (Preferences ›
-//! General › Largest file to open, saved by the app) or for one run (`--max-file-size`), never
+//! General › File size limits, saved by the app) or for one run (`--max-file-size`), never
 //! past [`CEILING`]. Every read site asks [`max_step_bytes`] / [`max_design_bytes`] for the limit
 //! in force, so the size check still happens before a file is read. In the browser (wasm32) the
 //! defaults always apply: the web app's address space can't hold more.
 //!
 //! A point cloud file ([`Kind::PointCloud`]) follows the limit for import files and is never read
 //! under the 1 GiB it has always had: the preference raises that limit, never lowers it.
+//!
+//! A DXF or SVG drawing inserted into a sketch has a fixed limit, [`crate::MAX_DRAWING_BYTES`],
+//! which neither the preference nor the flag raises: [`read_drawing`] refuses a larger file with
+//! its size and that limit (#26631).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,6 +37,10 @@ pub enum Kind {
 impl Kind {
     /// The limit in force for this kind, in bytes.
     pub fn limit(self) -> u64 {
+        #[cfg(test)]
+        if let (Kind::Design, Some(cap)) = (self, test_cap::get().filter(|_| !is_reading_back())) {
+            return cap as u64;
+        }
         let l = effective();
         match self {
             Kind::Step => l.step,
@@ -122,6 +130,24 @@ static PREFERRED_DESIGN: AtomicU64 = AtomicU64::new(FileLimits::DEFAULT.design);
 /// `--max-file-size` for this run, in bytes; 0 when not given.
 static OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
+thread_local!(static READING_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Run `f` with no file size limits, on this thread only. A save reads back the file it has just
+/// written to check that it opens again; the limits for opening a file don't apply to that, as a
+/// save is never refused for its size (#18686): a design over them opens where the limit is
+/// raised. Not the [`ceiling`] either: in the browser that is the default limit. The bytes are the
+/// ones this save just wrote, so what they expand to is already bounded.
+pub(crate) fn reading_back<T>(f: impl FnOnce() -> T) -> T {
+    let before = READING_BACK.with(|r| r.replace(true));
+    let out = f();
+    READING_BACK.with(|r| r.set(before));
+    out
+}
+
+fn is_reading_back() -> bool {
+    READING_BACK.with(std::cell::Cell::get)
+}
+
 /// Use these limits from now on (the saved preference). Refused, changing nothing, when out of
 /// range, and in the browser for anything but the defaults.
 pub fn set_preferred(limits: FileLimits) -> Result<(), String> {
@@ -168,6 +194,9 @@ pub fn override_bytes() -> Option<u64> {
 
 /// The limits in force: `--max-file-size` if given, else the preference; the defaults in the browser.
 pub fn effective() -> FileLimits {
+    if is_reading_back() {
+        return FileLimits::both(u64::try_from(usize::MAX).unwrap_or(u64::MAX));
+    }
     resolve(ADJUSTABLE, preferred(), OVERRIDE.load(Ordering::Relaxed))
 }
 
@@ -186,7 +215,7 @@ fn resolve(adjustable: bool, preferred: FileLimits, flag: u64) -> FileLimits {
 /// The largest STEP or import file read now.
 pub fn max_step_bytes() -> usize {
     #[cfg(test)]
-    if let Some(cap) = test_cap::get() {
+    if let Some(cap) = test_cap::get().filter(|_| !is_reading_back()) {
         return cap;
     }
     usize::try_from(effective().step).unwrap_or(usize::MAX)
@@ -195,7 +224,7 @@ pub fn max_step_bytes() -> usize {
 /// The largest design file read (and written) now.
 pub fn max_design_bytes() -> usize {
     #[cfg(test)]
-    if let Some(cap) = test_cap::get() {
+    if let Some(cap) = test_cap::get().filter(|_| !is_reading_back()) {
         return cap;
     }
     usize::try_from(effective().design).unwrap_or(usize::MAX)
@@ -220,15 +249,67 @@ const BROWSER_NOTE: &str = "the web app can't open larger files: a browser tab c
 /// How to raise a limit, for the messages that refuse a file.
 pub fn how_to_raise() -> &'static str {
     if ADJUSTABLE {
-        "Raise the limit in Preferences > General > Largest file to open, or start SolidCraft with --max-file-size (for example --max-file-size 2GB)."
+        "Raise the limit in Preferences > General > File size limits, or start SolidCraft with --max-file-size (for example --max-file-size 2GB)."
     } else {
         "The web app can't open larger files; the desktop app can raise the limit."
     }
 }
 
+// The UI gets the engine error as text, often with a path or a command in front. Keep the
+// actionable ending specific to imports. A design, a fixed cap or a filename is not a reason
+// to point at the import field.
+const IMPORT_HELP: &str = "Raise the limit in Preferences > General > File size limits > STEP and import, or start SolidCraft with --max-file-size.";
+const MEMORY_LIMIT: &str = "SolidCraft reached the import memory limit.";
+
+fn import_guidance(limit: u64, required: Option<u64>, flag: Option<u64>) -> &'static str {
+    if !ADJUSTABLE {
+        how_to_raise()
+    } else if limit >= ceiling() || required.is_some_and(|size| size > ceiling()) {
+        "This import exceeds the maximum supported limit."
+    } else if flag.is_some() {
+        "The --max-file-size option overrides Preferences. Restart SolidCraft with a higher --max-file-size value."
+    } else {
+        IMPORT_HELP
+    }
+}
+
+fn file_guidance(kind: Kind, size: Option<u64>) -> &'static str {
+    match kind {
+        Kind::Step | Kind::PointCloud => import_guidance(kind.limit(), size, override_bytes()),
+        Kind::Design => how_to_raise(),
+    }
+}
+
+/// Keep the decoder's figures for diagnostics, with guidance for the budget the setting scales.
+pub(crate) fn import_error(error: solidcraft_cadmpeg::ExchangeError) -> String {
+    match error {
+        solidcraft_cadmpeg::ExchangeError::ImportMemory { detail, required } => {
+            let guidance = file_guidance(Kind::Step, Some(required));
+            format!("{detail}. {MEMORY_LIMIT} {guidance}")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// What to show beside the link in place of the CLI instructions. The full message
+/// remains available in the message log.
+pub enum ImportLimit<'a> {
+    File(&'a str),
+    Memory,
+}
+
+/// Check the current limits again for a still-visible notice.
+pub fn import_limit_detail(message: &str) -> Option<ImportLimit<'_>> {
+    let detail = message.strip_suffix(IMPORT_HELP)?.trim_end();
+    if file_guidance(Kind::Step, None) != IMPORT_HELP {
+        return None;
+    }
+    Some(if detail.ends_with(MEMORY_LIMIT) { ImportLimit::Memory } else { ImportLimit::File(detail) })
+}
+
 /// The message refusing a `size`-byte file of this kind.
 pub fn too_large(kind: Kind, size: u64) -> String {
-    format!("file too large ({}; the limit for {} is {}). {}", describe(size), kind.what(), describe(kind.limit()), how_to_raise())
+    format!("file too large ({}; the limit for {} is {}). {}", describe(size), kind.what(), describe(kind.limit()), file_guidance(kind, Some(size)))
 }
 
 /// Refuse a `size`-byte file of this kind before it is read.
@@ -248,7 +329,7 @@ pub fn memory_short(path: &str, size: u64) -> Option<(u64, u64)> {
         return None;
     }
     match solidcraft_kernel::step_check_memory(usize::try_from(size).unwrap_or(usize::MAX)) {
-        Err(solidcore_record::step::p21::Error::NeedsMemory { needed, available }) => Some((needed as u64, available as u64)),
+        Err(solidcraft_kernel::api::record::step::p21::Error::NeedsMemory { needed, available }) => Some((needed as u64, available as u64)),
         _ => None,
     }
 }
@@ -260,7 +341,7 @@ pub fn memory_warning(path: &str, size: u64) -> Option<String> {
     let (needed, available) = memory_short(path, size)?;
     let message = format!(
         "{}; opening it anyway, but SolidCraft may slow down or run out of memory",
-        solidcore_record::step::p21::Error::NeedsMemory { needed: needed as usize, available: available as usize }
+        solidcraft_kernel::api::record::step::p21::Error::NeedsMemory { needed: needed as usize, available: available as usize }
     );
     log::warn!("{path}: {message}");
     Some(message)
@@ -278,12 +359,48 @@ pub fn read(path: &str, kind: Kind) -> std::io::Result<Vec<u8>> {
 /// A read error from [`crate::vfs`] at this kind's limit, with the refusal of a file over it
 /// saying how to raise the limit.
 pub fn explain(kind: Kind, error: std::io::Error) -> std::io::Error {
-    if error.kind() == std::io::ErrorKind::InvalidData && error.to_string() == "file too large" {
-        let message = format!("file too large (over the {} limit for {}). {}", describe(kind.limit()), kind.what(), how_to_raise());
-        std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+    if let Some(size) = error.get_ref().and_then(|e| e.downcast_ref::<crate::vfs::FileTooLarge>()) {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, too_large(kind, size.0))
     } else {
         error
     }
+}
+
+/// What a refusal of a DXF or SVG drawing adds after the limit: neither the preference nor
+/// `--max-file-size` raises [`crate::MAX_DRAWING_BYTES`], so the message says so instead of how to
+/// raise it (#26631).
+fn drawing_limit_note() -> &'static str {
+    if ADJUSTABLE { " File size limits and --max-file-size don't change it." } else { "" }
+}
+
+/// The message refusing a `size`-byte DXF or SVG drawing: over [`crate::MAX_DRAWING_BYTES`], a
+/// fixed limit, as the DXF and SVG readers size their own budgets from it.
+pub fn drawing_too_large(size: u64) -> String {
+    format!(
+        "file too large ({}; the limit for DXF and SVG drawings is {}).{}",
+        describe(size),
+        describe(crate::MAX_DRAWING_BYTES as u64),
+        drawing_limit_note()
+    )
+}
+
+/// [`crate::vfs::read`] of a DXF or SVG drawing. A file over [`crate::MAX_DRAWING_BYTES`] is
+/// refused before it is read, with [`drawing_too_large`]'s message.
+pub fn read_drawing(path: &str) -> std::io::Result<Vec<u8>> {
+    let limit = crate::MAX_DRAWING_BYTES;
+    if let Ok(size) = crate::vfs::len(path)
+        && size > limit as u64
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, drawing_too_large(size)));
+    }
+    crate::vfs::read(path, limit).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData && error.to_string() == "file too large" {
+            let message = format!("file too large (over the {} limit for DXF and SVG drawings).{}", describe(limit as u64), drawing_limit_note());
+            std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+        } else {
+            error
+        }
+    })
 }
 
 /// A size as people write it: whole gigabytes as `2 GB`, anything else in megabytes.
@@ -353,6 +470,18 @@ mod tests {
         assert!(FileLimits::DEFAULT.validate().is_ok());
     }
 
+    /// A save reading back what it wrote has no size limit, not even the ceiling (in the browser
+    /// the ceiling is the default limit), and only while it reads back.
+    #[test]
+    fn a_save_reading_back_its_file_has_no_size_limit() {
+        test_cap::set(Some(MB as usize));
+        let limits = || (Kind::Design.limit(), Kind::Step.limit(), max_design_bytes() as u64, max_step_bytes() as u64);
+        let (design, step, design_bytes, step_bytes) = reading_back(limits);
+        assert!([design, step, design_bytes, step_bytes].iter().all(|&l| l > ceiling()), "{:?}", (design, step, design_bytes, step_bytes));
+        assert_eq!((max_design_bytes(), max_step_bytes()), (MB as usize, MB as usize), "the limits are back once it has read");
+        test_cap::set(None);
+    }
+
     #[test]
     fn sizes_parse_with_their_units_and_bad_ones_are_refused() {
         for (text, bytes) in
@@ -389,11 +518,52 @@ mod tests {
         let message = too_large(Kind::Step, 600 * MB);
         assert!(message.contains("600 MB") && message.contains("512 MB"), "{message}");
         if ADJUSTABLE {
-            assert!(message.contains("Preferences > General > Largest file to open") && message.contains("--max-file-size"), "{message}");
+            assert!(message.contains("Preferences > General > File size limits") && message.contains("--max-file-size"), "{message}");
         }
         assert!(check(Kind::Design, 256 * MB).is_ok() && check(Kind::Design, 256 * MB + 1).is_err());
         assert_eq!(describe(2 * GB), "2 GB");
         assert_eq!(describe(1536 * MB), "1.5 GB");
+    }
+
+    #[test]
+    fn decoder_memory_limit_keeps_the_technical_details_and_offers_the_same_setting() {
+        let detail = "part.FCStd: resource limit on RetainedBytes: BudgetExceeded";
+        let refuse = |required| import_error(solidcraft_cadmpeg::ExchangeError::ImportMemory { detail: detail.into(), required });
+        let message = refuse(620_660_149);
+        assert!(message.contains(detail) && message.contains("import memory limit"));
+        assert_eq!(matches!(import_limit_detail(&message), Some(ImportLimit::Memory)), ADJUSTABLE);
+        assert!(!refuse(u64::MAX).contains("Raise the limit"));
+        let malformed = solidcraft_cadmpeg::ExchangeError::Unreadable(detail.into());
+        assert_eq!(import_error(malformed), detail);
+    }
+
+    #[test]
+    fn only_a_recoverable_import_refusal_offers_the_import_field() {
+        let over = too_large(Kind::Step, 600 * MB);
+        let wrapped = format!("part.step: {over}");
+        assert_eq!(import_limit_detail(&wrapped).is_some(), ADJUSTABLE);
+        assert!(import_limit_detail(&too_large(Kind::Design, 600 * MB)).is_none());
+        assert!(import_limit_detail(&drawing_too_large(80 * MB)).is_none());
+        assert!(import_limit_detail(&too_large(Kind::Step, CEILING + 1)).is_none());
+        assert!(!too_large(Kind::Step, CEILING + 1).contains("Raise the limit"));
+        assert!(import_limit_detail(&format!("{over}: bad contents")).is_none());
+        assert!(import_limit_detail("RetainedBytes: AllocationFailed").is_none());
+        assert!(!import_guidance(CEILING, None, None).contains("Preferences"));
+        let overridden = import_guidance(GB, None, Some(GB));
+        assert!(import_limit_detail(overridden).is_none());
+        assert!(overridden.contains("--max-file-size") || !ADJUSTABLE);
+    }
+
+    #[test]
+    fn point_cloud_reload_only_offers_settings_within_the_supported_size() {
+        let refusal = |size| {
+            let error = std::io::Error::new(std::io::ErrorKind::InvalidData, crate::vfs::FileTooLarge(size));
+            explain(Kind::PointCloud, error).to_string()
+        };
+        assert_eq!(import_limit_detail(&refusal(ceiling())).is_some(), ADJUSTABLE);
+        let beyond = refusal(ceiling() + 1);
+        assert!(import_limit_detail(&beyond).is_none());
+        assert!(!ADJUSTABLE || beyond.contains("maximum supported limit"));
     }
 
     #[test]
@@ -403,7 +573,7 @@ mod tests {
         let message = too_large(Kind::PointCloud, 2 * GB);
         assert!(message.contains("point cloud files") && message.contains("1 GB"), "{message}");
         if ADJUSTABLE {
-            assert!(message.contains("Preferences > General > Largest file to open") && message.contains("--max-file-size"), "{message}");
+            assert!(message.contains("Preferences > General > File size limits") && message.contains("--max-file-size"), "{message}");
         }
     }
 
@@ -424,7 +594,7 @@ mod tests {
     /// measured this way.
     #[test]
     fn a_step_file_that_may_need_more_memory_than_there_is_is_warned_about() {
-        let peak = solidcore_record::step::p21::PEAK_PER_BYTE as u64;
+        let peak = solidcraft_kernel::api::record::step::p21::PEAK_PER_BYTE as u64;
         // As if the machine could spare 64 MB: a 2 MB file is over it.
         solidcraft_kernel::step_with_memory_to_spare(64 << 20, || {
             assert_eq!(memory_short("small.step", MB), None);

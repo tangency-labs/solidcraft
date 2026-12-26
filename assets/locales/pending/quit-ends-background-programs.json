@@ -1,0 +1,90 @@
+{
+  "en": {
+    "update.others_at_work": "Programs at work are ended too, which stops what they are doing.",
+    "update.quit_at_work": "Still at work from this installation: {what}. An update for SolidCraft is waiting, and it can't replace SolidCraft while they run. Ending them stops what they are doing; AI apps start their MCP servers again when they next need them.",
+    "update.quit_at_work_title": "SolidCraft programs are still at work",
+    "update.quit_end_them": "End them and quit",
+    "update.quit_leave_them": "Leave them running",
+    "update.running_busy": "{count} SolidCraft programs at work",
+    "update.running_busy_one": "1 SolidCraft program at work",
+    "update.running_quick_look": "{count} Quick Look extensions",
+    "update.running_quick_look_one": "1 Quick Look extension"
+  },
+  "ar": {
+    "update.others_at_work": "تُنهى البرامج قيد العمل أيضًا، فيتوقف ما تقوم به.",
+    "update.quit_at_work": "لا يزال قيد العمل من هذا التثبيت: {what}. هناك تحديث لـ SolidCraft بانتظار التثبيت، ولا يمكنه استبدال SolidCraft أثناء تشغيلها. إنهاؤها يوقف ما تقوم به؛ وتشغّل تطبيقات الذكاء الاصطناعي خوادم MCP الخاصة بها مجددًا عندما تحتاج إليها.",
+    "update.quit_at_work_title": "لا تزال برامج SolidCraft قيد العمل",
+    "update.quit_end_them": "أنهِها واخرج",
+    "update.quit_leave_them": "اتركها قيد التشغيل",
+    "update.running_busy": "برامج SolidCraft قيد العمل: {count}",
+    "update.running_busy_one": "برنامج SolidCraft واحد قيد العمل",
+    "update.running_quick_look": "امتدادات النظرة السريعة: {count}",
+    "update.running_quick_look_one": "امتداد نظرة سريعة واحد"
+  },
+  "de": {
+    "update.others_at_work": "Programme, die gerade arbeiten, werden ebenfalls beendet; was sie tun, wird abgebrochen.",
+    "update.quit_at_work": "Aus dieser Installation arbeitet noch: {what}. Ein SolidCraft-Update wartet und kann SolidCraft nicht ersetzen, solange sie laufen. Beenden bricht ab, was sie gerade tun; KI-Apps starten ihre MCP-Server wieder, wenn sie sie das nächste Mal brauchen.",
+    "update.quit_at_work_title": "SolidCraft-Programme arbeiten noch",
+    "update.quit_end_them": "Beenden und schließen",
+    "update.quit_leave_them": "Weiterlaufen lassen",
+    "update.running_busy": "{count} SolidCraft-Programme bei der Arbeit",
+    "update.running_busy_one": "1 SolidCraft-Programm bei der Arbeit",
+    "update.running_quick_look": "{count} Quick-Look-Erweiterungen",
+    "update.running_quick_look_one": "1 Quick-Look-Erweiterung"
+  },
+  "he": {
+    "update.others_at_work": "גם תוכניות שבעבודה נסגרות, ומה שהן עושות נעצר.",
+    "update.quit_at_work": "עדיין בעבודה מהתקנה זו: {what}. עדכון ל-SolidCraft ממתין, והוא לא יכול להחליף את SolidCraft בזמן שהן פועלות. סגירתן עוצרת את מה שהן עושות; אפליקציות בינה מלאכותית מפעילות מחדש את שרתי ה-MCP שלהן כשהן צריכות אותם שוב.",
+    "update.quit_at_work_title": "תוכניות SolidCraft עדיין בעבודה",
+    "update.quit_end_them": "סגור אותן וצא",
+    "update.quit_leave_them": "השאר אותן פועלות",
+    "update.running_busy": "תוכניות SolidCraft בעבודה: {count}",
+    "update.running_busy_one": "תוכנית SolidCraft אחת בעבודה",
+    "update.running_quick_look": "הרחבות תצוגה מהירה: {count}",
+    "update.running_quick_look_one": "הרחבת תצוגה מהירה אחת"
+  },
+  "ja": {
+    "update.others_at_work": "作業中のプログラムも終了するため、その作業は中断されます。",
+    "update.quit_at_work": "このインストールからまだ作業中: {what}。SolidCraft のアップデートが待機中ですが、これらが動作している間は SolidCraft を置き換えられません。終了すると作業は中断されます。AI アプリは次に必要になったときに MCP サーバーを再び起動します。",
+    "update.quit_at_work_title": "SolidCraft のプログラムがまだ作業中です",
+    "update.quit_end_them": "終了して閉じる",
+    "update.quit_leave_them": "実行したままにする",
+    "update.running_busy": "作業中の SolidCraft プログラム {count} 個",
+    "update.running_busy_one": "作業中の SolidCraft プログラム 1 個",
+    "update.running_quick_look": "クイックルック拡張機能 {count} 個",
+    "update.running_quick_look_one": "クイックルック拡張機能 1 個"
+  },
+  "ko": {
+    "update.others_at_work": "작업 중인 프로그램도 종료되며, 하던 작업은 중단됩니다.",
+    "update.quit_at_work": "이 설치에서 아직 작업 중: {what}. SolidCraft 업데이트가 대기 중이며, 이 프로그램들이 실행되는 동안에는 SolidCraft를 교체할 수 없습니다. 종료하면 하던 작업이 중단됩니다. AI 앱은 다음에 필요할 때 MCP 서버를 다시 시작합니다.",
+    "update.quit_at_work_title": "SolidCraft 프로그램이 아직 작업 중입니다",
+    "update.quit_end_them": "종료하고 끝내기",
+    "update.quit_leave_them": "계속 실행하기",
+    "update.running_busy": "작업 중인 SolidCraft 프로그램 {count}개",
+    "update.running_busy_one": "작업 중인 SolidCraft 프로그램 1개",
+    "update.running_quick_look": "훑어보기 확장 프로그램 {count}개",
+    "update.running_quick_look_one": "훑어보기 확장 프로그램 1개"
+  },
+  "vi": {
+    "update.others_at_work": "Các chương trình đang làm việc cũng bị kết thúc, việc chúng đang làm sẽ dừng lại.",
+    "update.quit_at_work": "Vẫn đang làm việc từ bản cài đặt này: {what}. Một bản cập nhật SolidCraft đang chờ và không thể thay thế SolidCraft khi chúng còn chạy. Kết thúc chúng sẽ dừng việc chúng đang làm; các ứng dụng AI sẽ khởi động lại máy chủ MCP của chúng khi cần đến lần sau.",
+    "update.quit_at_work_title": "Các chương trình SolidCraft vẫn đang làm việc",
+    "update.quit_end_them": "Kết thúc và thoát",
+    "update.quit_leave_them": "Để chúng tiếp tục chạy",
+    "update.running_busy": "{count} chương trình SolidCraft đang làm việc",
+    "update.running_busy_one": "1 chương trình SolidCraft đang làm việc",
+    "update.running_quick_look": "{count} tiện ích mở rộng Xem nhanh",
+    "update.running_quick_look_one": "1 tiện ích mở rộng Xem nhanh"
+  },
+  "zh": {
+    "update.others_at_work": "正在工作的程序也会被结束，它们正在做的事情会中止。",
+    "update.quit_at_work": "此安装中仍在工作：{what}。SolidCraft 更新正在等待，在它们运行期间无法替换 SolidCraft。结束它们会中止正在进行的工作；AI 应用会在下次需要时重新启动其 MCP 服务器。",
+    "update.quit_at_work_title": "SolidCraft 程序仍在工作",
+    "update.quit_end_them": "结束它们并退出",
+    "update.quit_leave_them": "让它们继续运行",
+    "update.running_busy": "{count} 个正在工作的 SolidCraft 程序",
+    "update.running_busy_one": "1 个正在工作的 SolidCraft 程序",
+    "update.running_quick_look": "{count} 个快速查看扩展",
+    "update.running_quick_look_one": "1 个快速查看扩展"
+  }
+}

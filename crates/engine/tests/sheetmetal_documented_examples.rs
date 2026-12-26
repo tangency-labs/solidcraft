@@ -24,7 +24,7 @@ fn base(s: &mut Session) {
 
 #[test]
 fn the_documented_two_stretch_example_builds_to_its_volume() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     base(&mut s);
     run(
         &mut s,
@@ -42,7 +42,7 @@ fn the_documented_two_stretch_example_builds_to_its_volume() {
 
 #[test]
 fn the_documented_three_stretch_example_builds_to_its_volume() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     base(&mut s);
     run(
         &mut s,

@@ -1,0 +1,266 @@
+[
+  {
+    "call": {
+      "command": "sketch.constraint.parallel",
+      "params": {
+        "a": {
+          "edge": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "b": "l1"
+      }
+    },
+    "field": ".a<ParallelOperand>.edge",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 3.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.constraint.parallel): invalid parameters for `sketch.constraint.parallel`: cannot project {\"edge\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "1 in"
+            ],
+            [
+              "2 in",
+              "2 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.constraint.parallel",
+      "params": {
+        "a": {
+          "face": [
+            "$V",
+            "$V",
+            0
+          ]
+        },
+        "b": "l1"
+      }
+    },
+    "field": ".a<ParallelOperand>.face",
+    "note": "a face operand is for 3D sketches (face with a drawn 3D line); the 2D call refuses it; not tried in a 3D sketch",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.constraint.parallel): invalid parameters for `sketch.constraint.parallel`: `a` must be a curve id, or x / y for a sketch axis"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "1 in"
+            ],
+            [
+              "2 in",
+              "2 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.constraint.parallel",
+      "params": {
+        "a": {
+          "vertex": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "b": "l1"
+      }
+    },
+    "field": ".a<ParallelOperand>.vertex",
+    "note": "the projected vertex is a point (p1), and this constraint wants a curve (or a curve end); a vertex operand cannot be exercised in a valid call",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.constraint.parallel): invalid parameters for `sketch.constraint.parallel`: cannot project {\"vertex\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "1 in"
+            ],
+            [
+              "2 in",
+              "2 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

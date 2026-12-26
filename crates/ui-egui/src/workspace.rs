@@ -5,6 +5,10 @@ use solidcraft_engine::CommandSpec;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_theme::{AccentRamp, TabAccent, TabStyle, TabTable, Tokens};
 
+#[cfg(test)]
+#[path = "workspace_active_body_tests.rs"]
+mod active_body_tests;
+
 pub const RENDER_TABS: &[&str] = &["RENDER"];
 
 pub fn render_tab(tab: &str) -> bool {
@@ -30,7 +34,11 @@ pub fn tab_name(tab: &str) -> String {
     solidcraft_ui_text::tr_label(&cased).to_string()
 }
 
-pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "MANAGE", "VIEW"];
+pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANAGE", "VIEW"];
+
+/// The contextual tab Assemble mode opens while it runs, as a sketch opens SKETCH
+/// ([`crate::environment::Assemble`]).
+pub const ASSEMBLE_MODE_TAB: &str = solidcraft_engine::ribbon::ASSEMBLE_MODE_TAB;
 
 pub const DRAWING_TABS: &[&str] = &["DRAWING LAYOUT", "DRAWING ANNOTATE", "DRAWING PARTS", "DRAWING REVIEW"];
 
@@ -55,7 +63,7 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
         return crate::plugin_workspaces::enter(app, workspace);
     }
     if !matches!(workspace, "design" | "render" | "drawing") {
-        return Err(app.tr("ui.plugin_workspace.unknown").to_owned());
+        return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
     }
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
     // the user away from the built-in workspaces.
@@ -66,6 +74,40 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
         return focus_workspace(app, workspace);
     }
     enter_legacy(app, workspace)
+}
+
+/// The workspace shown, as [`enter`] takes it: `design`, `drawing`, `render`, or a plugin
+/// workspace's namespaced id.
+pub fn current_workspace(app: &crate::SolveApp) -> &str {
+    if let Some(id) = crate::plugin_workspaces::active_id(app) {
+        id
+    } else if crate::drawing_workspace::active(app) {
+        "drawing"
+    } else if crate::render_workspace::active(app) {
+        "render"
+    } else {
+        "design"
+    }
+}
+
+/// Where the user is now, most specific first, for a device that shows a screen for each place
+/// (a device app on the navigation bridge): `SKETCH` while a sketch is being edited, then the
+/// ribbon tab shown (in a plugin workspace, the tab of its own ribbon), then the tab a contextual
+/// tab such as SKETCH goes back to, then the workspace ([`current_workspace`]). Each name once,
+/// as the app keeps it: ribbon tabs by their registry names ("SHEET METAL"). A sketch suspended
+/// because another view has the focus (the workspace follows the view) is not where the user is:
+/// [`focused_sketch`] decides, as it does for the ribbon.
+pub fn where_now(app: &crate::SolveApp) -> Vec<&str> {
+    let sketching = (app.session.active_sketch.is_some() || app.session.sheet_sketching()) && focused_sketch(app).is_some();
+    let tab = crate::plugin_workspaces::ribbon_tab(app).unwrap_or(&app.ui.tab);
+    let places = [sketching.then_some("SKETCH"), Some(tab), app.ui.mode_return_tab.as_deref(), Some(current_workspace(app))];
+    let mut names: Vec<&str> = Vec::new();
+    for name in places.into_iter().flatten() {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn enter_legacy(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
@@ -116,7 +158,7 @@ pub(crate) fn tool_receives_input(app: &crate::SolveApp) -> bool {
 
 pub(crate) fn remember_view(app: &mut crate::SolveApp, view: u64) {
     if app.preferences.workspace_follows_view {
-        app.view_ribbons.insert((app.session.uid, view), (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
+        app.view_ribbons.insert((app.session.uid, view), (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone()));
     }
 }
 
@@ -148,11 +190,11 @@ pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_vi
     }) {
         app.ui.tab = tab;
         app.ui.ribbon_context = context;
-        app.ui.sketch_return_tab = back;
+        app.ui.mode_return_tab = back;
     } else if current_workspace != home {
         app.ui.tab = home.into();
         app.ui.ribbon_context = None;
-        app.ui.sketch_return_tab = None;
+        app.ui.mode_return_tab = None;
     }
     crate::drawing_workspace::swap_selection(app);
     sync_history(app);
@@ -216,10 +258,83 @@ pub(crate) fn switcher_available(app: &crate::SolveApp) -> bool {
         && !app.file_load_holds()
 }
 
+/// The workspace switcher's right-click menu: the panel layouts of the workspace shown, then the
+/// ribbon's own options, then Preferences › Layout. Every row is a command or opens a page.
+pub(crate) fn options_items(app: &crate::SolveApp) -> Vec<crate::ui_kit::Item> {
+    use crate::context_menu::{act, cmd};
+    use crate::ui_kit::Item;
+    use serde_json::json;
+    let mut items = Vec::new();
+    if let Ok(view) = crate::panel_runtime::layout_preferences_view(app) {
+        let current = json!(view.entries.iter().find(|entry| entry.selected).map(|entry| &entry.name));
+        let layouts: Vec<Item> = view
+            .entries
+            .iter()
+            .map(|entry| {
+                // A built-in layout reads as its workspace; one the user saved, as its name.
+                let label = (!entry.user)
+                    .then(|| view.workspaces.iter().find(|workspace| workspace.id == entry.layout.workspace))
+                    .flatten()
+                    .map_or(entry.name.as_str(), |workspace| app.tr_by_id(&workspace.title_key));
+                let item = cmd(app, "layout.apply", label).with(json!({ "name": entry.name })).key("");
+                crate::context_menu::checked_choice(app, item, &current)
+            })
+            .collect();
+        let mut group =
+            act("ui.group.workspace_layouts", tr!(app, "ui.workspace_options.panel_layout"), "display").on(layouts.iter().any(|item| item.enabled));
+        group.children = layouts;
+        items.push(group);
+        items.push(act("ui.workspaceSaveLayout", tr!(app, "ui.workspace_options.save_layout"), "save"));
+        // Off while the panels already sit as the workspace's default has them, unless that is
+        // the fallback shown for a saved layout that could not be restored (#32618).
+        items.push(cmd(app, "layout.reset", tr!(app, "cmd.layout.reset")).with(json!({})).on(!view.default_matches || view.restore_pending));
+        items.push(Item::sep());
+    }
+    // The ribbon's own options, as its right-click offers them.
+    items.extend(
+        crate::toolbar_custom::toolbar_items(app)
+            .into_iter()
+            .filter(|item| matches!(item.id.as_str(), "view.ribbon_tabs_only" | "ui.toolbarCustomize")),
+    );
+    if !items.last().is_some_and(Item::is_sep) {
+        items.push(Item::sep());
+    }
+    items.push(act("ui.workspaceLayoutPreferences", tr!(app, "ui.workspace_options.preferences"), "settings"));
+    items
+}
+
+/// Run a row of [`options_items`]: a layout is applied or reset with its outcome on the status
+/// bar, as Preferences › Layout reports it.
+pub(crate) fn run_option(app: &mut crate::SolveApp, id: &str, params: serde_json::Value) {
+    match id {
+        "ui.workspaceSaveLayout" => crate::prefs::open_save_layout(app),
+        "ui.workspaceLayoutPreferences" => crate::prefs::open_at(app, crate::prefs::PAGE_LAYOUT),
+        "layout.apply" | "layout.reset" => {
+            let workspace = crate::panel_runtime::layout_preferences_view(app)
+                .ok()
+                .and_then(|view| view.workspaces.into_iter().find(|workspace| workspace.id == view.selected_workspace))
+                .map(|workspace| app.tr_by_id(&workspace.title_key).to_owned())
+                .unwrap_or_default();
+            let name = params.get("name").and_then(serde_json::Value::as_str).map(str::to_owned);
+            match app.run(id, params) {
+                Ok(_) => {
+                    let message = match name {
+                        Some(name) => tr!("ui.panel_layout.applied", name = &name, workspace = &workspace),
+                        None => tr!("ui.workspace_options.reset_done", workspace = &workspace),
+                    };
+                    app.set_status(message, false);
+                }
+                Err(reason) => app.report_layout_error(id, &reason),
+            }
+        }
+        _ => {}
+    }
+}
+
 fn focus_workspace(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     use solidcraft_views::ViewKind;
     if !switcher_available(app) {
-        return Err(solidcraft_ui_text::tr("workspace_focus.finish_operation").into());
+        return Err(tr!("workspace_focus.finish_operation").into());
     }
     let kind = match workspace {
         "design" => ViewKind::Model,
@@ -276,7 +391,7 @@ fn focus_workspace(app: &mut crate::SolveApp, workspace: &str) -> Result<(), Str
     let reply = app.run("tab.view.open", serde_json::json!({"kind":kind.key(), "subject":subject, "reuse":false, "window":origin}))?;
     let id = reply.get("id").and_then(serde_json::Value::as_u64).unwrap_or_else(|| app.docs.views.active().id);
     if !app.docs.views.get(id).is_some_and(|view| view.kind == kind) {
-        return Err(solidcraft_ui_text::tr("workspace_focus.view_unavailable").into());
+        return Err(tr!("workspace_focus.view_unavailable").into());
     }
     if was_tiled && !app.docs.views.tiles().is_some_and(|tiles| tiles.contains(id)) {
         crate::documents::change_views(app, |views| {
@@ -303,8 +418,10 @@ pub const TAB_ACCENTS: TabTable = TabTable::new(&[
     tab_style("SHEET METAL", AccentRamp::Sheet, None),
     tab_style("WELDMENTS", AccentRamp::Main, None),
     tab_style("ASSEMBLE", AccentRamp::Main, None),
+    tab_style(ASSEMBLE_MODE_TAB, AccentRamp::Main, None),
     tab_style("INSERT", AccentRamp::Main, None),
     tab_style("INSPECT", AccentRamp::Main, None),
+    tab_style("ANNOTATE", AccentRamp::Main, None),
     tab_style("MANAGE", AccentRamp::Main, None),
     tab_style("VIEW", AccentRamp::Main, None),
     tab_style("RENDER", AccentRamp::Render, None),
@@ -393,6 +510,104 @@ pub fn constraint_cell(id: &str) -> bool {
         || (id.starts_with("sketch.constraint.") && solidcraft_engine::find_command(id).is_some_and(|c| c.icon.starts_with("c_")))
 }
 
+/// The small-icon ribbon (a Layout preference): panels add these commands as small icon cells
+/// after their large buttons, three rows high and up to [`GRID_COLUMNS`] wide, filled column by
+/// column so every command keeps its place. Icons come from each spec; the full names are in the
+/// tooltips.
+pub struct Grid {
+    pub tab: &'static str,
+    pub panel: &'static str,
+    pub ids: &'static [&'static str],
+}
+
+pub const GRID_COLUMNS: usize = 4;
+
+pub const GRIDS: &[Grid] = &[
+    Grid {
+        tab: "SKETCH",
+        panel: "CREATE",
+        ids: &[
+            "sketch.slot.center_to_center",
+            "sketch.polygon.inscribed",
+            "sketch.spline.fit_point",
+            "sketch.ellipse",
+            "sketch.conic",
+            "sketch.point",
+            "sketch.centerline",
+            "sketch.infinite",
+            "sketch.text",
+            "sketch.rectangle.center",
+            "sketch.circle.three_point",
+            "sketch.arc.tangent",
+        ],
+    },
+    Grid {
+        tab: "SKETCH",
+        panel: "MODIFY",
+        ids: &[
+            "sketch.extend",
+            "sketch.break",
+            "sketch.blend_curve",
+            "sketch.chamfer.equal_distance",
+            "sketch.chamfer.two_distance",
+            "sketch.chamfer.distance_angle",
+            "sketch.move",
+            "sketch.scale",
+            "sketch.copy",
+            "sketch.cut",
+            "sketch.paste",
+        ],
+    },
+    Grid {
+        tab: "SKETCH",
+        panel: "CONSTRAIN",
+        ids: &[
+            "sketch.constraint.horizontal_vertical",
+            "sketch.constraint.coincident",
+            "sketch.constraint.tangent",
+            "sketch.constraint.equal",
+            "sketch.constraint.parallel",
+            "sketch.constraint.perpendicular",
+            "sketch.constraint.concentric",
+            "sketch.constraint.collinear",
+            "sketch.constraint.midpoint",
+            "sketch.constraint.symmetry",
+            "sketch.constraint.fix",
+            "sketch.constraint.curvature",
+        ],
+    },
+    Grid {
+        tab: "SKETCH",
+        panel: "REFERENCE",
+        ids: &[
+            "sketch.intersect",
+            "sketch.include_3d",
+            "sketch.project_to_surface",
+            "sketch.intersection_curve",
+            "sketch.spun_profile",
+            "sketch.isoparametric_curve",
+            "sketch.fit_curves_to_section",
+            "sketch.insert_dxf",
+            "sketch.insert_svg",
+            "canvas.insert",
+        ],
+    },
+];
+
+/// A panel's small icon cells by default, in their fixed order (empty for panels without a
+/// grid): the small-icon ribbon's, or the constraint gallery.
+pub fn grid(tab: &str, panel: &str, small_icons: bool) -> &'static [&'static str] {
+    if small_icons {
+        return GRIDS.iter().find(|g| g.tab == tab && g.panel == panel).map_or(&[], |g| g.ids);
+    }
+    if (tab, panel) == ("SKETCH", "CONSTRAIN") { CONSTRAINT_GALLERY } else { &[] }
+}
+
+/// Where a command sits in its panel's default grid.
+pub fn grid_index(tab: &str, panel: &str, id: &str, small_icons: bool) -> Option<usize> {
+    grid(tab, panel, small_icons).iter().position(|g| *g == id)
+}
+
 pub struct CommandGroup {
     pub label: &'static str,
     pub ids: &'static [&'static str],
@@ -445,16 +660,32 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
             },
         ],
         ("MODEL", "MODIFY") => &[
-            CommandGroup { label: "Edges", ids: &["solid.fillet", "solid.chamfer"] },
+            CommandGroup { label: "Edges", ids: &["solid.fillet", "solid.chamfer", "solid.vertex_chamfer"] },
             CommandGroup {
                 label: "Faces",
-                ids: &["solid.press_pull", "solid.draft", "solid.offset_face", "solid.replace_face", "solid.split_face", "face.delete"],
+                ids: &[
+                    "solid.press_pull",
+                    "solid.draft",
+                    "solid.offset_face",
+                    "solid.transform_face",
+                    "solid.replace_face",
+                    "solid.split_face",
+                    "face.delete",
+                ],
             },
             CommandGroup {
                 label: "Bodies",
-                ids: &["solid.shell", "solid.combine", "solid.finger_joint", "solid.split_body", "solid.scale", "solid.remove"],
+                ids: &[
+                    "solid.shell",
+                    "solid.combine",
+                    "solid.finger_joint",
+                    "solid.split_body",
+                    "solid.parting_draft",
+                    "solid.scale",
+                    "solid.remove",
+                ],
             },
-            CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone"] },
+            CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone", "solid.tab_slot"] },
         ],
         _ => &[],
     }
@@ -483,651 +714,14 @@ pub fn ungrouped(tab: &str, panel: &str, commands: &[&CommandSpec]) -> Vec<&'sta
     commands.iter().map(|c| c.id).filter(|id| !groups.iter().any(|g| g.ids.contains(id))).collect()
 }
 
-pub struct Section {
-    pub tab: &'static str,
-    pub panel: &'static str,
-    pub promoted: usize,
-    pub ids: &'static [&'static str],
-}
-
-/// Parameters and Configurations stay on every design tab they were on before the ribbon
-/// redesign (MODEL and SHEET METAL), on SKETCH while editing a sketch, on WELDMENTS, and in
-/// MANAGE, their canonical home.
-const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.configure"];
-
-/// Commands that stay for agents, MCP and scripts but are not offered to people: the sketch solves
-/// itself after every edit, so a Solve button (and the search hit for it) only confuses; drawn 3D
-/// points are moved with the triad that appears when one is clicked, not a Move button. People
-/// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
-pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "view.toolbar_reset_all"];
-
-pub const SECTIONS: &[Section] = &[
-    Section {
-        tab: "DRAWING LAYOUT",
-        panel: "VIEWS",
-        promoted: 4,
-        ids: &[
-            "drawing.view.base.planned",
-            "drawing.view.section.planned",
-            "drawing.view.detail.planned",
-            "drawing.view.break",
-            "drawing.view.auxiliary.planned",
-            "drawing.view.pictorial",
-            "drawing.view.draft",
-            "drawing.view.flat_pattern",
-        ],
-    },
-    Section {
-        tab: "DRAWING LAYOUT",
-        panel: "ARRANGE",
-        promoted: 1,
-        ids: &["drawing.views.align", "drawing.view.move_to_sheet.planned", "drawing.view.copy_to_sheet.planned"],
-    },
-    Section { tab: "DRAWING LAYOUT", panel: "INSERT", promoted: 3, ids: &["drawing.image", "drawing.sheet_sketch", "drawing.hatch"] },
-    Section {
-        tab: "DRAWING ANNOTATE",
-        panel: "MEASURE",
-        promoted: 3,
-        ids: &[
-            "drawing.dimension",
-            "drawing.dimension.from_model.planned",
-            "drawing.hole_callout",
-            "drawing.dimension.chain",
-            "drawing.dimension.suggest",
-        ],
-    },
-    Section { tab: "DRAWING ANNOTATE", panel: "NOTES", promoted: 2, ids: &["drawing.note", "drawing.leader", "drawing.note.chamfer"] },
-    Section {
-        tab: "DRAWING ANNOTATE",
-        panel: "SYMBOLS",
-        promoted: 4,
-        ids: &["drawing.centre_mark", "drawing.gdt", "drawing.surface_texture", "drawing.weld"],
-    },
-    Section {
-        tab: "DRAWING ANNOTATE",
-        panel: "ARRANGE",
-        promoted: 3,
-        ids: &["drawing.dimension.tidy", "drawing.annotations.align", "drawing.annotations.space"],
-    },
-    Section {
-        tab: "DRAWING PARTS",
-        panel: "ASSEMBLY",
-        promoted: 3,
-        ids: &["drawing.parts_list", "drawing.balloon", "drawing.balloon.auto", "assembly.bom", "drawing.parts_list.renumber"],
-    },
-    Section { tab: "DRAWING PARTS", panel: "TABLES", promoted: 2, ids: &["drawing.revision_table", "drawing.table.edit.planned"] },
-    Section {
-        tab: "DRAWING REVIEW",
-        panel: "CHANGES",
-        promoted: 3,
-        ids: &["drawing.update.planned", "drawing.check.planned", "drawing.replace_model"],
-    },
-    Section {
-        tab: "DRAWING REVIEW",
-        panel: "REVISION",
-        promoted: 3,
-        ids: &["drawing.revision", "drawing.revise.planned", "drawing.revision.tag.add.planned"],
-    },
-    Section { tab: "DRAWING REVIEW", panel: "OUTPUT", promoted: 2, ids: &["drawing.export", "drawing.print"] },
-    Section {
-        tab: "MODEL",
-        panel: "SKETCH",
-        promoted: 1,
-        ids: &[
-            "sketch.create",
-            "sketch.create3d",
-            "sketch.edit",
-            "sketch.line3d",
-            "sketch.arc3d",
-            "sketch.spline3d",
-            "sketch.spline3d.control_point",
-            "sketch.point3d",
-        ],
-    },
-    // Cell Grid cuts a sketch's area into a part, as Hole and Emboss do: it follows Hole in the menu.
-    Section { tab: "MODEL", panel: "CREATE", promoted: 3, ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid"] },
-    Section {
-        tab: "MODEL",
-        panel: "MODIFY",
-        promoted: 4,
-        ids: &["solid.fillet", "solid.chamfer", "solid.shell", "solid.press_pull", "sheet.convert"],
-    },
-    Section {
-        tab: "MODEL",
-        panel: "ARRANGE",
-        promoted: 3,
-        ids: &["solid.move", "solid.mirror", "solid.pattern.rectangular", "solid.align", "solid.pattern.circular", "solid.pattern.path"],
-    },
-    Section { tab: "MODEL", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
-    // Plane, Axis and Point work out the method from the picks; the methods follow in the menu.
-    Section {
-        tab: "MODEL",
-        panel: "CONSTRUCT",
-        promoted: 3,
-        ids: &["construct.plane", "construct.axis", "construct.point", "construct.plane.offset"],
-    },
-    // Only while a component other than the design is active (`toolbar::panel_shown`), pinned at
-    // the right as FINISH SKETCH is. The next group comes after it when both show.
-    Section { tab: "MODEL", panel: "ACTIVE COMPONENT", promoted: 1, ids: &["component.activate.parent"] },
-    // Only while a linked design is edited in place, pinned at the right as FINISH SKETCH is.
-    Section { tab: "MODEL", panel: "FINISH EDITING", promoted: 1, ids: &["component.finish_edit"] },
-    // Sketches drive surfaces too: New Sketch leads the tab, as on MODEL and SHEET METAL.
-    Section { tab: "SURFACE", panel: "SKETCH", promoted: 1, ids: &["sketch.create"] },
-    Section {
-        tab: "SURFACE",
-        panel: "CREATE",
-        promoted: 4,
-        ids: &["surface.extrude", "surface.revolve", "surface.sweep", "surface.loft", "surface.thicken"],
-    },
-    Section {
-        tab: "SURFACE",
-        panel: "EDIT",
-        promoted: 4,
-        ids: &["surface.trim", "surface.untrim", "surface.extend", "surface.stitch", "solid.split_body"],
-    },
-    Section { tab: "SURFACE", panel: "MESH", promoted: 2, ids: &["mesh.reduce", "mesh.convert", "file.insert_mesh", "file.save_mesh"] },
-    Section {
-        tab: "ASSEMBLE",
-        panel: "COMPONENTS",
-        promoted: 4,
-        ids: &["component.create", "component.from_bodies", "component.insert_design", "parts.library"],
-    },
-    Section {
-        tab: "ASSEMBLE",
-        panel: "JOINTS",
-        promoted: 4,
-        ids: &[
-            "joint.create",
-            "joint.as_built",
-            "joint.origin",
-            "joint.rigid_group",
-            "assembly.constraint.create",
-            "joint.limits",
-            "joint.gear",
-            "joint.rack_pinion",
-            "joint.screw",
-            "joint.cam",
-            "joint.reach",
-        ],
-    },
-    Section {
-        tab: "ASSEMBLE",
-        panel: "POSITION",
-        promoted: 4,
-        ids: &["occurrence.move", "occurrence.ground", "component.capture_position", "component.revert_position"],
-    },
-    Section {
-        tab: "ASSEMBLE",
-        panel: "MOTION",
-        promoted: 4,
-        ids: &["joint.drive", "joint.motion_link", "motion.study", "motion.trace", "explode.create"],
-    },
-    Section {
-        tab: "ASSEMBLE",
-        panel: "CONTACT",
-        promoted: 2,
-        ids: &["contact.enable_sets", "contact.check", "contact.enable_all", "contact.disable_all", "contact.create", "contact.edit", "contact.list"],
-    },
-    Section {
-        tab: "INSERT",
-        panel: "FILES",
-        promoted: 3,
-        ids: &["file.insert_step", "file.insert_mesh", "pointcloud.insert", "component.insert_design", "file.save_mesh", "file.send_to_slicer"],
-    },
-    Section { tab: "INSERT", panel: "IMAGES", promoted: 3, ids: &["canvas.insert", "canvas.decal", "canvas.edit"] },
-    Section { tab: "INSERT", panel: "2D", promoted: 2, ids: &["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"] },
-    Section {
-        tab: "INSERT",
-        panel: "LIBRARY",
-        promoted: 3,
-        ids: &["parts.fastener", "parts.library", "parts.resize", "parts.insert", "pulley.insert"],
-    },
-    Section { tab: "INSERT", panel: "LINKS", promoted: 2, ids: &["component.update_links", "component.break_link"] },
-    Section { tab: "INSPECT", panel: "MEASURE", promoted: 3, ids: &["inspect.measure", "inspect.center_of_mass", "component.properties"] },
-    Section { tab: "INSPECT", panel: "SECTION", promoted: 1, ids: &["inspect.section"] },
-    Section {
-        tab: "INSPECT",
-        panel: "CHECK",
-        promoted: 4,
-        ids: &["inspect.interference", "inspect.draft", "inspect.accessibility", "contact.check", "inspect.compare"],
-    },
-    Section {
-        tab: "INSPECT",
-        panel: "SURFACE QUALITY",
-        promoted: 4,
-        ids: &[
-            "inspect.zebra",
-            "inspect.curvature_map",
-            "inspect.curvature_comb",
-            "inspect.isocurve",
-            "inspect.minimum_radius",
-            "inspect.environment_map",
-            "inspect.continuity",
-        ],
-    },
-    Section { tab: "INSPECT", panel: "HISTORY", promoted: 3, ids: &["timeline.play", "timeline.dependents", "document.inspect"] },
-    Section {
-        tab: "MANAGE",
-        panel: "PARAMETERS",
-        promoted: 2,
-        ids: &["parameters.change", "parameters.graph", "parameters.move", "parameters.import", "parameters.export"],
-    },
-    Section { tab: "MANAGE", panel: "CONFIGURATIONS", promoted: 2, ids: &["config.table", "config.configure", "config.rules", "config.preview"] },
-    Section {
-        tab: "MANAGE",
-        panel: "MATERIALS",
-        promoted: 2,
-        ids: &["material.assign", "appearance.assign", "material.properties.validate", "library.inspect", "library.export", "library.apply"],
-    },
-    Section { tab: "MANAGE", panel: "RULES", promoted: 3, ids: &["sheet.manage_rules", "plastic.manage_rules", "plastic.assign_rule"] },
-    Section {
-        tab: "MANAGE",
-        panel: "DESIGN",
-        promoted: 2,
-        ids: &["document.units", "timeline.compute_all", "edit.checkpoint", "edit.restore_checkpoint"],
-    },
-    Section {
-        tab: "VIEW",
-        panel: "VIEWS",
-        promoted: 2,
-        ids: &[
-            "view.apply",
-            "view.save",
-            "view.rename",
-            "view.delete",
-            "view.list",
-            "view.navigate",
-            "view.fit",
-            "view.home",
-            "view.tool",
-            "view.spin",
-            "view.visual_style",
-            "view.grid",
-            "view.ground_shadow",
-            "view.navigation_bar",
-            "view.browser",
-            "view.ribbon_tabs_only",
-        ],
-    },
-    Section { tab: "VIEW", panel: "SELECT", promoted: 0, ids: &[] },
-    Section {
-        tab: "SKETCH",
-        panel: "CREATE",
-        promoted: 5,
-        ids: &[
-            "sketch.line",
-            "sketch.rectangle.two_point",
-            "sketch.circle.center",
-            "sketch.arc.three_point",
-            "sketch.construction_line",
-            "sketch.infinite",
-        ],
-    },
-    Section {
-        tab: "SKETCH",
-        panel: "MODIFY",
-        promoted: 3,
-        ids: &["sketch.trim", "sketch.offset", "sketch.fillet", "sketch.transform", "sketch.copy", "sketch.cut", "sketch.paste"],
-    },
-    Section { tab: "SKETCH", panel: "PATTERN", promoted: 3, ids: &["sketch.mirror", "sketch.pattern.circular", "sketch.pattern.rectangular"] },
-    Section {
-        tab: "SKETCH",
-        panel: "CONSTRAIN",
-        promoted: 7,
-        ids: &[
-            "sketch.dimension",
-            "sketch.constraint.horizontal_vertical",
-            "sketch.constraint.coincident",
-            "sketch.constraint.tangent",
-            "sketch.constraint.equal",
-            "sketch.constraint.parallel",
-            "sketch.constraint.perpendicular",
-            // Horizontal or Vertical alone, whichever way the line runs now: in the drop-down.
-            "sketch.constraint.horizontal",
-            "sketch.constraint.vertical",
-            "sketch.construction",
-            "sketch.constrainer",
-        ],
-    },
-    Section {
-        tab: "SKETCH",
-        panel: "REFERENCE",
-        promoted: 1,
-        ids: &[
-            "sketch.project",
-            "sketch.intersect",
-            "sketch.include_3d",
-            "sketch.project_to_surface",
-            "sketch.intersection_curve",
-            "sketch.spun_profile",
-            "sketch.isoparametric_curve",
-            "sketch.fit_curves_to_section",
-            "sketch.insert_dxf",
-            "sketch.insert_svg",
-            "sketch.insert_airfoil",
-            "canvas.insert",
-        ],
-    },
-    // Sketch dimensions are driven by parameters, so they are one click away while sketching.
-    Section { tab: "SKETCH", panel: "INSPECT", promoted: 1, ids: &["sketch.inspect"] },
-    Section { tab: "SKETCH", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
-    Section { tab: "SKETCH", panel: "FINISH SKETCH", promoted: 2, ids: &["sketch.finish", "sketch.cancel"] },
-    // New Sketch leads the tab, as on MODEL: a sheet part starts from a sketch (#3250).
-    Section { tab: "SHEET METAL", panel: "SKETCH", promoted: 1, ids: &["sketch.create"] },
-    Section {
-        tab: "SHEET METAL",
-        panel: "CREATE",
-        promoted: 4,
-        ids: &[
-            "sheet.flange",
-            "sheet.path_flange",
-            "sheet.hem",
-            "sheet.fold",
-            "sheet.tab",
-            "sheet.perforate",
-            "sheet.hardware",
-            "sheet.convert",
-            "sheet.recognize",
-        ],
-    },
-    Section { tab: "SHEET METAL", panel: "FLAT", promoted: 3, ids: &["sheet.unfold", "sheet.refold", "sheet.flat_pattern"] },
-    Section { tab: "SHEET METAL", panel: "OUTPUT", promoted: 2, ids: &["sheet.export_dxf", "sheet.export_bend_table"] },
-    Section { tab: "SHEET METAL", panel: "RULES", promoted: 1, ids: &["sheet.manage_rules"] },
-    Section { tab: "SHEET METAL", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
-    // A frame starts from a sketch of its lines; its profile sizes are often parameters.
-    Section { tab: "WELDMENTS", panel: "SKETCH", promoted: 1, ids: &["sketch.create"] },
-    Section { tab: "WELDMENTS", panel: "CREATE", promoted: 4, ids: &["frame.member", "weld.create", "frame.end_cap", "frame.plate", "frame.gusset"] },
-    Section { tab: "WELDMENTS", panel: "MODIFY", promoted: 1, ids: &["frame.rotate_member", "frame.trim"] },
-    Section { tab: "WELDMENTS", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
-];
-
-const LEGACY_SURFACE_CREATE: Section =
-    Section { tab: "SURFACE", panel: "CREATE", promoted: 4, ids: &["surface.extrude", "surface.revolve", "surface.sweep", "surface.loft"] };
-const LEGACY_SURFACE_CONVERT: Section =
-    Section { tab: "SURFACE", panel: "CONVERT", promoted: 2, ids: &["surface.thicken", "mesh.convert", "mesh.reduce"] };
-
-// Migration data only: Render commands remain registered, but have no live ribbon sections.
-const LEGACY_RENDER_SECTIONS: &[Section] = &[
-    Section {
-        tab: "RENDER APPEARANCE",
-        panel: "APPEARANCE",
-        promoted: 3,
-        ids: &[
-            "render.library.appearance.apply",
-            "render.library.surface.bind",
-            "render.aging.describe",
-            "render.library.surface.prepare",
-            "render.library.surface.unbind",
-            "render.library.physical.prepare",
-        ],
-    },
-    Section {
-        tab: "RENDER SCENE",
-        panel: "STUDIO",
-        promoted: 3,
-        ids: &[
-            "render.preset.resolve",
-            "render.library.studio.prepare",
-            "render.library.studio.apply",
-            "render.preset.apply",
-            "render.library.environment.apply",
-        ],
-    },
-    Section { tab: "RENDER SCENE", panel: "LIGHTS", promoted: 1, ids: &["render.lights.solo"] },
-    Section {
-        tab: "RENDER SCENE",
-        panel: "STAGE",
-        promoted: 2,
-        ids: &["render.stage.ground", "render.stage.backdrop", "render.stage.clear", "render.hdr.inspect", "render.settings.capture_hdr"],
-    },
-    Section {
-        tab: "RENDER CAMERA",
-        panel: "SHOTS",
-        promoted: 3,
-        ids: &["render.settings.get", "render.settings.set", "render.shot.duplicate", "render.shot.rename", "render.shot.remove"],
-    },
-    Section { tab: "RENDER CAMERA", panel: "VIEW", promoted: 2, ids: &["render.settings.apply", "render.scene"] },
-    Section { tab: "RENDER CAMERA", panel: "LENS", promoted: 1, ids: &["render.camera.get", "render.camera.set"] },
-    Section { tab: "RENDER CAMERA", panel: "FRAME", promoted: 1, ids: &["render.camera.fit"] },
-    Section { tab: "RENDER", panel: "IMAGE", promoted: 2, ids: &["render.quality.prepare", "render.effects.describe"] },
-    Section { tab: "RENDER", panel: "RENDER", promoted: 2, ids: &["render.start", "render.preflight", "render.cancel"] },
-    Section {
-        tab: "RENDER",
-        panel: "RESULT",
-        promoted: 2,
-        ids: &["render.export", "render.result.regrade", "render.compare", "render.status", "render.backends"],
-    },
-    Section { tab: "RENDER", panel: "BATCH", promoted: 1, ids: &["render.batch"] },
-];
-
-/// Compact source labels for painted big buttons only. Menus, search and tooltips
-/// retain the engine label. Route these through `tr_label`, like other UI labels.
-pub const RIBBON_LABELS: &[(&str, &str)] = &[
-    ("render.batch", "All Shots"),
-    ("render.cancel", "Cancel"),
-    ("render.export", "Export Image"),
-    ("render.result.regrade", "Regrade"),
-    ("render.quality.prepare", "Quality"),
-    ("render.settings.set", "Save Shot"),
-    ("render.aging.describe", "Aging"),
-    ("render.effects.describe", "Effects"),
-    ("render.camera.fit", "Frame"),
-    ("render.camera.get", "Camera"),
-    ("render.preset.resolve", "Studios"),
-    ("render.settings.get", "Shots"),
-    ("render.library.appearance.apply", "Materials"),
-    ("render.library.surface.bind", "Surface Maps"),
-    ("render.library.studio.prepare", "Light Rigs"),
-    ("render.library.studio.apply", "Edit Lights"),
-    ("render.library.environment.apply", "HDR Library"),
-    ("render.stage.backdrop", "Backgrounds"),
-    ("render.stage.ground", "Ground"),
-    ("render.settings.apply", "Saved Camera"),
-    ("render.preflight", "Check"),
-    ("appearance.assign", "Appearance"),
-    ("component.activate.parent", "Parent"),
-    ("component.capture_position", "Capture Pos."),
-    ("component.create", "New Comp."),
-    ("component.from_bodies", "From Bodies"),
-    ("component.insert_design", "Insert"),
-    ("component.properties", "Properties"),
-    ("component.revert_position", "Revert Pos."),
-    ("config.table", "Config Table"),
-    ("contact.check", "Contact"),
-    ("contact.enable_sets", "Contact Sets"),
-    ("document.inspect", "Inspect"),
-    ("drawing.annotations.align", "Align"),
-    ("drawing.annotations.space", "Space"),
-    ("drawing.check.planned", "Check Drawing"),
-    ("drawing.dimension", "Dimension"),
-    ("drawing.dimension.from_model.planned", "Model Dims."),
-    ("drawing.export", "Export"),
-    ("drawing.hole_callout", "Hole Callout"),
-    ("drawing.image", "Image"),
-    ("drawing.leader", "Leader Note"),
-    ("drawing.note", "Note"),
-    ("drawing.replace_model", "Replace"),
-    ("drawing.print", "Print"),
-    ("drawing.revise.planned", "Issue Rev."),
-    ("drawing.revision", "Add Revision"),
-    ("drawing.revision_table", "Revision Tbl."),
-    ("drawing.surface_texture", "Surface Text."),
-    ("drawing.table.edit.planned", "Edit Table"),
-    ("drawing.update.planned", "Update"),
-    ("drawing.view.flat_pattern", "Flat Pattern"),
-    ("drawing.view.section.planned", "Section View"),
-    ("document.units", "Units"),
-    ("frame.rotate_member", "Rotate"),
-    ("frame.trim", "Trim"),
-    ("inspect.accessibility", "Access"),
-    ("inspect.center_of_mass", "Mass Center"),
-    ("inspect.curvature_comb", "Curv. Comb"),
-    ("inspect.curvature_map", "Curvature"),
-    ("inspect.draft", "Draft"),
-    ("inspect.interference", "Interference"),
-    ("inspect.isocurve", "Isocurve"),
-    ("inspect.section", "Section"),
-    ("inspect.zebra", "Zebra"),
-    ("joint.as_built", "As-Built"),
-    ("material.assign", "Material"),
-    ("occurrence.move", "Move"),
-    ("parameters.change", "Parameters"),
-    ("parameters.graph", "Param. Graph"),
-    ("parts.fastener", "Fastener"),
-    ("parts.library", "Parts"),
-    ("parts.resize", "Resize Part"),
-    ("pulley.insert", "Pulley"),
-    ("plastic.assign_rule", "Assign Rule"),
-    ("plastic.manage_rules", "Plastic Rules"),
-    ("pointcloud.insert", "Point Clouds"),
-    ("render.scene", "Scene"),
-    ("sheet.export_bend_table", "Bend Table"),
-    ("sheet.export_dxf", "Export DXF"),
-    ("sheet.flat_pattern", "Flat Pattern"),
-    ("sheet.manage_rules", "Sheet Rules"),
-    ("sheet.path_flange", "Path"),
-    ("frame.plate", "Plate"),
-    ("sketch.cancel", "Cancel"),
-    ("sketch.circle.center", "Circle"),
-    ("sketch.constraint.coincident", "Coincident"),
-    ("sketch.constraint.horizontal_vertical", "Horiz./Vert."),
-    ("sketch.construction_line", "X-Lines"),
-    ("sketch.create", "New Sketch"),
-    ("sketch.dimension", "Dimension"),
-    ("sketch.finish", "Finish Sketch"),
-    ("sketch.inspect", "Sketch Report"),
-    ("sketch.pattern.circular", "Circular"),
-    ("sketch.pattern.rectangular", "Rectangular"),
-    ("sketch.rectangle.two_point", "Rectangle"),
-    ("solid.move", "Move / Copy"),
-    ("solid.pattern.rectangular", "Pattern"),
-    ("surface.extrude", "Extrude"),
-    ("surface.revolve", "Revolve"),
-    ("surface.sweep", "Sweep"),
-    ("timeline.dependents", "Dependents"),
-    ("view.apply", "Restore View"),
-    ("view.save", "Save View"),
-];
-
-pub fn ribbon_button_label(command: &CommandSpec) -> &str {
-    RIBBON_LABELS.iter().find(|(id, _)| *id == command.id).map_or(command.label, |(_, label)| *label)
-}
+pub use solidcraft_engine::ribbon::{
+    AGENT_ONLY, RIBBON_LABELS, SECTIONS, destination, layout, layout_for, legacy_destination, legacy_panel, legacy_render_destination, panels,
+    ribbon_button_label,
+};
 
 /// Families keep their full menu title while using the first command's compact ribbon name.
 pub fn ribbon_family_label(family: &crate::sketch_families::Family) -> &'static str {
     family.commands.first().and_then(|first| RIBBON_LABELS.iter().find(|(id, _)| id == first)).map_or(family.label, |(_, label)| *label)
-}
-
-/// Registry placement → default ribbon destination, after explicit id overrides.
-pub const PLACEMENTS: &[(&str, &str, &str, &str)] = &[
-    ("SOLID", "CREATE", "MODEL", "CREATE"),
-    ("SOLID", "MODIFY", "MODEL", "MODIFY"),
-    ("SOLID", "CONSTRUCT", "MODEL", "CONSTRUCT"),
-    ("SOLID", "ASSEMBLE", "ASSEMBLE", "JOINTS"),
-    ("SOLID", "POSITION", "ASSEMBLE", "POSITION"),
-    ("SOLID", "CONFIGURE", "MANAGE", "CONFIGURATIONS"),
-    ("SOLID", "INSPECT", "INSPECT", "CHECK"),
-    ("SOLID", "INSERT", "INSERT", "FILES"),
-    ("SURFACE", "CREATE", "SURFACE", "CREATE"),
-    ("SURFACE", "MODIFY", "SURFACE", "EDIT"),
-    ("SURFACE", "INSPECT", "INSPECT", "SURFACE QUALITY"),
-    ("SKETCH", "CREATE", "SKETCH", "CREATE"),
-    ("SKETCH", "MODIFY", "SKETCH", "MODIFY"),
-    ("SKETCH", "PATTERN", "SKETCH", "PATTERN"),
-    ("SKETCH", "CONSTRAINTS", "SKETCH", "CONSTRAIN"),
-    ("SKETCH", "INSERT", "INSERT", "IMAGES"),
-    ("SKETCH", "INSPECT", "INSPECT", "SURFACE QUALITY"),
-    ("SKETCH", "FINISH SKETCH", "SKETCH", "FINISH SKETCH"),
-    ("SHEET METAL", "CREATE", "SHEET METAL", "CREATE"),
-    ("SHEET METAL", "MODIFY", "SHEET METAL", "FLAT"),
-    ("WELDMENTS", "CREATE", "WELDMENTS", "CREATE"),
-    ("WELDMENTS", "MODIFY", "WELDMENTS", "MODIFY"),
-    ("PLASTIC", "CREATE", "MODEL", "CREATE"),
-    ("PLASTIC", "SETUP", "MANAGE", "RULES"),
-    ("MESH", "MODIFY", "INSERT", "FILES"),
-    ("RENDER", "SCENE", "RENDER CAMERA", "SHOTS"),
-    ("RENDER", "IMAGE", "RENDER", "RENDER"),
-];
-
-pub fn panels(tab: &str) -> Vec<&'static str> {
-    SECTIONS.iter().filter(|s| s.tab == tab).map(|s| s.panel).collect()
-}
-
-pub fn destination(c: &CommandSpec) -> Option<(&'static str, &'static str)> {
-    if c.id.starts_with("render.") || c.tab.starts_with("RENDER") || c.id == "view.shots_strip" {
-        return None;
-    }
-    legacy_render_destination(c).filter(|(tab, _)| !tab.starts_with("RENDER"))
-}
-
-pub(crate) fn legacy_render_destination(c: &CommandSpec) -> Option<(&'static str, &'static str)> {
-    // A few shared commands have a canonical home that differs from their first occurrence.
-    let primary = match c.id {
-        "assembly.bom" => Some(("INSPECT", "CHECK")),
-        "sheet.flat_pattern" => Some(("SHEET METAL", "FLAT")),
-        "sheet.manage_rules" => Some(("MANAGE", "RULES")),
-        "sheet.convert" | "solid.split_body" => Some(("MODEL", "MODIFY")),
-        "parameters.change" => Some(("MANAGE", "PARAMETERS")),
-        "file.insert_mesh" | "file.save_mesh" => Some(("INSERT", "FILES")),
-        "config.table" | "config.configure" => Some(("MANAGE", "CONFIGURATIONS")),
-        _ => None,
-    };
-    primary
-        .or_else(|| SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS).find(|s| s.ids.contains(&c.id)).map(|s| (s.tab, s.panel)))
-        .or_else(|| PLACEMENTS.iter().find(|(t, p, ..)| *t == c.tab && *p == c.panel).map(|(_, _, t, p)| (*t, *p)))
-}
-
-/// Ordered menu commands, with the promoted commands first. Empty sections are omitted by
-/// panel_lists, except the selection filter, which has its own existing controls.
-pub fn layout<'a>(tab: &str, panel: &str, specs: &[&'a CommandSpec]) -> Option<(Vec<&'a CommandSpec>, usize)> {
-    layout_for(tab, panel, specs, false)
-}
-
-pub(crate) fn layout_for<'a>(tab: &str, panel: &str, specs: &[&'a CommandSpec], legacy_surface: bool) -> Option<(Vec<&'a CommandSpec>, usize)> {
-    let section = if legacy_surface && tab == "SURFACE" {
-        match panel {
-            "CREATE" => &LEGACY_SURFACE_CREATE,
-            "CONVERT" => &LEGACY_SURFACE_CONVERT,
-            "MESH" => return None,
-            _ => SECTIONS.iter().find(|s| s.tab == tab && s.panel == panel)?,
-        }
-    } else {
-        SECTIONS.iter().find(|s| s.tab == tab && s.panel == panel)?
-    };
-    let mut out: Vec<_> = section.ids.iter().filter_map(|id| specs.iter().find(|c| c.id == *id).copied()).collect();
-    for c in specs.iter().filter(|c| {
-        destination(c) == Some((section.tab, section.panel))
-            && !(legacy_surface && tab == "SURFACE" && panel == "CREATE" && c.id == "surface.thicken")
-    }) {
-        if !out.iter().any(|o| o.id == c.id) {
-            out.push(*c);
-        }
-    }
-    Some((out, section.promoted))
-}
-
-/// Old keys may be split across sections. Resolve each saved button by the same command map;
-/// unknown command ids follow the old panel's default destination.
-pub fn legacy_destination(tab: &str, panel: &str, id: &str) -> Option<(&'static str, &'static str)> {
-    legacy_panel(tab, panel)?;
-    solidcraft_engine::find_command(id).and_then(destination).or_else(|| legacy_panel(tab, panel))
-}
-
-pub fn legacy_panel(tab: &str, panel: &str) -> Option<(&'static str, &'static str)> {
-    if panel == "SELECT" && matches!(tab, "SOLID" | "SURFACE" | "MESH" | "SHEET METAL" | "PLASTIC" | "UTILITIES" | "SKETCH") {
-        return Some(("VIEW", "SELECT"));
-    }
-    PLACEMENTS.iter().find(|(t, p, ..)| *t == tab && *p == panel).map(|(_, _, t, p)| (*t, *p)).or(match (tab, panel) {
-        ("PLASTIC" | "SHEET METAL", "MODIFY") => Some(("MODEL", "MODIFY")),
-        ("PLASTIC" | "SHEET METAL" | "SURFACE" | "MESH", "ASSEMBLE") => Some(("ASSEMBLE", "JOINTS")),
-        ("PLASTIC" | "SHEET METAL" | "SURFACE" | "MESH", "CONSTRUCT") => Some(("MODEL", "CONSTRUCT")),
-        ("PLASTIC" | "SHEET METAL" | "SURFACE" | "MESH", "INSPECT") => Some(("INSPECT", "CHECK")),
-        ("PLASTIC" | "SHEET METAL" | "SURFACE" | "MESH", "INSERT") => Some(("INSERT", "FILES")),
-        ("MESH", "CREATE" | "PREPARE") => Some(("SURFACE", "MESH")),
-        ("UTILITIES", "MAKE" | "ADD-INS" | "UTILITY") => Some(("MANAGE", "DESIGN")),
-        ("UTILITIES", "INSPECT") => Some(("INSPECT", "CHECK")),
-        _ => None,
-    })
 }
 
 /// Timeline and browser icon of the sheet metal and plastic features (`None`: not one of them).
@@ -1138,6 +732,7 @@ pub fn feature_icon(k: &FeatureKind) -> Option<&'static str> {
         FeatureKind::SheetHem { .. } => "hem",
         FeatureKind::SheetFold { .. } => "fold",
         FeatureKind::SheetPath { .. } => "path_flange",
+        FeatureKind::SheetJog { .. } => "jog",
         FeatureKind::SheetTab { .. } => "sheet_tab",
         FeatureKind::SheetBead { .. } => "rib",
         FeatureKind::SheetUnfold { refold: false, .. } => "unfold",
@@ -1162,10 +757,23 @@ fn active_body<'a>(app: &'a crate::SolveApp, state: &'a solidcraft_engine::doc::
         Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.as_str()),
         _ => None,
     });
-    // The owners in one pass: asked body by body, each one searched the timeline, and the
-    // ribbon asks this several times a frame.
     selected.or_else(|| {
-        let owners = app.session.doc.model_body_components(state);
+        let doc = &app.session.doc;
+        // The search below goes from the last body back, so when the last body is the active
+        // component's, as it is after modelling there, it is the answer: its own owner settles
+        // it, without indexing the whole timeline for every body. The ribbon asks this several
+        // times a frame. `model_body_components` gives each body its `model_body_component`
+        // (a feature id the timeline repeats: its first feature, in both).
+        let last = state.bodies.last()?;
+        #[cfg(test)]
+        active_body_tests::count_owners(1, 0);
+        if doc.model_body_component(last) == app.session.active_component {
+            return Some(last.name.as_str());
+        }
+        // The owners in one pass: asked body by body, each one searched the timeline.
+        #[cfg(test)]
+        active_body_tests::count_owners(state.bodies.len(), doc.features.len());
+        let owners = doc.model_body_components(state);
         state.bodies.iter().zip(owners).rev().find(|(_, c)| *c == app.session.active_component).map(|(b, _)| b.name.as_str())
     })
 }
@@ -1185,7 +793,11 @@ pub fn frame_body(app: &crate::SolveApp) -> Option<String> {
     let made_by = app.session.doc.feature(body.feature)?;
     matches!(
         made_by.kind,
-        FeatureKind::FrameMember { .. } | FeatureKind::FrameEndCap { .. } | FeatureKind::FramePlate { .. } | FeatureKind::FrameGusset { .. }
+        FeatureKind::FrameMember { .. }
+            | FeatureKind::FrameEndCap { .. }
+            | FeatureKind::FramePlate { .. }
+            | FeatureKind::FrameEndPlate { .. }
+            | FeatureKind::FrameGusset { .. }
     )
     .then(|| body.name.clone())
 }
@@ -1208,6 +820,7 @@ pub fn tab_icon(tab: &str) -> &'static str {
         "ASSEMBLE" => "joint",
         "INSERT" => "import",
         "INSPECT" => "measure",
+        "ANNOTATE" => "drawing_gdt",
         "MANAGE" => "params",
         "VIEW" => "camera",
         _ => SPECIALTY_TABS.iter().find(|o| o.tab == tab).map_or("", |o| o.icon),
@@ -1218,6 +831,16 @@ pub fn tab_icon(tab: &str) -> &'static str {
 /// workspace owns its controls, so neither is on this list.
 pub fn choosable_tabs() -> impl Iterator<Item = &'static str> {
     TABS.iter().copied().chain(SPECIALTY_TABS.iter().map(|o| o.tab))
+}
+
+/// Every ribbon tab SolidCraft itself has, the ones a sketch, Assemble mode or a form opens and the
+/// drawing and render tabs included; not a plugin workspace's own. Besides the workspaces, these
+/// are the places [`where_now`] can name.
+pub fn builtin_tabs() -> impl Iterator<Item = &'static str> {
+    choosable_tabs()
+        .chain(DRAWING_TABS.iter().copied())
+        .chain(RENDER_TABS.iter().copied())
+        .chain(crate::environment::ENVIRONMENTS.iter().map(|environment| environment.tab()))
 }
 
 /// The person's choice. Every tab is on until explicitly hidden.
@@ -1248,15 +871,27 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
     if crate::render_workspace::active(app) {
         return Vec::new();
     }
-    let mut tabs: Vec<_> = TABS.iter().copied().filter(|tab| tab_turned_on(app, tab)).collect();
-    if app.preferences.sketch_tab_always {
-        // Right after MODEL, whether a sketch is open or not (#7904).
-        let at = tabs.iter().position(|t| *t == "MODEL").map_or(0, |i| i + 1);
-        tabs.insert(at, "SKETCH");
-    } else if focused_sketch(app).is_some() {
-        tabs.push("SKETCH");
+    if !app.toolbar_custom.tab_order.is_empty() {
+        return ordered_tabs(app, &app.toolbar_custom.tab_order);
     }
+    let mut tabs: Vec<_> = TABS.iter().copied().filter(|tab| tab_turned_on(app, tab)).collect();
+    // SKETCH kept shown goes right after MODEL, whether a sketch is open or not (#7904); an
+    // open environment's tab goes at the end.
+    crate::environment::push_tabs(app, &mut tabs);
     tabs.extend(SPECIALTY_TABS.iter().map(|o| o.tab).filter(|tab| tab_turned_on(app, tab)));
+    tabs
+}
+
+/// [`visible_tabs`] in the person's order (`toolbar.tab_order`): the tabs it lists first, in its
+/// order, then the others in their usual order. SKETCH, kept shown, stays right after MODEL (the
+/// first tab while MODEL is hidden); opened by a sketch, it comes after the others, and so does
+/// Assemble mode's tab. Hidden tabs stay hidden; a listed tab this version lacks is passed over.
+fn ordered_tabs(app: &crate::SolveApp, order: &[String]) -> Vec<&'static str> {
+    let rank = |tab: &str| order.iter().position(|t| t == tab).unwrap_or(order.len());
+    let mut tabs: Vec<&'static str> = choosable_tabs().filter(|tab| tab_turned_on(app, tab)).collect();
+    // A stable sort: tabs the order leaves out keep their usual order after the listed ones.
+    tabs.sort_by_key(|tab| rank(tab));
+    crate::environment::push_tabs(app, &mut tabs);
     tabs
 }
 
@@ -1295,12 +930,12 @@ pub fn sync_context(app: &mut crate::SolveApp) {
             .map(|entry| format!("sheet_sketch:{}:{}", entry.drawing, entry.sketch));
         if let Some(context) = context {
             if app.ui.ribbon_context.as_deref() != Some(context.as_str()) {
-                app.ui.sketch_return_tab = Some(if drawing_tab(&app.ui.tab) { app.ui.tab.clone() } else { "DRAWING LAYOUT".into() });
+                app.ui.mode_return_tab = Some(if drawing_tab(&app.ui.tab) { app.ui.tab.clone() } else { "DRAWING LAYOUT".into() });
                 app.ui.tab = "SKETCH".into();
                 app.ui.ribbon_context = Some(context);
             }
         } else if app.ui.ribbon_context.as_deref().is_some_and(|context| context.starts_with("sheet_sketch:")) {
-            app.ui.tab = app.ui.sketch_return_tab.take().filter(|tab| drawing_tab(tab)).unwrap_or_else(|| "DRAWING LAYOUT".into());
+            app.ui.tab = app.ui.mode_return_tab.take().filter(|tab| drawing_tab(tab)).unwrap_or_else(|| "DRAWING LAYOUT".into());
             app.ui.ribbon_context = None;
         }
         sync_history(app);
@@ -1309,26 +944,28 @@ pub fn sync_context(app: &mut crate::SolveApp) {
     if crate::render_workspace::active(app) || crate::drawing_workspace::active(app) {
         return;
     }
-    let context = focused_sketch(app)
-        .map(|id| format!("sketch:{id}"))
+    let context = crate::environment::open(app)
+        .and_then(|env| env.context(app))
         .or_else(|| sheet_body(app).map(|body| format!("sheet:{body}")))
         .or_else(|| frame_body(app).map(|body| format!("frame:{body}")));
     if app.ui.ribbon_context != context {
-        let was_sketch = app.ui.ribbon_context.as_deref().is_some_and(|c| c.starts_with("sketch:"));
-        let back = if focused_sketch(app).is_some() {
-            // Remember the tab the sketch was started from (#3250).
-            if !was_sketch && app.ui.tab != "SKETCH" {
-                app.ui.sketch_return_tab = Some(app.ui.tab.clone());
+        // Each contextual environment (a sketch, Assemble mode) opens its own tab, and leaving
+        // goes back to the tab it was started from (#3250). One follows another without changing it.
+        let mode = |c: Option<&str>| c.and_then(crate::environment::of_context).is_some();
+        let was_mode = mode(app.ui.ribbon_context.as_deref());
+        let back = if mode(context.as_deref()) {
+            if !was_mode && !crate::environment::is_tab(&app.ui.tab) {
+                app.ui.mode_return_tab = Some(app.ui.tab.clone());
             }
             None
-        } else if was_sketch {
-            app.ui.sketch_return_tab.take()
+        } else if was_mode {
+            app.ui.mode_return_tab.take()
         } else {
             None
         };
-        app.ui.tab = if focused_sketch(app).is_some() {
-            "SKETCH"
-        } else if let Some(back) = back.as_deref().filter(|t| *t != "SKETCH" && visible_tabs(app).contains(t)) {
+        app.ui.tab = if let Some(env) = context.as_deref().and_then(crate::environment::of_context) {
+            env.entry_tab(app)
+        } else if let Some(back) = back.as_deref().filter(|t| !crate::environment::is_tab(t) && visible_tabs(app).contains(t)) {
             // Finishing a sketch goes back to the tab it came from (#3250).
             visible_tabs(app).into_iter().find(|t| t == &back).unwrap_or_else(|| home_tab(app))
         } else if context.as_deref().is_some_and(|c| c.starts_with("frame:")) {
@@ -1344,6 +981,11 @@ pub fn sync_context(app: &mut crate::SolveApp) {
     if !visible_tabs(app).contains(&app.ui.tab.as_str()) {
         app.ui.tab = home_tab(app).into();
     }
+}
+
+/// The 3D Brush draws in the ink sketch it started, from the Annotate tab.
+pub(crate) fn brush_on_annotate(app: &crate::SolveApp) -> bool {
+    focused_sketch(app).is_some_and(|sketch| app.ink_sketches.get(&app.session.uid) == Some(&sketch)) && visible_tabs(app).contains(&"ANNOTATE")
 }
 
 pub fn select_command_tab(app: &mut crate::SolveApp, id: &str) {
@@ -1445,6 +1087,7 @@ mod tests {
             disabled: false,
             groups: Default::default(),
             entries: runtime.entries,
+            panel_entries: Default::default(),
             ribbon_groups: Vec::new(),
             images: Default::default(),
             declarations: runtime.ui.unwrap(),
@@ -1456,7 +1099,52 @@ mod tests {
             pictures: Vec::new(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
         }
+    }
+
+    /// Where the user is, most specific first: an open sketch, the tab it was opened from, the
+    /// workspace; in a plugin workspace, its ribbon's tab and its id.
+    #[test]
+    fn where_now_names_the_sketch_the_tab_and_the_workspace() {
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(where_now(&h.app), ["MODEL", "design"]);
+        h.app.ui.tab = "SHEET METAL".into();
+        assert_eq!(where_now(&h.app), ["SHEET METAL", "design"]);
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert_eq!(where_now(&h.app), ["SKETCH", "SHEET METAL", "design"]);
+        h.app.session.active_sketch = None;
+        h.app.ui.tab = "INSPECT".into();
+        h.app.ui.mode_return_tab = None;
+        crate::plugin_workspaces::discovered(&mut h.app, &[workspace_plugin()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        assert_eq!(current_workspace(&h.app), "plugin:manufacture/cam");
+        assert_eq!(where_now(&h.app), ["Machining", "plugin:manufacture/cam"]);
+    }
+
+    /// With the workspace following the view, a sketch suspended in another view is not where the
+    /// user is: the focused view's place is; back in the sketch's own view, the sketch is again.
+    /// Without that preference the sketch stays where the user is in every view.
+    #[test]
+    fn where_now_names_a_sketch_only_in_the_view_that_edits_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert!(h.app.preferences.workspace_follows_view);
+        let owner = h.app.docs.views.active().id;
+        let other = crate::documents::view_duplicate(&mut h.app, owner).unwrap();
+        crate::documents::focus_view(&mut h.app, owner);
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert_eq!(where_now(&h.app).first(), Some(&"SKETCH"));
+        crate::documents::focus_view(&mut h.app, other);
+        assert!(h.app.session.active_sketch.is_some(), "the sketch is suspended, not finished");
+        assert!(!where_now(&h.app).contains(&"SKETCH"), "{:?}", where_now(&h.app));
+        crate::documents::focus_view(&mut h.app, owner);
+        assert_eq!(where_now(&h.app).first(), Some(&"SKETCH"));
+        h.app.preferences.workspace_follows_view = false;
+        crate::documents::focus_view(&mut h.app, other);
+        assert_eq!(where_now(&h.app).first(), Some(&"SKETCH"), "without the preference the sketch is global");
     }
 
     #[test]
@@ -1565,6 +1253,120 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_workspace_side_panel_that_declares_its_height_asks_the_column_for_it() {
+        // #27008: two panels in one side column shared it evenly, whatever height they declared.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        let mut plugin = workspace_plugin();
+        let mut help = plugin.declarations.panels[0].clone();
+        help.id = "help".into();
+        help.title = "Help".into();
+        let mut notes = plugin.declarations.panels[0].clone();
+        notes.id = "notes".into();
+        notes.title = "Notes".into();
+        notes.initially_visible = false;
+        notes.default_height = Some(200.0);
+        plugin.declarations.panels[0].default_height = Some(160.0);
+        plugin.declarations.panels.push(help);
+        plugin.declarations.panels.push(notes);
+        plugin.declarations.workspaces[0].panels =
+            [(solidcraft_engine::plugin::ui::DockZone::Right, vec!["operations".into(), "help".into(), "notes".into()])].into();
+        h.app.plugin_menu.loaded = true;
+        let mut package = solidcraft_engine::plugin::PanelPackage {
+            name: plugin.name.clone(),
+            approval: plugin.approval.clone(),
+            declarations: plugin.declarations.clone(),
+            data: Default::default(),
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        };
+        package.visible.insert("notes".into(), false);
+        h.app.session.plugin_state.panels.insert(plugin.id.clone(), package);
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        h.frames(3);
+        let layout = h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        let extent = |id: &str| layout.containing(&crate::plugin_workspaces::panel_instance(&plugin, id).unwrap()).unwrap().preferred_extent;
+        assert_eq!(extent("operations"), Some(160.0), "the declared height is the section's preferred height");
+        assert_eq!(extent("help"), None, "a panel without the key keeps sharing the column");
+        let notes = crate::plugin_workspaces::panel_instance(&plugin, "notes").unwrap();
+        let remembered = layout.instances.iter().find(|instance| instance.id == notes).unwrap();
+        assert_eq!(remembered.memory.preferred_extent, None, "a hidden panel claims its height when it opens, not before");
+        // show-panel(true): the panel opens and claims its declared height.
+        let package = h.app.session.plugin_state.panels.get_mut(&plugin.id).unwrap();
+        package.visible.insert("notes".into(), true);
+        package.visibility_revision.insert("notes".into(), 1);
+        h.frames(3);
+        let layout = h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        let section = layout.containing(&notes).unwrap();
+        assert_eq!(section.preferred_extent, Some(200.0), "the opened panel asks for its declared height");
+        assert!(section.extent_priority > 0, "its claim outranks the column's even share");
+    }
+
+    #[test]
+    fn a_plugin_workspace_keeps_a_panel_declared_hidden_closed_until_the_plugin_shows_it() {
+        let mut h = crate::scenario::Harness::new();
+        let mut plugin = workspace_plugin();
+        plugin.declarations.panels[0].initially_visible = false;
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        let key = crate::plugin_workspaces::panel_instance(&plugin, "operations").unwrap();
+        let open = |h: &crate::scenario::Harness| {
+            h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&key).map(|instance| instance.requested_open)
+        };
+        assert_eq!(open(&h), Ok(false), "the workspace remembers the panel, closed");
+        let layout = h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        assert!(layout.containing(&key).is_err(), "no section holds it");
+        // show-panel(true) reopens it where its memory says: the dock the workspace places it in.
+        assert_eq!(
+            layout.instance(&key).unwrap().memory.location,
+            solidcraft_engine::panels::SectionLocation::Dock { zone: solidcraft_engine::panels::Zone::Right }
+        );
+    }
+
+    #[test]
+    fn a_plugin_workspace_panel_declared_hidden_opens_with_its_content_on_show_panel() {
+        // #26931: show-panel(true) on a panel the plugin's workspace keeps closed.
+        use solidcraft_engine::plugin::PanelPackage;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.plugin_menu.loaded = true;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        let mut plugin = workspace_plugin();
+        plugin.declarations.panels[0].initially_visible = false;
+        let mut package = PanelPackage {
+            name: plugin.name.clone(),
+            approval: plugin.approval.clone(),
+            declarations: plugin.declarations.clone(),
+            data: Default::default(),
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        };
+        package.visible.insert("operations".into(), false);
+        h.app.session.plugin_state.panels.insert(plugin.id.clone(), package);
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        h.frames(3);
+        let key = crate::plugin_workspaces::panel_instance(&plugin, "operations").unwrap();
+        assert!(!h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&key).unwrap().requested_open);
+        let package = h.app.session.plugin_state.panels.get_mut("manufacture").unwrap();
+        package.visible.insert("operations".into(), true);
+        package.visibility_revision.insert("operations".into(), 1);
+        h.frames(3);
+        let integration = h.app.panel_runtime.as_ref().unwrap();
+        let layout = integration.runtime().layout().layout();
+        assert!(layout.instance(&key).unwrap().requested_open, "show-panel(true) opens it");
+        let section = layout.containing(&key).unwrap();
+        assert!(!section.collapsed, "it opens expanded");
+        assert_eq!(section.location.zone(), solidcraft_engine::panels::Zone::Right);
+        let frame = integration.host().unwrap().frame().unwrap();
+        let card = frame.layout.sections.iter().find(|card| card.instance == key).expect("the panel is presented");
+        let body = card.outer.size.height - card.header.size.height;
+        assert!(body >= 160.0, "the shown panel has room for its content, got a {body} px body");
+    }
+
+    #[test]
     fn plugin_workspaces_keep_builtin_panels_when_switching_between_plugins() {
         let mut h = crate::scenario::Harness::new();
         let mut plugin = workspace_plugin();
@@ -1607,7 +1409,7 @@ mod tests {
         assert!(!plugin_workspace_enabled(&h.app, "plugin:manufacture/cam"));
         assert!(plugin_workspace_enabled(&h.app, "plugin:manufacture/assembly"));
 
-        h.app.session = solidcraft_engine::Session::default();
+        h.app.session = solidcraft_engine_app::session();
         assert_ne!(h.app.session.uid, uid);
         assert!(plugin_workspace_enabled(&h.app, "plugin:manufacture/cam"));
         assert!(!plugin_workspace_enabled(&h.app, "plugin:manufacture/assembly"));
@@ -1628,7 +1430,7 @@ mod tests {
         assert!(plugin_workspace_enabled(&h.app, "plugin:manufacture/drawing"));
         assert!(!plugin_workspace_enabled(&h.app, "plugin:manufacture/cam"));
 
-        h.app.session = solidcraft_engine::Session::default();
+        h.app.session = solidcraft_engine_app::session();
         assert!(!plugin_workspace_enabled(&h.app, "plugin:manufacture/drawing"));
         assert!(plugin_workspace_enabled(&h.app, "plugin:manufacture/cam"));
     }
@@ -1670,6 +1472,7 @@ mod tests {
         h.app.home.open = false;
         let mut plugin = workspace_plugin();
         plugin.entries[0].slots.push(solidcraft_engine::plugin::UiSlot::Menu { name: "Pocket Milling".into(), label: None });
+        plugin.entries[0].input_schema = json!({"type":"object","title":"Usinage"});
         h.app.plugin_menu.listed = vec![plugin.clone()];
         h.app.plugin_menu.loaded = true;
         crate::plugin_workspaces::discovered(&mut h.app, &[plugin]);
@@ -1688,8 +1491,8 @@ mod tests {
         );
         output.textures_delta.clear();
         let shown: Vec<String> = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect();
-        assert!(shown.iter().any(|text| text.contains("Pocket")), "the button carries the entry's title, not its raw name: {shown:?}");
-        assert!(!shown.iter().any(|text| text == "pocket"), "{shown:?}");
+        assert!(shown.iter().any(|text| text.contains("Usinage")), "the schema title takes precedence over the slot name: {shown:?}");
+        assert!(!shown.iter().any(|text| text == "pocket" || text.contains("Pocket")), "{shown:?}");
         let point = crate::scenario::handle_at("button:plugin_entry:manufacture:pocket").unwrap();
         let frame = |h: &mut crate::scenario::Harness, events: Vec<egui::Event>| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
@@ -1741,7 +1544,7 @@ mod tests {
             enter(&mut h.app, "design").unwrap();
             assert_eq!(crate::plugin_workspaces::pending_hooks(&h.app).len(), 2, "both enter and exit hooks belong to the old design");
             if replace_session {
-                h.app.session = solidcraft_engine::Session::default();
+                h.app.session = solidcraft_engine_app::session();
             } else {
                 h.app.session.document_id.push_str("-replacement");
             }
@@ -1775,7 +1578,7 @@ mod tests {
         crate::plugin_workspaces::discovered(&mut h.app, &[workspace_plugin()]);
         enter(&mut h.app, "plugin:manufacture/cam").unwrap();
         let reply = crate::plugin_workspaces::hook_reply_channel(&mut h.app, "plugin:manufacture/cam");
-        h.app.session = solidcraft_engine::Session::default();
+        h.app.session = solidcraft_engine_app::session();
         h.app.set_status("Replacement design", false);
         let status = h.app.status.clone();
         reply.send(Err("previous design hook failed".into())).unwrap();
@@ -1806,7 +1609,7 @@ mod tests {
     /// Every Construct command appears once, under its entity heading, including filtered menus.
     #[test]
     fn construct_groups_keep_every_command_in_planes_axes_points_order() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("MODEL", "CONSTRUCT", &specs).unwrap();
         let grouped = grouped_commands("MODEL", "CONSTRUCT", &commands);
         assert_eq!(grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(), ["ui.construct_planes", "ui.construct_axes", "ui.construct_points"]);
@@ -1846,7 +1649,7 @@ mod tests {
         type Slots = fn(&Tokens) -> [egui::Color32; 3];
         let main: Slots = |t| [t.accent, t.selected_ink, t.accent_soft];
         let render: Slots = |t| [t.render_fill, t.render_ink, t.render_soft];
-        let tabs: [(&str, Slots, Option<&str>); 16] = [
+        let tabs: [(&str, Slots, Option<&str>); 18] = [
             ("MODEL", main, None),
             ("SKETCH", |t| [t.sketch_accent, t.sketch_ink, t.sketch_soft], Some("sketch")),
             ("SURFACE", |t| [t.surface_fill, t.surface_ink, t.surface_soft], Some("surface")),
@@ -1855,8 +1658,10 @@ mod tests {
             ("SHEET METAL", |t| [t.sheet_fill, t.sheet_ink, t.sheet_soft], None),
             ("WELDMENTS", main, None),
             ("ASSEMBLE", main, None),
+            (ASSEMBLE_MODE_TAB, main, None),
             ("INSERT", main, None),
             ("INSPECT", main, None),
+            ("ANNOTATE", main, None),
             ("MANAGE", main, None),
             ("VIEW", main, None),
             ("RENDER", render, None),
@@ -1908,7 +1713,7 @@ mod tests {
         h.step(&json!({"click":{"handle":"tab:DRAWING PARTS"}})).unwrap();
         assert!(crate::scenario::handle_at("button:assembly.bom").is_none(), "BOM stays in the Assembly list");
         assert!(
-            layout("DRAWING PARTS", "ASSEMBLY", &solidcraft_engine::command_specs())
+            layout("DRAWING PARTS", "ASSEMBLY", &solidcraft_engine_app::command_specs())
                 .is_some_and(|(commands, _)| commands.iter().any(|command| command.id == "assembly.bom"))
         );
         assert_eq!(h.app.ui.tab, "DRAWING PARTS");
@@ -1922,7 +1727,7 @@ mod tests {
     #[test]
     fn drawing_ribbon_has_the_designed_views_and_planned_commands_do_not_run() {
         let mut h = crate::scenario::Harness::new();
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (views, count) = layout("DRAWING LAYOUT", "VIEWS", &specs).unwrap();
         let buttons = crate::toolbar_custom::buttons(&h.app, "DRAWING LAYOUT", "VIEWS", &views, count);
         assert_eq!(
@@ -1932,12 +1737,14 @@ mod tests {
         assert!(views.iter().any(|command| command.id == "drawing.view.flat_pattern"));
         assert!(!views.iter().any(|command| command.id == "drawing.view.projected.planned"));
         assert_eq!(panels("DRAWING LAYOUT"), ["VIEWS", "ARRANGE", "INSERT"]);
-        assert_eq!(panels("DRAWING ANNOTATE"), ["MEASURE", "NOTES", "SYMBOLS", "ARRANGE"]);
+        assert_eq!(panels("DRAWING ANNOTATE"), ["MEASURE", "GD&T", "NOTES", "SYMBOLS", "ARRANGE"]);
         assert_eq!(panels("DRAWING PARTS"), ["ASSEMBLY", "TABLES"]);
         assert_eq!(panels("DRAWING REVIEW"), ["CHANGES", "REVISION", "OUTPUT"]);
         let (tables, _) = layout("DRAWING PARTS", "TABLES", &specs).unwrap();
         assert_eq!(tables.iter().map(|command| command.id).collect::<Vec<_>>(), ["drawing.revision_table", "drawing.table.edit.planned"]);
-        assert!(tables.iter().all(|command| command.planned.is_some() && !command.info(&h.app.session).enabled));
+        // Revision Table works; Edit Table is still to come.
+        assert!(tables.iter().skip(1).all(|command| command.planned.is_some() && !command.info(&h.app.session).enabled));
+        assert!(tables.first().is_some_and(|command| command.planned.is_none()));
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
@@ -1947,6 +1754,48 @@ mod tests {
             buttons.iter().map(|command| command.id).collect::<Vec<_>>(),
             ["drawing.view.base.planned", "drawing.view.section.planned", "drawing.view.detail.planned", "drawing.view.flat_pattern"]
         );
+    }
+
+    /// The model's Annotate tab mirrors the drawing's (its GD&T group, then Notes) and ends with
+    /// Finish and Cancel; Inspect has no Annotate group. A tool on the tab enters Annotate mode on
+    /// the plane the view faces, and Finish leaves it with what it did as one undo step.
+    #[test]
+    fn the_annotate_tab_mirrors_the_drawings_and_its_tools_enter_annotate_mode() {
+        assert_eq!(panels("ANNOTATE"), ["PLANE", "MEASURE", "GD&T", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
+        // The 3D Brush is on the Annotate tab only, out of the sketch tabs.
+        let brush: Vec<_> = SECTIONS.iter().filter(|s| s.ids.contains(&"sketch.brush_3d")).map(|s| (s.tab, s.panel)).collect();
+        assert_eq!(brush, [("ANNOTATE", "MARKUP")]);
+        assert!(!panels("INSPECT").contains(&"ANNOTATE"), "Inspect › Annotate is gone");
+        let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
+        let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
+        assert_eq!(drawing, model, "the same GD&T tools, in the same order");
+        let labels: Vec<_> =
+            ["annotation.frame.add", "annotation.datum.add"].iter().map(|id| RIBBON_LABELS.iter().find(|(c, _)| c == id).map(|(_, l)| *l)).collect();
+        assert_eq!(labels, [Some("GD&T"), Some("Datum")], "the drawing's names");
+        let note = |id: &str| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l);
+        assert_eq!(note("note.add"), note("drawing.note"), "Note, as the drawing says it");
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64();
+        let steps = h.app.session.undo.len();
+        assert!(visible_tabs(&h.app).contains(&"ANNOTATE"));
+        h.app.ui.tab = "ANNOTATE".into();
+        h.app.start("annotation.datum.add");
+        assert!(h.app.session.annotating(), "a tool on the tab enters the mode");
+        assert_eq!(h.app.session.annotation_plane_active(), plane, "on the plane the front view faces");
+        crate::dialogs::cancel(&mut h.app);
+        h.app.dialog = None;
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [0, -10]})).unwrap();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [0, 20, 15]}, "at": [20, -10]})).unwrap();
+        h.app.start("annotation.finish");
+        assert!(!h.app.session.annotating());
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+        assert_eq!(h.app.ui.tab, "ANNOTATE", "the tab stays");
+        // The 3D Brush draws in its own ink sketch, outside the mode, and the Annotate tab stays.
+        h.app.start("sketch.brush_3d");
+        h.frames(3);
+        assert!(focused_sketch(&h.app).is_some() && !h.app.session.annotating());
+        assert_eq!(h.app.ui.tab, "ANNOTATE", "no Sketch tab for the brush");
     }
 
     #[test]
@@ -2043,7 +1892,7 @@ mod tests {
 
     #[test]
     fn modify_groups_order_commands_and_keep_unlisted_commands_at_the_end() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("MODEL", "MODIFY", &specs).unwrap();
         let grouped = grouped_commands("MODEL", "MODIFY", &commands);
         assert_eq!(grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(), ["Edges", "Faces", "Bodies", "Specialise"]);
@@ -2053,9 +1902,11 @@ mod tests {
             [
                 "solid.fillet",
                 "solid.chamfer",
+                "solid.vertex_chamfer",
                 "solid.press_pull",
                 "solid.draft",
                 "solid.offset_face",
+                "solid.transform_face",
                 "solid.replace_face",
                 "solid.split_face",
                 "face.delete",
@@ -2063,10 +1914,12 @@ mod tests {
                 "solid.combine",
                 "solid.finger_joint",
                 "solid.split_body",
+                "solid.parting_draft",
                 "solid.scale",
                 "solid.remove",
                 "sheet.convert",
                 "solid.dogbone",
+                "solid.tab_slot",
                 "timeline.delete",
             ]
         );
@@ -2079,7 +1932,7 @@ mod tests {
     /// is in the section's menu, after the four promoted commands, so no one's default ribbon changes.
     #[test]
     fn constrain_joins_the_joints_menu_without_changing_its_buttons() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, count) = layout("ASSEMBLE", "JOINTS", &specs).unwrap();
         let ids: Vec<&str> = commands.iter().map(|c| c.id).collect();
         assert_eq!(ids.get(..count), Some(&["joint.create", "joint.as_built", "joint.origin", "joint.rigid_group"][..]), "{ids:?}");
@@ -2088,7 +1941,7 @@ mod tests {
 
     #[test]
     fn promoted_long_labels_have_compact_ribbon_names() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let english: std::collections::BTreeMap<String, String> =
             serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/locales/en.json"))).unwrap();
         for section in SECTIONS {
@@ -2104,22 +1957,56 @@ mod tests {
             }
         }
         for (id, label) in RIBBON_LABELS {
-            assert!(solidcraft_engine::find_command(id).is_some(), "unknown command {id}");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "unknown command {id}");
             assert!(label.chars().count() <= 13, "{id}: {label}");
             assert!(english.values().any(|value| value == label), "untranslated ribbon label {label}");
         }
-        assert_eq!(ribbon_button_label(solidcraft_engine::find_command("sketch.create").unwrap()), "New Sketch");
-        assert_eq!(solidcraft_engine::find_command("sketch.create").unwrap().label, "Create Sketch");
+        assert_eq!(ribbon_button_label(solidcraft_engine_app::find_command("sketch.create").unwrap()), "New Sketch");
+        assert_eq!(solidcraft_engine_app::find_command("sketch.create").unwrap().label, "Create Sketch");
         let construction = crate::sketch_families::family("sketch.construction_line").unwrap();
         assert_eq!(ribbon_family_label(construction), "X-Lines");
         assert_eq!(construction.label, "Construction Line");
     }
 
     #[test]
+    fn surface_loft_has_compact_ribbon_label() {
+        let command = solidcraft_engine_app::find_command("surface.loft").unwrap();
+        assert_eq!(ribbon_button_label(command), "Loft");
+        assert_eq!(command.label, "Surface Loft");
+    }
+
+    /// Make Group sits in Sketch › Modify and in Sketch › Constrain (#4069).
+    #[test]
+    fn make_group_is_in_sketch_modify_and_constrain() {
+        let specs = solidcraft_engine_app::command_specs();
+        for panel in ["MODIFY", "CONSTRAIN"] {
+            let (commands, _) = layout("SKETCH", panel, &specs).unwrap();
+            assert!(commands.iter().any(|c| c.id == "sketch.group.make"), "SKETCH/{panel}");
+        }
+    }
+
+    #[test]
+    fn small_icon_grids_fit_their_cells_and_name_known_commands_once() {
+        for g in GRIDS {
+            assert!(SECTIONS.iter().any(|s| s.tab == g.tab && s.panel == g.panel), "{}/{}", g.tab, g.panel);
+            let cells = solidcraft_ui_kit::ribbon::SMALL_ICON_ROWS * GRID_COLUMNS;
+            assert!(g.ids.len() <= cells, "{}/{} has {} cells", g.tab, g.panel, g.ids.len());
+            let unique: std::collections::BTreeSet<_> = g.ids.iter().collect();
+            assert_eq!(unique.len(), g.ids.len());
+            for id in g.ids {
+                assert!(solidcraft_engine_app::find_command(id).is_some(), "unknown grid id {id}");
+            }
+        }
+        // The small-icon grid keeps the gallery's commands first, in its order.
+        assert!(grid("SKETCH", "CONSTRAIN", true).starts_with(CONSTRAINT_GALLERY));
+    }
+
+    #[test]
     fn every_placed_command_is_reachable_and_every_layout_id_exists() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let lists: Vec<_> = SECTIONS.iter().map(|s| (s, layout(s.tab, s.panel, &specs).unwrap())).collect();
-        for c in specs.iter().filter(|c| !c.tab.is_empty() && !c.tab.starts_with("RENDER")) {
+        // Agent-only commands keep their placement but no ribbon place (`agent_only_commands_are_on_no_ribbon_panel`).
+        for c in specs.iter().filter(|c| !c.tab.is_empty() && !c.tab.starts_with("RENDER") && !AGENT_ONLY.contains(&c.id)) {
             assert!(lists.iter().any(|(_, (cmds, _))| cmds.iter().any(|x| x.id == c.id)), "lost toolbar command {} ({}/{})", c.id, c.tab, c.panel);
         }
         for (s, (cmds, n)) in lists {
@@ -2139,7 +2026,7 @@ mod tests {
 
     #[test]
     fn model_defaults_and_shared_commands_follow_the_map() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         for (panel, expected) in [
             ("SKETCH", vec!["sketch.create"]),
             ("CREATE", vec!["solid.extrude", "solid.revolve", "solid.hole"]),
@@ -2171,10 +2058,10 @@ mod tests {
     /// inventory prints the placement a spec declares (#133).
     #[test]
     fn no_command_is_advertised_at_a_tab_the_ribbon_removed() {
-        for c in solidcraft_engine::command_specs() {
+        for c in solidcraft_engine_app::command_specs() {
             assert!(!matches!(c.tab, "MESH" | "UTILITIES"), "{} declares the removed {} tab", c.id, c.tab);
         }
-        let spec = solidcraft_engine::find_command("file.save_mesh").expect("file.save_mesh is registered");
+        let spec = solidcraft_engine_app::find_command("file.save_mesh").expect("file.save_mesh is registered");
         assert_eq!((spec.tab, spec.panel), ("INSERT", "FILES"), "Save As Mesh declares the panel that shows it");
         assert_eq!(destination(spec), Some(("INSERT", "FILES")));
     }
@@ -2234,10 +2121,31 @@ mod tests {
         assert_eq!(h.app.ui.tab, "SHEET METAL");
     }
 
+    #[test]
+    fn sheet_metal_opens_fillet_and_chamfer_without_leaving_the_tab() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"name":"Sheet", "body_name":"Sheet"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.ui.tab, "SHEET METAL");
+        for id in ["solid.fillet", "solid.chamfer"] {
+            assert_eq!(destination(solidcraft_engine_app::find_command(id).unwrap()), Some(("MODEL", "MODIFY")));
+            h.step(&json!({"click":{"handle":format!("button:{id}")}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some(id));
+            assert_eq!(h.app.ui.tab, "SHEET METAL");
+            h.step(&json!({"key":"Escape"})).unwrap();
+            h.frames(2);
+            assert!(h.app.dialog.is_none());
+        }
+    }
+
     /// Rotate Member sits in Weldments' MODIFY panel, after CREATE, as a button of its own.
     #[test]
     fn weldments_modify_panel_lists_rotate_member() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (modify, n) = layout("WELDMENTS", "MODIFY", &specs).unwrap();
         assert_eq!(modify.iter().take(n).map(|c| c.id).collect::<Vec<_>>(), ["frame.rotate_member"]);
         let at = |p: &str| panels("WELDMENTS").iter().position(|q| *q == p);
@@ -2249,7 +2157,7 @@ mod tests {
     /// a sheet body, but keeps the ordinary tab look.
     #[test]
     fn weldments_tab_holds_frame_member_and_follows_a_member_body() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         assert_eq!(panels("WELDMENTS"), ["SKETCH", "CREATE", "MODIFY", "CONFIGURE"]);
         let (create, n) = layout("WELDMENTS", "CREATE", &specs).unwrap();
         assert_eq!(create.iter().take(n).map(|c| c.id).collect::<Vec<_>>(), ["frame.member", "weld.create", "frame.end_cap", "frame.plate"]);
@@ -2358,6 +2266,22 @@ mod tests {
         h.call("ui.prefs", json!({"hidden_toolbar_tabs": []}));
     }
 
+    /// Inspect on the ribbon (#20662) opens a window with the design's summary; it used to run
+    /// `document.inspect` for nobody to see.
+    #[test]
+    fn the_inspect_button_opens_a_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.ui.tab = "INSPECT".into();
+        h.frames(3);
+        let at = crate::scenario::handle_at("toolbar:document.inspect").expect("Inspect is on the ribbon");
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(2);
+        let windows = h.call("ui.inspect", json!({}))["result"]["windows"].clone();
+        assert!(windows.as_array().is_some_and(|w| w.iter().any(|x| x == "document.inspect")), "{windows}");
+    }
+
     #[test]
     fn specialty_tabs_show_by_default_and_stay_hidden_for_features() {
         let mut h = crate::scenario::Harness::new();
@@ -2367,7 +2291,7 @@ mod tests {
         let rows: Vec<_> = crate::toolbar_custom::toolbar_items(&h.app).into_iter().filter(|i| i.id == "ui.toolbarTab").collect();
         assert_eq!(
             rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Manage", "View", "Sheet Metal", "Weldments"]
+            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manage", "View", "Sheet Metal", "Weldments"]
         );
         assert!(rows.iter().all(|i| i.shortcut == "current"), "all existing tabs stay on by default");
         h.step(&json!({"click":{"handle":"ribbon:add_tab"}})).unwrap();
@@ -2443,7 +2367,7 @@ mod tests {
     /// fresh document reaches Sheet Metal (to flange a sketch or convert a solid) by its tab.
     #[test]
     fn parameters_and_configurations_are_on_model_and_sheet_metal_and_the_sheet_tab_opens_fresh() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         for tab in ["MODEL", "SHEET METAL", "SKETCH", "MANAGE"] {
             let ids = panel_ids(tab, &specs);
             assert!(ids.contains(&"parameters.change"), "{tab}: Parameters");
@@ -2459,7 +2383,7 @@ mod tests {
         h.step(&json!({"click":{"handle":"tab:SHEET METAL"}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.ui.tab, "SHEET METAL");
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (create, _) = layout("SHEET METAL", "CREATE", &specs).unwrap();
         assert!(create.iter().any(|c| c.id == "sheet.convert"), "Convert to Sheet Metal is in the Sheet Metal tab's Create panel");
         for id in ["sheet.flange", "parameters.change", "config.table"] {
@@ -2518,7 +2442,7 @@ mod tests {
     fn parameters_and_configurations_open_separately() {
         use serde_json::json;
         let mut h = crate::scenario::Harness::new();
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("MANAGE", "CONFIGURATIONS", &specs).unwrap();
         assert!(commands.iter().any(|c| c.id == "config.configure"));
         h.step(&json!({"click":{"handle":"tab:MANAGE"}})).unwrap();
@@ -2548,10 +2472,37 @@ mod tests {
         assert!(h.widget("Add configuration").is_some());
     }
 
+    #[test]
+    fn reference_and_surface_edit_command_metadata_matches_the_ribbon() {
+        for (tab, panel, commands) in [
+            (
+                "SKETCH",
+                "REFERENCE",
+                &[
+                    "sketch.project",
+                    "sketch.intersect",
+                    "sketch.include_3d",
+                    "sketch.project_to_surface",
+                    "sketch.intersection_curve",
+                    "sketch.spun_profile",
+                    "sketch.isoparametric_curve",
+                    "sketch.fit_curves_to_section",
+                ][..],
+            ),
+            ("SURFACE", "EDIT", &["surface.trim", "surface.untrim", "surface.extend", "surface.stitch"][..]),
+        ] {
+            for id in commands {
+                let command = solidcraft_engine_app::find_command(id).unwrap();
+                assert_eq!(destination(command), Some((tab, panel)), "{id}");
+                assert_eq!((command.tab, command.panel), (tab, panel), "{id}");
+            }
+        }
+    }
+
     /// Weld graphics are available beside the frame members they describe.
     #[test]
     fn weld_create_is_next_to_frame_member_in_the_create_section() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("WELDMENTS", "CREATE", &specs).unwrap();
         assert_eq!(commands.iter().take(2).map(|c| c.id).collect::<Vec<_>>(), ["frame.member", "weld.create"]);
     }
@@ -2559,7 +2510,7 @@ mod tests {
     /// Shared assembly, sheet and plastic commands remain reachable in their ribbon sections.
     #[test]
     fn ribbon_sections_keep_shared_commands_reachable() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let ids = |tab, panel| layout(tab, panel, &specs).unwrap().0.iter().map(|c| c.id).collect::<Vec<_>>();
         let joints = ids("ASSEMBLE", "JOINTS");
         assert_eq!(joints.first().copied(), Some("joint.create"));
@@ -2606,16 +2557,24 @@ mod tests {
     #[test]
     fn insert_design_is_on_the_assemble_panel_and_inserts_a_saved_part() {
         use serde_json::json;
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         assert!(layout("ASSEMBLE", "COMPONENTS", &specs).unwrap().0.iter().any(|c| c.id == "component.insert_design"));
         let mut h = crate::scenario::Harness::new();
         let part = h.dir.join("part1.solidcraft");
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
         s.execute("file.save", &json!({"path": part})).unwrap();
         s.execute("file.export", &json!({"path": h.dir.join("part2.step")})).unwrap();
         h.step(&json!({"choose_file": "part1.solidcraft"})).unwrap();
         h.step(&json!({"start": "component.insert_design"})).unwrap();
+        // The picked design waits in Insert Design's options panel; OK inserts it.
+        for _ in 0..600 {
+            if h.app.dialog.is_some() {
+                break;
+            }
+            h.frames(1);
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         // The file pick and the insert finish on later frames; wait for them like the STEP case below
         // instead of assuming three frames is enough on a loaded machine.
         for _ in 0..600 {
@@ -2768,6 +2727,36 @@ mod tests {
         for section in SECTIONS.iter().filter(|s| s.panel == "SKETCH") {
             assert!(!section.ids.contains(&"sketch.move3d"), "{}/{} must not offer sketch.move3d on the ribbon", section.tab, section.panel);
         }
+    }
+
+    /// No ribbon panel offers an agent-only command, even one whose spec names a ribbon place.
+    /// Agents, scripts and MCP still run them.
+    #[test]
+    fn agent_only_commands_are_on_no_ribbon_panel() {
+        let specs = solidcraft_engine_app::command_specs();
+        for id in AGENT_ONLY {
+            let spec = solidcraft_engine_app::find_command(id).unwrap_or_else(|| panic!("{id} must stay a command for agents"));
+            assert_eq!(destination(spec), None, "{id}");
+            for section in SECTIONS {
+                let (commands, _) = layout(section.tab, section.panel, &specs).unwrap();
+                assert!(!commands.iter().any(|c| c.id == *id), "{}/{} must not offer {id}", section.tab, section.panel);
+            }
+        }
+    }
+
+    /// Offset Curve has its dialog (#22414), so people find it in SURFACE/CREATE's menu, with its
+    /// icon, after the promoted buttons (the buttons people already have stay as they were).
+    #[test]
+    fn offset_curve_is_in_the_surface_create_menu() {
+        let specs = solidcraft_engine_app::command_specs();
+        let command = solidcraft_engine_app::find_command("surface.offset_curve").unwrap();
+        assert!(!AGENT_ONLY.contains(&"surface.offset_curve"));
+        assert_eq!(destination(command), Some(("SURFACE", "CREATE")));
+        assert_eq!(command.icon, "surface_offset_curve");
+        let (commands, promoted) = layout("SURFACE", "CREATE", &specs).unwrap();
+        let ids: Vec<&str> = commands.iter().map(|c| c.id).collect();
+        assert_eq!(ids.get(..promoted), Some(&["surface.extrude", "surface.revolve", "surface.sweep", "surface.loft"][..]), "{ids:?}");
+        assert!(ids.iter().skip(promoted).any(|id| *id == "surface.offset_curve"), "{ids:?}");
     }
 
     /// Every view icon colour reads as a 3:1 graphic on its theme's panel, and view kinds map to
@@ -3108,7 +3097,7 @@ mod tests {
                 assert!(!painted(&h, "Finish Sketch"));
                 if away == sheet {
                     assert!(crate::drawing_workspace::inspector_visible(&h.app));
-                    assert!(painted(&h, h.app.tr("cmd.drawing_sheet_set")), "the focused Sheet's property inspector paints instead");
+                    assert!(painted(&h, tr!(h.app, "cmd.drawing_sheet_set")), "the focused Sheet's property inspector paints instead");
                     h.app.preferences.workspace_follows_view = false;
                     assert!(crate::sketch_palette::editing(&h.app), "legacy switching retains the old global palette condition");
                     h.app.preferences.workspace_follows_view = true;

@@ -21,7 +21,7 @@ const WORKSPACES: [(&str, &str, &str); 5] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Product {
+pub(super) enum Product {
     Browser,
     History,
     Assistant,
@@ -178,7 +178,12 @@ impl Product {
     fn from_instance(instance: &InstanceId) -> PanelResult<Self> {
         Self::ALL.iter().copied().find(|product| product.id() == instance.0).ok_or_else(|| error(Rule::MissingTarget, "unknown application panel"))
     }
+    /// Offered in the current context and not hidden for the window's size.
     fn available(self, app: &crate::SolveApp) -> bool {
+        self.offered(app) && !app.shell.small_window.hides(self.id())
+    }
+    /// Offered in the current context, whatever the window's size.
+    fn offered(self, app: &crate::SolveApp) -> bool {
         if !crate::plugin_workspaces::builtin_available(app, self.id()) {
             return false;
         }
@@ -189,7 +194,13 @@ impl Product {
             Self::Timeline2d => false,
             Self::Assistant => crate::agent_chat::shown(app) && !app.preferences.agent_chat_popped,
             Self::RenderBrowser | Self::RenderLibrary | Self::RenderInspector | Self::RenderShots => render && !crate::render_ui::focused(app),
-            Self::SketchOptions => !render && (crate::sketch_palette::editing(app) || crate::sketch_palette::image_tool(app)),
+            Self::SketchOptions => {
+                !render
+                    && (crate::sketch_palette::editing(app)
+                        || crate::sketch_palette::image_tool(app)
+                        || crate::forms_prototype::card_shown(app)
+                        || crate::assemble_snap::bar_shown(app))
+            }
             Self::Bom => crate::bom_panel::available(app),
             Self::DrawingSheets => {
                 crate::drawing_workspace::active(app)
@@ -242,9 +253,11 @@ impl Product {
                 entries
             }
             Self::Assistant => vec![
+                ("follow-opened-tabs", "ui.agent_follow_opened_tabs_tip", "eye"),
                 ("new-chat", "ui.agent_chat_new", "new"),
                 #[cfg(not(target_arch = "wasm32"))]
                 ("export-chat", "ui.agent_chat_export", "export"),
+                (DELETE_NOTES, "cmd.design_notes.clear", "delete"),
             ],
             Self::RenderBrowser => vec![
                 ("by-object", "render.tree_by_object", "list"),
@@ -261,6 +274,7 @@ impl Product {
             Self::Browser => vec![("magnifier", "ui.browser_search_hint", "zoom")],
             Self::PartsLibrary => vec![
                 ("refresh", "parts_library.refresh", "update"),
+                ("sort", "parts_library.sort", "sort_by"),
                 ("choose-folder", "parts_library.choose_another", "folder"),
                 ("design-folder", "parts_library.design_folder", "open"),
             ],
@@ -268,7 +282,7 @@ impl Product {
         };
         entries.into_iter().map(|(id, key, icon)| HeaderActionSpec { id: ControlId(id.into()), label_key: key.into(), icon: icon.into() }).collect()
     }
-    fn presentation(self, app: &crate::SolveApp) -> PanelPresentation {
+    pub(super) fn presentation(self, app: &crate::SolveApp) -> PanelPresentation {
         if self == Self::SketchOptions {
             return crate::sketch_palette::shared_presentation(app).unwrap_or_else(|| self.empty_presentation());
         }
@@ -276,11 +290,7 @@ impl Product {
         if self == Self::Assistant {
             let waiting = app.agent_chat.waiting();
             let state = app.agent_chat.state();
-            presentation.status = Some(if waiting > 0 {
-                solidcraft_ui_text::format("ui.assistant_waiting", &[("count", &waiting.to_string())])
-            } else {
-                state.label().into()
-            });
+            presentation.status = Some(if waiting > 0 { tr!("ui.assistant_waiting", count = &waiting.to_string()) } else { state.label().into() });
             presentation.attention = waiting > 0
                 || matches!(state, crate::agent_chat::State::NeedsAuth | crate::agent_chat::State::Exited | crate::agent_chat::State::Failed);
         }
@@ -288,7 +298,7 @@ impl Product {
             presentation.title = crate::drawing_workspace::inspector_title(app).into();
         }
         if self == Self::Browser && crate::drawing_workspace::active(app) && app.session.drawing("drawing.inspect").is_ok() {
-            presentation.status = Some(app.tr("ui.drawing_browser_one_drawing").into());
+            presentation.status = Some(tr!(app, "ui.drawing_browser_one_drawing").into());
         }
         presentation.actions = match self {
             Self::History | Self::Timeline2d => crate::ui_kit::HistoryTransport::shown(app.preferences.history_play_button)
@@ -303,13 +313,23 @@ impl Product {
                         pressed: (*control == crate::ui_kit::HistoryTransport::Play).then_some(app.timeline_playback.is_some()),
                     }
                 })
+                // No header button: a row of the History list's ⋯ menu (T-7454).
+                .chain((self == Self::History && crate::timeline::history_is_list(app)).then(|| RuntimeAction {
+                    id: ControlId(SKETCH_CONTENTS.into()),
+                    label: tr!("prefs.history_sketch_contents").into(),
+                    enabled: true,
+                    disabled_reason: None,
+                    pressed: Some(app.preferences.history_sketch_contents),
+                }))
+                // The view buttons and the 2D options work in the bottom row only: History at a side, floating or in its own window offers none.
                 .chain(
                     self.header_actions()
                         .into_iter()
+                        .filter(|_| !crate::timeline::history_is_list(app))
                         .filter(|spec| [TIMELINE_SETTINGS, TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&spec.id.0.as_str()))
                         .map(|spec| RuntimeAction {
                             id: spec.id,
-                            label: solidcraft_ui_text::tr(&spec.label_key).into(),
+                            label: solidcraft_ui_text::tr_by_id(&spec.label_key).into(),
                             enabled: true,
                             disabled_reason: None,
                             pressed: None,
@@ -319,17 +339,29 @@ impl Product {
             Self::Assistant => self
                 .header_actions()
                 .into_iter()
+                // Only a design that keeps notes has any to delete.
+                .filter(|action| action.id.0 != DELETE_NOTES || !app.session.doc.design_notes.entries.is_empty())
                 .map(|action| {
+                    let follow_action = action.id.0 == "follow-opened-tabs";
+                    let label_key = if follow_action && !app.preferences.agent_follow_opened_tabs {
+                        "ui.agent_follow_opened_tabs_off_tip"
+                    } else {
+                        action.label_key.as_str()
+                    };
                     #[cfg(not(target_arch = "wasm32"))]
                     let enabled = action.id.0 != "export-chat" || app.agent_chat.can_export_conversation();
                     #[cfg(target_arch = "wasm32")]
                     let enabled = true;
                     RuntimeAction {
+                        label: if action.id.0 == DELETE_NOTES {
+                            crate::agent_chat::delete_notes_label(app.session.doc.design_notes.entries.len())
+                        } else {
+                            solidcraft_ui_text::tr_by_id(label_key).into()
+                        },
                         id: action.id,
-                        label: solidcraft_ui_text::tr(&action.label_key).into(),
                         enabled,
-                        disabled_reason: (!enabled).then(|| solidcraft_ui_text::tr("ui.agent_chat_export_empty").into()),
-                        pressed: None,
+                        disabled_reason: (!enabled).then(|| tr!("ui.agent_chat_export_empty").into()),
+                        pressed: follow_action.then_some(app.preferences.agent_follow_opened_tabs),
                     }
                 })
                 .collect(),
@@ -341,7 +373,7 @@ impl Product {
             .into_iter()
             .map(|(id, key, pressed)| RuntimeAction {
                 id: ControlId(id.into()),
-                label: solidcraft_ui_text::tr(key).into(),
+                label: solidcraft_ui_text::tr_by_id(key).into(),
                 enabled: true,
                 disabled_reason: None,
                 pressed: Some(pressed),
@@ -355,7 +387,7 @@ impl Product {
                         .enumerate()
                         .map(|(index, action)| RuntimeAction {
                             id: action.id,
-                            label: solidcraft_ui_text::tr(&action.label_key).into(),
+                            label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
                             enabled: true,
                             disabled_reason: None,
                             pressed: Some(mode == index),
@@ -372,7 +404,7 @@ impl Product {
                 inspector::shared_remove_available(app)
                     .then(|| RuntimeAction {
                         id: ControlId("remove".into()),
-                        label: solidcraft_ui_text::tr("render.inspector_remove").into(),
+                        label: tr!("render.inspector_remove").into(),
                         enabled: true,
                         disabled_reason: None,
                         pressed: None,
@@ -386,7 +418,7 @@ impl Product {
                     .into_iter()
                     .map(|action| RuntimeAction {
                         id: action.id,
-                        label: solidcraft_ui_text::tr(&action.label_key).into(),
+                        label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
                         enabled: true,
                         disabled_reason: None,
                         pressed: None,
@@ -395,13 +427,33 @@ impl Product {
             }
             Self::Browser => {
                 presentation.status = Some(crate::browser_search::body_count(app));
-                vec![RuntimeAction {
+                let search = RuntimeAction {
                     id: ControlId("magnifier".into()),
-                    label: solidcraft_ui_text::tr("ui.browser_search_hint").into(),
+                    label: tr!("ui.browser_search_hint").into(),
                     enabled: true,
                     disabled_reason: None,
                     pressed: Some(crate::browser_search::bar_shown(app)),
-                }]
+                };
+                // The view options have no header button, so they are rows of the panel's ⋯ menu,
+                // under a View heading.
+                presentation.menu_heading = Some(tr!("ui.tab_view").into());
+                let folds = crate::browser::MENU_FOLDS.map(|(id, label, _)| RuntimeAction {
+                    id: ControlId(id.into()),
+                    label: solidcraft_ui_text::tr_by_id(label).into(),
+                    enabled: true,
+                    disabled_reason: None,
+                    pressed: None,
+                });
+                std::iter::once(search)
+                    .chain(folds)
+                    .chain(crate::browser::menu_toggles(app).into_iter().map(|(id, label, on)| RuntimeAction {
+                        id: ControlId(id.into()),
+                        label: solidcraft_ui_text::tr_by_id(label).into(),
+                        enabled: true,
+                        disabled_reason: None,
+                        pressed: Some(on),
+                    }))
+                    .collect()
             }
             Self::PartsLibrary => {
                 presentation.status = crate::parts_library::status(app);
@@ -411,9 +463,9 @@ impl Product {
                         let enabled = action.id.0 != "design-folder" || app.session.path.is_some();
                         RuntimeAction {
                             id: action.id,
-                            label: solidcraft_ui_text::tr(&action.label_key).into(),
+                            label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
                             enabled,
-                            disabled_reason: (!enabled).then(|| solidcraft_ui_text::tr("parts_library.design_folder").into()),
+                            disabled_reason: (!enabled).then(|| tr!("parts_library.design_folder").into()),
                             pressed: None,
                         }
                     })
@@ -425,11 +477,12 @@ impl Product {
     }
     fn empty_presentation(self) -> PanelPresentation {
         PanelPresentation {
-            title: solidcraft_ui_text::tr(self.title_key()).into(),
+            title: solidcraft_ui_text::tr_by_id(self.title_key()).into(),
             icon: self.icon().into(),
             status: None,
             attention: false,
             actions: Vec::new(),
+            menu_heading: None,
         }
     }
 }
@@ -480,8 +533,9 @@ struct ProductionSnapshot {
     sketch_owner: Option<(DocumentId, u64)>,
     sketch_placement_attempt: Option<(u64, LogicalRect, u64)>,
     /// Canvas or Decal has shown the Sketch panel since it started in a sketch: the panel opens
-    /// and comes to the front once per run, so the tool's frame mode is in view (#18405).
-    image_tool_shown: bool,
+    /// and comes to the front once per run, so the tool's frame mode is in view (#18405), and
+    /// once more when it offers "Use fixed plane" for a refused face: `Some(true)` then (#37893).
+    image_tool_shown: Option<bool>,
     bom_focus_attempt: Option<(u64, LogicalRect)>,
     panel_addition_attempts: [Option<(u64, LogicalRect)>; Product::ALL.len()],
     visible: [bool; Product::ALL.len()],
@@ -512,13 +566,13 @@ impl ProductionState {
             visible: Product::all_map(|product| product.visible(app)),
             sketch_owner: None,
             sketch_placement_attempt: None,
-            image_tool_shown: false,
+            image_tool_shown: None,
             bom_focus_attempt: None,
             visibility: Default::default(),
             panels: Product::all_map(|product| PanelSnapshot {
                 product,
                 available: product.available(app),
-                fills: product == Product::Browser && crate::browser::holds_compact_history(app),
+                fills: panel_fills(app, product),
                 presentation: product.presentation(app),
                 extent: None,
             }),
@@ -564,7 +618,7 @@ fn enable_production_for(app: &mut crate::SolveApp, window: &str, pop_out: Optio
     let defaults = crate::prefs::Prefs::default();
     let settings = pop_out.unwrap_or(&app.panel_layout_preferences);
     let placement = if settings.record.is_none() { &app.preferences } else { &defaults };
-    let layout = default_layout(app, placement, workspace.clone(), &registry)?;
+    let layout = default_layout(app, placement, workspace.clone(), &registry, false)?;
     let mut runtime = PanelRuntime::new(
         LayoutService::new(
             registry,
@@ -616,7 +670,7 @@ fn enable_production_for(app: &mut crate::SolveApp, window: &str, pop_out: Optio
     let mut catalogue = commands::InMemoryCatalogue::default();
     for (id, name, suffix) in WORKSPACES {
         let workspace = WorkspaceId::new(id)?;
-        let layout = default_layout(app, &defaults, workspace.clone(), integration.runtime().layout().registry())?;
+        let layout = default_layout(app, &defaults, workspace.clone(), integration.runtime().layout().registry(), true)?;
         catalogue.register_builtin(name, &LayoutEnvelope::new(layout), integration.runtime().layout().registry())?;
         catalogue.register_workspace(commands::WorkspaceDescriptor {
             id: workspace,
@@ -668,10 +722,17 @@ pub(crate) fn refresh_production(app: &crate::SolveApp) -> PanelResult<()> {
     }
     for panel in &mut snapshot.panels {
         panel.available = panel.product.available(app);
-        panel.fills = panel.product == Product::Browser && crate::browser::holds_compact_history(app);
+        panel.fills = panel_fills(app, panel.product);
         panel.presentation = panel.product.presentation(app);
     }
     Ok(())
+}
+
+pub(super) fn document_stale(app: &crate::SolveApp) -> bool {
+    app.panel_runtime
+        .as_ref()
+        .and_then(|integration| integration.production.as_ref())
+        .is_some_and(|state| state.0.try_borrow().is_ok_and(|snapshot| snapshot.document.0 != app.session.document_id))
 }
 
 pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult<()> {
@@ -697,14 +758,21 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
         }
         match action.product {
             Product::History | Product::Timeline2d => {
-                if [TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&action.action.0.as_str()) {
+                if action.action.0 == SKETCH_CONTENTS {
+                    let on = !app.preferences.history_sketch_contents;
+                    crate::prefs::set(app, &json!({ "history_sketch_contents": on })).map_err(|reason| error(Rule::Availability, reason))?;
+                } else if [TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&action.action.0.as_str()) {
                     set_timeline_tall(app, action.action.0 == TIMELINE_EXPAND)?;
                 } else if let Some(control) = crate::ui_kit::HistoryTransport::WITH_PLAY.into_iter().find(|control| control.id() == action.action.0) {
                     crate::timeline::run_transport(app, control);
                 }
             }
             Product::Assistant => match action.action.0.as_str() {
+                "follow-opened-tabs" => {
+                    app.preferences.agent_follow_opened_tabs = !app.preferences.agent_follow_opened_tabs;
+                }
                 "new-chat" => crate::agent_chat::request_new_chat(app),
+                DELETE_NOTES => crate::agent_chat::delete_saved_notes(app),
                 #[cfg(not(target_arch = "wasm32"))]
                 "export-chat" => crate::agent_chat::request_export(&mut app.agent_chat),
                 _ => {}
@@ -733,12 +801,91 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
                     crate::drawing_workspace::start(app, "drawing.sheet.add");
                 }
             }
-            Product::Browser => crate::browser::magnifier(app),
+            Product::Browser => crate::browser::menu_action(app, &action.action.0).map_err(|reason| error(Rule::Availability, reason))?,
             Product::PartsLibrary => crate::parts_library::header_action(app, &action.action.0),
             Product::RenderShots | Product::SketchOptions | Product::Bom | Product::DrawingInspector => {}
         }
     }
     Ok(())
+}
+
+pub(super) fn shows_history_workspace(workspace: &str) -> bool {
+    WORKSPACES.iter().any(|(id, _, _)| *id == workspace && *id != "solidcraft.render")
+}
+
+pub(crate) fn after_layout_replace(app: &mut crate::SolveApp, reset: bool) -> PanelResult<()> {
+    let Some(integration) = app.panel_runtime.as_ref() else { return Ok(()) };
+    if integration.production.is_none() {
+        return Ok(());
+    }
+    let layout = integration.runtime().layout().layout();
+    if reset && shows_history_workspace(&layout.workspace.0) {
+        app.preferences.history_in_browser = false;
+    }
+    let browser_open = layout.instances.iter().find(|panel| panel.id.0 == Product::Browser.id()).map(|panel| panel.requested_open);
+    let history_open = layout.instances.iter().find(|panel| panel.id.0 == Product::History.id()).map(|panel| panel.requested_open);
+    if let Some(open) = browser_open {
+        app.ui.show_browser = open;
+    }
+    if let Some(open) = history_open {
+        app.ui.show_timeline = open;
+    }
+    refresh_production(app)
+}
+
+pub(crate) fn reopen_history_panel(app: &mut crate::SolveApp) -> PanelResult<()> {
+    let was_combined = app.preferences.history_in_browser;
+    let was_shown = app.ui.show_timeline;
+    app.preferences.history_in_browser = false;
+    app.ui.show_timeline = true;
+    let result: PanelResult<()> = (|| {
+        if app.panel_runtime.is_none() {
+            return Ok(());
+        }
+        refresh_production(app)?;
+        if let Some(integration) = app.panel_runtime.as_mut() {
+            integration.tick(&app.session)?;
+        }
+        let Some((id, kind, requested_open)) = app.panel_runtime().and_then(|runtime| {
+            runtime
+                .layout()
+                .layout()
+                .instances
+                .iter()
+                .find(|panel| panel.id.0 == Product::History.id())
+                .map(|panel| (panel.id.clone(), panel.kind.clone(), panel.requested_open))
+        }) else {
+            return Err(error(Rule::Availability, "History timeline panel is unavailable"));
+        };
+        if !requested_open {
+            app.dispatch_panel_layout(LayoutAction::Apply {
+                expected_revision: None,
+                mutations: vec![Mutation::Open { kind, instance: id.clone(), destination: None }],
+            })?;
+        }
+        if let Some(section) = app.panel_runtime().and_then(|runtime| runtime.layout().layout().containing(&id).ok()) {
+            let mut mutations = Vec::new();
+            if section.collapsed {
+                mutations.push(Mutation::Collapse { section: section.id.clone(), collapsed: false });
+            }
+            if section.active != id {
+                mutations.push(Mutation::Activate { instance: id });
+            }
+            if !mutations.is_empty() {
+                app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations })?;
+            }
+        }
+        if !crate::timeline::panel_open(app) {
+            return Err(error(Rule::Availability, "History timeline panel could not be opened"));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        app.preferences.history_in_browser = was_combined;
+        app.ui.show_timeline = was_shown;
+        let _ = refresh_production(app);
+    }
+    result
 }
 
 pub(crate) fn apply_placement_command(app: &mut crate::SolveApp, command: &str, params: &serde_json::Value) -> PanelResult<()> {
@@ -749,8 +896,15 @@ pub(crate) fn apply_placement_command(app: &mut crate::SolveApp, command: &str, 
                 app.preferences.history_in_browser = true;
                 return Ok(());
             }
+            let width = params.get("width").and_then(serde_json::Value::as_f64).map(|width| width as f32);
+            let collapsed = params.get("collapsed").and_then(serde_json::Value::as_bool).or(dock.map(|_| false));
+            let empty_request = dock.is_none() && width.is_none() && collapsed.is_none();
+            let reopen = dock.is_some() || collapsed == Some(false) || (empty_request && !crate::timeline::panel_open(app));
             let was_combined = app.preferences.history_in_browser;
-            if dock.is_some() {
+            if reopen {
+                super::app::ensure_production(app)?;
+                reopen_history_panel(app)?;
+            } else if dock.is_some() {
                 app.preferences.history_in_browser = false;
             }
             let zone = match dock {
@@ -758,8 +912,6 @@ pub(crate) fn apply_placement_command(app: &mut crate::SolveApp, command: &str, 
                 Some("left" | "under_browser") => Some(Zone::Left),
                 _ => None,
             };
-            let width = params.get("width").and_then(serde_json::Value::as_f64).map(|width| width as f32);
-            let collapsed = params.get("collapsed").and_then(serde_json::Value::as_bool).or(dock.map(|_| false));
             let result = place_compatibly(app, &[(Product::History, zone)], dock == Some("under_browser"), width, collapsed);
             if result.is_err() {
                 app.preferences.history_in_browser = was_combined;
@@ -1066,6 +1218,14 @@ fn open_bom(integration: &AppPanelRuntime, layout: &Layout, instance: InstanceId
     Ok(Mutation::Open { kind, instance, destination: Some(destination) })
 }
 
+/// The owner key the panel opens once for while Assemble mode runs (no sketch has this id).
+const ASSEMBLE_OWNER: u64 = u64::MAX;
+/// The owner key the panel opens once for while a Form is edited (no sketch has this id).
+const FORM_OWNER: u64 = u64::MAX - 1;
+/// The owner key the panel opens once for while Canvas or Decal, with no sketch open, offers
+/// "Use fixed plane" (no sketch has this id).
+const FIXED_PLANE_OWNER: u64 = u64::MAX - 2;
+
 fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     if !crate::plugin_workspaces::builtin_available(app, Product::SketchOptions.id()) {
         return Ok(());
@@ -1073,7 +1233,17 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     let Some(integration) = app.panel_runtime.as_ref() else { return Ok(()) };
     let Some(state) = integration.production.clone() else { return Ok(()) };
     let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "application panel visibility is borrowed"))?;
-    let Some(sketch) = app.session.active_sketch else {
+    let offered = crate::sketch_tools::fixed_plane_offered(app);
+    // Assemble mode shows its snap bar in the same panel, opened once per mode as for a sketch.
+    // Form mode's rows too.
+    let Some(sketch) = app
+        .session
+        .active_sketch
+        .or_else(|| crate::forms_prototype::card_shown(app).then_some(FORM_OWNER))
+        .or_else(|| crate::assemble_snap::bar_shown(app).then_some(ASSEMBLE_OWNER))
+        .or_else(|| offered.then_some(FIXED_PLANE_OWNER))
+    else {
+        snapshot.image_tool_shown = None;
         snapshot.sketch_owner = None;
         snapshot.sketch_placement_attempt = None;
         return Ok(());
@@ -1088,13 +1258,13 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     let existing = layout.instance(&instance).ok();
     // Canvas or Decal started in the sketch: open the panel and bring it to the front once, so the
     // tool's frame mode is in view even when the panel was closed, folded or behind another tab.
+    // The same once more when a face was refused, for the "Use fixed plane" it offers.
     let image_tool = crate::sketch_palette::image_tool(app);
     if !image_tool {
-        snapshot.image_tool_shown = false;
-    } else if !snapshot.image_tool_shown
-        && let Some(panel) = existing
+        snapshot.image_tool_shown = None;
+    } else if let Some(panel) = existing
+        && snapshot.image_tool_shown.replace(offered).is_none_or(|for_offer| offered && !for_offer)
     {
-        snapshot.image_tool_shown = true;
         let in_front = panel.requested_open && layout.containing(&instance).is_ok_and(|section| !section.collapsed && section.active == instance);
         if !in_front {
             let mutation = if panel.requested_open {
@@ -1163,16 +1333,79 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     }
 }
 
+/// A panel the window's size can hide: its instance id, icon and title, and whether it waits for
+/// the person's answer (then it shows as its button would show it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SizedPanel {
+    pub id: &'static str,
+    pub icon: &'static str,
+    pub title_key: &'static str,
+    pub waits: bool,
+}
+
+/// The open panels the window's size bears on: each docked side column's panels with the
+/// column's width, the left side's columns before the right side's, and the History with its
+/// band's height while it is docked along the bottom.
+pub(crate) struct SizedPanels {
+    pub columns: Vec<(Vec<SizedPanel>, f32)>,
+    pub history: Option<(SizedPanel, f32)>,
+}
+
+/// The panels the window's size bears on; none before the application's panels are in the
+/// shared host.
+pub(crate) fn sized_panels(app: &crate::SolveApp) -> Option<SizedPanels> {
+    let integration = app.panel_runtime.as_ref()?;
+    integration.production.as_ref()?;
+    let layout = integration.runtime().layout().layout();
+    let registry = integration.runtime().layout().registry();
+    // The History's tab icon is the Browser's; its button shows the History bar's Play instead.
+    let icon = |product: Product| if product == Product::History { "play" } else { product.icon() };
+    let waits = |product: Product| product == Product::Assistant && app.agent_chat.awaits_answer();
+    let sized = |product: Product| SizedPanel { id: product.id(), icon: icon(product), title_key: product.title_key(), waits: waits(product) };
+    let open = |id: &InstanceId| {
+        let product = Product::from_instance(id).ok()?;
+        let instance = layout.instance(id).ok()?;
+        (instance.requested_open && product.offered(app)).then_some(product)
+    };
+    let mut sides: Vec<&Column> = layout.columns.iter().filter(|column| column.zone.side()).collect();
+    sides.sort_by_key(|column| column.zone);
+    let columns = sides
+        .into_iter()
+        .filter_map(|column| {
+            let panels: Vec<SizedPanel> = layout
+                .sections
+                .iter()
+                .filter(|section| section.column.as_ref() == Some(&column.id) && section.location.zone() == column.zone)
+                .flat_map(|section| section.tabs.iter())
+                .filter_map(open)
+                .map(sized)
+                .collect();
+            (!panels.is_empty()).then_some((panels, column.width))
+        })
+        .collect();
+    let history_height = registry.get(&PanelKind::new(Product::History.kind()).ok()?).ok()?.fixed_bottom_height.unwrap_or_else(strip_height);
+    let history_id = InstanceId::new(Product::History.id()).ok()?;
+    let history = open(&history_id)
+        .filter(|_| layout.containing(&history_id).is_ok_and(|section| section.location.zone() == Zone::Bottom))
+        .map(|product| (sized(product), history_height));
+    Some(SizedPanels { columns, history })
+}
+
 /// The History header's view icon that raises the bottom row to the 2D Timeline's standard height (the 2D icon).
 pub(crate) const TIMELINE_EXPAND: &str = "timeline-expand";
 /// The view icon that lowers the row back to the one-row strip (the 1D icon).
 pub(crate) const TIMELINE_COLLAPSE: &str = "timeline-collapse";
 /// The 2D Timeline's header button that opens its options.
 pub(crate) const TIMELINE_SETTINGS: &str = "settings";
+/// The side History's ⋯ menu row that lists sketches' projections under them (T-7454).
+pub(crate) const SKETCH_CONTENTS: &str = "sketch-contents";
+/// The Assistant's ⋯ menu row that deletes the notes the design keeps (#33142).
+pub(crate) const DELETE_NOTES: &str = "delete-notes";
 
-/// The bottom History as a one-row strip: a 28-point chip and six-point inset on each side, plus the
-/// shared content slot's own symmetric two-point inset.
-fn strip_height() -> f32 {
+/// The height of a one-row strip docked along the bottom (the History, the Render shots): the
+/// strip's 28-point chip with a six-point inset on each side, and the shared content slot's own
+/// two-point inset, or a form header's height if that is more.
+pub(crate) fn strip_height() -> f32 {
     let tokens = solidcraft_theme::Tokens::get();
     tokens.form_header_height.max(tokens.space_24 + tokens.space_4 + 2.0 * tokens.space_6 + 2.0 * tokens.space_2)
 }
@@ -1205,6 +1438,20 @@ pub(super) fn history_row(integration: &AppPanelRuntime) -> (bool, bool) {
         let bottom = section.location.zone() == Zone::Bottom;
         (bottom, bottom && !section.collapsed && tall_height(section.size.height))
     })
+}
+
+/// Whether the History is open as a column at a side (at the left, or under the Browser), where
+/// it can list sketches under their features. The bottom row never does.
+pub(crate) fn history_at_side(app: &crate::SolveApp) -> bool {
+    crate::timeline::panel_open(app)
+        && app.panel_runtime.as_ref().is_some_and(|integration| {
+            integration
+                .runtime()
+                .layout()
+                .layout()
+                .containing(&InstanceId(Product::History.id().into()))
+                .is_ok_and(|section| section.location.zone() != Zone::Bottom)
+        })
 }
 
 /// Whether the History is a bottom row tall enough to be the 2D Timeline.
@@ -1330,20 +1577,39 @@ fn registry() -> PanelResult<PanelRegistry> {
                 &PanelKind::new(product.kind())?,
                 vec![(bottom_height, bottom_height), (MIN_DOCK_HEIGHT + chrome_2d, MAX_LOGICAL)],
             )?;
+            // A drag across that deadzone runs the view icon's switch, and its preview says so.
+            registry.set_bottom_height_actions(
+                &PanelKind::new(product.kind())?,
+                vec![ControlId(TIMELINE_COLLAPSE.into()), ControlId(TIMELINE_EXPAND.into())],
+            )?;
         }
     }
     Ok(registry)
 }
 
-fn default_layout(app: &crate::SolveApp, placement: &crate::prefs::Prefs, workspace: WorkspaceId, registry: &PanelRegistry) -> PanelResult<Layout> {
+fn default_layout(
+    app: &crate::SolveApp,
+    placement: &crate::prefs::Prefs,
+    workspace: WorkspaceId,
+    registry: &PanelRegistry,
+    builtin: bool,
+) -> PanelResult<Layout> {
     let mut layout = Layout::empty(workspace);
-    let vertical = app.ui.show_timeline && placement.timeline_left;
+    let vertical = (builtin || app.ui.show_timeline) && placement.timeline_left;
     let stacked = vertical && placement.timeline_under_browser;
     let share = placement.browser_share;
     let share = if (0.05..=0.95).contains(&share) { share } else { 0.5 };
     for product in Product::ALL.iter().copied() {
         let id = InstanceId::new(product.id())?;
-        let requested_open = product != Product::Bom && product.visible(app);
+        let requested_open = if builtin {
+            match product {
+                Product::Browser | Product::History => true,
+                Product::Bom => false,
+                _ => product.visible(app),
+            }
+        } else {
+            product != Product::Bom && product.visible(app)
+        };
         let kind = PanelKind::new(product.kind())?;
         let spec = registry.get(&kind)?;
         let zone = product.default_zone(placement);
@@ -1474,7 +1740,7 @@ impl PanelController for ProductionController {
         }) {
             Availability::Available
         } else {
-            Availability::Unavailable { reason: solidcraft_ui_text::tr("ui.panel_host.rule.availability").into() }
+            Availability::Unavailable { reason: tr!("ui.panel_host.rule.availability").into() }
         }
     }
     fn update(&mut self, _owner: &ContentOwner, _services: &mut ContentServices<'_>) -> PanelResult<()> {
@@ -1536,6 +1802,26 @@ impl PanelController for ProductionController {
         snapshot.actions.push_back(QueuedAction { document, product: self.product, action: action.clone() });
         Ok(())
     }
+}
+
+/// Whether a product's panel fills its side column: the Browser while it holds compact history, and,
+/// while docked at the left or right, the Parts library and a mode's card that asks to
+/// (`ContextualEnvironment::card_fills_column`). Floating or in a window, these two keep sizing to
+/// their content.
+fn panel_fills(app: &crate::SolveApp, product: Product) -> bool {
+    match product {
+        Product::Browser => crate::browser::holds_compact_history(app),
+        Product::PartsLibrary => docked_at_side(app, product),
+        Product::SketchOptions => crate::environment::card_env(app).is_some_and(|env| env.card_fills_column()) && docked_at_side(app, product),
+        _ => false,
+    }
+}
+
+/// Read from the runtime's committed layout, not the host frame being built, so a frame never depends on
+/// itself. A move into a side column fills it from the next frame: one frame of content height.
+fn docked_at_side(app: &crate::SolveApp, product: Product) -> bool {
+    let Ok(instance) = solidcraft_engine::panels::InstanceId::new(product.id()) else { return false };
+    app.panel_runtime().is_some_and(|runtime| runtime.layout().layout().containing(&instance).is_ok_and(|section| section.location.zone().side()))
 }
 
 #[derive(Debug)]
@@ -1760,6 +2046,9 @@ impl FramePanelContent for ProductionFrame<'_> {
     fn header_action_clicked(&mut self, instance: &InstanceId, action: &ControlId, button: egui::Rect) {
         if instance.0 == Product::History.id() && action.0 == TIMELINE_SETTINGS {
             crate::context_menu::open_for(self.app, button.left_bottom(), crate::context_menu::Target::Timeline2dOptions);
+        }
+        if instance.0 == Product::PartsLibrary.id() && action.0 == "sort" {
+            crate::context_menu::toggle_for(self.app, button, button.left_bottom(), crate::context_menu::Target::PartsLibrarySort);
         }
     }
 

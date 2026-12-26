@@ -7,10 +7,21 @@ use serde_json::Value;
 
 use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plain, valid_command_name, valid_id};
 
-pub const UI_VERSION: u32 = 1;
+#[path = "ui_controls.rs"]
+mod controls;
+pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
+
+/// 2 adds the `controls` widget: a tree of the app's own UI kit controls. 3 is a tree of calls to the
+/// kit's functions. The app can draw it, but it isn't offered yet: `ui-provider.describe` can't return
+/// a `controls` widget, so none of such a panel's entries would run (#36013).
+pub const UI_VERSION: u32 = 2;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
+/// Layout files have budgets independent of plugin.json.
+pub const MAX_LAYOUT_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_LAYOUT_FILES_BYTES: usize = 1024 * 1024;
+
 pub const MAX_ROWS: usize = 100_000;
 pub const MAX_CHART_SERIES: usize = 8;
 pub const MAX_CHART_POINTS: usize = 20_000;
@@ -35,7 +46,20 @@ pub struct PanelSpec {
     pub id: String,
     pub title: String,
     pub zones: Vec<DockZone>,
+    /// `false` keeps the panel out of the dock until the plugin calls `show-panel(id, true)`.
+    #[serde(default = "shown", skip_serializing_if = "is_shown")]
+    pub initially_visible: bool,
+    /// The height in points the panel opens at when it is first docked. The host clamps it to
+    /// its own bounds, and the user's resizing wins afterwards. Without it the host's default holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_height: Option<f32>,
     pub layout: Layout,
+}
+fn shown() -> bool {
+    true
+}
+fn is_shown(value: &bool) -> bool {
+    *value
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -71,6 +95,8 @@ pub enum Widget {
     Text(String),
     Progress(String),
     EmptyState(String),
+    /// A tree of the app's own UI kit controls (UI version 2).
+    Controls(ControlsSpec),
     Unknown,
 }
 impl<'de> Deserialize<'de> for Widget {
@@ -96,6 +122,7 @@ impl<'de> Deserialize<'de> for Widget {
             "text" => serde_json::from_value(payload).map(Self::Text),
             "progress" => serde_json::from_value(payload).map(Self::Progress),
             "empty-state" => serde_json::from_value(payload).map(Self::EmptyState),
+            "controls" => serde_json::from_value(payload).map(Self::Controls),
             _ => Ok(Self::Unknown),
         };
         result.map_err(serde::de::Error::custom)
@@ -152,6 +179,16 @@ pub struct ButtonSpec {
     pub label: String,
     pub icon: Option<String>,
     pub entry: String,
+    /// Omitted buttons remain enabled; bindings read the panel's data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<BindableBool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum BindableBool {
+    Literal(bool),
+    Binding { bind: String },
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -420,6 +457,34 @@ fn validate_placements(workspace: &WorkspaceSpec, panels: &[PanelSpec]) -> Resul
 }
 
 impl Declarations {
+    /// Package `.svg` icon paths named by panel buttons and toolbar buttons, with their manifest
+    /// field paths for `plugin.check`. Values not ending in `.svg` name the host icon registry.
+    pub fn panel_icons(&self) -> Vec<(String, String)> {
+        let mut icons = Vec::new();
+        for panel in &self.panels {
+            for (node_index, node) in panel.layout.nodes.iter().enumerate() {
+                match &node.widget {
+                    Widget::Button(spec) => {
+                        if let Some(icon) = spec.icon.as_deref().filter(|icon| icon.ends_with(".svg")) {
+                            let field = format!("runtime.ui.panels.{}.layout.nodes.{node_index}.widget.button.icon", panel.id);
+                            icons.push((field, icon.to_owned()));
+                        }
+                    }
+                    Widget::Toolbar(buttons) => {
+                        for (button_index, spec) in buttons.iter().enumerate() {
+                            if let Some(icon) = spec.icon.as_deref().filter(|icon| icon.ends_with(".svg")) {
+                                let field = format!("runtime.ui.panels.{}.layout.nodes.{node_index}.widget.toolbar.{button_index}.icon", panel.id);
+                                icons.push((field, icon.to_owned()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        icons
+    }
+
     pub fn validate(&self, runtime: &RuntimeManifest) -> Result<()> {
         check_bytes(self, "ui.declarations: at most 1 MiB")?;
         if self.panels.len() > MAX_PANELS {
@@ -436,7 +501,18 @@ impl Declarations {
             if panel.zones.iter().collect::<BTreeSet<_>>().len() != panel.zones.len() {
                 return Err(invalid("runtime.ui.panels.zones", "distinct dock zones required"));
             }
+            if panel.default_height.is_some_and(|height| !(height.is_finite() && height > 0.0)) {
+                return Err(invalid("runtime.ui.panels.default_height", "a positive number of points required"));
+            }
             panel.layout.validate(runtime)?;
+            let controls = panel.layout.nodes.iter().filter(|node| matches!(node.widget, Widget::Controls(_))).count();
+            if controls > 0 && self.ui_version < CONTROLS_SINCE {
+                return Err(invalid("runtime.ui.ui_version", "a controls widget needs ui_version 2"));
+            }
+            // Node ids, handles and events are per panel, so a panel has one tree.
+            if controls > 1 {
+                return Err(invalid("runtime.ui.controls", "at most one controls widget per panel"));
+            }
         }
         ids.clear();
         for workspace in &self.workspaces {
@@ -482,6 +558,7 @@ impl Declarations {
                 table.on_select.as_deref()
             }
             (Widget::Table(table), EventKind::Edit) if event.path == table.bind => table.on_edit.as_deref(),
+            (Widget::Controls(controls), _) => controls.entry_for(event),
             _ => None,
         }
         .ok_or_else(|| invalid("ui.event", "the widget has no declared action for this event"))?;
@@ -503,6 +580,8 @@ impl Layout {
                 Widget::Toolbar(buttons) => buttons.len(),
                 Widget::Form(form) => form.fields.len(),
                 Widget::Table(table) => table.columns.len(),
+                // serde_json's recursion limit bounds the walk before validation.
+                Widget::Controls(controls) => controls.count().saturating_sub(1),
                 _ => 0,
             })
         });
@@ -560,7 +639,8 @@ impl Layout {
         };
         let optional = |name: &Option<String>| name.as_deref().map_or(Ok(()), entry);
         let button = |button: &ButtonSpec| {
-            if !plain(&button.label, 240) || button.icon.as_ref().is_some_and(|icon| !plain(icon, 80)) {
+            let limit = if button.icon.as_deref().is_some_and(|icon| icon.ends_with(".svg")) { 240 } else { 80 };
+            if !plain(&button.label, 240) || button.icon.as_ref().is_some_and(|icon| !plain(icon, limit)) {
                 return Err(invalid("runtime.ui.label", "printable label required"));
             }
             entry(&button.entry)
@@ -628,6 +708,7 @@ impl Layout {
                 return Err(invalid("runtime.ui.text", "at most 4096 printable bytes"));
             }
             Some(Widget::Progress(path)) => check_path(path)?,
+            Some(Widget::Controls(controls)) => controls.validate(runtime)?,
             Some(Widget::Tabs(tabs)) if tabs.iter().any(|tab| !plain(&tab.label, 240)) => {
                 return Err(invalid("runtime.ui.tabs", "printable labels required"));
             }
@@ -778,4 +859,46 @@ impl PanelData {
     pub fn json(&self) -> Result<Value> {
         serde_json::to_value(&self.values).map_err(|error| HostError::InvalidInput { field: "ui.data".into(), reason: error.to_string() })
     }
+}
+
+/// Resolve only panel declarations: workspace placements refer to these same panels.
+pub(crate) fn resolve_layout_files(manifest: &mut Value, read: &mut impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Vec<(usize, String)>> {
+    let mut resolved = Vec::new();
+    let mut files = BTreeMap::<String, Value>::new();
+    let mut total = 0usize;
+    let Some(panels) = manifest.pointer_mut("/runtime/ui/panels").and_then(Value::as_array_mut) else { return Ok(resolved) };
+    for (index, panel) in panels.iter_mut().enumerate() {
+        let Some(layout) = panel.get_mut("layout") else { continue };
+        let Some(file) = layout.get("file") else { continue };
+        let file = file.as_str().ok_or_else(|| invalid("runtime.ui.layout.file", "must name a package file"))?.to_string();
+        let refuse = |reason: String| invalid(format!("layout {file}"), reason);
+        if layout.as_object().is_none_or(|o| o.len() != 1) {
+            return Err(refuse("file cannot be combined with inline layout fields".into()));
+        }
+        // Use the icon path alphabet and component rules, with a JSON extension.
+        let safe = file.strip_suffix(".json").is_some_and(|stem| crate::images::valid_path(&format!("{stem}.svg")));
+        if file.len() > 128 || !safe {
+            return Err(refuse("must be a relative .json path inside the package, with no . or .. components".into()));
+        }
+        let value = if let Some(value) = files.get(&file) {
+            value.clone()
+        } else {
+            let bytes = read(&file).map_err(|e| refuse(e.to_string()))?;
+            if bytes.len() > MAX_LAYOUT_FILE_BYTES {
+                return Err(refuse("layout file exceeds 256 KiB".into()));
+            }
+            total += bytes.len();
+            if total > MAX_LAYOUT_FILES_BYTES {
+                return Err(refuse("plugin layout files exceed 1 MiB in total".into()));
+            }
+            let value: Value = serde_json::from_slice(crate::without_byte_order_mark(&bytes)).map_err(|e| refuse(e.to_string()))?;
+            // Report a malformed layout against its file, before manifest deserialization.
+            serde_json::from_value::<Layout>(value.clone()).map_err(|e| refuse(e.to_string()))?;
+            files.insert(file.clone(), value.clone());
+            value
+        };
+        *layout = value;
+        resolved.push((index, file));
+    }
+    Ok(resolved)
 }

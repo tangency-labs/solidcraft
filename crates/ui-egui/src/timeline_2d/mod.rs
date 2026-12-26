@@ -22,7 +22,7 @@ pub(crate) fn option_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     use crate::prefs::Timeline2dUnsuppressMode::{RestoreState, UnsuppressAll};
     use crate::ui_kit::Item;
     let p = &app.preferences;
-    let tr = solidcraft_ui_text::tr;
+    let tr = solidcraft_ui_text::tr_by_id;
     let mode = |mode: crate::prefs::Timeline2dUnsuppressMode, key: &str| {
         let item = Item::action("ui.timeline2dUnsuppress", tr(key), "suppress").with(json!({ "mode": mode }));
         if p.timeline_2d_unsuppress_mode == mode { item.key("current") } else { item }
@@ -107,6 +107,34 @@ mod tests {
         assert_eq!(state.focused_joint(), None);
     }
 
+    /// Group Features asks for the new group's name, as in the 1D timeline.
+    #[test]
+    fn grouping_from_the_2d_timeline_asks_for_the_name() {
+        let mut h = Harness::new();
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"name": "Base", "length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("solid.box", json!({"name": "Lid", "length": 20, "width": 20, "height": 10, "corner": [30, 0, 0]})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "timeline_2d:Base"}})).unwrap();
+        // Past the double-click time: a double click opens the feature to edit.
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "ctrl": true})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click": {"handle": "timeline_2d:Lid"}, "button": "right"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": tr!("ui.timeline_2d_group_selection", count = "2")})).unwrap();
+        h.frames(2);
+        let group = h.app.session.doc.timeline_groups.first().expect("a group is made").id;
+        let rename = h.app.menu.rename.as_ref().expect("the name box opens");
+        assert!(matches!(rename.what, crate::context_menu::RenameWhat::TimelineGroup(g) if g == group));
+        h.step(&json!({"text": "Mounting"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.timeline_groups[0].name, "Mounting");
+    }
+
     /// A chip click selects the feature in the session, so Delete and the 3D view act on it, and a
     /// selection made elsewhere shows in the 2D Timeline.
     #[test]
@@ -189,6 +217,43 @@ mod tests {
         h.frames(3);
     }
 
+    /// Holds the bottom History's top edge dragged by `dy` points (positive is down) without letting
+    /// go, and returns the preview's rectangle and the 1D/2D switch label painted on it, if any.
+    fn hold_top_edge(h: &mut Harness, dy: f32) -> (egui::Rect, Option<&'static str>) {
+        use crate::panel_runtime::{HostControlTarget, HostPointerTarget};
+        let frame = h.app.universal_panel_frame().unwrap();
+        let section = frame.layout.sections.iter().find(|s| s.instance.0 == "history").unwrap().section.clone();
+        let edge = frame
+            .controls
+            .iter()
+            .find(|c| matches!(&c.target, HostControlTarget::Pointer(HostPointerTarget::Resize { section: s, .. }) if *s == section))
+            .unwrap();
+        let at = crate::panel_runtime::egui_rect(edge.bounds).center();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frame_with(vec![button(at, true)]);
+        for step in 1..=8 {
+            h.frame_with(vec![egui::Event::PointerMoved(at + egui::vec2(0.0, dy * step as f32 / 8.0))]);
+        }
+        let preview = h.app.universal_panel_frame().and_then(|frame| frame.preview.clone()).expect("the drag shows a preview");
+        let label = ["Show 1D Timeline", "Show 2D Timeline"]
+            .into_iter()
+            .find(|label| h.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == *label)));
+        (crate::panel_runtime::egui_rect(preview.bounds), label)
+    }
+
+    /// Lets go of a held panel edge where the pointer is.
+    fn release_pointer(h: &mut Harness) {
+        let at = h.ctx.input(|input| input.pointer.latest_pos()).unwrap_or_default();
+        h.frame_with(vec![egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        h.frames(3);
+    }
+
     /// Clicks the host control for `target` and lets the frame settle.
     fn click_control(h: &mut Harness, target: &crate::panel_runtime::HostControlTarget) {
         let frame = h.app.universal_panel_frame().unwrap();
@@ -198,9 +263,66 @@ mod tests {
         h.frames(3);
     }
 
+    /// Sets the History row's height in every layout the saved settings hold (each is JSON kept as text).
+    fn set_saved_history_height(value: &mut serde_json::Value, height: f32) -> usize {
+        match value {
+            serde_json::Value::Array(items) => items.iter_mut().map(|item| set_saved_history_height(item, height)).sum(),
+            serde_json::Value::Object(fields) => fields.values_mut().map(|field| set_saved_history_height(field, height)).sum(),
+            serde_json::Value::String(text) => {
+                let Ok(mut record) = serde_json::from_str::<serde_json::Value>(text) else { return 0 };
+                let Some(sections) = record.pointer_mut("/layout/sections").and_then(|sections| sections.as_array_mut()) else { return 0 };
+                let mut changed = 0;
+                for section in sections.iter_mut().filter(|s| s["tabs"].as_array().is_some_and(|tabs| tabs.contains(&json!("history")))) {
+                    section["size"]["height"] = json!(height);
+                    changed += 1;
+                }
+                *text = record.to_string();
+                changed
+            }
+            _ => 0,
+        }
+    }
+
+    /// Settings saved by a version whose 2D Timeline went down to one row open in the view they were
+    /// saved in: a height below today's two rows comes back as two rows, the others as they were.
+    #[test]
+    fn a_saved_history_height_opens_in_the_view_it_was_saved_in() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.frames(4);
+        let two_rows = canvas::MIN_DOCK_HEIGHT + panel_rect(&h, "history").unwrap().height() - grid_height(&h);
+        let tall: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+        h.app.preferences.timeline_2d = false;
+        h.frames(4);
+        let strip = panel_rect(&h, "history").unwrap().height();
+        let low: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+
+        let one_row = two_rows - canvas::ROW_HEIGHT;
+        for (settings, saved, opens, is_2d) in [
+            (&tall, one_row, two_rows, true),
+            (&tall, 170.0, two_rows, true),
+            (&tall, two_rows + 10.0, two_rows + 10.0, true),
+            (&low, strip, strip, false),
+        ] {
+            let mut settings = settings.clone();
+            assert!(set_saved_history_height(&mut settings, saved) > 0, "the settings hold the History row");
+            *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            h.app.load_prefs(&settings.to_string());
+            h.app.home.open = false;
+            h.frames(4);
+            assert_eq!(panel_rect(&h, "history").unwrap().height(), opens, "saved at {saved}");
+            assert_eq!(crate::panel_runtime::timeline_tall(&h.app), is_2d, "saved at {saved}");
+            assert_eq!(h.app.preferences.timeline_2d, is_2d, "saved at {saved}");
+        }
+    }
+
     /// The bottom History is the 2D Timeline once its row is tall: the preference raises it to the
     /// standard height, its top edge resizes it (skipping the gap below the 2D minimum, where it
-    /// snaps back to the one-row strip), and turning the preference off lowers it.
+    /// snaps back to the one-row strip), and turning the preference off lowers it. Across that gap
+    /// the row keeps the view it has until the drag is well past the middle (hysteresis), and while
+    /// a release would switch, the preview shows the switch's label.
     #[test]
     fn test_timeline_2d_is_the_history_panel_taller_and_resizes() {
         let mut h = Harness::new();
@@ -214,9 +336,36 @@ mod tests {
 
         drag_top_edge(&mut h, -60.0);
         assert_eq!(panel_rect(&h, "history").unwrap().height(), start.height() + 60.0);
-        drag_top_edge(&mut h, 300.0);
-        assert!(!crate::panel_runtime::timeline_tall(&h.app), "dragged into the gap it snaps to the strip");
+        let chrome = panel_rect(&h, "history").unwrap().height() - grid_height(&h);
+        let two_rows = canvas::MIN_DOCK_HEIGHT + chrome;
+        h.app.preferences.timeline_2d = false;
+        h.frames(4);
+        let strip = panel_rect(&h, "history").unwrap().height();
+        h.app.preferences.timeline_2d = true;
+        h.frames(4);
+        let gap = two_rows - strip;
+
+        // From 2D, a drag into the middle of the gap stops at two rows and stays 2D.
+        let tall = panel_rect(&h, "history").unwrap().height();
+        drag_top_edge(&mut h, tall - (strip + gap / 2.0));
+        assert!(crate::panel_runtime::timeline_tall(&h.app));
+        assert_eq!(grid_height(&h), canvas::MIN_DOCK_HEIGHT, "two rows at least");
+        // Near the strip the preview drops to it and names the switch; nothing switches before release.
+        let (shown, label) = hold_top_edge(&mut h, two_rows - (strip + gap * 0.1));
+        assert_eq!((shown.height(), label), (strip, Some("Show 1D Timeline")));
+        assert!(crate::panel_runtime::timeline_tall(&h.app));
+        release_pointer(&mut h);
+        assert!(!crate::panel_runtime::timeline_tall(&h.app), "released near the strip it switches to 1D");
         assert!(!h.app.preferences.timeline_2d, "the preference follows the row");
+
+        // From 1D, the same middle keeps the strip; near the 2D minimum it switches, labelled.
+        drag_top_edge(&mut h, -gap / 2.0);
+        assert!(!crate::panel_runtime::timeline_tall(&h.app), "the middle of the gap keeps the strip");
+        let (shown, label) = hold_top_edge(&mut h, -gap * 0.9);
+        assert_eq!((shown.height(), label), (two_rows, Some("Show 2D Timeline")));
+        release_pointer(&mut h);
+        assert!(crate::panel_runtime::timeline_tall(&h.app) && h.app.preferences.timeline_2d);
+        assert_eq!(grid_height(&h), canvas::MIN_DOCK_HEIGHT);
 
         h.app.preferences.timeline_2d = true;
         h.frames(4);
@@ -252,9 +401,9 @@ mod tests {
         assert_eq!(collapsed_strip_title(true, 200.0, width), Some("Modelovací prvky"));
         assert_eq!(collapsed_strip_title(true, 60.0, width), Some("Modelování"));
         assert_eq!(collapsed_strip_title(true, 30.0, width), None);
-        assert_eq!(solidcraft_ui_text::format("ui.timeline_2d_steps_badge", &[("count", "3")]), "Kroky: 3");
-        assert_eq!(solidcraft_ui_text::format("ui.timeline_2d_joints_badge", &[("count", "2")]), "Spoje: 2");
-        assert_eq!(solidcraft_ui_text::format("ui.timeline_2d_active_summary", &[("active", "2"), ("total", "3")]), "Aktivní: 2 / 3");
+        assert_eq!(tr!("ui.timeline_2d_steps_badge", count = "3"), "Kroky: 3");
+        assert_eq!(tr!("ui.timeline_2d_joints_badge", count = "2"), "Spoje: 2");
+        assert_eq!(tr!("ui.timeline_2d_active_summary", active = "2", total = "3"), "Aktivní: 2 / 3");
     }
 
     /// A corridor is checked outward from the feature and stops at the first move that fails,
@@ -291,7 +440,7 @@ mod tests {
     /// design as it was.
     #[test]
     fn a_checked_corridor_narrows_to_the_moves_that_work() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0]})).unwrap();
         s.execute("solid.fillet", &json!({"edges": [[5, 0, 10]], "radius": 1})).unwrap();
@@ -331,7 +480,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let gid = res["group"].as_u64().unwrap();
+        let gid = solidcraft_engine::doc::ids::ObjectId::from_json(&res["group"]).unwrap();
 
         let mut d = crate::dialogs::Dialog::rename_group(gid, "Group 1");
         assert_eq!(crate::dialogs::report_title(&d), "RENAME GROUP");
@@ -342,7 +491,7 @@ mod tests {
         let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].0, "timeline.rename_group");
-        assert_eq!(cmds[0].1["group"], gid);
+        assert_eq!(cmds[0].1["group"], json!(gid));
         assert_eq!(cmds[0].1["name"], "Custom Assembly");
 
         h.app.dialog = Some(d);
@@ -374,7 +523,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let gid = res["group"].as_u64().unwrap();
+        let gid = solidcraft_engine::doc::ids::ObjectId::from_json(&res["group"]).unwrap();
 
         // Simulate folder deletion with confirmation dialog (ConfirmDelete with group id attached)
         let contents = crate::timeline_left::folder_features(&h.app, &[gid]);
@@ -402,6 +551,191 @@ mod tests {
         // Group and features are now removed
         assert!(!h.app.session.doc.timeline_groups.iter().any(|g| g.id == gid), "Group must be removed after confirmation");
         assert!(!h.app.session.doc.features.iter().any(|f| f.id == f0), "Feature must be removed after confirmation");
+    }
+
+    #[test]
+    fn repaints_reuse_history_until_the_design_changes() {
+        let mut h = Harness::new();
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name": "Base", "length": 10, "width": 10, "height": 10})).unwrap();
+        let base = h.app.session.doc.features[0].id;
+        let checked = || canvas::FEATURES_CHECKED.with(std::cell::Cell::get);
+        let start = checked();
+        h.frames(2);
+        assert_eq!(checked() - start, 1, "discover the box's tracks once");
+        h.app.run("select.set", json!({"items": [{"type": "feature", "id": base}]})).unwrap();
+        h.frames(3);
+        assert_eq!(checked() - start, 1, "selection and repaint reuse the analysis");
+
+        h.app.run("timeline.rename", json!({"feature": base, "name": "Frame"})).unwrap();
+        h.frames(2);
+        assert_eq!(checked() - start, 2);
+        assert!(crate::scenario::handle_at("timeline_2d:Frame").is_some());
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(checked() - start, 3);
+        assert!(crate::scenario::handle_at("timeline_2d:Base").is_some());
+    }
+
+    #[test]
+    fn opening_or_scrolling_a_long_timeline_checks_the_visible_steps_first() {
+        use crate::panel_runtime::{HostControlTarget, HostPointerTarget};
+        use solidcraft_engine::panels::{ControlId, InstanceId};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"name": "First", "length": 5, "width": 5, "height": 5})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
+        let first = doc.features[0].clone();
+        for i in 1..256 {
+            doc.features.push(solidcraft_engine::doc::Feature { id: first.id + i, name: format!("Step {i}"), ..first.clone() });
+        }
+        h.frames(3);
+        assert!(panel_rect(&h, "history").is_some());
+        assert!(crate::scenario::handle_at("timeline_2d:First").is_none());
+        let checked = || canvas::FEATURES_CHECKED.with(std::cell::Cell::get);
+        let start = checked();
+        let expand = HostPointerTarget::HeaderAction { instance: InstanceId("history".into()), action: ControlId("timeline-expand".into()) };
+        click_control(&mut h, &HostControlTarget::Pointer(expand));
+        assert!(crate::scenario::handle_at("timeline_2d:First").is_some());
+        assert!(checked() - start < 256, "opening the dock must not analyze the entire model");
+
+        let uid = Some(h.app.session.uid);
+        let mut state = state::Timeline2DState::load_scoped(&h.ctx, uid);
+        state.scroll_x = 256.0 * canvas::COL_WIDTH;
+        state.store_scoped(&h.ctx, uid);
+        h.frame();
+        assert!(crate::scenario::handle_at("timeline_2d:Step 255").is_some());
+        assert!(checked() - start < 256, "jumping to the last columns must not analyze the intervening steps");
+    }
+
+    /// A mouse wheel reports lines: one step pans the track by a line's points, not by one point.
+    #[test]
+    fn a_shift_wheel_step_pans_the_long_timeline_by_a_line() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name": "First", "length": 5, "width": 5, "height": 5})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
+        let first = doc.features[0].clone();
+        for i in 1..64 {
+            doc.features.push(solidcraft_engine::doc::Feature { id: first.id + i, name: format!("Step {i}"), ..first.clone() });
+        }
+        h.frames(3);
+        let uid = Some(h.app.session.uid);
+        let chip = crate::scenario::handle_at("timeline_2d:First").unwrap();
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let before = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(egui::pos2(chip.x, chip.y))], shift);
+        let wheel = egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            modifiers: shift,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with_modifiers(vec![wheel], shift);
+        let line = h.ctx.options(|o| o.input_options.line_scroll_speed);
+        let after = state::Timeline2DState::load_scoped(&h.ctx, uid).scroll_x;
+        assert!(line > 1.0 && (after - before - line).abs() < 1e-3, "{before} -> {after}, a line is {line}");
+    }
+
+    #[test]
+    fn wheel_scrolling_stops_at_both_vertical_edges_without_bouncing() {
+        let mut state = state::Timeline2DState::default();
+        for (max, start, delta, expected) in [(200.0, 10.0, 40.0, 0.0), (200.0, 190.0, -40.0, 200.0), (0.0, 0.0, 40.0, 0.0)] {
+            state.scroll_y = start;
+            state.overscroll_y = 5.0;
+            for _ in 0..4 {
+                state.scroll_wheel_y(delta, max, true);
+                assert_eq!(state.scroll_y, expected);
+                assert_eq!(state.overscroll_y, 0.0);
+            }
+        }
+        state.scroll_y = 0.0;
+        state.scroll_wheel_y(-40.0, 200.0, true);
+        assert_eq!(state.scroll_y, 40.0, "wheel can move away from the edge");
+        state.scroll_wheel_y(80.0, 200.0, false);
+        assert_eq!(state.scroll_y, 0.0);
+        assert_eq!(state.overscroll_y, -14.0, "continuous trackpad overscroll remains available");
+        state.scroll_wheel_y(40.0, 200.0, true);
+        assert_eq!(state.overscroll_y, 0.0, "wheel clears leftover elastic displacement");
+    }
+
+    #[test]
+    fn only_identified_continuous_point_gestures_keep_elastic_edges() {
+        use egui::{MouseWheelSource as Source, MouseWheelUnit as Unit};
+
+        for source in [Source::Wheel, Source::Unknown, Source::Trackpad, Source::Momentum] {
+            for unit in [Unit::Line, Unit::Page, Unit::Point] {
+                let discrete = state::discrete_wheel(unit, source);
+                let elastic = unit == Unit::Point && matches!(source, Source::Trackpad | Source::Momentum);
+                assert_eq!(discrete, !elastic);
+                for max in [0.0, 200.0] {
+                    for (start, delta) in [(0.0, 40.0), (max, -40.0)] {
+                        let mut timeline = state::Timeline2DState { scroll_y: start, ..Default::default() };
+                        timeline.scroll_wheel_y(delta, max, discrete);
+                        assert_eq!(timeline.scroll_y, start);
+                        assert_eq!(timeline.overscroll_y, if elastic { -delta * 0.35 } else { 0.0 });
+                    }
+                }
+                let mut timeline = state::Timeline2DState::default();
+                timeline.scroll_wheel_y(-40.0, 200.0, discrete);
+                assert_eq!(timeline.scroll_y, 40.0, "pixel-sized movement is unchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_mouse_wheel_does_not_move_a_timeline_that_fits() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.app.run("solid.box", json!({"name":"First","length":5,"width":5,"height":5})).unwrap();
+        h.frames(3);
+        let uid = Some(h.app.session.uid);
+        let chip = crate::scenario::handle_at("timeline_2d:First").unwrap();
+        let modifiers = egui::Modifiers::NONE;
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(chip)], modifiers);
+        for (source, unit, delta) in [
+            (egui::MouseWheelSource::Wheel, egui::MouseWheelUnit::Line, 1.0),
+            (egui::MouseWheelSource::Unknown, egui::MouseWheelUnit::Point, -40.0),
+            (egui::MouseWheelSource::Unknown, egui::MouseWheelUnit::Point, 40.0),
+        ] {
+            let wheel = egui::Event::MouseWheel { source, unit, delta: egui::vec2(0.0, delta), modifiers, phase: egui::TouchPhase::Move };
+            h.frame_with_modifiers(vec![wheel], modifiers);
+            let state = state::Timeline2DState::load_scoped(&h.ctx, uid);
+            assert_eq!(state.scroll_y, 0.0);
+            assert_eq!(state.overscroll_y, 0.0);
+        }
+    }
+
+    #[test]
+    fn component_tracks_keep_changed_and_removed_bodies_after_a_reorder() {
+        use std::sync::Arc;
+        let mut h = Harness::new();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            h.app.run("solid.box", json!({"name": name, "length": 5, "width": 5, "height": 5, "corner": [x, 0, 0]})).unwrap();
+        }
+        let s = &mut h.app.session;
+        let previous = s.model.results[0].state.bodies[0].clone();
+        let current = s.model.results[1].state.bodies[1].clone();
+        let body = |source: &solidcraft_engine::doc::ModelBody, name: &str, owner| {
+            let mut b = source.clone();
+            b.name = name.into();
+            b.transferred = true;
+            b.component = owner;
+            b
+        };
+        // A saved state may have repeated names. A lookup by name still takes its first match.
+        Arc::make_mut(&mut s.model.results[0].state).bodies =
+            vec![body(&previous, "Gone", 1), body(&previous, "Moved", 2), body(&previous, "Same", 3)];
+        Arc::make_mut(&mut s.model.results[1].state).bodies =
+            vec![body(&previous, "Same", 3), body(&current, "Moved", 4), body(&previous, "Moved", 5), body(&previous, "New", 6)];
+        let f = &s.doc.features[1];
+        assert_eq!(canvas::feature_affected_components(&s.doc, Some(&s.model), f), [0, 1, 2, 4, 6]);
+        let (rows, _) = canvas::discover_component_tracks(&h.app);
+        assert_eq!(rows, [0, 1, 2, 3, 4, 6], "undeclared rows appear in first-use order across both steps");
     }
 
     /// Verifies rendering of multi-component feature chips and vertical connector lines across tracks.
@@ -1241,10 +1575,10 @@ mod tests {
         h.call("ui.resize", json!({"width": 1400, "height": 900}));
         h.frames(2);
 
-        // 1. Verify minimum height leaves scrollbar clearance below the first row
-        let one_row_bottom = canvas::HEADER_TOTAL_HEIGHT + canvas::ROW_HEIGHT;
-        assert_eq!(canvas::MIN_DOCK_HEIGHT, one_row_bottom + canvas::SCROLLBAR_RESERVE_HEIGHT);
-        assert!(canvas::MIN_DOCK_HEIGHT >= one_row_bottom + 8.0);
+        // 1. Verify minimum height shows two rows and leaves scrollbar clearance below them
+        let two_rows_bottom = canvas::HEADER_TOTAL_HEIGHT + 2.0 * canvas::ROW_HEIGHT;
+        assert_eq!(canvas::MIN_DOCK_HEIGHT, two_rows_bottom + canvas::SCROLLBAR_RESERVE_HEIGHT);
+        assert!(canvas::MIN_DOCK_HEIGHT >= two_rows_bottom + 8.0);
 
         // Dragging the top edge all the way down stops at the minimum height
         drag_top_edge(&mut h, 120.0);

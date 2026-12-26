@@ -2,6 +2,7 @@
 """Select the workspace packages a pull request affects.
 
 Usage: affected.py --paths FILE [--metadata FILE] [--github-output FILE] [--owners]
+       affected.py --test-targets [PACKAGE ...] [--metadata FILE]
 
 FILE holds the changed paths relative to the repository root, separated by NUL (git diff -z);
 "-" reads standard input. --metadata is the output of `cargo metadata --no-deps
@@ -17,26 +18,37 @@ Prints and optionally appends to $GITHUB_OUTPUT:
 A changed file maps to the package whose directory holds it. The packages that depend on those
 (directly or not, dev-dependencies included) are added. Test data under tests/ maps to the
 packages that read it, a vendored crates.io patch (vendor/, see VENDOR_USES) to the packages
-that use it, and a root file or folder a crate embeds to that crate. Anything that can change
-every package (the vendored kernel in `solidcore/`, a vendored tree no mapping names), or that no
-package owns,
+that use it, and a root file or folder a crate embeds to that crate. A change in a crate of the
+vendored kernel (`solidcore/crates/`) maps to the packages that use that crate, directly or
+through other solidcore crates (see SOLIDCORE below). Anything that can change every package
+(solidcore's workspace manifest, a vendored tree no mapping names), or that no package owns,
 selects the full workspace. Documentation,
 packaging, the other workflows and the GitHub bots' scripts are ignored: when only those change,
 nothing is selected and full is false, which CI reads as "no code changed" (on pull requests and
 on pushes to main alike).
+
+--test-targets prints the cargo target flags that build the given packages' tests: `--bins
+--tests` always, and `--lib` only when one of them has a library. Cargo refuses `--lib` when no
+selected package has one ("no library targets found in package"), as for the app package
+`solidcraft`, which is binaries only. No package (the whole workspace) gets all three.
 """
 import argparse
 import json
+import os
+import re
 import subprocess
 import sys
+import tomllib
 
-# Changes here can affect every package. The CI workflow itself is one; other workflows are not.
+# Changes here can affect every package. The CI workflow and the Windows check it calls are two;
+# other workflows are not.
 FULL_PREFIXES = (".cargo/", ".config/", "scripts/")
-FULL_FILES = ("Cargo.toml", "Cargo.lock", ".github/workflows/ci.yml")
+FULL_FILES = ("Cargo.toml", "Cargo.lock", ".github/workflows/ci.yml", ".github/workflows/windows-check.yml")
 # Changes here affect no code: documentation, packaging, the other workflows and GitHub settings,
 # and the GitHub bots' scripts (tested in the repository checks). Root *.md files too, unless
-# embedded (below).
-IGNORED_PREFIXES = ("docs/", "packaging/", ".github/", "scripts/claim/", "scripts/triage/")
+# embedded (below). The TypeScript client (typescript/) is no Rust package: Select checks'
+# `typescript` runs its own tests for it.
+IGNORED_PREFIXES = ("docs/", "packaging/", ".github/", "scripts/claim/", "scripts/triage/", "typescript/")
 IGNORED_FILES = ("vendor/README.md",)
 # Root files that a crate embeds (include_str!), so they are not ignorable documentation.
 EMBEDDED = {
@@ -53,6 +65,8 @@ EMBEDDED_PREFIXES = {
     "skills/": ("solidcraft-mcp",),
     ".agents/skills/": ("xtask",),
     ".claude/skills": ("xtask",),
+    # The pending attribution notes: xtask checks and folds them (xtask pending, assets).
+    "attribution/": ("xtask",),
 }
 # Test data and the package directories whose tests (or xtask) read it. Any other folder under
 # tests/ selects the full workspace.
@@ -62,11 +76,34 @@ TEST_DATA = {
     "tests/taper/": ("crates/engine/",),
     "tests/oracle/": ("apps/solidcraft-cli/", "xtask/"),
     "tests/action_matrix/": ("apps/solidcraft-cli/", "crates/engine/", "xtask/"),
+    "tests/units/": ("crates/engine/",),
+    # The kernel cases (and their EXEMPT list): the kernel rig grades them in its own job; these
+    # packages' tests read them too.
+    "tests/kernel-cases/": ("apps/solidcraft-cli/", "crates/cadmpeg/", "crates/engine/", "crates/io/",
+                            "crates/kernel-solidcore/", "xtask/"),
 }
 # Vendored crates.io patches (vendor/<tree>/) and the dependency names through which workspace
-# packages reach them: egui's tree (vendor/egui/, git subtree) through any of its crates. A vendored tree no entry names, such
-# as the kernel in `solidcore/`, selects the full workspace: a kernel change reaches every
-# package, so a change to it is not narrowed to the packages that depend on one crate.
+# packages reach them: egui's tree (vendor/egui/, git subtree) through any of its crates. A vendored
+# tree no entry names selects the full workspace.
+# The kernel in `solidcore/` is its own Cargo workspace, which this workspace's packages use by
+# path. A change in a solidcore crate (solidcore/crates/<dir>/) selects the workspace packages that
+# depend on that crate or on any solidcore crate that depends on it (read from solidcore's
+# manifests), and the packages whose sources name a file in it (`#[path]`, include_str!). SolidCore
+# checks test solidcore itself. Its workspace manifest selects the full workspace; its own
+# lockfile, toolchain and lint settings, docs and plan are read by no workspace build or test
+# (SolidCore checks use them) except the files SOLIDCORE_READERS names; any other file there
+# selects the full workspace.
+SOLIDCORE = "solidcore/"
+SOLIDCORE_FULL_FILES = ("solidcore/Cargo.toml",)
+SOLIDCORE_IGNORED_PREFIXES = ("solidcore/docs/", "solidcore/plan/", "solidcore/.github/")
+SOLIDCORE_IGNORED_FILES = ("solidcore/rust-toolchain.toml", "solidcore/clippy.toml", "solidcore/rustfmt.toml",
+                           "solidcore/deny.toml", "solidcore/layers.toml", "solidcore/LICENSE", "solidcore/NOTICE")
+# solidcore/ files a workspace package reads: crates/io's build script hashes solidcore's lockfile
+# (and manifest), xtask's layer check reads the public crate list.
+SOLIDCORE_READERS = {
+    "solidcore/Cargo.lock": "crates/io/",
+    "solidcore/public-crates.txt": "xtask/",
+}
 EGUI_CRATES = ("ecolor", "eframe", "egui", "egui-wgpu", "egui-winit", "egui_glow", "emath", "epaint",
                "epaint_default_fonts")
 VENDOR_USES = {
@@ -101,6 +138,121 @@ def package_dirs(meta):
     return root, pkgs
 
 
+def solidcore_crates(root):
+    """({crate dir under solidcore/crates/ with a trailing `/`: crate name}, {crate name: the solidcore
+    crates that depend on it}) read from solidcore's manifests, or None when root has no solidcore/."""
+    base = os.path.join(root, "solidcore", "crates")
+    if not os.path.isfile(os.path.join(root, "solidcore", "Cargo.toml")) or not os.path.isdir(base):
+        return None
+    dirs, deps = {}, {}
+    for d in sorted(os.listdir(base)):
+        manifest = os.path.join(base, d, "Cargo.toml")
+        if not os.path.isfile(manifest):
+            continue
+        with open(manifest, "rb") as f:
+            toml = tomllib.load(f)
+        name = toml.get("package", {}).get("name")
+        if not name:
+            continue
+        tables = [toml.get(k, {}) for k in ("dependencies", "dev-dependencies", "build-dependencies")]
+        for t in toml.get("target", {}).values():
+            tables += [t.get(k, {}) for k in ("dependencies", "dev-dependencies", "build-dependencies")]
+        used = set()
+        for table in tables:
+            for key, spec in table.items():
+                if isinstance(spec, dict) and "path" in spec:
+                    used.add(os.path.basename(os.path.normpath(spec["path"])))
+        dirs[f"{d}/"] = name
+        deps[d] = used
+    by_dir = {d.rstrip("/"): n for d, n in dirs.items()}
+    dependents = {n: set() for n in dirs.values()}
+    for d, used in deps.items():
+        for u in used:
+            if u in by_dir:
+                dependents[by_dir[u]].add(by_dir[d])
+    return dirs, dependents
+
+
+def solidcore_users(meta, root, pkgs, reached):
+    """The workspace packages that depend (by path) on a reached solidcore crate, or whose sources
+    name a file in one."""
+    sc_root = f"{root}solidcore/crates/"
+    reached_dirs = set(reached)
+    users = set()
+    for p in meta["packages"]:
+        for d in p["dependencies"]:
+            path = (d.get("path") or "").replace("\\", "/").rstrip("/") + "/"
+            if path.startswith(sc_root) and path[len(sc_root):] in reached_dirs:
+                users.add(p["name"])
+    named = re.compile(r"solidcore/crates/([A-Za-z0-9_.-]+)/")
+    for name, rel in pkgs.items():
+        if name in users:
+            continue
+        for d, subdirs, files in os.walk(os.path.join(root, rel)):
+            subdirs[:] = [x for x in subdirs if x != "target"]
+            for f in files:
+                if not f.endswith(".rs"):
+                    continue
+                try:
+                    with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                except OSError:
+                    continue
+                if any(f"{m}/" in reached_dirs for m in named.findall(text)):
+                    users.add(name)
+                    break
+            if name in users:
+                break
+    return users
+
+
+def solidcore_owners(meta, paths):
+    """(full, the workspace packages the solidcore/ paths reach directly)."""
+    root, pkgs = package_dirs(meta)
+    by_dir = {d: n for n, d in pkgs.items()}
+    graph = None
+    hit, crates, full = set(), set(), False
+    for path in paths:
+        if path in SOLIDCORE_IGNORED_FILES or path.startswith(SOLIDCORE_IGNORED_PREFIXES):
+            continue
+        if path in SOLIDCORE_READERS:
+            if SOLIDCORE_READERS[path] in by_dir:
+                hit.add(by_dir[SOLIDCORE_READERS[path]])
+            else:
+                full = True
+            continue
+        if path in SOLIDCORE_FULL_FILES:
+            return True, set()
+        if path.startswith("solidcore/crates/"):
+            graph = graph or solidcore_crates(root)
+            if graph is None:
+                return True, set()
+            dirs, _ = graph
+            rest = path[len("solidcore/crates/"):]
+            crate = next((n for d, n in dirs.items() if rest.startswith(d)), None)
+            if crate is None:
+                return True, set()
+            crates.add(crate)
+            # A crate's manifest also feeds xtask's layer and seam checks.
+            if rest.endswith("/Cargo.toml") and "xtask/" in by_dir:
+                hit.add(by_dir["xtask/"])
+            continue
+        if "/" not in path[len(SOLIDCORE):] and path.endswith(".md"):
+            continue
+        return True, set()
+    if crates:
+        dirs, dependents = graph
+        todo, seen = list(crates), set(crates)
+        while todo:
+            for dep in dependents[todo.pop()]:
+                if dep not in seen:
+                    seen.add(dep)
+                    todo.append(dep)
+        reached = [d for d, n in dirs.items() if n in seen]
+        hit |= solidcore_users(meta, root, pkgs, reached)
+    return full, hit
+
+
 def owners(meta, paths):
     """Return (full, set of the package names the paths themselves change), without the
     packages that depend on those. The set holds the owners of the other paths when full too:
@@ -116,6 +268,10 @@ def owners(meta, paths):
         return {p["name"] for p in meta["packages"] if any(uses(d["name"]) for d in p["dependencies"])}
 
     full, hit = False, set()
+    sc_paths = [p for p in paths if p.startswith(SOLIDCORE)]
+    if sc_paths:
+        full, hit = solidcore_owners(meta, sc_paths)
+        paths = [p for p in paths if not p.startswith(SOLIDCORE)]
     for path in paths:
         if path in FULL_FILES or path.startswith("rust-toolchain"):
             full = True
@@ -178,13 +334,36 @@ def select(meta, paths):
     return False, sorted(seen)
 
 
+# Target kinds that `cargo --lib` builds (cargo metadata names each library crate type).
+LIB_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+
+
+def test_target_flags(meta, packages):
+    """Return the cargo target flags for the tests of `packages` (empty: the whole workspace)."""
+    if not packages:
+        return ["--lib", "--bins", "--tests"]
+    by_name = {p["name"]: p for p in meta["packages"]}
+    missing = [n for n in packages if n not in by_name]
+    if missing:
+        raise SystemExit(f"affected.py: not a workspace package: {' '.join(missing)}")
+    has_lib = any(LIB_KINDS & set(t["kind"]) for n in packages for t in by_name[n]["targets"])
+    return (["--lib"] if has_lib else []) + ["--bins", "--tests"]
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--paths", required=True)
+    ap.add_argument("--paths")
     ap.add_argument("--metadata")
     ap.add_argument("--github-output")
     ap.add_argument("--owners", action="store_true", help="only the packages the paths change, not their dependents")
+    ap.add_argument("--test-targets", nargs="*", metavar="PACKAGE",
+                    help="print the cargo target flags for these packages' tests")
     a = ap.parse_args()
+    if a.test_targets is not None:
+        print(" ".join(test_target_flags(load_metadata(a.metadata), a.test_targets)))
+        return
+    if not a.paths:
+        ap.error("--paths is required")
     meta, paths = load_metadata(a.metadata), read_paths(a.paths)
     if a.owners:
         full, hit = owners(meta, paths)

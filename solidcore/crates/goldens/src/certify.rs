@@ -10,10 +10,11 @@
 //!
 //! The goldens WR-56 moved (#17467) are certified with it: each moved drop answer is enclosed,
 //! and an old answer outside the enclosure was wrong.
+use solidcore::math::det;
 
 pub(crate) mod tube;
 
-use solidcore::blend::fillet_section::interval::{round_down, round_up};
+use solidcore::blend::fillet_section::interval::round_up;
 use solidcore::blend::fillet_section::station::as_b_spline;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::kernel::Kernel;
@@ -137,7 +138,7 @@ fn extrapolation(knots: &[f64], p: usize, t: f64) -> Option<f64> {
         return None;
     }
     let ratio = (1.0 + 2.0 * d / span) * (1.0 + gamma(4));
-    let grow = ratio.powi(i32::try_from(p).ok()?) * (1.0 + gamma(p + 1));
+    let grow = det::powi(ratio, i32::try_from(p).ok()?) * (1.0 + gamma(p + 1));
     grow.is_finite().then_some(grow)
 }
 
@@ -411,21 +412,7 @@ pub(crate) fn domain_lower_bound(
 /// above by its computed length grown by `γ_4` plus the cross product's own rounding.
 /// `None` for axes not proven independent (the computed `|n|` within its rounding of 0).
 fn plane_lower_bound(plane: &solidcore::surface::plane::Plane, p: Point3) -> Option<f64> {
-    let at = plane.position();
-    let (o, x, y) = (at.origin(), at.x_axis(), at.y_axis());
-    let (xs, ys) = (x.max_dimension(), y.max_dimension());
-    let size = 2.0 * p.max_dimension().max(o.max_dimension());
-    let n = x.cross(y);
-    let n_err = gamma(2) * 2.0 * xs * ys * 3.0_f64.sqrt();
-    let n_lo = n.length() * (1.0 - gamma(4)) - n_err;
-    if n_lo.is_nan() || n_lo <= 0.0 {
-        return None;
-    }
-    let n_hi = round_up(n.length() * (1.0 + gamma(4)) + n_err);
-    let dot = (p - o).dot(n).abs();
-    let err = gamma(10) * 6.0 * size * xs * ys;
-    let lo = round_down(round_down(dot - err) / n_hi * (1.0 - gamma(1)));
-    lo.is_finite().then_some(lo.max(0.0))
+    solidcore::query::distance_bound::plane_distance_lower_bound(plane, p)
 }
 
 thread_local! {

@@ -1,1 +1,0 @@
-cuts an isocurve from mesh triangles

@@ -1,0 +1,54 @@
+{
+  "radeon": {
+    "cases": {
+      "pla_x": {
+        "x_gradient_energy": 0.999033261012213,
+        "pitch_mm": 0.2,
+        "relative_relief_residual": 0.30127688897899446
+      },
+      "pla_y": {
+        "x_gradient_energy": 0.0009659730597506753,
+        "pitch_mm": 0.2,
+        "relative_relief_residual": 0.300785451523198
+      },
+      "pla_double": {
+        "x_gradient_energy": 0.996544976770122,
+        "pitch_mm": 0.4,
+        "relative_relief_residual": 0.17665928621942686
+      }
+    },
+    "identical_unmapped_controls": true,
+    "unchanged_alpha": true,
+    "negative_controls": {
+      "lost_rotation": "pla_y: native pitch or build orientation lost (0.2 mm, 0.999033261012213)",
+      "lost_pitch": "pla_double: native pitch or build orientation lost (0.2 mm, 0.999033261012213)",
+      "no_normal_map": "pla_x: normal-map contribution too small"
+    }
+  },
+  "software": {
+    "cases": {
+      "pla_x": {
+        "x_gradient_energy": 0.9983928389057986,
+        "pitch_mm": 0.2,
+        "relative_relief_residual": 0.3013396184423686
+      },
+      "pla_y": {
+        "x_gradient_energy": 0.0016014663124114402,
+        "pitch_mm": 0.2,
+        "relative_relief_residual": 0.3008156762372289
+      },
+      "pla_double": {
+        "x_gradient_energy": 0.9959583127702168,
+        "pitch_mm": 0.4,
+        "relative_relief_residual": 0.17665932469897136
+      }
+    },
+    "identical_unmapped_controls": true,
+    "unchanged_alpha": true,
+    "negative_controls": {
+      "lost_rotation": "pla_y: native pitch or build orientation lost (0.2 mm, 0.9983928389057986)",
+      "lost_pitch": "pla_double: native pitch or build orientation lost (0.2 mm, 0.9983928389057986)",
+      "no_normal_map": "pla_x: normal-map contribution too small"
+    }
+  }
+}

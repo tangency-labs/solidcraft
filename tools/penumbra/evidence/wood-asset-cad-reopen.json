@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "setup": "Wood Cut Study",
+  "action": "render.surface.import",
+  "cuts": {
+    "side": {
+      "repeat_mm": [
+        1800.0,
+        1800.0
+      ],
+      "dimensions": [
+        1024,
+        1024
+      ],
+      "source": {
+        "author": "Jenelle van Heerden",
+        "source": "https://polyhaven.com/a/oak_veneer_01",
+        "license": "CC0-1.0"
+      },
+      "original_dimensions": [
+        1024,
+        1024
+      ],
+      "opaque_crop": null,
+      "explicitly_stripped_tags": [
+        "roughness_linear"
+      ],
+      "original_sha256": {
+        "base_color_srgb": "c14681f72f59f17bff568cae7a837641443b607b899f0c279cd64a5638f877a7",
+        "normal_opengl": "1297acf7b4476d5ccd83cc8b27be96aa6110f7a9c3a40be0bd767bf81b17db01",
+        "roughness_linear": "ca2af5649b628ef05f196793d68cdca874c12ceb6e9ae566976546d9dd5a2604"
+      },
+      "prepared_sha256": {
+        "base_color_srgb": "e7bc2b7d7f51a2b69660b31d3bc7659c3a4aeadbc154e6e86bc0233a936c4006",
+        "normal_opengl": "daad66c0f364370067a1be0b026e4439e3c46d232c8d73be7a276dff1f8f247f",
+        "roughness_linear": "a0190c9c97807ac61796ee9bfb770b573e0dee6b8769ae4f3ea12b57b317b7ec"
+      }
+    },
+    "end": {
+      "repeat_mm": [
+        22.0,
+        22.0
+      ],
+      "dimensions": [
+        564,
+        564
+      ],
+      "source": {
+        "author": "ambientCG",
+        "source": "https://ambientcg.com/view?id=TreeEnd003",
+        "license": "CC0-1.0"
+      },
+      "original_dimensions": [
+        1024,
+        1024
+      ],
+      "opaque_crop": {
+        "box_px": [
+          230,
+          230,
+          794,
+          794
+        ],
+        "opacity_sha256": "c138f67fc50fc9047cba5697791175fb345b451f228032599bc10d9f05efd22d"
+      },
+      "explicitly_stripped_tags": [],
+      "original_sha256": {
+        "base_color_srgb": "0bccbbfcc14a859da4e35b3fe9871e80698f425efc1ae64fea38a38cf78a7df0",
+        "normal_opengl": "39282452a77255ad110c72e1999856fdcc077885fd16a7e570b1bf27cf37b2d0",
+        "roughness_linear": "a0593f7450204675d656b17d8ec3cbb445f22a673924f180f76cb242b97a6b07"
+      },
+      "prepared_sha256": {
+        "base_color_srgb": "4d4e71819a2942c35611f878897eab6602eab40130fd033dda530e3dd3216840",
+        "normal_opengl": "f0519842220acd3b758338a574cffdc321c5819a005e24cd5324873b6faffd80",
+        "roughness_linear": "ab8da18308b833aa67de715980618f21a4d859420e6d25bf14087fb143a64d1d"
+      }
+    }
+  },
+  "limitation": "Distinct planar bodies only; no per-face material routing or displacement.",
+  "native_cad_save_reopen": {
+    "embedded_resource_count": 6,
+    "original_asset_paths_absent_on_reopen": true,
+    "saved_binding_count": 2
+  },
+  "native_oak_board_fixture": {
+    "dimensions_mm": [
+      1100,
+      700,
+      18
+    ],
+    "texture_repeat_mm": [
+      1800,
+      1800
+    ],
+    "source_asset": "Oak Veneer 01",
+    "explicit_prepared_texture_resolution": [
+      512,
+      512
+    ],
+    "saved_design_sha256": "cd62e0b538b8b7f03375fbe2e37581b4664627ed026d946623c72eef255c79a3"
+  }
+}

@@ -6,7 +6,20 @@ use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use solidcraft_theme::Tokens;
 const ROW_H: f32 = super::TREE_ROW_HEIGHT;
 const INDENT: f32 = 14.0;
+/// Horizontal offset from a row's indent start to its fold chevron centre.
+const FOLD_CENTER_OFFSET: f32 = 6.0;
+/// Opacity of the faint vertical indentation guide lines under each ancestor's fold chevron (#27671).
+const INDENT_GUIDE_ALPHA: f32 = 0.24;
+/// Dimensions and fallback opacity for the colour-coded vertical tab beside each Browser item (#27671).
+const COLOR_TAB_W: f32 = 2.5;
+const COLOR_TAB_W_EYE_LEFT: f32 = 2.0;
+const COLOR_TAB_H: f32 = 16.0;
+const COLOR_TAB_FALLBACK_ALPHA: f32 = 0.45;
 const DIM_ICON_OPACITY: f32 = 0.4;
+/// A row's own colour bar: its width, and how far from the row's left edge it starts, past the
+/// 3-point branch bar a lit row draws there.
+const COLOUR_BAR_W: f32 = 3.0;
+const COLOUR_BAR_LEFT: f32 = 4.0;
 /// A badge on a row's icon: how far past the icon's right and bottom edges its 13-point circle
 /// reaches, the ring that keeps it clear of the icon, and the glyph centred in it.
 const BADGE: f32 = 13.0;
@@ -58,8 +71,14 @@ pub struct Row<'a> {
     pub eye: Option<bool>,
     /// The eye between the fold arrow and the radio, as before #8718, instead of at the row's end.
     pub eye_left: bool,
+    /// Why what the row names isn't drawn although its own eye is on (its folder is hidden): a
+    /// second line of the eye's tooltip and of the row's.
+    pub eye_note: Option<&'a str>,
     pub icon: &'a str,
     pub label: &'a str,
+    /// A name at the start of the label and its important ending (e.g. size and instance
+    /// number). Shorten the prefix first when the name itself would be cut off.
+    pub keep_name_end: Option<(&'a str, &'a str)>,
     /// A stable automation identity when several rows have the same visible label.
     pub handle: Option<&'a str>,
     /// The label is a name someone gave (a body, sketch, component, …): it is shown as typed,
@@ -82,7 +101,7 @@ pub struct Row<'a> {
     pub tip: Option<&'a str>,
     /// Component rows: is it the active one?
     pub radio: Option<bool>,
-    /// Trailing badges: "lock", "pin".
+    /// Trailing badges: "lock", "pin", "free".
     pub badges: &'a [&'a str],
     /// A button right after the name: (icon, tooltip label), e.g. a feature's profile sketch.
     pub action: Option<(&'a str, &'a str)>,
@@ -95,6 +114,15 @@ pub struct Row<'a> {
     pub status: Option<Status>,
     /// What [`Row::status`] says: the row's tooltip, in place of [`Row::tip`] (#8834).
     pub status_tip: Option<&'a crate::StatusTip>,
+    /// A colour the row is marked with down its left edge, clear of the row's own controls: a
+    /// component's identification colour (#16677).
+    pub colour_bar: Option<Color32>,
+    /// Draw faint vertical indentation guide lines under each ancestor's fold chevron (#27671).
+    pub indent_guides: bool,
+    /// Draw a colour-coded vertical tab beside this row's controls and icon (#27671).
+    pub color_tabs: bool,
+    /// Optional accent colour for this row's vertical colour tab (#27671).
+    pub tab_color: Option<Color32>,
     /// Optional document appearance and shared trailing text slots.
     pub swatch: Option<Color32>,
     pub secondary: &'a str,
@@ -227,6 +255,48 @@ fn badge_ring(centre: Pos2, radius: f32) -> Vec<Pos2> {
         .collect()
 }
 
+/// Horizontal start of a row's controls for `depth`.
+fn row_indent_x(left: f32, compact: bool, depth: usize, t: &Tokens) -> f32 {
+    left + if compact { t.space_8 + depth as f32 * t.space_14 } else { 2.0 + depth as f32 * INDENT }
+}
+
+/// Horizontal centre of the indentation guide for ancestor `level`, directly under that ancestor's
+/// fold chevron.
+fn indent_guide_x(left: f32, compact: bool, level: usize, t: &Tokens) -> f32 {
+    row_indent_x(left, compact, level, t) + FOLD_CENTER_OFFSET
+}
+
+/// Vertical colour tab rect sitting beside a row's own controls/icon, to the right of its fold
+/// chevron slot and clear of all ancestor indentation guide lines (#27671).
+fn row_color_tab_rect(rect: Rect, cy: f32, compact: bool, eye_left: bool, depth: usize, t: &Tokens) -> Option<Rect> {
+    if compact {
+        return None;
+    }
+    let start = row_indent_x(rect.left(), compact, depth, t);
+    let (left, width) = if eye_left { (start + 11.0, COLOR_TAB_W_EYE_LEFT) } else { (start + 16.5, COLOR_TAB_W) };
+    let right = left + width;
+    let half_h = (COLOR_TAB_H / 2.0).min((rect.height() - 4.0).max(0.0) / 2.0);
+    let top = (cy - half_h).max(rect.top() + 2.0);
+    let bottom = (cy + half_h).min(rect.bottom() - 2.0);
+    (right < rect.right() - 1.0 && bottom > top + 2.0).then(|| Rect::from_min_max(pos2(left, top), pos2(right, bottom)))
+}
+
+/// Faint vertical nesting guide lines for each ancestor level of a nested row (#27671).
+fn paint_indent_guides(painter: &egui::Painter, rect: Rect, compact: bool, depth: usize, t: &Tokens) {
+    if depth == 0 {
+        return;
+    }
+    let guide_painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
+    let stroke = Stroke::new(1.0, t.text_dim.gamma_multiply(INDENT_GUIDE_ALPHA));
+    for level in 0..depth {
+        let gx = indent_guide_x(rect.left(), compact, level, t);
+        if gx >= rect.right() {
+            break;
+        }
+        guide_painter.vline(gx, rect.y_range(), stroke);
+    }
+}
+
 /// Geometry used by Browser culling and the shared row painter.
 pub fn tree_row_rect(ui: &egui::Ui, row: &Row<'_>) -> Rect {
     let t = Tokens::get();
@@ -236,6 +306,17 @@ pub fn tree_row_rect(ui: &egui::Ui, row: &Row<'_>) -> Rect {
 }
 
 pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
+    tree_row_with_badges(ui, id, row, |_| None, |_, _| 0.0)
+}
+
+/// Render host-supplied badge controls in the trailing space before allocating the name.
+pub(crate) fn tree_row_with_badges(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    row: &Row,
+    action_id: impl Fn(usize) -> Option<egui::Id>,
+    badges: impl FnOnce(&mut egui::Ui, Rect) -> f32,
+) -> RowResp {
     let handle = row.handle.unwrap_or(row.label);
     let t = Tokens::get();
     // Rows scrolled out of view only take their space: no widgets, no painting.
@@ -254,6 +335,7 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     // off; the row under the pointer still counts, so a drop lands on it.
     let dragged_over = egui::DragAndDrop::has_any_payload(ui.ctx()) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
     let mut out = RowResp { rect: Some(r), row_id: Some(id), hovered: resp.hovered() || dragged_over, ..Default::default() };
+    let cy = r.top() + row_height / 2.0;
     if row.selected {
         ui.painter().rect_filled(r, if row.compact { 0 } else { t.radius_sm.saturating_sub(1) }, solidcraft_theme::TabAccent::current(ui.ctx()).soft);
     } else if resp.hovered() || row.mark == Mark::Here {
@@ -269,8 +351,25 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     if let Some((w, colour)) = bar {
         ui.painter().rect_filled(Rect::from_min_size(r.left_top() + vec2(0.0, t.space_2), vec2(w, r.height() - 4.0)), t.radius_sm / 4, colour);
     }
-    let mut x = r.left() + if row.compact { t.space_8 + row.depth as f32 * t.space_14 } else { 2.0 + row.depth as f32 * INDENT };
-    let cy = r.top() + row_height / 2.0;
+    if row.indent_guides {
+        paint_indent_guides(ui.painter(), r, row.compact, row.depth, &t);
+    }
+    let tab_rect = row.color_tabs.then(|| row_color_tab_rect(r, cy, row.compact, row.eye_left, row.depth, &t)).flatten();
+    if let Some(tab) = tab_rect {
+        let colour = row.colour_bar.or(row.tab_color).unwrap_or_else(|| t.text_dim.gamma_multiply(COLOR_TAB_FALLBACK_ALPHA));
+        ui.painter().rect_filled(tab, egui::CornerRadius::same(1), colour);
+    }
+    // A row's own colour (a component's identification colour): a bar beside the branch bars,
+    // left of every control the row has, so it marks the row without crowding the fold arrow,
+    // the eye, the radio, the icon or the name (#16677). When colour tabs are enabled, the tab
+    // beside the item carries that colour instead.
+    if tab_rect.is_none()
+        && let Some(colour) = row.colour_bar
+    {
+        let left = r.left() + COLOUR_BAR_LEFT;
+        ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.top() + t.space_2), vec2(COLOUR_BAR_W, r.height() - 4.0)), t.radius_sm / 4, colour);
+    }
+    let mut x = row_indent_x(r.left(), row.compact, row.depth, &t);
     // Where the row's depth puts it, whatever controls it has.
     solidcraft_ui_registry::publish_handle(&format!("indent:{handle}"), pos2(x, cy));
     let action_width = if row.compact { t.space_16 } else { t.form_close_size };
@@ -282,7 +381,9 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         let response = ui
             .push_id(action.target, |ui| {
                 ui.add_enabled_ui(action.reason.is_none(), |ui| {
-                    if show {
+                    if show && let Some(id) = action_id(index) {
+                        super::actions::quiet_icon_button_with_id(ui, id, rect, action.icon, action.label)
+                    } else if show {
                         super::quiet_icon_button_at(ui, rect, action.icon, action.label)
                     } else {
                         ui.interact(rect, ui.scope_id().with(action.target), Sense::hover())
@@ -344,7 +445,7 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     let hover_on = resp.hover_pos().map_or(0, at);
     // Fold arrow.
     if let Some(open) = row.fold {
-        crate::disclosure(ui.painter(), pos2(x + 6.0, cy), open, if hover_on == 1 { t.text } else { t.text_dim });
+        crate::disclosure(ui.painter(), pos2(x + FOLD_CENTER_OFFSET, cy), open, if hover_on == 1 { t.text } else { t.text_dim });
         out.fold = resp.clicked() && click_on == 1;
         out.fold_at = Some(fold_r.center());
         solidcraft_ui_registry::publish_handle(&format!("fold:{handle}"), fold_r.center());
@@ -440,11 +541,16 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         solidcraft_ui_registry::publish_handle(&format!("status:{}:{handle}", status.icon()), sr.center());
         right -= t.space_4;
     }
-    for text in [row.count, row.secondary, if row.compact { row.subtitle } else { "" }] {
+    // The secondary text may take what the whole name leaves free, so a short name beside a
+    // longer detail ("Mount   Base:1 – Arm:1") shows both; it never takes less than its share.
+    let name_width = if row.secondary.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label_display.clone(), font.clone(), col).size().x };
+    for (i, text) in [row.count, row.secondary, if row.compact { row.subtitle } else { "" }].into_iter().enumerate() {
         if text.is_empty() {
             continue;
         }
-        let max_width = (right - x).max(0.0) * if row.compact { 0.65 } else { 0.45 };
+        let share = (right - x).max(0.0) * if row.compact { 0.65 } else { 0.45 };
+        let free = right - x - name_width - badges_width - name_action_width - t.space_8;
+        let max_width = if i == 1 { share.max(free) } else { share };
         let mut job = egui::text::LayoutJob::simple(text.to_string(), FontId::proportional(t.font_small), t.text_dim, max_width);
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');
@@ -464,12 +570,14 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         let galley = ui.painter().layout_job(job);
         ui.painter().with_clip_rect(ui.clip_rect().intersect(r)).galley(pos2(x, r.top() + ROW_H), galley, t.text_dim);
     }
+    let available = Rect::from_min_max(pos2(x.min(right), r.top()), pos2(right, r.bottom()));
+    right -= badges(ui, available).clamp(0.0, available.width());
     let room = (right - badges_width - name_action_width - x).max(0.0);
     out.label_rect = Some(Rect::from_min_max(pos2(x, r.top() + 1.0), pos2(x + room, cy + row_height / 2.0 - 1.0)));
     let emphasis = row.emphasis.clone().filter(|span| label_display == row.label && label_display.get(span.clone()).is_some());
     let mut job = match emphasis {
         Some(span) => {
-            let plain = egui::TextFormat::simple(font, col);
+            let plain = egui::TextFormat::simple(font.clone(), col);
             let strong = egui::TextFormat::simple(crate::type_face::semibold(t.font_label), col);
             let mut job = egui::text::LayoutJob::default();
             job.append(label_display.get(..span.start).unwrap_or_default(), 0.0, plain.clone());
@@ -478,14 +586,37 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
             job.wrap.max_width = room;
             job
         }
-        None => egui::text::LayoutJob::simple(label_display.to_string(), font, col, room),
+        None => egui::text::LayoutJob::simple(label_display.to_string(), font.clone(), col, room),
     };
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('\u{2026}');
-    let galley = ui.painter().layout_job(job);
-    let lw = galley.size().x;
+    let mut galley = ui.painter().layout_job(job);
     let elided = galley.elided;
+    // The last glyph of a shortened row is the ellipsis. If only the extra detail was
+    // shortened, the whole name is still visible and we can keep the original layout.
+    if elided
+        && let Some((name, end)) = row.keep_name_end
+        && label_display == row.label
+        && row.emphasis.is_none()
+        && !name.contains('\n')
+        && galley.rows.first().is_some_and(|line| line.glyphs.len() <= name.chars().count())
+    {
+        let remaining = room - ui.painter().layout_no_wrap(end.to_owned(), font.clone(), col).size().x;
+        let short = if let Some(prefix) = name.strip_suffix(end)
+            && remaining >= ui.fonts_mut(|fonts| fonts.glyph_width(&font, '…'))
+        {
+            let mut head = egui::text::LayoutJob::simple(prefix.to_owned(), font.clone(), col, remaining);
+            head.wrap.max_rows = 1;
+            head.wrap.break_anywhere = true;
+            let prefix = ui.painter().layout_job(head).rows.first().map(|r| r.text()).unwrap_or_default();
+            format!("{prefix}{end}")
+        } else {
+            crate::text::ellipsize_middle(ui, name, font.clone(), room)
+        };
+        galley = ui.painter().layout_no_wrap(short, font, col);
+    }
+    let lw = galley.size().x;
     solidcraft_ui_registry::publish_rect(&format!("row_label:{handle}"), Rect::from_min_size(pos2(x, cy - galley.size().y / 2.0), galley.size()));
     ui.painter().with_clip_rect(ui.painter().clip_rect().intersect(r)).galley(pos2(x, cy - galley.size().y / 2.0), galley, col);
     if row.cut {
@@ -521,13 +652,21 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     solidcraft_ui_registry::publish_handle(&format!("row:{handle}"), r.center());
     let tip = match hover_on {
         0 if action_hover => row.action.map(|(_, tip)| solidcraft_ui_text::tr_label(tip)),
-        1 => Some(if row.fold == Some(true) { solidcraft_ui_text::tr("ui.collapse") } else { solidcraft_ui_text::tr("ui.expand") }),
-        2 => Some(if row.eye == Some(true) { solidcraft_ui_text::tr("ui.hide") } else { solidcraft_ui_text::tr("ui.show") }),
+        1 => Some(if row.fold == Some(true) { solidcraft_ui_text::tr_by_id("ui.collapse") } else { solidcraft_ui_text::tr_by_id("ui.expand") }),
+        2 => Some(if row.eye == Some(true) { solidcraft_ui_text::tr_by_id("ui.hide") } else { solidcraft_ui_text::tr_by_id("ui.show") }),
         3 if !row.radio_hint.is_empty() => Some(row.radio_hint),
-        3 => Some(if row.radio == Some(true) { solidcraft_ui_text::tr("ui.active_component") } else { solidcraft_ui_text::tr("ui.activate") }),
+        3 => Some(if row.radio == Some(true) {
+            solidcraft_ui_text::tr_by_id("ui.active_component")
+        } else {
+            solidcraft_ui_text::tr_by_id("ui.activate")
+        }),
         _ => None,
     };
-    let state = row.kind_tip.map(solidcraft_ui_text::tr).or(row.tip);
+    let state = row.kind_tip.map(solidcraft_ui_text::tr_by_id).or(row.tip);
+    let with_note = |text: Option<&str>| row.eye_note.map(|note| text.map_or_else(|| note.to_string(), |text| format!("{text}\n{note}")));
+    let (eye_tip, state_tip) = (with_note(tip.filter(|_| hover_on == 2)), with_note(state));
+    let tip = if hover_on == 2 { eye_tip.as_deref().or(tip) } else { tip };
+    let state = state_tip.as_deref().or(state);
     let resp = match (tip, state) {
         // The eye at the row's end shows its tip there, not under the name.
         (Some(t), _) if hover_on == 2 && eye_end => {
@@ -538,11 +677,28 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         }
         (Some(t), _) => resp.backing_on_hover_text(t),
         // It names the feature itself, so a name cut short is said there.
-        (None, _) if let Some(status) = row.status_tip => resp.backing_on_hover_status(status),
+        (None, _) if let Some(status) = row.status_tip => match row.eye_note {
+            Some(note) => {
+                let mut status = status.clone();
+                if !status.tail.is_empty() {
+                    status.tail.push('\n');
+                }
+                status.tail.push_str(note);
+                resp.backing_on_hover_status(&status)
+            }
+            None => resp.backing_on_hover_status(status),
+        },
         (None, Some(state)) if elided => resp.backing_on_hover_text(format!("{label_display}\n{state}")),
         (None, Some(state)) => resp.backing_on_hover_text(state),
         (None, None) if !row.secondary.is_empty() || !row.count.is_empty() => {
-            resp.backing_on_hover_text(format!("{label_display}\n{}\n{}", row.secondary, row.count))
+            let mut tip = label_display.to_string();
+            for part in [row.secondary, row.count] {
+                if !part.is_empty() {
+                    tip.push('\n');
+                    tip.push_str(part);
+                }
+            }
+            resp.backing_on_hover_text(tip)
         }
         (None, None) if elided => resp.backing_on_hover_text(label_display.to_string()),
         (None, None) => resp,

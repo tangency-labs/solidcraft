@@ -10,6 +10,26 @@ use std::path::Path;
 
 use serde_json::Value;
 
+pub(crate) fn registry(cli: Option<&str>) -> Result<Vec<Value>, String> {
+    let mut command = match cli {
+        Some(path) => {
+            let mut c = std::process::Command::new(path);
+            c.arg("commands");
+            c
+        }
+        None => {
+            let mut c = crate::cargo();
+            c.args(["run", "-q", "--profile", "ci", "-p", "solidcraft-cli", "--", "commands"]);
+            c
+        }
+    };
+    let out = command.output().map_err(|e| format!("solidcraft-cli: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("solidcraft-cli commands failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("commands JSON: {e}"))
+}
+
 /// Areas in the order the page lists them (id prefix, heading). Other prefixes follow,
 /// alphabetically, under their prefix.
 const AREAS: &[(&str, &str)] = &[

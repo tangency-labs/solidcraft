@@ -4,20 +4,22 @@
 //! answers the pairs of parts that pass through each other along the way.
 
 use solidcraft_geom::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::motion::MotionStudy;
-use solidcraft_doc::{Document, Mat, apply_point, mat_mul};
-use solidcraft_geom::Aabb3;
+use solidcraft_doc::{Document, FeatureKind, apply_point};
 
-use super::contact_sweep::{ContactGeometry, Member};
-use super::{drive_with_contact, joint_id, keyed, occurrences, path_world, study_index, traced_point, values_at};
-use crate::cmd::joints::active_joint_values;
+use super::contact_sweep::{ContactGeometry, Exclude, MemberKey, TOO_FINELY_MESHED};
+use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, unmoved_joints, values_at};
+use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
 use crate::schema::motion::PartPlace;
-use crate::schema::motion_analysis::{CollidingPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop};
+use crate::schema::motion_analysis::{
+    CollidingPair, DeclaredPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop, UnbuiltCable,
+};
+use crate::schema::motion_play::UnmovedJoint;
 use crate::{EngineError, Result, Session};
 
 pub const PLOT_DOC: &str = "study: id|name; joints?: [id|name] (default: every joint that moves); occurrence? and point? (a point \
@@ -26,20 +28,24 @@ pub const PLOT_DOC: &str = "study: id|name; joints?: [id|name] (default: every j
      time?: [s], joints: [{joint, name, index, dof, unit, value, velocity, acceleration, velocity_unit, acceleration_unit}] \
      (degrees for angles, mm for distances; angles unwrapped), point?: {occurrence, position: [[x,y,z]…], velocity, \
      acceleration (vectors), speed, acceleration_norm, unit, velocity_unit, acceleration_unit}, samples (taken), stopped_at, \
-     stopped_by_loop, stopped_by_contact. The study plays as motion.play plays it, each sample driven from the one before, on \
+     stopped_by_loop, stopped_by_contact, unmoved?: [{joint, name, reason}] (keyed joints that can move nothing, as motion.play \
+     names them). The study plays as motion.play plays it, each sample driven from the one before, on \
      a copy (the design is not changed); velocities and accelerations are finite differences between samples (central, \
      one-sided at the ends)";
 
 pub const INTERFERENCE_DOC: &str = "study: id|name; occurrences?: [ids or names] (two or more, checked against each other; \
-     default every occurrence), with against?: [ids or names] (then each of `occurrences` is checked only against these, such \
-     as an arm against the parts it must miss), or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (occurrences by id or name: \
-     pairs of bodies under a and b are not checked); samples? \
-     (2…1000, default the study's steps + 1); budget_s?: seconds (above 0, at most 86400; default a fixed work budget): the \
-     time the check may take instead, looked at between samples, for a mechanism such as a gear train that needs longer → collisions: [{a, b, first_step, last_step, steps: [[from, to]…] (the step ranges where they overlap), \
+     default every occurrence), with against?: [ids or names] (check only against these) or \"*\" (against the rest of the design), \
+     or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (skip pairs by occurrence id or name, \
+     including descendants, or placed body name; occurrences take precedence); samples? \
+     (2…1000, default the study's steps + 1, at most 1000); budget_s?: seconds (above 0, at most 86400; default a fixed work budget): the \
+     time the check may take instead, looked at between samples, for a mechanism such as a gear train that needs longer → intended?: [{a, b, reason}] (pairs of bodies declared intended, for the session or saved in the design with assembly.intended_contact.add: not checked, never a collision); collisions: [{a, b, first_step, last_step, steps: [[from, to]…] (the step ranges where they overlap), \
      volume_mm3 (the most volume they share at a sample, worked out exactly from the bodies), deepest_step (the first sample \
      sharing that volume), not_measured (null, or why the volume was not worked out at every sample they overlap, such as \
-     a budget it ran past: then volume_mm3 and deepest_step are null, never an estimate), depth_mm (how far into each \
-     other at most: an estimate from points of the bodies' contact meshes, not exact)}], clear (every sample checked and none collide; never while truncated), \
+     a budget it ran past: then volume_mm3 and deepest_step are null, never an estimate), depth_mm (the greatest certified \
+     lower bound on penetration at the checked samples; 0 where a face has no depth bound and the shared volume alone found \
+     the overlap)}], clear (every sample checked and none collide; never while truncated; it says nothing of the steps between samples), \
+     note? (when the samples are fewer than the study's steps + 1: how many poses the study is played at, so not every step is \
+     checked), \
      pairs (checked), samples (taken), truncated (the work budget, or budget_s, ran out; checked_to: the last step checked), budget_s \
      (when given), stopped_at, \
      stopped_by_loop. The study plays as motion.play plays it but contact sets do not stop it, on a copy (the design is not \
@@ -61,7 +67,7 @@ const MAX_VOLUMES: usize = 16;
 const MAX_BOOLEANS: usize = 256;
 
 /// How many samples `p` asks for (`min`…`MAX_SAMPLES`, default the study's steps + 1).
-fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
+pub(in crate::cmd) fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
     if m.steps == 0 {
         return Err(bad(cmd, "the study has no steps"));
     }
@@ -84,34 +90,85 @@ fn step_of(m: &MotionStudy, k: usize, n: usize) -> f64 {
 /// closed loops follow on their branch, as `motion.play` places them; contact sets stop it only
 /// when `contact`). `each` sees the copy at every sample and answers whether to go on. Returns
 /// where the motion stopped short (all `None` when it did not).
-fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl FnMut(&Session, usize) -> Result<bool>) -> Result<Stopped> {
+pub(in crate::cmd) fn play(
+    s: &Session,
+    raw: &MotionStudy,
+    n: usize,
+    contact: bool,
+    cmd: &str,
+    each: impl FnMut(&Session, usize, bool) -> Result<bool>,
+) -> Result<Stopped> {
+    play_rebuilding(s, raw, n, contact, false, cmd, each)
+}
+
+/// [`play`], with the copy's model rebuilt after each drive when `rebuild`: for a check that
+/// reads a body whose shape follows the joints (a cable's), which moving its mesh does not place.
+/// The rebuild solves no joints, so parts stand where the drive placed them.
+pub(in crate::cmd) fn play_rebuilding(
+    s: &Session,
+    raw: &MotionStudy,
+    n: usize,
+    contact: bool,
+    rebuild: bool,
+    cmd: &str,
+    mut each: impl FnMut(&Session, usize, bool) -> Result<bool>,
+) -> Result<Stopped> {
     let mut t = s.scratch();
     // Played from where the parts are placed: moves only shown are not where joints are solved.
     t.clear_pending_moves();
     if !contact {
         t.doc_mut().assembly.contact_enabled = false;
     }
-    let given = keyed(m);
+    let mut applier = super::StudyModelApplier::new(&t);
+    let mut m = if raw.has_model_keys() { raw.clone() } else { super::resolve_study(&t, raw, cmd)? };
+    let given = keyed(raw);
+    let mut unmoved = Vec::new();
     for k in 0..n {
-        let want = values_at(&t, m, step_of(m, k, n));
-        let (r, _) = drive_with_contact(&mut t, &want, &given)?;
-        let go = each(&t, k)?;
+        let step = step_of(raw, k, n);
+        let rebuilt = applier.apply(&mut t, raw, step, cmd)?;
+        if rebuilt && !contact {
+            t.doc_mut().assembly.contact_enabled = false;
+        }
+        if raw.has_model_keys() && (k == 0 || rebuilt) {
+            m = super::resolve_study(&t, raw, cmd)?;
+        }
+        let want = values_at(&t, &m, step, cmd)?;
+        let r = if want.is_empty() {
+            Value::Null
+        } else {
+            let (r, sol) = drive_with_contact(&mut t, &want, &given)?;
+            // The keyed joints that can move nothing, as `motion.play` names them.
+            if k == 0 {
+                unmoved = unmoved_joints(&t, &sol, &given);
+            }
+            r
+        };
+        if rebuild {
+            t.evaluate_in_place();
+        }
+        let go = each(&t, k, rebuilt)?;
         let (by_loop, by_contact) = (r["stopped_by_loop"].as_object(), r["stopped_by_contact"].as_object());
         if by_loop.is_some() || by_contact.is_some() {
-            return Ok(Stopped { stop: StudyStop { stopped_at: Some(k), stopped_by_loop: by_loop.cloned() }, by_contact: by_contact.cloned() });
+            return Ok(Stopped {
+                stop: StudyStop { stopped_at: Some(k), stopped_by_loop: by_loop.cloned() },
+                by_contact: by_contact.cloned(),
+                unmoved,
+            });
         }
         if !go {
             break;
         }
     }
-    Ok(Stopped { stop: StudyStop { stopped_at: None, stopped_by_loop: None }, by_contact: None })
+    Ok(Stopped { stop: StudyStop { stopped_at: None, stopped_by_loop: None }, by_contact: None, unmoved })
 }
 
 /// Where [`play`] stopped short: the replies' `stopped_at` and `stopped_by_loop`, and the
 /// contact that stopped it (which only a plot reports: interference plays without contact).
-struct Stopped {
-    stop: StudyStop,
-    by_contact: Option<Map<String, Value>>,
+pub(in crate::cmd) struct Stopped {
+    pub(in crate::cmd) stop: StudyStop,
+    pub(in crate::cmd) by_contact: Option<Map<String, Value>>,
+    /// The keyed joints that can move nothing, from the first sample.
+    pub(in crate::cmd) unmoved: Vec<UnmovedJoint>,
 }
 
 /// The derivative of samples `v` spaced `h` apart: central differences inside, second-order
@@ -191,6 +248,7 @@ fn plotted(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(u64, usize)>> {
 pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.plot";
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = if m.has_model_keys() { m } else { super::resolve_study(s, &m, cmd)? };
     let n = samples(p, &m, 3, cmd)?;
     let duration = match p.get("duration") {
         None | Some(Value::Null) => None,
@@ -205,7 +263,7 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let mut values: Vec<Vec<f64>> = vec![Vec::new(); series.len()];
     let mut path: Vec<Vec3> = Vec::new();
     let mut taken = 0;
-    let stop = play(s, &m, n, true, |t, _| {
+    let stop = play(s, &m, n, true, cmd, |t, _, _| {
         taken += 1;
         let now = active_joint_values(&t.doc);
         for ((id, i), out) in series.iter().zip(values.iter_mut()) {
@@ -284,6 +342,7 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
         point: followed,
         stop: stop.stop,
         stopped_by_contact: stop.by_contact,
+        unmoved: stop.unmoved,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
@@ -294,7 +353,8 @@ struct Collision {
     names: (String, String),
     /// The samples where they overlap, in order.
     samples: Vec<usize>,
-    /// The most sampled mesh depth.
+    /// The greatest certified sampled lower bound on penetration depth (0 where only the shared
+    /// volume found the overlap).
     depth: f64,
     /// The most exact shared volume and the first sample sharing it, or why it is not measured
     /// (a sample's volume was not worked out).
@@ -311,60 +371,6 @@ impl Collision {
     }
 }
 
-/// The volume the parts under occurrences `a` and `b` share, placed as in `doc`, or why it was
-/// not worked out. Only bodies whose boxes overlap are intersected, at most `booleans` of them.
-fn shared_volume(s: &Session, doc: &Document, a: u64, b: u64, booleans: &mut usize) -> std::result::Result<f64, String> {
-    let st = s.model.state();
-    // The bodies under each (and not under the other), with their world frames and boxes.
-    let mut sides: [Vec<(Mat, Aabb3, &solidcraft_doc::ModelBody)>; 2] = Default::default();
-    for (comp, path, m) in doc.placements() {
-        // A body belongs to the innermost of the two on its path, as contact sets pair them.
-        let side = match path.iter().rev().find(|o| **o == a || **o == b) {
-            Some(o) if *o == a => 0,
-            Some(_) => 1,
-            None => continue,
-        };
-        for body in st.bodies.iter().filter(|x| doc.model_body_component(x) == comp && !x.body.is_mesh()) {
-            let frame = doc.model_body_offset(body).map(|o| mat_mul(&m, o)).unwrap_or(m);
-            let local = body.body.exact_bounds().unwrap_or_else(|_| body.outline_bounds());
-            let mut world = Aabb3::EMPTY;
-            for c in 0..8 {
-                let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
-                let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
-                world.add(apply_point(&frame, corner));
-            }
-            if let Some(list) = sides.get_mut(side) {
-                list.push((frame, world, body));
-            }
-        }
-    }
-    let [first, second] = &sides;
-    let mut total = 0.0;
-    for (fa, xa, ba) in first {
-        for (fb, xb, bb) in second {
-            if xa.max.x < xb.min.x || xb.max.x < xa.min.x || xa.max.y < xb.min.y || xb.max.y < xa.min.y || xa.max.z < xb.min.z || xb.max.z < xa.min.z
-            {
-                continue;
-            }
-            *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {MAX_BOOLEANS} body intersections ran out"))?;
-            let failed = |e: &dyn std::fmt::Display| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name);
-            let (pa, pb) = (
-                solidcraft_kernel::transform_matrix(&ba.body, *fa).map_err(|e| failed(&e))?,
-                solidcraft_kernel::transform_matrix(&bb.body, *fb).map_err(|e| failed(&e))?,
-            );
-            // SMLib's check of the shared part runs here: a part it refuses is not measured.
-            let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
-                solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
-            })
-            .0;
-            if let Some(shared) = shared.map_err(|e| failed(&e))? {
-                total += solidcraft_kernel::measure(&shared).map_err(|e| failed(&e))?.volume;
-            }
-        }
-    }
-    Ok(total)
-}
-
 /// Contiguous runs of samples, as study step ranges.
 fn ranges(m: &MotionStudy, samples: &[usize], n: usize) -> Vec<[f64; 2]> {
     let mut out: Vec<(usize, usize)> = Vec::new();
@@ -379,28 +385,37 @@ fn ranges(m: &MotionStudy, samples: &[usize], n: usize) -> Vec<[f64; 2]> {
 
 /// The pairs of parts a check looks at, as `motion.interference` and `joint.sweep` take them:
 /// `occurrences` against each other (or each only `against` others), the design's contact sets
-/// with `contact_sets`, else every occurrence.
+/// with `contact_sets`, else every occurrence and any root bodies.
 pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<ContactGeometry> {
-    let everything = || vec![s.doc.occurrences.iter().map(|o| o.id).collect::<Vec<u64>>()];
-    // Each of `occurrences` only against these.
-    let against = match p.get("against") {
-        None | Some(Value::Null) => None,
-        Some(_) if p.get("occurrences").is_none() => return Err(bad(cmd, "`against` checks the `occurrences` against other parts: list them too")),
-        Some(v) => Some(occurrences(s, &json!({"occurrences": v}), cmd)?),
+    let everything = || {
+        let mut ids: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+        ids.push(0);
+        vec![ids]
     };
+    let against = p.get("against").filter(|v| !v.is_null());
+    if against.is_some() && p.get("occurrences").is_none() {
+        return Err(bad(cmd, "`against` checks the `occurrences` against other parts: list them too"));
+    }
+    let mut crossing = None;
     let sets: Vec<Vec<u64>> = match (p.get("occurrences"), bool_(p, "contact_sets").unwrap_or(false)) {
         (Some(_), true) => return Err(bad(cmd, "give `occurrences` or `contact_sets`, not both")),
         (Some(_), false) => {
-            let mut list = occurrences(s, p, cmd)?;
-            if list.len() + against.as_ref().map_or(0, Vec::len) < 2 {
+            let list = occurrences_with_root(s, p, cmd)?;
+            let root_bodies = s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == 0).count();
+            let member_count = |ids: &[u64]| ids.iter().map(|&id| if id == 0 { root_bodies.max(1) } else { 1 }).sum::<usize>();
+            let other = against.map(|v| against_parts(s, v, &list, cmd)).transpose()?;
+            if member_count(&list) + other.as_deref().map_or(0, member_count) < 2 {
                 return Err(bad(cmd, "list two or more occurrences to check against each other"));
             }
-            for o in against.iter().flatten() {
-                if !list.contains(o) {
-                    list.push(*o);
-                }
+            if let Some(other) = other {
+                let list: BTreeSet<_> = list.into_iter().collect();
+                let other: BTreeSet<_> = other.into_iter().collect();
+                let both = list.union(&other).copied().collect();
+                crossing = Some((list, other));
+                vec![both]
+            } else {
+                vec![list]
             }
-            vec![list]
         }
         (None, true) => {
             let a = &s.doc.assembly;
@@ -413,20 +428,50 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
         }
         (None, false) => everything(),
     };
+    let advice = match (p.get("occurrences").is_some(), against.is_some()) {
+        (false, _) => "check fewer parts: list the `occurrences`",
+        (true, true) => "list fewer or smaller parts in `occurrences` or `against`",
+        (true, false) => "list fewer or smaller parts in `occurrences`",
+    };
     let mut geometry = ContactGeometry::of_sets(s, &sets).map_err(|e| match e {
-        EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} (check fewer parts: list the `occurrences`)")),
+        // Already says what to change on the body it names.
+        EngineError::BadParams { msg, .. } if msg.contains(TOO_FINELY_MESHED) => bad(cmd, msg),
+        EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} ({advice})")),
         e => e,
     })?;
-    if let Some(b) = &against {
-        let a = occurrences(s, p, cmd)?;
-        geometry.keep_pairs(|x, y| (a.contains(&x) && b.contains(&y)) || (a.contains(&y) && b.contains(&x)));
+    if let Some((a, b)) = &crossing {
+        let in_set = |m: &MemberKey, set: &BTreeSet<u64>| match m {
+            MemberKey::Occurrence(id) => set.contains(id),
+            MemberKey::RootBody(_) => set.contains(&0),
+        };
+        geometry.keep_pairs(|x, y| (in_set(x, a) && in_set(y, b)) || (in_set(y, a) && in_set(x, b)));
     }
-    geometry.exclude(&excluded_pairs(s, p, cmd)?);
+    geometry.exclude(&excluded_pairs(s, p, cmd, &geometry)?);
     Ok(geometry)
 }
 
-/// `exclude_pairs`: `[[a, b]…]`, occurrences by id or name (#5963).
-pub(super) fn excluded_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(u64, u64)>> {
+/// `"*"` checks the selection against the rest of the design. Keep a literal
+/// occurrence named "*" addressable through the list form.
+fn against_parts(s: &Session, v: &Value, selected: &[u64], cmd: &str) -> Result<Vec<u64>> {
+    let star_list = matches!(v.as_array().map(Vec::as_slice), Some([name]) if name == "*" && occurrence_id(s, Some(name), cmd).is_err());
+    if v != "*" && !star_list {
+        return occurrences_with_root(s, &json!({"occurrences": v}), cmd);
+    }
+    if selected.is_empty() {
+        return Err(bad(cmd, "list the occurrences to check against the rest of the design"));
+    }
+    // Include only top-level occurrences and the root. ContactGeometry tags each
+    // body with its deepest listed ancestor. This keeps a selected assembly together
+    // and lets a selected child check against the rest of its parent.
+    let selected: BTreeSet<_> = selected.iter().copied().collect();
+    Ok(s.doc.active_occurrences().filter(|o| o.parent == 0).map(|o| o.id).chain(std::iter::once(0)).filter(|id| !selected.contains(id)).collect())
+}
+
+/// `exclude_pairs`: `[[a, b]…]`, occurrences by id or name (0 or `"root"` for root bodies)
+/// or individual bodies by their placed names. Existing occurrence names take precedence.
+/// A body its feature failed to build here (a cable at a pose it cannot reach) is still a body
+/// of the design: it has no pairs at this pose, so a pair that names it is skipped, not refused.
+fn excluded_pairs(s: &Session, p: &Value, cmd: &str, geometry: &ContactGeometry) -> Result<Vec<(Exclude, Exclude)>> {
     let list = match p.get("exclude_pairs") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(list)) => list,
@@ -435,16 +480,35 @@ pub(super) fn excluded_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(u
     if list.len() > MAX_EXCLUDED {
         return Err(bad(cmd, format!("`exclude_pairs` lists more than {MAX_EXCLUDED} pairs")));
     }
-    list.iter()
-        .map(|pair| match pair.as_array().map(Vec::as_slice) {
-            Some([a, b]) => {
-                let ids = occurrences(s, &json!({"occurrences": [a, b]}), cmd)?;
-                match ids.as_slice() {
-                    [a, b] => Ok((*a, *b)),
-                    _ => Err(bad(cmd, "each of `exclude_pairs` names two different occurrences")),
-                }
+    let bodies = std::cell::OnceCell::new();
+    let side = |v: &Value| match occurrence_id(s, Some(v), cmd) {
+        Ok(id) => Ok(Some(Exclude::Occurrence(id))),
+        Err(e) => {
+            let Some(name) = v.as_str() else { return Err(e) };
+            match bodies.get_or_init(|| geometry.body_indices(s)).get(name) {
+                Some(index) => Ok(Some(Exclude::Body(*index))),
+                None if crate::cmd::inspect::unbuilt_body(s, name).is_some() => Ok(None),
+                None => Err(bad(cmd, format!("`exclude_pairs`: {v} names neither an occurrence nor a body in the check"))),
             }
-            _ => Err(bad(cmd, "each of `exclude_pairs` is a pair: [a, b]")),
+        }
+    };
+    list.iter()
+        .filter_map(|pair| match pair.as_array().map(Vec::as_slice) {
+            Some([a, b]) => {
+                let (x, y) = match (side(a), side(b)) {
+                    (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+                    (Ok(x), Ok(y)) => (x, y),
+                };
+                if x == y && (matches!(x, Some(Exclude::Body(_))) || (x.is_none() && a == b)) {
+                    return Some(Err(bad(cmd, "each of `exclude_pairs` names two different bodies")));
+                }
+                if x == y && x.is_some_and(|x| x != Exclude::Occurrence(0)) {
+                    return Some(Err(bad(cmd, "each of `exclude_pairs` names two different occurrences")));
+                }
+                // A side that is not built has no pairs at this pose.
+                Some(Ok((x?, y?)))
+            }
+            _ => Some(Err(bad(cmd, "each of `exclude_pairs` is a pair: [a, b]"))),
         })
         .collect()
 }
@@ -476,28 +540,84 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
 /// `motion.interference` with at most `budget` collision work (see `ContactGeometry::hits`), or,
 /// given `seconds`, with that time instead: the work is then not counted against a budget, and
 /// the time is looked at before each sample, so the last one may run past it (#7855).
-fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Option<f64>) -> Result<Value> {
+/// Leaves out of `geometry` the pairs of bodies declared intended in `s` (for the session, or saved
+/// in the design, #32248), and returns them as the reply lists them.
+pub(super) fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) -> Vec<DeclaredPair> {
+    let declared = crate::cmd::interference::Declared::new(s);
+    let st = s.model.state();
+    let world = |name: &str, path: &[u64]| {
+        let component = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or(0, |o| o.component);
+        s.doc.world_body_name(&st, name, component, path)
+    };
+    geometry
+        .set_aside(|(an, ap), (bn, bp)| {
+            let (a, b) = (world(an, ap), world(bn, bp));
+            let reason = declared.reason(&a, &b)?.to_string();
+            Some((a, b, reason))
+        })
+        .into_iter()
+        .map(|(a, b, reason)| DeclaredPair { a, b, reason })
+        .collect()
+}
+
+pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Option<f64>) -> Result<Value> {
     let cmd = "motion.interference";
     let deadline = seconds.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
     let budget = if deadline.is_some() { usize::MAX } else { budget };
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = if m.has_model_keys() { m } else { super::resolve_study(s, &m, cmd)? };
     let n = samples(p, &m, 2, cmd)?;
-    let geometry = checked_pairs(s, p, cmd)?;
-    let mut found: BTreeMap<(u64, u64), Collision> = BTreeMap::new();
+    let mut geometry = checked_pairs(s, p, cmd)?;
+    // Pairs declared intended, for the session or saved in the design (#32248), are not checked:
+    // listed apart, with why.
+    let mut intended = set_aside_intended(s, &mut geometry);
+    // Each pair listed, in either order, so one a rebuild sets aside again is listed once.
+    let mut listed: std::collections::HashSet<(String, String)> =
+        intended.iter().flat_map(|x| [(x.a.clone(), x.b.clone()), (x.b.clone(), x.a.clone())]).collect();
+    let mut found: BTreeMap<(MemberKey, MemberKey), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
+    let mut last_checked = None;
     let mut booleans = MAX_BOOLEANS;
-    let stop = play(s, &m, n, false, |t, k| {
+    // A design with a Cable feature, whose body follows the joints, is rebuilt and its geometry
+    // read again at every pose (a body made from the cable's, or one a study's configuration
+    // turns on, follows too); the others move as they are. Where a cable fails to build, the
+    // sample is not clear.
+    let follows = s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CableBody { .. }));
+    let mut unbuilt: BTreeMap<u64, (String, Vec<usize>, String)> = BTreeMap::new();
+    // Samples with a failed cable build, or a pair whose exact intersection failed, are not checked.
+    let mut unchecked = std::collections::BTreeSet::new();
+    let stop = play_rebuilding(s, &m, n, false, follows, cmd, |t, k, rebuilt| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             truncated = true;
             return Ok(false);
         }
-        // Placing the meshes is work too, also where nothing comes near.
-        work = work.saturating_add(geometry.vertex_count());
+        if rebuilt || (k == 0 && m.has_model_keys()) || follows {
+            geometry = checked_pairs(t, p, cmd)?;
+            // A pair a rebuild brings in (a body a study's configuration turns on) is listed
+            // too, once.
+            for pair in set_aside_intended(t, &mut geometry) {
+                if listed.insert((pair.a.clone(), pair.b.clone())) {
+                    listed.insert((pair.b.clone(), pair.a.clone()));
+                    intended.push(pair);
+                }
+            }
+        }
+        if follows {
+            for f in t.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::CableBody { .. }) && !f.suppressed) {
+                if let Some(error) = t.model.result(f.id).and_then(|r| r.error.as_ref()) {
+                    let entry = unbuilt.entry(f.id).or_insert_with(|| (f.name.clone(), Vec::new(), error.to_string()));
+                    entry.1.push(k);
+                    unchecked.insert(k);
+                }
+            }
+        }
+        // Charge for placing the bodies and checking their bounds even when they are apart.
+        work = work.saturating_add(geometry.placement_work());
         if work > budget {
             truncated = true;
             return Ok(false);
         }
-        let hits: Vec<(Member, Member, f64)> = match geometry.hits(t, &mut work, budget, true) {
+        let (hits, complete) = match geometry.hits(t, &mut work, budget, true) {
             Ok(h) => h,
             Err(_) if work > budget => {
                 truncated = true;
@@ -506,12 +626,19 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
             Err(e) => return Err(e),
         };
         checked = k + 1;
+        if !complete {
+            unchecked.insert(k);
+        }
+        if !unchecked.contains(&k) {
+            last_checked = Some(k);
+        }
         for ((a, an), (b, bn), depth) in hits {
-            // Each pair once, the older occurrence (the lower id) first.
+            // Each pair once, ordered by member key.
             let ((a, an), (b, bn)) = if a <= b { ((a, an), (b, bn)) } else { ((b, bn), (a, an)) };
             // The first MAX_VOLUMES pairs found have their shared volume worked out.
             let slots = found.len() < MAX_VOLUMES;
-            let c = found.entry((a, b)).or_insert_with(|| Collision {
+            let key = (a.clone(), b.clone());
+            let c = found.entry(key).or_insert_with(|| Collision {
                 names: (an, bn),
                 samples: Vec::new(),
                 depth: 0.0,
@@ -527,7 +654,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
             c.samples.push(k);
             c.depth = c.depth.max(depth);
             if c.most_volume.is_ok() {
-                c.take_volume(k, shared_volume(s, &t.doc, a, b, &mut booleans));
+                c.take_volume(k, geometry.shared_volume(&t.doc, &a, &b, &mut booleans, MAX_BOOLEANS));
             }
         }
         Ok(true)
@@ -542,7 +669,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
             },
         ));
     }
-    let mut list: Vec<(&(u64, u64), &Collision)> = found.iter().collect();
+    let mut list: Vec<(&(MemberKey, MemberKey), &Collision)> = found.iter().collect();
     list.sort_by_key(|(_, c)| c.samples.first().copied().unwrap_or(usize::MAX));
     let collisions: Vec<CollidingPair> = list
         .iter()
@@ -567,17 +694,32 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
         })
         .collect();
     // A check cut short says nothing about the steps it did not reach, so it is not clear (#7855).
-    let clear = collisions.is_empty() && !truncated;
+    let clear = collisions.is_empty() && !truncated && unchecked.is_empty();
+    let unbuilt: Vec<UnbuiltCable> = unbuilt
+        .into_values()
+        .map(|(cable, samples, reason)| UnbuiltCable { cable, first_step: step_of(&m, samples[0], n), steps: ranges(&m, &samples, n), reason })
+        .collect();
+    // Fewer samples than steps (the limit, or `samples`) leaves steps between them unchecked.
+    let note = (n <= m.steps as usize).then(|| {
+        format!(
+            "the study has {} steps and was to be checked at only {n} poses spread evenly along it, not at every step: an overlap that begins and ends between two of them is missed",
+            m.steps
+        )
+    });
     let reply = MotionInterference {
         study: m.name.clone(),
         steps: m.steps,
         clear,
+        note,
         collisions,
+        unbuilt,
+        intended,
         pairs: geometry.pair_count(),
-        samples: checked,
+        // A sample the budget stopped at was recorded before it was checked: only those below
+        // `checked` are taken off.
+        samples: checked - unchecked.range(..checked).count(),
         truncated,
-        // At least one sample was checked (none is refused above), so this is a step.
-        checked_to: if truncated { checked.checked_sub(1).map(|k| step_of(&m, k, n)) } else { None },
+        checked_to: if truncated { last_checked.map(|k| step_of(&m, k, n)) } else { None },
         budget_s: seconds,
         stop: stop.stop,
         param_warnings: Vec::new(),
@@ -626,6 +768,17 @@ mod tests {
         assert!(cut["collisions"] == json!([]) && cut["clear"] == false, "{cut}");
     }
 
+    #[test]
+    fn a_disjoint_motion_sample_charges_two_placements_and_one_pair() {
+        let mut s = touching();
+        let p = json!({"study": "Push", "occurrences": ["A", "B"]});
+        assert!(interference_within(&mut s, &p, 2, None).is_err());
+        let r = interference_within(&mut s, &p, 3, None).unwrap();
+        assert_eq!(r["samples"], 1, "{r}");
+        assert_eq!(r["truncated"], true, "{r}");
+        assert_eq!(r["collisions"], json!([]), "{r}");
+    }
+
     /// #7855: given `budget_s`, the time is the budget, not the work: the smallest work budget,
     /// which stops a check before its first step, no longer stops it.
     #[test]
@@ -668,5 +821,137 @@ mod tests {
         let mut v = vec![0.0, 180.0, 360.0];
         unwrap_degrees(&mut v);
         assert_eq!(v, vec![0.0, 180.0, 360.0]);
+    }
+
+    /// Root component bodies participate in `motion.interference` and `joint.sweep` by default and
+    /// when the root is named (`0` or `"root"`) in `occurrences`, `against`, or `exclude_pairs`
+    /// (#27443).
+    #[test]
+    fn root_bodies_are_checked_by_motion_interference_and_joint_sweep() {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -30, -40], "operation": "new", "body_name": "BaseBox"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -25, -5], "operation": "new", "body_name": "ArmBox"}),
+        );
+        run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": false}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["BaseBox"], "component": "Base"}));
+        run(&mut s, "component.create", json!({"name": "Arm", "activate": false}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["ArmBox"], "component": "Arm"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "revolute",
+                "name": "Hinge",
+                "flip": true,
+                "limits": [[-10, 100]],
+                "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 1, 0]},
+                "b": {"occurrence": "Arm:1", "point": [0, 0, 0], "z": [0, 1, 0]}
+            }),
+        );
+        run(&mut s, "motion.study", json!({"name": "Swing", "steps": 4, "keys": [{"joint": "Hinge", "points": [[0, 0], [4, 90]]}]}));
+        // A 4 mm cube in the root component sitting completely inside ArmBox at every step (64 mm³).
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [-2, -22, -2], "operation": "new", "body_name": "RootBox"}));
+
+        let assert_hits_root = |r: &Value, expected_pairs: u64| {
+            assert_eq!(r["clear"], false, "{r}");
+            assert_eq!(r["pairs"], expected_pairs, "{r}");
+            let cols = r["collisions"].as_array().unwrap();
+            assert_eq!(cols.len(), 1, "{r}");
+            let pair = [cols[0]["a"].as_str().unwrap(), cols[0]["b"].as_str().unwrap()];
+            assert!(pair.contains(&"Arm:1") && pair.contains(&"RootBox"), "{r}");
+            let vol = cols[0]["volume_mm3"].as_f64().unwrap();
+            assert!((vol - 64.0).abs() < 1e-3, "expected 64 mm³ overlap, got {vol}: {r}");
+        };
+
+        // Default checks Base:1, Arm:1, and RootBox (3 pairs).
+        assert_hits_root(&run(&mut s, "motion.interference", json!({"study": "Swing"})), 3);
+
+        // Naming the root as 0 or "root" against Base:1 and Arm:1 checks only the 2 root pairs.
+        assert_hits_root(&run(&mut s, "motion.interference", json!({"study": "Swing", "occurrences": [0], "against": ["Base:1", "Arm:1"]})), 2);
+        assert_hits_root(&run(&mut s, "motion.interference", json!({"study": "Swing", "occurrences": ["root"], "against": ["Base:1", "Arm:1"]})), 2);
+
+        // `exclude_pairs` accepts 0 / "root" too.
+        let excluded = run(&mut s, "motion.interference", json!({"study": "Swing", "exclude_pairs": [["root", "Arm:1"]]}));
+        assert_eq!(excluded["clear"], true, "{excluded}");
+        assert_eq!(excluded["pairs"], 2, "{excluded}");
+
+        // A single root body alone is rejected as fewer than two members.
+        let one_root = s.execute("motion.interference", &json!({"study": "Swing", "occurrences": [0]})).unwrap_err().to_string();
+        assert!(one_root.contains("list two or more occurrences"), "{one_root}");
+
+        // A second root body is its own member: `against` pairs each root body against Arm:1 only,
+        // `occurrences: [0]` expands to the two root bodies, and `exclude_pairs: [["root", "root"]]`
+        // excludes root-root pairs.
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 4, "width": 4, "height": 4, "corner": [-1, -22, -2], "operation": "new", "body_name": "RootOverlap"}),
+        );
+        let two_roots = run(&mut s, "motion.interference", json!({"study": "Swing", "occurrences": [0], "against": ["Arm:1"]}));
+        assert_eq!(two_roots["pairs"], 2, "{two_roots}");
+        let root_only = run(&mut s, "motion.interference", json!({"study": "Swing", "occurrences": ["root"]}));
+        assert_eq!(root_only["clear"], false, "{root_only}");
+        assert_eq!(root_only["pairs"], 1, "{root_only}");
+        let root_pair = [root_only["collisions"][0]["a"].as_str().unwrap(), root_only["collisions"][0]["b"].as_str().unwrap()];
+        assert!(root_pair.contains(&"RootBox") && root_pair.contains(&"RootOverlap"), "{root_only}");
+        let root_excluded = run(&mut s, "motion.interference", json!({"study": "Swing", "occurrences": [0], "exclude_pairs": [["root", "root"]]}));
+        assert_eq!(root_excluded["clear"], true, "{root_excluded}");
+        assert_eq!(root_excluded["pairs"], 0, "{root_excluded}");
+
+        // Nested child occurrence C under parent P is a separate member in default selection, so
+        // P's collision volume against a root body counts only P's own body, not C's.
+        let mut nested = Session::default();
+        run(&mut nested, "component.create", json!({"name": "Parent", "grounded": true}));
+        run(&mut nested, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [0, 0, 0], "body_name": "ParentCube"}));
+        run(&mut nested, "component.create", json!({"name": "Child"}));
+        run(&mut nested, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [10, 0, 0], "body_name": "ChildCube"}));
+        run(&mut nested, "component.activate", json!({"component": "root"}));
+        run(
+            &mut nested,
+            "solid.box",
+            json!({"length": 20, "width": 10, "height": 10, "corner": [-2, -2, -2], "operation": "new", "body_name": "RootSlab"}),
+        );
+        run(&mut nested, "motion.study", json!({"name": "Still", "steps": 2, "keys": []}));
+        let nested_res = run(&mut nested, "motion.interference", json!({"study": "Still"}));
+        let cols = nested_res["collisions"].as_array().unwrap();
+        assert_eq!(cols.len(), 2, "Parent:1 and Child:1 each collide separately with RootSlab: {nested_res}");
+        for col in cols {
+            let vol = col["volume_mm3"].as_f64().unwrap();
+            assert!((vol - 8.0).abs() < 1e-3, "expected 8 mm³ per member, not combined 16 mm³: {nested_res}");
+        }
+
+        // A selected assembly brings its children. The parent stays checked when
+        // only the child is selected, and the root can be on either side (#32653).
+        for (selection, expected) in [(json!("Parent"), 1), (json!("Child"), 2), (json!(0), 1)] {
+            let args = json!({"study": "Still", "occurrences": [selection], "against": "*"});
+            let r = run(&mut nested, "motion.interference", args);
+            assert_eq!(r["pairs"], expected, "{selection}: {r}");
+        }
+        let args = json!({"study": "Still", "occurrences": ["Parent"], "against": "*", "exclude_pairs": [["ChildCube", "RootSlab"]]});
+        let r = run(&mut nested, "motion.interference", args);
+        let volume = r["collisions"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 8.0).abs() < 1e-3, "{r}");
+
+        // Contact sets still refuse the root as an occurrence.
+        let err = s.execute("contact.create", &json!({"occurrences": [0, "Arm:1"]})).unwrap_err().to_string();
+        assert!(err.contains("the root is not an occurrence"), "{err}");
+
+        // `joint.sweep` also checks root bodies when sliding toward a root obstacle.
+        let mut sw = touching();
+        // In `touching()`, B is at x 20..30 and slides toward A (x 0..10) as Rail goes 10 -> 0.
+        // Place a root obstacle at x 14..16 so B hits it after moving 4 mm (at Rail = 6).
+        run(&mut sw, "solid.box", json!({"length": 2, "width": 10, "height": 10, "corner": [14, 0, 0], "operation": "new", "body_name": "Stop"}));
+        let sweep = run(&mut sw, "joint.sweep", json!({"joint": "Rail", "from": 10, "to": 0, "occurrences": ["B:1"], "against": ["root"]}));
+        let stopped_at = sweep["stopped_at"].as_f64().unwrap();
+        assert!((stopped_at - 6.0).abs() < 0.05, "expected stop near Rail = 6: {sweep}");
+        let by = [sweep["stopped_by"]["a"].as_str().unwrap(), sweep["stopped_by"]["b"].as_str().unwrap()];
+        assert!(by.contains(&"B:1") && by.contains(&"Stop"), "{sweep}");
     }
 }

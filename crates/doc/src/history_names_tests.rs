@@ -27,6 +27,21 @@ fn named(names: &[&str]) -> Vec<Named> {
 }
 
 #[test]
+fn sphere_pieces_keep_their_bounds_without_renaming_their_neighbours() {
+    let mut faces = named(&["F1:top", "F1:top", "F2:side", "F2:side", "F1:bottom", "F3:side"]);
+    for sphere in &mut faces[2..4] {
+        sphere.synonyms.push("F2:sphere".into());
+    }
+    // One top piece touches the sphere, the other a cylinder, also named "side".
+    let names = qualify(faces, &[(0, 2), (1, 5), (3, 4)]);
+    assert_eq!(names.faces[0], "F1:top");
+    assert_eq!(names.faces[1], "F1:top#[F3:side]");
+    assert_eq!(names.faces[2], "F2:side#[F1:top]");
+    assert_eq!(names.faces[3], "F2:side#[F1:bottom]");
+    assert!(names.verified(2) && names.verified(3));
+}
+
+#[test]
 fn pieces_are_told_apart_by_the_faces_only_they_touch() {
     // A top face cut in two by a slot: each piece touches the front and back walls (common),
     // its own end wall and its own slot wall.
@@ -149,18 +164,180 @@ fn a_name_in_the_older_form_still_finds_the_face_it_names() {
     assert_eq!(matches(&names, 1, "F3:inner:F2:top"), None);
 }
 
+/// A blend whose edge's second side was split after the design was saved names that piece inside
+/// its parentheses (`F5:blend(F2:+x|F2:+z#[F6:-y])`); the older form wrote that qualifier at the
+/// end (`F5:blend:F2:+x|F2:+z#[F6:-y]`), where it made the face a piece of the blend of the whole
+/// sides. A name saved as that blend (`F5:blend:F2:+x|F2:+z`) still finds it, and only it (#14977).
+#[test]
+fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
+    let names = qualify(named(&["F5:blend(F2:+x|F2:+z#[F6:-y])", "F2:+x", "F2:+z#[F6:-y]", "F5:blend(F2:+x|F2:+y)"]), &[]);
+    assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), Some(Match::Piece), "the older form names the blend it was");
+    assert_eq!(matches(&names, 0, "F5:blend(F2:+x|F2:+z)"), Some(Match::Piece), "the current form as well");
+    // The blend of another edge, and another feature's blend, are not that face.
+    assert_eq!(matches(&names, 3, "F5:blend:F2:+x|F2:+z"), None);
+    assert_eq!(matches(&names, 0, "F7:blend:F2:+x|F2:+z"), None);
+    // A qualifier on the edge's first side was never at the end of the older form's name: the
+    // name finds no more than it did then.
+    let names = qualify(named(&["F5:blend(F2:+x#[F6:-y]|F2:+z)", "F2:+x#[F6:-y]", "F2:+z"]), &[]);
+    assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
+}
+
+/// A shell's inner wall over a piece of a face that an earlier feature split names that piece inside
+/// its parentheses (`F4:inner(F1:side#[F1:top])`); the older form wrote the qualifier at the end
+/// (`F4:inner:F1:side#[F1:top]`), where it made the wall a piece of the wall over the whole face. A
+/// name saved as the wall over the whole face finds each wall over a piece, and only those (#38864).
+#[test]
+fn a_shell_wall_name_finds_the_walls_over_the_pieces_of_a_face_split_since() {
+    let names = qualify(
+        named(&[
+            "F4:inner(F1:side#[F1:top])",
+            "F4:inner(F1:side#[F1:bottom])",
+            "F4:inner(F1:side#[F1:top])#[F6:+x]",
+            "F1:side#[F1:top]",
+            "F4:inner(F2:side)",
+            "F1:top",
+        ]),
+        &[(0, 5)],
+    );
+    for face in [0, 1, 2] {
+        assert_eq!(matches(&names, face, "F4:inner(F1:side)"), Some(Match::Piece), "face {face}");
+        assert_eq!(matches(&names, face, "F4:inner:F1:side"), Some(Match::Piece), "face {face} by the older form");
+    }
+    // The face the wall offsets, the wall over another face, another shell's wall and a copy's
+    // wall are not that face.
+    assert_eq!(matches(&names, 3, "F4:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 4, "F4:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 0, "F7:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 0, "F4:inner(F1:side)@F9.1"), None);
+    // The face index answers as the comparison does.
+    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+    assert_eq!(lookup.matching_faces("F4:inner(F1:side)", names.faces.len()), [0, 1, 2]);
+}
+
+/// The other way round: a name saved as the wall over a piece (`F4:inner(F1:side#[F1:top])`) finds
+/// the wall over the face whole again since, and its pieces, when the faces that told the piece
+/// apart still bound it, as a piece of a face whole again does (#38864).
+#[test]
+fn a_shell_wall_name_over_a_piece_finds_the_wall_over_the_face_whole_again() {
+    let names = qualify(named(&["F4:inner(F1:side)", "F1:top", "F1:bottom", "F4:inner(F1:side)#[F6:+x]"]), &[(0, 1), (3, 1)]);
+    for face in [0, 3] {
+        assert_eq!(matches(&names, face, "F4:inner(F1:side#[F1:top])"), Some(Match::Piece), "face {face}");
+        assert_eq!(matches(&names, face, "F4:inner:F1:side#[F1:top]"), Some(Match::Piece), "face {face} by the older form");
+        // F1:bottom does not bound it.
+        assert_eq!(matches(&names, face, "F4:inner(F1:side#[F1:bottom])"), None, "face {face}");
+    }
+    assert_eq!(matches(&names, 1, "F4:inner(F1:side#[F1:top])"), None);
+    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+    assert_eq!(lookup.matching_faces("F4:inner(F1:side#[F1:top])", names.faces.len()), [0, 3]);
+    assert!(lookup.matching_faces("F4:inner(F1:side#[F1:bottom])", names.faces.len()).is_empty());
+}
+
+/// A name saved as the wall over a numbered piece (`F4:inner(F1:side#1)`, a piece nothing around it
+/// told apart) says nothing about which part of the face it was: whatever its number, it finds no
+/// piece of the wall over the face whole again, nor that wall.
+#[test]
+fn a_shell_wall_name_over_a_numbered_piece_finds_no_wall_over_the_face_whole_again() {
+    let pieces = qualify(named(&["F4:inner(F1:side)#[F6:+x]", "F4:inner(F1:side)#[F6:-x]", "F6:+x", "F6:-x"]), &[(0, 2), (1, 3)]);
+    let whole = qualify(named(&["F4:inner(F1:side)", "F6:+x"]), &[(0, 1)]);
+    for saved in ["F4:inner(F1:side#1)", "F4:inner(F1:side#2)"] {
+        for names in [&pieces, &whole] {
+            for face in 0..names.faces.len() {
+                assert_eq!(matches(names, face, saved), None, "{saved} on {}", names.faces[face]);
+            }
+            let lookup = crate::name_lookup::FaceNameLookup::new(names);
+            assert!(lookup.matching_faces(saved, names.faces.len()).is_empty(), "{saved}");
+        }
+    }
+}
+
 #[test]
 fn a_merged_face_takes_the_shared_stem_or_the_first_name_and_answers_to_the_others() {
-    let m = merged(named(&["top#[a]", "top#[b]"])).unwrap();
+    let m = merged(named(&["top#[a]", "top#[b]"]), 9).unwrap();
     assert_eq!(m.name, "top");
     assert_eq!(m.aliases, vec!["top#[a]".to_string(), "top#[b]".to_string()]);
-    let m = merged(named(&["top#1", "top#2"])).unwrap();
+    let m = merged(named(&["top#1", "top#2"]), 9).unwrap();
     assert_eq!(m.name, "top", "numbered pieces joined again");
-    let m = merged(named(&["F2:top", "F9:top"])).unwrap();
+    let m = merged(named(&["F2:top", "F9:top"]), 9).unwrap();
     assert_eq!(m.name, "F2:top");
     assert_eq!(m.aliases, vec!["F9:top".to_string()]);
     let names = qualify(vec![m], &[]);
     assert_eq!(matches(&names, 0, "F9:top"), Some(Match::Alias));
+}
+
+/// Two rounds one fillet made, joined into one face by a later feature, come in the kernel's face order, which
+/// round-off can turn round (#36546): the name is the first in name order either way, and both
+/// names find the face. A third face's name is still an alias.
+#[test]
+fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
+    let (a, b, wall) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)", "F8:side:a1");
+    for order in [[a, b, wall], [b, a, wall]] {
+        let m = merged(named(&order), 9).unwrap();
+        assert_eq!((m.name.as_str(), m.synonyms.as_slice(), m.aliases.as_slice()), (a, [b.to_string()].as_slice(), [wall.to_string()].as_slice()));
+    }
+    // A face the fillet itself makes of both (its turn at a corner) keeps the first of its edges'
+    // names and only that one, as 0.69.0 saved it: a number on that name (`#2`) finds its face.
+    let m = merged(named(&[b, a]), 3).unwrap();
+    assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (b, 0, [a.to_string()].as_slice()));
+    // The edge it shares with another face, written with the other name: the sides in order again,
+    // the number after them.
+    let edge = format!("{a}|F8:bottom~2");
+    assert_eq!(edge_written_with(&edge, a, b), Some(format!("{b}|F8:bottom~2")));
+    assert_eq!(edge_written_with(&edge, "F2:top", b), None);
+    // Rounds of two fillets are no twins: the first keeps its name, the other is an alias.
+    let other = "F5:blend(F2:side:l1|F2:side:l2)";
+    let m = merged(named(&[other, a]), 9).unwrap();
+    assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
+}
+
+/// Two rounds joined into one face, named after the first and answering to the second.
+fn twin_round() -> (Named, &'static str, &'static str) {
+    let (a, b) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)");
+    (merged(named(&[b, a]), 9).unwrap(), a, b)
+}
+
+#[test]
+fn the_inside_of_a_shell_on_a_merged_round_answers_to_both_its_names() {
+    let (round, a, b) = twin_round();
+    let inside = inner_face(&round, 9);
+    assert_eq!((inside.name.as_str(), inside.synonyms.as_slice()), (format!("F9:inner({a})").as_str(), [format!("F9:inner({b})")].as_slice()));
+    let names = qualify(vec![inside], &[]);
+    assert_eq!(matches(&names, 0, &format!("F9:inner({b})")), Some(Match::Exact));
+    // The edge it shares with another face, by either name.
+    let edge = format!("F8:bottom|F9:inner({a})");
+    let other = edge_written_with(&edge, &format!("F9:inner({a})"), &format!("F9:inner({b})"));
+    assert_eq!(other, Some(format!("F8:bottom|F9:inner({b})")));
+    assert!(another_round(&format!("F9:inner({a})"), &format!("F9:inner({b})")));
+    assert!(!another_round(&format!("F9:inner({a})"), &format!("F7:inner({b})")));
+}
+
+#[test]
+fn a_piece_of_a_cut_merged_round_answers_to_both_its_names_and_to_no_other_pieces() {
+    let (round, a, b) = twin_round();
+    for outside in [round.clone(), inner_face(&round, 9)] {
+        let other = outside.synonyms[0].clone();
+        let name = outside.name.clone();
+        let mut faces = vec![outside.clone(), outside];
+        faces.extend(named(&["F8:+x", "F8:-x"]));
+        let names = qualify(faces, &[(0, 2), (1, 3)]);
+        // The pieces' own names are as before; each also answers to the other round's.
+        assert_eq!(names.faces[0], format!("{name}#[F8:+x]"));
+        assert_eq!(names.faces[1], format!("{name}#[F8:-x]"));
+        assert_eq!(matches(&names, 0, &format!("{other}#[F8:+x]")), Some(Match::Exact), "{a} {b}");
+        assert_eq!(matches(&names, 1, &format!("{other}#[F8:-x]")), Some(Match::Exact));
+        assert!(matches!(matches(&names, 1, &format!("{other}#[F8:+x]")), None | Some(Match::Stem)));
+        // A face beside a piece, told apart by it, is found by the other name too.
+        let mut faces = named(&["F1:top", "F1:top", "F8:-x"]);
+        faces.push(round.clone());
+        let beside = qualify(faces, &[(0, 3), (1, 2)]);
+        assert_eq!(beside.faces[0], format!("F1:top#[{a}]"));
+        assert_eq!(matches(&beside, 0, &format!("F1:top#[{b}]")), Some(Match::Exact));
+        assert_ne!(matches(&beside, 1, &format!("F1:top#[{b}]")), Some(Match::Exact));
+    }
+    // Pieces joined again: the face still is each round.
+    let mut pieces = named(&[&format!("{a}#[F8:+x]"), &format!("{a}#[F8:-x]")]);
+    pieces[0].synonyms.push(b.to_string());
+    let whole = merged(pieces, 12).unwrap();
+    assert_eq!((whole.name.as_str(), whole.synonyms.as_slice()), (a, [b.to_string()].as_slice()));
 }
 
 /// A side drawn in two collinear pieces is one face its feature made from both: each piece's role
@@ -173,7 +350,7 @@ fn a_face_made_from_several_roles_is_named_by_each_and_keeps_them_when_merged() 
     assert_eq!(names.faces[0], "F2:side:c1");
     assert_eq!(matches(&names, 0, "F2:side:c2"), Some(Match::Exact));
     let other = Named { name: "F9:side:a".into(), synonyms: vec!["F9:side:b".into()], verified: true, ..Named::default() };
-    let m = merged(vec![side.clone(), other]).unwrap();
+    let m = merged(vec![side.clone(), other], 9).unwrap();
     assert_eq!((m.name.as_str(), m.synonyms.as_slice()), ("F2:side:c1", ["F2:side:c2".to_string()].as_slice()));
     assert_eq!(m.aliases, vec!["F9:side:a".to_string(), "F9:side:b".to_string()]);
     let names = qualify(vec![m], &[]);
@@ -208,6 +385,49 @@ fn a_linked_designs_face_names_keep_their_pieces_and_nothing_else() {
     for n in ["", "#", "#[", "]", "a#[", "#[]", "x#[[]]]", "#1", "a#[b]#", "é#[ü]"] {
         let _ = role(n);
     }
+}
+
+/// #26115: a linked face's Split Face and Fold piece-role qualifiers keep their prefix
+/// (`split:link:…`, `fold:link:…`) through single and nested links so `names_split_piece`
+/// keeps each split piece distinct, while ordinary neighbour qualifiers stay `link:…`.
+#[test]
+fn linked_split_and_fold_piece_roles_survive_single_and_nested_links() {
+    use crate::history_names::names_split_piece;
+    use crate::lineage::link_role;
+
+    let linked = |fid: u64, n: &str| format!("F{fid}:{}", link_role(fid, n, 0));
+
+    let strip1 = linked(7, "F1:+z#[F2:split:-]");
+    let strip2 = linked(7, "F1:+z#[F2:split:+,F3:split:-]");
+    let strip3 = linked(7, "F1:+z#[F2:split:+,F3:split:+]");
+    assert!(names_split_piece(&strip1), "{strip1}");
+    assert!(names_split_piece(&strip2), "{strip2}");
+    assert!(names_split_piece(&strip3), "{strip3}");
+    assert_ne!(strip1, strip2);
+    assert_ne!(strip2, strip3);
+    assert!(strip1.contains("#[F7:split:link:"), "{strip1}");
+    assert!(strip2.contains("#[F7:split:link:") && strip2.contains(",F7:split:link:"), "{strip2}");
+
+    let fold_cap = linked(7, "F2:bottom#[F30:fold:1]");
+    assert!(names_split_piece(&fold_cap), "{fold_cap}");
+    assert!(fold_cap.contains("#[F7:fold:link:"), "{fold_cap}");
+
+    // Ordinary neighbour qualifiers are not split/fold piece roles.
+    let cut_piece = linked(7, "F2:top#[F2:side:l4]");
+    assert!(!names_split_piece(&cut_piece), "{cut_piece}");
+    assert!(cut_piece.contains("#[F7:link:"), "{cut_piece}");
+
+    // Nested link (subassembly linked into a top-level assembly) keeps the piece-role prefix.
+    let nested_strip = linked(11, &strip2);
+    assert!(names_split_piece(&nested_strip), "{nested_strip}");
+    assert!(nested_strip.contains("#[F11:split:link:"), "{nested_strip}");
+    let nested_fold = linked(11, &fold_cap);
+    assert!(names_split_piece(&nested_fold), "{nested_fold}");
+    assert!(nested_fold.contains("#[F11:fold:link:"), "{nested_fold}");
+
+    // Pattern copies of a split piece still count as split pieces.
+    assert!(names_split_piece(&format!("{strip1}@F9.1")));
+    assert!(names_split_piece("F1:+z#[F2:split:-]@F9.1"));
 }
 
 /// A face that was split when a name was stored and is whole again (#11731): the stored piece
@@ -336,10 +556,10 @@ fn a_face_named_by_its_index_never_qualifies_an_exact_piece() {
     assert!(!names.verified(0) && !names.verified(1));
 }
 
-/// A modelled thread in a hole wider than its minor diameter narrows the bore with a tool whose
-/// faces have no roles. Its end is flush with the part's top face and merges into it: the top
-/// face keeps its exact name (a sketch can attach to it and follows a taller part), and a face
-/// made only of such a tool's faces still has none (#20594).
+/// A modelled thread in a hole wider than its minor diameter narrows the bore to it first, with the
+/// kernel's face move, which carries the part's top face on in to the new bore: the top face keeps its
+/// exact name (a sketch can attach to it and follows a taller part), and a face made only of an
+/// unnamed tool's faces still has none (#20594).
 #[test]
 fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     let doc_of = |height: f64| {
@@ -370,7 +590,7 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     assert_eq!(tops.len(), 1, "one top face");
     let names = crate::naming::names(&body);
     assert!(names.verified(tops[0]), "the top face's name follows exact history: {:?}", names.faces);
-    let target = doc.lineage_face_target(&body, tops[0], solidcore_record::Vec3::new(10.0, 0.0, 25.0)).expect("a sketch can attach to the top face");
+    let target = doc.lineage_face_target(&body, tops[0], cad_values::Vec3::new(10.0, 0.0, 25.0)).expect("a sketch can attach to the top face");
 
     // A taller part: the attachment finds the top face at its new height.
     let taller = doc_of(35.0);
@@ -382,7 +602,7 @@ fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
 
     // A face made only of an unnamed tool's faces has no exact name.
     let unnamed = Operand::Made(vec![Vec::new()]);
-    let one = OperandNames { operand: &unnamed, body: None, names: Arc::default(), edges: OnceLock::new() };
+    let one = OperandNames { operand: &unnamed, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false };
     let only = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }], change: solidcraft_kernel::history::Change::Kept };
     assert!(from_origins(&only, &[one], 1).is_none());
 }
@@ -630,4 +850,288 @@ fn a_planar_face_piece_stays_resolved_when_an_adjacent_cut_shortens() {
     assert!(crate::name_lookup::locate_face(&split_state, &stored, Vec3::new(100.0, 6.0, 35.0)).is_none());
     assert!(crate::name_lookup::locate_one(&split_state, Some("Body1"), &stored).is_err());
     assert!(split_doc.lineage_face_indices(split_body, &stored).is_err());
+}
+
+#[test]
+fn qualifier_status_tracks_surviving_and_missing_context_for_whole_and_split_faces() {
+    let whole = qualify(named(&["F15:side:l15", "F10:side:l7", "F123:side:l2"]), &[(0, 1), (0, 2)]);
+    let status = qualifier_status(&whole, 0, "F15:side:l15#[F10:side:l7,F25:side:l2]", "F123:side:l2").expect("whole face matches by stem");
+    assert_eq!(status.matched, 1);
+    assert!(!status.lists_other);
+    assert_eq!(status.missing, vec!["F25:side:l2".to_string()]);
+
+    let corner = qualify(named(&["F48:side:l2", "F48:side:l1"]), &[(0, 1)]);
+    let status = qualifier_status(&corner, 0, "F48:side:l2#[F48:side:l1,F52:side:l1]", "F48:side:l1").expect("whole corner face");
+    assert_eq!(status.matched, 1);
+    assert!(status.lists_other);
+    assert_eq!(status.missing, vec!["F52:side:l1".to_string()]);
+
+    // Numbered pieces and mismatched copy instances return None.
+    assert_eq!(qualifier_status(&whole, 0, "F15:side:l15#1", "F123:side:l2"), None);
+    assert_eq!(qualifier_status(&whole, 0, "F15:side:l15#[F10:side:l7]#2", "F123:side:l2"), None);
+    let copied = qualify(named(&["F48:side:l2@F60.1", "F48:side:l1@F60.1"]), &[(0, 1)]);
+    let status = qualifier_status(&copied, 0, "F48:side:l2#[F48:side:l1,F52:side:l1]@F60.1", "F48:side:l1@F60.1").expect("copy matches");
+    assert_eq!(status.matched, 1);
+    assert!(status.lists_other);
+    assert_eq!(qualifier_status(&copied, 0, "F48:side:l2#[F48:side:l1,F52:side:l1]@F60.2", "F48:side:l1@F60.2"), None);
+
+    // On a still-split face where one sibling piece has bare stem (`own` empty), `unique_resuffixed_on_body`
+    // must not abort on the unqualified sibling and must still recover the qualified piece.
+    let split_with_bare_sibling = qualify(named(&["side", "side", "common_a", "hole1", "hole2", "hole3"]), &[(0, 2), (0, 3), (0, 4), (0, 5), (1, 2)]);
+    assert_eq!(split_with_bare_sibling.faces[0], "side#[hole1,hole2,hole3]");
+    assert_eq!(split_with_bare_sibling.faces[1], "side");
+    assert_eq!(crate::name_lookup::unique_resuffixed_on_body(&split_with_bare_sibling, "side#[bevel,hole1,hole2,hole3]"), Some(0));
+}
+
+#[test]
+fn profile_and_cap_origins_count_as_unnamed_new_faces_when_base_face_survives() {
+    use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv};
+
+    let empty: Vec<OperandNames> = Vec::new();
+    let cap = FaceProv { origins: vec![FaceOrigin::Cap { end: true }], change: Change::Generated };
+    let wall = FaceProv { origins: vec![FaceOrigin::Profile { segment: 0 }], change: Change::Generated };
+    let kept = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }], change: Change::Kept };
+    let mixed = FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: 0 }, FaceOrigin::Cap { end: true }], change: Change::Modified };
+
+    assert!(built_by_unnamed_tool(&cap, &empty));
+    assert!(built_by_unnamed_tool(&wall, &empty));
+    assert!(!built_by_unnamed_tool(&kept, &empty));
+    assert!(!built_by_unnamed_tool(&mixed, &empty));
+}
+
+/// A lineage composed in one pass over its faces and edges is what one `History::substitute` per
+/// operand made of it (#28865).
+mod one_pass_lineage {
+    use std::sync::Arc;
+
+    use cad_values::Vec3;
+    use solidcraft_kernel::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
+    use solidcraft_kernel::{self as kernel, Body, BoolOp};
+
+    use crate::lineage::{COMPOSED, Lineage, Operand};
+
+    /// The composition before #28865, kept as the reference: one `History::substitute` per
+    /// operand, last first.
+    fn per_operand(mut history: History, inputs: &[&Lineage]) -> Option<History> {
+        if history.operands != inputs.len() {
+            return None;
+        }
+        for (k, input) in inputs.iter().enumerate().rev() {
+            history.substitute(k, &input.history).ok()?;
+        }
+        Some(history)
+    }
+
+    /// `history` composed with `inputs` by `Lineage::from_history`, checked against the reference.
+    fn same(history: &History, inputs: &[&Lineage]) -> Option<History> {
+        let one = Lineage::from_history(history.clone(), inputs).map(|lineage| lineage.history);
+        let inners: Vec<&History> = inputs.iter().map(|input| &input.history).collect();
+        assert_eq!(one, per_operand(history.clone(), inputs), "{history:?} over {inners:?}");
+        one
+    }
+
+    /// A lineage over bodies of the model whose history is `history`.
+    fn over_bodies(history: History) -> Lineage {
+        let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
+        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None }
+    }
+
+    fn of(body: &Body, name: &str) -> Lineage {
+        Lineage::of(body, Operand::Body(name.into()))
+    }
+
+    fn cube(x: f64, y: f64, z: f64, size: f64) -> Body {
+        kernel::box_solid(Vec3::new(x, y, z), Vec3::new(x + size, y + size, z + size)).unwrap()
+    }
+
+    /// A plate and `n` × `n` pins 5 mm square at height `z` over its top (0: standing on it), with
+    /// their lineages: the plate first.
+    fn plate_and_pins(n: usize, z: f64) -> (Vec<Body>, Vec<Lineage>) {
+        let side = 10.0 * n as f64;
+        let plate = kernel::box_solid(Vec3::new(-5.0, -5.0, -2.0), Vec3::new(side, side, 0.0)).unwrap();
+        let pins = (0..n * n).map(|i| cube(10.0 * (i % n) as f64, 10.0 * (i / n) as f64, z, 5.0));
+        let bodies: Vec<Body> = std::iter::once(plate).chain(pins).collect();
+        let lineages = bodies.iter().enumerate().map(|(i, body)| of(body, &format!("P{i}"))).collect();
+        (bodies, lineages)
+    }
+
+    #[test]
+    fn kernel_histories_compose_as_one_step_per_operand_does() {
+        // A box with a corner cut away, two boxes joined, a box: each the lineage of steps of its
+        // own. All three overlap, so their union splits and merges faces of several of them.
+        let (a, notch) = (cube(0.0, 0.0, 0.0, 10.0), cube(6.0, 6.0, 6.0, 10.0));
+        let notched = kernel::boolean(&a, &notch, BoolOp::Cut).unwrap().unwrap();
+        let notched = (notched.clone(), Lineage::step(&notched, &[&of(&a, "A"), &Lineage::unnamed(&notch)]).unwrap());
+        let (b, c) = (cube(8.0, 0.0, 0.0, 10.0), cube(12.0, 0.0, 0.0, 10.0));
+        let joined = kernel::union_all(&[&b, &c]).unwrap();
+        let joined = (joined.clone(), Lineage::step(&joined, &[&of(&b, "B"), &of(&c, "C")]).unwrap());
+        let d = cube(4.0, 4.0, -5.0, 4.0);
+        let all = kernel::union_all(&[&notched.0, &joined.0, &d]).unwrap();
+        let inputs = [&notched.1, &joined.1, &of(&d, "D")];
+        let composed = same(all.history().unwrap(), &inputs).unwrap();
+        assert!(composed.faces.iter().any(|f| f.change != Change::Kept), "{composed:?}");
+        // A pocket cut into that union: the union's lineage is itself one over five bodies.
+        let united = Lineage::step(&all, &inputs).unwrap();
+        let pocket = cube(14.0, 2.0, 8.0, 4.0);
+        let cut = kernel::boolean(&all, &pocket, BoolOp::Cut).unwrap().unwrap();
+        same(cut.history().unwrap(), &[&united, &Lineage::unnamed(&pocket)]).unwrap();
+        // Pins apart from a plate, joined without intersection work (the join of #28865), and
+        // pins standing on it, joined by the kernel's union.
+        for z in [3.0, 0.0] {
+            let (bodies, lineages) = plate_and_pins(4, z);
+            let joined =
+                if z > 0.0 { kernel::union_apart(&bodies).unwrap().unwrap() } else { kernel::union_all(&bodies.iter().collect::<Vec<_>>()).unwrap() };
+            same(joined.history().unwrap(), &lineages.iter().collect::<Vec<_>>()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_join_of_bodies_apart_composes_each_entry_once() {
+        let (bodies, lineages) = plate_and_pins(10, 3.0);
+        let joined = kernel::union_apart(&bodies).unwrap().unwrap();
+        let history = joined.history().unwrap();
+        let inputs: Vec<&Lineage> = lineages.iter().collect();
+        COMPOSED.with(|c| c.set(0));
+        let lineage = Lineage::from_history(history.clone(), &inputs).unwrap();
+        let composed = COMPOSED.with(|c| c.get());
+        // One `History::substitute` per operand rebuilt every face and edge entry each time.
+        let entries = history.faces.len() + history.edges.len();
+        eprintln!("101 bodies apart: {composed} entries composed, {} one operand at a time", entries * inputs.len());
+        assert_eq!(composed, entries);
+        assert_eq!(Some(lineage.history), per_operand(history.clone(), &inputs));
+    }
+
+    /// A small xorshift: the same histories on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n.max(1) as u64) as usize
+        }
+
+        /// An operand of `count`, now and then one past them.
+        fn operand(&mut self, count: usize) -> usize {
+            if count == 0 || self.below(20) == 0 { count + self.below(2) } else { self.below(count) }
+        }
+    }
+
+    /// A face origin on operands with `counts` (faces, edges), now and then past its operand's.
+    fn origin(rng: &mut Rng, counts: &[(usize, usize)]) -> FaceOrigin {
+        let k = rng.operand(counts.len());
+        let (faces, edges) = counts.get(k).copied().unwrap_or((2, 2));
+        let past = rng.below(20) == 0;
+        let (kind, r) = (rng.below(10), rng.below(1 << 20));
+        let at = |n: usize| if past { n } else { r % n.max(1) };
+        match kind {
+            0 => FaceOrigin::Profile { segment: r % 3 },
+            1 => FaceOrigin::Cap { end: r % 2 == 1 },
+            2 => FaceOrigin::Edge { operand: k, edge: at(edges) },
+            3 => FaceOrigin::Offset { operand: k, face: at(faces) },
+            _ => FaceOrigin::Face { operand: k, face: at(faces) },
+        }
+    }
+
+    /// A history of `faces` faces and `edges` edges over operands with `counts`: any changes,
+    /// repeated origins, meetings in any order.
+    fn random(rng: &mut Rng, counts: &[(usize, usize)], faces: usize, edges: usize) -> History {
+        const CHANGES: [Change; 5] = [Change::Kept, Change::Modified, Change::Split, Change::Merged, Change::Generated];
+        let faces: Vec<FaceProv> = (0..faces)
+            .map(|_| {
+                let origins = (0..rng.below(4)).map(|_| origin(rng, counts)).collect();
+                FaceProv { origins, change: CHANGES[rng.below(5)] }
+            })
+            .collect();
+        let side = |rng: &mut Rng| Side::new((0..1 + rng.below(2)).map(|_| origin(rng, counts)).collect::<Vec<_>>()).unwrap();
+        let edges = (0..edges)
+            .map(|_| {
+                let origins = (0..rng.below(3))
+                    .map(|_| {
+                        if rng.below(2) == 0 {
+                            let operand = rng.operand(counts.len());
+                            EdgeOrigin::Edge { operand, edge: rng.below(counts.get(operand).map_or(2, |c| c.1)) }
+                        } else {
+                            EdgeOrigin::Meet { a: side(rng), b: side(rng) }
+                        }
+                    })
+                    .collect();
+                EdgeProv { faces: vec![rng.below(faces.len()), rng.below(faces.len())], origins }
+            })
+            .collect();
+        History { operands: counts.len(), faces, edges }
+    }
+
+    #[test]
+    fn random_histories_compose_as_one_step_per_operand_does() {
+        let mut rng = Rng(0x2886_5000_0001);
+        let (mut composed, mut failed) = (0, 0);
+        let mut changes = [false; 5];
+        for _ in 0..20_000 {
+            let inners: Vec<History> = (0..rng.below(5))
+                .map(|_| {
+                    let counts: Vec<(usize, usize)> = (0..rng.below(3)).map(|_| (1 + rng.below(4), 1 + rng.below(4))).collect();
+                    let (faces, edges) = (rng.below(5), rng.below(5));
+                    random(&mut rng, &counts, faces, edges)
+                })
+                .collect();
+            let counts: Vec<(usize, usize)> = inners.iter().map(|h| (h.faces.len(), h.edges.len())).collect();
+            let (faces, edges) = (rng.below(7), rng.below(5));
+            let outer = random(&mut rng, &counts, faces, edges);
+            let inputs: Vec<Lineage> = inners.into_iter().map(over_bodies).collect();
+            match same(&outer, &inputs.iter().collect::<Vec<_>>()) {
+                Some(history) => {
+                    composed += 1;
+                    for f in &history.faces {
+                        changes[f.change as usize] = true;
+                    }
+                }
+                None => failed += 1,
+            }
+        }
+        assert!(composed > 2_000 && failed > 2_000 && changes == [true; 5], "{composed} composed, {failed} failed, {changes:?}");
+    }
+
+    #[test]
+    fn edge_cases_compose_as_one_step_per_operand_does() {
+        let face = |operand, face| FaceOrigin::Face { operand, face };
+        let prov = |origins: Vec<FaceOrigin>, change| FaceProv { origins, change };
+        let history = |operands, faces, edges| History { operands, faces, edges };
+        let identity = over_bodies(history(1, vec![prov(vec![face(0, 0)], Change::Kept)], Vec::new()));
+        let nothing = over_bodies(history(0, vec![prov(Vec::new(), Change::Kept)], Vec::new()));
+        // A Kept face from two faces of operand 1 that its operation kept from one face: one origin
+        // again, still Kept (settling the change before mapping them would say Modified).
+        let twice = over_bodies(history(1, vec![prov(vec![face(0, 0)], Change::Kept); 2], Vec::new()));
+        let outer = history(2, vec![prov(vec![face(1, 0), face(1, 1)], Change::Kept), prov(vec![face(0, 0)], Change::Kept)], Vec::new());
+        assert_eq!(same(&outer, &[&identity, &twice]).unwrap().faces[0], prov(vec![face(1, 0)], Change::Kept));
+        // A face another shares an origin with on a step before the last: Split at the end.
+        let outer = history(2, vec![prov(vec![face(0, 0)], Change::Kept), prov(vec![face(0, 0), face(1, 0)], Change::Modified)], Vec::new());
+        assert_eq!(same(&outer, &[&identity, &identity]).unwrap().faces[0], prov(vec![face(0, 0)], Change::Split));
+        // A face from one its operation made from nothing: Generated, with no origins.
+        let outer = history(2, vec![prov(vec![face(1, 0)], Change::Kept)], Vec::new());
+        assert_eq!(same(&outer, &[&identity, &nothing]).unwrap().faces[0], prov(Vec::new(), Change::Generated));
+        // Origins on an operand past the last move past the composed operands; a meeting's sides
+        // out of order are put in order.
+        let pair = over_bodies(history(2, vec![prov(vec![face(0, 0)], Change::Kept), prov(vec![face(1, 0)], Change::Kept)], Vec::new()));
+        let meet = EdgeOrigin::Meet { a: Side::from(face(2, 0)), b: Side::from(face(0, 0)) };
+        let edge = EdgeProv { faces: vec![0], origins: vec![meet, EdgeOrigin::Edge { operand: 2, edge: 5 }] };
+        let outer = history(1, vec![prov(vec![face(3, 1), face(0, 0)], Change::Merged)], vec![edge]);
+        let composed = same(&outer, &[&pair]).unwrap();
+        assert_eq!(composed.faces[0].origins, vec![face(0, 0), face(4, 1)]);
+        assert_eq!(composed.edges[0].origins, vec![EdgeOrigin::Edge { operand: 3, edge: 5 }, EdgeOrigin::meet(face(0, 0), face(3, 0))]);
+        // Nothing to compose: the history as it is, its changes not worked out again.
+        let alone = history(0, vec![prov(vec![FaceOrigin::Cap { end: true }; 2], Change::Kept)], Vec::new());
+        assert_eq!(same(&alone, &[]), Some(alone.clone()));
+        // Failures: an offset of a face made from nothing, a blend of an edge where two faces
+        // meet, a meeting with a face made from nothing, a face past the inner result.
+        let offset = history(1, vec![prov(vec![FaceOrigin::Offset { operand: 0, face: 0 }], Change::Generated)], Vec::new());
+        assert_eq!(same(&offset, &[&nothing]), None);
+        let met = over_bodies(history(1, Vec::new(), vec![EdgeProv { faces: Vec::new(), origins: vec![EdgeOrigin::meet(face(0, 0), face(0, 1))] }]));
+        let blend = history(1, vec![prov(vec![FaceOrigin::Edge { operand: 0, edge: 0 }], Change::Generated)], Vec::new());
+        assert_eq!(same(&blend, &[&met]), None);
+        let meeting = history(1, Vec::new(), vec![EdgeProv { faces: Vec::new(), origins: vec![EdgeOrigin::meet(face(0, 0), face(0, 0))] }]);
+        assert_eq!(same(&meeting, &[&nothing]), None);
+        assert_eq!(same(&history(1, vec![prov(vec![face(0, 3)], Change::Kept)], Vec::new()), &[&identity]), None);
+    }
 }

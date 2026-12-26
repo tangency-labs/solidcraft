@@ -47,7 +47,7 @@ const IDLE: f64 = 0.1;
 /// Scrolls looked at before giving up: a trackpad user is never asked.
 const MAX_SCROLLS: u8 = 3;
 /// How long the notice stays when nobody points at it.
-pub(crate) const SHOW_SECONDS: f64 = 30.0;
+pub(crate) use crate::ui_kit::present::notices::OFFER_SECONDS as SHOW_SECONDS;
 
 /// What the browser's hints say about a small point-mode step, before any timing.
 pub fn hint(delta_y: f64, wheel_delta_y: Option<f64>) -> Option<Verdict> {
@@ -177,13 +177,6 @@ impl Action {
             Self::Dismiss => "ui.browser_wheel_hint_dismiss",
         }
     }
-
-    pub(crate) fn kind(self) -> crate::viewport::ToastKind {
-        match self {
-            Self::Zoom => crate::viewport::ToastKind::Primary,
-            Self::Dismiss => crate::viewport::ToastKind::Dismiss,
-        }
-    }
 }
 
 /// Handles of the notice for scripts: its rect, its buttons in order and its close.
@@ -224,11 +217,11 @@ pub(crate) fn due(app: &mut SolveApp, ctx: &egui::Context) -> Option<String> {
     }
     let now = ctx.input(|i| i.time);
     let since = *app.wheel_hint.since.get_or_insert(now);
-    if !(now - since).is_finite() || now - since >= SHOW_SECONDS {
+    if crate::ui_kit::present::notices::expired(since, now, SHOW_SECONDS) {
         app.wheel_hint.hidden = true;
         return None;
     }
-    Some(solidcraft_ui_text::tr("ui.browser_wheel_hint").to_string())
+    Some(tr!("ui.browser_wheel_hint").to_string())
 }
 
 /// The share of the notice's time left, 1 to 0, for the ring around its close (x).
@@ -239,8 +232,8 @@ pub(crate) fn left(app: &SolveApp, ctx: &egui::Context) -> f32 {
 
 /// The notice was drawn at `rect`: a pointer on it keeps it up.
 pub(crate) fn keep(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
-    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos)) {
-        app.wheel_hint.since = Some(ctx.input(|i| i.time));
+    if let Some(now) = crate::ui_kit::present::notices::hover_time(ctx, rect) {
+        app.wheel_hint.since = Some(now);
     }
 }
 
@@ -346,11 +339,12 @@ mod tests {
             raw.events.push(egui::Event::PointerMoved(pos));
         }
         let mut run = Some(run);
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             if let Some(run) = run.take() {
                 run(ui.ctx());
             }
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -366,7 +360,7 @@ mod tests {
         assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::Automatic);
         let mut text = None;
         frame(&ctx, None, 0.2, |ctx| text = due(&mut app, ctx));
-        assert_eq!(text.as_deref(), Some(solidcraft_ui_text::tr("ui.browser_wheel_hint")));
+        assert_eq!(text.as_deref(), Some(tr!("ui.browser_wheel_hint")));
         // Make the wheel zoom: saved, and never asked again.
         act(&mut app, Action::Zoom);
         assert_eq!(app.preferences.browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);

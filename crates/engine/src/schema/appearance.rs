@@ -16,6 +16,45 @@ use super::check::whole;
 use super::types::{Point3, StringList};
 use crate::params;
 
+/// Assign an identification colour to exactly one target in the modelling view.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = identification_target)]
+pub struct IdentificationColorParams {
+    /// Body name. Placements share the definition's colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub body: Option<String>,
+    /// Feature whose surviving faces to mark, by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    pub feature: Option<u64>,
+    /// Component id, or 0 for the design root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    pub component: Option<u64>,
+    /// Omit or pass null to clear this assignment.
+    #[serde(default)]
+    pub color: Option<ColorParam>,
+    /// Cover local colours without removing them. Only for a body or component with a colour.
+    #[serde(default)]
+    pub uniform: bool,
+}
+
+fn identification_target(schema: &mut Schema) {
+    schema.insert("oneOf".into(), json!([{"required":["body"]},{"required":["feature"]},{"required":["component"]}]));
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IdentificationColorResult {
+    /// The saved colour, or null when cleared.
+    pub color: Option<[u8; 3]>,
+    pub uniform: bool,
+    /// Whether Component Colors is now on.
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Give bodies, faces or components a look, or clear theirs: a library appearance or a starter
 /// recipe by `appearance`, or a `color`. With neither (or `color: null`) the targets' own looks
 /// are cleared, so a face follows its body, a body its component and a component its material.
@@ -36,9 +75,15 @@ pub struct AppearanceAssignParams {
     /// Components, by name or id, or a placement's name (`K:2`).
     #[serde(default)]
     pub components: Option<StringList>,
+    /// A library appearance entry's id (`library.entry.list`), in place of the look keys: its
+    /// look, copied into the design with a receipt (`library.entry.status`).
+    #[serde(default)]
+    pub entry: Option<String>,
     /// A library appearance's name or a starter recipe's name or stable `starter.*` id (see
-    /// `appearance.library`). With `color` too, that colour under this name. A recipe that
-    /// needs refraction (the glass ones) is refused.
+    /// `appearance.library`). In the app, also a look's name or entry ID in the local library
+    /// the Appearance panel keeps; a name several of its looks share is refused. With `color`
+    /// too, that colour under this name. A recipe that needs refraction (the glass ones) is
+    /// refused.
     #[serde(default)]
     pub appearance: Option<String>,
     /// The colour, `"#rrggbb"` or `[r, g, b]` (0–255); with `appearance`, it replaces the
@@ -184,7 +229,7 @@ impl JsonSchema for PbrParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "An opaque PBR response.",
+            "description": "An opaque PBR response. All three values are required.",
             "type": "object",
             "properties": {
                 "metallic": {"type": "number", "minimum": 0, "maximum": 1},
@@ -248,6 +293,9 @@ pub struct AppearanceAssignResult {
     /// The components, by id.
     pub components: Vec<u64>,
     pub appearance: Option<LookReply>,
+    /// The library entry the look was copied from, when `entry` gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -349,15 +397,48 @@ pub struct AppearanceListResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A look the design uses, and the bodies, faces and components it is given to.
+/// A look the design shows: the bodies, faces and components it is given to, and the bodies and
+/// faces that show it without being given it (a physical material's look, an imported colour).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LookInDesign {
     #[serde(flatten)]
     pub look: LookReply,
+    /// Where the look comes from, each source once, in this order: `assigned` (given in this
+    /// design: `bodies`, `faces`, `components`), `material`, `imported`.
+    pub sources: Vec<LookSourceReply>,
+    /// Bodies the look is given to.
     pub bodies: Vec<String>,
+    /// Faces the look is given to.
     pub faces: Vec<FaceSpot>,
-    /// Components, by id.
+    /// Components the look is given to, by id.
     pub components: Vec<u64>,
+    /// Bodies with no look of their own, nor their component's, that show their physical
+    /// material's look.
+    pub material_bodies: Vec<String>,
+    /// Bodies with no look in this design that show the colour they were imported with.
+    pub imported_bodies: Vec<String>,
+    /// Faces that show the colour the file gave them.
+    pub imported_faces: Vec<ImportedFace>,
+}
+
+/// Where a look in the design comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LookSourceReply {
+    /// Given to bodies, faces or components in this design.
+    Assigned,
+    /// A body's physical material.
+    Material,
+    /// The file a body was imported from.
+    Imported,
+}
+
+/// A face that shows the colour its file gave it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ImportedFace {
+    pub body: String,
+    /// The face's zero-based index, as `model.faces` counts them.
+    pub face: usize,
 }
 
 /// A face's own look.
@@ -828,7 +909,3 @@ pub struct AppearancePasteParams {
     #[serde(default)]
     pub components: Option<StringList>,
 }
-
-#[cfg(test)]
-#[path = "appearance_tests.rs"]
-mod tests;

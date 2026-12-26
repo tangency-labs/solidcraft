@@ -1,0 +1,50 @@
+{
+  "en": {
+    "PLANE": "PLANE",
+    "help.annotation.plane.add": "Makes the plane annotations are read on, from a plane, a planar face or a standard view, and annotates on it. Datums, frames and dimensions added next go on that plane.",
+    "ui.model_gdt.plane_title": "Annotation Plane",
+    "ui.model_gdt.plane_on": "On",
+    "ui.model_gdt.plane_on_tip": "An origin or construction plane, or a planar face, the plane lies on.",
+    "ui.model_gdt.pick_plane": "Pick a plane or a planar face, or choose a view's plane."
+  },
+  "ar": {
+    "PLANE": "المستوى",
+    "help.annotation.plane.add": "ينشئ المستوى الذي تُقرأ عليه التعليقات التوضيحية، من مستوى أو وجه مستوٍ أو منظر قياسي، ويبدأ التعليق عليه. تُوضع المعالم المرجعية والإطارات والأبعاد التالية على ذلك المستوى.",
+    "ui.model_gdt.plane_title": "مستوى التعليقات التوضيحية",
+    "ui.model_gdt.plane_on": "على",
+    "ui.model_gdt.plane_on_tip": "مستوى أصل أو مستوى إنشائي، أو وجه مستوٍ، يقع عليه المستوى.",
+    "ui.model_gdt.pick_plane": "اختر مستوى أو وجهًا مستويًا، أو اختر مستوى منظر."
+  },
+  "he": {
+    "PLANE": "מישור",
+    "help.annotation.plane.add": "יוצר את המישור שעליו נקראים הביאורים, ממישור, מפאה מישורית או ממבט סטנדרטי, ומתחיל לבאר עליו. ישויות ייחוס, מסגרות ומידות שיתווספו אחר כך יוצבו על המישור הזה.",
+    "ui.model_gdt.plane_title": "מישור ביאורים",
+    "ui.model_gdt.plane_on": "על",
+    "ui.model_gdt.plane_on_tip": "מישור ראשית או מישור עזר, או פאה מישורית, שעליהם המישור מונח.",
+    "ui.model_gdt.pick_plane": "בחרו מישור או פאה מישורית, או בחרו מישור של מבט."
+  },
+  "ja": {
+    "PLANE": "平面",
+    "help.annotation.plane.add": "平面、平らな面、または標準ビューから注記を読む平面を作成し、その平面で注記を始めます。続けて追加するデータム、記入枠、寸法はその平面に置かれます。",
+    "ui.model_gdt.plane_title": "注記平面",
+    "ui.model_gdt.plane_on": "基準",
+    "ui.model_gdt.plane_on_tip": "平面が乗る原点平面、作業平面、または平らな面。",
+    "ui.model_gdt.pick_plane": "平面または平らな面を選ぶか、ビューの平面を選択してください。"
+  },
+  "vi": {
+    "PLANE": "MẶT PHẲNG",
+    "help.annotation.plane.add": "Tạo mặt phẳng để đọc chú thích, từ một mặt phẳng, một mặt phẳng của vật thể hoặc một hình chiếu chuẩn, và bắt đầu chú thích trên đó. Chuẩn, khung và kích thước thêm tiếp theo sẽ nằm trên mặt phẳng đó.",
+    "ui.model_gdt.plane_title": "Mặt phẳng chú thích",
+    "ui.model_gdt.plane_on": "Trên",
+    "ui.model_gdt.plane_on_tip": "Mặt phẳng gốc hoặc mặt phẳng dựng hình, hoặc mặt phẳng của vật thể, mà mặt phẳng nằm trên.",
+    "ui.model_gdt.pick_plane": "Chọn một mặt phẳng hoặc một mặt phẳng của vật thể, hoặc chọn mặt phẳng của một hình chiếu."
+  },
+  "zh": {
+    "PLANE": "平面",
+    "help.annotation.plane.add": "从平面、平整面或标准视图创建用于阅读标注的平面，并在其上开始标注。随后添加的基准、公差框和尺寸都放在该平面上。",
+    "ui.model_gdt.plane_title": "标注平面",
+    "ui.model_gdt.plane_on": "位于",
+    "ui.model_gdt.plane_on_tip": "该平面所在的原点平面、构造平面或平整面。",
+    "ui.model_gdt.pick_plane": "选择一个平面或平整面，或选择一个视图的平面。"
+  }
+}

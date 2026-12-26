@@ -21,6 +21,8 @@ mod blend_refusal;
 mod brep_file_round_trip;
 #[path = "../chamfer_band_scale.rs"]
 mod chamfer_band_scale;
+#[path = "../chamfer_knife_edge_by_the_ball.rs"]
+mod chamfer_knife_edge_by_the_ball;
 #[path = "../chamfer_knife_edge_equal_distances.rs"]
 mod chamfer_knife_edge_equal_distances;
 #[path = "../chamfer_past_wall_foot_trimmed.rs"]
@@ -33,6 +35,8 @@ mod fillet_approximation_tolerance;
 mod fillet_closed_rim_rail;
 #[path = "../fillet_copied_body.rs"]
 mod fillet_copied_body;
+#[path = "../fillet_corner_pole_check.rs"]
+mod fillet_corner_pole_check;
 #[path = "../fillet_face_owned_surface_context.rs"]
 mod fillet_face_owned_surface_context;
 #[path = "../fillet_law_face_owned_drop_point.rs"]
@@ -53,6 +57,8 @@ mod fillet_variable_radius_closes_onto_vertex;
 mod fillet_vertex_on_split_rim;
 #[path = "../fillet_wr300_320.rs"]
 mod fillet_wr300_320;
+#[path = "../foot_blend_two_bodies.rs"]
+mod foot_blend_two_bodies;
 #[path = "../fork_16bf1cb_full_turn_cover_across_seam.rs"]
 mod fork_16bf1cb_full_turn_cover_across_seam;
 #[path = "../fork_351c57c_stitch_nested_solid.rs"]
@@ -159,6 +165,8 @@ mod issue_2307_peg_chamfers;
 mod issue_2307_tab_run_after_hole_rim;
 #[path = "../issue_2314_tab_corner_arcs.rs"]
 mod issue_2314_tab_corner_arcs;
+#[path = "../issue_23288_fillet_past_center_hole.rs"]
+mod issue_23288_fillet_past_center_hole;
 #[path = "../issue_2343_curved_setback.rs"]
 mod issue_2343_curved_setback;
 #[path = "../issue_2349_closed_angle.rs"]

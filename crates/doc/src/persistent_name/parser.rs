@@ -3,8 +3,16 @@
 use super::lexer::*;
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`FaceName::parse`] has run on this thread.
+    pub(crate) static FACE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl FaceName {
     pub fn parse(s: &str) -> Result<FaceName, NameError> {
+        #[cfg(test)]
+        FACE_PARSES.with(|c| c.set(c.get() + 1));
         Self::parse_at(s, 0)
     }
 
@@ -189,13 +197,21 @@ impl<'a> Parser<'a> {
                     let offsets = FaceName::parse_at(inner, depth + 1)?;
                     self.skip_past(close)?;
                     FaceName { base: Base::Inner { feature, offsets: Box::new(offsets) }, suffixes: Vec::new() }
-                } else if rest.starts_with("relief(") {
+                } else if let Some((opening, _)) = super::nested_edge_role(rest) {
                     // A sheet's corner relief wall, after the edge between where its two bends
-                    // stand: the edge must read, and the role is kept as written.
-                    let (inner, close) = self.nested_text(at + "relief(".len())?;
+                    // stand, or a converted rim, after the edge of the body it was: the edge must
+                    // read, and the role is kept as written.
+                    let (inner, close) = self.nested_text(at + opening.len())?;
                     EdgeName::parse_at(inner, depth + 1)?;
                     self.skip_past(close)?;
                     let role = self.s.get(at..=close).ok_or(NameError::Expected { at, what: "a name" })?;
+                    FaceName { base: Base::Made { feature, role: Role::Other(role.to_string()) }, suffixes: Vec::new() }
+                } else if self.keyword("edge") && matches!(self.peek(2).map(|t| t.kind), Some(Kind::Feature(_))) {
+                    // The rim a sheet's panel was bent up from, kept as written too.
+                    self.at += 2;
+                    self.face(depth + 1)?;
+                    let end = self.toks.get(self.at.saturating_sub(1)).map_or(at, |t| t.end);
+                    let role = self.s.get(at..end).ok_or(NameError::Expected { at, what: "a name" })?;
                     FaceName { base: Base::Made { feature, role: Role::Other(role.to_string()) }, suffixes: Vec::new() }
                 } else if self.keyword("blend") {
                     self.at += 2;

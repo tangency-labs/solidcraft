@@ -1,8 +1,9 @@
 //! Contracts for Split Body and Split Face in `cmd/features.rs` (#13127). Both reply with the plain
 //! feature reply, [`super::features::FeatureResult`].
 //!
-//! Each takes one cutting tool, and the handler reads the first it finds in this order: a face of
-//! a body (`tool`), a sketch, then a plane. A key that is `null` counts as not given. The
+//! Each takes a cutting tool. A plane trim supplies its own ordered list. Among the original
+//! splitting tools, the handler reads the first it finds in this order: a face of a body (`tool`),
+//! a sketch, then a plane. A key that is `null` counts as not given. The
 //! contracts check the form of every tool key a call gives, so in strict a call that gives a good
 //! `tool` and a malformed `plane` is refused, where today the plane is ignored. A call that gives
 //! no tool is the handler's to refuse, with its message for a missing `plane`; whether a body,
@@ -16,19 +17,25 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{FaceRefs, FeatureCommon, PlaneParam, Point3, SketchRef, ToolFace, feature_common};
+use super::types::{Direction3, FaceRefs, FeatureCommon, FeatureRefList, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
 
-/// Cut a body into pieces along a plane, a face of another body (its surface extended), or a
-/// straight sketch line (along the sketch's normal). Each piece becomes a body. A surface body
-/// split with `tool_sheet` `body` is cut into its connected regions, each a surface body.
+/// Cut a body into pieces along a plane, a face of another body (its surface extended), or sketch
+/// curves (along the sketch's normal). Each piece becomes a body. A surface body split with
+/// `tool_sheet` `body` is cut into its connected regions, each a surface body.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplitBodyParams {
     /// The body to split, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
-    /// A face of a body to split along, its surface extended. Read when neither `sketch` nor
-    /// `line` is given.
+    /// The world point on or inside exactly one piece. That piece keeps the original body's name.
+    /// Omit this point to use the usual piece order. Use it when keeping all pieces.
+    #[serde(default)]
+    pub keep_name_at: Option<Point3>,
+    /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs
+    /// on by itself; a bounded surface, such as a spline's, is continued straight past the edges
+    /// where its cut would end inside the body). Read when none of `sketch`, `line` and `curves`
+    /// is given.
     #[serde(default)]
     pub tool: Option<ToolFace>,
     /// With `tool`: use only the face's infinite plane, which follows the face. The face must
@@ -37,35 +44,64 @@ pub struct SplitBodyParams {
     pub tool_plane: Option<bool>,
     /// With `tool`: what of the tool body cuts. `extended` (the default): the face's surface
     /// extended. `faces`: the `tool` face and the faces at `tool_faces`, exactly as they are, not
-    /// extended. `body`: every face of the tool's surface body, exactly as it is; it also splits
+    /// extended. `body`: the whole tool body, exactly as it is: every face of a surface body, or a
+    /// solid's boundary, which leaves the part inside the solid and the rest; it also splits
     /// a surface body, into the regions the tool bodies cut it into.
     #[serde(default)]
     pub tool_sheet: Option<ToolSheet>,
     /// With `tool_sheet` `faces`: a point on each other face of the tool body that cuts.
     #[serde(default)]
     pub tool_faces: Option<Vec<Point3>>,
-    /// With `tool_sheet` `body`: more surface bodies, by name, that cut with the tool's body,
+    /// With `tool_sheet` `body`: more bodies, by name, that cut with the tool's body,
     /// each whole and exactly as it is. Each cuts the pieces it crosses through and must cut one.
     #[serde(default)]
     pub tool_bodies: Option<Vec<String>>,
-    /// With `line`: the sketch, by feature id (not its name), whose line splits the body.
+    /// With `tool_sheet` `body`: upstream features (by id or name) whose live bodies cut
+    /// alongside `tool` / `tool_bodies`, each whole and exactly as it is.
+    #[serde(default)]
+    pub tool_body_features: Option<FeatureRefList>,
+    /// With `line` or `curves`: the sketch, by feature id (not its name), whose curves split the
+    /// body.
     #[serde(default)]
     pub sketch: Option<SketchFeatureId>,
-    /// With `sketch`: a straight line's id; the body is split by the plane through it along the
-    /// sketch's normal, which follows the line when the sketch changes.
+    /// With `sketch`: a curve's id. A straight line splits the body by the plane through it along
+    /// the sketch's normal; any other curve (an arc, a spline) by the sheet it sweeps along the
+    /// normal through the body, its open ends continued along their tangents past the body. The
+    /// split follows the curve when the sketch changes.
     #[serde(default, deserialize_with = "line")]
     pub line: Option<String>,
-    /// The plane to split across. Read when none of `tool`, `sketch` and `line` is given; then it
-    /// is required.
+    /// With `sketch`: more curve ids, joined end to end with `line` (when given) into one chain
+    /// that splits the body as the sheet it sweeps, as for a single curve.
+    #[serde(default, deserialize_with = "curves")]
+    pub curves: Option<Vec<String>>,
+    /// With `sketch`: true (the default) continues an open chain's ends along their tangents past
+    /// the body; false cuts with the curves exactly as drawn, refused where they do not cut the
+    /// body through.
+    #[serde(default, deserialize_with = "extend")]
+    pub extend: Option<bool>,
+    /// With `sketch`: true (the default) cuts with each run of spans of one spline or ellipse as
+    /// one face, so each side holds one face where the curve cut it; false a face per span, as
+    /// splits saved before it keep.
+    #[serde(default, deserialize_with = "whole_curves")]
+    pub whole_curves: Option<bool>,
+    /// The plane to split across. Read when none of `tool`, `sketch`, `line` and `curves` is given;
+    /// then it is required.
     #[serde(default)]
     pub plane: Option<PlaneParam>,
+    /// Ordered cutting planes for a plane trim. This is separate from the single
+    /// `plane` input and the face and sketch tools.
+    #[serde(default)]
+    pub trim_planes: Option<Vec<TrimPlaneParam>>,
+    /// The piece to keep. Omit it to split into all pieces for a preview.
+    #[serde(default)]
+    pub trim_piece: Option<TrimPieceParams>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
 
-/// Divide faces of a body along a plane, a face of another body (its surface extended), or a
-/// sketch's curves (along the sketch's normal), without cutting the body: each face becomes
-/// several, and the body keeps its shape.
+/// Divide faces of a body along a plane, a face of another body (its surface extended), a
+/// sketch's curves (along the sketch's normal) or a sketch's 3D curves (along the faces' normal
+/// at them), without cutting the body: each face becomes several, and the body keeps its shape.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SplitFaceParams {
@@ -75,7 +111,13 @@ pub struct SplitFaceParams {
     /// face it is. Default: the body each point or name finds.
     #[serde(default)]
     pub body: Option<String>,
-    /// A face of a body to split along, its surface extended.
+    /// One body name per face pick, for a split across several bodies. Omit `body` when using this.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 1000))]
+    pub face_bodies: Option<Vec<String>>,
+    /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs
+    /// on by itself; a bounded surface, such as a spline's, is continued straight past the edges
+    /// where its cut would end inside the faces).
     #[serde(default)]
     pub tool: Option<ToolFace>,
     /// A sketch, by id or name, whose curves split the faces along its normal. Read when no
@@ -87,6 +129,19 @@ pub struct SplitFaceParams {
     /// extended past its ends.
     #[serde(default)]
     pub loops: Option<bool>,
+    /// With `sketch`: ids of its 3D curves (drawn lines, arcs and splines, included edges,
+    /// intersection curves) that split instead of its planar curves, each on its own, an open one
+    /// extended past its ends along its end tangents. Default: the planar curves, or every 3D
+    /// curve of a sketch that has no planar curves.
+    #[serde(default)]
+    pub wires: Option<StringList>,
+    /// With `sketch`: a non-zero direction `[x, y, z]` to sweep the curves along. Default: a
+    /// planar curve along the sketch's normal, a 3D curve along the mean normal of the faces at
+    /// it, a closed one that lies on the faces cutting them along itself only. A direction given
+    /// sweeps it through all of `faces`: a loop on the front of a cylinder cuts the back too. A
+    /// direction lying along the face all the way along a 3D curve is refused.
+    #[serde(default)]
+    pub direction: Option<Direction3>,
     /// The plane to split along. Read when neither `tool` nor `sketch` is given; then it is
     /// required.
     #[serde(default)]
@@ -103,8 +158,30 @@ pub enum ToolSheet {
     Extended,
     /// The picked faces, exactly as they are.
     Faces,
-    /// Every face of the tool's surface body, exactly as it is.
+    /// The whole tool body, a surface body or a solid, exactly as it is.
     Body,
+}
+
+/// A new plane or the exact definition of a plane from the split being edited.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum TrimPlaneParam {
+    /// Only in `timeline.redefine`: zero-based index in the original ordered list.
+    Saved {
+        saved_plane: usize,
+    },
+    Plane(PlaneParam),
+}
+
+/// One result of splitting a solid by the trim planes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrimPieceParams {
+    /// One side per plane in selection order, true for the positive side.
+    pub sides: Vec<bool>,
+    /// A point in the body's frame to distinguish disconnected pieces on the same sides.
+    #[serde(default)]
+    pub at: Option<Point3>,
 }
 
 /// Split Body's `body`, with the handler's message for anything that isn't text.
@@ -121,7 +198,38 @@ fn line<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
         Value::String(s) => Ok(Some(s)),
-        _ => Err(D::Error::custom(whole("`line` must name a line of the sketch"))),
+        _ => Err(D::Error::custom(whole("`line` must name a curve of the sketch"))),
+    }
+}
+
+/// Split Body's `extend`, with the handler's message for anything that isn't true or false. `null`
+/// is the default, as the handler reads it.
+fn extend<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`extend` must be true or false"))),
+    }
+}
+
+/// Split Body's `whole_curves`, with the handler's message for anything that isn't true or false.
+/// `null` is the default, as the handler reads it.
+fn whole_curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`whole_curves` must be true or false"))),
+    }
+}
+
+/// Split Body's `curves`, with the handler's message for anything that isn't a list of text.
+/// `null` is no curves, as the handler reads it.
+fn curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let bad = || D::Error::custom(whole("`curves` must be a list of curve ids of the sketch"));
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Array(list) => list.into_iter().map(|c| c.as_str().map(str::to_string).ok_or_else(bad)).collect::<Result<_, _>>().map(Some),
+        _ => Err(bad()),
     }
 }
 
@@ -145,7 +253,3 @@ impl JsonSchema for SketchFeatureId {
         json_schema!({"description": "A sketch's feature id.", "type": "integer", "minimum": 0, "maximum": u64::MAX})
     }
 }
-
-#[cfg(test)]
-#[path = "split_tests.rs"]
-mod tests;

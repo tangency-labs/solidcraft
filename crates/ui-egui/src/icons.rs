@@ -4,7 +4,7 @@
 //! drawn by the kit's painters ([`crate::ui_kit::icons`], re-exported here): colours come from the
 //! default `palette.toml` roles/accents and optional active-theme overrides, never arbitrary caller
 //! tints. An icon with no master yet draws the placeholder.
-//! The marker and navigation cube artwork below is not command icons; SolidCraft's code-drawn
+//! The marker and navigator artwork below is not command icons; SolidCraft's code-drawn
 //! glyphs (`solidcraft_look::glyphs`) are installed with its look.
 pub use crate::ui_kit::icons::{
     clear_texture_cache, paint_accented, paint_app_bar, paint_danger, paint_greyscale, paint_icon, paint_ink, paint_ink_flipped, paint_ink_mirrored,
@@ -54,11 +54,11 @@ mod tests {
                 .iter()
                 .flat_map(|(id, deltas)| deltas.iter().map(move |d| (id, &d.image)))
                 .find_map(|(id, data)| match data {
-                    egui::ImageData::Color(image) if image.size == [64, 64] && image.pixels.contains(&expected) => Some((*id, image)),
+                    egui::ImageData::Color(image) if image.resolution() == [64, 64] && image.pixels().contains(&expected) => Some((*id, image)),
                     _ => None,
                 })
                 .expect("the new theme's actual SVG texture");
-            let alpha: Vec<_> = image.pixels.iter().map(|p| p.a()).collect();
+            let alpha: Vec<_> = image.pixels().iter().map(|p| p.a()).collect();
             if let Some(old) = &previous_alpha {
                 assert_eq!(&alpha, old, "theme colours preserve artwork and cutouts");
             }
@@ -71,7 +71,7 @@ mod tests {
             let mut steady = ctx.run_ui(egui::RawInput::default(), draw);
             assert!(
                 steady.textures_delta.set.values().flatten().all(|d| match &d.image {
-                    egui::ImageData::Color(i) => i.size != [64, 64],
+                    egui::ImageData::Color(i) => i.resolution() != [64, 64],
                 }),
                 "unchanged palette reuses cached textures"
             );
@@ -90,7 +90,7 @@ mod tests {
             });
             let ink = solidcraft_theme::Tokens::get().app_bar_text;
             assert!(out.textures_delta.set.iter().any(|(_, deltas)| deltas.iter().any(|delta| match &delta.image {
-                egui::ImageData::Color(image) => image.pixels.contains(&ink),
+                egui::ImageData::Color(image) => image.pixels().contains(&ink),
             })));
             out.textures_delta.clear();
         }
@@ -116,7 +116,7 @@ mod tests {
                     });
                     assert!(
                         output.textures_delta.set.iter().any(|(_, deltas)| deltas.iter().any(|delta| match &delta.image {
-                            egui::ImageData::Color(image) => image.pixels.contains(&expected),
+                            egui::ImageData::Color(image) => image.pixels().contains(&expected),
                         })),
                         "{icon}, {dark}, {vision:?}: actual texture misses its semantic stroke or reused a stale cache entry"
                     );
@@ -127,11 +127,11 @@ mod tests {
                             .values()
                             .flatten()
                             .find_map(|delta| match &delta.image {
-                                egui::ImageData::Color(image) if image.size == [64, 64] => Some(image),
+                                egui::ImageData::Color(image) if image.resolution() == [64, 64] => Some(image),
                                 _ => None,
                             })
                             .unwrap();
-                        assert_eq!(image.pixels.get(48 * 64 + 48), Some(&Color32::TRANSPARENT), "uploaded plus must stay transparent");
+                        assert_eq!(image.pixels().get(48 * 64 + 48), Some(&Color32::TRANSPARENT), "uploaded plus must stay transparent");
                     }
                     // This headless test inspects uploads instead of sending them
                     // to a GPU; acknowledge the deltas before they are dropped.
@@ -199,9 +199,9 @@ mod tests {
                     let image = textures.get(&texture).unwrap();
                     let look = Look::themed(dark, expected_accent, vision);
                     for role in ["ink", "passive-2", "passive-3", "active-1", "active-2", "active-3"] {
-                        assert!(image.pixels.contains(&icon_svg::role_colour(role, look)), "{accent:?}/{role}, {dark}/{vision:?}");
+                        assert!(image.pixels().contains(&icon_svg::role_colour(role, look)), "{accent:?}/{role}, {dark}/{vision:?}");
                     }
-                    let alpha: Vec<_> = image.pixels.iter().map(|pixel| pixel.a()).collect();
+                    let alpha: Vec<_> = image.pixels().iter().map(|pixel| pixel.a()).collect();
                     if let Some(previous) = &silhouette {
                         assert_eq!(&alpha, previous, "a ramp override must preserve all geometry and knockouts");
                     } else {
@@ -279,7 +279,7 @@ mod tests {
             .values()
             .flat_map(|deltas| deltas.iter().map(|d| &d.image))
             .find_map(|data| match data {
-                egui::ImageData::Color(image) if image.size == [32, 32] => Some(image.pixels.clone()),
+                egui::ImageData::Color(image) if image.resolution() == [32, 32] => Some(image.pixels().to_vec()),
                 _ => None,
             })
             .expect("greyscale icon texture");

@@ -208,46 +208,20 @@ fn rim(k: &mut Kernel, b: &mut Brep, point: Vec3, kind: Kind, size: f64) -> soli
         !made.is_empty(),
         "{kind:?} at {point:?}: the blend-face log recorded no strip"
     );
-    match kind {
-        Kind::Round => {
-            // Every strip is a definition: the round strips are exact-round
-            // sections over revolute/cone surfaces, all ProceduralBlend.
-            for face in strips {
-                let surface = b.face(face)?.surface.as_ref().unwrap();
-                assert!(
-                    surface.procedural_blend().is_some(),
-                    "{kind:?} at {point:?}: new strip {face:?} is not a ProceduralBlend"
-                );
-            }
-            assert!(
-                bare_blend_faces(b, &made)?.is_empty(),
-                "no round strip is bare"
-            );
-        }
-        Kind::Chamfer => {
-            // Measured (the probe the review asked for, issue_2991): at the
-            // once-refused corner the chamfer's four CONE strips are not a
-            // definition yet (each a `Chamfer` whose surface kind is `cone`), and
-            // the four plane strips are. The four are listed in the
-            // procedural-blend ledger (`data/blend_definition_ledger/chamfer.md`).
-            let bare = bare_blend_faces(b, &made)?;
-            assert_eq!(bare.len(), 4, "{kind:?} at {point:?}: bare strips {bare:?}");
-            for bare_face in &bare {
-                assert_eq!(bare_face.kind.name(), "chamfer", "{bare_face:?}");
-                assert_eq!(bare_face.surface, "cone", "{bare_face:?}");
-            }
-            for face in strips {
-                if bare.iter().any(|bare_face| bare_face.face == face) {
-                    continue;
-                }
-                let surface = b.face(face)?.surface.as_ref().unwrap();
-                assert!(
-                    surface.procedural_blend().is_some(),
-                    "{kind:?} at {point:?}: new strip {face:?} is not a ProceduralBlend"
-                );
-            }
-        }
+    // Every strip is a definition: the round strips are exact-round sections over
+    // revolute/cone surfaces, the chamfer's plane strips the chord between planes and its
+    // four cone strips the chord turned about the inner round's axis (#17875)
+    for face in strips {
+        let surface = b.face(face)?.surface.as_ref().unwrap();
+        assert!(
+            surface.procedural_blend().is_some(),
+            "{kind:?} at {point:?}: new strip {face:?} is not a definition"
+        );
     }
+    assert!(
+        bare_blend_faces(b, &made)?.is_empty(),
+        "{kind:?} at {point:?}: no strip is bare"
+    );
     Ok(())
 }
 

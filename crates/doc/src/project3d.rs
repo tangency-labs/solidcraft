@@ -1,7 +1,7 @@
 //! 3D sketch curves from the model: curves projected onto faces (on their display meshes), the
 //! sides an intersection curve is taken on (bodies, faces and other sketches' curves), and spun profiles.
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{LinkSource, WireCurve};
@@ -29,19 +29,16 @@ fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> Option<(&'a crate::Model
 /// plane, a fillet or any other analytic face is the face alone, as are faces whose seams cannot
 /// be measured.
 fn smooth_patch(body: &crate::kernel::Body, face: usize) -> Vec<usize> {
-    use solidcore_record::brep::Surface;
-    let r = body.record();
-    let freeform = |f: usize| r.faces.get(f).is_some_and(|f| matches!(f.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }));
+    // The kernel's own label: no surface is read or copied to tell a spline face.
+    let freeform = |f: usize| crate::kernel::face_label(body, f) == crate::kernel::FaceLabel::Spline;
     if !freeform(face) {
         return vec![face];
     }
+    let topology = body.topology();
     // The two-sided edges between freeform faces, the only seams worth measuring.
-    let between: Vec<(usize, [usize; 2])> = r
-        .edges
-        .iter()
-        .enumerate()
-        .filter_map(|(ei, e)| {
-            let mut fs: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
+    let between: Vec<(usize, [usize; 2])> = (0..topology.edge_count())
+        .filter_map(|ei| {
+            let mut fs: Vec<usize> = topology.edge_uses(ei).into_iter().flatten().map(|u| u.face as usize).collect();
             fs.sort_unstable();
             fs.dedup();
             match fs[..] {
@@ -114,7 +111,7 @@ fn span_over(plane: &Plane, n: Vec3, lo: Vec3, hi: Vec3) -> (f64, f64) {
 }
 
 /// Where intersection sides `a` and `b` meet, as whole curves ([`join_meeting`]): the edges
-/// SMLib's imprint of one by the other makes, each its exact record curve, its points at the
+/// SMLib's imprint of each by the other makes, each its exact record curve, its points at the
 /// display tolerance. A sketch curve stands in for its extrusion along its sketch's normal, both
 /// ways and as far as the other side reaches: a sheet made here for this alone and never added to
 /// the model (#11048).
@@ -155,8 +152,27 @@ pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate:
     let chord = (ba.size().max(bb.size()) * 1e-3).max(1e-3);
     // The pieces end at the imprint's shared vertices, which the kernel places within its
     // intersection tolerance; ten times that, as when it sews sheets, joins them and nothing else.
-    let tol = 10.0 * ba.record().tolerance.max(bb.record().tolerance).max(1e-9);
-    Ok(join_meeting(crate::kernel::meeting_edges(ba, fa, bb, fb, chord)?, tol))
+    let tol = 10.0 * ba.tolerance().max(bb.tolerance()).max(1e-9);
+    let size = ba.size().max(bb.size()).max(1.0);
+    let mut wires = join_meeting(crate::kernel::meeting_edges(ba, fa, bb, fb, chord)?, tol);
+    // Each piece without the joints it runs through smoothly: the same curve on fewer control
+    // points, the moves within rounding of the bodies' size.
+    for (_, curves) in &mut wires {
+        for piece in curves.iter_mut() {
+            piece.curve = without_smooth_joints(&piece.curve, 1e-9 * size);
+        }
+    }
+    Ok(wires)
+}
+
+/// `curve` without the joints it runs through smoothly (within `tolerance`), or `curve` itself
+/// where the kernel refuses it (an unclamped spline, a line): the piece is kept as it is, so an
+/// intersection or projection that was made is never refused for it.
+pub(crate) fn without_smooth_joints(
+    curve: &solidcraft_kernel::api::record::brep::Curve,
+    tolerance: f64,
+) -> solidcraft_kernel::api::record::brep::Curve {
+    crate::kernel::curves::without_smooth_joints(curve, tolerance).unwrap_or_else(|_| curve.clone())
 }
 
 /// The kernel body a side is intersected as: its model body (and face patch), or the curve's `sheet`.
@@ -167,14 +183,29 @@ fn body_of<'b>(side: &'b Side<'b>, sheet: Option<&'b crate::kernel::Body>) -> Op
     }
 }
 
+/// A curve's points and its exact pieces in order along them.
+type Joined = (Vec<Vec3>, Vec<WireCurve>);
+
 /// The meeting edges as whole curves: edges whose ends meet (within `tol`) joined end to end, each
 /// curve its points and its exact pieces in order along them. The imprint splits a crossing at
 /// every face boundary of either side, so one crossing of two spline walls comes as one edge per
 /// span; it is one curve.
-fn join_meeting(edges: Vec<crate::kernel::MeetingEdge>, tol: f64) -> Vec<(Vec<Vec3>, Vec<WireCurve>)> {
-    let mut left: Vec<(Vec<Vec3>, Vec<WireCurve>)> =
-        edges.into_iter().filter(|e| !e.points.is_empty()).map(|e| (e.points, vec![WireCurve { curve: e.curve, interval: e.interval }])).collect();
-    let flip = |(mut p, c): (Vec<Vec3>, Vec<WireCurve>)| {
+///
+/// A link's curves keep their ids by place. So the edges new to the first side are joined with each
+/// other alone, and those along its own edges (#37151) with each other alone, as curves after them,
+/// even where the two sorts touch: no curve is lengthened, joined to another or moved by them.
+fn join_meeting(edges: Vec<crate::kernel::MeetingEdge>, tol: f64) -> Vec<Joined> {
+    let (own, new): (Vec<_>, Vec<_>) = edges.into_iter().filter(|e| !e.points.is_empty()).partition(|e| e.on_own_edge);
+    let curve = |e: crate::kernel::MeetingEdge| (e.points, vec![WireCurve { curve: e.curve, interval: e.interval }]);
+    let mut out = join_ends(new.into_iter().map(curve).collect(), tol);
+    out.extend(join_ends(own.into_iter().map(curve).collect(), tol));
+    out
+}
+
+/// The curves `left`, from the last to the first, each with the others whose ends meet its own
+/// (within `tol`) joined to it.
+fn join_ends(mut left: Vec<Joined>, tol: f64) -> Vec<Joined> {
+    let flip = |(mut p, c): Joined| {
         p.reverse();
         (p, c.iter().rev().map(reversed).collect::<Vec<_>>())
     };
@@ -184,7 +215,7 @@ fn join_meeting(edges: Vec<crate::kernel::MeetingEdge>, tol: f64) -> Vec<(Vec<Ve
             if cur.0.len() > 2 && cs.dist(ce) < tol {
                 break;
             }
-            let ends = |w: &(Vec<Vec3>, Vec<WireCurve>)| w.0.first().copied().zip(w.0.last().copied());
+            let ends = |w: &Joined| w.0.first().copied().zip(w.0.last().copied());
             let Some(i) = left.iter().position(|w| ends(w).is_some_and(|(s, e)| [s, e].iter().any(|q| q.dist(ce) < tol || q.dist(cs) < tol))) else {
                 break;
             };
@@ -212,7 +243,7 @@ fn join_meeting(edges: Vec<crate::kernel::MeetingEdge>, tol: f64) -> Vec<(Vec<Ve
 /// `w` run the other way: the same points, its parameter reversed (record curves have no
 /// direction flag, so the curve itself is rewritten).
 fn reversed(w: &WireCurve) -> WireCurve {
-    use solidcore_record::brep::Curve;
+    use solidcraft_kernel::api::record::brep::Curve;
     let [t0, t1] = w.interval;
     let mirror = |knots: &[f64]| {
         let (a, b) = (knots.first().copied().unwrap_or(0.0), knots.last().copied().unwrap_or(0.0));
@@ -243,9 +274,9 @@ fn reversed(w: &WireCurve) -> WireCurve {
 }
 
 /// `f` with its y axis turned over, so a circle or ellipse on it runs the other way.
-fn flipped(f: &solidcore_record::brep::Frame) -> solidcore_record::brep::Frame {
+fn flipped(f: &solidcraft_kernel::api::record::brep::Frame) -> solidcraft_kernel::api::record::brep::Frame {
     let [x, y, z] = f.y_axis;
-    solidcore_record::brep::Frame { origin: f.origin, x_axis: f.x_axis, y_axis: [-x, -y, -z] }
+    solidcraft_kernel::api::record::brep::Frame { origin: f.origin, x_axis: f.x_axis, y_axis: [-x, -y, -z] }
 }
 
 fn dist_to(m: &Mesh, p: Vec3) -> f64 {
@@ -321,7 +352,7 @@ pub(crate) fn flat_outline(m: &Mesh, at: Vec3) -> Vec<Vec<Vec3>> {
         let d = |i: &usize| {
             tri.get(*i).map_or(f64::INFINITY, |t| {
                 let [a, b, c] = at_of(t);
-                crate::project::closest_on_triangle(at, a, b, c).dist(at)
+                cad_geom::simplify::closest_on_triangle(at, a, b, c).dist(at)
             })
         };
         d(x).total_cmp(&d(y))
@@ -546,7 +577,7 @@ pub(crate) fn iso_curve(m: &Mesh, f: u32, p: Vec3, dir: &str) -> Vec<Vec<Vec3>> 
     let nudge = m.bounds().diagonal().max(1e-9) * 1e-8;
     let cut = |off: f64| -> Vec<Vec<Vec3>> {
         let Some(pl) = Plane::from_normal(p + cut_n * off, cut_n) else { return Vec::new() };
-        let geom = crate::project::section(&pl, m, Some(f), false);
+        let geom = crate::project::section(&pl, m, Some(f), false, false);
         let pieces: Vec<Vec<Vec3>> =
             geom.iter().map(|g| link_polyline(g).into_iter().map(|q| pl.to_world(q)).collect()).filter(|w: &Vec<Vec3>| w.len() >= 2).collect();
         join_wires(pieces, m.bounds().diagonal().max(1e-9) * 1e-6)
@@ -616,5 +647,87 @@ fn link_polyline(g: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
             solidcraft_sketch::spline_polyline_mode(pts, control, degree, periodic, nurbs.as_ref())
         }
         LinkGeom::Point(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use cad_values::Vec3;
+    use solidcraft_kernel::api::record::brep::Curve;
+
+    /// A straight meeting edge from `a` to `b` in z = 0.
+    fn edge(a: [f64; 2], b: [f64; 2], on_own_edge: bool) -> crate::kernel::MeetingEdge {
+        crate::kernel::MeetingEdge {
+            curve: Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] },
+            interval: [0.0, 1.0],
+            points: vec![Vec3::new(a[0], a[1], 0.0), Vec3::new(b[0], b[1], 0.0)],
+            on_own_edge,
+        }
+    }
+
+    /// A link's curves keep their ids by place (#37151), so edges along the first side's own edges
+    /// change none of the others. A bar over x from 10 to 30 lies across a block of y from 0 to 40:
+    /// its sides x = 10 and x = 30 are new to the block, and a third line x = 50 stands apart. The
+    /// block's own edges y = 0 and y = 40 bridge the first two, which stay two lines, the third in
+    /// its place; they come after, as do two own edges that meet at (70, 9), joined into one curve.
+    #[test]
+    fn edges_along_the_first_sides_own_leave_the_other_curves_in_place() {
+        // Curves are taken from the last edge to the first.
+        let sides = || vec![edge([50.0, 0.0], [50.0, 40.0], false), edge([30.0, 0.0], [30.0, 40.0], false), edge([10.0, 0.0], [10.0, 40.0], false)];
+        let curves = |edges| {
+            super::join_meeting(edges, 1e-6)
+                .into_iter()
+                .map(|(p, pieces)| {
+                    let (s, e) = (p[0], p[p.len() - 1]);
+                    ([s.x, s.y], [e.x, e.y], pieces.len())
+                })
+                .collect::<Vec<_>>()
+        };
+        let alone = [([10.0, 0.0], [10.0, 40.0], 1), ([30.0, 0.0], [30.0, 40.0], 1), ([50.0, 0.0], [50.0, 40.0], 1)];
+        assert_eq!(curves(sides()), alone);
+        let mut edges = sides();
+        edges.extend([
+            edge([10.0, 0.0], [30.0, 0.0], true),
+            edge([10.0, 40.0], [30.0, 40.0], true),
+            edge([60.0, 9.0], [70.0, 9.0], true),
+            edge([80.0, 9.0], [70.0, 9.0], true),
+        ]);
+        let all = curves(edges);
+        assert_eq!(all[..3], alone);
+        assert_eq!(all[3..], [([80.0, 9.0], [60.0, 9.0], 2), ([10.0, 40.0], [30.0, 40.0], 1), ([10.0, 0.0], [30.0, 0.0], 1)]);
+    }
+
+    /// A piece the kernel refuses to take joints out of comes back as it was, not as an error:
+    /// an unclamped spline and a line. A clamped spline of two spans of one polynomial loses the
+    /// joint, and so does the same curve as a rational spline (every weight one).
+    #[test]
+    fn a_piece_the_kernel_refuses_is_kept_as_it_is() {
+        let third = 1.0 / 3.0;
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [third, 0.0, 0.0],
+            [2.0 * third, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [4.0 * third, 2.0, 0.0],
+            [5.0 * third, 4.0, 0.0],
+            [2.0, 8.0, 0.0],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let clamped = Curve::Spline { knots: knots.clone(), points: points.clone() };
+        let Curve::Spline { points: fewer, .. } = super::without_smooth_joints(&clamped, 1e-9) else { panic!("a spline") };
+        assert_eq!(fewer.len(), 4);
+        let mut open = knots.clone();
+        open[0] = -1.0;
+        open[10] = 3.0;
+        let homogeneous = points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect();
+        let Curve::RationalSpline { homogeneous: fewer, .. } = super::without_smooth_joints(&Curve::RationalSpline { knots, homogeneous }, 1e-9)
+        else {
+            panic!("a rational spline")
+        };
+        assert_eq!(fewer.len(), 4);
+        for curve in [Curve::Spline { knots: open, points: points.clone() }, Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] }] {
+            assert_eq!(super::without_smooth_joints(&curve, 1e-9), curve);
+        }
     }
 }

@@ -5,6 +5,7 @@
 //! it on its own does.
 
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::SolveApp;
 use crate::dialogs::Dialog;
@@ -15,7 +16,7 @@ const OPENED: &str = "hole_folder_opened";
 
 /// The holes of folder `id`, in History order, when it (with the folders inside it) holds holes
 /// only and no joints.
-pub(crate) fn holes(app: &SolveApp, id: u64) -> Option<Vec<u64>> {
+pub(crate) fn holes(app: &SolveApp, id: ObjectId) -> Option<Vec<u64>> {
     let doc = &app.session.doc;
     let mut pending = vec![id];
     let mut seen = std::collections::BTreeSet::new();
@@ -48,18 +49,34 @@ pub(crate) fn active(d: &Dialog) -> bool {
 /// How many holes the open folder dialog edits, and the folder's name.
 pub(crate) fn summary(app: &SolveApp, d: &Dialog) -> Option<(usize, String)> {
     let folder = d.extra.get(FOLDER)?;
-    let id = folder.get("group").and_then(Value::as_u64)?;
+    let id = folder.get("group").and_then(ObjectId::from_json)?;
     let count = folder.get("holes").and_then(Value::as_array).map_or(0, Vec::len);
     let name = app.session.doc.timeline_groups.iter().find(|group| group.id == id).map(|group| group.name.clone())?;
     Some((count, name))
 }
 
 /// Open the Hole dialog for every hole in folder `id`.
-pub(crate) fn open(app: &mut SolveApp, id: u64) -> Result<(), String> {
+pub(crate) fn open(app: &mut SolveApp, id: ObjectId) -> Result<(), String> {
     let ids = holes(app, id).ok_or("the folder holds something other than holes")?;
     let first = *ids.first().ok_or("the folder holds no holes")?;
     crate::dialogs::cancel(app);
     let mut d = crate::dialogs::for_feature(app, first, None).ok_or("the hole can't be edited here")?;
+    // It opens as a clearance hole only when every hole is one (#17948): a new bolt size, fit or
+    // head then goes to each as the bolt it is sized for. A hole made from its numbers (or a
+    // tapped one) would keep them and take the size as a record only, so a folder with any such
+    // hole opens from the first hole's numbers, as Edit Hole opened every hole before.
+    let all_clearance = ids.iter().all(|id| {
+        matches!(
+            app.session.doc.feature(*id).map(|f| &f.kind),
+            Some(solidcraft_engine::doc::FeatureKind::Hole { clearance: Some(_), thread: None, .. })
+        )
+    });
+    if !all_clearance && let crate::dialogs::Kind::Hole { opts, .. } = &mut d.kind {
+        opts.clearance = false;
+        opts.clearance_diameter = None;
+        opts.head = 0;
+        opts.head_filled = None;
+    }
     d.editing = None;
     d.inputs.clear();
     d.active = 0;
@@ -121,15 +138,27 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
                 }
             }
         }
+        // A clearance hole's screw head sits only in its own recess (#17948). A folder opened
+        // from numbers (a mixed one) that changes the Hole Type takes the head off: the folder's
+        // own numbers size the new recess, and the hole keeps its bolt size and fit.
+        let fits = |head: &str| match params.get("type").and_then(Value::as_str) {
+            None => true,
+            Some("counterbore") => crate::dialogs_hole::head_hole_kind(head) == 1,
+            Some("countersink") => crate::dialogs_hole::head_hole_kind(head) == 2,
+            Some(_) => false,
+        };
+        if params.get("head").and_then(Value::as_str).is_some_and(|head| !fits(head)) {
+            params.remove("head");
+        }
         out.push((cmd, redefine));
     }
     Ok(out)
 }
 
 /// The line the folder dialog shows over its fields.
-pub(crate) fn note(app: &SolveApp, d: &Dialog, ui: &mut egui::Ui) {
+pub(crate) fn note(app: &SolveApp, d: &Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody) {
     if let Some((count, name)) = summary(app, d) {
-        let text = solidcraft_ui_text::format("hole_folder.applies_to", &[("count", &count.to_string()), ("folder", &name)]);
-        ui.add(egui::Label::new(egui::RichText::new(text).color(solidcraft_theme::Tokens::get().text_dim)).wrap());
+        let text = tr!("hole_folder.applies_to", count = &count.to_string(), folder = &name);
+        host.show([crate::tool_form::Field::content("hole_folder_scope", crate::tool_form::Content::Note(&text))]);
     }
 }

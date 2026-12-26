@@ -2,15 +2,16 @@
 //! forms of a curve and a surface, their exact partial derivatives, and finding a point's
 //! parameters on a surface (RFC 0003, item 1.8).
 //!
-//! The kernel computes all of it (`solidcore::eval::plan`, Piegl & Tiller, *The NURBS Book*,
+//! solidcore computes all of it (`solidcore_nurbs::plan`, Piegl & Tiller, *The NURBS Book*,
 //! 2nd ed., A2.1, A2.3, eq. 2.5, 2.9, 4.8, 4.20); this module is the stable path an application
 //! takes to it, so an application's splines, fills and evaluators share the kernel's one
 //! implementation instead of keeping their own. Nothing here holds application types: knots and
 //! weights are plain numbers, control points homogeneous `[w·x, w·y, w·z, w]`, vectors the
-//! kernel's [`Vec3`].
+//! plain value [`Vec3`].
 
-/// The kernel's 3D vector, which the evaluator takes and returns.
-pub use solidcore::Vec3;
+/// The plain value vector (`cad_values::Vec3`, the record's), which the evaluator takes and
+/// returns.
+pub use solidcore_record::Vec3;
 
 /// The highest polynomial degree the evaluator accepts in either direction (the B-rep record's
 /// own bound).

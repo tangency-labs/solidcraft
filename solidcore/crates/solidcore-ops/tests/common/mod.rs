@@ -1,6 +1,11 @@
 //! Helpers the fillet test binaries share: the fix set, entity indices read back through the
 //! kernel, and bodies the kernel builds turned into ops bodies.
-#![allow(dead_code, clippy::unwrap_used, clippy::indexing_slicing)] // test helpers
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)] // test helpers
 
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, UpstreamFixes};
@@ -79,18 +84,29 @@ pub fn kernel_copy(b: &Body) -> (Kernel, Brep) {
     (k, brep)
 }
 
-/// The index of the edge of `b` through `p`.
+/// The index of the edge of `b` through `p`: the first within 1e-9, else the nearest within
+/// 1e-6. An edge's curve may be an intersection curve fitted within the edge's tolerance:
+/// #26813's flat touching the cone's rim (`cone_with_a_flat_touching_its_rim`) is 7.5e-7 off
+/// the exact hyperbola at the point asked, under the edge's 2e-5 (MEASURED; 1.2e-14 when the
+/// curve came out exact). The first rule keeps every pick that met it as it was.
 pub fn edge_at(b: &Body, p: [f64; 3]) -> usize {
     let (k, brep) = kernel_copy(b);
     let q = Vec3::new(p[0], p[1], p[2]);
-    brep.edge_list()
+    let gaps: Vec<f64> = brep
+        .edge_list()
         .iter()
-        .position(|&e| {
+        .map(|&e| {
             edge_closest_point(&k, &brep, e, q)
                 .unwrap()
                 .closest
                 .distance
-                < 1e-9
+        })
+        .collect();
+    gaps.iter()
+        .position(|&d| d < 1e-9)
+        .or_else(|| {
+            let (i, d) = gaps.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1))?;
+            (*d < 1e-6).then_some(i)
         })
         .unwrap()
 }
@@ -105,4 +121,33 @@ pub fn vertex_at(b: &Body, p: [f64; 3]) -> usize {
             (q.x - p[0]).abs() + (q.y - p[1]).abs() + (q.z - p[2]).abs() < 1e-9
         })
         .unwrap()
+}
+
+/// The angle (radians, 0 to pi / 2) between the two faces of the edge `e` at its point `p`:
+/// between their exact surface normals at the surface points nearest `p`, either way round.
+/// Stations along an edge measure a crease along it.
+///
+/// # Panics
+///
+/// When `e` has not two faces, as a test helper does.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test measures the result it checks"
+)]
+pub fn wall_angle(k: &Kernel, b: &Brep, e: EdgeId, p: Vec3) -> f64 {
+    use solidcore::math::det;
+    use solidcore::nurbs::knots::Side;
+    use solidcore::query::api_queries::surface_closest_point;
+    use solidcore::topology::{edge, face::p2 as face};
+    let normal = |f: FaceId| {
+        let s = face::surface(b, f).unwrap().unwrap();
+        let uv = surface_closest_point(k, s, p).unwrap().uvs[0];
+        s.evaluate_normal(k, uv, Side::Left, Side::Left).unwrap()
+    };
+    let faces = edge::faces(b, e, None).unwrap();
+    let [f, g] = faces.as_slice() else {
+        panic!("edge at {p:?} has {} faces", faces.len());
+    };
+    let (n, m) = (normal(*f), normal(*g));
+    det::atan2(n.cross(m).length(), n.dot(m).abs())
 }

@@ -12,7 +12,12 @@
 //! again. Commands asked for meanwhile wait their turn; a marker moved again
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
-//! configurations table compute the same way (#6777).
+//! configurations table compute the same way (#6777), and so does a dimension's value typed in
+//! its box, which waits closed for the outcome (#29138).
+//!
+//! Break Link opens the linked file as a design of its own, which running it again here would
+//! open and evaluate again on the window thread (#37964). Its worker hands back the finished
+//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does.
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -23,6 +28,16 @@
 use serde_json::Value;
 
 use crate::SolveApp;
+
+/// The web app's worker that evaluates history commands ahead of the page
+/// ([`solidcraft_engine::browser_ahead`]): the browser's stand-in for the desktop's thread.
+#[cfg(target_arch = "wasm32")]
+pub trait BrowserAheadHost {
+    /// Send a [`solidcraft_engine::browser_ahead::request`]; what the worker evaluated arrives on
+    /// `done` (`None` when it could not answer: the page then evaluates the command itself).
+    /// False when it could not be sent.
+    fn submit_ahead(&self, request: Vec<u8>, done: std::sync::mpsc::Sender<Option<solidcraft_engine::Evaluated>>) -> bool;
+}
 
 /// A command computing off the window thread.
 pub struct Deferred {
@@ -43,7 +58,13 @@ pub struct Deferred {
     /// for the run here (a parameter change evaluates twice: the first evaluation is not the
     /// one `evaluated` holds).
     kept: Option<std::sync::Arc<solidcraft_engine::doc::KeptResults>>,
+    /// The finished command, for one its worker computes whole ([`computes_whole`]): in before
+    /// `done` says so.
+    whole: Option<std::sync::mpsc::Receiver<Whole>>,
 }
+
+/// A command computed whole beside the window, or why it failed.
+type Whole = Result<solidcraft_engine::ComputedCommands, String>;
 
 impl Deferred {
     /// Tests: `command` computing until the returned sender goes.
@@ -59,6 +80,7 @@ impl Deferred {
             progress: Default::default(),
             serial: crate::operations::serial(),
             kept: None,
+            whole: None,
         };
         (job, tx)
     }
@@ -90,8 +112,95 @@ impl Deferred {
             progress: Default::default(),
             serial: crate::operations::serial(),
             kept: None,
+            whole: None,
         };
         (job, tx)
+    }
+}
+
+/// Per-tab agent chat control requests and off-thread jobs (used when `agent_shared_session` is
+/// off). Moves with the design's [`DocJobs`] on tab switch so background tabs keep executing tool
+/// calls against their own session without touching the foreground tab.
+#[derive(Default)]
+pub(crate) struct ChatJobs {
+    pub(crate) held: std::collections::VecDeque<crate::control::ControlRequest>,
+    pub(crate) job: Option<crate::control_job::ControlJob>,
+    pub(crate) answering: Vec<crate::control_job::ControlJob>,
+    /// On a tab in the background, the first held request waits for the SMLib checks its design
+    /// left running ([`crate::control_job::background_checks_hold`]).
+    pub(crate) checks_waiting: bool,
+}
+
+impl ChatJobs {
+    /// Whether this tab has any queued or in-flight control work (agent chat or background MCP).
+    pub(crate) fn is_busy(&self) -> bool {
+        self.job.is_some() || !self.answering.is_empty() || !self.held.is_empty()
+    }
+
+    /// Whether this tab has any queued or in-flight agent chat tool work (excluding external MCP).
+    pub(crate) fn has_chat_work(&self) -> bool {
+        self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
+            || self.answering.iter().any(crate::control_job::ControlJob::is_chat)
+            || self.held.iter().any(|r| r.chat_turn.is_some())
+    }
+
+    /// The agent chat call still on this tab, as a refusal names it: the running one's label, else
+    /// the command (or method) of the first one waiting. `None` exactly when [`Self::has_chat_work`] is false.
+    pub(crate) fn chat_work_label(&self) -> Option<String> {
+        let running = self.job.iter().chain(&self.answering).find(|job| job.is_chat()).map(|job| job.label.clone());
+        running.or_else(|| {
+            self.held.iter().find(|r| r.chat_turn.is_some()).map(|r| {
+                let command = r.params.get("command").or_else(|| r.params.get("id")).and_then(Value::as_str);
+                command.unwrap_or(&r.method).to_string()
+            })
+        })
+    }
+
+    /// Cancel and refuse queued or in-flight agent chat requests (`chat_turn.is_some()`), leaving
+    /// external MCP requests on this tab untouched.
+    pub(crate) fn cancel_chat(&mut self) {
+        let mut kept = std::collections::VecDeque::new();
+        while let Some(req) = self.held.pop_front() {
+            if req.chat_turn.is_some() {
+                req.ticket.cancel();
+                let _ = req.reply.send(crate::control::cancelled_chat_response());
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.held = kept;
+        if self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
+            && let Some(job) = self.job.take()
+        {
+            job.cancel_for_close();
+        }
+        let mut i = 0;
+        while i < self.answering.len() {
+            if self.answering[i].is_chat() {
+                self.answering.remove(i).cancel_for_close();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Cancel and refuse every queued or in-flight request (when the tab closes or is replaced).
+    pub(crate) fn cancel_all(&mut self) {
+        for req in self.held.drain(..) {
+            req.ticket.cancel();
+            let reply = if req.chat_turn.is_some() {
+                crate::control::cancelled_chat_response()
+            } else {
+                serde_json::json!({"ok": false, "error": "the design tab was closed"})
+            };
+            let _ = req.reply.send(reply);
+        }
+        if let Some(job) = self.job.take() {
+            job.cancel_for_close();
+        }
+        for job in self.answering.drain(..) {
+            job.cancel_for_close();
+        }
     }
 }
 
@@ -102,17 +211,42 @@ impl Deferred {
 pub struct DocJobs {
     deferred: Option<Deferred>,
     queue: Vec<(String, Value, u64)>,
+    redefine_after_finish: Option<(u64, u64, u64)>,
     start_after_roll: Option<(String, Option<u64>)>,
     delete_check: Option<DeleteCheck>,
+    dim_waiting: Vec<crate::dim_view::Waiting>,
+    breaking_links: Vec<crate::break_links::BreakLinks>,
+    pub(crate) chat_jobs: ChatJobs,
 }
+
+impl DocJobs {
+    /// Whether this tab has no queued or in-flight background work.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.deferred.is_none()
+            && self.queue.is_empty()
+            && self.start_after_roll.is_none()
+            && self.delete_check.is_none()
+            && !self.chat_jobs.is_busy()
+            && !self.chat_jobs.has_chat_work()
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.deferred.is_some() || !self.queue.is_empty() || self.delete_check.is_some()
+    }
+}
+
+/// What is said of a computation whose worker ended without one.
+const NO_RESULT: &str = "feature computation ended without a result";
 
 /// How a command asked to run off the window thread goes.
 enum Start {
-    /// It computes off the window thread (never in the browser build, which has one thread).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// It computes off the window thread (in the browser, in the web app's worker).
     Later(Deferred),
     /// It runs now, with what was evaluated for it ahead (if anything).
     Now(Option<solidcraft_engine::Evaluated>, Option<std::sync::Arc<solidcraft_engine::doc::KeptResults>>),
+    /// It was computed whole within the wait: it lands now.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Whole(Box<Whole>),
 }
 
 /// A delete's check computing off the window thread: each check command's reply, in order.
@@ -145,7 +279,7 @@ impl Drop for Deferred {
 pub(crate) enum AfterCheck {
     /// The timeline's Delete of these features (a `timeline.dependents` report for each), and
     /// of the timeline folders that go with them.
-    Timeline { features: Vec<u64>, groups: Vec<u64> },
+    Timeline { features: Vec<u64>, groups: Vec<solidcraft_engine::doc::ids::ObjectId> },
     /// Delete with these `selection.delete` parameters (the report of its dry run).
     Selection(Value),
 }
@@ -156,7 +290,7 @@ impl AfterCheck {
         match self {
             AfterCheck::Timeline { features, groups } => {
                 let ids: Vec<u64> = features.into_iter().filter(|id| app.session.doc.feature(*id).is_some()).collect();
-                let groups: Vec<u64> = groups.into_iter().filter(|id| app.session.doc.timeline_groups.iter().any(|g| g.id == *id)).collect();
+                let groups: Vec<_> = groups.into_iter().filter(|id| app.session.doc.timeline_groups.iter().any(|g| g.id == *id)).collect();
                 if !groups.is_empty() {
                     crate::timeline::delete_folders(app, groups, ids);
                 } else if !ids.is_empty() {
@@ -200,6 +334,12 @@ fn replaced_by_a_later_one(id: &str) -> bool {
     id == "timeline.roll_to"
 }
 
+/// Commands whose worker hands back the finished result, taken as it is, rather than what it
+/// evaluated for the command to run again here (see the module notes).
+fn computes_whole(id: &str) -> bool {
+    id == crate::break_links::COMMAND
+}
+
 impl SolveApp {
     /// Swap the active design's [`DocJobs`] for `incoming`, the jobs of the design taking its
     /// place, and hand back the outgoing ones.
@@ -207,8 +347,12 @@ impl SolveApp {
         DocJobs {
             deferred: std::mem::replace(&mut self.deferred, incoming.deferred),
             queue: std::mem::replace(&mut self.deferred_queue, incoming.queue),
+            redefine_after_finish: std::mem::replace(&mut self.redefine_after_finish, incoming.redefine_after_finish),
             start_after_roll: std::mem::replace(&mut self.start_after_roll, incoming.start_after_roll),
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
+            dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
+            breaking_links: std::mem::replace(&mut self.breaking_links, incoming.breaking_links),
+            chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
         }
     }
 
@@ -225,12 +369,20 @@ impl SolveApp {
         {
             check.revision = after;
         }
+        if let Some(job) = &mut self.chat_jobs.job {
+            job.view_changed(before, after);
+        }
     }
 
     /// A direct exit or editor switch supersedes any queued sketch exit. A late worker must
     /// never finish a different sketch that was opened while it computed.
     pub(crate) fn take_sketch_exit(&mut self) -> Option<String> {
         let is_exit = |id: &str| matches!(id, "sketch.finish" | "sketch.cancel");
+        // An exit in progress has already left the queue. Drop the plane request
+        // only when this call actually supersedes its pending Finish.
+        if self.redefine_after_finish.is_some_and(|(serial, _, _)| self.heavy_waiting(serial)) {
+            self.redefine_after_finish = None;
+        }
         let pending = self.deferred.as_ref().filter(|job| is_exit(&job.command.0)).map(|job| job.command.0.clone());
         if pending.is_some() {
             self.deferred = None;
@@ -248,7 +400,7 @@ impl SolveApp {
     }
 
     /// [`Self::run_heavy`], as the operation `serial` (the operations panel's row).
-    fn run_heavy_as(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
+    pub(crate) fn run_heavy_as(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
         crate::sketch_view::sync(self)?;
         crate::workspace::command_receiver(self, id, &params)?;
         if id == "timeline.play" {
@@ -260,20 +412,27 @@ impl SolveApp {
         // A manual history action takes over from playback. Playback takes its state out
         // while submitting its own next step, then puts it back to wait for that step.
         crate::timeline::stop_playback(self);
-        if self.deferred.is_some() {
+        // One computed whole goes behind those asked for before it that still wait to land.
+        let behind = computes_whole(id) && self.deferred_queue.iter().any(|(queued, _, asked)| computes_whole(queued) && *asked < serial);
+        if self.deferred.is_some() || behind {
             if replaced_by_a_later_one(id) && self.deferred_queue.last().is_some_and(|(q, _, _)| q == id) {
                 self.deferred_queue.pop();
             }
             self.deferred_queue.push((id.to_string(), params, serial));
             return Ok(Value::Null);
         }
-        match self.begin_deferred(id, &params, serial) {
+        let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
+        match start {
             Start::Later(job) => {
                 self.deferred = Some(job);
                 Ok(Value::Null)
             }
-            Start::Now(evaluated, kept) => {
-                let r = self.run_evaluated(id, params, evaluated.as_ref(), kept);
+            start => {
+                let r = match start {
+                    Start::Whole(whole) => self.land_whole(id, &params, *whole),
+                    Start::Now(evaluated, kept) => self.run_evaluated(id, params, evaluated.as_ref(), kept),
+                    Start::Later(_) => Ok(Value::Null),
+                };
                 // One that waited its turn (a row) and then ran at once ends here.
                 let outcome = match &r {
                     Ok(_) => crate::operations::Outcome::Done,
@@ -283,6 +442,12 @@ impl SolveApp {
                 r
             }
         }
+    }
+
+    /// Whether the operation `serial` ([`Self::run_heavy_as`]) is computing off the window thread
+    /// or waiting its turn.
+    pub(crate) fn heavy_waiting(&self, serial: u64) -> bool {
+        self.deferred.as_ref().is_some_and(|job| job.serial == serial) || self.deferred_queue.iter().any(|(_, _, s)| *s == serial)
     }
 
     /// Run a command for real, taking the features `evaluated` computed for it ahead, and any
@@ -302,6 +467,33 @@ impl SolveApp {
         r
     }
 
+    /// Take a command computed whole ([`computes_whole`]), with everything that follows a
+    /// command run here. Nothing is evaluated.
+    fn land_whole(&mut self, id: &str, params: &Value, whole: Whole) -> Result<Value, String> {
+        let revision = self.session.revision;
+        let selected_before = self.session.selection.clone();
+        let r = whole
+            .and_then(|prepared| self.session.accept_commands(prepared).map_err(|e| e.to_string()))
+            .and_then(|replies| replies.into_iter().next_back().map(|(_, reply)| reply).ok_or_else(|| NO_RESULT.to_string()));
+        self.after_command(id, params, revision, selected_before, r)
+    }
+
+    /// A file being read, picked or written, during which no command runs ([`Self::run`]).
+    fn file_operation_runs(&self) -> bool {
+        self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self)
+    }
+
+    /// Whether a command computed whole waits before it lands, or starts from the queue: a file
+    /// operation runs, or the person is in a sketch or has just pressed a dialog's OK, which it
+    /// would end or make fail.
+    fn whole_waits(&self) -> bool {
+        self.file_operation_runs()
+            || self.session.active_sketch.is_some()
+            || self.session.active_sheet_sketch.is_some()
+            || self.applying.is_some()
+            || self.pending_feature_edit.is_some()
+    }
+
     /// Since when a command, or a delete's check, has been computing off the window thread (ms),
     /// if one is.
     pub fn computing_since(&self) -> Option<f64> {
@@ -315,11 +507,18 @@ impl SolveApp {
         started.into_iter().flatten().reduce(f64::min)
     }
 
+    /// Since when the "Computing" toast has had work to show: [`SolveApp::computing_since`]'s, or
+    /// Check Drawing's, which holds no command back.
+    pub(crate) fn computing_shown_since(&self) -> Option<f64> {
+        self.computing_since().into_iter().chain(self.drawing_check.as_ref().map(|check| check.started)).reduce(f64::min)
+    }
+
     /// Whether the "Computing" toast can stop what it waits for (#8266): a history command or a
     /// delete's check computing off the window thread. A feature edit applying has its own
     /// dialog, with its own Cancel.
     pub fn can_cancel_computing(&self) -> bool {
         self.deferred.is_some()
+            || self.drawing_check.is_some()
             || self.delete_check.is_some()
             || self.start_after_roll.is_some()
             || self.sketch_refreshes.get(&self.session.uid).is_some_and(|job| !job.progress.is_cancelled())
@@ -332,9 +531,14 @@ impl SolveApp {
     /// feature is applying).
     pub fn cancel_computing(&mut self) {
         crate::sketch_view::cancel_refresh(self);
+        crate::drawing_check_job::cancel(self);
         self.deferred = None;
         self.deferred_queue.clear();
+        self.redefine_after_finish = None;
         self.delete_check = None;
+        if let Some(d) = self.params.as_mut() {
+            d.close_after_apply = false;
+        }
     }
 
     /// Run a delete's check `commands` and carry on with `then` once their replies are in: off
@@ -399,26 +603,71 @@ impl SolveApp {
         }
     }
 
+    fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
+        crate::dim_view::heavy_finished(self, serial, result);
+        crate::break_links::finished(self, serial, result);
+        self.finish_plane_change(serial, result);
+    }
+
     /// Each frame: a command whose evaluation is in runs, then the next one waiting starts.
     pub(crate) fn poll_deferred(&mut self, ctx: &egui::Context) {
         crate::sketch_view::poll_refreshes(self, ctx);
+        crate::dim_view::forget_dropped(self);
+        crate::break_links::forget_dropped(self);
         if let Some(job) = &mut self.deferred {
             if !job.finished() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
+            let held = job.whole.is_some() && self.whole_waits();
+            if held {
+                // Something asked for since (Finish Sketch, an undo in the sketch) goes first, or
+                // the two would wait for each other; this one is then computed for what it leaves.
+                if self.file_operation_runs() || self.deferred_queue.iter().all(|(id, _, _)| computes_whole(id)) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    return;
+                }
+                if let Some(mut job) = self.deferred.take() {
+                    let (id, params) = std::mem::take(&mut job.command);
+                    // In front: those asked for after it stay behind it.
+                    self.deferred_queue.insert(0, (id, params, job.serial));
+                }
+            }
             if let Some(mut job) = self.deferred.take() {
                 let (id, params) = std::mem::take(&mut job.command);
+                let mut whole = job.whole.take().map(|whole| whole.try_recv().unwrap_or_else(|_| Err(NO_RESULT.into())));
+                let changed = match &mut whole {
+                    // What was hidden, turned or picked meanwhile is no change of the design.
+                    Some(Ok(prepared)) => {
+                        prepared.keep_live_selection(&self.session);
+                        !prepared.is_current(&self.session)
+                    }
+                    _ => job.revision != self.session.revision,
+                };
                 let superseded = replaced_by_a_later_one(&id) && self.deferred_queue.first().is_some_and(|(q, _, _)| *q == id);
                 let key = format!("history:{}", job.serial);
-                if job.revision != self.session.revision {
+                if changed {
                     // The design changed meanwhile: computed again for the design as it is now.
-                    let _ = self.run_heavy_as(&id, params, job.serial);
+                    let r = self.run_heavy_as(&id, params, job.serial);
+                    if !self.heavy_waiting(job.serial) {
+                        self.heavy_finished(job.serial, &r);
+                    }
                 } else if !superseded {
                     // This is playback's own completed step, not a manual history edit.
                     let playback = self.timeline_playback.take();
-                    let r = self.run_evaluated(&id, params, job.evaluated.take().flatten().as_ref(), job.kept.take());
+                    let param_changes = (id == "parameters.change").then(|| params.clone());
+                    let r = match whole {
+                        Some(whole) => {
+                            self.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+                            self.land_whole(&id, &params, whole)
+                        }
+                        None => self.run_evaluated(&id, params, job.evaluated.take().flatten().as_ref(), job.kept.take()),
+                    };
                     self.timeline_playback = playback;
+                    if let Some(params) = param_changes {
+                        crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+                    }
+                    self.heavy_finished(job.serial, &r);
                     if let Ok(out) = &r
                         && id == "body.remove_history"
                     {
@@ -435,9 +684,25 @@ impl SolveApp {
                 }
             }
         }
-        if self.deferred.is_none() && !self.deferred_queue.is_empty() {
-            let (id, params, serial) = self.deferred_queue.remove(0);
-            let _ = self.run_heavy_as(&id, params, serial);
+        // One computed whole waits in the queue while it could not land; the others go past it.
+        let next = if self.whole_waits() { self.deferred_queue.iter().position(|(id, _, _)| !computes_whole(id)) } else { Some(0) };
+        if self.deferred.is_none() && next.is_none() && !self.deferred_queue.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.deferred.is_none()
+            && let Some(next) = next.filter(|next| *next < self.deferred_queue.len())
+        {
+            let (id, params, serial) = self.deferred_queue.remove(next);
+            let param_changes = (id == "parameters.change").then(|| params.clone());
+            let r = self.run_heavy_as(&id, params, serial);
+            if let Some(params) = param_changes
+                && self.deferred.is_none()
+            {
+                crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+            }
+            if !self.heavy_waiting(serial) {
+                self.heavy_finished(serial, &r);
+            }
         }
         if self.deferred.is_none()
             && !self.session.needs_sketch_finish_evaluation()
@@ -504,11 +769,121 @@ impl SolveApp {
             progress,
             serial,
             kept: Some(kept),
+            whole: None,
         })
     }
 
+    /// Start computing a command whole ([`computes_whole`]) on a copy of the design, prepared as
+    /// [`Self::run`] prepares the design. The files it reads are those its caller may read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_whole(&mut self, id: &str, params: &Value, serial: u64) -> Result<Start, String> {
+        let Some(wait) = self.apply_off_thread else { return Ok(Start::Now(None, None)) };
+        if self.file_operation_runs() || self.session.provisional {
+            return Ok(Start::Now(None, None));
+        }
+        crate::sketch_view::prepare_edit(self, id, params)?;
+        crate::plugins::sync_policy(self);
+        self.session.set_validation(self.preferences.validation);
+        self.session.view_up_axis = self.cam.up;
+        crate::print_face_ui::sync(&mut self.session, &self.preferences);
+        crate::dialogs_library::sync(&mut self.session, &self.preferences);
+        let files = crate::break_links::files(self, serial).unwrap_or_else(solidcraft_engine::io::vfs::ThreadContext::current);
+        let copy = self.session.scratch();
+        let command = (id.to_string(), params.clone());
+        let commands = [command.clone()];
+        let quality = crate::prefs::drawn_quality(self);
+        let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        let watching = progress.clone();
+        let (tx, done) = std::sync::mpsc::channel();
+        let (whole_tx, whole) = std::sync::mpsc::channel::<Whole>();
+        #[cfg(test)]
+        let gate = self.apply_gate.clone();
+        let worker = std::thread::Builder::new().name("history".into());
+        // It evaluates and meshes a design as OK's worker does (`dialogs::start_applying`), which
+        // the default Windows stack is too small for.
+        #[cfg(target_os = "windows")]
+        let worker = worker.stack_size(8 * 1024 * 1024);
+        let spawned = worker.spawn(move || {
+            let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
+                files.run(|| {
+                    let prepared = copy.compute_commands(&commands, None).map_err(|e| e.to_string())?;
+                    // Its meshes only spare the window making them: without them it still lands.
+                    let _ = prepared.warm_display(quality, || !watching.is_cancelled());
+                    Ok(prepared)
+                })
+            });
+            #[cfg(test)]
+            if let Some(gate) = gate
+                && let Ok(gate) = gate.lock()
+            {
+                let _ = gate.recv();
+            }
+            // A cancelled computation skipped features: what it holds is not the design's.
+            if !watching.is_cancelled() {
+                let _ = whole_tx.send(result);
+            }
+            let _ = tx.send(None);
+        });
+        if spawned.is_err() {
+            return Ok(Start::Now(None, None));
+        }
+        if !wait.is_zero() && !matches!(done.recv_timeout(wait), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            return Ok(Start::Whole(Box::new(whole.try_recv().unwrap_or_else(|_| Err(NO_RESULT.into())))));
+        }
+        Ok(Start::Later(Deferred {
+            done,
+            evaluated: None,
+            started: crate::now_ms(),
+            command,
+            revision: self.session.revision,
+            progress,
+            serial,
+            kept: None,
+            whole: Some(whole),
+        }))
+    }
+
+    /// The browser has no threads, and the web app's worker has none of the files a linked design
+    /// is in: the page runs the command itself.
     #[cfg(target_arch = "wasm32")]
-    fn begin_deferred(&self, _id: &str, _params: &Value, _serial: u64) -> Start {
-        Start::Now(None, None)
+    fn begin_whole(&mut self, _id: &str, _params: &Value, _serial: u64) -> Result<Start, String> {
+        Ok(Start::Now(None, None))
+    }
+
+    /// The browser has no threads: the web app's worker evaluates the command ahead instead
+    /// ([`BrowserAheadHost`]), from the document as it is now, or, for undo and redo, the one
+    /// their step goes back to (the worker keeps no undo history). The page draws meanwhile, then
+    /// runs the command taking what came back. Without the worker, or when the request can't be
+    /// made, it just runs.
+    #[cfg(target_arch = "wasm32")]
+    fn begin_deferred(&self, id: &str, params: &Value, serial: u64) -> Start {
+        let Some(host) = self.browser_ahead.as_ref() else { return Start::Now(None, None) };
+        if self.file_load_holds() || self.file_picker.is_some() {
+            return Start::Now(None, None);
+        }
+        let command = (id.to_string(), params.clone());
+        let (start, commands) = match id {
+            "edit.undo" => (self.session.undo.last().map(|step| step.doc.clone()), Vec::new()),
+            "edit.redo" => (self.session.redo.last().map(|step| step.doc.clone()), Vec::new()),
+            _ => (Some(self.session.doc.clone()), vec![command.clone()]),
+        };
+        let Some(request) = start.and_then(|doc| solidcraft_engine::browser_ahead::request(&doc, &commands).ok()) else {
+            return Start::Now(None, None);
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        if !host.submit_ahead(request, tx) {
+            return Start::Now(None, None);
+        }
+        Start::Later(Deferred {
+            done: rx,
+            evaluated: None,
+            started: crate::now_ms(),
+            command,
+            revision: self.session.revision,
+            progress: Default::default(),
+            serial,
+            kept: None,
+            whole: None,
+        })
     }
 }

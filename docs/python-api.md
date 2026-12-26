@@ -54,14 +54,53 @@ skill.
 ### Install
 
 ```sh
-pip install solidcraft          # the client, with solidcraft-cli for your platform
+pip install solidcraft          # the client (pure Python, small)
 uvx solidcraft mcp              # the MCP server over stdio, nothing installed first
 ```
 
 The package's `solidcraft` command is `solidcraft-cli` with the same arguments, stdin, stdout and
 exit code (`uvx solidcraft --version`, `uvx solidcraft run replay.json --in part.sc`); with no
-arguments it prints the CLI's help. It runs the binary the client finds: `SOLIDCRAFT_CLI`, the one
-in the wheel, then `PATH`. An MCP client takes it as command `uvx`, args `["solidcraft", "mcp"]`.
+arguments it prints the CLI's help. An MCP client takes it as command `uvx`, args
+`["solidcraft", "mcp"]`.
+
+The package carries no binary. The client (the `solidcraft` command and `sc.session()` alike) runs,
+in this order:
+
+1. `SOLIDCRAFT_CLI`, when it is set. Setting `SOLIDCRAFT_CLI=package` (or `SOLIDCRAFT_CLI=pinned`)
+   skips `PATH` and installed apps and uses only this package's own bundled, cached, or downloaded
+   `solidcraft-cli` (pass a path with a separator such as `./package` to point to a file with that
+   name). When a `solidcraft-session serve` daemon is already running, `sc.session()` attaches to
+   that daemon, so set `SOLIDCRAFT_CLI=package` when starting the daemon or use
+   `sc.headless(cli="pinned")`;
+2. the `solidcraft-cli` it downloaded earlier for its own version;
+3. a `solidcraft-cli` on `PATH` (an installed SolidCraft), when it is the same minor version or newer;
+4. the installed app's `solidcraft-cli`, the launcher that runs the app itself as the CLI
+   (`SolidCraft --cli`), when it is the same minor version or newer: in `/Applications` or
+   `~/Applications` on macOS; `/usr/bin`, `/usr/local/bin`, `/snap/bin/solidcraft.cli`,
+   `~/.local/bin` (the AppImage's wrapper) or `~/.nix-profile/bin` on Linux and FreeBSD;
+   `Program Files\SolidCraft` or `%LocalAppData%\Programs\SolidCraft` on Windows. An installed app
+   needs no second copy;
+5. otherwise it downloads its own version's `solidcraft-cli` once: this platform's CLI archive from
+   the GitHub release `v<version>` (about 100 MB), checked
+   against that release's `SHA256SUMS.txt` before anything runs (a mismatch is refused and
+   deleted). It prints one line to stderr while it does, and keeps the binary in the user cache:
+   `~/.cache/solidcraft/cli/<version>/` (or `$XDG_CACHE_HOME`), `~/Library/Caches/solidcraft/cli/<version>/`
+   on macOS, `%LOCALAPPDATA%\solidcraft\cli\<version>\` on Windows.
+
+There are archives for Linux x86_64 and aarch64 (glibc), macOS Apple silicon and Intel
+(notarized as released), Windows x64, x86 and arm64, and FreeBSD x86_64. `SOLIDCRAFT_NO_DOWNLOAD=1` turns the download off;
+with nothing else found, the command says what to do instead. `SOLIDCRAFT_DOWNLOAD_URL` names
+another folder holding the release's files (a mirror, or `file://`).
+
+**Offline or behind a proxy:** set `SOLIDCRAFT_CLI` to an installed `solidcraft-cli`, or download the
+archive (`solidcraft-cli-<version>-<platform>.tar.gz` or `.zip`, with `SHA256SUMS.txt` beside it to
+have it checked) and run `solidcraft install-cli --from <file>`: it puts the CLI in the cache, so
+later runs need no network.
+
+`solidcraft install-cli [--from FILE] [--force]` also copies the CLI to a user bin folder
+(`~/.local/bin`, or `$XDG_BIN_HOME`; `%LOCALAPPDATA%\Programs\solidcraft` on Windows) so shells and
+MCP clients find `solidcraft-cli` by name. It never edits `PATH`; it prints how to add the folder
+when it is not on it, and it replaces a different file there only with `--force`.
 
 ### The API
 
@@ -89,7 +128,13 @@ d.call("myplugin.entry", width=3)                   # any command by its id
   `export`, ...). `d.tool(name, **args)` reaches plugin tools, which are only known at run time.
 - `d.changes()` and `d.mark()`: new, changed and removed bodies with volume, bounding box and faces.
 - `sc.headless(design=...)`, `sc.connect("127.0.0.1:PORT")` (the running app, so a person can
-  watch), and `sc.session()`.
+  watch), and `sc.session()`. Pass `cli="pinned"` (or `cli="package"`) to `sc.headless()` or
+  `sc.connect()` to always run this package's own `solidcraft-cli` version, ignoring `PATH`,
+  installed apps, and `SOLIDCRAFT_CLI`.
+- `sc.find_cli(pinned=False)`: returns the `solidcraft-cli` to run using the lookup order above
+  (downloading it once if needed). A bare `SOLIDCRAFT_CLI` command name is returned as set
+  (resolve it with `shutil.which()` before opening or statting it). Pass `pinned=True` to always
+  return the file path of this package's own version so external tools can run the same binary.
 - `solidcraft-session serve` keeps one design across scripts. An agent runs each script as its own
   process, so without it every script would start empty. A script attached to it prints the change
   report when it ends.
@@ -98,6 +143,13 @@ Arguments:
 - **A misspelt keyword fails in Python, where it was written.** Every command with a contract
   declares a closed set of parameters, so its method takes no other keywords. The 20 commands
   without an input schema take any keyword.
+- **To keep an existing setting, omit the keyword.** In both `d.call(...)` and `d.cmd` methods,
+  passing `None` sends JSON `null` when the argument's schema allows it.
+  For example, `d.cmd.drawing.sheet.set(sheet="Sheet 1", dpi=600)` keeps the sheet's scale,
+  while `d.call("drawing.sheet.set", sheet="Sheet 1", scale=None)` clears it. A required
+  argument can also accept `None`, as in `d.cmd.parameters.group.assign(name="width", group=None)`
+  to remove a parameter from its group. For arguments that exclude `null` or have no known
+  schema, the client still omits `None`. The same rules apply to tool arguments.
 - **NumPy arrays and scalars, pandas Series and tuples are sent as plain JSON values.** The client
   imports none of those libraries.
 - **NaN and infinities are refused before the request is sent,** naming the argument.
@@ -109,7 +161,7 @@ later.
 python/
   pyproject.toml, README.md
   src/solidcraft/
-    __init__.py      sc.session(), headless(), connect(), find(), Session, errors
+    __init__.py      sc.session(), headless(), connect(), find(), find_cli(), Session, errors
     __main__.py      solidcraft-session serve | stop | status
     _mcp.py          a minimal MCP client over stdio to `solidcraft-cli mcp --structured`
     _daemon.py       the session daemon: one MCP server shared by scripts over loopback, with a token
@@ -120,6 +172,60 @@ python/
   tests/             pytest against a real headless SolidCraft
   bench/             the experiment below
 ```
+
+### Export a named face selection to STEP
+
+Select the exterior faces of the air box, save them as a Named Selection called `outer`, and
+save the design. Run this example from the directory containing `airbox.sc`. Replace the
+body names with the placed body names in your design.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import solidcraft as sc
+
+group = "outer"
+bodies = ["Air", "Magnet", "Steel"]
+output = Path("airbox.step")
+
+with sc.headless("airbox.sc") as design:
+    placed = design.call("inspect.measure", names_only=True)
+    missing = sorted(set(bodies) - {body["name"] for body in placed["bodies"]})
+    if missing:
+        raise ValueError(f"Unknown placed body names {', '.join(missing)}.")
+
+    restored = design.call("named_selection.apply", selection=group)
+    if restored["skipped"] or not restored["selected"]:
+        raise ValueError(f"{group!r} has missing faces or is empty. Update the selection.")
+
+    selection = design.call("selection.get", detail=True)
+    if selection.get("detail_limit") is not None:
+        raise ValueError(f"{group!r} exceeds the selection detail limit.")
+
+    face_names = {}
+    for item in selection["items"]:
+        if item["type"] != "face" or not item.get("name"):
+            raise ValueError(f"{group!r} must contain only CAD faces with persistent names.")
+        body = item["body"]
+        if body not in bodies:
+            raise ValueError(f"Add {body!r} to the list of bodies to export.")
+        face_names.setdefault(body, {})[item["name"]] = group
+
+    with TemporaryDirectory(dir=output.parent) as temp_dir:
+        candidate = Path(temp_dir) / output.name
+        result = design.call("file.export_step", path=str(candidate), bodies=bodies, face_names=face_names)
+        if skipped := result.get("skipped"):
+            raise ValueError(f"STEP export skipped {', '.join(skipped)}.")
+        candidate.replace(output)
+```
+
+The headless session resolves the saved faces without changing the selection in the desktop app.
+The explicit body list writes a flat STEP file and includes the magnet and steel even though their
+faces are outside the saved selection. Each selected face gets the STEP name `outer`, which
+Netgen can use as a boundary name. The example checks the placed body names before exporting.
+It stages the STEP file in a temporary directory and replaces `airbox.step` only after a complete
+export. If STEP skips a mesh body, the example reports the body's name and discards the temporary file.
 
 ### Transport
 
@@ -159,21 +265,20 @@ solidcraft-cli mcp (tools/list)    ┴─>  cargo xtask python  ->  python/src/s
 4. **Types.** The shared `$defs` become readable aliases (`LengthExpr` becomes `Length`, `PointExpr3`
    becomes `Point3`). Enums become `Literal[...]`, and other schemas map by structure. The docstring
    is the command's documentation, each parameter's description, and the keys of its reply.
-5. **Gaps.** 20 commands that work today have no input schema: the three in
-   `crates/engine/src/schema/unconverted.txt` (`solid.hole`, `solid.loft`, `solid.thread`), and 17
-   that the coverage test only warns about (`drawing.*`, `component.copy_bodies`,
-   `assembly.bom.*`, `file.send_to_slicer`, ...). Their methods take any keyword. Giving them
-   contracts makes their methods typed.
+5. **Gaps.** Methods for commands without an input schema accept arbitrary keyword arguments.
+   The coverage test reports missing schemas. The list of older exceptions in
+   `crates/engine/src/schema/unconverted.txt` is now empty.
 
 At 0.51.0 this gives 898 commands and 27 tools.
 
 ### Tests
 
-- `python/tests/`: seven pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
+- `python/tests/`: pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
   build):
   - every MCP tool in `tools/list` has a method, so a tool added without regenerating fails here;
   - a volume matching its closed form exactly;
   - NumPy values sent as numbers;
+  - omitted arguments and explicit `None` in calls by id and typed methods;
   - mistakes failing where they were written;
   - the change report;
   - `find`;
@@ -182,35 +287,35 @@ At 0.51.0 this gives 898 commands and 27 tools.
 - `apps/solidcraft-cli/tests/commands_output.rs` and `crates/mcp/src/tests.rs`: `--schemas` and
   `--structured`.
 
-### Packaging: wheels on every release, uploaded when it is published
+### Packaging: one wheel and the CLI archives on every release
 
 The release workflow already builds `solidcraft-cli` for every platform and signs it on macOS and
-Windows. Its `python` job repackages those exact binaries into wheels rather than rebuilding them,
-so a wheel carries the bytes `SHA256SUMS.txt` lists, signed where the app is
-([releasing.md](releasing.md#python-packages)):
+Windows. Its `python` job ([releasing.md](releasing.md#python-packages)) makes:
 
-- **Platform wheels** carry `solidcraft-cli` under `solidcraft/bin/`, which the client finds before
-  `PATH`. There are wheels for manylinux x86_64 and aarch64 (tagged with the newest glibc the binary
-  needs), macOS universal2, and Windows x64, x86 and arm64.
-- **A `py3-none-any` wheel** has no binary. It finds `solidcraft-cli` on `PATH` or through
-  `SOLIDCRAFT_CLI`, which covers FreeBSD and the platforms without a wheel.
-- **`cargo xtask python wheel`** writes each wheel: the package with its generated bindings, the
+- **One `py3-none-any` wheel**, with no binary: the package with its generated bindings, the
   `.dist-info` with `METADATA`, `WHEEL`, `RECORD` (SHA-256 of each file) and the `solidcraft` and
-  `solidcraft-session` entry points, and the licences (`THIRD-PARTY-LICENSES.txt` too when the binary is inside). The
+  `solidcraft-session` entry points, and the licences, written by `cargo xtask python wheel`. The
   packaging scripts gain no Python dependency. There is no sdist, since building one would mean
   building the whole workspace.
+- **The CLI archives the client downloads**: each platform's released `solidcraft-cli` alone, taken
+  from its package rather than rebuilt (the same, signed bytes), with the licence files:
+  `solidcraft-cli-<version>-linux-<arch>.tar.gz`, `-freebsd-x86_64.tar.gz`,
+  `-windows-<arch>.zip`. macOS has its notarized `solidcraft-cli-<version>-macos-<arch>.zip`
+  already. They are release assets, so `SHA256SUMS.txt` lists them.
 - **Versions** follow PEP 440: `0.52.0`, `0.52.0rc1`, and `0.52.0.dev<date><run><attempt>` for a
-  nightly.
-- **Checks:** the release job installs the Linux x86_64 wheel into a clean environment and runs the
-  client's tests with the binary inside it. Locally, a macOS wheel installed with `uv pip` passed
-  the same tests with `SOLIDCRAFT_CLI` unset.
-- **Upload:** `pypi.yml` uploads a release's wheels with PyPI trusted publishing (no stored
+  nightly. The bindings keep the release's own version (`RELEASE` in `_generated`), which names the
+  tag to download from; a nightly's CLI says only `0.52.0`, so `wheels.sh` passes the nightly's full
+  version with `cargo xtask python --release`.
+- **Checks:** the release job installs the wheel into a clean environment with no `SOLIDCRAFT_CLI`
+  and nothing on `PATH`, lets it download the Linux x86_64 archive from a `file://` copy of the
+  release's files, checks that the cached binary is the released one, and runs the client's tests
+  against it. `python/tests/test_download.py` covers a match, a mismatch, an offline server, the
+  cache, an older `PATH` CLI and `install-cli` with a fake release folder.
+- **Upload:** `pypi.yml` uploads a release's wheel with PyPI trusted publishing (no stored
   token). A pre-release goes to TestPyPI when it is published, and to PyPI when it is flipped to a
   full release; it never goes to PyPI while it is a pre-release. It stays off until
-  the owner registers the publishers and sets `PYTHON_PUBLISH`.
-- **Size:** a platform wheel holds the whole `solidcraft-cli`. PyPI's default limit is 100 MB per
-  file, and the universal macOS wheel may come close to it; PyPI raises the limit for a project on
-  request.
+  the owner registers the publishers and sets `PYTHON_PUBLISH`. The wheel is small, so PyPI's
+  100 MB file limit does not apply to it.
 
 ## Planned, not built
 

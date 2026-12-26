@@ -40,7 +40,9 @@ the browser host's limitations; this API does not grant desktop filesystem or wi
 
 Call `file.save` and `file.save_as` with standalone `solidcraft.execute` requests. For a file in
 browser storage or on the computer, the promise settles after the host finishes writing.
-Explicit virtual paths such as `/upload/` stay in memory for the current page.
+Explicit virtual paths such as `/upload/` stay in memory for the current page. The files the app
+keeps for itself in browser storage (`/opfs/recovery.sc` and the kept copies of unsaved designs)
+are refused as a place to save or export to.
 
 ## A host page that keeps the designs
 
@@ -51,7 +53,7 @@ designs itself and moves them with three [control methods](control-protocol.md):
 
 ```js
 const app = frame.contentWindow.solidcraft;
-const kept = await app.request("document.export"); // {name, revision, dirty, format: "json", text}
+const kept = await app.request("document.export"); // {document_id, name, revision, dirty, format: "json", text}
 // ...the page stores kept.text, and says so:
 await app.request("document.saved", {revision: kept.revision});
 // ...and later puts it back, timeline and parameters as saved:

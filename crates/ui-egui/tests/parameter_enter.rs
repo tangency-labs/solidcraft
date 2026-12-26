@@ -1,7 +1,7 @@
 //! Enter submits only the focused Parameters editor row.
 use egui::{Event, Key, Modifiers};
 use serde_json::json;
-use solidcraft_ui_egui::scenario::Harness;
+use solidcraft_ui_egui::scenario::{self, Harness};
 
 fn open() -> Harness {
     open_in_units("mm")
@@ -186,4 +186,26 @@ fn parameter_add_resets_expression_for_next_row() {
         assert!(d.new_expr.is_empty(), "{units}: adding a parameter clears the next draft");
         assert_eq!(d.new_unit, selected, "{units}: adding preserves the selected unit");
     }
+}
+
+#[test]
+fn narrow_parameter_draft_can_save_a_unitless_count() {
+    let mut h = Harness::new();
+    h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_width"), 520.0_f32));
+    h.call("ui.start", json!({"command":"parameters.change"}));
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:table:user:add"}})).unwrap();
+    fill(&mut h, "name", "hole_count");
+    fill(&mut h, "expression", "4");
+    assert!(scenario::rect_of("dialog:table:user:new:cell:Unit").is_none(), "the narrow table hides the Unit column");
+    h.step(&json!({"click":{"handle":"param:new:unit"}})).unwrap();
+    let first = scenario::handle_at("dialog:Unit:mm").unwrap();
+    h.call("ui.scroll", json!({"x":first.x, "y":first.y, "delta":-10000}));
+    h.frames(20);
+    h.step(&json!({"click":{"handle":"dialog:Unit:none"}})).unwrap();
+    assert!(h.app.session.doc.param("hole_count").is_none(), "choosing the unit keeps the draft open");
+    h.step(&json!({"click":{"handle":"dialog:Filter"}})).unwrap();
+    let saved = h.app.session.doc.param("hole_count").unwrap();
+    assert_eq!((saved.expr.as_str(), saved.unit.as_str()), ("4", ""));
+    assert_eq!(h.app.session.doc.eval("hole_count", solidcraft_engine::doc::expr::Kind::Unitless).unwrap(), 4.0);
 }

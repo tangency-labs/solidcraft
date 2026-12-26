@@ -41,6 +41,15 @@ admission limits.
 
 Examples of cardinality admission, before geometry and memory are considered: Studio permits 3840 × 2160 at 128 samples/pixel; Workstation permits 7680 × 4320 at 128 samples/pixel. Compact rejects both instead of silently resizing them.
 
+Fixed sampling admits the same envelope over the whole job: width × height × primary
+samples. Compact therefore takes 2400 × 1600 at up to 4 primary samples, or 1024 × 1024
+at up to 16; past that the request is refused where it is checked, in the words a size
+refusal already uses, naming the smallest profile that admits it, or fewer samples, or a
+smaller image (#23754). The envelope is what pairs with the profile's cumulative work
+budget: a request over it is where that budget stops the job part way through the image.
+The saved setup keeps the size and samples it was authored with, so an older design still
+opens; only the job is refused.
+
 ## Example saved intent
 
 ```json
@@ -67,7 +76,7 @@ Large intent can be saved and reopened without a render host. Executing Studio o
 
 ## Accounting and responsiveness
 
-The source-capture gate, dimensions, camera-sample bound, BVH construction, film, encoded checkpoints, environment input, retained request and host reservation consume the same selected policy. Ray tracing no longer adds raster projected-triangle lists to its estimate: its own BVH, captured looks and film are charged instead, alongside a conservative pixel/codec allowance.
+The source-capture gate, dimensions, camera-sample bound, BVH construction, film, encoded checkpoints, environment input, retained request and host reservation consume the same selected policy. Ray tracing no longer adds raster projected-triangle lists to its estimate: its own BVH, captured looks and film are charged instead, alongside a conservative pixel/codec allowance. CPU ray-tracing admission also reports `estimated_work_units`, a rough upper-side estimate assuming shaded hits, and `render.preflight` emits an advisory in `warnings` naming the ratio and admitting profile when estimated work exceeds the selected profile's `max_work_units`.
 
 The native CPU host has a finite 256 GiB software reservation pool on 64-bit
 platforms; it does not allocate that amount at startup. Workstation's 128 GiB
@@ -140,7 +149,8 @@ Tests cover explicit 4K/8K admission without allocating a large film, BVH
 cardinality estimates for larger profiles, old/unknown profile handling,
 offline saved round trips, preservation of incompatible UI drafts, finite
 per-host limits, arithmetic overflow and linear film accumulation above
-64 samples. Previously published renderer admission and above-64-sample film
+64 samples, and the camera-visit envelope over a fixed-sampling request on
+both the check and the submitted job. Previously published renderer admission and above-64-sample film
 regressions have executed. Additional regression cases exercise the combined
 maximum UI settings, shared CPU/GPU native-capacity accounting, frozen worker
 counts, cancellation and snapshot resets. Their current-source outcomes belong

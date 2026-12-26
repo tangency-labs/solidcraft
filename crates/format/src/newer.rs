@@ -3,16 +3,16 @@
 //! A newer format number, or a change the file names that this build doesn't have, says a newer
 //! build saved the file ([`crate::Family::newer`]). It may use nothing this build lacks, so the app
 //! reads it as usual. When part of it can't be read, that part stays out of the way and the rest
-//! opens: the app reads the elements of its lists it can ([`NewerFile::keep_element`]), then any
-//! other top-level section it can't read is left out whole ([`leave_out_unreadable`],
-//! [`read_around`]), and a field it doesn't know, which typed reading would drop, is noticed by
-//! comparing the file with what was read ([`NewerFile::compare`]).
+//! opens: the app reads the elements of its lists it can ([`NewerFile::keep_element`],
+//! [`NewerFile::keep_record`]), then any other top-level section it can't read is left out whole
+//! ([`leave_out_unreadable`], [`read_around`]), and a field it doesn't know, which typed reading
+//! would drop, is noticed by comparing the file with what was read ([`NewerFile::compare`]).
 //!
 //! All of these are named in [`NewerFile::not_understood`] and go back into the file when it is
 //! saved ([`NewerFile::restore_into`]), as they came. What can't be put back because the file was
 //! changed around it is what `restore_into` returns.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -51,6 +51,8 @@ pub struct NewerFile {
     sections: Vec<Section>,
     /// Elements left out of a top-level list: its key and the element.
     elements: Vec<(String, Value)>,
+    /// Records left out of a top-level list that tells its records apart by `id`.
+    records: Vec<Record>,
     /// The parts of a container this build has no use for: name and bytes. A blob only one of the
     /// kept pieces refers to is one of them.
     pub parts: Vec<(String, Arc<[u8]>)>,
@@ -65,6 +67,15 @@ struct Section {
     /// This build's record of the section, without the file's: while it is unchanged, the file's
     /// goes back.
     empty: Option<Value>,
+}
+
+/// A record left out of a top-level list.
+#[derive(Clone, Debug, PartialEq)]
+struct Record {
+    key: String,
+    /// Its place in the file's list.
+    at: usize,
+    value: Value,
 }
 
 /// The fields of a record that typed reading dropped.
@@ -133,6 +144,19 @@ impl NewerFile {
         !self.parts.is_empty()
     }
 
+    /// Non-default fields preserved under a top-level key, even if the list of notices
+    /// was truncated. A newer format number alone says nothing about unread inputs.
+    pub fn any_unread_field_in(&self, key: &str, test: impl Fn(&Value) -> bool) -> bool {
+        fn unread(kept: &Kept, test: &impl Fn(&Value) -> bool) -> bool {
+            match kept {
+                Kept::Field(value) => !looks_default(value) && test(value),
+                Kept::Fields(fields) => fields.values().any(|k| unread(k, test)),
+                Kept::Items(items) => items.iter().any(|(_, k)| unread(k, test)),
+            }
+        }
+        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.get(key).is_some_and(|k| unread(k, &test)))
+    }
+
     /// Give `found` every string anything kept back holds, at any depth (a blob's name in a
     /// container is one). One walk answers for every name at once.
     pub fn strings(&self, found: &mut impl FnMut(&str)) {
@@ -148,6 +172,7 @@ impl NewerFile {
         }
         self.sections.iter().for_each(|s| strings_in(&s.value, found));
         self.elements.iter().for_each(|(_, v)| strings_in(v, found));
+        self.records.iter().for_each(|r| strings_in(&r.value, found));
     }
 
     /// Say that a section the reader couldn't finish reading is left out. `empty` is what the
@@ -162,6 +187,19 @@ impl NewerFile {
     pub fn keep_element(&mut self, key: &str, element: Value, note: String) {
         self.not_understood.push(note);
         self.elements.push((key.into(), element));
+    }
+
+    /// [`NewerFile::keep_element`] for a list whose records are told apart by `id` and may share a
+    /// name. `at` is the record's place in the file's list ([`NewerFile::left_out`]).
+    pub fn keep_record(&mut self, key: &str, at: usize, record: Value, note: String) {
+        self.not_understood.push(note);
+        self.records.push(Record { key: key.into(), at, value: record });
+    }
+
+    /// The places in the file's list `key` of the records left out of it
+    /// ([`NewerFile::keep_record`]): what was read of the list is the others, in order.
+    pub fn left_out(&self, key: &str) -> BTreeSet<usize> {
+        self.records.iter().filter(|r| r.key == key).map(|r| r.at).collect()
     }
 
     /// Compare the file as it reads (`file`, after the same upgrade as what was read) with what was
@@ -185,27 +223,29 @@ impl NewerFile {
     pub fn restore_into(&self, value: &mut Value) -> Vec<String> {
         let mut put = Restore::default();
         if let Some(kept) = &self.kept {
-            apply(kept, value, &TOP, &mut put);
+            apply(kept, value, &TOP, false, &mut put);
         }
-        let mut lost = put.named.lines("field or element", "fields or elements");
         if let Some(top) = value.as_object_mut() {
             for section in &self.sections {
                 if top.get(&section.key) == section.empty.as_ref() {
                     top.insert(section.key.clone(), section.value.clone());
                 } else {
-                    lost.push(format!("section `{}`, replaced by what was edited here", section.key));
+                    put.named.add(format_args!("section `{}`, replaced by what was edited here", section.key));
                 }
             }
-            // The names in each list that elements go back into, made the first time and grown with
-            // each element put back, so the list isn't looked through again for each element.
-            let mut names: HashMap<&str, HashSet<Value>> = HashMap::new();
-            for (key, element) in &self.elements {
+            // What tells the elements of each list apart (`name`, or `id` for a record), for each
+            // list that elements go back into, made the first time and grown with each element put
+            // back, so the list isn't looked through again for each element.
+            let mut tags: HashMap<(&str, &str), HashSet<Value>> = HashMap::new();
+            let elements = self.elements.iter().map(|(key, element)| (key, element, "name"));
+            for (key, element, by) in elements.chain(self.records.iter().map(|r| (&r.key, &r.value, "id"))) {
                 let name = element.get("name");
+                let tag = element.get(by);
                 let back = match top.entry(key.clone()).or_insert_with(|| json!([])) {
                     Value::Array(list) => {
-                        let taken = names.entry(key.as_str()).or_insert_with(|| list.iter().filter_map(|x| x.get("name")).cloned().collect());
-                        // One whose name the list has already stays out.
-                        let free = name.is_none_or(|name| taken.insert(name.clone()));
+                        let taken = tags.entry((key.as_str(), by)).or_insert_with(|| list.iter().filter_map(|x| x.get(by)).cloned().collect());
+                        // One whose name (or id) the list has already stays out.
+                        let free = tag.is_none_or(|tag| taken.insert(tag.clone()));
                         if free {
                             list.push(element.clone());
                         }
@@ -214,11 +254,12 @@ impl NewerFile {
                     _ => false,
                 };
                 if !back {
-                    lost.push(format!("`{key}` element {}, replaced by what was made here", name.and_then(Value::as_str).unwrap_or("unnamed")));
+                    put.named
+                        .add(format_args!("`{key}` element {}, replaced by what was made here", name.and_then(Value::as_str).unwrap_or("unnamed")));
                 }
             }
         }
-        lost
+        put.named.lines("field or element", "fields or elements")
     }
 }
 
@@ -584,9 +625,36 @@ struct Restore {
     lists: Lists,
 }
 
+/// Whether all `kept` holds, a section of the file, can go into `written`, the one this build
+/// writes, without changing anything there: what both have is the same, or a default in the file.
+/// Two records of different kinds differ in what they both say, so they are never mixed.
+fn goes_with(kept: &Value, written: &Value) -> bool {
+    match (kept, written) {
+        (Value::Object(kept), Value::Object(written)) => kept.iter().all(|(key, v)| written.get(key).is_none_or(|w| goes_with(v, w))),
+        _ => kept == written || looks_default(kept),
+    }
+}
+
+/// Put what `kept` has and `written` hasn't into `written`, at any depth.
+fn put_beside(kept: &Value, written: &mut Value) {
+    let (Value::Object(kept), Value::Object(written)) = (kept, written) else { return };
+    for (key, v) in kept {
+        match written.get_mut(key) {
+            Some(w) => put_beside(v, w),
+            None => {
+                written.insert(key.clone(), v.clone());
+            }
+        }
+    }
+}
+
 /// Put the kept fields back. An element that is gone was deleted here, its fields with it. One
 /// whose place can't be told any more, and a field whose record is gone, are named by `put`.
-fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
+///
+/// Elements that repeat an id or a name share the first one as their partner. `again` says that
+/// `value` is one an earlier element went back into: what is there may be that element's, so a field
+/// it has is left as it is, neither filled nor named.
+fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, again: bool, put: &mut Restore) {
     match kept {
         Kept::Field(_) => {}
         Kept::Fields(fields) => {
@@ -600,8 +668,17 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
                     (Kept::Field(v), None) => {
                         object.insert(key.clone(), v.clone());
                     }
+                    // Left out when the file was read, and written here since: the two go together,
+                    // or the file's is named.
+                    (Kept::Field(v @ Value::Object(_)), Some(written)) if !again => {
+                        if goes_with(v, written) {
+                            put_beside(v, written);
+                        } else {
+                            put.named.add(format_args!("field `{inner}`"));
+                        }
+                    }
                     (Kept::Field(_), Some(_)) => {}
-                    (sub, Some(inner_value)) => apply(sub, inner_value, &inner, put),
+                    (sub, Some(inner_value)) => apply(sub, inner_value, &inner, again, put),
                     // The list it was in is empty and not written: its elements were deleted.
                     (Kept::Items(_), None) => {}
                     (_, None) => put.named.add(format_args!("field `{inner}`")),
@@ -615,6 +692,7 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
             };
             // Taken when an element looks for its partner by id or name ([`Lists::find`]).
             let mut partners = None;
+            let mut filled = HashSet::new();
             for (anchor, sub) in items {
                 let found = match put.lists.find(&mut partners, list, anchor) {
                     Some(place) => list.get_mut(place).map(|element| (place, element)),
@@ -625,7 +703,7 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
                         // Fields only go back where the element has none, so it can gain an id or
                         // a name but never change one.
                         let (had_id, had_name) = (element.get("id").is_some(), element.get("name").is_some());
-                        apply(sub, element, path, put);
+                        apply(sub, element, path, again || !filled.insert(place), put);
                         // A name put back here is found by the elements after it, as it was when
                         // each of them looked through the list. A short list is looked through
                         // still, and a long one's index learns it.

@@ -1,0 +1,67 @@
+[
+  {
+    "call": {
+      "command": "sketch.detach_point",
+      "params": {
+        "curve": "l2",
+        "offset": [
+          "$V",
+          0
+        ],
+        "point": "l2.start"
+      }
+    },
+    "field": ".offset",
+    "note": "affine reading: shared point at 1 in plus the offset",
+    "read": {
+      "path": "curves.1.start_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.65,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.detach_point): invalid parameters for `sketch.detach_point`: `offset` must be [dx, dy]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1",
+            "l2"
+          ],
+          "points": [
+            [
+              "-1 in",
+              0
+            ],
+            [
+              "1 in",
+              0
+            ],
+            [
+              "1 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

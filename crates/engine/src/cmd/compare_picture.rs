@@ -82,7 +82,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let model = silhouette::outline(s, &camera, wanted.as_deref(), rows)?;
 
     // The picture side: decode, crop, and find the part.
-    let bytes = solidcraft_io::vfs::read(reference, MAX_REFERENCE_BYTES).map_err(|e| bad(CMD, format!("{reference}: {e}")))?;
+    let bytes = solidcraft_io::vfs::read(reference, MAX_REFERENCE_BYTES).map_err(|e| bad(CMD, solidcraft_io::vfs::named(reference, &e)))?;
     let img = decode(&bytes)?;
     let img = apply_crop(img, p.get("crop_px"), p.get("crop_fraction"))?;
     let picture = if part_fills_crop {
@@ -171,7 +171,7 @@ fn decode(bytes: &[u8]) -> Result<image::RgbaImage> {
     }
     let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| bad(CMD, format!("cannot read the picture: {e}")))?;
     // Upright, as every viewer shows it: a phone photo stored turned would otherwise be measured on its side (#19138).
-    let (img, _) = crate::upright_image::decode_upright(reader).map_err(|e| bad(CMD, format!("cannot decode the picture: {e}")))?;
+    let (img, _) = solidcraft_render::image_orientation::decode_upright(reader).map_err(|e| bad(CMD, format!("cannot decode the picture: {e}")))?;
     Ok(img.to_rgba8())
 }
 

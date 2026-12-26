@@ -1,0 +1,11 @@
+{
+  "en": { "ui.weld.wrap_corners": "Wrap corners round" },
+  "ar": { "ui.weld.wrap_corners": "الالتفاف حول الزوايا" },
+  "de": { "ui.weld.wrap_corners": "Ecken umrunden" },
+  "he": { "ui.weld.wrap_corners": "עטיפה סביב הפינות" },
+  "ja": { "ui.weld.wrap_corners": "角を回り込む" },
+  "ko": { "ui.weld.wrap_corners": "모서리 감싸기" },
+  "nl": { "ui.weld.wrap_corners": "Hoeken omronden" },
+  "vi": { "ui.weld.wrap_corners": "Vòng qua các góc" },
+  "zh": { "ui.weld.wrap_corners": "绕角" }
+}

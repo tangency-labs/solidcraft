@@ -1,8 +1,10 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::{DrillArc, DrillHit, DrillSlot, Drills, Geom2};
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 use super::{Board, Finish, Origin, build_board, trace_steps};
 use crate::Session;
@@ -228,6 +230,24 @@ fn a_boards_folder_is_inserted_as_one_set() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
 }
 
+/// A folder with more drill files than one insert reads (16) still inserts, and the reply names
+/// the drill files left out, so their missing holes are not a surprise.
+#[test]
+fn drill_files_past_the_most_one_insert_reads_are_named() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-board-drills-{}", std::process::id())).join("Many");
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("Gerber_BoardOutlineLayer.GKO"), RECTANGLE_GERBER).unwrap_or_else(|e| panic!("{e}"));
+    for i in 0..18 {
+        std::fs::write(dir.join(format!("Drill_{i:02}.DRL")), CORNER_DRILLS).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let picked = dir.join("Gerber_BoardOutlineLayer.GKO").to_string_lossy().into_owned();
+    let mut s = Session::default();
+    let r = s.execute("file.insert_gerber", &json!({"set": picked})).unwrap_or_else(|e| panic!("{e}"));
+    let warnings = r["warnings"].to_string();
+    assert!(warnings.contains("18 drill files") && warnings.contains("Drill_16.DRL") && warnings.contains("Drill_17.DRL"), "{warnings}");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
+}
+
 /// `thickness` is how far the board is extruded.
 #[test]
 fn the_thickness_is_the_boards() {
@@ -295,7 +315,7 @@ fn holes_off_the_board_are_skipped_with_a_warning_and_overlapping_ones_are_fine(
     assert!(all.contains("4 mm hole at (40, 10)") && all.contains("(0.5, 10)") && all.contains("slot from (25, 25) to (25, 30)"), "{all}");
     // Two 4 mm holes 2 mm apart: their union is two discs less the lens they share.
     let (r2, d) = (2.0f64, 2.0f64);
-    let lens = 2.0 * r2 * r2 * (d / (2.0 * r2)).acos() - (d / 2.0) * (4.0 * r2 * r2 - d * d).sqrt();
+    let lens = 2.0 * r2 * r2 * (d / (2.0 * r2)).det_acos() - (d / 2.0) * (4.0 * r2 * r2 - d * d).sqrt();
     near(volume(&mut s), (600.0 - (2.0 * PI * r2 * r2 - lens)) * 1.6);
 }
 
@@ -331,7 +351,7 @@ fn arcs_and_cut_outs_shape_the_board() {
 fn an_outline_drawn_twice_with_arcs_at_its_corners_builds_once() {
     let (w, h, r) = (34.0, 16.0, 1.0);
     let corners = [(v(w - r, r), -PI / 2.0), (v(w - r, h - r), 0.0), (v(r, h - r), PI / 2.0), (v(r, r), PI)];
-    let at = |c: Vec2, angle: f64| c + v(angle.cos(), angle.sin()) * r;
+    let at = |c: Vec2, angle: f64| c + v(angle.det_cos(), angle.det_sin()) * r;
     let mut once = Vec::new();
     let mut stepped = Vec::new();
     for (k, (c, from)) in corners.into_iter().enumerate() {
@@ -521,7 +541,7 @@ fn vias_are_kept_in_a_sketch_not_cut() {
 fn an_outline_drawn_in_tiny_steps_is_read_as_its_arcs() {
     let (w, h, r) = (30.0, 20.0, 2.0);
     let corner = |c: Vec2, from: f64| -> Vec<Vec2> {
-        (0..=200).map(|k| c + v((from + PI / 2.0 * k as f64 / 200.0).cos(), (from + PI / 2.0 * k as f64 / 200.0).sin()) * r).collect()
+        (0..=200).map(|k| c + v((from + PI / 2.0 * k as f64 / 200.0).det_cos(), (from + PI / 2.0 * k as f64 / 200.0).det_sin()) * r).collect()
     };
     let mut pts = Vec::new();
     for (c, from) in [(v(w - r, r), -PI / 2.0), (v(w - r, h - r), 0.0), (v(r, h - r), PI / 2.0), (v(r, r), PI)] {
@@ -538,4 +558,240 @@ fn an_outline_drawn_in_tiny_steps_is_read_as_its_arcs() {
     let mut s = Session::default();
     let _ = build(&mut s, &outline, &Drills::default(), 1.6, Origin::File);
     near(volume(&mut s), (w * h - (4.0 - PI) * r * r) * 1.6);
+}
+
+/// A board file for the tests: a 20 by 10 mm board, 2 mm thick, with one 9 mm track on it.
+fn kicad_board(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-pcb-insert-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("amp.kicad_pcb");
+    let board = r#"(kicad_pcb (general (thickness 2))
+  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+  (segment (start 1 2) (end 10 2) (width 0.3) (layer "F.Cu") (net 1)))"#;
+    std::fs::write(&path, board).unwrap();
+    path
+}
+
+/// Insert PCB takes a KiCad board: it goes into the design being worked in, as a component of its
+/// own linked to the board file, as opening the board as a design of its own makes it (#26309).
+#[test]
+fn a_kicad_board_is_inserted_and_linked_to_its_file() {
+    let path = kicad_board("insert");
+    let shown = path.to_string_lossy().into_owned();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let components = s.doc.components.len();
+    let r = s.execute("file.insert_gerber", &json!({"set": shown})).unwrap_or_else(|e| panic!("{e}"));
+    // The board is a component of its own, with the substrate as its own solid feature.
+    assert_eq!(r["component_name"], json!("amp"), "{r}");
+    assert_eq!(r["board_path"], json!(shown), "{r}");
+    assert_eq!(r["board_solid"], json!(true), "{r}");
+    // The board is the substrate (named after the board) with its copper on top.
+    let bodies: Vec<&str> = r["bodies"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(bodies.contains(&"amp") && bodies.contains(&"Copper F.Cu"), "{r}");
+    let component = r["component"].as_u64().expect("a component");
+    let link = s.doc.links.get(&component).unwrap_or_else(|| panic!("no link for {component}"));
+    assert_eq!(link.importer.as_ref().map(|i| i.format.as_str()), Some("kicad"), "{link:?}");
+    assert!(link.path.ends_with("amp.kicad_pcb"), "{link:?}");
+    // It is in the design that was open, beside the box, and the board's own 2 mm thickness is what
+    // was read.
+    assert_eq!(s.doc.components.len(), components + 1);
+    near(volume(&mut s), 1000.0 + 20.0 * 10.0 * 2.0);
+    // One undo takes the board out again, link and all.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.components.len(), components);
+    assert!(s.doc.links.is_empty(), "{:?}", s.doc.links);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+}
+
+#[test]
+fn a_linked_board_outside_the_design_folder_explains_how_to_update_a_copy() {
+    let board = kicad_board("update-copy");
+    let project = board.parent().unwrap();
+    let designs = project.join("designs");
+    std::fs::create_dir(&designs).unwrap();
+    let original = designs.join("assembly.sc");
+    let copy = project.join("copy.sc");
+    {
+        let mut s = Session::default();
+        s.execute("file.insert_gerber", &json!({"set": board})).unwrap();
+        s.execute("file.save_as", &json!({"path": original, "cache": false})).unwrap();
+    }
+
+    // Reopening the design no longer carries the permission from choosing the board.
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": original})).unwrap();
+    let listed = s.execute("component.links", &json!({})).unwrap();
+    assert_eq!(listed["links"][0]["state"], "not_allowed", "{listed}");
+    let refused = s.execute("component.update_links", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("Save As") && refused.contains("project folder"), "{refused}");
+
+    s.execute("file.save_as", &json!({"path": copy, "cache": false})).unwrap();
+    let result = s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(result["unchanged"], json!(["amp"]), "{result}");
+    let _ = std::fs::remove_dir_all(project);
+}
+
+/// A board's thickness reads the same with the parameter check on and off, and the check names the
+/// bound a board has rather than a set of files' (#26309): more than 0 and at most 1000 mm, a set
+/// taking at most 20 in the same words.
+#[test]
+fn a_board_thickness_past_a_metre_reads_the_same_with_the_check_on_and_off() {
+    use crate::schema::ParamCheck;
+    let error = |level: ParamCheck| {
+        let mut s = Session { param_check: level, ..Session::default() };
+        s.execute("file.insert_gerber", &json!({"set": "amp.kicad_pcb", "thickness": 1001})).err().map(|e| e.to_string())
+    };
+    let off = error(ParamCheck::Off).expect("1001 mm is refused");
+    assert!(off.contains("at most 1000") && off.contains("at most 20"), "{off}");
+    assert_eq!(error(ParamCheck::Strict).as_deref(), Some(off.as_str()));
+    // A board the thickness a set of files may not take is not refused by the check: the handler
+    // reads the board and finds no such file.
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let too_thick_for_a_set = s.execute("file.insert_gerber", &json!({"set": "amp.kicad_pcb", "thickness": 25})).err().map(|e| e.to_string());
+    assert!(too_thick_for_a_set.as_deref().is_some_and(|e| !e.contains("thickness")), "{too_thick_for_a_set:?}");
+}
+
+/// The board's own options are `doc.open`'s, and a board takes none of the fabrication keys: those
+/// name files the board already holds.
+#[test]
+fn a_kicad_board_takes_its_own_options_only() {
+    let path = kicad_board("options");
+    let shown = path.to_string_lossy().into_owned();
+    let mut s = Session::default();
+    let r = s.execute("file.insert_gerber", &json!({"set": shown, "thickness": 1.0, "copper": "none"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(r["component_name"], json!("amp"), "{r}");
+    near(volume(&mut s), 20.0 * 10.0 * 1.0);
+    for (key, value) in [("outline", json!("amp-Edge_Cuts.gm1")), ("drills", json!("amp.drl")), ("finish", json!("enig"))] {
+        let mut params = json!({"set": shown});
+        params[key] = value;
+        let refused = s.execute("file.insert_gerber", &params).unwrap_err().to_string();
+        assert!(refused.contains(key) && refused.contains("KiCad"), "{key}: {refused}");
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+}
+
+/// A board whose drill files are Gerber X2 (`Plated` and `NonPlated`, and one classified only by
+/// `.gbrjob`) imports with its holes and slots; when Excellon and Gerber X2 repeat the same hole,
+/// reversed slot, or curved slot, each is made once.
+#[test]
+fn gerber_x2_drill_files_import_holes_and_deduplicate_with_excellon() {
+    let outline = "\
+%TF.FileFunction,Profile,NP*%
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.1*%
+D10*
+X0Y0D02*
+X20000000Y0D01*
+X20000000Y10000000D01*
+X0Y10000000D01*
+X0Y0D01*
+M02*
+";
+    let pth_x2 = "\
+%TF.FileFunction,Plated,1,2,PTH,Drill*%
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,1.0*%
+D10*
+X5000000Y5000000D03*
+G01*
+X14000000Y3000000D02*
+X10000000Y3000000D01*
+M02*
+";
+    let npth_x2 = "\
+%TF.FileFunction,NonPlated,1,2,NPTH,Drill*%
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.4*%
+D10*
+X3000000Y8000000D03*
+M02*
+";
+    let plain_x2 = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,1.2*%
+D10*
+X17000000Y7000000D03*
+M02*
+";
+    let job = r#"{"FilesAttributes": [{"Path": "board-job-drill.gbr", "FileFunction": "Plated,1,2,PTH,Drill"}]}"#;
+    let dir = std::env::temp_dir().join(format!("solidcraft-board-x2-{}", std::process::id())).join("X2");
+    let _ = std::fs::create_dir_all(&dir);
+    for (name, text) in [
+        ("board-Edge_Cuts.gbr", outline),
+        ("board-PTH-drl.gbr", pth_x2),
+        ("board-NPTH-drl.gbr", npth_x2),
+        ("board-job-drill.gbr", plain_x2),
+        ("board.gbrjob", job),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let mut s = Session::default();
+    let r = s.execute("file.insert_gerber", &json!({"set": dir.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+    // 1.0 mm plated hole, 0.4 mm non-plated hole (cut, not a via), 1.2 mm .gbrjob drill hole, and one 4x1 mm slot.
+    assert_eq!((r["holes"].as_u64(), r["vias"].as_u64(), r["slots"].as_u64(), r["skipped"].as_u64()), (Some(3), Some(0), Some(1), Some(0)), "{r}");
+    let want = 1.6 * (200.0 - PI * 0.5 * 0.5 - PI * 0.2 * 0.2 - PI * 0.6 * 0.6 - (4.0 * 1.0 + PI * 0.5 * 0.5));
+    near(volume(&mut s), want);
+
+    // Add an Excellon file with the same 1.0 mm hole and the same slot written in the opposite direction.
+    let excellon = "M48\nMETRIC\nT1C1.000\n%\nG90\nG05\nT1\nX5.0Y5.0\nX10.0Y3.0G85X14.0Y3.0\nM30\n";
+    std::fs::write(dir.join("board-PTH.drl"), excellon).unwrap_or_else(|e| panic!("{e}"));
+    let mut s2 = Session::default();
+    let r2 = s2.execute("file.insert_gerber", &json!({"set": dir.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((r2["holes"].as_u64(), r2["slots"].as_u64(), r2["skipped"].as_u64()), (Some(3), Some(1), Some(2)), "{r2}");
+    assert!(r2["warnings"].to_string().contains("2 holes or slots drilled twice"), "{r2}");
+    near(volume(&mut s2), want);
+
+    // Arc slots are deduplicated too.
+    let mut s3 = Session::default();
+    let arc = DrillArc { c: v(10.0, 5.0), a: v(13.0, 5.0), b: v(10.0, 8.0), diameter: 1.0, plated: Some(true) };
+    let drills = Drills { arcs: vec![arc.clone(), arc], ..Drills::default() };
+    let r3 = build(&mut s3, &rectangle(Vec2::ZERO, 20.0, 10.0), &drills, 1.6, Origin::File);
+    assert_eq!((r3.slots, r3.skipped), (1, 1), "{r3:?}");
+    assert!(r3.warnings.iter().any(|w| w.contains("1 holes or slots drilled twice")), "{:?}", r3.warnings);
+
+    // Explicit `NonPlated` metadata on a duplicate 0.4 mm hit wins over an earlier unknown hit
+    // (order-independent), cutting a hole instead of keeping it as a via.
+    let mut s4 = Session::default();
+    let unknown_hit = DrillHit { at: v(5.0, 5.0), diameter: 0.4, plated: None, via: None };
+    let nonplated_hit = DrillHit { at: v(5.0, 5.0), diameter: 0.4, plated: Some(false), via: None };
+    let r4 = build(
+        &mut s4,
+        &rectangle(Vec2::ZERO, 20.0, 10.0),
+        &Drills { hits: vec![unknown_hit, nonplated_hit], ..Drills::default() },
+        1.6,
+        Origin::File,
+    );
+    assert_eq!((r4.holes, r4.vias, r4.skipped), (1, 0, 1), "{r4:?}");
+
+    // Job-file `NonPlated` plating propagates to a 0.4 mm drill file with no in-file attribute.
+    let npth_dir = std::env::temp_dir().join(format!("solidcraft-board-x2-npth-{}", std::process::id())).join("JobNp");
+    let _ = std::fs::create_dir_all(&npth_dir);
+    let small_plain = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.4*%\nD10*\nX5000000Y5000000D03*\nM02*\n";
+    let npth_job = r#"{"FilesAttributes": [{"Path": "plain-npth.gbr", "FileFunction": "NonPlated,1,2,NPTH,Drill"}]}"#;
+    for (name, text) in [("board-Edge_Cuts.gbr", outline), ("plain-npth.gbr", small_plain), ("board.gbrjob", npth_job)] {
+        std::fs::write(npth_dir.join(name), text).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let mut s5 = Session::default();
+    let r5 = s5.execute("file.insert_gerber", &json!({"set": npth_dir.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((r5["holes"].as_u64(), r5["vias"].as_u64()), (Some(1), Some(0)), "{r5}");
+    let _ = std::fs::remove_dir_all(npth_dir.parent().unwrap_or(&npth_dir));
+
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
+}
+
+/// A board is not a set of fabrication files, so the command that lists a set's files says which
+/// command does read it, in any case.
+#[test]
+fn a_kicad_board_is_no_set_of_fabrication_files() {
+    let mut s = Session::default();
+    for path in ["boards/AMP.KICAD_PCB", "boards/amp.kicad_pro"] {
+        let refused = s.execute("file.gerber_files", &json!({"path": path})).unwrap_err().to_string();
+        assert!(refused.contains("file.insert_gerber"), "{path}: {refused}");
+    }
 }

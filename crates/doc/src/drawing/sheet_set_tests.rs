@@ -27,6 +27,9 @@ fn drawing(names: &[&str]) -> Drawing {
             documents: None,
             excluded: Excluded::default(),
             line_group: None,
+            terminator: None,
+            saved_zones: false,
+            scale: None,
         }));
     }
     d

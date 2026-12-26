@@ -14,6 +14,7 @@
 use super::*;
 use crate::prefs::NavigatorTexture;
 use crate::view_gizmo::Shape;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::Mesh;
 use std::sync::{Arc, Mutex};
 
@@ -174,7 +175,7 @@ fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<(usize, [f64; 2], 
             };
             let mut run: Option<[f64; 2]> = None;
             let piece = |stretch: &mut (Vec<(usize, [f64; 2], [f64; 2])>, f64), start: [f64; 2], end: [f64; 2]| {
-                stretch.1 += (end[0] - start[0]).hypot(end[1] - start[1]);
+                stretch.1 += (end[0] - start[0]).det_hypot(end[1] - start[1]);
                 stretch.0.push((e, start, end));
             };
             for s in 0..steps {
@@ -207,9 +208,8 @@ fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<(usize, [f64; 2], 
 struct Look {
     hovered: Option<u32>,
     texture: NavigatorTexture,
-    active: bool,
-    /// Face, hover, the theme's body colour and the view's background.
-    colours: [Color32; 4],
+    /// Face, hover and the theme's body colour.
+    colours: [Color32; 3],
     /// How much lighter the view draws a face under the pointer (grey levels; modeled).
     lift: u8,
 }
@@ -230,7 +230,7 @@ fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 
 /// The colour face `face` is painted before shading.
 fn face_colour(shape: &Shape, face: Option<u32>, look: &Look) -> Color32 {
-    let [navigator_face, hover, body, background] = look.colours;
+    let [navigator_face, hover, body] = look.colours;
     let hovered = face.is_some() && face == look.hovered;
     match look.texture {
         // As on the axes, the hovered target is one flat colour.
@@ -243,8 +243,7 @@ fn face_colour(shape: &Shape, face: Option<u32>, look: &Look) -> Color32 {
                 let k = look.lift;
                 return rgb(own.r().saturating_add(k), own.g().saturating_add(k), own.b().saturating_add(k));
             }
-            // Idle, it fades into the view as the axes does.
-            if look.active { own } else { own.lerp_to_gamma(background, 0.55) }
+            own
         }
     }
 }
@@ -299,7 +298,7 @@ fn face_samples(r: &Raster, mesh: &Mesh) -> Vec<(u32, usize)> {
         let Some(f) = face(t) else { continue };
         let Some((sx, sy, n)) = sums.get(&f) else { continue };
         let (x, y) = xy(i);
-        let d = (x - sx / n).powi(2) + (y - sy / n).powi(2);
+        let d = (x - sx / n).det_powi(2) + (y - sy / n).det_powi(2);
         let e = best.entry(f).or_insert((f64::INFINITY, i));
         if d < e.0 {
             *e = (d, i);
@@ -323,7 +322,7 @@ struct Cache {
 type Shared = Arc<Mutex<Option<Cache>>>;
 
 /// Draw the custom navigator as `shown` says (the panel's choices while it is open).
-pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: crate::view_gizmo::Shown) {
+pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: crate::view_gizmo::Shown, focused_view: bool) {
     let Some(shape) = shown.shape else { return };
     let outer = axis_rect(app, rect);
     if !outer.is_positive() {
@@ -333,16 +332,26 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     }
     crate::scenario::publish_rect("axis_view:outer", outer);
     let (c, radius, scale) = disc(app, rect);
-    let orbiting = axis_view_orbit(app, ui, rect);
-    let active = orbiting || ui.rect_contains_pointer(outer);
-    let t = Tokens::get().navigator(active);
+    // Held from the frame it is pressed to the frame it is let go, which has already cleared the drag.
+    let was_held = app.viewport.axis_drag.is_some();
+    let orbiting = axis_view_orbit(app, ui, rect, true);
+    let held = was_held || app.viewport.axis_drag.is_some();
+    let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
+    let active = held || (!dragging && ui.rect_contains_pointer(outer));
+    // Only the controls around the body fade while idle. The body keeps its colours, so text on it
+    // stays readable and it doesn't flash as the pointer comes and goes (#38820).
+    let theme = Tokens::get();
+    let t = theme.navigator(active);
     crate::scenario::publish_count("navigator:active", f64::from(u8::from(active)));
     let ppp = ui.ctx().pixels_per_point();
     let px = ((2.0 * radius * ppp).ceil().max(1.0) as usize).min(MAX_PIXELS);
     let side = px * SS;
     let image = Rect::from_center_size(c, vec2(px as f32, px as f32) / ppp);
     let step = image.width() / side as f32;
-    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p));
+    let hover = (!dragging)
+        .then(|| ui.input(|i| i.pointer.hover_pos()))
+        .flatten()
+        .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p));
     let mesh = &shape.mesh;
     let key = (shape.id, app.cam.basis());
     let cam = app.cam;
@@ -368,14 +377,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
                 (s.x >= 0.0 && s.y >= 0.0).then(|| cache.raster.at(s.x as usize, s.y as usize)).flatten()
             });
             let face = tri.and_then(|t| mesh.tri_face.get(t).copied());
-            let hover_outline = hover_outline(texture, &t, &view);
-            let look = Look {
-                hovered: face,
-                texture,
-                active,
-                colours: [t.navigator_face, t.navigator_hover, view.body, view.viewport_top],
-                lift: view.hover_face_lift,
-            };
+            let hover_outline = hover_outline(texture, &theme, &view);
+            let look = Look { hovered: face, texture, colours: [theme.navigator_face, theme.navigator_hover, view.body], lift: view.hover_face_lift };
             if cache.look != Some(look) || cache.texture.is_none() {
                 let img = compose(&cache.raster, &shape, &look);
                 match cache.texture.as_mut() {
@@ -392,10 +395,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
             for lit in [false, true] {
                 for (_, a, b) in cache.raster.edges.iter().filter(|(e, _, _)| of_hovered(*e) == lit) {
                     let edge = match texture {
-                        NavigatorTexture::Themed => t.navigator_border,
-                        // Idle, the model's edges fade into the view with its faces.
-                        NavigatorTexture::Modeled if active => view.body_edge,
-                        NavigatorTexture::Modeled => view.body_edge.lerp_to_gamma(view.viewport_top, 0.55),
+                        NavigatorTexture::Themed => theme.navigator_border,
+                        NavigatorTexture::Modeled => view.body_edge,
                     };
                     painter.line_segment([to_screen(*a), to_screen(*b)], Stroke::new(1.0, if lit { hover_outline } else { edge }));
                 }
@@ -416,7 +417,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
         if ui.input(|i| i.pointer.primary_clicked())
             && let Some(normal) = shape.face_normal(tri)
         {
-            navigator_controls::navigate(app, None, Some(app.cam.to_frame(normal)));
+            navigator_controls::navigate(app, None, Some(app.cam.to_frame(normal)), None, navigator_controls::custom_pivot(app));
         }
     }
     if shown.arrows {
@@ -424,6 +425,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     }
     if shown.home {
         navigator_controls::home(app, ui, &painter, c, scale, active, t);
+    }
+    if focused_view && app.preferences.navigator_turn_around {
+        navigator_controls::turn_around(app, ui, &painter, c, scale, active, t);
     }
 }
 
@@ -478,7 +482,7 @@ mod tests {
     fn hostile_raster_sizes_and_cameras_never_panic() {
         let h = boxed();
         let shape = Shape::of_body(&h.app.session, &body_name(&h)).unwrap();
-        let look = Look { hovered: Some(0), texture: NavigatorTexture::Modeled, active: false, colours: [Color32::WHITE; 4], lift: u8::MAX };
+        let look = Look { hovered: Some(0), texture: NavigatorTexture::Modeled, colours: [Color32::WHITE; 3], lift: u8::MAX };
         for side in [0, 1, 2, 3, usize::MAX] {
             let r = raster(&shape.mesh, &Camera::default(), side);
             assert!(r.side >= 1 && r.side <= MAX_PIXELS * SS);
@@ -494,6 +498,22 @@ mod tests {
     fn hovering_a_face_highlights_it_and_a_click_looks_straight_at_it() {
         let mut h = boxed();
         custom(&mut h);
+        check_face_clicks(&mut h);
+    }
+
+    #[test]
+    fn forms_viewport_navigator_looks_straight_at_box_faces() {
+        let mut h = boxed();
+        h.app.home.open = false;
+        h.app.ui.layout = crate::ui_kit::LayoutMode::Floating;
+        custom(&mut h);
+        assert!(!h.app.shell.cards.is_empty());
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        check_face_clicks(&mut h);
+    }
+
+    fn check_face_clicks(h: &mut crate::scenario::Harness) {
         let design = h.app.session.doc.to_json();
         let mut seen = 0;
         for face in 0..6_u32 {
@@ -504,7 +524,7 @@ mod tests {
             assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(1.0));
             assert_eq!(crate::scenario::count_of("body_gizmo:hovered"), Some(f64::from(face)));
             h.call("ui.click", json!({"x": p.x, "y": p.y}));
-            let (_, n) = crate::dialogs::planar_face(&h.app.session, &body_name(&h), face as usize).expect("box faces are planar");
+            let (_, n) = crate::dialogs::planar_face(&h.app.session, &body_name(h), face as usize).expect("box faces are planar");
             let back = h.app.cam.back();
             assert!(back.dist(n) < 1e-6, "face {face}: the view looks along its normal {n:?}, not {back:?}");
         }
@@ -535,6 +555,46 @@ mod tests {
         assert!(crate::scenario::handle_at("navigator:control:fit").is_none(), "Fit is not offered");
     }
 
+    /// The custom navigator's Home goes to the design's own Home view, as the axis view's house
+    /// does: right-click Home, "Set Current View as Home", orbit away, and Home returns to that
+    /// view instead of the iso view, until Reset Home View (#25913, #19972).
+    #[test]
+    fn the_custom_navigator_s_home_returns_to_the_view_set_as_home() {
+        let mut h = boxed();
+        custom(&mut h);
+        let home_button = || crate::scenario::handle_at("navigator:control:home").expect("Home is there");
+        let to_home = |h: &mut crate::scenario::Harness| {
+            let p = home_button();
+            h.call("ui.click", json!({"x": p.x, "y": p.y}));
+            h.frames(4);
+            h.app.cam
+        };
+        let framed = to_home(&mut h);
+        let set_as_home = |h: &mut crate::scenario::Harness, item: &str| {
+            crate::context_menu::close(&mut h.app);
+            let p = home_button();
+            h.call("ui.click", json!({"x": p.x, "y": p.y, "button": "right"}));
+            assert_eq!(h.call("ui.menuPick", json!({"item": item}))["ok"], true, "{item} is in the menu of the Home button");
+        };
+        // Any view of the person's choosing, kept with the design from the button's own menu.
+        h.app.cam.yaw = 1.1;
+        h.app.cam.pitch = -0.4;
+        h.app.cam.distance = 333.0;
+        let chosen = h.app.cam;
+        set_as_home(&mut h, "Set Current View as Home");
+        assert!(h.app.session.doc.home_view.is_some(), "kept with the design");
+        h.app.cam.yaw = -2.0;
+        let back = to_home(&mut h);
+        assert_eq!(
+            (back.yaw, back.pitch, back.distance),
+            (chosen.yaw, chosen.pitch, chosen.distance),
+            "Home goes to the view that was set, not the iso view"
+        );
+        set_as_home(&mut h, "Reset Home View");
+        let again = to_home(&mut h);
+        assert_eq!((again.yaw, again.pitch, again.distance), (framed.yaw, framed.pitch, framed.distance), "the iso view framing the model again");
+    }
+
     #[test]
     fn modeled_texture_paints_the_body_in_its_own_colour_and_themed_in_the_theme_colours() {
         let mut h = boxed();
@@ -543,13 +603,7 @@ mod tests {
         shape.colour = Some([200, 30, 40]);
         let r = raster(&shape.mesh, &Camera::default(), 64);
         let t = Tokens::light();
-        let look = |texture| Look {
-            hovered: None,
-            texture,
-            active: true,
-            colours: [t.navigator_face, t.navigator_hover, t.body, t.viewport_top],
-            lift: t.hover_face_lift,
-        };
+        let look = |texture| Look { hovered: None, texture, colours: [t.navigator_face, t.navigator_hover, t.body], lift: t.hover_face_lift };
         assert_ne!(t.body_edge, t.navigator_border, "the two textures' edges can be told apart");
         // A hovered face: the navigator's hover colours when themed, the view's mouse-over when modeled.
         assert_eq!(hover_outline(NavigatorTexture::Themed, &t, &t), t.accent);
@@ -559,13 +613,13 @@ mod tests {
         let (face, sample) = face_samples(&r, &shape.mesh)[0];
         let at = (sample / r.side / SS) * (r.side / SS) + sample % r.side / SS;
         let modeled = look(NavigatorTexture::Modeled);
-        let (plain, lit) = (compose(&r, &shape, &modeled).pixels[at], compose(&r, &shape, &Look { hovered: Some(face), ..modeled }).pixels[at]);
+        let (plain, lit) = (compose(&r, &shape, &modeled).pixels()[at], compose(&r, &shape, &Look { hovered: Some(face), ..modeled }).pixels()[at]);
         assert!(
             lit.r() > plain.r() && lit.g() > plain.g() && lit.b() > plain.b(),
             "the hovered face is lifted as the view lifts it: {plain:?} → {lit:?}"
         );
         assert_ne!(lit, t.sel_face, "not the selection colour");
-        let middle = |img: &egui::ColorImage| img.pixels[img.size[1] / 2 * img.size[0] + img.size[0] / 2];
+        let middle = |img: &egui::ColorImage| img.pixels()[img.resolution()[1] / 2 * img.resolution()[0] + img.resolution()[0] / 2];
         let red = middle(&compose(&r, &shape, &look(NavigatorTexture::Modeled)));
         assert!(red.r() > red.g() * 3 && red.r() > red.b() * 3, "the body's red: {red:?}");
         let themed = middle(&compose(&r, &shape, &look(NavigatorTexture::Themed)));
@@ -580,6 +634,75 @@ mod tests {
         }
     }
 
+    /// The navigator keeps its active look from the press, through the orbit, to the frame the
+    /// button is let go in, wherever the pointer went (#38820).
+    #[test]
+    fn a_drag_keeps_the_custom_navigator_active_until_it_is_let_go() {
+        let mut h = boxed();
+        custom(&mut h);
+        let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
+        let c = outer.center();
+        let away = h.app.viewport.rect.unwrap().center();
+        assert!(!outer.contains(away), "the middle of the view is clear of the navigator");
+        let button = |pressed: bool, pos: Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let active = || crate::scenario::count_of("navigator:active");
+        for end in [c + vec2(30.0, 12.0), away] {
+            h.frame_with(vec![egui::Event::PointerMoved(c)]);
+            h.frame();
+            assert_eq!(active(), Some(1.0), "the pointer is over it");
+            let camera = h.app.cam;
+            h.frame_with(vec![button(true, c)]);
+            assert_eq!(active(), Some(1.0), "pressed");
+            h.frames(2);
+            assert_eq!(active(), Some(1.0), "held still");
+            for k in 1..=8 {
+                h.frame_with(vec![egui::Event::PointerMoved(c + (end - c) * (k as f32 / 8.0))]);
+                assert_eq!(active(), Some(1.0), "dragged, step {k} to {end:?}");
+            }
+            assert!(h.app.cam.back().dist(camera.back()) > 1e-2, "the drag turned the view");
+            h.frame_with(vec![button(false, end)]);
+            assert!(h.app.viewport.axis_drag.is_none(), "let go");
+            assert_eq!(active(), Some(1.0), "the frame it is let go in at {end:?}");
+            h.frames(2);
+            assert_eq!(active(), Some(if outer.contains(end) { 1.0 } else { 0.0 }), "then only while the pointer is over it");
+        }
+    }
+
+    /// The body is painted the same with the pointer away as with it beside the body in the
+    /// navigator's box, so nothing flashes and text on it stays readable (#38820).
+    #[test]
+    fn an_idle_custom_navigator_keeps_the_colours_of_its_body() {
+        let mut h = boxed();
+        custom(&mut h);
+        h.call("ui.view", json!({"view": "iso"}));
+        let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
+        let away = outer.left_center() - vec2(60.0, 0.0);
+        for texture in ["modeled", "themed"] {
+            h.app.run("view.navigator", json!({"texture": texture})).unwrap();
+            let mut faces_with_pointer_at = |at: Pos2, active: f64| {
+                h.call("ui.move", json!({"x": at.x, "y": at.y}));
+                h.frames(2);
+                assert_eq!(crate::scenario::count_of("navigator:active"), Some(active), "{texture}");
+                assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(0.0), "{texture}: no face is under the pointer");
+                let picture = h.picture();
+                let scale = h.ctx.pixels_per_point();
+                let pixel = |p: Pos2| picture.get_pixel((p.x * scale) as u32, (p.y * scale) as u32).0;
+                let faces: Vec<_> = (0..6_u32).filter_map(|face| crate::scenario::handle_at(&format!("body_gizmo:face:{face}"))).map(pixel).collect();
+                assert!(faces.iter().all(|face| *face != pixel(away)), "{texture}: the faces are painted over the view: {faces:?}");
+                faces
+            };
+            let beside = faces_with_pointer_at(outer.min + vec2(3.0, 3.0), 1.0);
+            let idle = faces_with_pointer_at(away, 0.0);
+            assert_eq!(beside.len(), 3, "{texture}: three faces show");
+            assert_eq!(idle, beside, "{texture}");
+        }
+    }
+
     #[test]
     fn custom_without_a_body_draws_the_signed_axes() {
         let mut h = boxed();
@@ -587,5 +710,201 @@ mod tests {
         h.frames(2);
         assert!(crate::scenario::handle_at("axis_view:z").is_some());
         assert_eq!(crate::scenario::count_of("body_gizmo:faces"), None);
+    }
+
+    /// #26176: Home leaves `cam.target` offset from the model center so the model sits in the free
+    /// viewport beside the Browser. Clicking the custom Navigator's arrows, roll arrows, and
+    /// faces must pivot around the model's center (keeping it steady on screen) rather than the
+    /// off-center camera target.
+    #[test]
+    fn custom_navigator_turns_and_face_clicks_orbit_around_model_center_without_wobble() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        assert!(h.app.cam.target.dist(center) > 1.0, "Home offsets cam.target from box center");
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+        let before = screen_pos(&h, center);
+
+        for control_id in ["navigator:control:left", "navigator:control:left", "navigator:control:up", "navigator:control:clockwise"] {
+            let p = crate::scenario::handle_at(control_id).unwrap();
+            h.call("ui.click", json!({"x": p.x, "y": p.y}));
+            h.frames(2);
+            let after = screen_pos(&h, center);
+            assert!(after.distance(before) < 1.0, "{control_id}: center drifted from {before:?} to {after:?}");
+        }
+
+        // Clicking a face on the custom cube also pivots around the model's center.
+        let face_pt = (0..6_u32).find_map(|f| crate::scenario::handle_at(&format!("body_gizmo:face:{f}")));
+        let face_pt = face_pt.expect("a visible face on the custom cube");
+        h.call("ui.click", json!({"x": face_pt.x, "y": face_pt.y}));
+        h.frames(2);
+        let after_face = screen_pos(&h, center);
+        assert!(after_face.distance(before) < 1.0, "face click drifted from {before:?} to {after_face:?}");
+    }
+
+    /// #26176: Dragging on the custom Navigator orbits around the model's center by default
+    /// (and around the origin when `Orbit around` is `Origin`), keeping the pivot fixed on screen.
+    #[test]
+    fn custom_navigator_drag_orbits_around_model_center_and_respects_origin() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+        let before = screen_pos(&h, center);
+        let c = crate::scenario::rect_of("axis_view:outer").unwrap().center();
+        let cam_before = h.app.cam;
+        h.call("ui.drag", json!({"x0": c.x, "y0": c.y, "x1": c.x + 36.0, "y1": c.y + 18.0, "steps": 8}));
+        assert!(h.app.cam.back().dist(cam_before.back()) > 1e-2, "drag orbited the view");
+        let after = screen_pos(&h, center);
+        assert!(after.distance(before) < 1.0, "drag drifted center from {before:?} to {after:?}");
+
+        // With Orbit around = Origin, both dragging and arrow clicks keep the origin still.
+        h.app.preferences.orbit_around = crate::prefs::OrbitAround::Origin;
+        let origin_before = screen_pos(&h, Vec3::ZERO);
+        h.call("ui.drag", json!({"x0": c.x, "y0": c.y, "x1": c.x - 30.0, "y1": c.y + 12.0, "steps": 8}));
+        let origin_after = screen_pos(&h, Vec3::ZERO);
+        assert!(origin_after.distance(origin_before) < 1.0, "origin drifted on drag: {origin_before:?} -> {origin_after:?}");
+        let left = crate::scenario::handle_at("navigator:control:left").unwrap();
+        h.call("ui.click", json!({"x": left.x, "y": left.y}));
+        h.frames(2);
+        let origin_after_arrow = screen_pos(&h, Vec3::ZERO);
+        assert!(origin_after_arrow.distance(origin_before) < 1.0, "origin drifted on arrow: {origin_before:?} -> {origin_after_arrow:?}");
+    }
+
+    /// #26173 (a): Holding Shift while clicking any of the four orbit arrows or two curved roll
+    /// arrows rotates by a finer 9° step (90° / 10) instead of 90°, keeping default clicks at 90°.
+    #[test]
+    fn custom_navigator_fine_rotation_modifier_rotates_arrows_and_roll_by_nine_degrees() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+        let before_screen = screen_pos(&h, center);
+        let fine_rad = 9.0_f64.to_radians();
+
+        for (control_id, dyaw, dpitch) in [
+            ("navigator:control:left", fine_rad, 0.0),
+            ("navigator:control:right", -fine_rad, 0.0),
+            ("navigator:control:up", 0.0, fine_rad),
+            ("navigator:control:down", 0.0, -fine_rad),
+        ] {
+            let before = h.app.cam;
+            let p = crate::scenario::handle_at(control_id).unwrap();
+            h.call("ui.click", json!({"x": p.x, "y": p.y, "shift": true}));
+            h.frames(2);
+            let yaw_diff = (h.app.cam.yaw - before.yaw - dyaw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            assert!(yaw_diff.abs() < 1e-6, "{control_id}: expected yaw delta {dyaw}, got {}", h.app.cam.yaw - before.yaw);
+            assert!((h.app.cam.pitch - before.pitch - dpitch).abs() < 1e-6, "{control_id}: expected pitch delta {dpitch}");
+            assert!(screen_pos(&h, center).distance(before_screen) < 1.0, "{control_id}: model center stayed put");
+        }
+
+        for (control_id, sign) in [("navigator:control:clockwise", 1.0), ("navigator:control:counterclockwise", -1.0)] {
+            let before = h.app.cam;
+            let p = crate::scenario::handle_at(control_id).unwrap();
+            h.call("ui.click", json!({"x": p.x, "y": p.y, "shift": true}));
+            h.frames(2);
+            let diff =
+                (h.app.cam.roll - before.roll - sign * fine_rad + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            assert!(diff.abs() < 1e-6, "{control_id}: expected 9° roll, diff={diff}");
+            assert!(screen_pos(&h, center).distance(before_screen) < 1.0, "{control_id}: model center stayed put");
+        }
+
+        // Plain click without Shift still turns 90°.
+        let before = h.app.cam;
+        let cw = crate::scenario::handle_at("navigator:control:clockwise").unwrap();
+        h.call("ui.click", json!({"x": cw.x, "y": cw.y}));
+        h.frames(2);
+        let diff = (h.app.cam.roll - before.roll - std::f64::consts::FRAC_PI_2 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+            - std::f64::consts::PI;
+        assert!(diff.abs() < 1e-6, "plain click still rolls 90°, diff={diff}");
+    }
+
+    /// #26173 (b): The custom Navigator shows a Turn Around button that flips the view 180°
+    /// around screen-up to the opposite side, keeps the model center fixed, and respects
+    /// `navigator_turn_around`.
+    #[test]
+    fn custom_navigator_turn_around_flips_view_and_follows_preference() {
+        let mut h = boxed();
+        h.app.ui.show_browser = true;
+        h.settle();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        let rect = h.app.viewport.rect.unwrap();
+        let center = crate::viewport::view_bounds(&h.app).center();
+        let screen_pos = |h: &crate::scenario::Harness, p: Vec3| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+
+        let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
+        let home = crate::scenario::rect_of("axis_view:home").unwrap();
+        let turn = crate::scenario::rect_of("axis_view:turn_around").expect("Turn Around button on custom cube");
+        assert!(outer.contains_rect(turn) && !turn.intersects(home), "clear of Home and inside outer box");
+
+        let before = h.app.cam;
+        let before_screen = screen_pos(&h, center);
+        h.call("ui.click", json!({"x": turn.center().x, "y": turn.center().y}));
+        h.frames(2);
+        assert!(h.app.cam.back().dist(-before.back()) < 1e-6, "flipped to opposite side");
+        assert!(h.app.cam.basis().1.dist(before.basis().1) < 1e-6, "kept same side up");
+        assert!(screen_pos(&h, center).distance(before_screen) < 1.0, "model center stayed in place");
+
+        // Second click flips back.
+        h.call("ui.click", json!({"x": turn.center().x, "y": turn.center().y}));
+        h.frames(2);
+        assert!(h.app.cam.back().dist(before.back()) < 1e-6, "second click returns");
+
+        // Turning off the preference hides the button without affecting Home.
+        h.call("ui.prefs", json!({"navigator_turn_around": false}));
+        h.frames(2);
+        assert!(crate::scenario::rect_of("axis_view:turn_around").is_none());
+        assert_eq!(crate::scenario::rect_of("axis_view:home"), Some(home));
+    }
+
+    /// #27674: with the view panned so the camera looks past the model, Turn Around on the custom
+    /// Navigator turns the model in place: its middle stays where it is on screen in every frame
+    /// of the animated turn. It used to swing to one side and back.
+    #[test]
+    fn custom_navigator_turn_around_keeps_the_model_in_place_while_the_view_turns() {
+        let mut h = boxed();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        h.call("ui.prefs", json!({"navigator_fit": false, "look_at_anim": true}));
+        // The camera looks at a point beside and behind the box.
+        let (right, _, back) = h.app.cam.basis();
+        h.app.cam.target = h.app.cam.target + right * 30.0 - back * 60.0;
+        h.frames(2);
+        let rect = h.app.viewport.rect.unwrap();
+        let pivot = crate::viewport::navigator_controls::custom_pivot(&h.app).unwrap();
+        let screen_pos = |h: &crate::scenario::Harness| crate::viewport::projection(&h.app, rect).to_screen(pivot).unwrap();
+        let (before, before_screen) = (h.app.cam, screen_pos(&h));
+        let at = crate::scenario::rect_of("axis_view:turn_around").unwrap().center();
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(at, pressed));
+        }
+        let mut frames = 0;
+        while h.app.cam_anim.is_some() {
+            h.frame();
+            frames += 1;
+            assert!(frames < 2000, "the turn ends");
+            let moved = screen_pos(&h).distance(before_screen);
+            assert!(moved < 1.0, "frame {frames}: the model's middle moved {moved} px on screen");
+        }
+        assert!(frames > 3, "the turn was animated: {frames} frames");
+        assert!(h.app.cam.back().dist(-before.back()) < 1e-6 && h.app.cam.basis().1.dist(before.basis().1) < 1e-6);
     }
 }

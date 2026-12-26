@@ -1,0 +1,62 @@
+[
+  {
+    "call": {
+      "command": "sketch.fillet",
+      "params": {
+        "a": "m1",
+        "b": "m2",
+        "radius": "$V"
+      }
+    },
+    "field": ".radius",
+    "read": {
+      "path": "curves.2.radius",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "m1",
+            "m2"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ],
+            [
+              "1 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

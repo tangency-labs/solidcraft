@@ -9,6 +9,14 @@
 //! - A variable round (a general procedural blend): the nearest point on its definition S of a
 //!   point of its net is within the certified bound, its residual along S's normal; a point off
 //!   S along its normal has that point for its nearest.
+//! - An offset sheet's curvature is its definition's `S + d n`, not its net's: the offset by 2 of
+//!   the parabola `y = 5 - x^2 / 20`, whose radius is `10 (1 + x^2 / 100)^(3/2)`, towards its
+//!   centres of curvature bends at that radius less 2, whatever net the face has (#36576).
+//! - A cylinder's side face (radius 10 on Z, its seam on x = 10, y = 0): the nearest point of a
+//!   point level with the seam, on it, outside or inside it or 1e-9 round from it, searched from
+//!   the middle of the face's parameter box (the angle pi, the farthest point of the circle), is
+//!   the point of the circle at the query's angle, at the radius's difference (#30531), to 1e-9,
+//!   and to the kernel's seam snap (1e-7) where that point is within it of the seam.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,6 +25,7 @@
     clippy::indexing_slicing,
     clippy::disallowed_methods
 )] // test
+use solidcore::math::det;
 
 mod common;
 
@@ -24,7 +33,11 @@ use common::{all_fixes, edge_at, vertex_at};
 use solidcore_ops::blend::{blend, fillet_variable, Blend, Corners};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::face_surface::{Exact, FaceSurface};
+use solidcore_ops::session::certifying;
 use solidcore_ops::{make_box, make_cylinder, Body, BooleanOp, Error};
+use solidcore_record::brep::blend::{
+    BlendDefinition, NurbsSurfaceRecord, OffsetDefinitionRecord, ParameterMapRecord,
+};
 use solidcore_record::brep::{Brep as Record, Surface};
 
 const TOL: f64 = 1e-12;
@@ -165,7 +178,7 @@ fn plate() -> Body {
 /// A point of the circle of radius 5 about (15, 15) at height `z`, off any seam.
 fn on_rim(z: f64) -> [f64; 3] {
     let a = std::f64::consts::FRAC_PI_4;
-    [15.0 + 5.0 * a.cos(), 15.0 + 5.0 * a.sin(), z]
+    [15.0 + 5.0 * det::cos(a), 15.0 + 5.0 * det::sin(a), z]
 }
 
 #[test]
@@ -263,6 +276,90 @@ fn a_variable_rounds_definition_is_within_its_bound_of_its_net() {
 }
 
 #[test]
+fn an_offset_sheets_curvature_is_its_definitions() {
+    all_fixes();
+    // the quadratic Bezier (-10, 0), (0, 10), (10, 0) extruded 20 along z: y = 5 - x^2 / 20
+    let points: Vec<[f64; 3]> = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
+        .iter()
+        .flat_map(|&(x, y)| [[x, y, 0.0], [x, y, 20.0]])
+        .collect();
+    let (u_knots, v_knots) = (vec![0., 0., 0., 1., 1., 1.], vec![0., 0., 1., 1.]);
+    // the face's net is the parabola itself, 2 off the definition, so a reading of the net shows;
+    // it is raised to degree 3 each way, the least an offset's proof takes
+    let third = 1.0 / 3.0;
+    let cubic = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+    let net = Surface::Spline {
+        u_knots: cubic.clone(),
+        v_knots: cubic,
+        points: [
+            (-10.0, 0.0),
+            (-10.0 * third, 20.0 * third),
+            (10.0 * third, 20.0 * third),
+            (10.0, 0.0),
+        ]
+        .iter()
+        .map(|&(x, y)| {
+            [0.0, 20.0 * third, 40.0 * third, 20.0]
+                .iter()
+                .map(|&z| [x, y, z])
+                .collect()
+        })
+        .collect(),
+    };
+    let (mut record, _) = make_box([0.0; 3], [1.0; 3]).unwrap().to_record().unwrap();
+    let f = &mut record.faces[0];
+    f.nurbs = Some(net);
+    f.domain = [[0.0, 1.0], [0.0, 1.0]];
+    f.surface = Surface::Blend {
+        definition: Box::new(BlendDefinition::Offset(Box::new(OffsetDefinitionRecord {
+            base: NurbsSurfaceRecord {
+                u_degree: 2,
+                v_degree: 1,
+                u_count: 3,
+                v_count: 2,
+                u_knots,
+                v_knots,
+                points,
+                weights: None,
+            },
+            distance: 2.0,
+            bound: 1e-6,
+            map: ParameterMapRecord {
+                a: [0.0, 0.0],
+                b: [1.0, 1.0],
+                swapped: false,
+            },
+        }))),
+    };
+    // a reader that proves the net refuses this one; one that takes its bound as stated reads it
+    assert!(matches!(
+        FaceSurface::of(&record, 0),
+        Err(Error::DefinitionNotCertified { face: 0, .. })
+    ));
+    let s = certifying(false, || FaceSurface::of(&record, 0)).unwrap();
+    for a in FRACTIONS {
+        let x = -10.0 + 20.0 * a;
+        let want = 10.0 * det::powf(1.0 + x * x / 100.0, 1.5) - 2.0;
+        let [k1, k2] = s.principal_curvatures(at(&s, a, 0.3)).unwrap();
+        let radius = 1.0 / k1.abs().max(k2.abs());
+        assert!(
+            (radius - want).abs() <= 1e-9,
+            "x = {x}: {radius}, want {want}"
+        );
+        assert!(k1.abs().min(k2.abs()) <= TOL, "straight along z");
+        // the point read is the definition's, 2 in along the parabola's normal, not the net's
+        let slope = (1.0 + x * x / 100.0).sqrt();
+        let on = [
+            x - 2.0 * x / (10.0 * slope),
+            5.0 - x * x / 20.0 - 2.0 / slope,
+            6.0,
+        ];
+        let p = s.curvature_point(at(&s, a, 0.3)).unwrap();
+        assert!(length(sub(p, on)) <= 1e-9, "x = {x}: {p:?}, want {on:?}");
+    }
+}
+
+#[test]
 fn a_face_past_the_records_is_refused() {
     all_fixes();
     let (record, _) = plate().to_record().unwrap();
@@ -299,4 +396,47 @@ fn two_faces_on_one_plane_are_one_surface_inside_their_box_and_an_inverted_box_i
         same_surface(floor, under, 1e-9, hi, lo),
         Err(Error::Refused { .. })
     ));
+}
+
+#[test]
+fn a_point_on_a_cylinders_seam_is_its_own_nearest_from_the_middle() {
+    all_fixes();
+    // radius 10, height 20, axis Z, base at the origin: the side face's seam is x = 10, y = 0,
+    // and the middle of its parameter box is the angle pi, the point (-10, 0, z)
+    let (record, _) = make_cylinder([0.0; 3], 10.0, 20.0)
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let side = (0..record.faces.len())
+        .find(|&i| matches!(record.faces[i].surface, Surface::Cylinder { .. }))
+        .map(|i| FaceSurface::of(&record, i).unwrap())
+        .unwrap();
+    // a point of the circle within the kernel's seam snap of the seam, the default zone
+    // tolerance 1e-5 over 100, is inverted, so evaluated, as the seam point: a foot that close
+    // to the seam is found to within that snap
+    let snap = 1e-5 / 100.0;
+    for (rho, angle, bound) in [
+        (10.0, 0.0, 1e-9),
+        (12.0, 0.0, 1e-9),
+        (5.0, 0.0, 1e-9),
+        (10.0, 1e-10, snap + 1e-9),
+        (10.0, -1e-10, snap + 1e-9),
+        (10.0, 1e-8, snap + 1e-9),
+        (10.0, -1e-8, snap + 1e-9),
+        (10.0, 0.5 * std::f64::consts::PI, 1e-9),
+    ] {
+        let (c, s) = (f64::cos(angle), f64::sin(angle));
+        let q = [rho * c, rho * s, 10.0];
+        // the closed form: the point of the circle at the query's angle
+        let foot = [10.0 * c, 10.0 * s, 10.0];
+        let near = side.closest_point_from_middle(q).unwrap();
+        assert!(
+            length(sub(near.point, foot)) <= bound,
+            "{q:?}: {near:?}, not {foot:?}"
+        );
+        assert!(
+            (near.distance - (rho - 10.0_f64).abs()).abs() <= bound,
+            "{q:?}: {near:?}"
+        );
+    }
 }

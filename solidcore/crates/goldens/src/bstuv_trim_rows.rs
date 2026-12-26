@@ -26,9 +26,7 @@
 //! - `blend_fillet_executive_p1::topo::tests::bstuv_mouse_two_struts_trims_lie_on_their_edges`
 //! - `offset_offset_geometry_creation::tests::bstuv_offset_moved_trims_lie_on_their_edges`
 //!
-//! This module checks that each moved row's replay reproduces its blessed row.
-//!
-//! The certificates and the replays run with the goldens library tests (about 16 s on four
+//! The certificates run with the goldens library tests (about 16 s on four
 //! threads); `--nocapture` prints each bound:
 //! `cargo test --profile goldens -p goldens --lib bstuv_ -- --nocapture`.
 #![allow(
@@ -42,26 +40,6 @@ use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::kernel::Kernel;
 use solidcore::query::curve_surface_gap::trim_image_gap_bound;
 use solidcore::surface::surface::Surface;
-
-use crate::runner::UnitDiff;
-use crate::units::{
-    blend_fillet_executive_p1, blend_fillet_solver_p1, offset_offset_geometry_creation,
-    surface_surface_p1, surface_surface_p2,
-};
-
-/// The moved rows, as (unit, case).
-const ROWS: [(&str, &str); 7] = [
-    (
-        "blend.fillet_executive_p1",
-        "remove_topo_edges_mouse_two_struts",
-    ),
-    ("blend.fillet_solver_p1", "trim_rail_mouse_rebuild_edge7"),
-    ("offset.offset_geometry_creation", "gen0074"),
-    ("offset.offset_geometry_creation", "gen0400"),
-    ("surface.surface_p1", "sil0048"),
-    ("surface.surface_p1", "sil_adv_20_torus_f0"),
-    ("surface.surface_p2", "ssi_adv_ssi_clasic_ruled_f0_f0"),
-];
 
 /// A UV curve's certificate on its 3D partner, as [`trim_end_spans`] encloses it.
 #[derive(Debug)]
@@ -115,34 +93,5 @@ pub(crate) fn trim_end_spans(
         n: nw.n(),
         bound: [bound(head), bound(tail)],
         degen,
-    }
-}
-
-/// Every moved row's replay reproduces its blessed row, so the certificates in the
-/// runners' modules measure the bodies and curves the rows record.
-#[test]
-fn bstuv_moved_rows_replay_their_rows() {
-    let dir = crate::golden::default_dir();
-    for (unit, name) in ROWS {
-        let runner: &dyn UnitDiff = match unit {
-            "blend.fillet_executive_p1" => &blend_fillet_executive_p1::Runner,
-            "blend.fillet_solver_p1" => &blend_fillet_solver_p1::Runner,
-            "offset.offset_geometry_creation" => &offset_offset_geometry_creation::Runner,
-            "surface.surface_p1" => &surface_surface_p1::Runner,
-            "surface.surface_p2" => &surface_surface_p2::Runner,
-            _ => panic!("{unit}: no runner"),
-        };
-        let case = crate::case::regression_case(runner, name);
-        let out = runner.run_rust(&case).unwrap();
-        let rows = crate::golden::read(&dir, unit).unwrap();
-        assert!(
-            crate::golden::diff(
-                &rows[name],
-                &crate::golden::encode(name, &out),
-                runner.abs_floors()
-            )
-            .is_none(),
-            "{unit} {name}: the replay does not reproduce the row"
-        );
     }
 }

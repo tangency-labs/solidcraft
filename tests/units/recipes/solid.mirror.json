@@ -1,0 +1,317 @@
+[
+  {
+    "call": {
+      "command": "solid.mirror",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "plane": {
+          "face": [
+            0,
+            "$V",
+            25.4
+          ]
+        }
+      }
+    },
+    "field": ".plane<PlaneOrFace>.face",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 203.2,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.mirror): invalid parameters for `solid.mirror`: face point must be three finite world coordinates"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.mirror",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<PlaneOrFace><Plane>.origin",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -75.7,
+        "text": -75.7,
+        "unit": -63.5
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            "2 in",
+            "2 in",
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.mirror",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".plane<PlaneOrFace><Plane>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -75.7,
+        "text": -75.7,
+        "unit": -63.5
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            "2 in",
+            "2 in",
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.mirror",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "plane": {
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".plane<PlaneOrFace><Plane>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -75.7,
+        "text": -75.7,
+        "unit": -63.5
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            "2 in",
+            "2 in",
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.mirror",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "plane": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        }
+      }
+    },
+    "field": ".plane<PlaneOrFace><Plane>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -75.7,
+        "text": -75.7,
+        "unit": -63.5
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            "2 in",
+            "2 in",
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.mirror",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<PlaneOrFace><Plane>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -75.7,
+        "text": -75.7,
+        "unit": -63.5
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            "2 in",
+            "2 in",
+            "2 in"
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

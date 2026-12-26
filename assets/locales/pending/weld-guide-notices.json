@@ -1,0 +1,51 @@
+{
+  "en": {
+    "ui.weld.notice.angle_outside_preparation": "The faces meet at {degrees}°, outside the {least}° to {most}° recommended for a T joint welded from one side ({source}). The bead is built on the faces as they are.",
+    "ui.weld.notice.angle_outside_standard": "The faces meet at {degrees}°, outside the {least}° to {most}° a fillet weld is made for ({source}). The bead is built on the faces as they are; past the band, a groove weld fits the joint better.",
+    "ui.weld.notice.around_ends_flush": "All around: the foot's ends are flush with the part it stands on, so nothing is welded round them. A bead lies along each side.",
+    "ui.weld.notice.convex_built_flat": "A convex face is not built on the inside of a curved face yet: this bead is built flat.",
+    "ui.weld.notice.row_past_joint": "{built} of the {saved} lengths fit on the joint ({length} mm long): the others would start past its end."
+  },
+  "ar": {
+    "ui.weld.notice.angle_outside_preparation": "تلتقي الأوجه بزاوية {degrees}°، خارج المدى من {least}° إلى {most}° الموصى به لوصلة T ملحومة من جهة واحدة ({source}). تُبنى الدرزة على الأوجه كما هي.",
+    "ui.weld.notice.angle_outside_standard": "تلتقي الأوجه بزاوية {degrees}°، خارج المدى من {least}° إلى {most}° الذي يُصنع له لحام الزاوية ({source}). تُبنى الدرزة على الأوجه كما هي؛ وبعد هذا المدى يناسب لحام الأخدود الوصلة أكثر.",
+    "ui.weld.notice.around_ends_flush": "على كامل المحيط: طرفا القاعدة مستويان مع الجزء الذي تقف عليه، لذا لا يُلحم شيء حولهما. تمتد درزة على طول كل جانب.",
+    "ui.weld.notice.convex_built_flat": "لا يُبنى الوجه المحدب على الجهة الداخلية لوجه منحنٍ بعد: تُبنى هذه الدرزة مستوية.",
+    "ui.weld.notice.row_past_joint": "{built} من الأطوال الـ{saved} تتسع على الوصلة (طولها {length} مم): الباقي سيبدأ بعد نهايتها."
+  },
+  "he": {
+    "ui.weld.notice.angle_outside_preparation": "הפאות נפגשות ב־{degrees}°, מחוץ לטווח {least}° עד {most}° המומלץ לחיבור T המרותך מצד אחד ({source}). התפר נבנה על הפאות כפי שהן.",
+    "ui.weld.notice.angle_outside_standard": "הפאות נפגשות ב־{degrees}°, מחוץ לטווח {least}° עד {most}° שריתוך פינה מיועד לו ({source}). התפר נבנה על הפאות כפי שהן; מעבר לטווח, ריתוך חריץ מתאים לחיבור יותר.",
+    "ui.weld.notice.around_ends_flush": "מסביב: קצות הבסיס במישור אחד עם החלק שעליו הוא עומד, כך שדבר אינו מרותך סביבם. תפר נמשך לאורך כל צד.",
+    "ui.weld.notice.convex_built_flat": "פאה קמורה עדיין אינה נבנית בצד הפנימי של פאה מעוקלת: התפר הזה נבנה שטוח.",
+    "ui.weld.notice.row_past_joint": "{built} מתוך {saved} האורכים נכנסים בחיבור (באורך {length} מ\"מ): האחרים היו מתחילים אחרי סופו."
+  },
+  "ja": {
+    "ui.weld.notice.angle_outside_preparation": "面は {degrees}° で交わり、片側から溶接するT継手に推奨される {least}°～{most}° の範囲外です（{source}）。ビードは面のとおりに作成されます。",
+    "ui.weld.notice.angle_outside_standard": "面は {degrees}° で交わり、すみ肉溶接の対象となる {least}°～{most}° の範囲外です（{source}）。ビードは面のとおりに作成されます。範囲外では開先溶接のほうが継手に適しています。",
+    "ui.weld.notice.around_ends_flush": "全周：脚部の両端が立っている部品と面一なので、その周りは溶接されません。各辺に沿ってビードが1本ずつ置かれます。",
+    "ui.weld.notice.convex_built_flat": "曲面の内側にはまだ凸面を作成できません。このビードは平らに作成されます。",
+    "ui.weld.notice.row_past_joint": "{saved} 本の長さのうち {built} 本が継手（長さ {length} mm）に収まります。残りは継手の端より先から始まってしまいます。"
+  },
+  "vi": {
+    "ui.weld.notice.angle_outside_preparation": "Các mặt gặp nhau ở {degrees}°, ngoài khoảng {least}° đến {most}° khuyến nghị cho mối nối chữ T hàn từ một phía ({source}). Đường hàn được dựng trên các mặt như hiện có.",
+    "ui.weld.notice.angle_outside_standard": "Các mặt gặp nhau ở {degrees}°, ngoài khoảng {least}° đến {most}° dành cho mối hàn góc ({source}). Đường hàn được dựng trên các mặt như hiện có; ngoài khoảng này, mối hàn rãnh hợp với mối nối hơn.",
+    "ui.weld.notice.around_ends_flush": "Hàn quanh: hai đầu chân bằng phẳng với chi tiết nó đứng trên, nên không hàn gì quanh chúng. Mỗi cạnh có một đường hàn chạy dọc.",
+    "ui.weld.notice.convex_built_flat": "Chưa dựng được mặt lồi ở phía trong của một mặt cong: đường hàn này được dựng phẳng.",
+    "ui.weld.notice.row_past_joint": "{built} trong {saved} đoạn vừa trên mối nối (dài {length} mm): các đoạn còn lại sẽ bắt đầu quá đầu mút của nó."
+  },
+  "zh": {
+    "ui.weld.notice.angle_outside_preparation": "各面以 {degrees}° 相交，超出单面焊T形接头推荐的 {least}° 至 {most}° 范围（{source}）。焊道按面的实际情况建立。",
+    "ui.weld.notice.angle_outside_standard": "各面以 {degrees}° 相交，超出角焊缝适用的 {least}° 至 {most}° 范围（{source}）。焊道按面的实际情况建立；超出该范围时，坡口焊更适合此接头。",
+    "ui.weld.notice.around_ends_flush": "周围焊：底脚两端与其所立零件齐平，因此不在两端周围施焊。每一侧各沿一条焊道。",
+    "ui.weld.notice.convex_built_flat": "尚不能在曲面内侧建立凸面：此焊道按平面建立。",
+    "ui.weld.notice.row_past_joint": "{saved} 段长度中有 {built} 段可放在接头上（长 {length} mm）：其余各段会从接头末端之外开始。"
+  },
+  "de": {
+    "ui.weld.notice.angle_outside_preparation": "Die Flächen treffen sich in einem Winkel von {degrees}°, außerhalb des für eine einseitig geschweißte T-Verbindung empfohlenen Bereichs von {least}° bis {most}° ({source}). Die Schweißraupe wird auf den Flächen in ihrer vorliegenden Form erzeugt.",
+    "ui.weld.notice.angle_outside_standard": "Die Flächen treffen sich in einem Winkel von {degrees}°, außerhalb des Bereichs von {least}° bis {most}°, für den eine Kehlnaht ausgeführt wird ({source}). Die Schweißraupe wird auf den Flächen in ihrer vorliegenden Form erzeugt; außerhalb dieses Bereichs ist eine Stumpfnaht besser für die Verbindung geeignet.",
+    "ui.weld.notice.around_ends_flush": "Umlaufend: Die Enden des Fußes sind bündig mit dem Bauteil, auf dem er steht; daher wird um diese Enden herum nicht geschweißt. Auf jeder Seite liegt eine Schweißraupe.",
+    "ui.weld.notice.convex_built_flat": "Eine konvexe Nahtfläche wird auf der Innenseite einer gekrümmten Fläche noch nicht erzeugt: Diese Schweißraupe wird eben erzeugt.",
+    "ui.weld.notice.row_past_joint": "Passende Längen auf der Verbindung (Länge: {length} mm): {built} von {saved}. Die übrigen würden hinter ihrem Ende beginnen."
+  }
+}

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::joints::{Coupling, Joint, JointKind, MotionLink, NamedOrigin, Size, Snap, XRef};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
 use solidcraft_doc::{IDENTITY, Occurrence};
@@ -16,7 +16,7 @@ fn secondary_construction_axis_clone_remaps_the_feature_identity() {
         Snap::Plane {
             plane: Box::new(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }),
             pick: None,
-            x: Some(serde_json::from_value(serde_json::json!({"reference": {"type": "construction", "feature": 17}})).unwrap()),
+            x: Some(serde_json::from_value(solidcraft_derive::json!({"reference": {"type": "construction", "feature": 17}})).unwrap()),
         },
     );
     let doc = Document::default();
@@ -44,7 +44,9 @@ fn joint(id: u64, a: u64, b: u64) -> Joint {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     }
 }
@@ -87,17 +89,17 @@ fn documents() -> (Document, Document) {
         NamedOrigin { name: "Outside".into(), origin: at(9), export_frame: false },
     ];
     source.assembly.links = vec![
-        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new() },
-        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new() },
+        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None },
+        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None },
     ];
     source.assembly.contact_sets = vec![
         ContactSet { id: 1, name: "Internal contact".into(), occurrences: vec![1, 2], suppressed: true },
         ContactSet { id: 2, name: "Cross contact".into(), occurrences: vec![1, 9], suppressed: false },
     ];
-    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)] };
+    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)], exprs: Vec::new(), easings: Vec::new(), curves: Vec::new() };
     source.assembly.studies = vec![
-        MotionStudy { id: 3, name: "Internal study".into(), steps: 10, keys: vec![key(1), key(2)] },
-        MotionStudy { id: 4, name: "Cross study".into(), steps: 10, keys: vec![key(1), key(3)] },
+        MotionStudy { id: 3, name: "Internal study".into(), steps: 10, keys: vec![key(1), key(2)], configs: Vec::new(), params: Vec::new() },
+        MotionStudy { id: 4, name: "Cross study".into(), steps: 10, keys: vec![key(1), key(3)], configs: Vec::new(), params: Vec::new() },
     ];
     source.assembly.exploded = vec![
         ExplodedView { id: 5, name: "Internal explode".into(), moves: vec![(1, Vec3::X * 10.0), (2, Vec3::Y * 20.0)] },
@@ -134,8 +136,10 @@ fn secondary_alignment_circle_center_clone_remaps_both_rim_identities() {
         pick: Vec3::ZERO,
         face: Some("F1:top".into()),
         x: Some(XRef::Reference {
-            reference: serde_json::from_value::<AlignmentRef>(serde_json::json!({"type":"circle_center","name":"F10:bore:side:0","end":"F1:top"}))
-                .unwrap(),
+            reference: serde_json::from_value::<AlignmentRef>(
+                solidcraft_derive::json!({"type":"circle_center","name":"F10:bore:side:0","end":"F1:top"}),
+            )
+            .unwrap(),
             reverse: true,
         }),
     };
@@ -223,8 +227,30 @@ fn copied_gears_take_their_picked_faces_along() {
     };
     let gear = |ra| Coupling::Gear { ra, rb: Size::Length(5.0), internal: false, reverse: false };
     source.assembly.links = vec![
-        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.0, coupling: Some(gear(circle("F1:side"))), lift: Vec::new() },
-        MotionLink { a: 2, ia: 0, b: 1, ib: 0, ratio: -0.5, offset: 0.0, coupling: Some(gear(circle("F99:side"))), lift: Vec::new() },
+        MotionLink {
+            a: 1,
+            ia: 0,
+            b: 2,
+            ib: 0,
+            ratio: -2.0,
+            offset: 0.0,
+            coupling: Some(gear(circle("F1:side"))),
+            lift: Vec::new(),
+            carried_cam: false,
+            offset_expr: None,
+        },
+        MotionLink {
+            a: 2,
+            ia: 0,
+            b: 1,
+            ib: 0,
+            ratio: -0.5,
+            offset: 0.0,
+            coupling: Some(gear(circle("F99:side"))),
+            lift: Vec::new(),
+            carried_cam: false,
+            offset_expr: None,
+        },
     ];
     let mut destination = source.clone();
     destination.occurrences.extend([101, 102].map(occurrence));
@@ -299,7 +325,8 @@ fn second_copy_has_unique_names_and_keeps_global_contact_switches_unchanged() {
 
 #[test]
 fn paste_new_internal_motion_study_drives_only_the_copied_assembly_and_reopens() {
-    use serde_json::{Value, json};
+    use serde_json::Value;
+    use solidcraft_derive::json;
     fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
     }
@@ -340,6 +367,194 @@ fn paste_new_internal_motion_study_drives_only_the_copied_assembly_and_reopens()
     assert!(reopened.assembly.studies.iter().any(|m| m.name == "Travel (2)" && m.keys[0].joint == copied_joint));
 }
 
+/// A motion link whose offset follows a parameter keeps following it when its assembly is copied
+/// within the design (the parameters are the same), and is copied with the offset as a number
+/// into another design, whose parameter of the same name is another one (#34095).
+#[test]
+fn a_copied_motion_link_offset_follows_a_parameter_only_in_its_own_design() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    let mut s = crate::Session::default();
+    run(&mut s, "parameters.add", json!({"name":"Phase","expression":"10 mm"}));
+    let made = run(&mut s, "component.create", json!({"name":"Mechanism"}));
+    let (parent, placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"SupportBox"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence":fixed,"grounded":true}));
+    for (name, z) in [("Driver", 5), ("Follower", 10)] {
+        run(&mut s, "component.activate", json!({"component":parent}));
+        let moving = run(&mut s, "component.create", json!({"name":name}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[0,0,z],"body_name":format!("{name}Box")}));
+        run(&mut s, "joint.as_built", json!({"type":"slider","a":fixed,"b":moving,"name":format!("{name} rail")}));
+    }
+    run(&mut s, "joint.motion_link", json!({"a":"Driver rail","b":"Follower rail","ratio":1,"offset":"Phase"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    assert_eq!((s.doc.assembly.links[0].offset, s.doc.assembly.links[0].offset_expr.as_deref()), (10.0, Some("Phase")));
+    // Another design with its own Phase: the copy keeps 10 as a number.
+    let mut target = crate::Session::default();
+    run(&mut target, "parameters.add", json!({"name":"Phase","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let links = &target.doc.assembly.links;
+    assert_eq!(links.iter().map(|l| (l.offset, l.offset_expr.clone())).collect::<Vec<_>>(), vec![(10.0, None)], "{links:?}");
+    // Within the design, the copy follows Phase as the original does.
+    run(&mut s, "component.paste_new", json!({"component":parent,"translate":[20,0,0]}));
+    let links = &s.doc.assembly.links;
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(links.iter().all(|l| l.offset_expr.as_deref() == Some("Phase")), "{links:?}");
+}
+
+/// A joint offset that follows a parameter is pasted into another design as the number it is,
+/// when the parameter doesn't come with the copy: that design's parameter of the same name is
+/// another one, and it may have none. One that comes along (a feature uses it) is followed under
+/// its new name. Within its own design the copy goes on following the parameter.
+#[test]
+fn a_copied_joint_offset_follows_a_parameter_only_in_its_own_design() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    let mut s = crate::Session::default();
+    run(&mut s, "parameters.add", json!({"name":"Gap","expression":"10 mm"}));
+    let made = run(&mut s, "component.create", json!({"name":"Mechanism"}));
+    let (parent, placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"SupportBox"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence":fixed,"grounded":true}));
+    run(&mut s, "component.activate", json!({"component":parent}));
+    let moving = run(&mut s, "component.create", json!({"name":"Slide"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[0,0,5],"body_name":"SlideBox"}));
+    let rail = run(&mut s, "joint.as_built", json!({"type":"slider","a":fixed,"b":moving,"name":"Rail"}))["joint"].as_u64().unwrap();
+    run(&mut s, "joint.edit", json!({"joint":rail,"offset":"Gap"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let source = s.doc.assembly.joints[0].clone();
+    assert_eq!((source.offset, source.exprs.offset.as_deref()), (10.0, Some("Gap")));
+    for own in [Some("100 mm"), None] {
+        let mut target = crate::Session::default();
+        if let Some(own) = own {
+            run(&mut target, "parameters.add", json!({"name":"Gap","expression":own}));
+        }
+        target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
+        let pasted = run(&mut target, "component.paste_from_design", json!({}));
+        let joint = &target.doc.assembly.joints[0];
+        assert_eq!((joint.offset, joint.exprs.offset.clone()), (10.0, None), "{own:?}: {pasted}");
+    }
+    // A feature that uses Gap brings it along, as Gap_2 where the name is taken.
+    let mut with_feature = crate::Session::new((*s.doc).clone());
+    run(&mut with_feature, "component.activate", json!({"component":parent}));
+    run(&mut with_feature, "solid.box", json!({"length":"Gap","width":2,"height":2,"corner":[0,10,0],"body_name":"Bar"}));
+    run(&mut with_feature, "component.activate", json!({"component":"root"}));
+    let mut target = crate::Session::default();
+    run(&mut target, "parameters.add", json!({"name":"Gap","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&with_feature, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let joint = &target.doc.assembly.joints[0];
+    assert_eq!((joint.offset, joint.exprs.offset.as_deref()), (10.0, Some("Gap_2")));
+    // Capture Position keeps its own copy of a joint's expressions, and the value from before it.
+    let mut captured = crate::Session::new((*s.doc).clone());
+    run(&mut captured, "component.activate", json!({"component":parent}));
+    run(&mut captured, "component.capture_position", json!({"joints":[{"joint":rail,"values":[0],"exprs":["Gap"]}]}));
+    captured.doc_mut().assembly.joints[0].base_values = Some(vec![1.0]);
+    captured.doc_mut().assembly.joints[0].base_exprs = vec![Some("Gap".into())];
+    let mut target = crate::Session::default();
+    run(&mut target, "parameters.add", json!({"name":"Gap","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&captured, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let held = target
+        .doc
+        .features
+        .iter()
+        .find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::CapturePosition { joints, .. } => joints.first().cloned(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((held.values, held.exprs.iter().flatten().count()), (vec![10.0], 0));
+    let joint = &target.doc.assembly.joints[0];
+    assert_eq!((joint.values.clone(), joint.base_values.clone()), (vec![10.0], Some(vec![10.0])));
+    // Within the design, the copy follows Gap as the original does.
+    run(&mut s, "component.paste_new", json!({"component":parent,"translate":[20,0,0]}));
+    let joints = &s.doc.assembly.joints;
+    assert_eq!(joints.len(), 2, "{joints:?}");
+    assert!(joints.iter().all(|j| j.exprs.offset.as_deref() == Some("Gap")), "{joints:?}");
+}
+
+/// A configuration row that suppresses a joint inside the pasted assembly suppresses the copy's
+/// joint too: the copy's joint takes the column the original's has, with the same cell in each row.
+/// Before, the copy's joint kept whatever state it had when it was copied, in every row.
+#[test]
+fn paste_new_copies_a_joints_suppression_column_to_the_copys_joint() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    let mut s = crate::Session::default();
+    let parent = run(&mut s, "component.create", json!({"name":"Mechanism"}))["component"].as_u64().unwrap();
+    let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"SupportBox"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence":fixed,"grounded":true}));
+    run(&mut s, "component.activate", json!({"component":parent}));
+    let moving = run(&mut s, "component.create", json!({"name":"Carriage"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[0,0,5],"body_name":"CarriageBox"}));
+    let rail = run(&mut s, "joint.as_built", json!({"type":"slider","a":fixed,"b":moving,"name":"Rail"}))["joint"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "config.configure", json!({"params":[],"joints":["Rail"]}));
+    run(&mut s, "config.row", json!({"name":"Locked","values":{"suppress_joint:Rail":true}}));
+    run(&mut s, "component.paste_new", json!({"component":parent,"translate":[20,0,0]}));
+    let copy = s.doc.assembly.joints.iter().find(|j| j.name == "Rail (2)").unwrap().id;
+    let suppressed = |s: &crate::Session, id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).unwrap().suppressed;
+    assert_eq!(s.doc.configs.columns.len(), 2, "{:?}", s.doc.configs.columns);
+    for (row, expected) in [("Locked", true), ("Default", false), ("Locked", true)] {
+        run(&mut s, "config.activate", json!({"row":row}));
+        assert_eq!((suppressed(&s, rail), suppressed(&s, copy)), (expected, expected), "row {row}");
+    }
+}
+
+/// A folder column that holds the joint wins over the joint's own column, as activation applies them,
+/// and a joint only a folder column drives (here through a nested folder) takes a column too.
+#[test]
+fn paste_new_gives_the_copys_joint_what_folder_columns_do_to_the_originals() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    for own_column in [true, false] {
+        let mut s = crate::Session::default();
+        let parent = run(&mut s, "component.create", json!({"name":"Mechanism"}))["component"].as_u64().unwrap();
+        let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"SupportBox"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence":fixed,"grounded":true}));
+        run(&mut s, "component.activate", json!({"component":parent}));
+        let moving = run(&mut s, "component.create", json!({"name":"Carriage"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[0,0,5],"body_name":"CarriageBox"}));
+        let rail = run(&mut s, "joint.as_built", json!({"type":"slider","a":fixed,"b":moving,"name":"Rail"}))["joint"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        let outer = run(&mut s, "timeline.group", json!({"name":"Outer","features":[]}))["group"].as_u64();
+        let outer = outer.unwrap();
+        run(&mut s, "timeline.group", json!({"name":"G","joints":[rail],"parent":outer}));
+        let (columns, locked) = if own_column {
+            (json!({"joints":["Rail"],"folders":["Outer"]}), json!({"suppress_joint:Rail":false,"suppress_folder:Outer":true}))
+        } else {
+            (json!({"folders":["Outer"]}), json!({"suppress_folder:Outer":true}))
+        };
+        run(&mut s, "config.configure", columns);
+        run(&mut s, "config.row", json!({"name":"Locked","values":locked}));
+        run(&mut s, "component.paste_new", json!({"component":parent,"translate":[20,0,0]}));
+        let copy = s.doc.assembly.joints.iter().find(|j| j.name == "Rail (2)").unwrap().id;
+        let suppressed = |s: &crate::Session, id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).unwrap().suppressed;
+        for (row, expected) in [("Locked", true), ("Default", false), ("Locked", true)] {
+            run(&mut s, "config.activate", json!({"row":row}));
+            assert_eq!((suppressed(&s, rail), suppressed(&s, copy)), (expected, expected), "own column {own_column}, row {row}");
+        }
+    }
+}
+
 /// An edge origin's edge, face and corner edge are the copy's too.
 #[test]
 fn an_edge_origin_is_copied_onto_the_copys_edges() {
@@ -369,4 +584,82 @@ fn an_edge_origin_is_copied_onto_the_copys_edges() {
             if e == "F11:top|F11:side" && f == "F11:top" && c == "F11:top|F110:end"),
         "{copied:?}"
     );
+}
+
+/// Gear sizes and motion study expressions pasted into another design read the parameters that come
+/// with them, under the names they have there, not that design's parameters of the same names.
+#[test]
+fn pasted_gear_sizes_and_study_keys_read_the_parameters_that_come_with_them() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    let mut s = crate::Session::default();
+    for (name, value) in [("Teeth", "10 mm"), ("Swing", "30 deg"), ("Lift", "5 deg"), ("Sweep", "1"), ("Amp", "3")] {
+        run(&mut s, "parameters.add", json!({"name":name,"expression":value}));
+    }
+    run(&mut s, "parameters.add", json!({"name":"Caption","expression":"ABC","unit":"text"}));
+    let made = run(&mut s, "component.create", json!({"name":"Mechanism"}));
+    let (parent, placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"SupportBox"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence":fixed,"grounded":true}));
+    for (name, x) in [("Driver", 10), ("Follower", 30)] {
+        run(&mut s, "component.activate", json!({"component":parent}));
+        let moving = run(&mut s, "component.create", json!({"name":name}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[x,0,5],"body_name":format!("{name}Box")}));
+        run(&mut s, "joint.as_built", json!({"type":"revolute","a":fixed,"b":moving,"name":format!("{name} pin")}));
+    }
+    run(&mut s, "joint.gear", json!({"a":"Driver pin","b":"Follower pin","ra":"Teeth","rb":20}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name":"Turn","steps":10,
+            "keys":[{"joint":"Driver pin","points":[[0,0],[10,"Swing"]],"curves":["Lift * t"]}],
+            "params":[{"step":0,"name":"Sweep","value":"Amp * 2"},{"step":0,"name":"Caption","value":"Teeth"}]}),
+    );
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let ratio = s.doc.assembly.links[0].ratio;
+
+    let mut target = crate::Session::default();
+    for (name, value) in [("Teeth", "40 mm"), ("Swing", "90 deg"), ("Lift", "80 deg"), ("Sweep", "7"), ("Amp", "9")] {
+        run(&mut target, "parameters.add", json!({"name":name,"expression":value}));
+    }
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let link = &target.doc.assembly.links[0];
+    assert_eq!(link.ratio, ratio, "{link:?}");
+    assert_eq!(serde_json::to_value(&link.coupling).unwrap()["ra"], json!("Teeth_2"));
+    let study = &target.doc.assembly.studies[0];
+    assert_eq!(study.keys[0].expr(1), Some("Swing_2"));
+    assert_eq!(study.keys[0].curve(0), Some("Lift_2 * t"));
+    assert_eq!((study.params[0].name.as_str(), study.params[0].value.as_str()), ("Sweep_2", "Amp_2 * 2"));
+    let words = study.params.iter().find(|k| k.name == "Caption").map(|k| k.value.as_str());
+    assert_eq!(words, Some("Teeth"), "a text parameter's words stay as typed");
+    let own: Vec<_> = target.doc.params.iter().filter(|p| !p.model).map(|p| (p.name.as_str(), p.expr.as_str())).collect();
+    for added in [("Teeth_2", "10 mm"), ("Swing_2", "30 deg"), ("Lift_2", "5 deg"), ("Sweep_2", "1"), ("Amp_2", "3")] {
+        assert!(own.contains(&added), "{own:?}");
+    }
+    // Into a design in other units, a name alone still follows: the parameter keeps its unit.
+    let mut inches = crate::Session::default();
+    run(&mut inches, "document.units", json!({"units":"in"}));
+    inches.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut inches, "component.paste_from_design", json!({}));
+    let link = &inches.doc.assembly.links[0];
+    assert_eq!(link.ratio, ratio, "{link:?}");
+    assert_eq!(serde_json::to_value(&link.coupling).unwrap()["ra"], json!("Teeth"));
+    assert_eq!(inches.doc.assembly.studies[0].keys[0].expr(1), Some("Swing"));
+    // A parameter that reads a dimension outside the copy does not come: the size is its number.
+    run(&mut s, "solid.box", json!({"length":10,"width":2,"height":2,"corner":[0,20,0],"body_name":"Outside"}));
+    let dimension = s.doc.features.last().unwrap().param_names[0].clone();
+    run(&mut s, "parameters.change", json!({"name":"Teeth","expression":dimension}));
+    let mut bare = crate::Session::default();
+    run(&mut bare, "parameters.add", json!({"name":"Teeth","expression":"40 mm"}));
+    bare.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut bare, "component.paste_from_design", json!({}));
+    let link = &bare.doc.assembly.links[0];
+    assert_eq!(link.ratio, ratio, "{link:?}");
+    assert_eq!(serde_json::to_value(&link.coupling).unwrap()["ra"], json!(10.0));
+    assert!(!bare.doc.params.iter().any(|p| p.name == "Teeth_2"), "{:?}", bare.doc.params);
 }

@@ -1,0 +1,23 @@
+{
+  "en": {
+    "dialog.move_welded": "Also moves the parts welded to them, as one: {parts}."
+  },
+  "ar": {
+    "dialog.move_welded": "يحرّك أيضًا الأجزاء الملحومة بها، ككتلة واحدة: {parts}."
+  },
+  "he": {
+    "dialog.move_welded": "מזיז גם את החלקים המרותכים אליהם, כיחידה אחת: {parts}."
+  },
+  "ja": {
+    "dialog.move_welded": "それらに溶接された部品も一体として移動します：{parts}。"
+  },
+  "vi": {
+    "dialog.move_welded": "Cũng di chuyển các chi tiết được hàn vào chúng, như một khối: {parts}."
+  },
+  "zh": {
+    "dialog.move_welded": "同时将焊接在其上的零件作为一个整体移动：{parts}。"
+  },
+  "de": {
+    "dialog.move_welded": "Verschiebt auch die mit ihnen verschweißten Bauteile als Einheit: {parts}."
+  }
+}

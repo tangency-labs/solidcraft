@@ -11,6 +11,7 @@
 use solidcore::boolean::api_brep as sm;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::kernel::Kernel;
+use solidcore::math::det;
 use solidcore::math::Vec3;
 use solidcore::primitive::api_primitives::{create_box, create_sphere};
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
@@ -122,6 +123,47 @@ fn issue_1473_failed_closure_traversal_is_unsure() {
     assert_eq!(failed_closure(&mut k), SM_UNSURE);
 }
 
+/// SolidCraft#36481: faces with both sides in the face uses add two for each hit, so they
+/// never decide a ray. The cube's six walls decide alone, and the cavity's six faces, both
+/// sides listed, are asked only on the ray that decides. Listed alone they are undecided
+/// without one intersection: a coil cut from a rod spent a minute on such a shell.
+#[test]
+fn faces_with_both_sides_in_the_shell_do_not_decide_its_side() {
+    use solidcore::topology::topology_traverser::is_inner_shell;
+    let mut k = Kernel::default();
+    let mut b = void_body(&mut k);
+    let infinite = b.infinite_region().unwrap();
+    let outside = b.shell(b.region(infinite).unwrap().shells[0]).unwrap();
+    let outside = outside.get_faceuses().unwrap();
+    let mated = |b: &Brep, uses: &[_]| -> Vec<_> {
+        uses.iter()
+            .map(|&u| b.faceuse(u).unwrap().mate.unwrap())
+            .collect()
+    };
+    let inside = mated(&b, &outside);
+    let void = p1::regions(&b, None)
+        .unwrap()
+        .into_iter()
+        .filter(|&r| r != infinite)
+        .find(|&r| b.region(r).unwrap().shells.len() == 1)
+        .unwrap();
+    let cavity = b.shell(b.region(void).unwrap().shells[0]).unwrap();
+    let cavity = cavity.get_faceuses().unwrap();
+    let both_sides = [cavity.clone(), mated(&b, &cavity)].concat();
+    assert_eq!((outside.len(), both_sides.len()), (6, 12));
+
+    for (walls, want) in [(&outside, false), (&inside, true)] {
+        assert_eq!(is_inner_shell(&mut k, &mut b, walls), Ok(want));
+        let mixed = [walls.clone(), both_sides.clone()].concat();
+        k.work_counters.reset();
+        assert_eq!(is_inner_shell(&mut k, &mut b, &mixed), Ok(want));
+        assert_eq!(k.work_counters.inner_shell_ray_solves(), 12);
+    }
+    k.work_counters.reset();
+    assert!(is_inner_shell(&mut k, &mut b, &both_sides).is_err());
+    assert_eq!(k.work_counters.inner_shell_ray_solves(), 0);
+}
+
 // ---- the answer does not depend on what the kernel sampled before -------------------------
 
 /// The distance from the cavity's axis at which the notches' corner edges stand.
@@ -182,7 +224,7 @@ fn sample_ray_azimuths() -> Vec<(f64, f64)> {
     let points = points_in_face(&mut k, &mut b, face, 3).unwrap();
     let mut azimuths = Vec::new();
     for normal in points.pv.iter().skip(1).step_by(2) {
-        let horizontal = normal.x.hypot(normal.y);
+        let horizontal = det::hypot(normal.x, normal.y);
         assert!(horizontal > 0.5, "a sample at a pole: {normal:?}");
         azimuths.push((normal.x / horizontal, normal.y / horizontal));
         azimuths.push((-normal.x / horizontal, -normal.y / horizontal));

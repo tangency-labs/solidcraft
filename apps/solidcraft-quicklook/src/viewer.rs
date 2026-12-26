@@ -195,6 +195,8 @@ define_class!(
         fn scroll_wheel(&self, event: &NSEvent) {
             // A trackpad scrolls in points, a wheel in lines.
             let per = if event.hasPreciseScrollingDeltas() { 0.01 } else { 0.1 };
+            // The view's zoom only, never a design: the platform's libm is fine (#13866).
+            #[allow(clippy::disallowed_methods)]
             self.zoom(event, (event.scrollingDeltaY() * per).exp() as f32);
         }
 

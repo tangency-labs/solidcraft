@@ -12,14 +12,17 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | Format | Read | Write |
 |---|---|---|
 | `.sc` (versioned container or JSON design; `.solidcraft` files from earlier releases still open) | yes | yes |
+| `.scprt` part and `.scasm` assembly (the same design file as `.sc`, under another name) | yes | yes |
+| `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
-| STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours | AP242 with names, colours and the component tree |
+| STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
-| FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns), else solids and sketches, through cadmpeg | |
+| FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
+| Creo `.prt` part, `.asm` assembly (also versioned, `part.prt.3`) | solids cadmpeg can read, through cadmpeg; an assembly's parts and subassemblies from the files beside it, each where the assembly places it (desktop and CLI; the browser reads parts only) | |
 | 3MF, STL, OBJ | mesh bodies | yes |
 | glTF 2.0 (`.glb`, `.gltf` with its `.bin` files) | mesh bodies in the node tree's components, materials as appearances | `.glb`: placed bodies with their colours, metallic and roughness, in metres with Y up |
-| OpenUSD (`.usd`, `.usda`, `.usdc`, `.usdz`), through cadmpeg | mesh bodies in the prim tree's components, materials as appearances; with `geometry: "exact"`, its B-reps as B-rep bodies | each body's mesh, named, with its exact B-rep where cadmpeg's model holds it; looks with metallic, roughness and opacity; the component tree; in metres with Z up |
+| OpenUSD (`.usd`, `.usda`, `.usdc`, `.usdz`), through cadmpeg | mesh bodies in the prim tree's components, materials as appearances; with `geometry: "exact"`, its B-reps as B-rep bodies | each body's mesh, named, with its exact B-rep where cadmpeg's model holds it; looks with metallic, roughness and opacity; the component tree; in metres with Z up, or meshes only with Y up for viewers (`purpose: distribution`) |
 | 3MF with face tags | as 3MF | each triangle tagged with its B-rep face, exact coordinates |
 | URDF | | the assembly as a robot: links with meshes, mass and inertia, joints from the assembly's joints |
 | DXF, SVG | into a sketch | sketches and flat patterns as DXF |
@@ -37,7 +40,7 @@ wrongly; leave such a body out with `bodies`. A refused export leaves a file alr
 **File → Export OpenUSD…** (`file.export` with a `.usd`, `.usda`, `.usdc` or `.usdz` path) writes an
 OpenUSD stage for NVIDIA Omniverse and Isaac Sim, Blender, Apple's tools and other USD viewers. The
 extension picks the encoding: `.usda` is text, `.usdc` and `.usd` are binary, and `.usdz` is a package of
-one binary file. The design is written straight into cadmpeg's model, which cadmpeg writes as USD. With
+one text file with its images. The design is written straight into cadmpeg's model, which cadmpeg writes as USD. With
 no bodies chosen, each component placement is an `Xform` prim named after the occurrence, holding its
 component's bodies; a component placed more than once is written once, under the abstract `Prototypes`
 prim, and referenced at each placement. Chosen bodies are written where the design shows them, under one
@@ -47,6 +50,15 @@ or finest, as for STL). A mesh body has its mesh alone, and so has a body whose 
 cannot hold exactly yet, with a warning naming it. Looks become `UsdPreviewSurface` materials named after them, with their colour,
 opacity (a transparent look stays transparent), metallic, roughness and index of refraction; a face with a
 look of its own gets that material. The stage is in metres with Z up and says so in its metadata.
+With `purpose: distribution`, the file is for a viewer or a game engine rather than a CAD program: each
+body is its mesh alone, the pictures shown on the model go into a `.usdz` package, and the stage has Y up,
+the whole design turned to stand in it under one prim. A body with no colour gets a grey material, the
+app's own default body colour, as a viewer may show a body without one in a look of its own. Use it for a
+`.usdz` to send to an iPhone or iPad, whose AR Quick Look shows the part at true size. On the command line
+it is `solidcraft-cli run --in part.sc --out part.usdz --purpose distribution`. File → Export OpenUSD writes the file for CAD. An export that
+writes physics keeps Z up whatever its purpose. An export that asks for `physics` but cannot write it
+(it names `bodies`, or the design has no components placed rigidly) writes no physics, says so in a warning
+and follows its purpose.
 With `physics: true`, an export of the whole design also writes OpenUSD physics for a simulator: its
 rigid, revolute, slider, cylindrical, planar and ball joints (revolute and slider joints keep their limits;
 the others are written without them, with a warning), each grounded placement fixed to the world, each
@@ -77,6 +89,11 @@ colour. A face's own colour is not written. The reply's warnings name each body 
 FreeCAD files cannot be exported yet: cadmpeg only writes back a FreeCAD file it read. Rhino export is
 not available in the browser yet.
 
+An IGES file can hold only ASCII characters in names. In a body name, any other character, such as `ä` or
+`板`, is written as `_`, and a number is added when another body already has that name in the file: `底板` and
+`盖板` become `__` and `__ (2)`. The reply's warnings give the old and the new name of each body this changes.
+STEP keeps such names as they are.
+
 STEP and IGES are written by SolidCraft's own writers. To compare them with cadmpeg's, turn on
 Preferences › General › Export STEP and IGES with cadmpeg (off by default), or pass `writer: "cadmpeg"`
 to `file.export` (`writer` applies to STEP and IGES only). cadmpeg then writes the file from the design:
@@ -85,24 +102,74 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
+A STEP file says which edition of AP242 it follows, and SolidCraft writes Edition 1 (2014). When the
+receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File › Export › CAD & 2D ›
+STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
+writes the file, with the same model and PMI: only the schema identifier and year it declares change.
+
+When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
+design. Exporting the whole design adds a level above that component. To keep the same assembly
+depth across repeated imports and exports, call `file.export_step` with
+`{"path": "assembly.step", "structure": "component"}`. This writes the component as the root,
+keeping the placements and shared parts inside it. The design must have just one top-level
+occurrence, with no rotation or translation, and no bodies outside it. Omit `bodies`, face names,
+named selections and PMI for this export. It writes every body of the component, so with
+`visible_only` it is refused while a body is hidden.
+
+To let another CAD program pick each body as a separate part, call `file.export_step` with
+`{"path": "parts.step", "structure": "products"}`. Each placed body becomes a product with
+the body's name and colour, directly under one assembly. Add `"bodies": ["Alpha", "Gamma"]`
+to include only those bodies. This also works for designs with no components, which normally
+export as a single product. For face names or semantic PMI, omit `structure` and use a flat export.
+
 To export a [sketch](sketching.md) with real circles, arcs, and lines, right-click the sketch
 in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These become DXF
 `CIRCLE`, `ARC`, and `LINE` entities; a rectangle is four `LINE` entities. Other curves, such as
 splines, are written as short straight `LINE` segments, and construction curves are left out.
+A sketch with nothing else to write is not saved: the export says so instead of making an
+empty file.
+To export one flat face of a body, for laser cutting for example, right-click the face in the
+canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
+outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
+added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)
 for projection and tolerance settings.
 
-Opening a STEP, IGES, FreeCAD or Rhino file creates a design with the file's bodies as a base feature, and
+Opening a STEP, IGES, FreeCAD, Rhino or Creo file creates a design with the file's bodies as a base feature, and
 inserting one adds them to the current design. Later features build on them. A FreeCAD file's
 sketches and features are rebuilt as SolidCraft features instead, so its dimensions can be edited;
 when one cannot be, its bodies come in as a base feature with its sketches beside them, and a
-warning says why (Preferences ›
-General › FreeCAD files turns the rebuild off). Preferences › General › Import with cadmpeg (off
+warning says why, naming every feature type that is not rebuilt (Preferences ›
+General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
+object's shape (its BaseFeature) keeps that shape as a base feature when the file stores it as one
+solid, and the features after it are rebuilt on it. A copied object outside a PartDesign body is
+left out, with a warning, when FreeCAD hides it, whatever its type. A copied object that FreeCAD
+shows comes in as its own feature when its type is rebuilt (a Part box, for one); when its type is
+not rebuilt (a solid read from a STEP file, for one), the file's bodies come in as a base feature
+as before. Preferences › General › Import with cadmpeg (off
 by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into B-rep instead of
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.
+
+A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
+made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
+when those loose pieces make the file's model fail cadmpeg's check, they are left out with a
+warning naming how many, rather than the whole file being refused. A file that still fails is
+refused with the errors named.
+
+A Creo file is always read with cadmpeg straight into B-rep. cadmpeg reads Creo's planes, many
+cylinders, cones, tori and spheres, and B-spline surfaces; a face it cannot read yet is left out
+and the import says what was not brought over. Many real parts come in incomplete this way: such
+a part is an open surface, not a solid, and the import says so first. Export it as STEP from Creo
+to get all of it. Sizes follow the file's own unit (inches, millimetres or centimetres); when
+the unit is not one of these the import takes millimetres and says so, naming the file when it
+is one of an assembly. An assembly (`.asm`) holds only where its
+components go: each part and subassembly is read from the file of that name in the assembly's
+folder (the latest version when several are saved, `bracket.prt.3` over `bracket.prt.2`), and a
+component whose file is not there is left out with a warning naming the file. Placing a part
+twice brings it in once, placed twice. Creo files are not written.
 
 The stand-up offer for STEP and IGES files remembers your answer for unchanged files; Preferences › Design lets you turn this memory off or forget all remembered answers.
 
@@ -121,6 +188,22 @@ sub-assemblies become nested components, and a part used several times is one co
 occurrence for each place. The imported assembly is rigid: moving its component moves everything,
 and its parts don't move on their own. Right-click the component and choose **Placement → Unlock Contents** to
 joint the parts one by one. Undo removes a whole import in one step.
+
+Body folders travel through STEP as presentation layers. A STEP export puts each body in a folder
+on a layer named after the folder's path: a body in the folder Rails inside the folder Frame is
+on the layer `Frame/Rails`. A body in no folder is on no layer. When you insert or open a STEP
+file, each body on a layer goes into a folder of that name in its component's Bodies folder, and
+a `/` in the name nests the folders, so an exported design comes back with the same folders.
+
+Physical materials travel through STEP too, as the CAx Implementor Forum's recommended practice
+for material identification and density writes them: a STEP export states each body's material
+by name and density, unless it is the Default material. When you insert or open a STEP file that
+states a body's material this way, the body gets it: the built-in material when the name and
+density are a built-in's, otherwise a material of this design with the file's name and density
+(made once; when the name is taken by a material of another density, it is followed by
+`(imported 1)`). A file that names a material without a density gets it only if the design has
+a material of that name. A file that gives the material in another way (for example as a product
+the part is made from) comes in with the Default material, as before.
 
 A glTF file (`.glb`, or `.gltf` with the `.bin` files it names in the same folder) comes in the
 same way: its nodes become nested components, a mesh placed several times is one component with
@@ -179,6 +262,11 @@ bodies as one 3MF object whose parts are those bodies. PrusaSlicer, OrcaSlicer, 
 Cura then load it as one object with a part per body, and each part can take its own filament. The
 design's own bodies, and a component with a single body, stay objects of their own.
 
+A part placed many times is written once in a 3MF: each other placement is an object of its own
+name that places the same mesh, so the file grows with the number of different parts. A placement
+in another colour, a mirrored body, an imported mesh, a body laid on its print face, and every body
+of a 3MF with face tags or a file sent with **Send to Slicer** keep a mesh of their own.
+
 **File → Send to Slicer** (also on the Insert tab's Files panel, and in the right-click menu of a
 body) is the short way: it saves the selected bodies as a 3MF in millimetres, without face tags,
 and sends it to a slicer. It always asks which one and pre-selects the slicer you used last time,
@@ -192,15 +280,30 @@ with a `slicer`, which sends without a dialog. They can start only the slicers i
 list and programs you added under **Custom…**; any other program path is refused, and an AI agent's
 request to save a mesh or send it to a slicer asks first and names the slicer.
 
+The bodies of one placed component go to the slicer as one object, each body a part of it, so a
+print-in-place design keeps its parts where they are. Tick **Each body as its own object** (3MF only)
+to send every body as an object of its own instead, laid on its own print face, which the slicer can
+then move, turn and arrange apart. The window remembers it for the next send. Scripts pass
+`objects: "body"` to `file.send_to_slicer`.
+
+**The Linux Flatpak can't open slicers installed on your computer.** It runs in a sandbox, and a
+program added with **Custom…** is started inside that sandbox too. An AppImage slicer doesn't open
+there, because the sandbox has no FUSE, even though SolidCraft says the file was sent
+([#30786](https://github.com/tangency-labs/solidcraft/issues/30786)). Save the file with
+**File → Export 3MF…** instead, and open it from your slicer. Export 3MF saves each body as it
+lies, not turned onto its print face (below), so orient those bodies in the slicer.
+
 A body can have a **print face**: the flat face it should lie on in the slicer. Select the face
 and press **Ctrl+B** (or **Print Face** in the face's right-click menu); press it again to clear
 it. The Send to Slicer window shows the print face of each body being sent in its **Print
 face** row. A face you pick there in the viewport becomes the print face of its body, in place
 of the one it had; take a face out of the row to clear its body's. Each send then turns a
 copy of the body so the print face points down at Z = 0, with its centre of mass over the
-origin; the design itself does not move. The face is tinted and outlined in the viewport, and a
-copy made with Move/Copy or Mirror keeps it. A print face that is gone or no longer flat is
-reported, and the body is sent as it lies. Curved faces and mesh bodies can't be print faces.
+origin; the design itself does not move. This goes for STEP too, and in a 3MF or a STEP the
+bodies of one placed component are turned together. The face is tinted and outlined in the
+viewport, and a copy made with Move/Copy or Mirror keeps it. A print face that is gone or no
+longer flat is reported, and the body is sent as it lies. Curved faces and mesh bodies can't be
+print faces.
 Scripts and agents can write the same laid-down copies to an STL or 3MF file without a slicer:
 `file.export_stl`, `file.export_3mf`, `file.export` and `file.save_mesh` take
 `lay_on_print_faces: true`, and the reply names the bodies that were laid on their print face.
@@ -246,9 +349,72 @@ is started on its own first, SolidCraft waits up to ten seconds for it to be rea
 file. If the version can't be read, the command decides: the `slic3r-app-launcher` launcher is
 treated as PrusaSlicer 3, and any other entry is left as it is.
 
+### Send to App
+
+**Insert → Files → Send to App** sends the
+design to any program you add, in a format that program takes. Unlike Send to Slicer, the list is
+yours: choose **Add app…**, pick the program, give it a name, and say which formats it takes (3MF,
+3MF with face tags, STEP, STL, or **SolidCraft design (.sc)**, a copy of the whole design) and which
+is the default. The window shows the command with sample values before you add it, and every send
+shows the real command in the status line. **Remove** takes an app off the list and leaves the program
+alone. The desktop app only: a browser can't start a program, so there Send to App says so and you
+download the file instead.
+
+The **Arguments** are a list, one per line, not a command line. Each may contain `{file}` (the
+absolute path of the file sent), `{name}` (the design's name as a safe file name), `{dir}` (the
+folder that holds the file) and `{format}` (such as `step`); the default is just `{file}`. They are
+replaced inside the argument and never split, so a name with spaces stays one argument, and no
+shell is ever started. An argument may not start with `{name}`, so a design called `-rf` can never
+become an option: write a value after an option joined to it, `--title={name}`. A shell, a script
+interpreter or a `.bat`, `.cmd`, `.ps1` file can't be added. The program runs in the folder that holds
+the file, with no input.
+
+Files go where Send to Slicer's go (the private send folder, or **Keep in a folder** with the next
+free `-v<N>` and **Replace file**). A `.sc` copy is never replaced by a later send: each send is a
+new `-v<N>` file, and the design you have open is never written. If the program ends within a few
+seconds with an error, the status line says so with its exit code; one that keeps running is left
+running.
+
+Scripts and agents use `file.apps` (the apps you added, and whether each program was found) and
+`file.send_to_app` (`target`, `format?`, `bodies?`, `name?`, `copy_to?`, `copy_overwrite?`, `wait?` in
+milliseconds). The optional `name` sets the file name without extension, with the same validation
+as Send to Slicer. Design copies still add a fresh `-v<N>`; `copy_to` uses the design name instead.
+They can start only an app you added: there is no command that adds a program, and a
+program path is refused as `target`. An agent's request asks first and shows the command the app
+would start. The reply can include the full `command` even if the program failed to start.
+
+For example, if you added an STL checker called **Plate check**, select the bodies and call
+`file.send_to_app` with `{"target":"Plate check","format":"stl","wait":3000}`. SolidCraft waits up
+to three seconds. The default is `0` (return immediately) and the most you can ask for is `10000` ms.
+
+Check `app_error` first. It reports a failure to start, a non-zero exit code or a program stopped
+without an exit code. If the wait runs out, SolidCraft leaves the program running and omits
+`exited` and `exit_code`.
+
+These fields describe the process SolidCraft started. If you selected the checker executable
+itself and it returns zero on success, proceed only with `exited: true` and `exit_code: 0`.
+On macOS, selecting an `.app` bundle starts `open -a`. Its exit code tells you whether the
+launcher succeeded. The checker may still be running. Read the result for this export from
+the checker or select its executable directly.
+
 Closed meshes can be rebuilt as solids with the `mesh.convert` command (command palette,
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
 cylindrical faces, any other closed mesh as the faceted solid its triangles describe.
+
+Its **Method** list chooses how the faces are found. **Standard**, the default, is the rule above.
+**Reconstruct** (`method: "reconstruct"`) paints the mesh into faces and fits each one a plane,
+cylinder, cone, sphere or torus, then rebuilds the solid on those surfaces, meeting along their
+intersections. A fitted face holds its vertices within the tolerance (kept between 1e-5 and 1e-2
+of the mesh's diagonal). A face whose fit is only doubtful is kept too: its vertices may lie up to
+1e-3 of the diagonal from its surface, or twice the tolerance when that is more. A face stays the
+mesh's planar facets when no primitive holds it, or when its neighbours' surfaces do not meet
+near the mesh; the feature's warning counts the facets of both kinds. It rebuilds one closed
+body; a mesh of several separate bodies is refused. The painting and fitting come from
+[untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/feature-mesh-fit/src/untessellator`).
+
+**Repair mesh first** (`repair: true`) repairs the mesh, without moving it, before either method
+runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
+the repair cannot close is refused, naming the edges left.
 
 To convert a standalone STL file without adding it to the open design, use
 `file.stl_to_step` with `input` and `output` paths. It imports the STL into a temporary design,
@@ -256,6 +422,12 @@ converts each mesh body using the same rules as `mesh.convert`, then writes a ST
 Coordinates are millimetres by default; `units` can specify `mm`, `cm`, `m`, `in` or `ft`, and
 `tolerance` defaults to `0.05 mm`. The input must be a closed mesh that can be converted; an
 import or conversion failure leaves the open design and output file unchanged.
+
+To see how a mesh body is triangulated, right-click it and choose **Show Triangle Edges**. Each
+side of its triangles is drawn as a faint, thin line under its outlines, in every visual style and
+even with its edge lines hidden, and the setting is saved with the design. **Hide Triangle Edges** turns it off.
+Other bodies keep their look. Meshes of more than 400,000 triangles draw only their outlines.
+Scripts call `body.triangle_edges` with `body` (or `bodies`) and `show`.
 
 Use **Surface → Mesh → Reduce Mesh** to create a separate, simpler mesh without changing the
 original. Select the mesh body and choose either a retained percentage (greater than 0 and less
@@ -272,6 +444,17 @@ exactly one of `percentage` or `triangle_count`; an optional `name` names the hi
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
 Mesh panel customizations are kept but hidden while the legacy toolbar is enabled.
+
+To model against a mesh body, such as a 3D scan or the STL of an existing part, use
+**Surface → Mesh → Section Stack** (`mesh.section_stack`). Pick the mesh body and a plane, and
+give the spacing (and, if you like, the first and last distance from the plane; by default the
+whole body). Each plane that meets the mesh gets an ordinary sketch holding the lines, arcs and
+circles fitted to the section there, as **Fit Curves to Mesh Section** fits one. Tick **Extrude
+slabs** to extrude each section's outline to the next plane, each slab a body of its own, for a
+stepped stand-in for the mesh. A slab never runs past a plane that missed the mesh, and the last
+one stops where the body ends. A section whose slab cannot be built is listed in the command's
+reply with the reason, and the other slabs stand. The sketches and slabs go into one timeline
+folder, and one Undo removes them all.
 
 **File → Export 3MF…** with the format changed to **3MF with face tags** (`file.export` or `file.save_mesh` with `format: "3mf-tagged"`) writes an
 ordinary 3MF in which every triangle also names the B-rep face it lies on and every coordinate
@@ -379,6 +562,36 @@ points up (+Z), a positive angle lowers the leading edge: the usual washout at t
 ]}
 ```
 
+## Unified design and Linked design
+
+There are two ways of working, and they mix freely:
+
+- **Unified design:** one `.sc` file holds everything, its parts, assemblies and drawings. This is
+  the default, and how SolidCraft has always saved.
+- **Linked design:** parts, assemblies and drawings are files of their own that link each other. A
+  part is saved as `.scprt`, an assembly as `.scasm`, and a drawing as `.scdwg`.
+
+The extension is only a label and a starting point. A `.scprt` and a `.scasm` are the same design
+file as a `.sc`, byte for byte: any of them may hold bodies, components, links to other `.sc`,
+`.scprt` or `.scasm` files, and drawings, and renaming one to another loses nothing. **Save As**
+offers all three; it starts on the type of the file open.
+
+Each kind opens at its own starting point, and so do **New Part** and **New Assembly**: a `.scasm`
+opens in Assemble mode, a `.scprt` in modelling on the Model tab, each with the Browser in front,
+and a `.scdwg` on its drawing's sheet. A `.sc` opens as it always has. The starting point locks
+nothing: **Finish** leaves Assemble mode as usual, and every command works in every kind of file.
+
+A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, and names that file
+relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft
+bracket.scdwg` or `doc.open`) opens the design it draws, in the tab that already has it open if there
+is one, with the drawing open in Drawing. Saving the design then writes the drawing back to its
+`.scdwg`, not into the design's own file. Saving the design to another file (**Save As** outside
+Drawing, or **Save a Copy**) does not change the `.scdwg`, which still draws the original: the new
+file holds the drawing itself. In Drawing, **Save As** writes the drawing to a new
+`.scdwg`. `drawing.save_file` moves a drawing of a design into a `.scdwg` of its own; the design's
+file leaves it out from its next save. In the web app a drawing opened from a `.scdwg` is saved with
+its design.
+
 ## Opening a file while SolidCraft runs
 
 Opening a design from your file manager, or with `solidcraft part.sc`, while SolidCraft is already
@@ -405,14 +618,20 @@ limit is raised.
 A larger file is refused before it is read, and the message says how to raise the limit. In the
 desktop app you can raise both:
 
-- **Preferences › General › Largest file to open** sets each limit in MB, from its default up to
-  16 GB (16384 MB). It is kept between runs; Restore page defaults on the General page puts back 512 MB
+- **Preferences › General › File size limits** sets each limit in MB, from its default up to
+  16 GB (16384 MB). **STEP and import** also controls how much data the FreeCAD reader can
+  keep while opening a file. Even a small compressed file can reach that limit. When you
+  can raise it, **Open import settings** in the error takes you to the highlighted field.
+  The setting is kept between runs; Restore page defaults on the General page puts back 512 MB
   and 256 MB.
 - **`--max-file-size SIZE`** at launch (`solidcraft --max-file-size 2GB big-assembly.step`) raises
   both limits for that run only, over the preference, without saving anything. SIZE is a number
   with MB or GB (`2GB`, `1.5GB`, `1500MB`; 1 GB is 1024 MB), at most 16GB. A size below a default
   leaves that limit at its default. A size the app can't read stops it from starting, with the
   reason. `solidcraft-cli` takes the same flag with any command.
+
+Neither setting changes the **64 MB** limit for DXF and SVG drawings inserted into a sketch. A
+larger drawing is refused with its size and that limit.
 
 Before you raise them:
 
@@ -452,8 +671,49 @@ With `{part_number}_rev{revision}`, a design with part number RV-102 and revisio
 `Bracket-Base.stl`. Characters that file names cannot hold (`/ \ : * ? " < > |`) become `_`. A
 name that Windows keeps for a device, such as `CON` or `NUL`, gets a `_` in front. A long name is
 cut to 200 characters and 240 bytes, so it fits with its extension. Left empty, File → Export
-offers the design's name, and Save As Mesh and a body's Export… offer the body's name. The control
+offers the design's name, and Save As Mesh and a body's Export… offer the body's name; when what
+is exported is exactly the bodies of one browser group, they offer the group's name. The control
 channel sets it with `ui.prefs {"export_name": "{design}-{body}"}`.
+
+**Preferences → Design → Send to Slicer file name** names the file that **Send to Slicer** writes,
+which is the name the slicer and the printer show. It takes the same placeholders and makes the
+name safe in the same way; `{body}` is the first body sent. With `{design}-{body}`, sending the
+body Base of the design Bracket writes `Bracket-Base.3mf`. Sending again replaces that file.
+Designs that get the same name share one file, so a later send replaces the earlier one. Left
+empty, the file is named after the design, followed by a code that keeps designs and body
+selections apart, such as `Bracket-71b989e9a18bb966.3mf`. The control channel sets it with
+`ui.prefs {"slicer_file_name": "{design}-{body}"}`. A script names the file itself, with the
+`name` of `file.send_to_slicer`; the preference does not apply to it.
+
+## Also save as STL, 3MF or STEP
+
+Each design can keep STL, 3MF or STEP copies of itself next to its file. **File → Design
+Properties…** has three checkboxes, **Also save as STL**, **Also save as 3MF** and **Also save as
+STEP**. The choice is per design: it is saved in the design file, so it travels with the design
+and other designs are not affected. A design starts with all three off, and designs saved before
+this option existed open with them off.
+
+With one ticked, each time that design is saved to its file (Save, Save As or Save All) SolidCraft
+also exports the whole design in that format to the same folder with the same name: saving
+`Bracket.sc` also writes `Bracket.stl`, `Bracket.3mf` or `Bracket.step`. Each file is what **File →
+Export** writes with nothing selected and its default options; STEP uses the cadmpeg writer while
+**Export STEP and IGES with cadmpeg** is on.
+
+- **A file already there with that name is overwritten.** Each is written to a temporary file
+  first and then replaces the old one in one step, so a failed export never leaves a half-written
+  file in its place.
+- **The save never waits for the exports.** They are written after the design file, in the
+  background. If one fails, the design is still saved, and the status line and Messages name the
+  format and the reason.
+- **Only explicit saves write them.** A design that has never been saved has no file to put them
+  beside, and autosave keeps only its recovery copy, so neither writes any. A design with no
+  bodies writes none either. Files go only to the design's own folder on this computer, never to
+  a network location.
+
+Scripts and agents set the choice with `document.metadata.set {"key": "also_export", "value":
+["stl", "step"]}` (an empty list turns it off). `file.save` and `file.save_as` follow it, and take
+`also_export` to choose for one save (`[]` for none); the reply's `also_exported` lists each file
+and any error.
 
 ## Default folders
 
@@ -471,6 +731,9 @@ Type a folder or choose one with **Browse…**. **Clear** empties the setting. A
 exists is ignored, and the dialog opens in the folder you used last. The web app saves through the
 browser, so it has no folder settings. The control channel sets them with
 `ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`.
+
+When **Save As** can't write to the folder you chose, the message names another one to try: your
+Designs folder, or your home folder. SolidCraft doesn't remember the folder that refused the save.
 
 ## Design properties
 
@@ -512,6 +775,11 @@ none, and is saved exactly as before:
 
 - **SolidCraft's keys are unprefixed** and hold text. Every other unprefixed key is reserved for
   later SolidCraft versions.
+- **`cache_level`** is the one key that holds a number, 1 to 9: how hard a save of this design
+  compresses its saved model (1 is the fastest save, 9 the smallest file), unless that save is
+  given a `cache_level` of its own. Without it a save from the window does as Preferences says,
+  and a save from a script or the command line uses level 6. Only a design takes it, not a component. In the window it is the
+  **Saved model compression** row: Fastest (1), Balanced (6), Smallest (9), or Default.
 - **Other tools keep their data under one reverse-DNS key** of their own (`com.example.tool`:
   two or more dot-separated labels of letters, digits, `-` and `_`), holding an object. A tool
   writes only under its own key and leaves the others alone.
@@ -524,9 +792,22 @@ none, and is saved exactly as before:
   or nested more than 32 levels deep, and more than 256 keys or 256 KiB in all. Binary data
   belongs in a file next to the design.
 
-Design properties are first saved in format 21. Inserting or linking another design doesn't
-copy its properties; Save As keeps them. A command script of the design
+Design properties are first saved in format 21. A command script of the design
 (`timeline.export_script`) sets them in one step.
+
+Properties go with the design, other tools' keys included, so a PDM or PLM that keeps its link to
+a design under its own key can find it again:
+
+- **Save As** keeps them all.
+- **Inserting a design as a linked component** gives the component the design's properties, and
+  **Update Links** refreshes them when the design changes. A value typed for the component in the
+  assembly stays while it differs from the design's. Once the design has the same value, the
+  component follows the design again.
+- **Package** keeps the assembly's properties and each component's, with history and without it.
+
+Files a plugin keeps in the design (`storage@0.1`, see the plugins guide) work differently: Save
+As and Package with history keep the assembly's own, Package without history leaves them out and
+says so in its reply, and a linked design's files stay in that design's file.
 
 ## Designs in shared or synced folders
 
@@ -538,15 +819,30 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   minute and removes it when the design closes. Opening a design that another SolidCraft has open
   says so: **Open Read-Only** (look at it; Save asks for a new file), **Open Anyway** or
   **Cancel**. A lock not refreshed for three minutes (left by a crash or a lost connection) is
-  ignored. Lock files never show in Open or the recent lists, and a design in a folder you can't
-  write to still opens.
-- **Changed on disk.** SolidCraft remembers the file's size and modification time when it opens
-  or saves a design. If another program or computer wrote the file since, Save asks first:
-  **Save a Copy** (the default), **Overwrite** or **Cancel**.
+  ignored (unless it is this computer's and user's and its process is still the one running: it
+  is late, not stale). The lock also records the process's start time and program name, so a
+  lock this computer and user wrote whose process has ended, or whose process id now belongs to
+  another program, counts as stale at once. `doc.open` removes a stale lock and says so in its `warnings`, except for a read-only
+  open and for a lock outside the folders the caller may use. A live lock is never removed. Lock
+  files never show in Open or the recent lists, and a design in a folder you can't write to still
+  opens. `file.locks {folder, prune_stale?}` lists the lock files directly in a folder with their
+  owner and status (`live`, `stale` with its reason, or `unknown` for another computer's or
+  user's); with `prune_stale: true` it deletes the stale ones only.
+- **Read-only on disk.** A design whose file is read-only on disk (a PDM marks a checked-in file
+  that way: no write permission on Linux and macOS, the read-only attribute on Windows) opens
+  read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and SolidCraft says
+  why. Save asks for a new file, and nothing replaces the read-only one. If the file becomes
+  read-only after you opened it, Save stops before writing anything and says so: use **Save As**
+  to keep your changes in another file.
+- **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
+  checks the contents and saves normally when they match. If another program edits the file,
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
-and reports `open_elsewhere` in its result (`read_only: true` opens it read-only), and `file.save`
-over a file that changed on disk fails with an error until it is given `overwrite: true`.
+and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is
+read-only on disk opens read-only too, with `read_only_on_disk: true` in the result), and
+`file.save` over a file that changed on disk fails with an error until it is given
+`overwrite: true`. `file.save` and `file.save_as` never replace a file that is read-only on disk.
 
 `solidcraft-cli run SCRIPT --save FILE` still saves when a fresh lock shows the design is open
 in another SolidCraft window. It prints a warning to standard error, even with `--quiet`.
@@ -563,15 +859,18 @@ design with imports, keep the `.sc` container and set up textconv as below. The 
 `.json` design written by an earlier version puts its short lists of numbers on one line, so commit
 that save on its own.
 
-A `.sc` design or a `.scdwg` drawing is a container (a ZIP file), which Git shows only as changed
-binary data. To see its changes as text in `git diff`, `git log -p` and `git show`, have Git run
-`solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
+A `.sc` design, a `.scdwg` drawing or a `.scdwgt` drawing template is a container (a ZIP file),
+which Git shows only as changed binary data. To see its changes as text in `git diff`,
+`git log -p` and `git show`, have Git run `solidcraft-cli textconv` on it. Add these lines to the repository's `.gitattributes` and commit
 them.
 
 ```text
 *.sc diff=solidcraft
+*.scprt diff=solidcraft
+*.scasm diff=solidcraft
 *.solidcraft diff=solidcraft
 *.scdwg diff=solidcraft
+*.scdwgt diff=solidcraft
 ```
 
 Then run this once on each computer.
@@ -633,3 +932,96 @@ there are several). **Restore** opens the design with its changes, still unsaved
 version** opens its file as last saved, and **Discard** drops the copy. A copy older than the
 design's last save isn't offered. Closing a design inside SolidCraft (its tab's ×, **File → Close**
 or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its copy.
+
+## Reference images (canvases)
+
+A canvas is a picture on a plane or face that you trace over in a sketch. On the **Insert** tab's
+Images panel choose **Canvas**, pick a PNG, JPEG or SVG file, then click a plane or face.
+
+**To make the image more or less see-through**, right-click it under **Canvases** in the Browser,
+choose **Edit Canvas** and drag the **Opacity** slider: 0 is invisible, 1 is solid. A new canvas
+starts at 0.5. The same window flips the image and, unless the canvas follows a sketch frame, sets
+its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is locked: right-click it
+and choose **Unlock**.
+
+**To see an image that is behind a body**, make the body see-through instead: right-click the body,
+open **Opacity** and choose a percentage.
+
+To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
+enter the real distance between them and click **Calibrate**.
+
+If **Calibrate** is greyed out in the menu, the canvas is locked or follows a sketch frame. Unlock a
+locked canvas first. A canvas that follows a frame takes its size from the sketch: in **Edit
+Canvas**, either click **Edit Sketch** and resize the frame, or untick **Follow a frame in the
+sketch** and then calibrate.
+
+## Canvas to Sketch: selected regions and shared tolerance
+
+Open **Trace Region** from a canvas context menu. Click a shape to select its region.
+A plain click replaces the selection. Ctrl-click (Cmd-click on macOS) adds an
+unselected region or removes a selected one without making a duplicate row.
+Shift-click follows the shared selection setting: when Shift is set to add only,
+it adds an unselected region and leaves a selected region in the list.
+
+By default, the tolerance slider adjusts all selected regions together. Newly added
+regions inherit the current tolerance. Selecting a row or its numbered marker in the card highlights that
+region without changing the tolerance or the slider's shared scope.
+
+Turn on **Set tolerance per region** to adjust one region at a time. Select a row
+and check the region number next to the slider. Each additional region starts
+at 20%. Turn the option off to apply the active region's value to all selected
+regions. The next time you open the card, the slider is shared again.
+
+To adjust the same value as the slider from the image, tick **Adjust tolerance with
+Alt/Option + wheel** in Trace Region. With a region selected, turn the wheel
+slowly for 0.01 percentage-point steps, or faster for larger changes. The
+setting is remembered. It starts off, so Alt/Option + wheel zooms as usual.
+Ordinary wheel input still zooms when the option is on.
+
+**Remove** removes that region from the pending trace. **Trace** creates one sketch
+from the union of the selected regions. Cancel closes the card without tracing.
+
+The image shows a translucent colour overlay for each selected region. The coloured
+dot in a region row matches its overlay. The active region appears more strongly
+and takes priority where overlays overlap. Colours repeat after five regions;
+the numbered rows and markers identify selections independently of colour.
+
+Changing the shared tolerance updates every selected region preview. **Updating region preview…**
+means the selected pixels are being recalculated. The card keeps the status space
+reserved, so the slider stays in place. The region list grows vertically within
+the workspace and then scrolls. **Remove** buttons stay aligned on the right.
+
+The preview shows connected selected pixels at the chosen working resolution.
+The final outline also applies the existing smoothing and small-outline filtering,
+so tiny coloured details may not produce separate curves. If the preview cannot
+be prepared, the card reports the problem; **Trace** still checks the image.
+Regions and preview colours are transient tool options. Created sketch geometry
+is saved normally.
+
+Programmatic callers can supply separate tolerances through the additive `regions`
+input to `canvas.to_sketch`. Independent adjustment in the interactive card is
+reserved for a future optional extension; it is not available in this version.
+
+### Resolution and preview load
+
+**Resolution** controls both preview sampling and the final trace. Choose **512 px**,
+**1024 px**, **2048 px**, **4096 px** or **Source image**. Source image uses the stored
+image's original pixel dimensions. Smaller images are never enlarged. The proposed
+interactive default remains 512 px. Programmatic calls also default to 512 when
+resolution is omitted.
+
+Higher resolutions use more time and memory. The preview indicator reports the
+latest mask preparation and overlay composition measurements. Below 100 ms it shows
+**Fast**; from 100 through 500 ms it shows **Moderate load**; above 500 ms it shows
+**Heavy calculation**. These are provisional thresholds, not a measurement of the
+whole application's responsiveness. You remain free to choose the resolution.
+
+On desktop, larger final traces run beside the window. **Tracing image…** shows
+that work is pending. Region controls are disabled during final tracing. Cancel
+closes the card and drops the pending result. A running calculation may finish in
+the background. A result computed before another design edit cannot replace that edit.
+
+The existing limits of 40 megapixels per decoded image and 64 selected regions
+remain. These are not guarantees that every combination fits available memory.
+The browser path remains synchronous and has additional memory constraints;
+see [the developer assessment](../../../canvas-trace-resolution.md).

@@ -37,8 +37,8 @@
 //! one of its trims' `B` exceeds `o` (the raise was needed for the enclosure; `B` is an upper
 //! bound, so this argues rather than proves that `o` was short), for a vertex `o` does not
 //! cover an edge end that `n` does. One raise is upstream's margin instead, in the units and
-//! numbers [`VERTEX_MARGIN`] pins: a vertex at twice its gap to its edge uses' starts, to the
-//! bit (`topology::face::p3`'s UV trim gaps, which the stitch reaches while it edits since
+//! numbers [`VERTEX_MARGIN`] pins: a vertex at twice its gap to its edge uses' starts, padded
+//! by the kernel's `GAP_REMEASURE_ULPS`, to the bit (`topology::face::p3`'s UV trim gaps, which the stitch reaches while it edits since
 //! WR-732's retirement, #18934), still covering every end ([`vertex_is_twice_its_end_gap`]).
 
 use solidcore::curve::curve::p2::CurveKind;
@@ -60,6 +60,19 @@ use crate::CaseContext;
 
 /// The moved values of each case whose moved values are all tolerances (positive; lowered,
 /// or raised to cover a trim's proved bound) and whose output changed nowhere else.
+/// `blend.fillet_executive_p3`'s `corner3x2-union-overhang-corner-edges6-13-r1` keeps its row
+/// with the entities of today's topology: reading an ellipse point's angle at its nearest point
+/// (`curve::ellipse::p2::foot_angle`, tangency-labs/solidcraft#24194) gives it the topology
+/// main's own run already has on macOS, whose vertex numbering differs from main's on Linux:
+/// edge 51's ends, vertices 44 and 46 (values 79 and 83) in main's Linux run, are 43 and 45
+/// (values 75 and 79), matched here by hand. Value 83 is then another vertex's,
+/// 4.0000000000555115e-5 in main's macOS run and in this one alike, so not a moved tolerance.
+/// Edge 51 is raised past the old tolerance, a [`DROP_MARGIN`] raise.
+/// The former `brep_mirror` mat0076 and mat0094 rows described a transformed
+/// image. These transformations now refuse before publishing that image.
+/// Their tolerance deltas are therefore no longer comparable: the recorded
+/// body is the original input. The mirror runner's refusal regression checks
+/// the complete serialized source record instead, including its tolerances.
 const ROWS: &str = include_str!("trim_tolerance_rows.jsonl");
 
 /// The moved edges (and vertices) this certificate does not certify yet, one per line: unit,
@@ -92,10 +105,14 @@ const ROWS: &str = include_str!("trim_tolerance_rows.jsonl");
 ///   bound of a trim at the raise, where that bound is loose (its reparametrisation off the
 ///   correspondence over a short stretch, #19784's trim 3), so this test's enclosure of the
 ///   trims as kept shows none past the old tolerance; every enclosed trim is within the new
-///   one, and a line trim on a B-spline surface stays open as in `line-trim` (the same edge
-///   of `Solids/nurb_fillet.smb`, raised to 1.7e-3: `topology.brep_local_operation`'s four
-///   `fc` cases, edge 93, its trim on face 39 enclosed at 1.7e-6; `topology.brep_mirror`'s
-///   `mat0019`, `mat0049` and `mat0094`, edge 46);
+///   one, and a line trim on a B-spline surface stays open as in `line-trim`. No edge is in
+///   it now. The edge of `Solids/nurb_fillet.smb` this class held, raised to 1.7e-3
+///   (`topology.brep_local_operation`'s four `fc` cases, edge 93; `topology.brep_mirror`'s
+///   `mat0019`, `mat0049` and `mat0094`, edge 46), is lowered to about 1e-5 by the drop's
+///   curve-knot rule (tangency-labs/solidcraft#22201) and certified. The last one,
+///   `topology.brep_local_operation`'s `gen0014` edge 2, raised to 8.9e-5, is lowered to 1e-5
+///   with its vertices 2 and 3 and certified since the offset's trim extension changed
+///   (tangency-labs/solidcraft#32498);
 /// - `face-bound-loose`: an edge whose B-rep keeps no UV trim, whose face-gap enclosure
 ///   exceeds the new tolerance.
 /// - `blend-surface`: an edge with a trim on a procedural blend surface, which has no exact
@@ -125,7 +142,11 @@ const OPEN: &str = include_str!("trim_tolerance_open.tsv");
 /// it, that bound (`trim_raise_distance`, #18162), so `n = 2 r <= 2 d`. The raise is not
 /// needed for the trim (its `B` is within the old tolerance): the margin is upstream's, wider
 /// than the B-rep check needs (a gap within the tolerance), and moves every dropped trim
-/// kernel-wide (#20912). Each is certified as a raise whose every trim's `B` is within the new
+/// kernel-wide (#20912). `blend.fillet_executive_p3`'s `corner3x2-union-overhang-corner-edges6-13-r1`
+/// edge 51 is one too: the stitch's lazy trim on the fillet corner (`get_or_create_uv_trim_curve`)
+/// raises it from 4e-5 to twice its trim's proved bound (`trim_raise_distance`: `B` = 3.53e-5,
+/// below the sampled 3.65e-5), past the old 6.94e-5, which covered `B` already. Each is
+/// certified as a raise whose every trim's `B` is within the new
 /// tolerance (none need be past the old), and derived: the drop, made again on a copy of the
 /// body with the edge put back to its old tolerance, gives the new one bit for bit
 /// ([`drop_margin_raise`]). The edge's vertices follow it
@@ -136,6 +157,12 @@ const DROP_MARGIN: &[(&str, &str, usize, usize)] = &[
     ("topology.brep_p10", "gen0026", 0, 27),
     ("topology.brep_p10", "gen0026", 0, 31),
     ("topology.brep_p10", "gen0026", 0, 33),
+    (
+        "blend.fillet_executive_p3",
+        "corner3x2-union-overhang-corner-edges6-13-r1",
+        0,
+        51,
+    ),
 ];
 
 /// The smallest coordinate magnitude at which a `rounding-bound` entry is accepted: the class
@@ -399,6 +426,71 @@ fn rows(unit: &str) -> Vec<Row> {
         });
     }
     out
+}
+
+/// When `row` does not match the run, every value and tolerance that differs (the table's and
+/// the run's, with their bits) and the row as the run gives it, ready to paste into [`ROWS`]:
+/// `values` is the case's output and `tolerance` the run's tolerance of a row entity (`body`,
+/// edge?, index), `None` where the run has no such entity (it keeps the table's value in the
+/// row, and is named). `None` when the row matches.
+fn mismatch_report(
+    unit: &str,
+    row: &Row,
+    values: &std::collections::BTreeMap<String, Vec<f64>>,
+    tolerance: impl Fn(usize, bool, usize) -> Option<f64>,
+) -> Option<String> {
+    let bits = |x: f64| format!("{x:e} ({:#018x})", x.to_bits());
+    let mut lines = Vec::new();
+    let mut moved = Vec::new();
+    for (key, index, old, new) in &row.moved {
+        let now = values.get(key).and_then(|v| v.get(*index)).copied();
+        match now {
+            Some(n) if n.to_bits() == new.to_bits() => {}
+            Some(n) => lines.push(format!(
+                "  {key}[{index}]: table {}, run {}",
+                bits(*new),
+                bits(n)
+            )),
+            None => lines.push(format!(
+                "  {key}[{index}]: table {}, run: not in the output",
+                bits(*new)
+            )),
+        }
+        moved.push(serde_json::json!([key, index, old, now.unwrap_or(*new)]));
+    }
+    let mut entities = Vec::new();
+    for &(body, is_edge, index, old, new) in &row.entities {
+        let kind = if is_edge { "edge" } else { "vertex" };
+        let now = tolerance(body, is_edge, index);
+        match now {
+            Some(n) if n.to_bits() == new.to_bits() => {}
+            Some(n) => lines.push(format!(
+                "  body {body} {kind} {index}: table {}, run {}",
+                bits(new),
+                bits(n)
+            )),
+            None => lines.push(format!(
+                "  body {body} {kind} {index}: table {}, run: no {kind}",
+                bits(new)
+            )),
+        }
+        let tag = if is_edge { "e" } else { "v" };
+        entities.push(serde_json::json!([
+            body,
+            tag,
+            index,
+            old,
+            now.unwrap_or(new)
+        ]));
+    }
+    (!lines.is_empty()).then(|| {
+        format!(
+            "{unit} {}: the row does not match this run:\n{}\nthe row as this run gives it: {}",
+            row.case,
+            lines.join("\n"),
+            serde_json::json!([unit, row.case, moved, entities])
+        )
+    })
 }
 
 /// `B` of each UV trim of `e`, on the face of the edge use that holds it, as the kernel
@@ -1042,9 +1134,12 @@ const VERTEX_MARGIN: &[(&str, usize)] = &[("heal.stitch_p1", 24), ("heal.stitch_
 
 /// Whether `n` is upstream's margin on the gap of `v`, bit for bit as the kernel computes
 /// it: `topology::face::p3`'s UV trim gaps with `adjust_tolerances` raise a vertex below
-/// `2 gap` to `2 gap`, `gap` the distance from its point to the 3D point of an edge use
-/// that starts there, at the use's start (`NormalizedEvaluate(0)`). So `n` is twice the
-/// largest such gap of `v`'s edge uses, to the bit (doubling is exact), and every gap is
+/// its cover to the cover, twice the gap padded by `GAP_REMEASURE_ULPS` units in the last
+/// place of the vertex's largest coordinate (`geom::tol::vertex_tol_covering_gap`, whose
+/// docs derive the pad: the body check's own measure of the gap differs from this one by at
+/// most the two evaluations' rounding), `gap` the distance from its point to the 3D point of
+/// an edge use that starts there, at the use's start (`NormalizedEvaluate(0)`). So `n` is
+/// the cover of the largest such gap of `v`'s edge uses, to the bit, and every gap is
 /// finite (a NaN fails). The stitch reaches those gaps while it edits since WR-732's
 /// retirement (#18934), where main kept the gap plus the zone tolerance.
 fn vertex_is_twice_its_end_gap(k: &Kernel, b: &Brep, v: VertexId, n: f64) -> bool {
@@ -1076,7 +1171,9 @@ fn vertex_is_twice_its_end_gap(k: &Kernel, b: &Brep, v: VertexId, n: f64) -> boo
         }
         gap = Some(gap.map_or(d, |g| if d > g { d } else { g }));
     }
-    gap.is_some_and(|g| g > 0.0 && (2.0 * g).to_bits() == n.to_bits())
+    gap.is_some_and(|g| {
+        g > 0.0 && solidcore::geom::tol::vertex_tol_covering_gap(g, at).to_bits() == n.to_bits()
+    })
 }
 
 /// What one unit's moved values were certified by.
@@ -1152,6 +1249,24 @@ fn certify(unit: &str) -> Tally {
             let bodies = super::take_written();
             let mut mass_bands = std::collections::BTreeMap::new();
             let out = out.unwrap_or_else(|e| panic!("{unit} {}: {e:?}", row.case));
+            // a row that does not match fails with all of its mismatches and the run's row
+            let run_tolerance = |body: usize, is_edge: bool, index: usize| {
+                let b = bodies.get(body)?;
+                if is_edge {
+                    b.edges()
+                        .iter()
+                        .find(|(e, _)| usize::try_from(e.index()) == Ok(index))
+                        .map(|(_, rec)| rec.tolerance)
+                } else {
+                    b.vertices()
+                        .iter()
+                        .find(|(v, _)| usize::try_from(v.index()) == Ok(index))
+                        .map(|(_, rec)| rec.tolerance)
+                }
+            };
+            if let Some(report) = mismatch_report(unit, row, &out.values, run_tolerance) {
+                panic!("{report}");
+            }
             tally.cases += 1;
             // each moved output value is the new tolerance of a moved entity, old to new
             for (key, index, old, new) in &row.moved {
@@ -1480,7 +1595,7 @@ fn certify(unit: &str) -> Tally {
                         );
                     } else if raised && !follows && vertex_covers_its_ends(&k, b, v, old) {
                         // (upstream's margin: a vertex the UV trim gaps raise to twice its gap
-                        // to an end of its edges, which the old tolerance covered already; the
+                        // to an end of its edges, padded, which the old tolerance covered already; the
                         // new one must still cover every end)
                         if VERTEX_MARGIN.iter().any(|m| m.0 == unit)
                             && vertex_is_twice_its_end_gap(&k, b, v, new)
@@ -1744,53 +1859,134 @@ fn stitched_bodies(unit: &str, name: &str) -> Vec<Brep> {
     bodies
 }
 
-/// #18166 regression: `primitive.api_primitives` `gen1108` builds a pyramid whose stitch
-/// cover raises edges 6, 9 and 15 (lines 5.5e8 long, given a tolerance of 1e-5) for their
-/// trimless faces, while their UV line trims are bounded at 2.5e-5 to 2.8e-5. The cover now
-/// bounds a UV line trim on a plane (`topology::edgeuse::p3` `raised_trim_bound`) and raises
-/// once to the largest trim bound (`cover_raised_trims`; bounding again at each raised
-/// tolerance climbed to 5.8e-5). Every raised edge covers its trims and faces, and is no
-/// looser than the largest of those bounds (within 1%).
-#[test]
-fn a_stitch_cover_raises_its_edges_to_their_trims_bounds() {
-    let bodies = stitched_bodies("primitive.api_primitives", "gen1108");
-    let k = Kernel::default();
-    let mut bad = Vec::new();
-    let mut raised = 0;
-    for (i, b) in bodies.iter().enumerate() {
-        for (e, rec) in b.edges().iter() {
-            let tol = rec.tolerance;
-            if tol <= 1.0e-5 {
-                continue;
+/// The largest distance between a straight edge and what each of its faces has for it, for
+/// `e` on planes only: on a face where a use of `e` holds a UV trim, that trim's image; on any
+/// other face, the plane itself. An edge, its trims and the planes are all affine here (two
+/// control points, no weights, which this asserts), so the difference of an edge and its
+/// trim's image is affine in their shared parameter and its length is largest at an end: the
+/// two ends give the true gap, not a sample of it. Returned with a bound on the rounding of
+/// these evaluations, from the size of the numbers in them.
+fn straight_edge_gap(k: &Kernel, b: &Brep, e: EdgeId) -> (f64, f64) {
+    let rec = b.edge(e).expect("edge");
+    let straight = |c: &Curve| match c.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(bs) => bs
+            .gw_nurb()
+            .is_some_and(|n| n.degree() == 1 && n.n() == 1 && !n.is_rational()),
+        _ => false,
+    };
+    let curve = rec.curve.as_ref().expect("a curve");
+    assert!(straight(curve), "edge {} is not straight", e.index());
+    let ends = [rec.interval.min(), rec.interval.max()];
+    let mut gap = 0.0_f64;
+    let mut size = 0.0_f64;
+    for f in edge::faces(b, e, None).expect("faces") {
+        let surface = b.face(f).expect("face").surface.as_ref().expect("surface");
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            panic!("edge {}: a face that is not a plane", e.index());
+        };
+        let corner = surface
+            .evaluate_point(k, solidcore::math::Point2::new(0.0, 0.0))
+            .expect("the plane's corner");
+        let trims: Vec<&Curve> = rec
+            .edgeuses
+            .iter()
+            .filter(|&&eu| eu1::face(b, eu).expect("face") == Some(f))
+            .filter_map(|&eu| b.edgeuse(eu).expect("edge use").uv_trim_curve.as_ref())
+            .collect();
+        for t in ends {
+            let p = curve.evaluate_point(k, t).expect("a point");
+            size = size.max(p.max_dimension()).max(corner.max_dimension());
+            for trim in &trims {
+                assert!(straight(trim), "edge {}: a curved trim", e.index());
+                let uv = trim.evaluate_point(k, t).expect("a UV point");
+                let image = surface
+                    .evaluate_point(k, solidcore::math::Point2::new(uv.x, uv.y))
+                    .expect("the trim's image");
+                gap = gap.max(p.distance(image));
             }
-            raised += 1;
-            let mut bounds = trim_bounds(&k, b, e);
-            for f in edge::faces(b, e, None).expect("faces") {
-                let trimmed = rec.edgeuses.iter().any(|&eu| {
-                    eu1::face(b, eu).expect("face") == Some(f)
-                        && b.edgeuse(eu).expect("edgeuse").uv_trim_curve.is_some()
-                });
-                if !trimmed {
-                    bounds.push(face_bound(&k, b, e, f, tol));
-                }
-            }
-            let Some(most) = bounds
-                .iter()
-                .map(|x| x.unwrap_or(f64::INFINITY))
-                .reduce(f64::max)
-            else {
-                continue;
-            };
-            if !(most <= tol && tol <= 1.01 * most) {
-                bad.push(format!(
-                    "body {i} edge {}: tol {tol:e} bounds {bounds:?}",
-                    e.index()
-                ));
+            if trims.is_empty() {
+                gap = gap.max((p - corner).dot(plane.evaluate_normal()).abs());
             }
         }
     }
-    assert!(raised >= 3, "the cover raised {raised} edges");
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // each coordinate is a few products and sums of numbers of at most `2 * size` (the planes'
+    // sides are under twice the edges' coordinates), so 32 unit roundings of it cover them
+    (gap, 32.0 * f64::EPSILON * size)
+}
+
+/// `primitive.api_primitives` `gen1108` builds a pyramid whose 8 edges are lines 5.5e8 to 7.8e8
+/// long, with a tolerance of 1e-5. The stitch's cover (#18166) used to raise all of them, to
+/// 2.4e-5 to 3.5e-5, because its bound of a UV trim on a plane was no better than that at this
+/// size. tangency-labs/solidcraft#35384 bounds a straight edge on a plane directly, within
+/// 1e-5, and none is raised. That is right: in exact rational arithmetic on the body's own
+/// numbers the largest gap between an edge and a trim's image is 1.6e-7. So every edge keeps
+/// its 1e-5, and the true gap ([`straight_edge_gap`]), rounding included, is within it.
+#[test]
+fn a_stitch_cover_leaves_long_straight_edges_that_cover_their_trims() {
+    let bodies = stitched_bodies("primitive.api_primitives", "gen1108");
+    let k = Kernel::default();
+    let mut checked = 0;
+    for (i, b) in bodies.iter().enumerate() {
+        for (e, rec) in b.edges().iter() {
+            checked += 1;
+            let (gap, rounding) = straight_edge_gap(&k, b, e);
+            println!("body {i} edge {}: gap {gap:e} + {rounding:e}", e.index());
+            assert!(
+                gap + rounding <= rec.tolerance,
+                "body {i} edge {}: gap {gap:e} + {rounding:e}, tolerance {:e}",
+                e.index(),
+                rec.tolerance
+            );
+            assert_eq!(rec.tolerance, 1.0e-5, "body {i} edge {}", e.index());
+        }
+    }
+    assert!(checked >= 8, "{checked} edges");
+}
+
+/// The check above sees a trim that is off: the same pyramid with one trim moved so that its
+/// image is about 2e-5 from its edge has a gap past the tolerance.
+#[test]
+fn a_moved_trim_of_a_long_straight_edge_is_seen() {
+    let mut bodies = stitched_bodies("primitive.api_primitives", "gen1108");
+    let k = Kernel::default();
+    let b = bodies.first_mut().expect("a body");
+    let (e, eu) = b
+        .edges()
+        .iter()
+        .find_map(|(e, rec)| {
+            let eu = *rec
+                .edgeuses
+                .iter()
+                .find(|&&eu| b.edgeuse(eu).expect("use").uv_trim_curve.is_some())?;
+            Some((e, eu))
+        })
+        .expect("a trimmed edge");
+    let f = eu1::face(b, eu).expect("face").expect("a face");
+    let surface = b.face(f).expect("face").surface.clone().expect("surface");
+    let p2 = |x: f64, y: f64| solidcore::math::Point2::new(x, y);
+    let at = |x: f64, y: f64| surface.evaluate_point(&k, p2(x, y)).expect("a point");
+    let ivl = b.edge(e).expect("edge").interval;
+    let trim = b
+        .edgeuse(eu)
+        .expect("use")
+        .uv_trim_curve
+        .clone()
+        .expect("trim");
+    let end = |t: f64| trim.evaluate_point(&k, t).expect("a UV point");
+    let (p, q) = (end(ivl.min()), end(ivl.max()));
+    // across the trim, by 2e-5 over the length of that side of the plane
+    let (dx, dy) = if (p.x - q.x).abs() > (p.y - q.y).abs() {
+        (0.0, 2.0e-5 / at(0.0, 0.0).distance(at(0.0, 1.0)))
+    } else {
+        (2.0e-5 / at(0.0, 0.0).distance(at(1.0, 0.0)), 0.0)
+    };
+    let moved = |v: Point3| Point3::new(v.x + dx, v.y + dy, 0.0);
+    b.edgeuse_mut(eu).expect("use").uv_trim_curve = Some(Curve::from(
+        solidcore::curve::line::Line::from_points(moved(p), moved(q), 2),
+    ));
+    let (gap, _) = straight_edge_gap(&k, b, e);
+    assert!((1.0e-5..4.0e-5).contains(&gap), "gap {gap:e}");
 }
 
 /// #18166 regression: `heal.stitch_p1` `cov_tjunc9_into_shell` raises vertex 22 with an edge
@@ -1960,4 +2156,47 @@ fn stitched_corner_fix_keeps_its_edges_covering_their_trims() {
     }
     assert!(trims > 0, "no trims");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A row that does not match its run fails naming every mismatched value and tolerance, with
+/// the row as the run gives it (an entity the run no longer has keeps the table's tolerance),
+/// which parses back as a row; a row that matches gives no report.
+#[test]
+fn a_mismatched_row_reports_all_of_its_values_and_the_runs_row() {
+    let row = Row {
+        case: "c".into(),
+        moved: vec![
+            ("result_geometry".into(), 1, 8e-5, 7e-5),
+            ("result_geometry".into(), 2, 8e-5, 7e-5),
+        ],
+        entities: vec![(0, true, 3, 8e-5, 7e-5), (0, false, 4, 8e-5, 7e-5)],
+    };
+    let values =
+        std::collections::BTreeMap::from([("result_geometry".to_string(), vec![0.0, 6e-5, 7e-5])]);
+    let matching = |_: usize, _: bool, _: usize| Some(7e-5);
+    let mut all = values.clone();
+    all.insert("result_geometry".into(), vec![0.0, 7e-5, 7e-5]);
+    assert!(mismatch_report("u", &row, &all, matching).is_none());
+    let run = |_: usize, is_edge: bool, _: usize| is_edge.then_some(6e-5);
+    let report = mismatch_report("u", &row, &values, run).expect("a report");
+    assert!(
+        report.contains("result_geometry[1]: table 7e-5"),
+        "{report}"
+    );
+    assert!(!report.contains("result_geometry[2]"), "{report}");
+    assert!(report.contains("body 0 edge 3: table 7e-5"), "{report}");
+    assert!(
+        report.contains("body 0 vertex 4: table 7e-5 (0x3f12599ed7c6fbd2), run: no vertex"),
+        "{report}"
+    );
+    let pasted = report
+        .rsplit("the row as this run gives it: ")
+        .next()
+        .expect("the row");
+    let v: serde_json::Value = serde_json::from_str(pasted).expect("a row that parses");
+    assert_eq!(v[2][0][3].as_f64(), Some(6e-5));
+    assert_eq!(v[2][1][3].as_f64(), Some(7e-5));
+    assert_eq!(v[3][0][4].as_f64(), Some(6e-5));
+    assert_eq!(v[3][1][1].as_str(), Some("v"));
+    assert_eq!(v[3][1][4].as_f64(), Some(7e-5));
 }

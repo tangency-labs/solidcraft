@@ -6,9 +6,9 @@
 //! and chamfers on random edges, shells, holes and patterns. Every step is checked: the command
 //! succeeds, every body is a sound solid, and the volume moves the right way.
 
+use cad_values::Vec3;
 use serde::Serialize;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::MeshGeom;
 use solidcraft_kernel::fuzz::Rng;
 pub use solidcraft_kernel::fuzz::{BoolCase, boolean_case, boolean_shapes};
@@ -85,16 +85,26 @@ fn classify(e: &EngineError) -> Outcome {
         EngineError::Panel(_)
         | EngineError::BadParams { .. }
         | EngineError::Disabled(..)
+        | EngineError::FileChangedOnDisk(_)
         | EngineError::Refused { .. }
         | EngineError::Cancelled(_)
-        | EngineError::UnknownCommand(_) => Outcome::new("rejected", msg),
+        | EngineError::UnknownCommand(_)
+        | EngineError::LinkCycle { .. } => Outcome::new("rejected", msg),
         // A failed boolean is a failure even when it says "not supported": those are the cases
         // to fix. Features the kernel doesn't do yet are limitations.
         // Picks the generator got wrong (a centroid off its face).
-        EngineError::Other(_) | EngineError::Feature(_) if msg.starts_with("invalid input") => Outcome::new("rejected", msg),
-        EngineError::Other(_) | EngineError::Feature(_) if msg.contains("boolean") => Outcome::new("failed", msg),
-        EngineError::Other(_) | EngineError::Feature(_) if msg.contains("not supported") || msg.contains("only ") => Outcome::new("unsupported", msg),
-        EngineError::Other(_) | EngineError::Feature(_) | EngineError::Plugin(_) | EngineError::PluginFailed(_) => Outcome::new("failed", msg),
+        EngineError::Other(_) | EngineError::Feature(_) | EngineError::RefusedFaces(_) if msg.starts_with("invalid input") => {
+            Outcome::new("rejected", msg)
+        }
+        EngineError::Other(_) | EngineError::Feature(_) | EngineError::RefusedFaces(_) if msg.contains("boolean") => Outcome::new("failed", msg),
+        EngineError::Other(_) | EngineError::Feature(_) | EngineError::RefusedFaces(_)
+            if msg.contains("not supported") || msg.contains("only ") || solidcraft_kernel::blend_too_large(&msg) =>
+        {
+            Outcome::new("unsupported", msg)
+        }
+        EngineError::Other(_) | EngineError::Feature(_) | EngineError::RefusedFaces(_) | EngineError::Plugin(_) | EngineError::PluginFailed(_) => {
+            Outcome::new("failed", msg)
+        }
     }
 }
 
@@ -414,6 +424,23 @@ mod tests {
             assert!((got - want).abs() <= 5e-5 * want, "{name}: {got} versus analytic {want}");
         }
         assert_eq!(m.merged.face_types, BTreeMap::from([("cone".into(), 1), ("cylinder".into(), 2), ("plane".into(), 4), ("sphere".into(), 1)]));
+    }
+
+    /// A fillet too large for its faces is the kernel's limit, not a bug, whatever its words say of
+    /// support; any other failure of a fillet stays one.
+    #[test]
+    fn a_blend_too_large_for_its_faces_is_unsupported_not_failed() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).map(|_| ());
+        assert!(run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "center": [0, 0, 0]})).is_ok());
+        let mut around = Vec::new();
+        for (a, b) in [(10, 10), (10, -10), (-10, 10), (-10, -10)] {
+            around.extend([json!([0, a, b]), json!([a, 0, b]), json!([a, b, 0])]);
+        }
+        let Err(refused) = run(&mut s, "solid.fillet", json!({"edges": around, "radius": 15})) else { panic!("R15 on every edge of a 20 mm cube") };
+        assert!(!refused.to_string().contains("not supported"), "{refused}");
+        assert_eq!(classify(&refused).kind, "unsupported", "{refused}");
+        assert_eq!(classify(&EngineError::Other("the operation failed: SMLib fillet: operation: SMLib status 1001".into())).kind, "failed");
     }
 
     /// The recorded seed-67 design: a notched extrusion with bores and a boss,

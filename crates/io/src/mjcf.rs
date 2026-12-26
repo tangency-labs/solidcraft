@@ -16,14 +16,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::Vec3;
-use solidcraft_doc::joints::{self, JointKind};
+use cad_values::Vec3;
+use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 
 use crate::Result;
 use crate::urdf::{
-    CollisionGeom, Link, Names, Note, Step, UrdfJoint, UrdfModel, UrdfOptions, attr, num, resolve_mimics, rotation, sanitise, translation, triple,
-    walk,
+    CollisionGeom, Link, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfModel, UrdfOptions, attr, num, resolve_mimics, rotation,
+    sanitise, translation, triple, walk,
 };
 
 /// The distance between the two points a hinge that closes a loop is held at (mm): two
@@ -42,37 +42,57 @@ pub struct MjcfPackage {
     pub joints: usize,
     pub equalities: usize,
     pub warnings: Vec<String>,
+    /// The expanded joints, the joints left out and the welded components.
+    pub report: RobotReport,
+}
+
+/// Choices for [`mjcf_with`].
+#[derive(Clone, Debug, Default)]
+pub struct MjcfOptions {
+    /// The pose the model is written at, and whether linked designs are expanded.
+    pub robot: RobotOptions,
+    /// The cable routes written as spatial tendons, by name: `None` writes none, an empty list
+    /// every route.
+    pub tendons: Option<Vec<String>>,
+}
+
+/// A route as a spatial tendon: its sites, one an anchor, each in the body of the part it is on.
+struct Tendon {
+    name: String,
+    sites: Vec<String>,
 }
 
 /// Build the MJCF of a design: `doc` with its occurrences placed (pending moves applied), `st`
 /// with the bodies in their components' own frames, painted. `stem` names the model and
 /// prefixes the mesh files.
 pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> {
+    mjcf_with(doc, st, stem, &MjcfOptions::default())
+}
+
+/// [`mjcf`] with `options`: the joints written at the reference pose rather than the current
+/// one, and the designs linked components name expanded into the model.
+pub fn mjcf_with(doc: &Document, st: &ModelState, stem: &str, options: &MjcfOptions) -> Result<MjcfPackage> {
     let active = doc.active_assembly();
     let doc = &*active;
-    let mut walked = walk(doc, st, stem, &UrdfOptions::default())?;
-    let values = joints::joint_values(&doc.assembly);
-    let all = doc.joints_with_rigid_groups();
-    let mut balls = BTreeSet::new();
-    let mut limited = BTreeSet::new();
-    for j in all.iter() {
-        if j.kind == JointKind::Ball {
-            balls.insert(j.id);
-        }
-        let finite = |l: &Option<(f64, f64)>| l.is_some_and(|(lo, hi)| lo.is_finite() && hi.is_finite());
-        limited.extend(j.limits.iter().enumerate().filter(|(_, l)| finite(l)).map(|(dof, _)| (j.id, dof)));
-    }
+    let mut walked = walk(doc, st, stem, &UrdfOptions { robot: options.robot.clone(), ..UrdfOptions::default() })?;
+    let values = walked.values(options.robot.pose).clone();
+    let balls = std::mem::take(&mut walked.balls);
+    let limited = std::mem::take(&mut walked.limited);
     // URDF's stand-in for an unlimited slide is not one of the design's limits.
     for j in &mut walked.model.joints {
         j.limit = j.limit.filter(|_| j.source.is_some_and(|s| limited.contains(&s)));
     }
     let mut warnings = Vec::new();
-    resolve_mimics(&mut walked.model, doc, "MJCF", &mut warnings);
+    resolve_mimics(&mut walked.model, &walked.scopes, "MJCF", &mut warnings);
+    // A loop MJCF holds as an equality constraint is not a joint left out.
+    let mut report = std::mem::take(&mut walked.report);
+    report.skipped.retain(|s| !matches!(s.loop_kind, Some(JointKind::Rigid | JointKind::Ball | JointKind::Revolute)));
     let mut children: BTreeMap<usize, Vec<&UrdfJoint>> = BTreeMap::new();
     for j in &walked.model.joints {
         children.entry(j.parent).or_default().push(j);
     }
     let value = |j: &UrdfJoint| j.source.and_then(|(id, k)| values.get(&id)?.get(k).copied()).unwrap_or(0.0);
+    let (sites, tendons) = route_sites(doc, &walked.model, options.tendons.as_deref(), &mut warnings);
     let mut w = Writer {
         model: &walked.model,
         frames: walked.model.link_frames(value),
@@ -83,6 +103,7 @@ pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> 
         constraint_names: Names::default(),
         equality: String::new(),
         actuators: String::new(),
+        sites,
         warnings,
         xml: String::new(),
         bodies: 0,
@@ -91,6 +112,14 @@ pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> 
     };
     for note in &walked.notes {
         w.note(note);
+    }
+    // MuJoCo's weld and connect constraints take the model's initial pose (qpos0) as the one that
+    // satisfies them: a loop closed in the design's own pose is not closed at another.
+    if options.robot.pose == crate::urdf::Pose::Reference && walked.notes.iter().any(|n| matches!(n, Note::Loop { .. })) {
+        w.warnings.push(
+            "pose reference: a loop constraint (weld or connect) holds the pose the design has now, and the joints are written at their zero: the loop is not closed at zero unless the design is there"
+                .to_string(),
+        );
     }
     w.xml += "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg, rad -->\n";
     w.xml += &format!("<mujoco model=\"{}\">\n  <compiler angle=\"radian\" autolimits=\"true\"/>\n  <asset>\n", attr(&sanitise(stem, false)));
@@ -101,18 +130,30 @@ pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> 
     if let Some(base) = walked.model.links.first() {
         w.geoms(base, 4);
     }
+    w.sites(0, 4);
     w.hang(0, 4);
     w.xml += "  </worldbody>\n";
     w.couplings();
     if !w.equality.is_empty() {
         w.xml += &format!("  <equality>\n{}  </equality>\n", w.equality);
     }
+    if !tendons.is_empty() {
+        w.xml += "  <tendon>\n";
+        for t in &tendons {
+            w.xml += &format!("    <spatial name=\"{}\">\n", attr(&t.name));
+            for site in &t.sites {
+                w.xml += &format!("      <site site=\"{}\"/>\n", attr(site));
+            }
+            w.xml += "    </spatial>\n";
+        }
+        w.xml += "  </tendon>\n";
+    }
     if !w.actuators.is_empty() {
         w.xml += &format!("  <actuator>\n{}  </actuator>\n", w.actuators);
     }
     w.xml += "</mujoco>\n";
     let Writer { xml, bodies, joints, equalities, warnings, .. } = w;
-    Ok(MjcfPackage { xml, meshes: walked.meshes, bodies, joints, equalities, warnings })
+    Ok(MjcfPackage { xml, meshes: walked.meshes, bodies, joints, equalities, warnings, report })
 }
 
 /// Each link's body name: the link's, unless it is MuJoCo's own `world`.
@@ -176,6 +217,9 @@ struct Writer<'a, V: Fn(&UrdfJoint) -> f64> {
     constraint_names: Names,
     equality: String,
     actuators: String,
+    /// The route anchors on each link (by link index): the site's name and where it is in the
+    /// link frame (mm).
+    sites: BTreeMap<usize, Vec<(String, Vec3)>>,
     warnings: Vec<String>,
     xml: String,
     bodies: usize,
@@ -302,6 +346,7 @@ impl<V: Fn(&UrdfJoint) -> f64> Writer<'_, V> {
         }
         self.joints(chain, &pad);
         self.geoms(link, indent + 2);
+        self.sites(child, indent + 2);
         self.hang(child, indent + 2);
         self.xml += &format!("{pad}</body>\n");
     }
@@ -360,6 +405,14 @@ impl<V: Fn(&UrdfJoint) -> f64> Writer<'_, V> {
         }
     }
 
+    /// The route anchors on link `link`, as sites in its body.
+    fn sites(&mut self, link: usize, indent: usize) {
+        let pad = " ".repeat(indent);
+        for (name, at) in self.sites.remove(&link).unwrap_or_default() {
+            self.xml += &format!("{pad}<site name=\"{}\" pos=\"{}\"/>\n", attr(&name), triple(at * 1e-3));
+        }
+    }
+
     /// A link's mesh, drawn and colliding as one geom, or drawn by one and colliding by others.
     fn geoms(&mut self, link: &Link, indent: usize) {
         let pad = " ".repeat(indent);
@@ -386,6 +439,65 @@ impl<V: Fn(&UrdfJoint) -> f64> Writer<'_, V> {
             self.xml += &format!("{pad}<geom {shape} group=\"3\"/>\n");
         }
     }
+}
+
+/// The chosen routes of `doc` (`wanted`: by name, every route when empty, none when `None`) as
+/// sites on the links of `model` and spatial tendons through them. An anchor's site sits in the
+/// body of the placement it is on, at its point in that link's frame, so at the pose written
+/// each tendon's length is the route's polyline through its anchors. A route with a broken anchor
+/// (its linked source changed under it, as `route.list` reports), an anchor on no written link, or
+/// fewer than two anchors, is left out with a warning; a name that matches no route is a warning.
+fn route_sites(
+    doc: &Document,
+    model: &UrdfModel,
+    wanted: Option<&[String]>,
+    warnings: &mut Vec<String>,
+) -> (BTreeMap<usize, Vec<(String, Vec3)>>, Vec<Tendon>) {
+    let mut sites: BTreeMap<usize, Vec<(String, Vec3)>> = BTreeMap::new();
+    let mut tendons = Vec::new();
+    let Some(wanted) = wanted else { return (sites, tendons) };
+    for name in wanted.iter().filter(|n| !doc.cable_routes.iter().any(|r| &r.name == *n)) {
+        warnings.push(format!("tendons: no route is named `{name}`"));
+    }
+    let mut names = Names::default();
+    // Site names are one namespace in MJCF: the frames' sites (a joint origin written as a
+    // frame) keep theirs, and each anchor's site takes a name none of them has.
+    let mut site_names = Names::default();
+    for frame in model.links.iter().filter(|l| is_frame(l)) {
+        site_names.take(&frame.name);
+    }
+    for route in doc.cable_routes.iter().filter(|r| wanted.is_empty() || wanted.iter().any(|n| n == &r.name)) {
+        let on: Option<Vec<(usize, Vec3)>> = route
+            .anchors
+            .iter()
+            .map(|a| {
+                // An anchor whose linked source changed under it is broken, as `route.list` says.
+                let sources = doc.route_sources(&a.occurrence);
+                if sources.iter().any(|s| !s.is_known()) || sources != a.sources || (a.occurrence.is_empty() && a.component != 0) {
+                    return None;
+                }
+                let link = if a.occurrence.is_empty() { Some(0) } else { model.links.iter().position(|l| l.path == a.occurrence) }?;
+                let origin = model.links.get(link)?.mesh_origin;
+                Some((link, apply_point(&origin, a.point)))
+            })
+            .collect();
+        let Some(on) = on.filter(|on| on.len() >= 2) else {
+            warnings.push(format!(
+                "route `{}`: an anchor is broken or on no part of the model, or it has fewer than two: not written as a tendon",
+                route.name
+            ));
+            continue;
+        };
+        let tendon = names.take(&sanitise(&route.name, false));
+        let mut list = Vec::with_capacity(on.len());
+        for (k, (link, at)) in on.into_iter().enumerate() {
+            let site = site_names.take(&format!("{tendon}_{k}"));
+            sites.entry(link).or_default().push((site.clone(), at));
+            list.push(site);
+        }
+        tendons.push(Tendon { name: tendon, sites: list });
+    }
+    (sites, tendons)
 }
 
 /// A joint's saved damping and dry friction as attributes.

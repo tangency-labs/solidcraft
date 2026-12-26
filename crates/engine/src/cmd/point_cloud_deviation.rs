@@ -1,4 +1,4 @@
-//! Point cloud deviation (#14356): how far each point of a scanned point cloud lies from a body,
+//! Point cloud deviation (#14356, #36509): how far each cloud point or scan mesh vertex lies from a body,
 //! measured on the body's exact faces as they are trimmed. The command reads the design and
 //! changes nothing in it: no placement, no colour, no undo step.
 //!
@@ -7,13 +7,15 @@
 //! how finely the body is drawn. A sign comes from the kernel's exact point classification
 //! ([`solidcraft_kernel::Body::classify_points`]), and only for a body that encloses a volume.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_kernel::{Members, PointClass};
 
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::point_cloud_deviation::{DeviationFailure, DeviationPoint, MAX_FACES, PointCloudDeviationParams, PointCloudDeviationResult};
+use crate::schema::point_cloud_deviation::{
+    DeviationFailure, DeviationPoint, DeviationSource, MAX_FACES, PointCloudDeviationParams, PointCloudDeviationResult,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -27,15 +29,16 @@ pub static COMMANDS: &[CommandSpec] =
         .contract(&CONTRACT)
         .output(output_schema_for::<PointCloudDeviationResult>)
         .params(
-            "cloud: id or name; body: body name (not a mesh body); faces?: [face index] (default every face; a face set is always unsigned); \
-             tolerance?: mm (0.0001 to 1000, default 0.1); max_samples? (1 to 2000000, default 100000: a larger cloud is sampled at every n-th point); \
-             signed?: bool (positive outside the material, negative inside, zero on the boundary; default true for a body that encloses a volume measured \
-             on all its faces, refused for any other); worst? (0 to 1000, default 10); per_point?: bool → cloud, body, faces, signed, sign_convention, \
-             tolerance_mm, cloud_points, sample_step, sampled, measured, failed, mean_abs_mm, mean_signed_mm, rms_mm, max_abs_mm, within_tolerance, \
-             within_tolerance_fraction, outside, inside, on_boundary, worst: [{index, point, closest, distance_mm}], failures: [{index, reason}], \
-             distances (with per_point), body_tolerance_mm, point_precision_mm, warnings. Distances are measured on the exact faces, edges and vertices \
-             of the body as placed now, from the cloud as placed now; nothing changes. Statistics count each measured point once and are null when no \
-             point was measured. The maximum is a sampled maximum, and points far from a part of the body say nothing about that part",
+            "cloud: id or name OR mesh: placed mesh body name (give exactly one); body: CAD body name; faces?: [face index] (default every face; \
+             a face set is always unsigned); tolerance?: mm (0.0001 to 1000, default 0.1); max_samples? (1 to 2000000, default 100000: a larger \
+             scan is sampled at every n-th point); signed?: bool (positive outside the material, negative inside, zero on the boundary; default \
+             true for a body that encloses a volume measured on all its faces, refused for any other); worst? (0 to 1000, default 10); \
+             per_point?: bool → cloud and cloud_points or mesh and mesh_vertices, body, faces, signed, sign_convention, tolerance_mm, \
+             sample_step, sampled, measured, failed, mean_abs_mm, mean_signed_mm, rms_mm, max_abs_mm, within_tolerance, within_tolerance_fraction, \
+             outside, inside, on_boundary, worst: [{index, point, closest, distance_mm}], failures: [{index, reason}], distances (with per_point), \
+             body_tolerance_mm, point_precision_mm (cloud only), warnings. Each sample measures one cloud point or shared mesh vertex in index \
+             order against the exact faces, edges and vertices of the body. Both inputs keep their current placements. Statistics count each \
+             measured point once and are null when no point was measured. The sampled maximum says nothing about unscanned areas",
         )];
 
 /// The default tolerance (mm).
@@ -73,20 +76,37 @@ fn flag(cmd: &str, p: &Value, key: &str) -> Result<Option<bool>> {
     }
 }
 
-/// The cloud's index in the document, by `cloud`: its id or its name. A number is an id first
-/// and a name only when no cloud has that id; a string is a name first and an id only when no
-/// cloud has that name. A cloud named "2" then never hides the cloud with id 2 from `cloud: 2`.
-fn find_cloud(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    let (key, id_first) = match p.get("cloud") {
-        Some(Value::Number(n)) => (n.to_string(), true),
-        Some(Value::String(x)) => (x.clone(), false),
-        _ => return Err(bad(cmd, "`cloud` must be an id or name")),
-    };
-    let clouds = &s.doc.point_clouds;
-    let by_id = || clouds.iter().position(|c| c.id.to_string() == key);
-    let by_name = || clouds.iter().position(|c| c.name == key);
-    let found = if id_first { by_id().or_else(by_name) } else { by_name().or_else(by_id) };
-    found.ok_or_else(|| bad(cmd, format!("no point cloud `{key}`")))
+/// Borrow the mesh body's own vertices, so shared corners count once and the result's indices
+/// address the placed mesh directly. No display tessellation or temporary cloud is involved.
+enum Samples<'a> {
+    Cloud(&'a solidcraft_doc::point_cloud::PointCloud),
+    Mesh { name: &'a str, vertices: &'a [Vec3] },
+}
+
+impl Samples<'_> {
+    fn point(&self, index: usize) -> Option<Vec3> {
+        match self {
+            Self::Cloud(cloud) => cloud.world_point(index),
+            Self::Mesh { vertices, .. } => vertices.get(index).copied(),
+        }
+    }
+
+    fn describe(&self, warnings: &mut Vec<String>) -> DeviationSource {
+        match self {
+            Self::Cloud(cloud) => {
+                if !cloud.filters.is_empty() || !cloud.visible {
+                    warnings.push(
+                        "the cloud's filters and visibility change only what the view shows: every point was a candidate to measure".to_string(),
+                    );
+                }
+                // Coordinates are 32-bit offsets from the cloud's origin, before placement.
+                let magnitude =
+                    cloud.points.bounds().map(|(lo, hi)| lo.iter().chain(hi.iter()).fold(0.0_f64, |m, v| m.max(f64::from(*v).abs()))).unwrap_or(0.0);
+                DeviationSource::Cloud { cloud: cloud.id, cloud_points: cloud.len(), point_precision_mm: f32_precision(magnitude) }
+            }
+            Self::Mesh { name, vertices } => DeviationSource::Mesh { mesh: (*name).to_owned(), mesh_vertices: vertices.len() },
+        }
+    }
 }
 
 /// `faces`: the face indices, each below `count`, without repeats, in the order given.
@@ -152,12 +172,21 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     let worst_count = number(cmd, p, "worst", WORST as f64, 0.0..=1000.0)? as usize;
     let want_signed = flag(cmd, p, "signed")?;
     let per_point = flag(cmd, p, "per_point")?.unwrap_or(false);
-    let ci = find_cloud(s, p, cmd)?;
     let body_name = match p.get("body") {
         Some(Value::String(n)) => n.clone(),
         _ => return Err(bad(cmd, "`body` must be a body name")),
     };
     let st = s.world_state()?;
+    let samples = match (p.get("cloud"), p.get("mesh")) {
+        (Some(_), None) => Samples::Cloud(s.doc.point_clouds.get(super::point_cloud::find(s, p, cmd)?).ok_or_else(|| bad(cmd, "point cloud"))?),
+        (None, Some(Value::String(name))) => {
+            let scan = st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+            let (vertices, _) = scan.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{name}` is not a mesh body")))?;
+            Samples::Mesh { name, vertices }
+        }
+        (None, Some(_)) => return Err(bad(cmd, "`mesh` must be a mesh body name")),
+        _ => return Err(bad(cmd, "give exactly one of `cloud` and `mesh`")),
+    };
     let model = st.body(&body_name).ok_or_else(|| bad(cmd, format!("no body `{body_name}`")))?;
     let body = &model.body;
     if body.is_mesh() {
@@ -191,30 +220,26 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
             &all_faces
         }
     };
-    let cloud = s.doc.point_clouds.get(ci).ok_or_else(|| bad(cmd, "point cloud"))?;
-    let cloud_points = cloud.len();
-    let step = sample_step(cloud_points, max_samples);
-    let indices: Vec<usize> = (0..cloud_points).step_by(step).collect();
+    let (count, kind, unit) = match &samples {
+        Samples::Cloud(cloud) => (cloud.len(), "cloud", "points"),
+        Samples::Mesh { vertices, .. } => (vertices.len(), "mesh", "vertices"),
+    };
+    let step = sample_step(count, max_samples);
+    let indices: Vec<usize> = (0..count).step_by(step).collect();
     let mut warnings = Vec::new();
-    if cloud_points == 0 {
-        warnings.push("the cloud has no points, so nothing was measured".to_string());
+    if count == 0 {
+        warnings.push(format!("the {kind} has no {unit}, so nothing was measured"));
     }
     if step > 1 {
         warnings.push(format!(
-            "the cloud has {cloud_points} points, more than max_samples ({max_samples}): one point in every {step} was measured, {} in all",
+            "the {kind} has {count} {unit}, more than max_samples ({max_samples}): one point in every {step} was measured, {} in all",
             indices.len()
         ));
     }
-    if !cloud.filters.is_empty() || !cloud.visible {
-        warnings.push("the cloud's filters and visibility change only what the view shows: every point was a candidate to measure".to_string());
-    }
-    // How exactly the cloud stores its points: its coordinates are 32-bit floats from its origin,
-    // then placed.
-    let magnitude = cloud.points.bounds().map(|(lo, hi)| lo.iter().chain(hi.iter()).fold(0.0_f64, |m, v| m.max(f64::from(*v).abs()))).unwrap_or(0.0);
-    let point_precision_mm = f32_precision(magnitude);
+    let source = samples.describe(&mut warnings);
 
     let outcomes: Vec<Outcome> = solidcraft_kernel::map_on_threads(&indices, THREADS, |&i| {
-        let Some(point) = cloud.world_point(i) else { return Outcome::Failed("the point is missing from the cloud".to_string()) };
+        let Some(point) = samples.point(i) else { return Outcome::Failed(format!("the point is missing from the {kind}")) };
         if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
             return Outcome::Failed("the point's coordinates are not finite".to_string());
         }
@@ -306,13 +331,12 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mean = |sum: f64| (measured > 0).then(|| sum / measured as f64);
     let out = PointCloudDeviationResult {
-        cloud: cloud.id,
+        source,
         body: body_name,
         faces: faces.map(|f| f.into_iter().map(|i| i as u64).collect()),
         signed,
         sign_convention: signed.then(|| SIGN_CONVENTION.to_string()),
         tolerance_mm: tolerance,
-        cloud_points,
         sample_step: step,
         sampled: indices.len(),
         measured,
@@ -329,8 +353,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         worst: listed,
         failures,
         distances: per_point.then_some(distances),
-        body_tolerance_mm: body.record().tolerance,
-        point_precision_mm,
+        body_tolerance_mm: body.tolerance(),
         warnings,
         param_warnings: Vec::new(),
     };
@@ -339,6 +362,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
     use super::sample_step;
@@ -380,6 +404,112 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_scan_measures_only_its_vertices_against_the_placed_body() {
+        let dir = crate::tests::Folder::new("deviation-mesh");
+        let path = dir.path("scan.obj");
+        std::fs::write(&path, "v -2 -1 4.75\nv 0 1 5\nv 2 -1 5.25\nf 1 3 2\n").unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "corner": [-10, -5, 0], "body_name": "Box"})).unwrap();
+        let inserted = s.execute("file.insert_mesh", &json!({"path": path, "units": "mm"})).unwrap();
+        let mesh = &inserted["bodies"][0];
+        let before = (s.doc.to_json(), s.undo.len());
+        s.param_check = crate::schema::ParamCheck::Strict;
+        let params = json!({"mesh": mesh, "body": "Box", "per_point": true});
+        let r = s.execute("pointcloud.deviation", &params).unwrap();
+        assert_eq!((s.doc.to_json(), s.undo.len()), before);
+        let schema = crate::schema::output_schema_for::<super::PointCloudDeviationResult>().to_value();
+        assert!(crate::schema::tests::conforms(&schema, &schema, &r), "{r}");
+        assert_eq!(&r["mesh"], mesh);
+        assert!(["cloud", "cloud_points", "point_precision_mm"].iter().all(|&key| r.get(key).is_none()));
+        assert_eq!(r["mesh_vertices"], 3);
+        assert_eq!(r["measured"], 3);
+        assert_eq!(r["failed"], 0);
+        // #36509: the OBJ reader assigns mesh indices in first-use order (face 1 3 2).
+        // The three samples project to z = 5, so their signed distances are z - 5.
+        let distances = r["distances"].as_array().unwrap();
+        assert_eq!(distances.len(), 3);
+        for (d, expected) in distances.iter().zip([-0.25, 0.25, 0.0]) {
+            assert!(close(d.as_f64().unwrap(), expected), "{r}");
+        }
+        assert_eq!(r["within_tolerance"], 1);
+        assert!(close(f(&r, "within_tolerance_fraction"), 1.0 / 3.0));
+        assert!(close(f(&r, "max_abs_mm"), 0.25));
+        assert!(close(f(&r, "mean_abs_mm"), 0.5 / 3.0));
+        assert!(close(f(&r, "rms_mm"), (0.125_f64 / 3.0).sqrt()));
+        for row in r["worst"].as_array().unwrap() {
+            let index = row["index"].as_u64().unwrap() as usize;
+            assert_eq!(row["distance_mm"], distances[index]);
+            assert!(close(row["closest"][2].as_f64().unwrap(), 5.0));
+        }
+
+        // Lifting the scan 1 mm moves indices 0 and 2 to z = 5.75 and 6.
+        let occurrence = &inserted["occurrence"];
+        s.execute("occurrence.ground", &json!({"occurrence": occurrence, "grounded": false})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": occurrence, "translate": [0, 0, 1]})).unwrap();
+        let moved = s.execute("pointcloud.deviation", &json!({"mesh": mesh, "body": "Box", "max_samples": 2, "per_point": true})).unwrap();
+        assert_eq!(moved["sample_step"], 2);
+        assert_eq!(moved["sampled"], 2);
+        assert!(close(moved["distances"][0].as_f64().unwrap(), 0.75));
+        assert!(close(moved["distances"][1].as_f64().unwrap(), 1.0));
+        assert_eq!(moved["worst"][0]["index"], 2);
+        let unsigned = s.execute("pointcloud.deviation", &json!({"mesh": mesh, "body": "Box", "faces": [0]})).unwrap();
+        assert_eq!(unsigned["signed"], false);
+        assert!(s.execute("pointcloud.deviation", &json!({"mesh": mesh, "body": mesh})).is_err());
+    }
+
+    #[test]
+    fn two_scan_triangles_count_their_shared_vertices_once() {
+        let dir = crate::tests::Folder::new("deviation-shared");
+        let path = dir.path("patch.obj");
+        std::fs::write(&path, "v 1 1 5\nv 2 1 5\nv 2 2 5\nv 1 2 6\nf 1 2 3\nf 1 3 4\n").unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+        let inserted = s.execute("file.insert_mesh", &json!({"path": path})).unwrap();
+        let r = s.execute("pointcloud.deviation", &json!({"mesh": inserted["bodies"][0], "body": "Box"})).unwrap();
+        assert_eq!(r["mesh_vertices"], 4);
+        assert_eq!(r["measured"], 4);
+        assert_eq!(r["within_tolerance"], 3);
+        assert!(close(f(&r, "mean_abs_mm"), 0.25));
+    }
+
+    #[test]
+    fn the_schema_contract_and_handler_require_one_source() {
+        use crate::schema::tests::conforms;
+        let issues = |p: &Value| crate::schema::issues("pointcloud.deviation", p);
+        let schema = crate::schema::input_schema_for::<super::PointCloudDeviationParams>().to_value();
+        let mesh_only = json!({"mesh": "Scan", "body": "Box"});
+        assert!(conforms(&schema, &schema, &mesh_only));
+        assert!(issues(&mesh_only).is_empty());
+        let mut s = box_and_cloud("one-source", &[[5.0, 5.0, 11.0]]);
+        let params = json!({"cloud": "scan", "body": "Box"});
+        assert!(conforms(&schema, &schema, &params));
+        assert!(issues(&params).is_empty());
+        let r = s.execute("pointcloud.deviation", &params).unwrap();
+        let output = crate::schema::output_schema_for::<super::PointCloudDeviationResult>().to_value();
+        assert!(conforms(&output, &output, &r), "{r}");
+        assert!(r.get("mesh").is_none() && r.get("mesh_vertices").is_none());
+        assert_eq!(r["cloud_points"], 1);
+        assert!(r["point_precision_mm"].is_number());
+        for p in [
+            json!({"body": "Box"}),
+            json!({"body": "Box", "cloud": "scan", "mesh": "Scan"}),
+            json!({"body": "Box", "mesh": 1}),
+            json!({"body": "Box", "mesh": null}),
+            json!({"body": "Box", "cloud": "scan", "mesh": null}),
+        ] {
+            assert!(!conforms(&schema, &schema, &p), "{p}");
+            assert_eq!(issues(&p).len(), 1, "{p}");
+            assert!(s.execute("pointcloud.deviation", &p).is_err(), "{p}");
+        }
+        assert_eq!(issues(&json!({"body": "Box"}))[0].message, "give exactly one of `cloud` and `mesh`");
+        // A field's own error keeps its place.
+        assert_eq!(issues(&json!({"body": "Box", "cloud": "scan", "tolerance": 0}))[0].path, "tolerance");
+        for mesh in ["Box", "missing"] {
+            assert!(s.execute("pointcloud.deviation", &json!({"body": "Box", "mesh": mesh})).is_err());
+        }
+    }
+
+    #[test]
     fn points_at_known_offsets_from_a_box_face_give_their_offsets() {
         // Above the top face (z = 10) by 0.05, 0.1 (on the tolerance) and 0.3; one inside by 0.2.
         let pts = [[5.0, 5.0, 10.05], [10.0, 10.0, 10.1], [15.0, 5.0, 10.3], [10.0, 15.0, 9.8]];
@@ -394,7 +524,7 @@ mod tests {
         // Points stored as 32-bit floats: compare with the stored values' own error.
         assert!(close(f(&r, "mean_abs_mm"), (0.05 + 0.1 + 0.3 + 0.2) / 4.0));
         assert!(close(f(&r, "mean_signed_mm"), (0.05 + 0.1 + 0.3 - 0.2) / 4.0));
-        assert!(close(f(&r, "rms_mm"), ((0.05f64.powi(2) + 0.01 + 0.09 + 0.04) / 4.0).sqrt()));
+        assert!(close(f(&r, "rms_mm"), ((0.05f64.det_powi(2) + 0.01 + 0.09 + 0.04) / 4.0).sqrt()));
         assert!(close(f(&r, "max_abs_mm"), 0.3));
         assert_eq!((r["outside"].as_u64(), r["inside"].as_u64()), (Some(3), Some(1)));
         assert_eq!(r["worst"][0]["index"], json!(2));
@@ -504,6 +634,10 @@ mod tests {
         // A face listed twice is measured once, and the list keeps its first order.
         let r = s.execute("pointcloud.deviation", &json!({"cloud": "second", "body": "Box", "faces": [3, 1, 3]})).unwrap();
         assert_eq!(r["faces"], json!([3, 1]));
+        // A name two clouds share is refused, naming both.
+        let third = s.execute("pointcloud.insert", &json!({"path": ply("id-first-3", &[[5.0, 5.0, 15.0]]), "name": "second"})).unwrap();
+        let e = s.execute("pointcloud.deviation", &json!({"cloud": "second", "body": "Box"})).unwrap_err().to_string();
+        assert!(e.contains(&format!("matching IDs: {second}, {};", third["cloud"])), "{e}");
     }
 
     #[test]

@@ -1,0 +1,74 @@
+{
+  "en": {
+    "sheet.flange.turn_direction": "Turns"
+  },
+  "ar": {
+    "sheet.flange.turn_direction": "اتجاه الثني"
+  },
+  "ca": {
+    "sheet.flange.turn_direction": "Direcció de plegat"
+  },
+  "cs": {
+    "sheet.flange.turn_direction": "Směr ohybu"
+  },
+  "da": {
+    "sheet.flange.turn_direction": "Bukkeretning"
+  },
+  "de": {
+    "sheet.flange.turn_direction": "Biegerichtung"
+  },
+  "es": {
+    "sheet.flange.turn_direction": "Dirección de pliegue"
+  },
+  "fi": {
+    "sheet.flange.turn_direction": "Taivutussuunta"
+  },
+  "fr": {
+    "sheet.flange.turn_direction": "Sens de pliage"
+  },
+  "he": {
+    "sheet.flange.turn_direction": "כיוון כיפוף"
+  },
+  "it": {
+    "sheet.flange.turn_direction": "Direzione di piega"
+  },
+  "ja": {
+    "sheet.flange.turn_direction": "曲げ方向"
+  },
+  "ka": {
+    "sheet.flange.turn_direction": "მოღუნვის მიმართულება"
+  },
+  "ko": {
+    "sheet.flange.turn_direction": "굽힘 방향"
+  },
+  "lv": {
+    "sheet.flange.turn_direction": "Locīšanas virziens"
+  },
+  "pl": {
+    "sheet.flange.turn_direction": "Kierunek gięcia"
+  },
+  "pt-BR": {
+    "sheet.flange.turn_direction": "Direção da dobra"
+  },
+  "ru": {
+    "sheet.flange.turn_direction": "Направление гиба"
+  },
+  "sr": {
+    "sheet.flange.turn_direction": "Смер савијања"
+  },
+  "tr": {
+    "sheet.flange.turn_direction": "Bükme yönü"
+  },
+  "uk": {
+    "sheet.flange.turn_direction": "Напрямок згину"
+  },
+  "vi": {
+    "sheet.flange.turn_direction": "Hướng uốn"
+  },
+  "zh": {
+    "sheet.flange.turn_direction": "折弯方向"
+  },
+  "zh-TW": {
+    "sheet.flange.turn_direction": "折彎方向"
+  }
+}

@@ -66,7 +66,8 @@ pub fn progress(ui: &mut egui::Ui, key: &str, fraction: f32) -> egui::Response {
 /// Steps of a running operation, one row each: a tick for the ones done, a spinner for the one
 /// under way and a ring for the ones to come. The three marks share one box the height of the
 /// text, centred on its capitals, and one stroke. `detail` (how far the current step is) goes at
-/// the end of its row. Pair it with `progress` for the current step.
+/// the end of its row. Pair it with `progress` for the current step. A label cut to fit its row
+/// shows in full as a tooltip on hover.
 /// Tokens: `font_label, control_height, form_ink/dim/primary, space_2/3/8`.
 pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, detail: Option<&str>) {
     let t = Tokens::get();
@@ -97,6 +98,7 @@ pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, deta
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let cut = galley.elided;
         let at = egui::pos2(snap(text_left), snap(row.center().y - galley.size().y / 2.0));
         // The mark is centred on the label's capitals (its first glyph's ink), not on the line box.
         let caps = galley
@@ -133,6 +135,9 @@ pub fn steps(ui: &mut egui::Ui, key: &str, labels: &[&str], current: usize, deta
             std::cmp::Ordering::Greater => "next",
         };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), *label));
+        if cut {
+            response.on_hover_text(*label);
+        }
         solidcraft_ui_registry::publish_rect(&format!("dialog:step:{key}:{i}:{state}"), row);
         solidcraft_ui_registry::publish_rect(&format!("dialog:step_mark:{key}:{i}"), slot);
     }

@@ -12,7 +12,7 @@ use solidcore_ops::PointLocation;
 use solidcore_ops::check::ValidityScope;
 
 use super::Body;
-use super::call::{ops_as, ops_on};
+use super::call::{ops_as, ops_on, ops_once};
 use crate::check::{CheckLevel, CheckReport};
 use crate::measure::{MassProperties, PointClass};
 use crate::{Error, Result};
@@ -41,6 +41,11 @@ pub(crate) fn mass_properties(body: &Body, relative_accuracy: f64) -> Result<Mas
     Ok(MassProperties { area: m.area, volume: m.volume, centroid: m.centroid, moments: m.moments, products: m.products })
 }
 
+/// Whether the body surely encloses a positive volume ([`Body::clearly_encloses_volume`]).
+pub(crate) fn clearly_encloses_volume(body: &Body) -> Result<bool> {
+    ops_as("clearly_encloses_volume", &[("brep", body)], measure_error, || body.clearly_encloses_volume())
+}
+
 /// `smlib_brep_area`: every face counted once ([`Body::area`]).
 pub(crate) fn area(body: &Body, relative_accuracy: f64) -> Result<f64> {
     let accuracy = accuracy(relative_accuracy)?;
@@ -63,9 +68,11 @@ pub(crate) fn bounds(body: &Body) -> Result<([f64; 3], [f64; 3])> {
     ops_as(
         "bounds",
         &[("brep", body)],
-        |call, e, detail| match e {
-            solidcore_ops::Error::Status(solidcore_ops::error::INVALID_INPUT) => Error::Rejected { operation: OP, reason: "no box" },
-            e => super::call::error(call, e, detail),
+        |call, e, detail| {
+            if e.is_input_rejected_without_reason() {
+                return Error::Rejected { operation: OP, reason: "no box" };
+            }
+            super::call::error(call, e, detail)
         },
         || body.bounds(),
     )
@@ -116,6 +123,38 @@ pub(crate) fn curve_face_gap_bound(
     })
 }
 
+/// [`curve_face_gap_bound`] to the side of the face's domain that the curve runs along:
+/// [`Body::curve_face_side_gap_bound`].
+pub(crate) fn curve_face_side_gap_bound(
+    body: &Body,
+    curve: &solidcore_record::brep::Curve,
+    interval: [f64; 2],
+    face: usize,
+    floor: f64,
+) -> Result<Option<f64>> {
+    if body.kernel_left_unfinished() {
+        return Err(Error::Internal("curve_face_side_gap_bound: the body was left unfinished by an earlier panic".to_owned()));
+    }
+    if !(interval[0].is_finite() && interval[1].is_finite() && interval[0] < interval[1] && floor.is_finite() && floor >= 0.0) {
+        return Err(Error::Argument);
+    }
+    // a circle or ellipse is the kernel's exact rational spline, over its interval there
+    let (curve, interval) = match crate::stop::unstoppable(|| {
+        ops_on("curve_face_side_gap_bound", &[], || solidcore_ops::curve_gap::GapCurve::of_conic(curve, interval))
+    })? {
+        Some(found) => found,
+        None => (solidcore_ops::curve_gap::GapCurve::new(curve).ok_or(Error::Argument)?, interval),
+    };
+    let order = body.own_order();
+    if face >= order.faces.len() {
+        return Ok(None);
+    }
+    // A read on a body itself is not stopped by a cancelled token (as before with `with_body`).
+    crate::stop::unstoppable(|| {
+        ops_on("curve_face_side_gap_bound", &[("brep", body)], || body.curve_face_side_gap_bound(&order, face, &curve, interval, floor))
+    })
+}
+
 /// `smlib_brep_classify_point`: `SmBrep::Point3DClassify` at the body's own zone tolerance
 /// (`SmTol::GetZoneTol3d` of the body), with boundary intersections, so a point within that
 /// tolerance of a vertex, an edge or a face is on the boundary and never decided by a ray; else
@@ -127,7 +166,7 @@ pub(crate) fn classify_point(body: &Body, p: [f64; 3]) -> Result<PointClass> {
     if !finite(&p) {
         return Err(Error::Argument);
     }
-    classify_points(body, &[p])?.pop().unwrap_or(Err(Error::Status(SM_ERR)))
+    classify_points(body, &[p])?.pop().unwrap_or(Err(Error::Rejected { operation: OP, reason: "no answer for the point" }))
 }
 
 /// [`classify_point`] for each of `points`, through one classification of the body
@@ -152,9 +191,6 @@ fn point_class(l: Result<PointLocation>) -> Result<PointClass> {
         PointLocation::Inside | PointLocation::Unsure { .. } => Ok(PointClass::Inside),
     }
 }
-
-/// `SM_ERR`.
-const SM_ERR: i32 = 1001;
 
 /// `smlib_brep_is_manifold_solid`: `SmApiBrepIsManifoldSolid`.
 pub(crate) fn is_manifold_solid(body: &Body) -> Result<bool> {
@@ -182,26 +218,33 @@ pub(crate) fn solid_count(body: &Body) -> Result<usize> {
 /// owners' identities the check cannot know, fails the check with "not supported yet": the check
 /// never reports a body valid on fewer tests than the C++ kernel runs.
 pub(crate) fn check(body: &Body, level: CheckLevel) -> Result<CheckReport> {
-    check_with(body, level, false)
+    check_scoped(body, level, ValidityScope::Body)
 }
 
-/// [`check`], stopped by the token over this thread's work when `stoppable` (a body the caller
-/// consumes); a body others read too is never stopped part way (solidcore#3247).
-pub(crate) fn check_with(body: &Body, level: CheckLevel, stoppable: bool) -> Result<CheckReport> {
-    check_scoped(body, level, stoppable, ValidityScope::Body)
-}
-
-/// [`check_with`] holding the tolerance pass to `scope`: [`ValidityScope::Stitched`] for a body a
-/// stitch produced.
-pub(crate) fn check_scoped(body: &Body, level: CheckLevel, stoppable: bool, scope: ValidityScope) -> Result<CheckReport> {
+/// [`check`] holding the tolerance pass to `scope`: [`ValidityScope::Stitched`] for a body a
+/// stitch produced. A body others read too is never stopped part way (solidcore#3247); a body
+/// the caller consumes is checked by [`check_owned`].
+pub(crate) fn check_scoped(body: &Body, level: CheckLevel, scope: ValidityScope) -> Result<CheckReport> {
     let lv = match level {
         CheckLevel::Basic => solidcore_ops::check::CheckLevel::Basic,
         CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
         CheckLevel::All => solidcore_ops::check::CheckLevel::All,
     };
-    let checked = || ops_as("check", &[("brep", body)], refused, || body.check_scoped(lv, scope));
     // a body others read too is checked whatever the token says (solidcore#3247)
-    let c = if stoppable { checked()? } else { crate::stop::unstoppable(checked)? };
+    let c = crate::stop::unstoppable(|| ops_as("check", &[("brep", body)], refused, || body.check_scoped(lv, scope)))?;
+    Ok(CheckReport { failures: c.failures, text: c.text })
+}
+
+/// [`check`] of a body nobody else reads, which it takes (a body made to be checked), stopped
+/// by the token over this thread's work: checked as it stands rather than on a copy of it
+/// ([`Body::check_scoped_taken`]). The body goes with the call, so a failure dumps no input.
+pub(crate) fn check_owned(body: Body, level: CheckLevel) -> Result<CheckReport> {
+    let lv = match level {
+        CheckLevel::Basic => solidcore_ops::check::CheckLevel::Basic,
+        CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
+        CheckLevel::All => solidcore_ops::check::CheckLevel::All,
+    };
+    let c = ops_once("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
     Ok(CheckReport { failures: c.failures, text: c.text })
 }
 
@@ -218,6 +261,18 @@ pub(crate) fn check_local(body: &Body, faces: &[usize], edges: &[usize], level: 
     let order = body.own_order();
     let c = crate::stop::unstoppable(|| ops_as("check local", &[("brep", body)], refused, || body.check_local(&order, faces, edges, lv)))?;
     Ok(CheckReport { failures: c.failures, text: c.text })
+}
+
+/// The flat corners of face `face`'s surface (the body's face order), as points:
+/// [`Body::face_flat_corners`]. A body others read: a read is never stopped part way.
+pub(crate) fn face_flat_corners(body: &Body, face: usize) -> Result<Vec<[f64; 3]>> {
+    let order = body.own_order();
+    crate::stop::unstoppable(|| ops_on("face_flat_corners", &[("brep", body)], || body.face_flat_corners(&order, face)))
+}
+
+/// [`Body::has_trim_pole_at_middle`]. A body others read: a read is never stopped part way.
+pub(crate) fn has_trim_pole_at_middle(body: &Body) -> Result<bool> {
+    crate::stop::unstoppable(|| ops_on("has_trim_pole_at_middle", &[("brep", body)], || body.has_trim_pole_at_middle()))
 }
 
 /// The check's refusal as the capi words it: a test solidcore has not ported, or a body whose

@@ -1,0 +1,232 @@
+{
+  "area": "booleans",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b0"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "distance": 10,
+        "draft": 0,
+        "profile": [
+          {
+            "nurbs": {
+              "degree": 2,
+              "knots": [
+                0,
+                0,
+                0,
+                1,
+                1,
+                1
+              ],
+              "points": [
+                [
+                  -36,
+                  -0.2880432,
+                  5,
+                  1
+                ],
+                [
+                  -18,
+                  0,
+                  5,
+                  1
+                ],
+                [
+                  0,
+                  0,
+                  5,
+                  1
+                ]
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0,
+                -10,
+                5
+              ],
+              "start": [
+                0,
+                0,
+                5
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -36,
+                -10,
+                5
+              ],
+              "start": [
+                0,
+                -10,
+                5
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -36,
+                -0.2880432,
+                5
+              ],
+              "start": [
+                -36,
+                -10,
+                5
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "distance": 10,
+        "draft": 0,
+        "profile": [
+          {
+            "nurbs": {
+              "degree": 2,
+              "knots": [
+                0,
+                0,
+                0,
+                1,
+                1,
+                1
+              ],
+              "points": [
+                [
+                  -30,
+                  -0.2,
+                  0,
+                  1
+                ],
+                [
+                  -15,
+                  0,
+                  0,
+                  1
+                ],
+                [
+                  0,
+                  0,
+                  0,
+                  1
+                ]
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0,
+                -20,
+                0
+              ],
+              "start": [
+                0,
+                0,
+                0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -30,
+                -20,
+                0
+              ],
+              "start": [
+                0,
+                -20,
+                0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -30,
+                -0.2,
+                0
+              ],
+              "start": [
+                -30,
+                -20,
+                0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b0",
+        "b1"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "case": "32311-subtract-tangent-quadratic-extrusions",
+  "expected": {
+    "body_count": 1,
+    "method": "Integrate 10 − 0.20003(x/30)² over width w to get S(w) = 10w − 0.20003w³/2700. The remaining volume is 10S(36) − 5S(30) = 2075.436316 mm³.",
+    "source": "analytic",
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "volume_mm3": 2075.436316
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": null,
+  "result": [
+    {
+      "body": "Cut",
+      "made": "b2"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#32311"
+  ],
+  "what": "Cut a 36 mm extrusion with a 30 mm extrusion. The roofs touch at x = 0 and separate by 0.00003 mm at x = −30. The cutter covers the bottom 5 mm of the extrusion throughout the overlap. Integrate 10 − 0.20003(x/30)² over width w to get S(w) = 10w − 0.20003w³/2700. The remaining volume is 10S(36) − 5S(30) = 2075.436316 mm³."
+}

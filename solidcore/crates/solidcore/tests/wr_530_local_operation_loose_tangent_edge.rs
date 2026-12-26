@@ -12,6 +12,7 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test helpers
+use solidcore::math::det;
 
 #[path = "support/offset_fixture.rs"]
 mod offset_fixture;
@@ -30,7 +31,7 @@ use solidcore::{Brep, Kernel};
 const AXIS: (f64, f64) = (30.0, 20.0);
 
 fn axis_distance(p: Point3) -> f64 {
-    (p.x - AXIS.0).hypot(p.y - AXIS.1)
+    det::hypot(p.x - AXIS.0, p.y - AXIS.1)
 }
 
 /// The plate with its boss and the r2 round at the boss's base.
@@ -68,8 +69,8 @@ fn wall(k: &Kernel, b: &Brep) -> Vec<FaceId> {
         .collect()
 }
 
-/// The boss's wall given the r11 cylinder: the wall's faces, and the operation's result.
-fn move_wall() -> (Vec<FaceId>, solidcore::Result<()>) {
+/// The boss's wall given the r11 cylinder: the body, wall faces and operation's result.
+fn move_wall() -> (Brep, Vec<FaceId>, solidcore::Result<()>) {
     let mut k = Kernel::default();
     let mut b = part(&mut k);
     let faces = wall(&k, &b);
@@ -90,26 +91,38 @@ fn move_wall() -> (Vec<FaceId>, solidcore::Result<()>) {
         surfaces,
         &mut notifications.context(),
     );
-    (faces, result)
+    (b, faces, result)
 }
 
-/// Upstream returns the body with the edge as loose as the gap. The wall meets itself
-/// across a seam, and its UV loops, copied onto the surface it takes, are in the r10
-/// cylinder's parameters, which the r11 cylinder's domain does not carry:
-/// the seam's two UV lines do not lift to one curve on it, so the seam would have no
-/// edge. The local operation refuses that up front, naming the wall's face, before
-/// anything is changed or reached.
+/// The replacement r11 cylinder keeps the wall's own parameters, so its seam closes.
+/// In a meridian section the unchanged r2 round has centre (r, z) = (12, 12):
+/// (r - 12)^2 + (z - 12)^2 = 4. The new r11 wall meets its supporting torus at
+/// z = 12 +/- sqrt(3), rather than at the old tangent edge (r, z) = (10, 12).
+/// At that old edge both surface gradients are radial, so the three-equation
+/// reach certificate's Newton seed has a singular Jacobian. Subdividing the edge
+/// cannot remove this rotationally symmetric degeneracy: no meeting bound is
+/// certified. This is not a proof that the surfaces never meet. `ReachUncertified`
+/// is the correct first refusal, before lifting/dropping can diagnose a loose edge.
 #[test]
-fn wr_530_moved_boss_wall_beside_its_round_is_refused_as_its_seam_opened() {
+fn wr_530_moved_boss_wall_beside_its_round_is_refused_as_reach_uncertified() {
     use solidcore::error::offset::OffsetFailure;
     use solidcore::error::Reason;
-    let (faces, result) = move_wall();
+    let (b, faces, result) = move_wall();
     let e = result.unwrap_err();
+    let Some(Reason::Offset(OffsetFailure::ReachUncertified { face })) =
+        e.failure().map(|f| &f.reason)
+    else {
+        panic!("{e}");
+    };
+    // Reach is asked on both sides of a moved wall's edges; the reported face
+    // must be that wall or one of its neighbours, without relying on face ids.
+    assert!(b.face(*face).is_ok(), "{e}");
     assert!(
-        matches!(
-            e.failure().map(|f| &f.reason),
-            Some(Reason::Offset(OffsetFailure::SeamOpened { face })) if faces.contains(face)
-        ),
+        faces.contains(face)
+            || b.edges().iter().any(|(edge, _)| {
+                let adjacent = solidcore::topology::edge::faces(&b, edge, None).unwrap();
+                adjacent.contains(face) && adjacent.iter().any(|f| faces.contains(f))
+            }),
         "{e}"
     );
     assert_eq!(e.sm_status(), Some(SM_ERR));
@@ -164,7 +177,7 @@ fn wr_530_turned_and_raised_piece_beside_its_coplanar_twin_is_refused_as_loose()
         .expect("the top piece x < 30");
     // the face's own plane turned and raised, so it keeps the face's parameterization
     let theta: f64 = -0.02;
-    let (c, s) = (theta.cos(), theta.sin());
+    let (c, s) = (det::cos(theta), det::sin(theta));
     let pivot = Point3::new(30.0, 0.0, 20.0);
     let turned_pivot = Point3::new(
         c * pivot.x + s * pivot.z,

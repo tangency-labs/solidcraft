@@ -33,9 +33,33 @@ path tracer. The view says "Started in safe graphics mode"; **Try full graphics*
 full graphics at the next start and offers a restart.
 
 The launch after a single failure tries full graphics again. If two full-graphics launches in a
-row fail, safe graphics mode stays on until you click **Try full graphics**. A full-graphics
+row fail, safe graphics mode stays on until you click **Try full graphics**, or until SolidCraft or
+a graphics driver is updated: a new version or driver tries full graphics again. The log says
+why a launch is in safe graphics mode. A full-graphics
 launch that runs a minute without losing its device clears the failures. To try it yourself, tick
 Preferences › Graphics › **Start in safe graphics mode**; it applies to the next launch only.
+
+## "Using software rendering because the graphics driver failed a start-up test"
+
+Before the window opens, SolidCraft tests the graphics driver in a separate, hidden process: it
+makes the same graphics device the window would use, draws a small picture and reads it back. If
+that process crashes, hangs for a few seconds or draws the wrong colour, the driver could have
+taken SolidCraft down with it, so this launch opens on the software renderer instead and says so
+over the view. **Try again** tests the driver again and restarts. A test that only ran out of
+time is tried again at the next launch; a second one in a row is kept like a crash.
+
+The result is kept (in `gpu-probe.json` beside your settings) until SolidCraft or a graphics
+driver is updated, or a launch fails, so later launches don't wait for the test. The test uses
+your chosen graphics API. It doesn't run when there is nothing to test or it can't test what the
+window gets: in safe mode, with the software renderer chosen, with OpenGL chosen on Linux, and
+when `WGPU_BACKEND` names the API (that API is used as it is). `SOLIDCRAFT_GPU_PROBE=off` skips
+it and `SOLIDCRAFT_GPU_PROBE=always` runs it every launch.
+
+The test has 6 seconds. Some drivers, often a laptop's discrete GPU waking up, are slower than that
+to start but work: the log then says the driver "did not finish its start-up test in 6 s". Give it
+longer with `SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS`, in milliseconds from 500 to 60000 (on Windows,
+`setx SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS 20000`, then start SolidCraft again), and press **Try again**
+so the kept result is tested again.
 
 ## A design won't open or hangs while opening
 
@@ -54,6 +78,31 @@ Preferences › Graphics › **Start in safe graphics mode**; it applies to the 
 - **Unsaved designs** are in the `recovery` folder, not next to the file.
 - **Report it.** GitHub doesn't accept `.sc` (or `.solidcraft`) attachments, so zip the file
   (`design.sc.zip`) and attach it to an issue, with the crash report if there is one.
+
+## After an update, a large design rebuilds its features
+
+A saved design usually holds the finished model next to its history, so it opens without
+rebuilding. Another version of SolidCraft has to rebuild the features in that history
+(fillets, joins and so on). Each feature takes its own time, which can add up to minutes in
+a design with hundreds of bodies.
+
+- **Open it in the app and save it once.** The file then holds this version's model, and the
+  next open in the same version can use it. A very large model may not fit in the file; the
+  design is then saved without it, and may have to be rebuilt again.
+- **From 0.61.0, the app usually lets you work while it rebuilds.** It opens the model the
+  other version saved and rebuilds it in the background once the app is idle. If a body comes
+  out differently, SolidCraft keeps the saved one and tells you; Undo shows the rebuilt one.
+  A body you changed before the rebuild ended isn't kept: you see your edit, and SolidCraft
+  says so. To see it as it was saved, open the file again before you save over it. Later edits
+  of earlier features don't change a kept body, and SolidCraft says so. To see them, click
+  **Use Rebuilt Body** in the message,
+  or right-click the feature named after the body (**Body1 Saved Model**) in the History.
+  If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
+  When it can't work from the saved model, it shows it view only until the rebuild is done.
+  If there is no saved model it can read, you have to wait for the rebuild.
+- **`solidcraft-cli` and scripts wait for the rebuild.** Save the design with the new version
+  before you use it in a script.
+- **A signed design** doesn't open from a saved model: SolidCraft rebuilds it from its history.
 
 ## Reset the settings
 
@@ -90,6 +139,11 @@ Windows, llvmpipe or lavapipe on Linux), which is slow but works. From 0.10.2, i
 be opened at all, SolidCraft tries the software renderer once and otherwise shows a message
 saying what failed (earlier versions closed without a word).
 
+The 32-bit Windows app can't draw with Direct3D 12 on current Windows, so it starts on OpenGL
+instead. It runs the start-up test in safe mode and with the software renderer too. If OpenGL
+doesn't work either, a message says so and, on 64-bit Windows, links the 64-bit download, which
+is the one to install there.
+
 On Windows, if the graphics API cannot create the window's renderer, SolidCraft tries the
 remaining APIs in order: Vulkan → Direct3D 12 → OpenGL, then software rendering. The status
 message and **Preferences › Graphics** say which API failed and why. The saved graphics
@@ -102,10 +156,30 @@ Things to try:
 - In a virtual machine, turn on 3D acceleration. Over Remote Desktop, try it on the machine itself.
 - Run `solidcraft --crash-log` to list recent crash reports, and attach the newest one to an
   issue.
-- On an Intel Mac (Intel Iris graphics, macOS 12), "Parent device is lost" at start comes from
-  the Metal compiler refusing wgpu's indirect-call validation shader. SolidCraft leaves that
-  validation off on Intel Macs. To change it, set `WGPU_VALIDATION_INDIRECT_CALL=1` (on) or `0`
-  (off) before starting; a value you set is always kept.
+- On an Intel Mac, "Parent device is lost" at start can come from the Metal compiler failing on
+  wgpu's indirect-call validation shader (reported with Intel Iris graphics on macOS 12, and Intel
+  HD Graphics 5000 on macOS 11). SolidCraft 0.51 turned that validation off on Intel Macs by itself;
+  0.52.0 and later don't, so turn it off yourself by starting SolidCraft from Terminal:
+
+  ```sh
+  WGPU_VALIDATION_INDIRECT_CALL=0 SOLIDCRAFT_GPU_PROBE=always /Applications/SolidCraft.app/Contents/MacOS/SolidCraft
+  ```
+
+  `SOLIDCRAFT_GPU_PROBE=always` tests the graphics driver again instead of using a failed result
+  kept from an earlier launch. Opening SolidCraft from Finder or the Dock doesn't pass these
+  settings on, so use the command each time. If SolidCraft is installed somewhere else, such as
+  `~/Applications`, change the path in the command to match.
+
+## "There was no valid format for the surface at all" on a 10-bit Linux display
+
+Some Linux displays set to 10-bit colour offer Vulkan only one surface format,
+`A2R10G10B10_UNORM_PACK32`. wgpu 30, the graphics library SolidCraft uses, knows the other
+10-bit order (`A2B10G10R10`) but not this one, so it finds no format to draw in and SolidCraft
+can't open its window.
+
+This has not been tested yet. Setting the display to 8-bit colour may let SolidCraft start; try
+it at your own risk. To check which formats your display offers, run `vulkaninfo` and look for the
+`SurfaceFormat` entries.
 
 ## The desktop stutters or freezes while SolidCraft builds bodies
 
@@ -153,37 +227,19 @@ A graphics driver can crash the app while it starts, before SolidCraft can show 
 old Intel Vulkan driver, `igvk64.dll`, did). Windows' Event Viewer names the driver under
 *Windows Logs › Application* ("Faulting module name").
 
-SolidCraft on Windows starts Vulkan first and loads no other graphics API when Vulkan has a
-graphics card. Direct3D 12 and then OpenGL are tried only on a computer without one (older Intel
-graphics, virtual machines, Remote Desktop), each only with a graphics card, and software
-rendering only after both. A Vulkan device that fails to start falls back to Direct3D 12, then to
-software rendering, and later launches of that version go straight to the API that worked. From 0.11.1 until this change Direct3D 12 came first;
-before 0.11.1 the app started Vulkan, Direct3D 12 and OpenGL together.
+SolidCraft lets wgpu, its graphics library, choose the graphics card. On Windows it starts
+Direct3D 12 alone, as Firefox does with the same library, so the Vulkan and OpenGL drivers are
+not loaded unless you choose them; on macOS it uses Metal, on Linux Vulkan, then OpenGL.
+Choosing the API in **Preferences > Graphics > Graphics API**, or setting `WGPU_BACKEND`,
+starts only that one.
 
-If a graphics driver crashes the app while it starts a graphics API, the next launch knows
-which API it was and skips it on this computer, going on in the same order. Safe mode and
-software rendering leave it out too, so that driver is not loaded again (unless every API has
-crashed, when all are tried again). A new SolidCraft version tries it once more. Choosing the API in **Preferences > Graphics > Graphics
-API**, or setting `WGPU_BACKEND`, still starts it. This works the same on every system.
-Only a crash after SolidCraft started loading a graphics API counts, and only against an API
-the platform supports (never Metal or Direct3D 12 on Linux). A start that stops earlier, such as one
-missing a system library the window needs, blames no API.
-
-If the graphics driver stops responding while SolidCraft is open (the window stays white or
-black and every click takes a second), SolidCraft notices after a few seconds, closes, and
-starts again on the next graphics API: Vulkan, then Direct3D 12, then OpenGL, then the software
-renderer. Later starts keep the new one, as the Graphics API choice below (the software
-renderer is kept as `"backend": "cpu"` in `graphics.json`); choose **Automatic** there to go
-back. The restart doesn't keep a `WGPU_BACKEND` override, which would start the API that hung
-again. The unsaved changes of every open design are offered for recovery; a design whose
-changes couldn't be kept (no recovery folder, or writing it failed) is named in the new window
-instead. A graphics card that is only slow, and still finishes each frame, doesn't count. The
-software renderer draws without anti-aliasing unless you chose a level in Preferences ›
-Graphics.
+If the window can't open, SolidCraft starts once more on the software renderer, which doesn't
+depend on the graphics driver. After a launch that failed to come up or lost its graphics device,
+the next one starts in safe graphics mode on the software renderer.
 
 Choose **Preferences > Graphics > Graphics API** to select an API for the next start.
-The page shows the current API separately from the saved choice. **Automatic** keeps
-the Windows order above. **Vulkan** enables GPU path tracing when the graphics device
+The page shows the current API separately from the saved choice. **Automatic** is
+Direct3D 12 on Windows. **Vulkan** enables GPU path tracing when the graphics device
 supports it. **Direct3D 12** and **OpenGL** remain available for compatibility.
 
 Use **Restart now** to apply the saved choice. SolidCraft asks about unsaved designs
@@ -217,10 +273,10 @@ A successful Vulkan window does not guarantee that every GPU supports the path t
 If shader setup or a device capability still fails, Render reports that reason.
 The API switch does not reduce shader compiler memory use.
 
-With OpenGL on Windows, the window has the Windows title bar above SolidCraft's application bar
-instead of using the application bar as its title bar. Some OpenGL drivers (older Intel HD and
-UHD graphics) otherwise show the picture a title bar's height lower than the window, so clicks
-land above what they point at.
+With OpenGL on Windows, SolidCraft presents the OpenGL surface inside a borderless child window
+so the application bar stays the window's title bar without older Intel drivers shifting the
+picture down by a system title bar's height. If the child surface cannot be created, the window
+falls back to the Windows title bar above SolidCraft's application bar.
 
 ## SolidCraft restarted, saying the graphics device was reset
 

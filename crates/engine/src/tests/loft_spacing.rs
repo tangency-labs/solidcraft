@@ -6,6 +6,8 @@
 //! tube's radius. The overshoot also made booleans with the tube fail for some section counts and
 //! not for their neighbours.
 
+use cad_geom::det::DetMath;
+use solidcraft_derive::json;
 use std::f64::consts::PI;
 
 use super::*;
@@ -17,7 +19,7 @@ fn tube(s: &mut Session, body: &str, radius: f64, path: f64, angle: f64, section
     let mut stations: Vec<[f64; 4]> = (0..sections)
         .map(|i| {
             let t = angle * i as f64 / (sections - 1) as f64;
-            [path * t.cos(), path * t.sin(), -t.sin(), t.cos()]
+            [path * t.det_cos(), path * t.det_sin(), -t.det_sin(), t.det_cos()]
         })
         .collect();
     if over > 0.0 {
@@ -132,4 +134,84 @@ fn a_loft_returning_to_its_start_plane_has_mass_properties() {
         arch["center_of_mass"].as_array().is_some_and(|p| p.len() == 3 && p.iter().all(|v| v.as_f64().is_some_and(f64::is_finite))),
         "{measured}"
     );
+}
+
+/// Six elliptic spline sections on parallel planes, the first a small loop only 0.5 mm before the
+/// next (#15863). With that loop centred on the others the loft builds. Moved 3 mm or more off
+/// their centre line, it used to build a closed body of the wrong shape: its surface swung out
+/// far past every section (to z = -3.2 and y = 21.7 for 4 mm) and its volume fell by a fifth,
+/// to the same 13122.84 mm³ for every such offset. Later its skin dipped 12 µm behind the first
+/// section's plane and the check refused it (an edge 7.6 µm off its faces). Moved off centre,
+/// the loft now builds within its sections, ending exactly on the first and last sections'
+/// planes, near the centred loft's volume.
+#[test]
+fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() {
+    // (x of the plane, half-width along y, half-height along z, centre z)
+    let loft = |first_centre: f64| {
+        let sections = [
+            (-30.0, 2.5, 1.25, first_centre),
+            (-29.5, 7.0, 3.5, 20.0),
+            (-27.8, 12.0, 6.0, 20.0),
+            (-24.5, 16.0, 8.0, 20.0),
+            (-15.0, 19.0, 10.0, 20.0),
+            (0.0, 20.0, 12.0, 20.0),
+        ];
+        let mut s = Session::default();
+        let mut list = Vec::new();
+        for (i, (x, a, b, c)) in sections.into_iter().enumerate() {
+            let name = format!("Sec{i}");
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": x, "name": name}));
+            let points: Vec<[f64; 2]> = (0..12)
+                .map(|k| {
+                    let t = PI * k as f64 / 6.0;
+                    [a * t.det_sin(), c - b * t.det_cos()]
+                })
+                .collect();
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            list.push(json!({"sketch": name}));
+        }
+        let built = s.execute("solid.loft", &json!({"sections": list, "operation": "new", "name": "Loft", "body_name": "Body"}));
+        (s, built)
+    };
+    let (mut centred, built) = loft(20.0);
+    built.unwrap_or_else(|e| panic!("centred: {e}"));
+    let want = volume(&mut centred);
+    for first_centre in [17.0, 16.0, 15.0] {
+        let (mut moved, built) = loft(first_centre);
+        built.unwrap_or_else(|e| panic!("centre {first_centre}: {e:?}"));
+        let (lo, hi) = bounds(&mut moved, "Body");
+        assert!(
+            lo[1] > -20.0 - 0.05 && hi[1] < 20.0 + 0.05 && lo[2] > 8.0 - 0.05 && hi[2] < 32.0 + 0.05,
+            "centre {first_centre}: from {lo:?} to {hi:?}"
+        );
+        // the skin ends on the first and last sections' planes
+        assert!((lo[0] + 30.0).abs() < 1e-9 && hi[0].abs() < 1e-9, "centre {first_centre}: x from {} to {}", lo[0], hi[0]);
+        let got = volume(&mut moved);
+        assert!(rel(got, want) < 1e-2, "centre {first_centre}: {got} vs {want}");
+    }
+}
+
+/// `loft-circles-leave-angle-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a 40 x 40 x 5 block
+/// from z = 10, and a loft from a circle of radius 5 (z = 0) to one of radius R (z = 10) joined
+/// to it, leaving the first at 60 degrees. R was changed from 6 to 10 mm, where 0.69.0 refused
+/// the loft: between the quarters' ends its turn was 1.41 times too large, and turned the wall
+/// into the circle's plane.
+///
+/// Turned alike all round, the wall is the surface of revolution of the cubic Hermite from
+/// (r, z) = (5, 0) with the derivative (5 cos 60 + 10 sin 60, 10 cos 60 - 5 sin 60) to (10, 10)
+/// with (5, 10). Its volume is `pi ∫ r² z' dt`, of degree 8 in `t`: 2249.316941337 by Simpson's
+/// rule on 4000 steps, beside the block's 8000.
+#[test]
+fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-circles-leave-angle-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
 }

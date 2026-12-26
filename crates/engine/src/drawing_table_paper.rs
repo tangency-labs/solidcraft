@@ -20,7 +20,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::bom::{self, Tree};
 use solidcraft_doc::drawing::balloon::balloons_by_row;
 use solidcraft_doc::drawing::table::{Corner, Kind, Place, SheetTable};
@@ -205,7 +205,7 @@ fn corner_of(place: Place, heading: Heading, size: Vec2, space: Aabb2) -> Vec2 {
 
 /// `record`'s rows: a revision table's from the drawing's revisions; a parts list's from the design
 /// it lists, each with how many balloons point at it, or why it can't be listed.
-fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result<Vec<Row>, String> {
+pub(crate) fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result<Vec<Row>, String> {
     let list = match &record.kind {
         Kind::Revision => return Ok(d.revisions.table_rows(d.revisions.per_sheet.then_some(record.sheet))),
         Kind::PartsList(list) => list,
@@ -219,7 +219,8 @@ fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result
     let listed = bom::list_with(&mut tree, &request, true).map_err(|e| e.to_string())?;
     let reading = d.balloons_by_list();
     let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, &tree).into_iter().collect();
-    let mut rows = list.rows(&listed, s.doc.drawing_units(d));
+    let hardware = if list.hardware { tree.press_in_hardware(&listed) } else { Vec::new() };
+    let mut rows = list.rows_with(&listed, s.doc.drawing_units(d), &hardware);
     for row in &mut rows {
         let count = row.fields.get("item").and_then(|item| counts.get(item)).copied().unwrap_or(0);
         row.fields.insert(BALLOONED.to_string(), count.to_string());

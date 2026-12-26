@@ -1,0 +1,22 @@
+[
+  {"note": "Extrude can define a variable from a bare name. The variable and the feature share one undo step."},
+  {"call": "engine.execute", "params": {"command": "sketch.create", "params": {"plane": "XY"}}},
+  {"call": "engine.execute", "params": {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [40, 20]}}},
+  {"call": "engine.execute", "params": {"command": "sketch.finish", "params": {}}},
+  {"start": "solid.extrude"},
+  {"text": "depth"},
+  {"until": {"shown_handles": ["dialog:create_variable"]}},
+  {"text": " + 5 mm"},
+  {"expect": {"dialog": "distance: \"depth + 5 mm\"", "hidden_handles": ["dialog:create_variable"]}},
+  {"key": "A", "cmd": true},
+  {"text": "depth"},
+  {"until": {"shown_handles": ["dialog:create_variable"]}},
+  {"click": {"handle": "dialog:create_variable"}},
+  {"expect": {"dialog": "distance: \"depth = 1\"", "query": {"command": "parameters.list", "params": {"filter": "user"}, "path": ["count"], "value": 0}}},
+  {"text": "10 mm"},
+  {"expect": {"dialog": "distance: \"depth = 10 mm\""}},
+  {"click": {"handle": "dialog:OK"}},
+  {"until": {"dialog": null, "bodies": 1, "features": 2, "param": {"depth": 10}, "volume": 8000, "errors": 0}},
+  {"key": "Z", "cmd": true},
+  {"expect": {"features": 1, "bodies": 0, "query": {"command": "parameters.list", "params": {"filter": "user"}, "path": ["count"], "value": 0}}}
+]

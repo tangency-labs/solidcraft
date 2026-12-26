@@ -1,6 +1,6 @@
 use super::*;
-use serde_json::json;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
+use solidcraft_derive::json;
 use solidcraft_sketch::{CurveKind, LinkGeom, LinkKind, LinkSource};
 
 fn line(sk: &mut Sketch, y: f64) -> usize {
@@ -31,6 +31,7 @@ fn sampler_keeps_style_precedence_hidden_references_text_and_disjoint_parts() {
                 height: 2.,
                 angle: 0.,
                 font: None,
+                color: None,
                 style: Default::default(),
                 exprs: Default::default(),
             },
@@ -77,6 +78,32 @@ fn sampler_keeps_style_precedence_hidden_references_text_and_disjoint_parts() {
     assert_eq!(finished[4].1, colors::SKETCH_DONE);
     assert_eq!(finished[5].1, colors::SKETCH_DONE);
     assert!(sk.link(&projected).is_some() && sk.link(&text).is_some());
+}
+
+/// In an active sketch, a fully constrained construction curve takes the constrained colour
+/// (`SKETCH_FIXED`) while staying dashed (`construction = true`), so constrained and
+/// unconstrained construction lines can be told apart. In a finished sketch it returns to
+/// `SKETCH_CONSTRUCTION`.
+#[test]
+fn constrained_construction_curves_use_fixed_colour_and_stay_dashed() {
+    let mut sk = Sketch::new();
+    let free = line(&mut sk, 0.);
+    sk.curves[free].construction = true;
+    let constrained = line(&mut sk, 1.);
+    sk.curves[constrained].construction = true;
+    let determined = [false, true];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+
+    let active = sketch_lines_with_sampler(&sk, &Plane::XY, true, &determined, sample);
+    assert_eq!(active[free].1, colors::SKETCH_CONSTRUCTION);
+    assert!(active[free].2, "unconstrained construction stays dashed");
+    assert_eq!(active[constrained].1, colors::SKETCH_FIXED);
+    assert!(active[constrained].2, "constrained construction stays dashed");
+
+    let finished = sketch_lines_with_sampler(&sk, &Plane::XY, false, &determined, sample);
+    assert_eq!(finished[free].1, colors::SKETCH_CONSTRUCTION);
+    assert_eq!(finished[constrained].1, colors::SKETCH_CONSTRUCTION);
+    assert!(finished[constrained].2);
 }
 
 /// Construction Geometries hides the `construction` line type and nothing else. Centerlines
@@ -158,6 +185,28 @@ fn spline_tangent_guides_are_hidden_from_normal_sketch_drawing_and_extend_both_s
         vec![vec![Vec3::ZERO, Vec3::X]]
     });
     assert!(!sampled.contains(&helper), "tangent guides are drawn only by the selected-spline viewport path");
+}
+
+#[test]
+fn an_arcs_virtual_corner_extension_is_one_dashed_polyline() {
+    // A quarter arc from (6, 0) to (0, 6) and a corner 30 degrees past its end, also on a line:
+    // the arc's extension comes as 5 degree pieces, drawn as one polyline so its dashes run on.
+    let mut sk = Sketch::new();
+    let corner = Vec2::new(-3., 27f64.sqrt());
+    let p = sk.add_point(corner, None).unwrap();
+    let arc = sk.add_arc(Vec2::ZERO, Vec2::new(6., 0.), Vec2::new(0., 6.), [None; 3], None).unwrap();
+    let line = sk.add_line(Vec2::new(-3., 10.), Vec2::new(-3., 8.), None, None, None).unwrap();
+    for c in [arc, line] {
+        sk.add_constraint(solidcraft_sketch::ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+    }
+    let lines = sketch_lines_with_sampler(&sk, &Plane::XY, true, &[], |_, _, _| Vec::new());
+    let ext: Vec<&Vec<Vec3>> =
+        lines.iter().filter(|(_, col, construction)| *col == colors::SKETCH_CONSTRUCTION && *construction).map(|(pts, _, _)| pts).collect();
+    assert_eq!(ext.len(), 2, "one polyline round the arc, one along the line: {ext:?}");
+    assert_eq!(ext[0].len(), 7);
+    assert_eq!(ext[0][0], Vec3::new(corner.x, corner.y, 0.));
+    assert!(ext[0].last().unwrap().dist(Vec3::new(0., 6., 0.)) < 1e-9);
+    assert_eq!(*ext[1], vec![Vec3::new(corner.x, corner.y, 0.), Vec3::new(-3., 8., 0.)]);
 }
 
 #[test]
@@ -281,6 +330,41 @@ fn colored_components_override_appearances_and_restore_them() {
     }
 }
 
+/// Surface Types colours a cylinder's wall in the cylinder colour over the body's own look, keeps
+/// its planar caps in the stock grey, changes nothing in the design, and gives the look back off.
+#[test]
+fn surface_types_colours_faces_by_kind_over_appearances_and_restores_them() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 5, "height": 12, "body_name": "Rod"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Rod"], "color": [220, 60, 40]})).unwrap();
+    let before = serde_json::to_value(&s.doc).unwrap();
+    let cam = Camera::default();
+    let original = scene(&s, &cam).unwrap();
+    assert_eq!(original.meshes[0].color, Rgb(220, 60, 40));
+    assert!(!s.surface_types, "off unless asked for");
+    assert_eq!(s.execute("inspect.surface_types", &json!({})).unwrap()["enabled"], true);
+    assert!(s.surface_types);
+    assert!(s.execute("inspect.surface_types", &json!({"enabled": "yes"})).is_err());
+    let debug = scene(&s, &cam).unwrap();
+    let mesh = &debug.meshes[0];
+    assert_eq!(mesh.color, Palette::DEFAULT.body, "a plane keeps the stock grey, not the body's look");
+    let cylinder = KernelKindColors::DEFAULT.of(2).map(|[r, g, b]| Rgb(r, g, b)).unwrap();
+    let faces = s.execute("model.faces", &json!({"body": "Rod"})).unwrap();
+    let wall = faces["faces"].as_array().unwrap().iter().position(|f| f["surface_type"] == "cylinder").unwrap();
+    assert_eq!(mesh.face_colors, vec![(wall as u32, cylinder, None)], "only the wall has a colour of its own");
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+    // A view keeps its own setting, as with the component colours.
+    let shown = s.inspect();
+    assert!(shown.surface_types);
+    assert_eq!(s.execute("inspect.surface_types", &json!({"enabled": false})).unwrap()["enabled"], false);
+    s.set_inspect(shown);
+    assert!(s.surface_types, "the view's own setting comes back with it");
+    assert_eq!(s.execute("inspect.surface_types", &json!({"enabled": false})).unwrap()["enabled"], false);
+    let restored = scene(&s, &cam).unwrap();
+    assert_eq!(restored.meshes[0].color, original.meshes[0].color);
+    assert_eq!(restored.meshes[0].face_colors, original.meshes[0].face_colors);
+}
+
 #[test]
 fn cycling_component_color_is_saved_undoable_and_shared_by_instances() {
     let mut s = Session::default();
@@ -310,4 +394,251 @@ fn cycling_component_color_is_saved_undoable_and_shared_by_instances() {
     assert!(s.doc.components.iter().filter(|c| c.identification_color == Some(custom)).count() >= 2);
     assert!(s.execute("component.cycle_color", &json!({"component":"missing"})).is_err());
     assert!(s.execute("component.cycle_color", &json!({"component":0})).is_err());
+}
+
+/// #16677: a component takes a colour of its own, or goes back to the automatic one, without the
+/// Component Colors switch moving either way.
+#[test]
+fn a_components_own_color_is_set_and_cleared_and_leaves_the_colored_components_switch_alone() {
+    let mut s = Session::default();
+    let component = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+    let own = |s: &Session| s.doc.components.iter().find(|c| c.id == component).and_then(|c| c.identification_color);
+    let result = s.execute("component.set_color", &json!({"component":component,"color":[12,34,56]})).unwrap();
+    assert_eq!((&result["color"], &result["own"]), (&json!([12, 34, 56]), &json!(true)));
+    assert_eq!(own(&s), Some([12, 34, 56]));
+    assert!(s.colored_components.is_none(), "a colour of its own leaves the 3D view as it was");
+    assert_eq!(component_color(&s, component), None, "so the view tints nothing");
+    // The colour is the component's, so every instance shares it and the design keeps it.
+    s.execute("occurrence.copy", &json!({"component":component,"translate":[20,0,0]})).unwrap();
+    let loaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(loaded.doc.component_identification_color(component), [12, 34, 56]);
+    // "#rrggbb" says the same as [r, g, b].
+    s.execute("component.set_color", &json!({"component":component,"color":"#0c2238"})).unwrap();
+    assert_eq!(own(&s), Some([12, 34, 56]));
+    // No colour: the automatic one, which only Component Colors shows. Undo brings its own back.
+    let result = s.execute("component.set_color", &json!({"component":component})).unwrap();
+    assert_eq!(own(&s), None);
+    assert_eq!((&result["color"], &result["own"]), (&json!(s.doc.component_identification_color(component)), &json!(false)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(own(&s), Some([12, 34, 56]));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(own(&s), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    for refused in [
+        json!({"component":component,"color":[300,0,0]}),
+        json!({"component":component,"color":[0,0]}),
+        json!({"component":component,"color":"not a colour"}),
+        json!({"component":component,"color":{"r":1}}),
+        json!({"component":"missing","color":[1,2,3]}),
+        json!({"component":0,"color":[1,2,3]}),
+    ] {
+        assert!(s.execute("component.set_color", &refused).is_err(), "{refused} is refused");
+    }
+    assert_eq!(own(&s), Some([12, 34, 56]), "a refused call changes nothing");
+}
+
+/// #18115: a finished sketch with its own colour draws its curves in it; without one, in the
+/// finished-sketch colour.
+#[test]
+fn a_sketch_colour_draws_the_finished_sketch_in_it() {
+    let mut sk = Sketch::new();
+    line(&mut sk, 1.);
+    let determined = vec![false; sk.curves.len()];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+    let own = [92, 161, 230];
+    let drawn = |color| sketch_lines_in_own_color(&sk, &Plane::XY, false, &determined, color, sample);
+    assert!(drawn(Some(own)).iter().all(|l| l.1 == Rgb(own[0], own[1], own[2])));
+    assert!(drawn(None).iter().all(|l| l.1 == colors::SKETCH_DONE));
+}
+
+/// Custom text colours apply to finished sketches, but not while the sketch is being edited.
+#[test]
+fn text_curves_use_custom_colors_only_when_finished() {
+    let mut sk = Sketch::new();
+    line(&mut sk, 0.);
+
+    let custom = [230, 92, 161];
+    let text = sk
+        .add_link(
+            LinkKind::Text,
+            LinkSource::Text {
+                text: "A".into(),
+                at: Vec2::ZERO,
+                height: 2.,
+                angle: 0.,
+                font: None,
+                color: Some(custom),
+                style: Default::default(),
+                exprs: Default::default(),
+            },
+            &[LinkGeom::Line(Vec2::new(0., 1.), Vec2::new(2., 1.))],
+        )
+        .unwrap();
+
+    let text_curve = sk.curves.iter().position(|curve| curve.link.as_deref() == Some(text.as_str())).unwrap();
+
+    let mut text_colors = vec![None; sk.curves.len()];
+    text_colors[text_curve] = Some(custom);
+
+    let determined = vec![false; sk.curves.len()];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+
+    let finished = sketch_lines_in_own_color_and_text(&sk, &Plane::XY, false, &determined, None, &text_colors, sample);
+    assert_eq!(finished[0].1, colors::SKETCH_DONE);
+    assert_eq!(finished[1].1, Rgb(custom[0], custom[1], custom[2]));
+
+    let active = sketch_lines_in_own_color_and_text(&sk, &Plane::XY, true, &determined, None, &text_colors, sample);
+    assert_eq!(active[0].1, colors::SKETCH);
+    assert_eq!(active[1].1, colors::SKETCH);
+}
+
+/// #18115: `sketch.set_color` gives a sketch a colour and takes it away; undo and redo step
+/// through both.
+#[test]
+fn a_sketch_colour_is_set_cleared_undone_and_redone() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"name":"Layout"})).unwrap();
+    s.execute("sketch.line", &json!({"points":[[0,0],[10,0]]})).unwrap();
+    let sketch = s.active_sketch.unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let own = [230, 92, 161];
+
+    s.execute("sketch.set_color", &json!({"sketch":"Layout","color":"#e65ca1"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("sketch.set_color", &json!({"sketch":"Layout"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+}
+
+/// #28108: a text's colour is only display. A new one is drawn at once, from the design, while
+/// neither the sketch nor the extrude made from it is built again.
+#[test]
+fn a_new_text_colour_is_drawn_without_building_the_model_again() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "Label"})).unwrap();
+    let text = s.execute("sketch.text", &json!({"text": "I", "at": [0, 0], "height": 10, "color": [255, 0, 0]})).unwrap();
+    let link = text["link"].as_str().unwrap().to_owned();
+    let sketch = s.active_sketch.unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": "Label", "profiles": [0], "distance": 2})).unwrap();
+    s.execute("browser.visibility", &json!({"visible": true, "items": [sketch]})).unwrap();
+    let drawn = |s: &Session, [r, g, b]: [u8; 3]| {
+        let scene = scene(s, &Camera::default()).unwrap();
+        scene.lines.iter().any(|line| line.color == Rgb(r, g, b))
+    };
+    let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+    assert!(drawn(&s, red) && !drawn(&s, blue));
+
+    s.execute("sketch.edit", &json!({"sketch": "Label"})).unwrap();
+    s.execute("sketch.edit_text", &json!({"link": link, "color": blue})).unwrap();
+    assert_eq!(s.model.last_recomputed, 0, "a colour built the sketch again");
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s.model.last_recomputed, 0, "a colour built the extrude again");
+    assert!(drawn(&s, blue) && !drawn(&s, red), "the finished sketch shows the new colour");
+}
+
+#[test]
+fn identification_colors_follow_a_pocket_through_a_second_cut_but_never_reach_the_finish() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":40,"width":30,"height":10,"body_name":"Stock"})).unwrap();
+    s.execute("material.assign", &json!({"bodies":["Stock"],"material":"Steel"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies":["Stock"],"color":"#124578"})).unwrap();
+    s.execute("solid.hole", &json!({"position":[15,15,10],"diameter":16,"depth":3})).unwrap();
+    let pocket = s.doc.features.last().unwrap().id;
+    let grey = Rgb(128, 128, 128);
+    let red = Rgb(255, 0, 0);
+    s.execute("appearance.identification_color", &json!({"feature":pocket,"color":"#ff0000"})).unwrap();
+    s.execute("appearance.identification_color", &json!({"body":"Stock","color":[128,128,128]})).unwrap();
+    let check = |s: &Session| {
+        let view = scene(s, &Camera::default()).unwrap();
+        let body = &view.meshes[0];
+        assert_eq!(body.color, grey);
+        assert_eq!(body.face_colors.len(), 2, "pocket floor and cylindrical wall");
+        assert!(body.face_colors.iter().all(|(_, c, _)| *c == red));
+        let product = crate::product_scene::extract(s).unwrap();
+        assert_eq!(product.meshes[0].color, [18, 69, 120]);
+        assert!(product.meshes[0].faces.is_empty());
+        let exported = s.doc.painted(&s.world_state().unwrap());
+        let solid = &exported.bodies[0].body;
+        assert_eq!(solid.color(), Some([18. / 255., 69. / 255., 120. / 255.]));
+        assert!(solid.paint().is_none_or(|paint| paint.faces.is_empty()));
+    };
+    s.selection.clear();
+    check(&s);
+    s.execute("timeline.edit", &json!({"feature":pocket,"set":{"diameter":"14 mm"}})).unwrap();
+    s.selection.clear();
+    check(&s);
+    s.execute("solid.hole", &json!({"position":[15,15,7],"diameter":6,"depth":7})).unwrap();
+    s.execute("body.rename", &json!({"body":"Stock","name":"Flange"})).unwrap();
+    s.selection.clear();
+    check(&s);
+    assert_eq!(s.doc.body_material("Flange"), "Steel");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(s.colored_components.is_none());
+    let finish = scene(&s, &Camera::default()).unwrap();
+    assert_eq!(finish.meshes[0].color, Rgb(18, 69, 120));
+    assert!(finish.meshes[0].face_colors.is_empty());
+    s.execute("inspect.colored_components", &json!({"enabled":true})).unwrap();
+    check(&s);
+    for target in [json!({"component":0}), json!({"body":"Flange"})] {
+        let mut override_color = target.clone();
+        override_color["color"] = json!("#334455");
+        override_color["uniform"] = json!(true);
+        s.execute("appearance.identification_color", &override_color).unwrap();
+        let uniform = scene(&s, &Camera::default()).unwrap();
+        assert_eq!(uniform.meshes[0].color, Rgb(51, 68, 85));
+        assert!(uniform.meshes[0].face_colors.is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        check(&s);
+    }
+    s.execute("appearance.identification_color", &json!({"feature":pocket})).unwrap();
+    assert!(scene(&s, &Camera::default()).unwrap().meshes[0].face_colors.is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    check(&s);
+    // Trim off the end of the forging. Both halves keep the stock colour.
+    s.execute("solid.split_body", &json!({"body":"Flange","plane":{"origin":[30,0,0],"normal":[1,0,0]}})).unwrap();
+    s.selection.clear();
+    let split = scene(&s, &Camera::default()).unwrap();
+    assert_eq!(split.meshes.len(), 2);
+    assert!(split.meshes.iter().all(|body| body.color == grey));
+    let faces: Vec<_> = split.meshes.iter().flat_map(|b| b.face_colors.iter().map(|(_, c, _)| *c)).collect();
+    assert_eq!(faces, [red, red]);
+}
+
+#[test]
+fn identification_colors_keep_local_assignments_under_a_uniform_assembly() {
+    let mut s = Session::default();
+    let parent = s.execute("component.create", &json!({"name":"Assembly"})).unwrap()["component"].as_u64().unwrap();
+    let child = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    s.execute("solid.box", &json!({"length":30,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    s.selection.clear();
+    let color = |s: &Session| scene(s, &Camera::default()).unwrap().meshes[0].color;
+    s.execute("appearance.identification_color", &json!({"component":parent,"color":"#112233"})).unwrap();
+    assert_eq!(color(&s), Rgb(17, 34, 51));
+    s.execute("component.set_color", &json!({"component":child,"color":"#aabbcc"})).unwrap();
+    s.execute("appearance.identification_color", &json!({"component":parent,"color":"#010203"})).unwrap();
+    assert_eq!(color(&s), Rgb(170, 187, 204));
+    s.execute("appearance.identification_color", &json!({"component":parent,"color":"#010203","uniform":true})).unwrap();
+    assert_eq!(color(&s), Rgb(1, 2, 3));
+    s.execute("appearance.identification_color", &json!({"component":parent})).unwrap();
+    assert_eq!(color(&s), Rgb(170, 187, 204));
+    let before = s.doc.to_json();
+    for invalid in [
+        json!({}),
+        json!({"body":"Missing"}),
+        json!({"feature":99999}),
+        json!({"component":99999}),
+        json!({"body":"Plate","component":child}),
+        json!({"body":"Plate","color":[256,0,0]}),
+        json!({"body":"Plate","uniform":true}),
+    ] {
+        assert!(s.execute("appearance.identification_color", &invalid).is_err(), "{invalid}");
+        assert_eq!(s.doc.to_json(), before);
+    }
 }

@@ -1,0 +1,56 @@
+{
+  "scope": "largest original Opus optical shell from preserved archive, recentered alone in a synthetic witness chart",
+  "glass_triangles": 89600,
+  "runtime_certification_requires_exact_plane_keys": true,
+  "directional_straight_shadow_compatibility_only": true,
+  "normal_host_admission_unchanged": true,
+  "no_float64_authoring_mesh_published": true,
+  "full_opus_rendered": false,
+  "resolution": [
+    384,
+    248
+  ],
+  "samples": 24,
+  "radeon": {
+    "timers": {
+      "authored-shell": {
+        "prepare_s": 0.594,
+        "total_s": 2.199
+      },
+      "shadow-flag-control": {
+        "prepare_s": 0.567,
+        "total_s": 1.722
+      }
+    },
+    "shadow_flag_changed_pixels_gt_0_01": 10207,
+    "maximum_linear_difference": 0.5528189539909363,
+    "unchanged_alpha": true
+  },
+  "software": {
+    "timers": {
+      "authored-shell": {
+        "prepare_s": 0.56,
+        "total_s": 15.203
+      },
+      "shadow-flag-control": {
+        "prepare_s": 0.555,
+        "total_s": 12.456
+      }
+    },
+    "shadow_flag_changed_pixels_gt_0_01": 10206,
+    "maximum_linear_difference": 0.5528189539909363,
+    "unchanged_alpha": true
+  },
+  "same_backend_previous_fixture_byte_identical_exports": {
+    "radeon": {
+      "tiles": 5,
+      "aging": 32,
+      "hdri": 10
+    },
+    "software": {
+      "tiles": 5,
+      "aging": 32,
+      "hdri": 10
+    }
+  }
+}

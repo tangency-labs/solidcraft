@@ -23,7 +23,7 @@ struct TestBin {
 
 /// The kernel's boolean property tests draw new random inputs every run, so CI runs them only in
 /// its nightly property-tests job, and so does this unless `SOLIDCRAFT_PROPERTY_TESTS` is set.
-const PROPERTY_TESTS: &str = "solidcraft-kernel::boolean_props";
+const PROPERTY_TESTS: &str = "solidcraft-kernel-solidcore::boolean_props";
 
 /// The tests CI's gate (`cargo xtask known-failing`) lets fail: those known to fail today and
 /// the flaky ones in quarantine, by nextest's `<binary id>::<test name>`.
@@ -64,8 +64,19 @@ pub fn run(cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>
         batches.push(side.into_iter().map(|(label, c)| (label, c, None)).collect());
     }
     let graded_args = graded_args(test_args);
+    let mut one_at_a_time = Vec::new();
     for b in &bins {
-        batches.push(vec![(b.label.clone(), binary_command(b, &graded_args, split), Some(b.id.clone()))]);
+        match gpu_path_split(&b.id, test_args, std::env::var_os("RUST_TEST_THREADS").is_some()) {
+            Some((rest, alone)) => {
+                batches.push(vec![(b.label.clone(), binary_command(b, &[&graded_args[..], &rest[..]].concat(), split), Some(b.id.clone()))]);
+                let label = format!("{} (one at a time)", b.label);
+                one_at_a_time.push((label, binary_command(b, &[&graded_args[..], &alone[..]].concat(), split), Some(b.id.clone())));
+            }
+            None => batches.push(vec![(b.label.clone(), binary_command(b, &graded_args, split), Some(b.id.clone()))]),
+        }
+    }
+    if !one_at_a_time.is_empty() {
+        batches.push(one_at_a_time);
     }
     let jobs = limit.unwrap_or(batches.len()).min(batches.len());
     let split_note = split.map_or(String::new(), |t| format!("; {t} test threads and matrix workers per binary unless overridden"));
@@ -94,6 +105,36 @@ pub fn run(cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>
     );
     println!("test: {} binaries in {:.1}s", bins.len(), start.elapsed().as_secs_f64());
     if failed.is_empty() { Ok(()) } else { Err(format!("failed: {}", failed.join(", "))) }
+}
+
+/// The tests nextest's `gpu-path` test group runs one at a time (`.config/nextest.toml`): the
+/// GPU path tracer's, which each open a device of their own and compile its pipelines, and one
+/// ui-egui test that drives a progressive render. libtest knows no test groups, so without this
+/// they run with every test thread at once, beside the other binaries on the GPU (#9040). Each
+/// entry is the binary's id, the libtest filter, and whether the filter names one test exactly.
+const GPU_PATH: [(&str, &str, bool); 2] = [
+    ("solidcraft-gpu", "path::", false),
+    ("solidcraft-ui-egui", "render_workspace::tests::progressive_image_controls_route_to_the_registered_host", true),
+];
+
+/// The test arguments a caller may pass and still have the `gpu-path` tests run apart: flags that
+/// take no value and select no tests by name.
+const SPLIT_KEEPS: [&str; 6] = ["--nocapture", "--show-output", "--ignored", "--include-ignored", "--quiet", "-q"];
+
+/// For a binary with tests in the `gpu-path` group: the arguments that leave them out of its
+/// usual run, and those that run only them, on one test thread. `None` for any other binary, and
+/// when the caller chose tests or threads itself, in `test_args` or with `RUST_TEST_THREADS`
+/// (`caller_threads`): an explicit thread count wins, and libtest joins several filters with
+/// "or", so adding one to the caller's would run tests the caller left out.
+fn gpu_path_split(id: &str, test_args: &[&str], caller_threads: bool) -> Option<(Vec<&'static str>, Vec<&'static str>)> {
+    if caller_threads || !test_args.iter().all(|a| SPLIT_KEEPS.contains(a)) {
+        return None;
+    }
+    let (_, filter, exact) = GPU_PATH.iter().find(|(bin, _, _)| *bin == id)?;
+    let exact = if *exact { &["--exact"][..] } else { &[] };
+    let rest = [exact, &["--skip", filter]].concat();
+    let alone = [exact, &[*filter, "--test-threads", "1"]].concat();
+    Some((rest, alone))
 }
 
 /// The arguments a graded binary gets: the caller's, with `--format pretty` added unless the
@@ -349,8 +390,8 @@ pub fn doc_tests(cargo_args: &[&str], test_args: &[&str]) -> (String, Command) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Allowed, TEST_STACK, TestBin, binary_command, binary_id, budget_env, failed_count, failures, grade, graded_args, job_limit, package_name,
-        passes, run_bounded, stack_env, thread_split,
+        Allowed, GPU_PATH, TEST_STACK, TestBin, binary_command, binary_id, budget_env, failed_count, failures, gpu_path_split, grade, graded_args,
+        job_limit, package_name, passes, run_bounded, stack_env, thread_split,
     };
     use std::ffi::OsStr;
     use std::path::Path;
@@ -489,6 +530,41 @@ mod tests {
         assert_eq!(c.get_current_dir(), Some(Path::new(".")));
         assert_eq!(env_of(&c, "CARGO_MANIFEST_DIR").as_deref(), Some("."));
         assert_eq!(c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), ["--exact", "x"]);
+    }
+
+    #[test]
+    fn gpu_path_tests_run_one_at_a_time_apart_from_the_rest_of_their_binary() {
+        let (rest, alone) = gpu_path_split("solidcraft-gpu", &[], false).unwrap();
+        assert_eq!(rest, ["--skip", "path::"]);
+        assert_eq!(alone, ["path::", "--test-threads", "1"]);
+        let (rest, alone) = gpu_path_split("solidcraft-ui-egui", &["--nocapture"], false).unwrap();
+        let test = "render_workspace::tests::progressive_image_controls_route_to_the_registered_host";
+        assert_eq!(rest, ["--exact", "--skip", test]);
+        assert_eq!(alone, ["--exact", test, "--test-threads", "1"]);
+        assert_eq!(gpu_path_split("solidcraft-engine", &[], false), None);
+        assert_eq!(gpu_path_split("solidcraft-gpu::depth", &[], false), None, "only the library holds the path tests");
+        for caller in [&["path::tracer"][..], &["--exact", "x"], &["--test-threads", "4"], &["--skip", "slow"]] {
+            assert_eq!(gpu_path_split("solidcraft-gpu", caller, false), None, "{caller:?} chose tests or threads");
+        }
+        assert_eq!(gpu_path_split("solidcraft-gpu", &[], true), None, "RUST_TEST_THREADS chose the threads");
+    }
+
+    #[test]
+    fn gpu_path_matches_the_nextest_group() {
+        let config = std::fs::read_to_string(crate::root().join(".config/nextest.toml")).unwrap();
+        let group = config.split("[[profile.ci.overrides]]").find(|o| o.contains("test-group = \"gpu-path\"")).unwrap();
+        let filter = group.split("filter = \"\"\"").nth(1).and_then(|f| f.split("\"\"\"").next()).unwrap();
+        let mut terms: Vec<String> = filter.split('|').map(|t| t.split_whitespace().collect::<String>()).collect();
+        let mut expected: Vec<String> = GPU_PATH
+            .iter()
+            .map(|(bin, test, exact)| {
+                let test = if *exact { format!("={test}") } else { format!("/^{test}/") };
+                format!("(package(={bin})&test({test}))")
+            })
+            .collect();
+        terms.sort();
+        expected.sort();
+        assert_eq!(terms, expected, "GPU_PATH and the gpu-path group in .config/nextest.toml must name the same tests");
     }
 
     fn allowed() -> Allowed {

@@ -1,0 +1,47 @@
+{
+  "ar": {
+    "sketch.cloud_snap_badge": "مسح",
+    "sketch.cloud_snap_off_plane": "{distance} خارج مستوى الرسم",
+    "ui.palette_snap_to_point_clouds": "الالتقاط إلى السحب النقطية"
+  },
+  "de": {
+    "sketch.cloud_snap_badge": "Scan",
+    "sketch.cloud_snap_off_plane": "{distance} neben der Skizzenebene",
+    "ui.palette_snap_to_point_clouds": "An Punktwolken fangen"
+  },
+  "en": {
+    "sketch.cloud_snap_badge": "Scan",
+    "sketch.cloud_snap_off_plane": "{distance} off the sketch plane",
+    "ui.palette_snap_to_point_clouds": "Snap to point clouds"
+  },
+  "es": {
+    "sketch.cloud_snap_badge": "Escaneo",
+    "sketch.cloud_snap_off_plane": "{distance} fuera del plano del boceto",
+    "ui.palette_snap_to_point_clouds": "Ajustar a nubes de puntos"
+  },
+  "he": {
+    "sketch.cloud_snap_badge": "סריקה",
+    "sketch.cloud_snap_off_plane": "{distance} מחוץ למישור הסקיצה",
+    "ui.palette_snap_to_point_clouds": "הצמדה לענני נקודות"
+  },
+  "ja": {
+    "sketch.cloud_snap_badge": "スキャン",
+    "sketch.cloud_snap_off_plane": "スケッチ平面から {distance}",
+    "ui.palette_snap_to_point_clouds": "点群にスナップ"
+  },
+  "ko": {
+    "sketch.cloud_snap_badge": "스캔",
+    "sketch.cloud_snap_off_plane": "스케치 평면에서 {distance} 떨어짐",
+    "ui.palette_snap_to_point_clouds": "점군에 스냅"
+  },
+  "vi": {
+    "sketch.cloud_snap_badge": "Quét",
+    "sketch.cloud_snap_off_plane": "Cách mặt phẳng phác thảo {distance}",
+    "ui.palette_snap_to_point_clouds": "Bắt dính vào đám mây điểm"
+  },
+  "zh": {
+    "sketch.cloud_snap_badge": "扫描",
+    "sketch.cloud_snap_off_plane": "距草图平面 {distance}",
+    "ui.palette_snap_to_point_clouds": "捕捉到点云"
+  }
+}

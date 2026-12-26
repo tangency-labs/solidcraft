@@ -1,0 +1,1 @@
+decides which welds a drag of some parts carries along by the beads' mesh points' distance to the parts left behind (welds #35311: move to solidcore)

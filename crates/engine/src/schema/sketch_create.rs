@@ -15,11 +15,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 
 use super::check::{located, parse_issue, whole};
 use super::motion::require;
@@ -368,7 +368,9 @@ pub struct PointXY(pub Vec2);
 
 impl<'de> Deserialize<'de> for PointXY {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(PointXY).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(PointXY)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -550,7 +552,38 @@ impl JsonSchema for Periodic {
         "Periodic".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "Close the spline. A fit spline passes smoothly through its points (cubic, at least 3 distinct points); a control point spline wraps its control polygon into a loop (degree 3 or 5, at least degree + 1 points). Default: false.", "type": "boolean"})
+        json_schema!({"description": "Close the spline. A fit spline passes smoothly through its points (cubic, at least 3 distinct points); a control point spline wraps its control polygon into a loop (degree 3 to 9, at least degree + 1 points). Default: false.", "type": "boolean"})
+    }
+}
+
+/// `degree` of `sketch.spline.control_point`, as `spline_cv3` reads it (#12323): a whole number
+/// from 1 to 9 (`null` too is refused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplineDegree(pub u8);
+
+impl<'de> Deserialize<'de> for SplineDegree {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_u64()
+            .and_then(|d| u8::try_from(d).ok())
+            .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
+            .map(SplineDegree)
+            .ok_or_else(|| D::Error::custom(whole("`degree` must be a whole number from 1 to 9")))
+    }
+}
+
+impl JsonSchema for SplineDegree {
+    fn schema_name() -> Cow<'static, str> {
+        "SplineDegree".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "The spline's degree: 3 is a cubic. A spline with fewer than degree + 1 control points takes the highest degree they allow; a closed one takes degree 3 to 9. Default: 3.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": cad_values::MAX_BEZIER_DEGREE,
+            "default": 3
+        })
     }
 }
 
@@ -628,7 +661,7 @@ impl<'de> Deserialize<'de> for ArcEnd {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(id) => Ok(ArcEnd::Point(id)),
-            v => params::vec2(&v).map(ArcEnd::At).ok_or_else(|| D::Error::custom("must be a point [x, y]")),
+            v => params::vec2(&v).map(ArcEnd::At).ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)")),
         }
     }
 }
@@ -780,14 +813,16 @@ fn three_tangent_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = slot_center_required)]
 pub struct SlotCenterPointParams {
-    /// The slot's centre, [x, y] in mm.
+    /// The slot's centre, [x, y] in mm. A coordinate typed as an expression over the design's
+    /// parameters fixes the centre where they put it, so the slot follows them.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PointXY")]
-    pub center: Option<PointXY>,
-    /// The centre of one end arc, [x, y] in mm; the other end is its mirror image through `center`.
+    #[schemars(with = "CornerPoint")]
+    pub center: Option<CornerPoint>,
+    /// The centre of one end arc, [x, y] in mm, given as `center` is; the other end is its mirror
+    /// image through `center`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PointXY")]
-    pub end: Option<PointXY>,
+    #[schemars(with = "CornerPoint")]
+    pub end: Option<CornerPoint>,
     /// The slot's width, in mm: a number, or an expression over the design's parameters, which
     /// makes the width a dimension driven by them. Positive.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -926,6 +961,16 @@ impl JsonSchema for ArcSlotCenterParams {
     }
 }
 
+/// Why a minor radius is refused: 0 or less is not positive; a positive one is refused only for
+/// lying outside 1e-9 to 1e8 mm.
+pub(crate) fn minor_radius_problem(r: f64) -> &'static str {
+    if r.is_finite() && r > 0.0 {
+        "the minor radius must be between 1e-9 and 1e8 (more than 1e-9, less than 1e8)"
+    } else {
+        "the minor radius must be positive"
+    }
+}
+
 /// The minor radius of an ellipse, as `sketch.ellipse` reads it: a number of mm above 0, or
 /// text that is an expression over the design's parameters. Whether an expression evaluates to
 /// a positive size is the handler's to check. Kept as given.
@@ -943,7 +988,8 @@ impl<'de> Deserialize<'de> for MinorRadius {
         }
         match v.as_f64().and_then(params::finite) {
             Some(r) if r > 1e-9 && r < 1e8 => Ok(MinorRadius(v)),
-            _ => Err(D::Error::custom(whole("the minor radius must be positive"))),
+            Some(r) => Err(D::Error::custom(whole(minor_radius_problem(r)))),
+            None => Err(D::Error::custom(whole("the minor radius must be positive"))),
         }
     }
 }
@@ -1010,12 +1056,13 @@ pub struct EllipseKeys {
     #[schemars(with = "CornerPoint")]
     pub major: Option<CornerPoint>,
     /// The minor radius in mm: a number, or an expression over the design's parameters, which
-    /// makes it a dimension driven by them. Wins over `minor`, which is then not read.
+    /// makes it a dimension driven by them. With `minor` too, both must describe the same ellipse
+    /// (to 1e-4 of the size), else the command is refused.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MinorRadius")]
     pub minor_radius: Option<MinorRadius>,
-    /// Without `minor_radius`: a point [x, y] in mm the ellipse passes through on its minor side;
-    /// it must lie within the span of the major axis.
+    /// A point [x, y] in mm the ellipse passes through on its minor side; it must lie within the
+    /// span of the major axis.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MinorPoint")]
     pub minor: Option<MinorPoint>,
@@ -1038,9 +1085,9 @@ fn ellipse_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["minor"]}, {"required": ["minor_radius"]}]));
 }
 
-/// `sketch.ellipse`'s parameters: [`EllipseKeys`], with `minor` left unread when there is a
-/// `minor_radius`, and a `minor_radius` that is neither a number nor text left unread, as the
-/// handler does.
+/// `sketch.ellipse`'s parameters: [`EllipseKeys`]. `minor` isn't checked here when there is a
+/// `minor_radius`: the handler compares the two. A `minor_radius` that is neither a number nor
+/// text is left unread, as the handler does.
 #[derive(Debug)]
 pub struct EllipseParams(pub EllipseKeys);
 
@@ -1235,8 +1282,36 @@ pub struct ToleranceSplineResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Draw a control point spline: a cubic one (`sketch.spline.control_point`) or one of degree 5
-/// (`sketch.spline.control_point_5`), shaped by its control points.
+/// Draw a control point spline (`sketch.spline.control_point`) of a degree from 1 to 9, a cubic
+/// by default, shaped by its control points (#12323).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = points_required)]
+pub struct ControlPointDegreeSplineParams {
+    /// The control points.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SplinePoints")]
+    pub points: Option<SplinePoints>,
+    /// The degree, from 1 to 9. Default: 3, a cubic.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SplineDegree")]
+    pub degree: Option<SplineDegree>,
+    /// Close the control polygon into a loop. Default: false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Periodic")]
+    pub periodic: Option<Periodic>,
+    /// Make it construction geometry. Default: false.
+    #[serde(default)]
+    pub construction: Option<bool>,
+    /// Create the spline's selectable construction sides in the same edit. Default: false.
+    #[serde(default)]
+    pub control_polygon: Option<bool>,
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+/// Draw a control point spline of degree 5 (`sketch.spline.control_point_5`), shaped by its
+/// control points.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = points_required)]
 pub struct ControlPointSplineParams {
@@ -1273,6 +1348,7 @@ pub struct ControlKnotsSplineParams {
     #[schemars(with = "SplinePoints")]
     pub points: Option<SplinePoints>,
     /// The degree: 1 to 9.
+    #[schemars(range(min = 1, max = 9))]
     pub degree: u8,
     /// The clamped knot vector: points + degree + 1 non-decreasing numbers, the first and last
     /// degree + 1 equal to the domain's ends, no interior knot repeated more than degree times.
@@ -1311,6 +1387,9 @@ pub struct BlendCurveParams {
     /// g1 (the default), g2, g3 or g4.
     #[serde(default)]
     pub continuity: Option<BlendContinuity>,
+    /// Make the blend curve construction geometry, which is not part of a profile. Default: false.
+    #[serde(default)]
+    pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -1471,6 +1550,7 @@ fn text_height<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Erro
             return refuse("`height` must be a length in mm, or an expression");
         }
         match v.as_f64() {
+            Some(h) if h >= 1e5 => refuse("`height` must be less than 100000 mm"),
             Some(h) if !(h > 1e-6 && h < 1e5) => refuse("`height` must be positive"),
             _ => Ok(v),
         }
@@ -1494,6 +1574,19 @@ fn text_font<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
     nullable(d, |v| match v {
         Value::String(f) => Ok(f),
         _ => refuse("`font` must be a font family name or a font file path"),
+    })
+}
+
+/// A text's RGB colour; null restores the theme colour.
+fn text_color<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<[u8; 3]>>, D::Error> {
+    Option::<[u8; 3]>::deserialize(d).map(Some)
+}
+
+fn text_color_schema(generator: &mut SchemaGenerator) -> Schema {
+    let color = generator.subschema_for::<[u8; 3]>();
+    json_schema!({
+        "description": "The text's RGB colour (0–255); null restores the theme colour. When editing, left out keeps the current colour.",
+        "anyOf": [color, {"type": "null"}]
     })
 }
 
@@ -1528,6 +1621,18 @@ fn word_pattern(words: &[&str]) -> String {
 
 fn text_align_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "pattern": word_pattern(&["left", "center", "centre", "right"])})
+}
+
+/// A text's `vertical_align`: the words the handler takes, either case.
+fn text_vertical_align<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    nullable(d, |v| match v {
+        Value::String(a) if matches!(a.trim().to_ascii_lowercase().as_str(), "baseline" | "top" | "middle" | "center" | "centre" | "bottom") => Ok(a),
+        _ => refuse("`vertical_align` must be baseline, top, middle or bottom"),
+    })
+}
+
+fn text_vertical_align_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "string", "pattern": word_pattern(&["baseline", "top", "middle", "center", "centre", "bottom"])})
 }
 
 /// A text's `letter_spacing`: a number of mm, or an expression.
@@ -1568,7 +1673,7 @@ fn text_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TextKeys {
-    /// The words, at most 4096 characters, `\n` breaking lines; not blank. Not with
+    /// The words, at most 1000 characters, `\n` breaking lines; not blank. Not with
     /// `text_expression`. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_words", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_words_schema")]
@@ -1598,11 +1703,17 @@ pub struct TextKeys {
     #[schemars(schema_with = "text_angle_schema")]
     pub angle: Option<Value>,
     /// An installed font's family or full name, or a .ttf or .otf file path (`~` and `%VAR%`
-    /// expand); empty: the built-in Liberation Sans. Default: the built-in font. When editing,
-    /// kept when left out.
+    /// expand). Use `=LabelFont` to follow a text parameter naming an installed family.
+    /// Empty selects the built-in Liberation Sans (the default). Omit to keep the current
+    /// choice when editing. Choosing a literal font removes the parameter reference.
     #[serde(default, deserialize_with = "text_font", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub font: Option<String>,
+    /// The text's RGB colour (0–255); `null` restores the theme colour.
+    /// When editing, kept when left out.
+    #[serde(default, deserialize_with = "text_color", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_color_schema")]
+    pub color: Option<Option<[u8; 3]>>,
     /// An installed family's bold face. Default: false. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_bold", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -1622,6 +1733,11 @@ pub struct TextKeys {
     #[serde(default, deserialize_with = "text_align", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_align_schema")]
     pub align: Option<String>,
+    /// The block of lines against `at`, or the path: baseline (the first line's), top, middle (or
+    /// center, centre) or bottom, either case. Default: baseline. When editing, kept when left out.
+    #[serde(default, deserialize_with = "text_vertical_align", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_vertical_align_schema")]
+    pub vertical_align: Option<String>,
     /// Extra space between letters: a number of mm or an expression. Default: 0. When editing,
     /// kept when left out.
     #[serde(default, deserialize_with = "text_letter_spacing", skip_serializing_if = "Option::is_none")]
@@ -1807,7 +1923,7 @@ impl JsonSchema for EditTextParams {
     }
 }
 
-/// The expressions behind a text's numbers and words.
+/// The expressions behind a text's numbers, words and font family.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct TextExpressions {
     /// `at`'s x.
@@ -1831,6 +1947,9 @@ pub struct TextExpressions {
     /// The words (`text_expression`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The name of the text parameter supplying the font family, without the leading `=`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 
 /// One text made or changed.
@@ -1859,6 +1978,9 @@ pub struct TextResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// Warnings about the text, such as characters the chosen font lacks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What `sketch.edit_text` returns for `edits`.
@@ -1872,6 +1994,9 @@ pub struct TextEditsResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// Warnings about the edited texts, such as characters a chosen font lacks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What `sketch.edit_text` returns: one text's result, or each edit's.

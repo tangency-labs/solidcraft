@@ -1,0 +1,33 @@
+{
+  "eu": {
+    "DRAG": "ARRASTATU",
+    "Drag": "Arrastatu",
+    "browser.hidden_by_folder": "{folder} karpetak ezkutatuta. Erakutsi karpeta ikusteko.",
+    "cmd.assembly.drag_scope": "Arrastatzearen irismena",
+    "help.assembly.drag_scope": "Pieza bat arrastatzean zer mugitzen den aukeratzen du: multzo osoa, dagoen azpimultzoa bakarrik, bere juntura bakarrik, edo ezer ez, eta orduan arrastatzeak hautapen-koadroa marrazten du. Nabigazio-barran ere badago.",
+    "navbar.description.drag_scope": "Pieza bat arrastatzean zer mugitzen den aukeratzen du: multzo osoa, dagoen azpimultzoa bakarrik, bere juntura bakarrik, edo ezer ez, eta orduan arrastatzeak hautapen-koadroa marrazten du.",
+    "navbar.drag_scope": "Arrastatzearen irismena",
+    "navbar.drag_scope.assembly": "Multzo osoa",
+    "navbar.drag_scope.heading": "Arrastatzeak zer mugitzen duen",
+    "navbar.drag_scope.joint": "Juntura lokala",
+    "navbar.drag_scope.none": "Ezer ez (hautapen-koadroa)",
+    "navbar.drag_scope.subassembly": "Azpimultzoa",
+    "plugin_error.last_log": "Pluginak gelditu aurretik erregistratu zituen azken lerroak:\n{lines}",
+    "properties.placements": "Kokapenak",
+    "properties.placements_count": "{count} kokapen",
+    "report.back_to_form": "Itzuli formulariora",
+    "ui.drag_scope_subassembly_stays": "Arrastatzea Azpimultzoa gisa ezarrita dago: {name} bere inguruko azpimultzoarekin batera soilik mugitzen da, eta azpimultzoa hori dagoen lekuan geratzen da.",
+    "ui.drawing_section.full": "Osoa",
+    "ui.drawing_section.half": "Erdia",
+    "ui.drawing_section.kind": "Mota",
+    "ui.drawing_section.pick_view": "Hasi ebaketa-lerroa ikuspegi baten gainean edo ondoan",
+    "ui.drawing_section.step_end": "Egin klik amaitzen den lekuan. Shift-ek horizontal edo bertikal mantentzen du.",
+    "ui.drawing_section.step_half_end": "Egin klik amaitzen den lekuan. Lerroak sekzioak begiratzen duen aldearen kontrako aldera biratzen du.",
+    "ui.drawing_section.step_side": "Egin klik sekzioa doan lerroaren aldean.",
+    "ui.drawing_section.step_start": "Egin klik ikuspegi baten gainean edo ondoan, ebaketa-lerroa hasten den lekuan.",
+    "ui.drawing_section.step_turn": "Egin klik ebaketa-lerroa biratzen den lekuan. Shift-ek horizontal edo bertikal mantentzen du.",
+    "ui.drawing_section.title": "Sekzio-bista",
+    "ui.split_body.tool_body_itself": "Zatitu beharreko gorputza ezin da bere zatitze-tresna izan.",
+    "ui.split_body.tool_body_no_face": "Ez da {body} gorputzaren aurpegirik aurkitu. Hautatu bere aurpegi bat zatitze-tresna gisa."
+  }
+}

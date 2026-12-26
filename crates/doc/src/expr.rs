@@ -8,6 +8,7 @@
 //! A unit-less final result takes the expected unit (`2` for an inch parameter is 2 in).
 //! Trigonometric functions take an angle; a unit-less argument is read as degrees.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use crate::DocError;
@@ -205,6 +206,13 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
     ("floor", "floor(x)"),
     ("ceil", "ceil(x)"),
     ("round", "round(x)"),
+    ("if", "if(condition, then, else): `then` when the condition is not 0 (both branches are evaluated)"),
+    ("lt", "lt(a, b): 1 when a < b, else 0 (same units)"),
+    ("le", "le(a, b): 1 when a <= b, else 0"),
+    ("gt", "gt(a, b): 1 when a > b, else 0"),
+    ("ge", "ge(a, b): 1 when a >= b, else 0"),
+    ("eq", "eq(a, b): 1 when a equals b (relative tolerance 1e-9), else 0"),
+    ("ne", "ne(a, b): 1 when a differs from b, else 0"),
     ("exp", "exp(x)"),
     ("sinh", "sinh(x)"),
     ("cosh", "cosh(x)"),
@@ -241,7 +249,7 @@ pub fn unit_info(u: &str) -> Option<(Kind, f64)> {
 /// The spelling `UNITS` lists a unit under. The micro prefix is typed as the micro sign (U+00B5,
 /// what the Option key gives on a Mac) or as the Greek letter mu (U+03BC, what a Greek layout and
 /// most text on the web use): both are a micrometre.
-fn canonical_unit(name: &str) -> &str {
+pub(crate) fn canonical_unit(name: &str) -> &str {
     if name == "\u{3bc}m" { "\u{b5}m" } else { name }
 }
 
@@ -437,7 +445,9 @@ pub fn round_reported(v: f64) -> f64 {
     }
     // `:.11e` keeps 12 significant digits; parsing back gives the f64 nearest that decimal,
     // which serializes as the shortest form that reads back to it.
-    format!("{v:.11e}").parse().unwrap_or(v)
+    // `+ 0.0` turns a negative zero (`-0`, `0 * -3`, the negative of a zero parameter) into a plain zero, which a
+    // reply would otherwise print as `-0.0`.
+    format!("{v:.11e}").parse().unwrap_or(v) + 0.0
 }
 
 fn unit(name: &str) -> Option<Value> {
@@ -489,7 +499,9 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     if s.len() > MAX_LEN {
         return Err(DocError::Expr("expression too long".into()));
     }
-    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    // Each character as the grammar reads it ([`ascii_form`]), at its byte offset in `s`: the
+    // spans still point into the text as typed.
+    let cs: Vec<(usize, char)> = s.char_indices().map(|(b, c)| (b, ascii_form(c))).collect();
     let at = |i: usize| cs.get(i).map(|x| x.0).unwrap_or(s.len());
     let mut i = 0;
     let mut out = Vec::new();
@@ -510,7 +522,18 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     {
         i = cs.iter().position(|(b, _)| *b > eq).unwrap_or(cs.len());
     }
-    while let Some(&(_, c)) = cs.get(i) {
+    // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233):
+    // the bytes from the name to its `=` are left out.
+    let named = halved_definition(s).and_then(|_| {
+        let open = s.len() - s.trim_start().len();
+        let eq = s.get(open + 1..)?.find('=')? + open + 1;
+        Some(open + 1..=eq)
+    });
+    while let Some(&(byte, c)) = cs.get(i) {
+        if named.as_ref().is_some_and(|r| r.contains(&byte)) {
+            i += 1;
+            continue;
+        }
         if c.is_whitespace() {
             i += 1;
         } else if c.is_ascii_digit() || c == '.' || leading_decimal_comma(&cs, i, in_call(&parens), out.last()) {
@@ -551,7 +574,7 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                     }
                 }
             }
-            let t = s.get(at(st)..at(i)).unwrap_or_default();
+            let t: String = cs.get(st..i).map(|ds| ds.iter().map(|(_, c)| *c).collect()).unwrap_or_default();
             let v: f64 = t.replace(',', ".").parse().map_err(|_| DocError::Expr(format!("bad number `{t}`")))?;
             // A mixed number, as imperial sizes are written (`2 1/8"` is 2.125 in, #1802): a whole
             // number, then a proper fraction of whole numbers, is one value, not `2 × 1/8`.
@@ -568,17 +591,33 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
                 i += 1;
             }
-            out.push((Tok::Id(s.get(at(st)..at(i)).unwrap_or_default().to_string()), at(st), at(i)));
-            // A name with dots: a point's coordinate (`p1.x`, `l1.start.x`). The dots are part
-            // of the name, so the name is never a parameter's.
+            // Only .x and .y select sketch coordinates. Keep those as member tokens
+            // even outside sketches. A qualified parameter is one identifier and one
+            // source span for lookup, dependency scans and reference rewrites.
+            let first_end = i;
+            let mut leaf = st;
             while cs.get(i).is_some_and(|(_, c)| *c == '.') && cs.get(i + 1).is_some_and(|(_, c)| c.is_alphabetic() || *c == '_') {
-                out.push((Tok::Op('.'), at(i), at(i + 1)));
                 i += 1;
-                let st = i;
+                leaf = i;
                 while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
                     i += 1;
                 }
-                out.push((Tok::Id(s.get(at(st)..at(i)).unwrap_or_default().to_string()), at(st), at(i)));
+            }
+            let id = |a, b| (Tok::Id(s.get(at(a)..at(b)).unwrap_or_default().to_string()), at(a), at(b));
+            if leaf != st && matches!(s.get(at(leaf)..at(i)), Some("x" | "y")) {
+                out.push(id(st, first_end));
+                let mut dot = first_end;
+                while dot < i {
+                    out.push((Tok::Op('.'), at(dot), at(dot + 1)));
+                    let start = dot + 1;
+                    dot = start;
+                    while dot < i && cs.get(dot).is_some_and(|(_, c)| *c != '.') {
+                        dot += 1;
+                    }
+                    out.push(id(start, dot));
+                }
+            } else {
+                out.push(id(st, i));
             }
         } else if c == '°' {
             out.push((Tok::Id("deg".into()), at(i), at(i + 1)));
@@ -614,10 +653,32 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             out.push((Tok::Op(c), at(i), at(i + 1)));
             i += 1;
         } else {
-            return Err(DocError::Expr(format!("unexpected `{c}`")));
+            // Comparisons are functions here, not operators: name them, or `if(n > 0, …)` reads
+            // as if expressions could not choose at all.
+            let equals = |k: usize| cs.get(k).is_some_and(|(_, d)| *d == '=');
+            let compares = matches!(c, '<' | '>' | '!') || (c == '=' && (equals(i + 1) || i.checked_sub(1).is_some_and(equals)));
+            let hint = if compares { COMPARE_HINT } else { "" };
+            return Err(DocError::Expr(format!("unexpected `{c}`{hint}")));
         }
     }
     Ok(out)
+}
+
+/// Follows the refusal of a comparison operator (`<`, `>`, `!`, `==`).
+const COMPARE_HINT: &str =
+    ": compare with functions, gt(a, b), lt, ge, le, eq or ne (1 when true, else 0), and choose with if(condition, then, else)";
+
+/// The ASCII character a full-width form stands for, as Japanese, Chinese and Korean input
+/// methods type them (#25525): the digits, `.` and `,`, the operators `+ - * / ^ %`, the
+/// parentheses, and the ideographic space. Any other character, letters included, stays as it
+/// is, so names and units keep their rules (`５ ｍｍ` is no unit).
+fn ascii_form(c: char) -> char {
+    match c {
+        // The full-width block mirrors ASCII 0xFEE0 higher.
+        '\u{FF05}' | '\u{FF08}'..='\u{FF19}' | '\u{FF3E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+        '\u{3000}' => ' ',
+        _ => c,
+    }
 }
 
 /// Whether the innermost open parenthesis is a function call's.
@@ -682,6 +743,40 @@ fn lex(s: &str) -> Result<Vec<Tok>, DocError> {
     Ok(lex_spans(s)?.into_iter().map(|(t, _, _)| t).collect())
 }
 
+/// Why `s`, as someone typed it, looks like a number with a thousands separator, naming what it
+/// would be read as: a space inside the digits is a product, as `2 3` is 6 (`1 000` is 0, `2 500`
+/// is 1000), and a second decimal mark starts a number to multiply by (`1,000.5` is 0.5).
+///
+/// Evaluating reads all of these as before, so that a saved design builds as it did. A command
+/// refuses them where the value is given.
+pub fn thousands_separator(s: &str) -> Option<String> {
+    let toks = lex_spans(s).ok()?;
+    let read = |a: usize, b: usize| -> String { s.get(a..b).unwrap_or_default().chars().map(ascii_form).collect() };
+    toks.windows(2).find_map(|pair| {
+        let [(Tok::Num(before), ps, pe), (Tok::Num(_), st, en)] = pair else { return None };
+        let second = read(*st, *en);
+        if pe == st && second.starts_with('.') {
+            let run: String = s.get(*ps..)?.chars().take_while(|c| matches!(ascii_form(*c), '0'..='9' | '.' | ',')).collect();
+            return Some(format!("bad number `{run}`: a number has one decimal mark, and no thousands separator"));
+        }
+        if !s.get(*pe..*st).is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace)) {
+            return None;
+        }
+        let digits = |t: &str| t.chars().take_while(char::is_ascii_digit).count();
+        let first = read(*ps, *pe);
+        let group = second.split(char::is_whitespace).next().unwrap_or_default();
+        if !(1..=3).contains(&first.len()) || digits(&first) != first.len() || digits(group) != 3 {
+            return None;
+        }
+        let prev = s.get(*ps..*pe)?;
+        let by: f64 = group.replace(',', ".").parse().ok()?;
+        Some(format!(
+            "`{prev} {group}` multiplies {prev} by {group} ({}); for {prev}{group} write the digits without a space, and use `*` to multiply",
+            before * by
+        ))
+    })
+}
+
 /// Is the identifier token at `i` a function's name, called (followed by `(`)?
 fn is_call(toks: &[Tok], i: usize) -> bool {
     matches!(toks.get(i + 1), Some(Tok::Op('(')))
@@ -736,7 +831,7 @@ fn scan_references(s: &str) -> Vec<String> {
 }
 
 /// The points an expression reads the coordinate of: the point's name and the coordinate
-/// (`x` or `y`), each once. A name with dots is never a parameter's.
+/// (`x` or `y`), each once. A coordinate is never a parameter reference.
 pub fn point_members(s: &str) -> Vec<(String, String)> {
     // The points are looked up on every solve, over the same expressions: the answers are kept
     // (per thread, bounded) as [`references`] keeps its.
@@ -791,28 +886,64 @@ fn scan_point_members(s: &str) -> Vec<(String, String)> {
 
 /// The expression with every reference to `old` renamed to `new` (text otherwise kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, is_reference)
+    rename_references(s, &|name| (name == old).then_some(new))
+}
+
+/// Substitute original references simultaneously, retaining token boundaries.
+pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) -> String {
+    rename_where(s, lookup, is_reference)
+}
+
+/// Render a diagnostic formula with its parameter names replaced. A definition or point
+/// member has additional user text, and an unknown function name is not safe to share.
+pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
+    if definition(s).is_some() || halved_definition(s).is_some() {
+        return None;
+    }
+    let spans = lex_spans(s).ok()?;
+    let tokens: Vec<_> = spans.iter().map(|(token, _, _)| token.clone()).collect();
+    let mut result = String::with_capacity(s.len());
+    let mut last = 0;
+    for (index, (token, start, end)) in spans.iter().enumerate() {
+        let Tok::Id(name) = token else { continue };
+        if is_member_part(&tokens, index) || (is_call(&tokens, index) && reserved_kind(name) != Some("function")) {
+            return None;
+        }
+        if is_reference(&tokens, index, name) {
+            result.push_str(s.get(last..*start)?);
+            result.push_str(&replace(name));
+            last = *end;
+        }
+    }
+    result.push_str(s.get(last..)?);
+    Some(result)
 }
 
 /// [`rename_reference`] as a build in which `old` was not a unit read the expression: every
 /// `old` that isn't called is renamed (`2 g` was 2 × the parameter `g`). It renames an older
 /// design's parameter named after what is now a unit.
 pub fn rename_word(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, |toks, i, _| !is_call(toks, i))
+    rename_where(s, &|name| (name == old).then_some(new), |toks, i, _| !is_call(toks, i))
 }
 
 /// `s` with each identifier `old` that `rename` (tokens, its index, `old`) picks replaced by `new`.
-fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
+fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
     let Ok(spans) = lex_spans(s) else { return s.to_string() };
     let toks: Vec<Tok> = spans.iter().map(|(t, _, _)| t.clone()).collect();
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     for (i, (t, a, b)) in spans.iter().enumerate() {
         if let Tok::Id(id) = t
-            && id == old
+            && let Some(new) = lookup(id)
             && rename(toks.as_slice(), i, id.as_str())
         {
             out.push_str(s.get(last..*a).unwrap_or_default());
+            // Written straight after a number, a name that starts like an exponent would join it:
+            // `2x` with `x` renamed to `e3` would read as 2000. A space keeps the product.
+            let after_number = i.checked_sub(1).and_then(|k| spans.get(k)).is_some_and(|(t, _, end)| matches!(t, Tok::Num(_)) && end == a);
+            if after_number && joins_number(new, s.get(*a..*b).unwrap_or_default(), s.get(*b..).unwrap_or_default()) {
+                out.push(' ');
+            }
             out.push_str(new);
             last = *b;
         }
@@ -821,8 +952,29 @@ fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &s
     out
 }
 
+/// Whether the name `new`, written where `old` was straight after a number and before `rest`,
+/// would change how that number reads, so that a space has to keep them apart. `e` or `E` and then
+/// a digit, or a sign and a digit, is the number's exponent (`2e3`, `2e+1`). `e` or `E` and then a
+/// sign alone is no exponent, but a mixed number (`2 1/8`) stops being one there
+/// ([`mixed_fraction`]); where `old` stood so already, a space would make it one.
+fn joins_number(new: &str, old: &str, rest: &str) -> bool {
+    // Whether `name` and the text after it start as an exponent, and as what stops a mixed number.
+    let starts = |name: &str| {
+        let mut cs = name.chars().chain(rest.chars()).map(ascii_form);
+        let e = matches!(cs.next(), Some('e' | 'E'));
+        let (second, third) = (cs.next(), cs.next());
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let sign = matches!(second, Some('+' | '-'));
+        (e && (digit(second) || (sign && digit(third))), e && (digit(second) || sign))
+    };
+    let (exponent, stops_mixed) = starts(new);
+    exponent || (stops_mixed && !starts(old).1)
+}
+
 /// Is the expression just a number (with an optional unit), like `20`, `20 mm` or `-1.5 in`?
 pub fn is_literal(s: &str) -> bool {
+    #[cfg(test)]
+    crate::eval::cost_tests::count_literal_read();
     // A definition names its value: it is not just a number, whatever it defines (#4071).
     if definition(s).is_some() {
         return false;
@@ -839,12 +991,108 @@ pub fn is_literal(s: &str) -> bool {
     }
 }
 
+/// `e`'s value when it means the same whatever unit the design is in, `None` when a number in it
+/// is read as a length, an area or a volume without a unit of its own (`max(w, 1)`, `n + 1 mm`
+/// with `n` a count). This is so for every value of the parameters: both branches of an `if`
+/// count, and so does a number that makes no difference now. A result without a unit is the
+/// caller's to read.
+pub fn eval_with_units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
+    let unknown = Defaults { len: f64::NAN, area: f64::NAN, vol: f64::NAN, ..Defaults::default() };
+    // A count that is 0 now, and so 0 in every unit, can be another number later: the first of
+    // these that `e` works out with (`w / (n - 1)` has no value at 1, whatever its units).
+    for count in [1.0, 0.5, 2.0] {
+        let counted = |name: &str| lookup(name).map(|v| if v.unitless() && v.v == 0.0 { Value::num(count) } else { v });
+        if eval_with(e, &counted).is_ok() {
+            eval_with_defaults(e, &counted, unknown).ok()?;
+            break;
+        }
+    }
+    eval_with_defaults(e, lookup, unknown).ok()
+}
+
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
 /// a formula (#4681), so `=20` is the same bare number.
+/// Whether `e` reads a bare number as a length (`w - 0.15`, not `0.5 * Thickness`): its value
+/// changes with the unit such numbers are read in. One that doesn't evaluate (an empty one) reads none.
+pub fn reads_bare_length(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    if is_literal(e) {
+        return false;
+    }
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).map(|v| v.v);
+    matches!((at(1.0), at(2.0)), (Ok(a), Ok(b)) if a != b)
+}
+
 pub fn is_bare_number(s: &str) -> bool {
     // One number token, as the lexer reads it, so a decimal comma (`2,5`) and a mixed number
     // (`2 1/8`) count like `2.5` and `2.125`.
     is_literal(s) && lex(s).is_ok_and(|toks| matches!(toks.as_slice(), [Tok::Num(_)] | [Tok::Op('-' | '+'), Tok::Num(_)]))
+}
+
+/// The millimetres a bare length is in each unit a design can be in (`document.units`).
+const DESIGN_UNIT_SCALES: [f64; 5] = [1.0, 10.0, 1000.0, INCH_MM, FOOT_MM];
+
+/// Whether the value of `e` depends on which of the units a design can be in reads its bare
+/// numbers (`w / max(h, 1)` with lengths `w` and `h`), or has no value in one of them.
+pub fn differs_between_design_units(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).ok().map(|v| v.v);
+    let first = at(1.0);
+    first.is_none() || DESIGN_UNIT_SCALES.iter().any(|len| at(*len) != first)
+}
+
+/// `s` with `unit` written after each bare number that is added to or taken from something
+/// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
+/// number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
+/// a bare number would stay that neither scales nor got the unit (`max(w, 1)`), and unless the
+/// result reads the same in every unit a design can be in, as `s` does with a bare number read
+/// as `scale` millimetres.
+pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let token = |k: usize| spans.get(k).map(|x| &x.0);
+    let additive = |t: Option<&Tok>| matches!(t, Some(Tok::Op('+' | '-')));
+    let scaling = |t: Option<&Tok>| matches!(t, Some(Tok::Op('*' | '/' | '^')));
+    let edge = |t: Option<&Tok>, close: bool| match t {
+        None => true,
+        Some(Tok::Op('+' | '-')) => true,
+        Some(Tok::Op(c)) => *c == if close { ')' } else { '(' },
+        _ => false,
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    for (i, (t, _, end)) in spans.iter().enumerate() {
+        // A number with its unit (`1 mm`) keeps it.
+        if !matches!(t, Tok::Num(_)) || matches!(token(i + 1), Some(Tok::Id(id)) if unit_info(id).is_some()) {
+            continue;
+        }
+        // The token before the number, past a sign of its own (`w * -2`).
+        let mut k = i.checked_sub(1);
+        while let Some(j) = k
+            && additive(token(j))
+            && j.checked_sub(1).is_some_and(|b| scaling(token(b)))
+        {
+            k = j.checked_sub(1);
+        }
+        let prev = k.and_then(token);
+        let next = token(i + 1);
+        if (additive(prev) || additive(next)) && edge(prev, false) && edge(next, true) {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+        } else if !(scaling(prev) || scaling(next)) {
+            return None;
+        }
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(s.get(last..)?);
+    let read = |e: &str, len: f64| {
+        let d = Defaults { len, ..Defaults::default() };
+        eval_with_defaults(e, lookup, d).and_then(|v| v.to_kind_in(Kind::Length, d)).ok()
+    };
+    let was = read(s, scale)?;
+    let same = |x: f64| x.is_finite() && (x - was).abs() <= 1e-9 * was.abs().max(1.0);
+    DESIGN_UNIT_SCALES.iter().all(|len| read(&out, *len).is_some_and(same)).then_some(out)
 }
 
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
@@ -852,6 +1100,12 @@ pub fn is_bare_number(s: &str) -> bool {
 pub(crate) fn is_name_shaped(s: &str) -> bool {
     let mut cs = s.chars();
     matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_') && cs.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// The spelling of a parameter path. The two coordinate suffixes always
+/// belong to sketch points, independent of the contents of a design.
+pub(crate) fn parameter_path(s: &str) -> bool {
+    !s.ends_with(".x") && !s.ends_with(".y") && s.split('.').all(is_name_shaped)
 }
 
 /// A value typed as a definition, `name = expression` (or `#name = expression`, #2371): the name
@@ -865,7 +1119,37 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     let rhs = rhs.trim();
     let name = name.strip_prefix('#').unwrap_or(name);
     // `w == 3` is not a definition: a second `=` would read as a formula marker (#4681).
-    (is_name_shaped(name) && !rhs.starts_with('=')).then_some((name, rhs))
+    (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
+}
+
+/// A diameter typed as a definition and kept as a radius, `(name = expression) / 2` (#34233):
+/// the definition's name and expression, as [`definition`] gives them. Until
+/// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
+/// is then kept as `(name) / 2`. `None` for anything else.
+pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
+    let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
+    // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
+    // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
+    // reads as ASCII ones (`ascii_form`), so they count here too.
+    let mut depth = 0usize;
+    for c in inner.chars() {
+        match ascii_form(c) {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    definition(inner)
+}
+
+/// The expression without the `=` that may mark it as a formula (#4681): `=w / 2` is `w / 2`.
+/// The marker is read only at the start, so text that puts an expression inside a larger one
+/// (`-(…)`, `(…) / 2`) puts this in.
+pub fn without_formula_marker(s: &str) -> &str {
+    s.trim_start().strip_prefix('=').unwrap_or(s)
 }
 
 /// The length unit of a design with these units: `mm` unless they name another length unit.
@@ -1119,11 +1403,15 @@ impl Parser<'_> {
     }
 }
 
-/// A unit-less number next to a value with these powers, in that value's default unit.
-fn scale_bare(x: Value, dims: Dims, d: Defaults) -> f64 {
+/// A unit-less number next to a value with these powers, in that value's default unit. 0 is 0 in
+/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]).
+fn scale_bare(x: Value, dims: Dims, d: Defaults) -> Result<f64, DocError> {
     match Kind::of_dims(dims) {
-        Some(k) if x.unitless() => x.v * d.scale(k),
-        _ => x.v,
+        Some(k) if x.unitless() && x.v != 0.0 => {
+            let scale = d.scale(k);
+            if scale.is_nan() { Err(DocError::Expr("a number needs a unit".into())) } else { Ok(x.v * scale) }
+        }
+        _ => Ok(x.v),
     }
 }
 
@@ -1135,7 +1423,7 @@ fn add(a: Value, b: Value, sub: bool, d: Defaults) -> Result<Value, DocError> {
     } else {
         return Err(DocError::Expr(format!("cannot {} {} and {}", if sub { "subtract" } else { "add" }, a.describe(), b.describe())));
     };
-    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
+    let (x, y) = (scale_bare(a, dims, d)?, scale_bare(b, dims, d)?);
     Ok(Value::with_dims(if sub { x - y } else { x + y }, dims))
 }
 
@@ -1162,7 +1450,7 @@ fn modulo(a: Value, b: Value, d: Defaults) -> Result<Value, DocError> {
     if !(a.unitless() || b.unitless() || a.same_dims(&b)) {
         return Err(DocError::Expr(format!("cannot take {} modulo {}", a.describe(), b.describe())));
     }
-    let (x, y) = (scale_bare(a, dims, d), scale_bare(b, dims, d));
+    let (x, y) = (scale_bare(a, dims, d)?, scale_bare(b, dims, d)?);
     if y == 0.0 {
         return Err(DocError::Expr("modulo by zero".into()));
     }
@@ -1184,10 +1472,10 @@ fn pow(base: Value, e: Value) -> Result<Value, DocError> {
     }
     let n = e.v;
     let k = if (n - n.round()).abs() < 1e-12 && n.abs() < 16.0 { n.round() as i8 } else { 0 };
-    if !base.unitless() && k == 0 {
+    if !base.unitless() && k == 0 && n != 0.0 {
         return Err(DocError::Expr("a value with units needs a small whole-number exponent".into()));
     }
-    Ok(Value::with_dims(base.v.powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
+    Ok(Value::with_dims(base.v.det_powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
 }
 
 /// The whole number of quarter turns an angle in radians is, if it is one up to rounding: `90 deg`
@@ -1198,6 +1486,14 @@ fn quarter_turns(a: f64) -> Option<i64> {
     let q = a / std::f64::consts::FRAC_PI_2;
     let n = q.round();
     (n != 0.0 && n.abs() < 1e12 && (q - n).abs() <= 4.0 * f64::EPSILON * n.abs()).then_some(n as i64)
+}
+
+/// `x`, or 1 or -1 when it is one of them up to rounding. A ratio of equal lengths written in two
+/// units (`76.2 mm / 3 in`) comes out an ulp or two off 1, and `asin` or `acos` of it was refused
+/// as outside -1 to 1, or gave an angle of 1e-6 degrees for 0. Within 4 ulps of 1, as the
+/// quarter-turn and rounding checks count it; an angle that small is below what a design holds.
+fn snap_to_one(x: f64) -> f64 {
+    if (x.abs() - 1.0).abs() <= 4.0 * f64::EPSILON { x.signum() } else { x }
 }
 
 fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
@@ -1227,14 +1523,14 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [0.0, 1.0, 0.0, -1.0][n.rem_euclid(4) as usize],
-                None => a.sin(),
+                None => a.det_sin(),
             })
         }
         "cos" => {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [1.0, 0.0, -1.0, 0.0][n.rem_euclid(4) as usize],
-                None => a.cos(),
+                None => a.det_cos(),
             })
         }
         "tan" => {
@@ -1242,24 +1538,24 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             // Only a half turn is exact: the tangent of an odd quarter turn is not a number.
             Value::num(match quarter_turns(a) {
                 Some(n) if n % 2 == 0 => 0.0,
-                _ => a.tan(),
+                _ => a.det_tan(),
             })
         }
         "asin" | "acos" => {
-            let x = num(one()?)?;
+            let x = snap_to_one(num(one()?)?);
             if !(-1.0..=1.0).contains(&x) {
                 return Err(DocError::Expr(format!("`{f}` needs a number between -1 and 1")));
             }
-            Value::angle(if f == "asin" { x.asin() } else { x.acos() })
+            Value::angle(if f == "asin" { x.det_asin() } else { x.det_acos() })
         }
-        "atan" => Value::angle(num(one()?)?.atan()),
+        "atan" => Value::angle(num(one()?)?.det_atan()),
         "atan2" => {
             let (y, x) = two()?;
             let (y, x) = same(y, x)?;
             if !y.same_dims(&x) {
                 return Err(DocError::Expr("`atan2` needs two values with the same units".into()));
             }
-            Value::angle(y.v.atan2(x.v))
+            Value::angle(y.v.det_atan2(x.v))
         }
         "sqrt" => {
             let a = one()?;
@@ -1283,7 +1579,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         "floor" | "ceil" | "round" | "trunc" => {
             let a = one()?;
             // Round in the value's own default unit (round(2.4 in) = 2 in for an inch parameter).
-            let scale = scale_bare(Value::num(1.0), a.dims(), d);
+            let scale = scale_bare(Value::num(1.0), a.dims(), d)?;
             let x = if scale != 0.0 { a.v / scale } else { a.v };
             // Unit conversions leave a rounding error of an ulp or two (`3 in / 1 in` is
             // 2.9999999999999996): a value that close to a whole number is that number, so `floor`
@@ -1299,31 +1595,31 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             };
             unit_fn(r * if scale != 0.0 { scale } else { 1.0 }, a)
         }
-        "exp" => Value::num(num(one()?)?.exp()),
-        "sinh" => Value::num(num(one()?)?.sinh()),
-        "cosh" => Value::num(num(one()?)?.cosh()),
-        "tanh" => Value::num(num(one()?)?.tanh()),
-        "asinh" => Value::num(num(one()?)?.asinh()),
+        "exp" => Value::num(num(one()?)?.det_exp()),
+        "sinh" => Value::num(num(one()?)?.det_sinh()),
+        "cosh" => Value::num(num(one()?)?.det_cosh()),
+        "tanh" => Value::num(num(one()?)?.det_tanh()),
+        "asinh" => Value::num(num(one()?)?.det_asinh()),
         "acosh" => {
-            let x = num(one()?)?;
+            let x = snap_to_one(num(one()?)?);
             if !(x >= 1.0) {
                 return Err(DocError::Expr("`acosh` needs a number of at least 1".into()));
             }
-            Value::num(x.acosh())
+            Value::num(x.det_acosh())
         }
         "atanh" => {
             let x = num(one()?)?;
             if !(x > -1.0 && x < 1.0) {
                 return Err(DocError::Expr("`atanh` needs a number between -1 and 1, both excluded".into()));
             }
-            Value::num(x.atanh())
+            Value::num(x.det_atanh())
         }
         "ln" | "log" | "log10" => {
             let x = num(one()?)?;
             if x <= 0.0 {
                 return Err(DocError::Expr(format!("`{f}` needs a positive number")));
             }
-            Value::num(if f == "ln" { x.ln() } else { x.log10() })
+            Value::num(if f == "ln" { x.det_ln() } else { x.det_log10() })
         }
         "hypot" => {
             let (a, b) = two()?;
@@ -1331,7 +1627,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             if !a.same_dims(&b) {
                 return Err(DocError::Expr("`hypot` needs two values with the same units".into()));
             }
-            unit_fn(a.v.hypot(b.v), a)
+            unit_fn(a.v.det_hypot(b.v), a)
         }
         "pow" => {
             let (a, b) = two()?;
@@ -1340,6 +1636,32 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
         "mod" => {
             let (a, b) = two()?;
             modulo(a, b, d)?
+        }
+        "if" => {
+            let [c, then, otherwise] = args else { return Err(DocError::Expr("`if` needs three values: if(condition, then, else)".into())) };
+            let condition = num(*c)?;
+            let (x, y) = same(*then, *otherwise)?;
+            if !x.same_dims(&y) {
+                return Err(DocError::Expr("`if` needs `then` and `else` with the same units".into()));
+            }
+            if condition != 0.0 { x } else { y }
+        }
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" => {
+            let (a, b) = two()?;
+            let (a, b) = same(a, b)?;
+            if !a.same_dims(&b) {
+                return Err(DocError::Expr(format!("`{f}` needs two values with the same units")));
+            }
+            let equal = (a.v - b.v).abs() <= 1e-9 * a.v.abs().max(b.v.abs()).max(1.0);
+            let yes = match f {
+                "lt" => a.v < b.v && !equal,
+                "le" => a.v < b.v || equal,
+                "gt" => a.v > b.v && !equal,
+                "ge" => a.v > b.v || equal,
+                "eq" => equal,
+                _ => !equal,
+            };
+            Value::num(if yes { 1.0 } else { 0.0 })
         }
         "min" | "max" => {
             let Some(first) = args.first().copied() else { return Err(DocError::Expr(format!("`{f}` needs arguments"))) };
@@ -1379,6 +1701,17 @@ pub fn eval_count(s: &str, vals: &BTreeMap<String, Value>) -> Result<f64, DocErr
 /// units (mm, degrees, grams…).
 pub fn eval_with(s: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
     eval_with_defaults(s, lookup, Defaults::default())
+}
+
+/// Evaluate an expression with extra local bindings (such as `step` or `t`) resolved before
+/// falling back to `lookup`.
+pub fn eval_with_vars(s: &str, vars: &[(&str, Value)], lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Result<Value, DocError> {
+    eval_with(s, &|name| {
+        if let Some((_, val)) = vars.iter().find(|(k, _)| *k == name) {
+            return Ok(*val);
+        }
+        lookup(name)
+    })
 }
 
 /// Evaluate an expression whose names with dots read a point's coordinate (`p1.x`):
@@ -1433,6 +1766,8 @@ pub struct ParamDef {
 /// name. Circular references are reported with their path (`a → b → a`). `doc_len` is the
 /// document's length unit in mm (bare numbers of unit-less-unit parameters next to lengths).
 pub fn eval_params(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     // Each command evaluates the design's parameters (every named feature input is one) several
     // times over, mostly unchanged: the last few results are kept (per thread) for the same
     // definitions, compared in full.
@@ -1495,75 +1830,189 @@ pub fn eval_params(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value
     out
 }
 
+/// Evaluate all parameters in dependency order, starting from pre-evaluated read-only `driven`
+/// values (such as solved driven sketch dimensions, #14426) and `unavailable` errors (such as
+/// forward or self-referenced driven dimensions). When both maps are empty, delegates to the
+/// cached [`eval_params`] fast path.
+pub fn eval_params_with_driven(
+    params: &[ParamDef],
+    driven: &BTreeMap<String, Value>,
+    unavailable: &BTreeMap<String, String>,
+    doc_len: f64,
+) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    if driven.is_empty() && unavailable.is_empty() {
+        return eval_params(params, doc_len);
+    }
+    eval_params_uncached_with(params, driven.clone(), unavailable.clone(), doc_len)
+}
+
 /// [`eval_params`], worked out.
 fn eval_params_uncached(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
-    let mut done: BTreeMap<String, Value> = BTreeMap::new();
-    let mut errors: BTreeMap<String, String> = BTreeMap::new();
+    eval_params_uncached_with(params, BTreeMap::new(), BTreeMap::new(), doc_len)
+}
+
+/// The error `e` of a parameter, as the error of a parameter that reads it quotes it
+/// (`` `a` has an error: e ``). `e` may quote the error of what its own parameter reads, and so on
+/// down a chain of parameters. Quoted whole each time, the errors of a chain behind one parameter
+/// with an error grow with the square of its length: 172 MB for 4,000 parameters. So an error
+/// quotes at most [`MAX_QUOTED`] parameters: the nearest ones, `…` for the ones left out, and
+/// the last one with its error, which is the one to fix.
+fn quoted_error(e: &str) -> std::borrow::Cow<'_, str> {
+    const QUOTE: &str = "` has an error: ";
+    const LEFT_OUT: &str = "… ";
+    // Where each parameter that `e` quotes starts in it, nearest first, and where they end.
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while starts.len() <= MAX_QUOTED
+        && let Some(name) = e.get(at..).and_then(|rest| rest.strip_prefix('`'))
+        && let Some(end) = name.find(QUOTE)
+        && !name.get(..end).is_some_and(|name| name.contains('`'))
+    {
+        starts.push(at);
+        at += 1 + end + QUOTE.len();
+    }
+    let rest = e.get(at..).unwrap_or_default();
+    // The nearest ones that stay: one place is the quoting parameter's, one the last one's.
+    let keep = MAX_QUOTED - 2;
+    let nearest = e.get(..starts.get(keep).copied().unwrap_or(at)).unwrap_or_default();
+    if rest.starts_with(LEFT_OUT) && starts.len() > keep {
+        format!("{nearest}{rest}").into()
+    } else if !rest.starts_with(LEFT_OUT) && starts.len() >= MAX_QUOTED {
+        let last = starts.last().and_then(|last| e.get(*last..)).unwrap_or_default();
+        format!("{nearest}{LEFT_OUT}{last}").into()
+    } else {
+        e.into()
+    }
+}
+
+/// Most parameters that one parameter's error quotes (`` `a` has an error: `b` has an error: … ``).
+const MAX_QUOTED: usize = 8;
+
+/// Evaluate `params` in dependency order, starting from the values `done` and the errors
+/// `errors` of names they may read, without the kept results of [`eval_params`].
+pub(crate) fn eval_params_uncached_with(
+    params: &[ParamDef],
+    mut done: BTreeMap<String, Value>,
+    mut errors: BTreeMap<String, String>,
+    doc_len: f64,
+) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     let index: BTreeMap<&str, &ParamDef> = params.iter().map(|p| (p.name.as_str(), p)).collect();
-    struct Ctx<'a> {
-        index: BTreeMap<&'a str, &'a ParamDef>,
-        done: BTreeMap<String, Value>,
-        errors: BTreeMap<String, String>,
-        stack: Vec<String>,
-        doc_len: f64,
+    /// A parameter being worked out: the parameters its expression reads that are still to be
+    /// read, the one being read, and the values of the ones read.
+    struct Open<'a> {
+        def: &'a ParamDef,
+        reads: std::vec::IntoIter<String>,
+        reading: String,
+        vals: BTreeMap<String, Value>,
     }
-    fn visit(name: &str, cx: &mut Ctx) -> Result<Value, DocError> {
-        if let Some(v) = cx.done.get(name) {
-            return Ok(*v);
-        }
-        if let Some(e) = cx.errors.get(name) {
-            return Err(DocError::Expr(format!("`{name}` has an error: {e}")));
-        }
-        let Some(p) = cx.index.get(name).copied() else {
-            return Err(DocError::Expr(format!("unknown parameter `{name}`")));
-        };
-        if let Some(at) = cx.stack.iter().position(|s| s == name) {
-            let mut path: Vec<&str> = cx.stack.iter().skip(at).map(String::as_str).collect();
-            path.push(name);
-            return Err(DocError::Expr(format!("circular reference: {}", path.join(" → "))));
-        }
-        if cx.stack.len() > 512 {
-            return Err(DocError::Expr("parameters nested too deeply".into()));
-        }
-        cx.stack.push(name.to_string());
-        let mut vals: BTreeMap<String, Value> = BTreeMap::new();
-        let mut err = None;
-        for d in references(&p.expr) {
-            match visit(&d, cx) {
-                Ok(v) => {
-                    vals.insert(d, v);
-                }
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        cx.stack.pop();
-        let r = match err {
-            Some(e) => Err(e),
-            // Most parameters are named feature inputs with a literal value ("10 mm"): those are
-            // worked out once (per thread) rather than parsed again on every evaluation.
-            None if vals.is_empty() => eval_constant(p, cx.doc_len),
-            None => eval_def(p, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), cx.doc_len),
-        };
-        match &r {
-            Ok(v) => {
-                cx.done.insert(name.to_string(), *v);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                cx.errors.insert(name.to_string(), msg.strip_prefix("expression: ").unwrap_or(&msg).to_string());
-            }
-        }
-        r
+    /// What a parameter does about the next one it reads.
+    enum Read<'a> {
+        Known(Result<Value, DocError>),
+        /// It is being worked out itself, at this place of the list: a loop.
+        Loop(usize),
+        Open(&'a ParamDef),
     }
-    let mut cx = Ctx { index, done: std::mem::take(&mut done), errors: std::mem::take(&mut errors), stack: Vec::new(), doc_len };
+    fn start(def: &ParamDef) -> Open<'_> {
+        Open { def, reads: references(&def.expr).into_iter(), reading: String::new(), vals: BTreeMap::new() }
+    }
+    let message = |e: &DocError| {
+        let msg = e.to_string();
+        msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()
+    };
+    // The parameters being worked out, each read by the one before it, and each one's place in
+    // that list by its name. A list rather than calls of a function, so a chain of parameters can
+    // be as long as the design holds whichever end of it is listed first (#23823): the calls
+    // stopped 512 deep with "parameters nested too deeply".
+    let mut open: Vec<Open> = Vec::new();
+    let mut place: BTreeMap<&str, usize> = BTreeMap::new();
     for p in params {
-        cx.stack.clear();
-        let _ = visit(&p.name, &mut cx);
+        if done.contains_key(&p.name) || errors.contains_key(&p.name) {
+            continue;
+        }
+        let Some(first) = index.get(p.name.as_str()).copied() else { continue };
+        place.insert(first.name.as_str(), 0);
+        open.push(start(first));
+        // What the parameter that the last of `open` reads came to, once it is known.
+        let mut read: Option<Result<Value, DocError>> = None;
+        while let Some(top) = open.last_mut() {
+            match read.take() {
+                Some(Ok(v)) => {
+                    top.vals.insert(std::mem::take(&mut top.reading), v);
+                }
+                // What it reads has an error, so it has that error too.
+                Some(Err(e)) => {
+                    errors.insert(top.def.name.clone(), message(&e));
+                    place.remove(top.def.name.as_str());
+                    open.pop();
+                    read = Some(Err(e));
+                    continue;
+                }
+                None => {}
+            }
+            let Some(name) = top.reads.next() else {
+                // Most parameters are named feature inputs with a literal value ("10 mm"): those
+                // are worked out once (per thread) rather than parsed again on every evaluation.
+                let r = if top.vals.is_empty() {
+                    eval_constant(top.def, doc_len)
+                } else {
+                    eval_def(top.def, &|n| top.vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), doc_len)
+                };
+                match &r {
+                    Ok(v) => {
+                        done.insert(top.def.name.clone(), *v);
+                    }
+                    Err(e) => {
+                        errors.insert(top.def.name.clone(), message(e));
+                    }
+                }
+                place.remove(top.def.name.as_str());
+                open.pop();
+                read = Some(r);
+                continue;
+            };
+            let next = if let Some(v) = done.get(&name) {
+                Read::Known(Ok(*v))
+            } else if let Some(e) = errors.get(&name) {
+                Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {}", quoted_error(e)))))
+            } else if let Some(def) = index.get(name.as_str()).copied() {
+                place.get(name.as_str()).map_or(Read::Open(def), |at| Read::Loop(*at))
+            } else {
+                Read::Known(Err(DocError::Expr(format!("unknown parameter `{name}`"))))
+            };
+            top.reading = name;
+            match next {
+                Read::Known(r) => read = Some(r),
+                Read::Loop(at) => {
+                    let names: Vec<&str> = open.iter().skip(at).map(|o| o.def.name.as_str()).collect();
+                    read = Some(Err(circular(&names)));
+                }
+                Read::Open(def) => {
+                    place.insert(def.name.as_str(), open.len());
+                    open.push(start(def));
+                }
+            }
+        }
     }
-    (cx.done, cx.errors)
+    (done, errors)
+}
+
+/// The error of a loop of parameters: each of `names` reads the next, and the last reads the first.
+fn circular(names: &[&str]) -> DocError {
+    /// Most parameters of a loop that its error names one by one (`a → b → a`): as many as were
+    /// named when the evaluation stopped 512 parameters deep.
+    const MAX_NAMED: usize = 513;
+    let first = names.first().copied().unwrap_or_default();
+    // Every parameter of a loop keeps this message, so a longer loop names only its start: named
+    // whole, the messages of a loop of n parameters would hold n² names.
+    let path = if names.len() > MAX_NAMED {
+        format!("{} → … → {first} ({} parameters)", names.iter().take(3).copied().collect::<Vec<_>>().join(" → "), names.len())
+    } else {
+        names.iter().copied().chain([first]).collect::<Vec<_>>().join(" → ")
+    };
+    let itself = if names.len() == 1 { " (a parameter can't use itself)" } else { "" };
+    DocError::Expr(format!("circular reference: {path}{itself}"))
 }
 
 /// One parameter's value: its expression in its unit, with the values of the parameters it
@@ -1616,6 +2065,7 @@ pub fn param_edges(params: &[ParamDef]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn ev(s: &str, k: Kind) -> Result<f64, DocError> {
         let look = |n: &str| match n {
@@ -1631,6 +2081,40 @@ mod tests {
         ParamDef { name: n.into(), expr: e.into(), unit: u.into() }
     }
 
+    /// What an expression means without the design's unit, whatever the values are: a number that
+    /// makes no difference now (`max(w, 1)`, the branch not taken, two lengths compared first)
+    /// still needs its unit, and a count, a factor and a 0 don't.
+    #[test]
+    fn units_are_given_or_not_whatever_the_values_are() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(10.0)),
+            "v" => Ok(Value::length(5.0)),
+            "n" => Ok(Value::num(0.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for (e, want) in [("w + 1 mm", 11.0), ("2 * w", 20.0), ("max(w, 0)", 10.0), ("if(gt(w, 0), w, 0)", 10.0), ("pow(w / 1 mm, 2) * 1 mm", 100.0)]
+        {
+            assert_eq!(eval_with_units_given(e, &look), Some(Value::length(want)), "{e}");
+        }
+        assert_eq!(eval_with_units_given("n + 1", &look), Some(Value::num(1.0)));
+        // No value where the count is 1: that says nothing of the units (#39398).
+        assert_eq!(eval_with_units_given("w / (n - 1)^2", &look), Some(Value::length(10.0)));
+        for e in [
+            "w / (n - 1)^2 + 1",
+            "w + 1",
+            "max(w, 1)",
+            "if(gt(w, 3), w, 0)",
+            "if(gt(w, v), w, if(gt(v, 3), 0, w))",
+            "if(1, w, 7)",
+            "w + n",
+            "sqrt(w * w + 1)",
+            "w % 3",
+            "round(w)",
+        ] {
+            assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+    }
+
     /// `Kind::ALL` lists every kind once: a new kind fails to build in this match, which counts
     /// them, so it can't be left out of `ALL` (where `of_dims` would never find it).
     #[test]
@@ -1642,6 +2126,96 @@ mod tests {
         for k in Kind::ALL {
             assert_eq!(Kind::ALL.iter().filter(|x| **x == k).count(), 1, "{k:?}");
             assert_eq!(Kind::of_dims(k.dims()), Some(k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn if_picks_a_branch_and_comparisons_give_one_or_zero() {
+        assert_eq!(ev("if(1, 5, 7)", Kind::Unitless).unwrap(), 5.0);
+        assert_eq!(ev("if(0, 5, 7)", Kind::Unitless).unwrap(), 7.0);
+        assert_eq!(ev("if(gt(width, 30 mm), 1 mm, 2 mm)", Kind::Length).unwrap(), 1.0);
+        assert_eq!(ev("if(lt(width, 30 mm), 1 mm, 2 mm)", Kind::Length).unwrap(), 2.0);
+        assert_eq!(ev("lt(1 cm, 11 mm) + ge(10 mm, 1 cm) + eq(0.1 + 0.2, 0.3) + ne(1, 2)", Kind::Unitless).unwrap(), 4.0);
+        assert_eq!(ev("le(2, 2) + gt(2, 2)", Kind::Unitless).unwrap(), 1.0);
+        for bad in ["if(1, 2)", "if(1 mm, 2, 3)", "lt(1 mm, 2 deg)", "lt(1)", "eq(1, 2, 3)"] {
+            assert!(ev(bad, Kind::Unitless).is_err(), "{bad}");
+        }
+    }
+
+    /// A comparison typed as an operator is refused with the functions that compare and choose,
+    /// so the refusal does not read as "expressions cannot compare".
+    #[test]
+    fn a_comparison_operator_is_refused_with_the_functions_that_compare() {
+        let comparisons =
+            ["if(width > 30 mm, 1, 2)", "width < 3 mm", "width >= 3 mm", "width <> 3 mm", "width == 40 mm", "==40", "!count", "width != 3 mm"];
+        for bad in comparisons {
+            let e = ev(bad, Kind::Unitless).unwrap_err().to_string();
+            assert!(e.contains("gt(a, b)") && e.contains("if(condition, then, else)"), "{bad}: {e}");
+            // Whole words: `ne` must not pass because the refusal says "unexpected".
+            let words: Vec<&str> = e.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+            for f in ["gt", "lt", "ge", "le", "eq", "ne", "if"] {
+                assert!(words.contains(&f), "{bad}: the hint does not name `{f}`: {e}");
+                assert!(FUNCTIONS.iter().any(|(n, _)| *n == f), "the hint names `{f}`, which is no function");
+            }
+        }
+        // Any other stray character, and a single `=` (more often meant as "set" than as
+        // "compare"), keep the short refusal.
+        for (bad, refusal) in [("1 $ 2", "unexpected `$`"), ("2 = 3", "unexpected `=`")] {
+            let e = ev(bad, Kind::Unitless).unwrap_err().to_string();
+            assert!(e.ends_with(refusal), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_thousands_separator_is_refused_not_read_as_another_number() {
+        // A space inside the digits is a product (`2 3` is 6), which reads 0 for `1 000` and 1000
+        // for `2 500`; a point after a decimal comma multiplies by a fraction (`1,000.5` is 0.5).
+        // Full-width digits are the digits they look like, in either group: `２ 500` was read as a
+        // product (1000), `2 ５００` was refused.
+        for typed in [
+            "1 000",
+            "2 500",
+            "12 345",
+            "1 000 mm",
+            "1\u{a0}000",
+            "1\u{3000}000",
+            "width + 1 000",
+            "max(1 000, 5)",
+            "\u{ff12} 500",
+            "2 \u{ff15}\u{ff10}\u{ff10}",
+            "\u{ff11}\u{ff12} 345",
+        ] {
+            let why = thousands_separator(typed).unwrap_or_default();
+            assert!(why.contains("multiplies") && why.contains("write the digits without a space"), "{typed}: {why}");
+        }
+        let why = thousands_separator("1 000").unwrap_or_default();
+        assert!(why.contains("`1 000` multiplies 1 by 000 (0)"), "{why}");
+        let why = thousands_separator("2 500").unwrap_or_default();
+        assert!(why.contains("`2 500` multiplies 2 by 500 (1000)"), "{why}");
+        for typed in ["1,000.5", "1,234.5", "1e3.5", "2,5.5 mm"] {
+            let why = thousands_separator(typed).unwrap_or_default();
+            assert!(why.contains("one decimal mark"), "{typed}: {why}");
+        }
+        // A saved design holds some of these: they evaluate as they always did.
+        for (saved, value) in [("1 000", 0.0), ("2 500", 1000.0), ("3 125", 375.0), ("1,000.5", 0.5)] {
+            assert_eq!(ev(saved, Kind::Unitless).ok(), Some(value), "{saved}");
+        }
+        let why = thousands_separator("2 500.5 mm").unwrap_or_default();
+        assert!(why.contains("for 2500.5"), "{why}");
+        // What was a product on purpose stays one.
+        for (typed, value) in [
+            ("2 3", 6.0),
+            ("10 5", 50.0),
+            ("1 1000", 1000.0),
+            ("1000 000", 0.0),
+            ("2 * 500", 1000.0),
+            ("1 / 000.5", 2.0),
+            ("2 007/8", 2.875),
+            ("1,000", 1.0),
+            ("1.000", 1.0),
+        ] {
+            assert_eq!(ev(typed, Kind::Unitless).ok(), Some(value), "{typed}");
+            assert_eq!(thousands_separator(typed), None, "{typed}");
         }
     }
 
@@ -1681,6 +2255,27 @@ mod tests {
         // Function arguments are still separated by commas.
         assert_eq!(ev("max(1,5)", Kind::Unitless).unwrap(), 5.0);
         assert_eq!(ev("max(,5; 2)", Kind::Unitless).ok(), None, "inside parentheses a comma is a separator");
+    }
+
+    #[test]
+    fn full_width_digits_and_operators_read_as_ascii() {
+        // #25525: Japanese, Chinese and Korean input methods type full-width digits and symbols.
+        assert_eq!(ev("５", Kind::Unitless).unwrap(), 5.0);
+        assert_eq!(ev("１２．５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("１２，５ mm", Kind::Length).unwrap(), 12.5);
+        assert_eq!(ev("（１＋２）＊３", Kind::Unitless).unwrap(), 9.0);
+        assert_eq!(ev("width／２－１", Kind::Length).unwrap(), 19.0);
+        assert_eq!(ev("２＾３ ％ ５", Kind::Unitless).unwrap(), 3.0);
+        assert_eq!(ev("max（１，２）", Kind::Unitless).unwrap(), 2.0);
+        assert_eq!(ev("２　１／８ in", Kind::Length).unwrap(), 2.125 * 25.4);
+        assert!((ev("１e３ mm", Kind::Length).unwrap() - 1000.0).abs() < 1e-9);
+        assert!(is_bare_number("－１２．５"));
+        assert!(is_literal("１２．５ mm"));
+        // Names and units keep their rules: full-width letters are no unit, and a full-width
+        // digit in a name stays the name's, kept as typed when the expression is renamed.
+        assert!(ev("５ ｍｍ", Kind::Length).is_err());
+        assert_eq!(references("w１＋１"), vec!["w１".to_string()]);
+        assert_eq!(rename_reference("width＋１．５", "width", "w"), "w＋１．５");
     }
 
     #[test]
@@ -1751,6 +2346,33 @@ mod tests {
         // Unchanged: a unit alone, and a unit after a parenthesis.
         assert_eq!(ev("width / mm", Kind::Unitless).unwrap(), 40.0);
         assert_eq!(ev("(10 / 2) mm", Kind::Length).unwrap(), 5.0);
+    }
+
+    #[test]
+    fn a_zero_exponent_cancels_every_unit() {
+        let lookup = |n: &str| match n {
+            "width" => Ok(Value::length(40.0)),
+            "count" => Ok(Value::num(3.0)),
+            _ => Err(DocError::Expr(format!("unknown {n}"))),
+        };
+        for expression in [
+            "(2 mm)^0",
+            "(2 deg)^0",
+            "(2 kg)^0",
+            "(2 mm^2)^0",
+            "(2 mm^3)^0",
+            "(2 kg / (1 mm)^3)^0",
+            "pow(2 mm, 0)",
+            "pow(2 kg, -0)",
+            "width^(count - 3)",
+            "2 mm^0",
+        ] {
+            let expected = if expression == "2 mm^0" { 2.0 } else { 1.0 };
+            assert_eq!(eval_with(expression, &lookup).unwrap(), Value::num(expected), "{expression}");
+        }
+        for expression in ["width^0.5", "width^1e-13", "width^-1e-13", "width^16", "width^-16", "width^(1/0)"] {
+            assert!(eval_with(expression, &lookup).is_err(), "{expression}");
+        }
     }
 
     #[test]
@@ -2224,6 +2846,55 @@ mod tests {
         assert!(e["s"].contains("s → s"));
     }
 
+    /// A parameter that reads one with an error quotes that error, and so on down a chain. A long
+    /// chain's errors name the nearest parameters and the last one, not every parameter between:
+    /// quoted whole each time, the errors of these 4,000 parameters took 172 MB.
+    #[test]
+    fn a_long_chain_behind_an_error_names_its_nearest_parameters_and_the_last() {
+        let chain = |n: u32| -> Vec<ParamDef> {
+            (0..n).map(|i| def(&format!("p{i}"), &i.checked_sub(1).map_or("nosuch".to_string(), |d| format!("p{d}")), "mm")).collect()
+        };
+        let cause = "`p0` has an error: unknown parameter `nosuch`";
+        let quoted = |from: u32, to: u32| (to..=from).rev().map(|i| format!("`p{i}` has an error: ")).collect::<String>();
+        let (_, errors) = eval_params(&chain(9), 1.0);
+        assert_eq!(errors["p0"], "unknown parameter `nosuch`");
+        assert_eq!(errors["p3"], format!("{}{cause}", quoted(2, 1)));
+        assert_eq!(errors["p8"], format!("{}{cause}", quoted(7, 1)), "eight parameters are quoted whole");
+        let (values, errors) = eval_params(&chain(4000), 1.0);
+        assert!(values.is_empty());
+        assert_eq!(errors["p9"], format!("{}… {cause}", quoted(8, 2)));
+        assert_eq!(errors["p3999"], format!("{}… {cause}", quoted(3998, 3992)));
+        assert!(errors.values().all(|e| e.len() < 250), "{:?}", errors.values().map(String::len).max());
+    }
+
+    /// A chain of parameters comes to the same values whichever end of it is listed first, however
+    /// long it is (#23823): listed from the end that reads the rest, it stopped 512 parameters
+    /// deep with "parameters nested too deeply". A loop that long says so in a short message.
+    #[test]
+    fn a_long_chain_of_parameters_evaluates_whichever_end_is_listed_first() {
+        let n = 20_000_u32;
+        let chain: Vec<ParamDef> =
+            (0..n).map(|i| def(&format!("p{i}"), &if i + 1 < n { format!("p{} + 1 mm", i + 1) } else { "1 mm".to_string() }, "mm")).collect();
+        let (values, errors) = eval_params(&chain, 1.0);
+        assert_eq!(errors.iter().next(), None);
+        assert_eq!(values.get("p0").map(|v| v.v), Some(f64::from(n)));
+        let from_the_other_end: Vec<ParamDef> = chain.iter().rev().cloned().collect();
+        assert_eq!(eval_params(&from_the_other_end, 1.0), (values, errors));
+        let mut looped = chain;
+        if let Some(last) = looped.last_mut() {
+            last.expr = "p0".to_string();
+        }
+        let (values, errors) = eval_params(&looped, 1.0);
+        assert!(values.is_empty());
+        assert_eq!(errors.len(), looped.len());
+        assert_eq!(errors["p7"], format!("circular reference: p0 → p1 → p2 → … → p0 ({n} parameters)"));
+        // A loop as long as the old depth still names every parameter of it.
+        let short: Vec<ParamDef> = (0..513).map(|i| def(&format!("q{i}"), &format!("q{}", (i + 1) % 513), "mm")).collect();
+        let (_, errors) = eval_params(&short, 1.0);
+        let path: Vec<String> = (0..=513).map(|i| format!("q{}", i % 513)).collect();
+        assert_eq!(errors["q9"], format!("circular reference: {}", path.join(" → ")));
+    }
+
     #[test]
     fn parameter_units() {
         let p = vec![
@@ -2249,6 +2920,28 @@ mod tests {
     }
 
     #[test]
+    fn qualified_parameters_are_single_references_but_point_coordinates_are_not() {
+        let e = "servo.width + 2 * servo.mounting.hole + .5 mm + servo.width";
+        assert_eq!(references(e), ["servo.width", "servo.mounting.hole"]);
+        assert!(point_members(e).is_empty());
+        assert_eq!(rename_reference(e, "width", "other"), e);
+        let mixed = "servo.width + servo.x + line.start.y";
+        assert_eq!(references(mixed), ["servo.width"]);
+        assert_eq!(point_members(mixed), [("servo".into(), "x".into()), ("line.start".into(), "y".into())]);
+        assert_eq!(rename_reference(mixed, "servo.width", "pcb.width"), "pcb.width + servo.x + line.start.y");
+        let defs = [def("servo.width", "2.5 cm", "mm"), def("servo.mounting.hole", "1 mm", "mm"), def("answer", e, "mm")];
+        let (values, errors) = eval_params(&defs, 1.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values["answer"], Value::length(52.5));
+        let cycle = [def("a.width", "b.width", "mm"), def("b.width", "a.width", "mm")];
+        assert_eq!(eval_params(&cycle, 1.0).1.len(), 2);
+        assert_eq!(definition("servo.width = 1"), Some(("servo.width", "1")));
+        for bad in ["servo.", "servo..width", ".servo.width", "servo.missing"] {
+            assert!(eval_with(bad, &|_| Err(DocError::Expr("unknown".into()))).is_err());
+        }
+    }
+
+    #[test]
     fn rename_and_literals() {
         assert_eq!(rename_reference("width*2 + widths + width(1) + sin(width)", "width", "w"), "w*2 + widths + width(1) + sin(w)");
         assert_eq!(rename_reference("10 mm", "mm", "x"), "10 mm");
@@ -2262,6 +2955,50 @@ mod tests {
         // A leading `=` only marks a formula (#4681): `=5` is the bare number `5`, not `==5`.
         assert!(is_bare_number("=5") && is_bare_number(" = -1.5") && !is_bare_number("=5 mm") && !is_bare_number("==5") && !is_bare_number("=d3"));
         assert_eq!((length_unit_or_mm(" in "), length_unit_or_mm("deg"), length_unit_or_mm("")), ("in", "mm", "mm"));
+    }
+
+    /// A rename to a name that starts like an exponent (`e3`) keeps a product written without a
+    /// sign (`2x`) a product: closed up, `2e3` would read as the number 2000.
+    #[test]
+    fn a_rename_keeps_the_new_name_apart_from_the_number_before_it() {
+        assert_eq!(rename_reference("2x", "x", "e3"), "2 e3");
+        assert_eq!(rename_reference("2x + 1.5x", "x", "E3"), "2 E3 + 1.5 E3");
+        assert_eq!(rename_reference("2x+1", "x", "e"), "2 e+1");
+        assert_eq!(rename_reference("2 1/8x-1", "x", "e"), "2 1/8 e-1");
+        assert_eq!(rename_word("2x", "x", "e3"), "2 e3");
+        // Nothing would join: a space is there, no number is before it, or the name can't be an exponent.
+        assert_eq!(rename_reference("2 x + (2)x + x", "x", "e3"), "2 e3 + (2)e3 + e3");
+        assert_eq!(rename_reference("2x + 2x*3", "x", "edge"), "2edge + 2edge*3");
+        assert_eq!(rename_reference("2x + 1", "x", "e"), "2e + 1");
+        let worth = |s: &str, name: &str| {
+            let lookup = |n: &str| if n == name { Ok(Value::num(7.0)) } else { Err(DocError::Expr(format!("unknown parameter `{n}`"))) };
+            eval_with(s, &lookup).map(|v| v.v).map_err(|e| e.to_string())
+        };
+        // Before a sign alone, `e` is no exponent, but a mixed number stops being one there:
+        // `2 1/8e+e` is 2 × 1/8 × e + e. A name that stood so still stands so, and a name that
+        // did not is kept apart, so each expression keeps its value (#29596 review).
+        assert_eq!(rename_reference("2 1/8e+e", "e", "E"), "2 1/8E+E");
+        assert_eq!((worth("2 1/8e+e", "e"), worth("2 1/8E+E", "E")), (Ok(8.75), Ok(8.75)));
+        assert_eq!(rename_reference("2 1/8x+x", "x", "e"), "2 1/8 e+e");
+        assert_eq!((worth("2 1/8x+x", "x"), worth("2 1/8 e+e", "e")), (Ok(21.875), Ok(21.875)));
+        assert_eq!(rename_reference("2e+e", "e", "e3"), "2 e3+e3");
+        let renames = [
+            ("2x", "e3"),
+            ("2x + 1", "E3"),
+            ("2x+1", "e"),
+            ("2x-1", "e"),
+            ("2.x", "e3"),
+            ("1,5x", "e2"),
+            ("2 1/8x", "e3"),
+            ("2 1/8x+1", "e"),
+            ("2x^2", "e2"),
+            ("２x", "e3"),
+        ];
+        for (typed, to) in renames {
+            let renamed = rename_reference(typed, "x", to);
+            assert_eq!(worth(&renamed, to), worth(typed, "x"), "{typed} renamed to {renamed}");
+            assert!(worth(typed, "x").is_ok(), "{typed}");
+        }
     }
 
     /// `name = expression` splits at the first `=` when the left side is shaped like a name; the
@@ -2333,6 +3070,22 @@ mod tests {
         assert!(ev("w =").unwrap_err().to_string().contains("`w =` needs a value after the `=`"));
         for bad in ["w = = 3", "2 = 3", "w == 3", "w = 3 = 4", "= 5 ="] {
             assert!(ev(bad).is_err(), "{bad}");
+        }
+        // A diameter definition kept as a radius, `(D = 8) / 2`, is worth half its expression
+        // (#34233); only that whole shape, so other text with an `=` inside still fails.
+        assert_eq!(ev("(D = 8) / 2").ok(), Some(4.0));
+        assert_eq!(ev("(#D = (a + 4)) / 2").ok(), Some(4.0));
+        assert_eq!(halved_definition("(D = (a + 4)) / 2"), Some(("D", "(a + 4)")));
+        // Full-width parentheses inside count as the lexer reads them, and the slices stay in
+        // the text as typed.
+        assert_eq!(halved_definition("(D = (8\u{FF09}) / 2"), Some(("D", "(8\u{FF09}")));
+        assert_eq!(ev("(D = (8\u{FF09}) / 2").ok(), Some(4.0));
+        assert_eq!(halved_definition("(D = \u{FF08}8\u{FF09}) / 2"), Some(("D", "\u{FF08}8\u{FF09}")));
+        assert_eq!(ev("(D = \u{FF08}a + 4\u{FF09}) / 2").ok(), Some(4.0));
+        assert_eq!(references("(D = a * 2) / 2"), ["a"]);
+        assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
+        for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
+            assert!(halved_definition(bad).is_none() && ev(bad).is_err(), "{bad}");
         }
     }
 
@@ -2420,6 +3173,8 @@ mod tests {
         assert_eq!(round_reported(1.0000000000001), 1.0);
         // Zero and non-finite values pass through.
         assert_eq!(round_reported(0.0), 0.0);
+        // A negative zero is reported as a plain zero.
+        assert!(round_reported(-0.0).is_sign_positive());
         assert!(round_reported(f64::INFINITY).is_infinite());
         assert!(round_reported(f64::NAN).is_nan());
     }
@@ -2430,6 +3185,26 @@ mod tests {
         assert_eq!(reported_value(Value::length(50.8)), 50.8);
         assert_eq!(round_reported(reported_value(Value::angle(30f64.to_radians()))), 30.0);
         assert_eq!(reported_value(Value::num(4.0)), 4.0);
+    }
+
+    #[test]
+    fn inverse_trig_of_a_ratio_that_is_one_up_to_rounding_is_the_edge() {
+        let look = |_: &str| Err(DocError::Expr("no parameters".into()));
+        let deg = |e: &str| eval_with(e, &look).unwrap().v.to_degrees();
+        let near = |e: &str, want: f64| assert!((deg(e) - want).abs() < 1e-9, "{e} gave {} degrees", deg(e));
+        // 3 in is 76.19999999999999 mm: each ratio is an ulp or two off 1.
+        near("asin(76.2 mm / 3 in)", 90.0);
+        near("asin(3 in / 76.2 mm)", 90.0);
+        near("asin(-76.2 mm / 3 in)", -90.0);
+        near("acos(76.2 mm / 3 in)", 0.0);
+        near("acos(3 in / 76.2 mm)", 0.0);
+        near("acos(-76.2 mm / 3 in)", 180.0);
+        assert_eq!(eval_with("acosh(3 in / 76.2 mm)", &look).unwrap().v, 0.0);
+        // A real step outside, or a small one inside, is still what it was.
+        for e in ["asin(1.000000001)", "acos(-1.000000001)", "acosh(0.999999999)"] {
+            assert!(eval_with(e, &look).is_err(), "{e}");
+        }
+        assert!(deg("acos(0.999999)") > 0.0);
     }
 
     /// `sin`, `cos` and `tan` at a whole number of quarter turns are exact: a quarter turn as radians
@@ -2473,15 +3248,15 @@ mod tests {
         // Any other angle keeps the library result, including one a hair off a quarter turn and
         // an angle too large for a quarter turn to be told from its neighbours.
         for (e, x) in [
-            ("sin(30 deg)", 30f64.to_radians().sin()),
-            ("cos(60 deg)", 60f64.to_radians().cos()),
-            ("tan(45 deg)", 45f64.to_radians().tan()),
-            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().sin()),
-            ("cos(89.9999 deg)", 89.9999f64.to_radians().cos()),
-            ("sin(1e-20 deg)", 1e-20f64.to_radians().sin()),
-            ("tan(90 deg)", 90f64.to_radians().tan()),
-            ("tan(270 deg)", 270f64.to_radians().tan()),
-            ("sin(1e15 deg)", 1e15f64.to_radians().sin()),
+            ("sin(30 deg)", 30f64.to_radians().det_sin()),
+            ("cos(60 deg)", 60f64.to_radians().det_cos()),
+            ("tan(45 deg)", 45f64.to_radians().det_tan()),
+            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().det_sin()),
+            ("cos(89.9999 deg)", 89.9999f64.to_radians().det_cos()),
+            ("sin(1e-20 deg)", 1e-20f64.to_radians().det_sin()),
+            ("tan(90 deg)", 90f64.to_radians().det_tan()),
+            ("tan(270 deg)", 270f64.to_radians().det_tan()),
+            ("sin(1e15 deg)", 1e15f64.to_radians().det_sin()),
         ] {
             assert_eq!(val(e), x, "{e}");
         }

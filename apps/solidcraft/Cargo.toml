@@ -8,15 +8,34 @@ publish = false
 default-run = "solidcraft"
 
 [features]
-default = ["raytrace-cpu", "bundled-render-library", "profile", "usage-stats"]
+default = ["raytrace-cpu", "bundled-render-library", "profile", "usage-stats", "mesh-convert", "cadir", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-cli/solidcore", "solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore", "solidcraft-ui-egui/solidcore"]
 # Anonymous usage statistics (docs/privacy.md). A build without it (`--no-default-features`, or
 # leaving it out) has no counting, no notice, no network code for them and no endpoint.
 usage-stats = ["solidcraft-ui-egui/usage-stats"]
+# The Mac App Store build (issue #26091, packaging/macos/mas.sh): no self-updater, and later the
+# other changes the App Sandbox and App Review need. Never a default feature: the DMG and every
+# other package build without it.
+mas = ["solidcraft-ui-egui/mas", "solidcraft-bookmarks/mas"]
 bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
+# The probe kernel compiled in (SOLIDCRAFT_KERNEL=probe): for testing the kernel layer's seam only.
+kernel-probe = ["solidcraft-cli/kernel-probe"]
 # The profiler, compiled in so any build can say where its time goes (the Profile operations
 # preference, SOLIDCRAFT_PROFILE=1, diagnostics.profile); it records nothing until asked.
 profile = ["solidcraft-engine/profile"]
+# Convert Mesh's Standard method and its Repair option, which still need solidcore (#25258's
+# mesh-fit port is not done); left out of the kernel stub build.
+mesh-convert = ["solidcraft-engine/mesh-convert", "solidcraft-cli/mesh-convert", "solidcraft-ui-egui/mesh-convert"]
+# FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes, which need solidcore-cadir (RFC 0021);
+# left out of the kernel stub build.
+cadir = ["solidcraft-engine/cadir", "solidcraft-cli/cadir", "solidcraft-ui-egui/cadir"]
+# The build `cargo xtask kernel-stub` reads (docs/design/kernel-layer.md §3, the acceptance
+# test): `--no-default-features --features kernel-stub`, so without what still needs solidcore
+# outside the kernel router (`mesh-convert`, `cadir`). The stub kernel itself comes with step 10d.
+kernel-stub = []
 
 # The workspace lints, except unsafe_code: denied, not forbidden, so that src/open_documents.rs
 # (macOS file-open events), src/native_crash.rs (Windows exception filter), src/native_crash_macos.rs
@@ -38,9 +57,21 @@ neg_cmp_op_on_partial_ord = "allow"
 print_stderr = "deny"
 
 [dependencies]
+# Security-scoped bookmarks of opened files and linked designs (Mac App Store build, #26091);
+# does nothing in any other build.
+solidcraft-bookmarks = { workspace = true }
+# The CLI, linked in so every desktop package ships one copy of the engine: `solidcraft-cli`
+# starts this same executable with `--cli` (src/lib.rs, packaging/*/package.*).
+# Without its default features: this package's own turn on the same ones (its features only
+# forward to the engine), so a `--no-default-features` build of the app leaves them out too.
+solidcraft-cli = { path = "../solidcraft-cli", default-features = false }
 solidcraft-viewport-gpu = { workspace = true }
+# Our own window runner (`own_runner`).
+solidcraft-window-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcraft-engine = { workspace = true }
+# plugins: the app loads plugins (the workspace dependency leaves them off, #34335).
+solidcraft-engine = { workspace = true, features = ["plugins"] }
+solidcraft-engine-app = { workspace = true }
 solidcraft-control = { workspace = true }
 # The D3D12 shader compiler the window starts with (#6756).
 solidcraft-gpu = { workspace = true }
@@ -59,35 +90,36 @@ serde_json = { workspace = true }
 log = { workspace = true }
 rfd = { workspace = true }
 # Checks eframe's settings file (app.ron) before eframe reads it (src/startup.rs).
-ron = "0.12"
+ron = { workspace = true }
 # Waits for wgpu's adapter list when choosing the graphics backend before the window opens.
 pollster = { workspace = true }
 # The update check (docs/updates.md): HTTPS with rustls, certificates from the operating system.
-ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { workspace = true, default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # API keys of the agent chat's API agents (docs/agent-chat.md) live in the system keychain:
 # Keychain on macOS, Credential Manager on Windows, the Secret Service (pure-Rust D-Bus) elsewhere.
-keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+keyring = { workspace = true, default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 
 # Opening a design while SolidCraft runs hands it to that window (src/single_instance.rs): a Unix
 # domain socket on Linux and macOS, a named pipe on Windows, both local to the user.
-interprocess = "2.4"
+interprocess = { workspace = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 quick-xml = { workspace = true }
-# The window events eframe asks the app about before painting (`App::repaint_on_window_event`);
+# The window events the runner asks the app about before painting (`App::window_event_repaints`);
 # already in the tree through eframe.
-winit = { version = "0.30", default-features = false }
+winit = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+hidapi = { workspace = true, default-features = false, features = ["windows-native"] }
 # The main window's handle for src/native_frame.rs (already in the tree through eframe and winit).
-raw-window-handle = "0.6"
+raw-window-handle = { workspace = true }
 # Native crash capture (src/native_crash.rs): the exception filter, the faulting module, a minidump.
 # The window's resize border, DPI size, class icon and DWM frame (src/native_frame.rs): the window
 # procedure, hit test, DPI, the exe's icon, the shadow.
 # Finding 3D mice through Plug and Play without asking other devices anything (src/space_mouse/windows_hid.rs).
-windows-sys = { version = "0.61", features = [
+# The local time zone's offset for a new drawing revision's date (src/local_zone.rs).
+windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_Properties",
@@ -96,69 +128,76 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-winreg = "0.56"
+winreg = { workspace = true }
 # The vendored winit's quiet window move (nothing drawn while the window is dragged by its title
 # bar), set from Preferences > Layout's `windows_smooth_window_drag` (src/native_frame.rs; already
 # in the tree through eframe).
-winit = { version = "0.30", default-features = false }
+winit = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-muda = { version = "0.21.2", default-features = false }
+muda = { workspace = true, default-features = false }
 # The 3D mouse through the 3Dconnexion driver, which keeps the device to itself (src/space_mouse.rs).
 solidcraft-3dx-client = { workspace = true }
 # The 3D mouse (src/space_mouse.rs), in the shared-device open mode so that a running 3DxWare
 # driver does not shut the app out.
-hidapi = { version = "2.6.7", default-features = false, features = ["macos-shared-device"] }
+hidapi = { workspace = true, default-features = false, features = ["macos-shared-device"] }
 # Files opened from Finder and the Dock (src/open_documents.rs), and the full-screen title bar's
-# window (src/main.rs); all already come with eframe and rfd.
-objc2 = "0.6"
+# window (src/lib.rs); all already come with eframe and rfd.
+objc2 = { workspace = true }
 # The main window's view for src/native_titlebar_macos.rs (already in the tree through eframe and winit).
-raw-window-handle = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
-block2 = "0.6"
+raw-window-handle = { workspace = true }
+objc2-app-kit = { workspace = true, default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { workspace = true, default-features = false, features = ["std", "block2", "NSArray", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
+block2 = { workspace = true }
 # Native crash capture (src/native_crash_macos.rs): the signal handler, the faulting module
 # (already in the tree through many crates).
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # A shutdown's SIGTERM closes the app cleanly (src/system_quit.rs), through a safe API (no unsafe);
 # its signal-hook-registry is already in the tree.
-signal-hook = { version = "0.4.5", default-features = false, features = ["iterator"] }
+signal-hook = { workspace = true, default-features = false, features = ["iterator"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-winit = { version = "0.30", default-features = false, features = ["x11"] }
+winit = { workspace = true, default-features = false, features = ["x11"] }
 # Bringing the window forward on X11 when a close asks about unsaved designs (src/come_forward.rs):
-# the window's id, and the window manager request winit doesn't send (MIT OR Apache-2.0; both
-# already in the tree through eframe and winit).
-raw-window-handle = "0.6"
-x11rb = { version = "0.13", default-features = false }
+# the window's id, and the window manager request winit doesn't send; the pen and mouse devices
+# through XInput2 (src/x11_pointers.rs) (MIT OR Apache-2.0; both already in the tree through eframe
+# and winit, which uses x11rb's xinput too).
+raw-window-handle = { workspace = true }
+x11rb = { workspace = true, default-features = false, features = ["xinput"] }
+# The crash watchdog passes a stop signal on to the app it runs (src/watchdog.rs), through a safe
+# API (no unsafe); already in the tree through crates/io (MIT OR Apache-2.0).
+rustix = { workspace = true, default-features = false, features = ["std", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The desktop's dark or light preference through the XDG Desktop Portal (src/desktop_theme.rs,
 # #7944); already in the tree through eframe's accessibility support (accesskit_unix).
-zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { workspace = true, default-features = false, features = ["async-io", "blocking-api"] }
 # smed's client API (src/space_mouse/smed.rs): the message types of the SpaceMouse Enterprise
-# driver daemon (https://github.com/thomschlie/smed, MIT OR Apache-2.0); serde and serde_json
-# only, both already in the tree.
-smed-client = "0.1"
-
-[build-dependencies]
-embed-resource = "3.0.11"
+# driver daemon (https://github.com/thomschlie/smed, MIT OR Apache-2.0), and since 0.2 those of
+# its display (src/space_mouse/lcd.rs); serde, serde_json and base64, all already in the tree.
+smed-client = { workspace = true }
 
 [dev-dependencies]
+# Not engine-app's `test-support` (as other crates have here): with it, a build of the app after its tests
+# compiles engine-app, the CLI and the interface a second time. A test that looks a command up calls
+# solidcraft_engine_app::install() first.
+
 # Protocol-to-UI regression coverage belongs in the app, above both layer-five crates.
 solidcraft-mcp = { workspace = true }
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }

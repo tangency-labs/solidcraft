@@ -1269,8 +1269,7 @@ fn gen_vertices(rng: &mut Rng) -> TopoIn {
     if big && rng.chance(0.7) {
         // a vertex moved off its face: face tolerances above the move keep its
         // projection local (a failed local projection builds the face's trimmed surface
-        // cache in C++, whose edge validation raises the vertex tolerance; see
-        // plan/findings.md)
+        // cache in C++, whose edge validation raises the vertex tolerance)
         for f in 0..6 {
             edits.push(Edit {
                 kind: 0,

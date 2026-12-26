@@ -384,3 +384,311 @@ fn a_box_read_heals_and_its_rays_find_the_infinite_region() {
     heal_brep(&mut k, &mut b, HealerOpType::All, None, None, None, false).unwrap();
     assert_eq!(regions(&b), box_regions());
 }
+
+/// The 20 mm cube at the origin less the 10 mm cube at (5, 5, 5): a material region whose
+/// inner shell bounds a sealed cavity. As a record (ASCII, with its NURBs), its cavity's
+/// shell turned inside out when `inside_out`: each face of the cavity has its two sides
+/// swapped (its record face uses' orientations), so the side facing the cavity is the
+/// material's.
+fn cavity_record(k: &mut Kernel, inside_out: bool) -> Vec<u8> {
+    use solidcore::topology::brep_data::BrepData;
+    let o = Point3::new(0.0, 0.0, 0.0);
+    let cube = primitives::create_box(k, o, 20.0, 20.0, 20.0).unwrap();
+    let cavity = primitives::create_box(k, Point3::new(5.0, 5.0, 5.0), 10.0, 10.0, 10.0).unwrap();
+    let mut b = boolean_difference(k, cube, cavity).unwrap();
+    b.refresh_cached_topology();
+    let store = AttributeStore::new();
+    let records = NotifyRecords::new();
+    let own = |e: EntityRef| b.owner_identity(e);
+    let env = FromBrepEnv {
+        attributes: &store,
+        key_of: &own,
+        records: &records,
+        curve_key: &|_: EdgeId| ObjectKey(0),
+        uv_curve_key: &|_: EdgeuseId| ObjectKey(0),
+        surface_key: &|_: FaceId| ObjectKey(0),
+    };
+    let mut data = BrepData::from_brep(k, &b, &env, &mut Vec::new()).unwrap();
+    if inside_out {
+        // the cavity: the void region that is not the infinite one
+        let mut cavity_faces = Vec::new();
+        for (i, r) in data.regions.iter().enumerate() {
+            if r.is_void == 0 || i as u64 == data.start_region {
+                continue;
+            }
+            for s in &data.shells[r.start_shell as usize..(r.start_shell + r.num_shells) as usize] {
+                let fus = s.faceuse_start as usize..(s.faceuse_start + s.num_faceuses) as usize;
+                cavity_faces.extend(data.faceuses[fus].iter().map(|fu| fu.face));
+            }
+        }
+        assert_eq!(cavity_faces.len(), 6);
+        for fu in &mut data.faceuses {
+            if cavity_faces.contains(&fu.face) {
+                fu.orientation = 1 - fu.orientation;
+            }
+        }
+    }
+    data.write_to_file_with_nurbs(k, FileType::Ascii).unwrap()
+}
+
+/// Each face of `b` (in walk order) with the orientation of its face use on the material
+/// side.
+fn material_sides(b: &Brep) -> Vec<solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType> {
+    bl::faces(b, None)
+        .unwrap()
+        .into_iter()
+        .map(|f| {
+            let up = b.face(f).unwrap().faceuse.unwrap();
+            let mate = b.faceuse(up).unwrap().mate.unwrap();
+            let material = [up, mate]
+                .into_iter()
+                .find(|&fu| {
+                    let s = b.faceuse(fu).unwrap().shell.unwrap();
+                    let r = b.shell(s).unwrap().region.unwrap();
+                    b.region(r).unwrap().is_void() == 0
+                })
+                .unwrap();
+            b.faceuse(material).unwrap().orientation
+        })
+        .collect()
+}
+
+/// #33612: a record whose cavity's shell is turned inside out reads with the cavity a
+/// cavity, as the same record with the shell the right way round reads: every face's
+/// material side faces as there, and the volume is the cube's less the cavity's,
+/// `20^3 - 10^3 = 7000` (taken as given, the cavity counted as material:
+/// `20^3 + 10^3 = 9000`), to the properties' accuracy 1e-6. The area is the twelve
+/// faces', `6 (20^2 + 10^2) = 3000`.
+#[test]
+fn a_records_inside_out_cavity_reads_as_a_cavity() {
+    let mut k = Kernel::default();
+    let read_record = |k: &mut Kernel, inside_out: bool| {
+        let bytes = cavity_record(k, inside_out);
+        let mut b = Brep::new_with_infinite_region().unwrap();
+        let mut attributes = AttributeStore::new();
+        let mut records = NotifyRecords::new();
+        let mut env = TopologyEnv {
+            all_attributes: &[],
+            attributes: &mut attributes,
+            key_of: &caller_named,
+            records: &mut records,
+            next_key: 1 << 50,
+        };
+        read_from_file(k, &mut b, bytes, FileType::Ascii, false, &mut env).unwrap();
+        b.refresh_cached_topology();
+        b
+    };
+    let mut right = read_record(&mut k, false);
+    let mut turned = read_record(&mut k, true);
+    for b in [&mut right, &mut turned] {
+        assert_eq!(counts(b), [12, 24, 16]);
+        assert_eq!(b.regions().iter().count(), 3);
+        let shells: usize = b.regions().iter().map(|(_, r)| r.shells.len()).sum();
+        assert_eq!(shells, 4);
+        let (_, _, props) = measure(&k, b);
+        let (volume, area) = props.unwrap();
+        assert!((volume - 7000.0).abs() <= 1e-6 * 7000.0, "volume {volume}");
+        assert!((area - 3000.0).abs() <= 1e-6 * 3000.0, "area {area}");
+    }
+    assert_eq!(material_sides(&turned), material_sides(&right));
+}
+
+/// The `x` by 20 by 20 block at the origin less the cubes `cavities` (corner, side), as record
+/// data with its NURBs made, and each cavity's faces (record indices), in the record's region
+/// order.
+fn cavities_data(
+    k: &mut Kernel,
+    x: f64,
+    cavities: &[(Point3, f64)],
+) -> (solidcore::topology::brep_data::BrepData, Vec<Vec<u64>>) {
+    use solidcore::topology::brep_data::BrepData;
+    let mut b = primitives::create_box(k, Point3::new(0.0, 0.0, 0.0), x, 20.0, 20.0).unwrap();
+    for &(corner, side) in cavities {
+        let cut = primitives::create_box(k, corner, side, side, side).unwrap();
+        b = boolean_difference(k, b, cut).unwrap();
+    }
+    b.refresh_cached_topology();
+    let store = AttributeStore::new();
+    let records = NotifyRecords::new();
+    let own = |e: EntityRef| b.owner_identity(e);
+    let env = FromBrepEnv {
+        attributes: &store,
+        key_of: &own,
+        records: &records,
+        curve_key: &|_: EdgeId| ObjectKey(0),
+        uv_curve_key: &|_: EdgeuseId| ObjectKey(0),
+        surface_key: &|_: FaceId| ObjectKey(0),
+    };
+    let mut data = BrepData::from_brep(k, &b, &env, &mut Vec::new()).unwrap();
+    // (makes the missing NURBs)
+    data.write_to_file_with_nurbs(k, FileType::Ascii).unwrap();
+    let mut faces = Vec::new();
+    for (i, r) in data.regions.iter().enumerate() {
+        if r.is_void == 0 || i as u64 == data.start_region {
+            continue;
+        }
+        let mut cavity = Vec::new();
+        for s in &data.shells[r.start_shell as usize..(r.start_shell + r.num_shells) as usize] {
+            let fus = s.faceuse_start as usize..(s.faceuse_start + s.num_faceuses) as usize;
+            cavity.extend(data.faceuses[fus].iter().map(|fu| fu.face));
+        }
+        faces.push(cavity);
+    }
+    assert_eq!(faces.len(), cavities.len());
+    (data, faces)
+}
+
+/// Swaps the two sides of each face in `faces` (its record face uses' orientations).
+fn swap_sides(data: &mut solidcore::topology::brep_data::BrepData, faces: &[u64]) {
+    for fu in &mut data.faceuses {
+        if faces.contains(&fu.face) {
+            fu.orientation = 1 - fu.orientation;
+        }
+    }
+}
+
+/// The record `bytes` read as a B-rep file is.
+fn read_record_bytes(k: &mut Kernel, bytes: Vec<u8>) -> Brep {
+    let mut b = Brep::new_with_infinite_region().unwrap();
+    let mut attributes = AttributeStore::new();
+    let mut records = NotifyRecords::new();
+    let mut env = TopologyEnv {
+        all_attributes: &[],
+        attributes: &mut attributes,
+        key_of: &caller_named,
+        records: &mut records,
+        next_key: 1 << 50,
+    };
+    read_from_file(k, &mut b, bytes, FileType::Ascii, false, &mut env).unwrap();
+    b.refresh_cached_topology();
+    b
+}
+
+/// The volume and area of `b`, which must be a valid solid facing out with `faces` faces.
+fn outward_volume_and_area(k: &mut Kernel, b: &mut Brep, faces: usize) -> (f64, f64) {
+    assert_eq!(bl::faces(b, None).unwrap().len(), faces);
+    assert!(matches!(
+        solidcore::topology::brep::outward_solid_failure(k, b),
+        Ok(None)
+    ));
+    let (_, _, props) = measure(k, b);
+    props.unwrap()
+}
+
+/// #33612: each cavity's shell is decided on its own. The 40 by 20 by 20 block less the
+/// 10 mm cube at (5, 5, 5) and the 8 mm cube at (25, 6, 6), as a record with either cavity's
+/// shell turned inside out, reads as the record with neither turned: every face's material
+/// side as there, a valid solid facing out with 18 faces, 36 edges, 24 vertices and two
+/// cavities, volume `40 20 20 - 10^3 - 8^3 = 14488` and area
+/// `2 (40 20 + 40 20 + 20 20) + 6 10^2 + 6 8^2 = 4984`, to the properties' accuracy 1e-6.
+#[test]
+fn each_inside_out_cavity_of_a_record_is_turned_on_its_own() {
+    let mut k = Kernel::default();
+    let cubes = [
+        (Point3::new(5.0, 5.0, 5.0), 10.0),
+        (Point3::new(25.0, 6.0, 6.0), 8.0),
+    ];
+    let (mut data, faces) = cavities_data(&mut k, 40.0, &cubes);
+    let bytes = data.write_to_file_with_nurbs(&k, FileType::Ascii).unwrap();
+    let right = read_record_bytes(&mut k, bytes);
+    for cavity in &faces {
+        let (mut turned, _) = cavities_data(&mut k, 40.0, &cubes);
+        swap_sides(&mut turned, cavity);
+        let bytes = turned
+            .write_to_file_with_nurbs(&k, FileType::Ascii)
+            .unwrap();
+        let mut b = read_record_bytes(&mut k, bytes);
+        assert_eq!(counts(&b), [18, 36, 24]);
+        assert_eq!(b.regions().iter().count(), 4);
+        let shells: usize = b.regions().iter().map(|(_, r)| r.shells.len()).sum();
+        assert_eq!(shells, 6);
+        let (volume, area) = outward_volume_and_area(&mut k, &mut b, 18);
+        assert!(
+            (volume - 14488.0).abs() <= 1e-6 * 14488.0,
+            "volume {volume}"
+        );
+        assert!((area - 4984.0).abs() <= 1e-6 * 4984.0, "area {area}");
+        assert_eq!(material_sides(&b), material_sides(&right));
+    }
+}
+
+/// #33612: a record of the cube less its cavity with every face's sides swapped (the whole
+/// body inside out, its cavity's shell consistent with its outer shell) reads as given: no
+/// face's material side is the right way round, and the body is no solid facing out, as
+/// before the cavities were turned.
+#[test]
+fn a_record_wholly_inside_out_reads_as_given() {
+    let mut k = Kernel::default();
+    let cube = [(Point3::new(5.0, 5.0, 5.0), 10.0)];
+    let (mut data, _) = cavities_data(&mut k, 20.0, &cube);
+    let bytes = data.write_to_file_with_nurbs(&k, FileType::Ascii).unwrap();
+    let right = read_record_bytes(&mut k, bytes);
+    let every: Vec<u64> = data.faceuses.iter().map(|fu| fu.face).collect();
+    swap_sides(&mut data, &every);
+    let bytes = data.write_to_file_with_nurbs(&k, FileType::Ascii).unwrap();
+    let mut b = read_record_bytes(&mut k, bytes);
+    assert_eq!(counts(&b), [12, 24, 16]);
+    for (got, want) in material_sides(&b).into_iter().zip(material_sides(&right)) {
+        assert_ne!(got, want);
+    }
+    let failure = solidcore::topology::brep::outward_solid_failure(&mut k, &mut b);
+    assert!(matches!(failure, Ok(Some(_))), "{failure:?}");
+}
+
+/// #33612: a part file's B-rep with its cavity's shell turned inside out reads with the
+/// cavity a cavity, as a B-rep file's does: the cube less its cavity, a valid solid facing
+/// out, volume `20^3 - 10^3 = 7000` and area `6 (20^2 + 10^2) = 3000`, to the properties'
+/// accuracy 1e-6, every face's material side as in the record read the right way round.
+#[test]
+fn a_parts_inside_out_cavity_reads_as_a_cavity() {
+    use solidcore::topology::brep_data_write::{AttributeTable, DATABASE_VERSION};
+    use solidcore::topology::database_io::DatabaseWriter;
+    use solidcore::topology::part_file::{read_part_from_file, PartEnv};
+    use std::io::Write as _;
+    let mut k = Kernel::default();
+    let cube = [(Point3::new(5.0, 5.0, 5.0), 10.0)];
+    let (mut data, faces) = cavities_data(&mut k, 20.0, &cube);
+    let bytes = data.write_to_file_with_nurbs(&k, FileType::Ascii).unwrap();
+    let right = read_record_bytes(&mut k, bytes);
+    swap_sides(&mut data, &faces[0]);
+    // the B-rep with its attribute indices (`WriteToDB(.., TRUE)`), in a part file's layout
+    let store = AttributeStore::new();
+    let mut all = Vec::new();
+    let mut map = std::collections::BTreeSet::new();
+    let mut attrs = AttributeTable {
+        store: &store,
+        all: &mut all,
+        map: &mut map,
+    };
+    let mut db = DatabaseWriter::open_for_write(FileType::Ascii);
+    data.write_to_db(DATABASE_VERSION, &mut attrs, &mut db, true)
+        .unwrap();
+    let mut part = Vec::new();
+    write!(
+        part,
+        "//[Output Summary]\n//   (1) {} Curves\n//   (2) 0 Surfaces\n\
+         //   (3) 0 Boolean Tree Nodes\n//   (4) 1 Breps\n\n// Boolean Trees\n\n\n\n\n// [Brep #0]\n",
+        DATABASE_VERSION * 1_000_000
+    )
+    .unwrap();
+    part.extend_from_slice(&db.into_bytes());
+    part.extend_from_slice(b"\n0 // Total number of attributes\n");
+    let mut attributes = AttributeStore::new();
+    let mut records = NotifyRecords::new();
+    let key_of = |_: usize, e: EntityRef| caller_named(e);
+    let mut env = PartEnv {
+        attributes: &mut attributes,
+        key_of: &key_of,
+        records: &mut records,
+        next_key: 1 << 50,
+    };
+    let mut b = read_part_from_file(&mut k, part, FileType::Ascii, &mut env)
+        .unwrap()
+        .breps
+        .remove(0);
+    b.refresh_cached_topology();
+    let (volume, area) = outward_volume_and_area(&mut k, &mut b, 12);
+    assert!((volume - 7000.0).abs() <= 1e-6 * 7000.0, "volume {volume}");
+    assert!((area - 3000.0).abs() <= 1e-6 * 3000.0, "area {area}");
+    assert_eq!(material_sides(&b), material_sides(&right));
+}

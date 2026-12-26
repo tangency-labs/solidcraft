@@ -1,5 +1,6 @@
 //! Analytic cursor oracle plus feasibility checks on every accepted continuation step.
-use solidcore_record::Vec2;
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, Sketch, move_line_towards, move_point_towards, solve};
 
@@ -7,7 +8,7 @@ fn linkage() -> (Sketch, usize, usize) {
     let mut sk = Sketch::new();
     let a = sk.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
     let x = -10.0 + (1600.0 - 400.0 + 52.0 * 52.0) / 104.0;
-    let c = sk.add_point(Vec2::new(x, -(1600.0_f64 - (x + 10.0).powi(2)).sqrt()), None).unwrap();
+    let c = sk.add_point(Vec2::new(x, -(1600.0_f64 - (x + 10.0).det_powi(2)).sqrt()), None).unwrap();
     let b = sk.add_point(Vec2::new(42.0, 0.0), None).unwrap();
     sk.points[b].fixed = true;
     for (p, q, value) in [(0, a, 10.0), (a, c, 40.0), (c, b, 20.0)] {
@@ -48,7 +49,7 @@ fn circle_oracle_all_directions_and_large_targets() {
         for i in 0..24 {
             let (mut sk, a, c) = linkage();
             let angle = std::f64::consts::TAU * i as f64 / 24.0;
-            let target = Vec2::new(angle.cos(), angle.sin()) * radius;
+            let target = Vec2::new(angle.det_cos(), angle.det_sin()) * radius;
             let nearest = target * (10.0 / radius);
             assert!(move_point_towards(&mut sk, a, target, 1.25, None, |before, after| {
                 assert!(after.points[a].pos.dist(target) < before.points[a].pos.dist(target));
@@ -58,6 +59,50 @@ fn circle_oracle_all_directions_and_large_targets() {
                 (Vec2::new(42.0, 0.0) - after.points[a].pos).cross(after.points[c].pos - after.points[a].pos) < 0.0
             }));
             assert!(sk.points[a].pos.dist(nearest) < 1e-4, "radius {radius}, angle {angle}, actual {:?}, nearest {nearest:?}", sk.points[a].pos);
+        }
+    }
+}
+
+/// #38367: an arm of length 10 turns about the origin, and carries a corner of two sides of 8, one
+/// upright and one level, that are symmetric about a line from the arm's end. Every pose of the arm
+/// moves that line. The arm's end comes to the point of its circle nearest the cursor in one call,
+/// as it does without the symmetry: (12, 16) is 20 from the origin, so (6, 8).
+#[test]
+fn an_arm_that_carries_a_mirror_axis_reaches_the_cursor() {
+    for by_line in [false, true] {
+        let mut sk = Sketch::new();
+        let arm = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let up = sk.add_point(Vec2::new(10.0, 8.0), None).unwrap();
+        let along = sk.add_point(Vec2::new(18.0, 0.0), None).unwrap();
+        let half = 18.0_f64.sqrt();
+        let tip = sk.add_point(Vec2::new(10.0 + half, half), None).unwrap();
+        let link = sk.add_line_pts(0, arm, None).unwrap();
+        let upright = sk.add_line_pts(arm, up, None).unwrap();
+        let level = sk.add_line_pts(arm, along, None).unwrap();
+        let axis = sk.add_line_pts(arm, tip, None).unwrap();
+        for kind in [
+            ConstraintKind::Distance { p: 0, q: arm, value: 10.0 },
+            ConstraintKind::Distance { p: arm, q: up, value: 8.0 },
+            ConstraintKind::Distance { p: arm, q: tip, value: 6.0 },
+            ConstraintKind::Vertical { l: upright },
+            ConstraintKind::Horizontal { l: level },
+            ConstraintKind::Symmetric { p: up, q: along, l: axis },
+        ] {
+            sk.add_constraint(kind, None).unwrap();
+        }
+        assert!(solve(&mut sk).ok());
+        let target = Vec2::new(12.0, 16.0);
+        let moved = if by_line {
+            move_line_towards(&mut sk, link, Vec2::X, target, 1.25, None, |_, _| true)
+        } else {
+            move_point_towards(&mut sk, arm, target, 1.25, None, |_, _| true)
+        };
+        assert!(moved);
+        for (point, want) in
+            [(arm, Vec2::new(6.0, 8.0)), (up, Vec2::new(6.0, 16.0)), (along, Vec2::new(14.0, 8.0)), (tip, Vec2::new(6.0 + half, 8.0 + half))]
+        {
+            let at = sk.points[point].pos;
+            assert!(at.dist(want) < 1e-4, "by line {by_line}: {at:?}, not {want:?}");
         }
     }
 }
@@ -121,12 +166,12 @@ fn cursor_motion_refreshes_driven_dimensions_without_a_followup_solve() {
 #[test]
 fn the_other_moving_joint_reaches_its_rocker_arc_and_motion_limits() {
     let base = Vec2::new(42.0, 0.0);
-    let lo = -(-1264.0_f64 / 1680.0).acos(); // |OC| >= 40 - 10
-    let hi = -(0.2_f64).acos(); // |OC| <= 40 + 10
+    let lo = -(-1264.0_f64 / 1680.0).det_acos(); // |OC| >= 40 - 10
+    let hi = -(0.2_f64).det_acos(); // |OC| <= 40 + 10
     for angle in [-2.6_f64, -2.1, -1.5, -1.1] {
         let (mut sk, a, c) = linkage();
-        let target = base + Vec2::new(angle.cos(), angle.sin()) * 60.0;
-        let nearest = base + Vec2::new(angle.clamp(lo, hi).cos(), angle.clamp(lo, hi).sin()) * 20.0;
+        let target = base + Vec2::new(angle.det_cos(), angle.det_sin()) * 60.0;
+        let nearest = base + Vec2::new(angle.clamp(lo, hi).det_cos(), angle.clamp(lo, hi).det_sin()) * 20.0;
         assert!(move_point_towards(&mut sk, c, target, 1.25, None, |_, after| {
             (base - after.points[a].pos).cross(after.points[c].pos - after.points[a].pos) < 0.0
         }));

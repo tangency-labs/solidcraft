@@ -199,8 +199,15 @@ pub(crate) fn sheet_starting(
     surface: BSplineSurface,
     first: Option<solidcore::surface::side::BoxSide>,
 ) -> solidcore::Result<Out<Brep>> {
+    sheet_surface(k, Surface::from(surface), first)
+}
+
+fn sheet_surface(
+    k: &mut Kernel,
+    surface: Surface,
+    first: Option<solidcore::surface::side::BoxSide>,
+) -> solidcore::Result<Out<Brep>> {
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
-    let surface = Surface::from(surface);
     let bx = surface.natural_uv_domain_with_nurb(k)?;
     let f = face_on(k, &mut b, surface, &bx)?;
     b.refresh_cached_topology();
@@ -336,7 +343,9 @@ fn sheet_of(k: &mut Kernel, patches: Vec<BSplineSurface>) -> solidcore::Result<O
 /// themselves. With `reversed`, `b` runs the other way first (its end is joined to `a`'s start).
 ///
 /// # Errors
-/// [`Error::Argument`] for a curve refused (as [`boundary`]); the kernel's status.
+/// [`Error::Argument`] for a curve refused (as [`boundary`]); [`Error::Refused`] when the
+/// resulting ruled surface has a flat corner that the body check would reject; the kernel's
+/// status.
 pub fn ruled(a: &Curve, b: &Curve, reversed: bool) -> Result<Record> {
     record(run("surface::ruled", |k| {
         let a = refused!(spline(k, a)?);
@@ -346,7 +355,20 @@ pub fn ruled(a: &Curve, b: &Curve, reversed: bool) -> Result<Record> {
         }
         let [a, b] = compatible(a, b)?;
         match BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V) {
-            Ok(s) => sheet(k, s),
+            Ok(s) => {
+                let surf = Surface::from(s);
+                if surf
+                    .flat_corners(k, solidcore::geom::tol::ANG_TOL_DEG, false)?
+                    .flags
+                    != 0
+                {
+                    return Ok(Err(Error::Refused {
+                        operation: "surface::ruled",
+                        reason: "ruled surface has a flat corner",
+                    }));
+                }
+                sheet_surface(k, surf, None)
+            }
             Err(e) => Ok(Err(status(e))),
         }
     }))
@@ -375,6 +397,7 @@ pub fn reverse_sheet(sheet: &Record) -> Result<(Record, Vec<u32>)> {
 mod tests {
     use super::*;
     use solidcore::eval::SurfaceEval;
+    use solidcore::math::det;
     use solidcore_record::brep::{Face, Frame};
 
     fn line(start: [f64; 3], end: [f64; 3]) -> Curve {
@@ -658,7 +681,7 @@ mod tests {
         (0..5)
             .map(|i| {
                 let a = std::f64::consts::TAU * f64::from(i) / 5.0;
-                let (x, y) = (10.0 * a.cos(), 10.0 * a.sin());
+                let (x, y) = (10.0 * det::cos(a), 10.0 * det::sin(a));
                 [x, y, z(x, y)]
             })
             .collect()
@@ -716,11 +739,11 @@ mod tests {
         // five arcs of the circle z = 6 on the sphere of radius 10 (radius 8), as rational
         // quadratics
         let half = std::f64::consts::PI / 5.0;
-        let w = half.cos();
+        let w = det::cos(half);
         let arcs: Vec<Curve> = (0..5)
             .map(|i| {
                 let a = 2.0 * half * f64::from(i);
-                let on = |t: f64, r: f64| [r * t.cos(), r * t.sin(), 6.0];
+                let on = |t: f64, r: f64| [r * det::cos(t), r * det::sin(t), 6.0];
                 let (s, m, e) = (on(a, 8.0), on(a + half, 8.0 / w), on(a + 2.0 * half, 8.0));
                 Curve::RationalSpline {
                     knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -733,5 +756,63 @@ mod tests {
             })
             .collect();
         assert!(matches!(n_sided(&arcs), Err(Error::Unsupported(_))));
+    }
+
+    /// #32979: a sheared parallelogram sliver of 1000 mm length and 0.001 mm width (area
+    /// 1 mm²) has corner derivatives ~5.7e-5° apart, inside both `EFF_ZERO_DEG` and
+    /// `ANG_TOL_DEG`, yet spans 100× `ZONE_TOL_3D` across the strip.
+    ///
+    /// - `sweep::loft_sheet` at degree 1 (which failed on `main` when `is_degenerate_curve`
+    ///   rejected the sliver) now builds a valid planar one-face sheet of area 1 mm² passing
+    ///   `Body::check(CheckLevel::All)`.
+    /// - `surface::ruled` keeps refusing the sheared B-spline sheet because its corners fail
+    ///   `SmSurface::Test #1` (flat corner within `ANG_TOL_DEG`), rather than returning a body
+    ///   that the validity check rejects.
+    /// - A truly collapsed sliver (width 1e-8 mm <= `ZONE_TOL_3D / 10`) is still refused.
+    #[test]
+    fn issue_32979_sheared_sliver_loft_sheet_builds_and_ruled_refuses_flat_corners() {
+        let loft_a = crate::sweep::Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [1000.0, 0.0, 0.0],
+        };
+        let loft_b = crate::sweep::Curve::Line {
+            start: [1000.0, 0.001, 0.0],
+            end: [2000.0, 0.001, 0.0],
+        };
+        let (loft_body, _) = crate::sweep::loft_sheet(&[vec![loft_a.clone()], vec![loft_b]], 1)
+            .expect("degree-1 loft_sheet sliver of 1 mm² must build");
+        let loft_report = loft_body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            loft_report.is_valid(),
+            "loft_sheet sliver must pass CheckLevel::All: {}",
+            loft_report.text
+        );
+        let loft_area = loft_body.area(1e-9).unwrap();
+        assert!(
+            (loft_area - 1.0).abs() < 1e-9,
+            "loft_sheet sliver area {loft_area}"
+        );
+
+        let a = line([0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]);
+        let b = line([1000.0, 0.001, 0.0], [2000.0, 0.001, 0.0]);
+        assert!(
+            matches!(
+                ruled(&a, &b, false),
+                Err(Error::Refused {
+                    operation: "surface::ruled",
+                    reason: "ruled surface has a flat corner",
+                })
+            ),
+            "ruled must refuse a B-spline sliver whose corners fail flat-corner check"
+        );
+
+        let collapsed_b = crate::sweep::Curve::Line {
+            start: [1000.0, 1.0e-8, 0.0],
+            end: [2000.0, 1.0e-8, 0.0],
+        };
+        assert!(
+            crate::sweep::loft_sheet(&[vec![loft_a], vec![collapsed_b]], 1).is_err(),
+            "loft_sheet of a sliver collapsed to 1e-8 mm width must still be refused"
+        );
     }
 }

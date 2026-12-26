@@ -1,0 +1,50 @@
+{
+  "en": {
+    "report.attach_image": "Attach image…",
+    "report.image_note": "Add pictures of your own, such as an annotated screenshot (PNG or JPEG). They are sent with the report.",
+    "report.image_refused": "{name} was not attached: only PNG or JPEG images of at most {size} can be attached.",
+    "report.image_remove": "Remove"
+  },
+  "de": {
+    "report.attach_image": "Bild anhängen…",
+    "report.image_note": "Eigene Bilder hinzufügen, etwa einen beschrifteten Screenshot (PNG oder JPEG). Sie werden mit dem Bericht gesendet.",
+    "report.image_refused": "{name} wurde nicht angehängt: Nur PNG- oder JPEG-Bilder bis {size} können angehängt werden.",
+    "report.image_remove": "Entfernen"
+  },
+  "ar": {
+    "report.attach_image": "إرفاق صورة…",
+    "report.image_note": "أضف صورًا خاصة بك، مثل لقطة شاشة عليها ملاحظات (PNG أو JPEG). تُرسَل مع البلاغ.",
+    "report.image_refused": "لم يُرفَق {name}: يمكن إرفاق صور PNG أو JPEG فقط بحجم {size} على الأكثر.",
+    "report.image_remove": "إزالة"
+  },
+  "he": {
+    "report.attach_image": "צירוף תמונה…",
+    "report.image_note": "הוסיפו תמונות משלכם, למשל צילום מסך עם הערות (PNG או JPEG). הן נשלחות יחד עם הדיווח.",
+    "report.image_refused": "{name} לא צורף: אפשר לצרף רק תמונות PNG או JPEG בגודל של עד {size}.",
+    "report.image_remove": "הסרה"
+  },
+  "ja": {
+    "report.attach_image": "画像を添付…",
+    "report.image_note": "注釈付きのスクリーンショットなど、自分の画像（PNG または JPEG）を追加できます。レポートと一緒に送信されます。",
+    "report.image_refused": "{name} は添付されませんでした。添付できるのは {size} 以下の PNG または JPEG 画像だけです。",
+    "report.image_remove": "削除"
+  },
+  "ko": {
+    "report.attach_image": "이미지 첨부…",
+    "report.image_note": "주석을 단 스크린샷 등 직접 만든 이미지(PNG 또는 JPEG)를 추가하세요. 보고서와 함께 전송됩니다.",
+    "report.image_refused": "{name}을(를) 첨부하지 못했습니다. {size} 이하의 PNG 또는 JPEG 이미지만 첨부할 수 있습니다.",
+    "report.image_remove": "제거"
+  },
+  "vi": {
+    "report.attach_image": "Đính kèm ảnh…",
+    "report.image_note": "Thêm ảnh của riêng bạn, chẳng hạn ảnh chụp màn hình có chú thích (PNG hoặc JPEG). Ảnh được gửi cùng báo cáo.",
+    "report.image_refused": "Chưa đính kèm {name}: chỉ có thể đính kèm ảnh PNG hoặc JPEG có dung lượng tối đa {size}.",
+    "report.image_remove": "Gỡ bỏ"
+  },
+  "zh": {
+    "report.attach_image": "附加图片…",
+    "report.image_note": "添加你自己的图片，例如带标注的截图（PNG 或 JPEG）。它们会随报告一起发送。",
+    "report.image_refused": "未附加 {name}：只能附加不超过 {size} 的 PNG 或 JPEG 图片。",
+    "report.image_remove": "移除"
+  }
+}

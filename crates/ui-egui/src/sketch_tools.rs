@@ -6,16 +6,17 @@
 use crate::i18n::tr_engine_error;
 use crate::icons::markers::{glyph_icon, snap_icon};
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_ui_text::tr;
 use std::cell::{Cell, RefCell};
 
+use cad_values::{Plane, Vec2, Vec3};
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_engine::kernel::Continuity;
 
 use crate::SolveApp;
+use crate::selection::nearest_glyph;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::tools::{Kind, Tool};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
@@ -61,6 +62,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "inspect.minimum_radius", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "inspect.center_of_mass", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "inspect.isocurve", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "inspect.control_net", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "canvas.insert", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "canvas.decal", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.trim", scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -98,22 +100,45 @@ thread_local! {
     /// Glyphs drawn this frame (constraint id, screen centre) and the selected one.
     static GLYPHS: RefCell<Vec<(String, Pos2)>> = const { RefCell::new(Vec::new()) };
     /// The side of the glyphs drawn this frame (screen pixels), for [`glyph_at`] (#10794).
+    /// Fix glyphs drawn this frame for geometry fixed by its own flag (its id, screen centre).
+    /// They stand for no constraint, so they stay apart from `GLYPHS`, whose ids a click or a
+    /// box selection picks as constraints.
+    static FIXED_GLYPHS: RefCell<Vec<(String, Pos2)>> = const { RefCell::new(Vec::new()) };
     static GLYPH_PX: Cell<f32> = const { Cell::new(GLYPH) };
+    /// The glyph centres (constraint and fixed) each view drew last, by window and canvas: a
+    /// second Model window draws its own, at its own camera, and Automatic placement in one view
+    /// must not avoid the other's (#29997 review). A few views at most; the oldest is dropped.
+    static GLYPHS_BY_VIEW: RefCell<Vec<(GlyphView, Vec<Pos2>)>> = const { RefCell::new(Vec::new()) };
     static PICKED: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Simulated break-off Coincident glyph shown when hovering a shared endpoint of a selected curve.
     static DETACH_PREVIEW: RefCell<Option<DetachPreview>> = const { RefCell::new(None) };
     /// Active automatic constraint/snap badges and target entities at the cursor.
     static SNAP: RefCell<Option<SnapState>> = const { RefCell::new(None) };
+    /// The point-cloud sample the cursor snapped to (#14352): the measured sample, where it
+    /// projects onto the sketch plane, and how far off the plane it lies, for the snap feedback.
+    static CLOUD_SNAP: Cell<Option<solidcraft_engine::point_cloud_pick::SketchProjection>> = const { Cell::new(None) };
+    /// Set while a sketch point query places something other than drawn geometry (pasted
+    /// geometry, a dimension's text): a point-cloud sample takes no snap then (#14352).
+    static NO_CLOUD_SNAP: Cell<bool> = const { Cell::new(false) };
     /// The comb tool's options: comb length (a multiplier on the automatic length) and teeth.
     static COMB_OPTIONS: Cell<CombOptions> = const { Cell::new(CombOptions::DEFAULT) };
+    /// Project to Surface's direction (#6994): along this sketch's normal (false, the default) or
+    /// along the normal of each curve's own sketch (true).
+    static SURFACE_ALONG_CURVES: Cell<bool> = const { Cell::new(false) };
+    /// Project to Surface's Past Edge (#34823): a curve that runs past the face's edge goes on
+    /// along the face's surface continued (true) or stops at the edge (false, the default).
+    static SURFACE_PAST_EDGE: Cell<bool> = const { Cell::new(false) };
     /// The points that snap lined the cursor up with, and where it went (#7828).
     static LINED: RefCell<Option<(Vec2, Vec<Lined>)>> = const { RefCell::new(None) };
-    /// The drawing tool's points so far, whether it is the Line tool, and whether it is the
-    /// 3-Point Arc waiting for its third point, from the last hover: a click takes the tool out of
-    /// the app while it runs, and must place what the hover showed.
-    static TOOL: RefCell<(Vec<Vec2>, bool, bool)> = const { RefCell::new((Vec::new(), true, false)) };
+    /// The points so far of the tool whose click is running, whether it is the Line tool, and
+    /// whether it is the 3-Point Arc waiting for its third point: a click takes the tool out of
+    /// the app while it runs, and must place what the hover showed. None outside a click, so a
+    /// paste or a pick after the tool has ended takes no inference from its points (#29526).
+    static TOOL: RefCell<Option<(Vec<Vec2>, bool, bool)>> = const { RefCell::new(None) };
     /// The image file a Canvas or Decal tool places.
     static IMAGE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The face a Canvas or Decal click was refused on, when a fixed plane would do.
+    static FIXED_OFFER: RefCell<Option<FixedOffer>> = const { RefCell::new(None) };
     /// The link the Repair Link tool gives a new source.
     static REPAIR: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The tool finished its job with this click and ends.
@@ -201,6 +226,17 @@ pub fn trim_drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
     TRIM_REMOVED.with(|r| *r.borrow_mut() = removed);
 }
 
+/// The Trim drag is let go at `pos`: the path takes it as its last point even when it is
+/// closer than a step to the one before, once the path has left the press (a press that never
+/// moved a step away stays a click).
+pub fn trim_drag_release_at(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
+    let left_press = app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.trim" && t.pts.len() >= 2);
+    if left_press && TRIM_LAST.with(Cell::get) != Some(pos) {
+        TRIM_LAST.with(|c| c.set(None));
+    }
+    trim_drag_to(app, proj, pos);
+}
+
 /// Most points a Trim drag's path keeps (the command's limit).
 const TRIM_PATH_MAX: usize = 2_000;
 
@@ -228,7 +264,12 @@ fn analysis(app: &mut SolveApp, cmd: &str, p: Value) {
     if let Some(m) = mark {
         MARKS.with(|k| k.borrow_mut().push(m));
     } else if cmd == "inspect.minimum_radius" {
-        app.set_status("Minimum radius: it is straight (no curvature)", false);
+        // A refused reading is not a straight face (#36576).
+        if v["unmeasured"].as_u64().is_some_and(|n| n > 0) {
+            app.set_status(tr!(app, "ui.minimum_radius_unmeasured").to_string(), true);
+        } else {
+            app.set_status("Minimum radius: it is straight (no curvature)", false);
+        }
     }
 }
 
@@ -266,7 +307,7 @@ fn next_measure(order: Continuity) -> Option<(&'static str, &'static str, &'stat
 fn continuity_label(app: &SolveApp, seam: &Value) -> String {
     let deg = |key: &str| seam[key]["value"].as_f64().map(|x| format!("{x:.3}\u{b0}")).unwrap_or_default();
     let order = seam["order"].as_str().and_then(Continuity::parse);
-    let class = solidcraft_ui_text::tr(order_class(order));
+    let class = solidcraft_ui_text::tr_by_id(order_class(order));
     match order {
         None => format!("{class} {}", seam["gap_mm"]["value"].as_f64().map(|g| crate::prefs::show_mm(app, g, 1)).unwrap_or_default()),
         Some(g) => {
@@ -337,10 +378,21 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     let same = match (id, app.session.analysis) {
         ("inspect.zebra", Some(A::Zebra { .. })) => Some(true),
         ("inspect.draft", Some(A::Draft { .. })) => Some(true),
+        ("inspect.overhang", Some(A::Overhang { .. })) => Some(true),
         ("inspect.curvature_map", Some(A::Curvature { .. })) => Some(true),
         ("inspect.environment_map", Some(A::Environment)) => Some(true),
         ("inspect.accessibility", Some(A::Access { .. })) => Some(true),
-        ("inspect.zebra" | "inspect.draft" | "inspect.curvature_map" | "inspect.environment_map" | "inspect.accessibility", _) => Some(false),
+        ("inspect.thickness", Some(A::Thickness { .. })) => Some(true),
+        (
+            "inspect.zebra"
+            | "inspect.draft"
+            | "inspect.overhang"
+            | "inspect.curvature_map"
+            | "inspect.environment_map"
+            | "inspect.accessibility"
+            | "inspect.thickness",
+            _,
+        ) => Some(false),
         _ => None,
     };
     if let Some(on) = same {
@@ -363,12 +415,15 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
         let Ok(v) = app.run(id, json!({})) else { return false };
         let summary = &v["summary"];
         // Each class in the legend's words, best first.
-        let gaps = summary["gap"].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {}", solidcraft_ui_text::tr(order_class(None))));
+        let gaps = summary["gap"].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {}", solidcraft_ui_text::tr_by_id(order_class(None))));
         let counts: Vec<String> = Continuity::ALL
             .into_iter()
             .rev()
             .filter_map(|g| {
-                summary["orders"][g.as_str()].as_u64().filter(|n| *n > 0).map(|n| format!("{n} {}", solidcraft_ui_text::tr(order_class(Some(g)))))
+                summary["orders"][g.as_str()]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .map(|n| format!("{n} {}", solidcraft_ui_text::tr_by_id(order_class(Some(g)))))
             })
             .chain(gaps)
             .collect();
@@ -389,6 +444,13 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
     }
     if id == "inspect.isocurve" && !app.session.isocurves.is_empty() {
         // With curves shown, the button turns the analysis off; otherwise the tool picks faces.
+        if app.run(id, json!({"clear": true})).is_ok() {
+            app.set_status("Analysis off", false);
+        }
+        return false;
+    }
+    if id == "inspect.control_net" && !app.session.control_nets.is_empty() {
+        // With nets shown, the button turns them off; otherwise the tool picks faces.
         if app.run(id, json!({"clear": true})).is_ok() {
             app.set_status("Analysis off", false);
         }
@@ -435,8 +497,91 @@ pub(crate) fn is_canvas_image(path: &str) -> bool {
 pub(crate) fn start_image_placement(app: &mut SolveApp, command: &str, path: String) {
     app.home.open = false;
     IMAGE.with(|i| *i.borrow_mut() = Some(path));
+    FIXED_OFFER.with(|offer| *offer.borrow_mut() = None);
     app.last_command = solidcraft_engine::find_command(command).map(|spec| (spec.id.into(), spec.label.into()));
     app.tool = crate::tools::Tool::for_command(command);
+}
+
+/// A face the running Canvas or Decal tool was refused on because it can't keep an attachment:
+/// the Sketch panel offers "Use fixed plane" for it, as Create Sketch's window does (#37893).
+struct FixedOffer {
+    cmd: &'static str,
+    /// The face pick as it was sent, and where it was clicked.
+    plane: Value,
+    at: Vec3,
+    /// The design and its model as they were then: the pick's face index is good only for them.
+    design: (String, u64),
+}
+
+fn offer_design(app: &SolveApp) -> (String, u64) {
+    (app.session.document_id.clone(), app.session.model_revision())
+}
+
+/// Whether the running Canvas or Decal tool was refused on a face it can take as a fixed plane.
+pub(crate) fn fixed_plane_offered(app: &SolveApp) -> bool {
+    let Some(tool) = &app.tool else { return false };
+    FIXED_OFFER.with(|offer| offer.borrow().as_ref().is_some_and(|offer| offer.cmd == tool.cmd && offer.design == offer_design(app)))
+}
+
+/// "Use fixed plane": place the image on the refused face's plane as it is now.
+pub(crate) fn place_on_fixed_plane(app: &mut SolveApp) {
+    if !fixed_plane_offered(app) {
+        return;
+    }
+    let Some(FixedOffer { cmd, mut plane, at, .. }) = FIXED_OFFER.with(|offer| offer.borrow_mut().take()) else { return };
+    if let Some(pick) = plane.as_object_mut() {
+        pick.insert("fixed".into(), json!(true));
+    }
+    place_image(app, cmd, plane, at);
+}
+
+/// Place the Canvas or Decal tool's image on `plane` where it was clicked, and end the tool. On a
+/// face that can't keep an attachment the tool stays on and "Use fixed plane" is offered; the offer
+/// stays when it was used and refused, for another try.
+fn place_image(app: &mut SolveApp, cmd: &'static str, mut plane: Value, at: Vec3) {
+    FIXED_OFFER.with(|offer| *offer.borrow_mut() = None);
+    let Some(path) = IMAGE.with(|i| i.borrow().clone()) else { return };
+    // On the plane of the sketch being edited, the image follows a construction rectangle
+    // drawn around it in that sketch (#18405), when the tool's option in the Sketch Palette
+    // asks for it (`sketch_palette`, "Frame the image in the sketch"). The engine
+    // decides whether the image lies on that plane ("auto"); off it, the image is free.
+    // With no sketch open, the image is framed in a new sketch on its own plane (true).
+    let frame = app.preferences.frame_images_in_sketch.then(|| if app.session.active_sketch.is_some() { json!("auto") } else { json!(true) });
+    let on_face = plane.get("face").is_some();
+    let mut p = if cmd == "canvas.decal" {
+        json!({"path": path, "face": if on_face { plane.clone() } else { Value::Null }})
+    } else {
+        json!({"path": path, "plane": plane.clone(), "at": [at.x, at.y, at.z]})
+    };
+    if let (Some(frame), Some(o)) = (frame, p.as_object_mut()) {
+        o.insert("frame".into(), frame);
+    }
+    let used = plane.get("fixed").is_some();
+    let said = app.notice_frame.status_revision;
+    match app.run(cmd, p) {
+        Ok(v) => {
+            IMAGE.with(|i| *i.borrow_mut() = None);
+            app.tool = None;
+            // A framed image is placed and sized by its rectangle's constraints, not the card.
+            if let Some(id) = v.get("canvas").and_then(solidcraft_engine::doc::ids::ObjectId::from_json).filter(|_| v.get("frame").is_none()) {
+                app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, id, false));
+            }
+        }
+        Err(error) => {
+            if on_face && (used || crate::dialogs::names_fixed_plane(&error)) {
+                if let Some(pick) = plane.as_object_mut() {
+                    pick.remove("fixed");
+                }
+                let design = offer_design(app);
+                FIXED_OFFER.with(|offer| *offer.borrow_mut() = Some(FixedOffer { cmd, plane, at, design }));
+            }
+            // `SolveApp::run` reports what a command refuses, but not that a file operation is in
+            // progress, which it says before the command runs.
+            if app.notice_frame.status_revision == said {
+                app.set_status(error, true);
+            }
+        }
+    }
 }
 
 fn v3(v: &Value) -> Option<Vec3> {
@@ -465,7 +610,7 @@ pub(crate) fn comb_options() -> CombOptions {
 /// The combs shown, each as its teeth (foot, tip).
 #[cfg(test)]
 pub(crate) fn shown_combs(app: &SolveApp) -> Vec<Vec<[Vec3; 2]>> {
-    app.session.comb.as_ref().map(|v| v.teeth.clone()).unwrap_or_default()
+    app.session.comb().map(|v| v.teeth.clone()).unwrap_or_default()
 }
 
 /// Comb `picks` (the comb command's parameters for curves or edges; none: draw those shown
@@ -505,7 +650,7 @@ fn comb_options_card(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let available = crate::shell::workspace_content(app, crate::shell::content_rect(app, proj.rect));
     let width = tk.form_card_width.min(available.width() - 2.0 * tk.space_16).max(0.0);
     let mut options = comb_options();
-    let (length_tip, teeth_tip) = (app.tr("ui.comb_length_tip").to_string(), app.tr("ui.comb_teeth_tip").to_string());
+    let (length_tip, teeth_tip) = (tr!(app, "ui.comb_length_tip").to_string(), tr!(app, "ui.comb_teeth_tip").to_string());
     let shown = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Canvas)
         .area(egui::Id::unique("sc_comb_options"))
         .fixed_pos(available.left_top() + egui::vec2(tk.space_16, tk.space_16))
@@ -540,12 +685,48 @@ fn comb_options_card(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     set_comb_options(app, options);
 }
 
+/// Whether Project to Surface projects along the normal of each curve's own sketch.
+pub(crate) fn surface_along_curves() -> bool {
+    SURFACE_ALONG_CURVES.with(Cell::get)
+}
+
+/// Set Project to Surface's direction: along each curve's own sketch (true) or this sketch.
+pub(crate) fn set_surface_along_curves(along: bool) {
+    SURFACE_ALONG_CURVES.with(|c| c.set(along));
+}
+
+/// Whether Project to Surface continues a curve past the face's edge on the face's surface.
+pub(crate) fn surface_past_edge() -> bool {
+    SURFACE_PAST_EDGE.with(Cell::get)
+}
+
+/// Set Project to Surface's Past Edge: continue curves past the face's edge (true) or stop there.
+pub(crate) fn set_surface_past_edge(past: bool) {
+    SURFACE_PAST_EDGE.with(|c| c.set(past));
+}
+
 /// Curvature combs (`Session::comb`): teeth and the envelope through their tips.
-fn combs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let Some(shown) = &app.session.comb else { return };
+fn combs(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj) {
+    if app.session.comb.is_none() {
+        return;
+    }
+    // The cached teeth are in world space and can be stale on moving bodies. Skip them
+    // on GPU motion frames so drawing needs no CPU placement or sampling until motion ends.
+    if crate::viewport::joint_motions::world(app).is_some() {
+        return;
+    }
     // The teeth are the design's: not while a value is typed and the sketch is drawn at it.
     if crate::dim_view::preview_world(app).is_some() {
         return;
+    }
+    let Some(shown) = app.session.comb() else { return };
+    // A message with an Undo button stays until it is read: the notice waits for it.
+    if !app.status_undo
+        && let Some(issues) = shown.take_notice()
+    {
+        let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+        let message = issues.iter().map(|issue| issue.message(locale)).collect::<Vec<_>>().join(" ");
+        app.set_localized_status(message, true);
     }
     let tk = solidcraft_theme::Tokens::get();
     for comb in &shown.teeth {
@@ -571,7 +752,7 @@ pub struct Lined {
 
 /// The points the cursor can line up with: the sketch's visible points on screen (line ends,
 /// centres, standalone points, the origin) and the shape's own points so far.
-fn align_targets(proj: &Proj, sk: &solidcraft_engine::sketch::Sketch, plane: &solidcore_record::Plane, own: &[Vec2]) -> Vec<(Option<String>, Vec2)> {
+fn align_targets(proj: &Proj, sk: &solidcraft_engine::sketch::Sketch, plane: &cad_values::Plane, own: &[Vec2]) -> Vec<(Option<String>, Vec2)> {
     let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
     let on_screen = |p: Vec2| proj.to_screen(plane.to_world(p)).is_some_and(|q| proj.rect.contains(q));
     let mut out: Vec<(Option<String>, Vec2)> =
@@ -652,13 +833,28 @@ enum SnapTarget {
 #[derive(Clone, Debug)]
 struct SnapState {
     at: Vec2,
+    reference: bool,
     labels: Vec<&'static str>,
     targets: Vec<SnapTarget>,
 }
 
+/// Clear the source cue before a new drawing-point query, including a direct own-point hit.
+pub(crate) fn clear_reference_snap() {
+    SNAP.with(|snap| {
+        if let Some(snap) = snap.borrow_mut().as_mut() {
+            snap.reference = false;
+        }
+    });
+}
+
+/// The actual drawing snap at `at` came from a point woken on another sketch.
+pub(crate) fn reference_snap_at(at: Vec2) -> bool {
+    SNAP.with(|snap| snap.borrow().as_ref().is_some_and(|snap| snap.reference && snap.at == at))
+}
+
 impl SnapState {
     fn new(at: Vec2) -> Self {
-        Self { at, labels: Vec::new(), targets: Vec::new() }
+        Self { at, reference: false, labels: Vec::new(), targets: Vec::new() }
     }
 
     fn push_label(&mut self, label: &'static str) {
@@ -771,11 +967,64 @@ pub(crate) fn clear_snap() {
     crate::inference::clear();
     SNAP.with(|s| *s.borrow_mut() = None);
     LINED.with(|l| *l.borrow_mut() = None);
+    CLOUD_SNAP.with(|c| c.set(None));
+}
+
+/// The snap badge of a point-cloud sample (#14352); painted as `sketch.cloud_snap_badge`.
+pub(crate) const CLOUD_SNAP_BADGE: &str = "Scan";
+
+/// The point-cloud sample the last drawing snap took (#14352), if it took one.
+pub(crate) fn cloud_snap() -> Option<solidcraft_engine::point_cloud_pick::SketchProjection> {
+    CLOUD_SNAP.with(Cell::get)
+}
+
+/// Forget the point-cloud sample of the last snap (#14352). Each sketch point query starts with
+/// it, so a query that returns before `refine_snap` (an existing sketch point under the cursor,
+/// snapping suppressed) can't leave the ring and offset of a sample it no longer uses.
+pub(crate) fn clear_cloud_snap() {
+    CLOUD_SNAP.with(|c| c.set(None));
+}
+
+/// Run a sketch point query that places something other than drawn geometry (pasted geometry, a
+/// dimension's text): the Snap to point-cloud samples preference is for drawing, so a sample
+/// takes no snap and the point stays under the cursor's other snaps (#14352).
+pub(crate) fn without_cloud_snap<R>(f: impl FnOnce() -> R) -> R {
+    let before = NO_CLOUD_SNAP.with(|c| c.replace(true));
+    let out = f();
+    NO_CLOUD_SNAP.with(|c| c.set(before));
+    out
+}
+
+/// Whether the point `p` a drawing tool is about to place is the last snap's point-cloud
+/// projection (#14352): it goes exactly there, so no axis snap moves it off the sample the
+/// view marks.
+pub(crate) fn is_cloud_snap_point(p: Vec2) -> bool {
+    cloud_snap().is_some_and(|c| c.local.dist(p) < 1e-9)
 }
 
 /// Whether `cmd` is an extra sketch constraint-picking tool (`Mode::Entities(_)`).
 pub(crate) fn is_entity_constraint_tool(cmd: &str) -> bool {
     matches!(cmd, "sketch.constraint.curvature" | "sketch.constrainer" | "sketch.constraint.polygon")
+}
+
+/// A tool's points, whether it is the Line tool, and whether it is the 3-Point Arc, as
+/// [`refine_snap`] reads them.
+fn tool_state(t: &Tool) -> (Vec<Vec2>, bool, bool) {
+    (t.pts.iter().map(|p| p.0).collect(), t.cmd == "sketch.line", t.cmd == "sketch.arc.three_point")
+}
+
+/// Run a tool's click: while it runs the tool is out of the app, and [`refine_snap`] takes the
+/// clicked tool's points from here. Outside it, no tool means no points (#29526).
+pub(crate) fn with_clicked_tool<R>(app: &mut SolveApp, f: impl FnOnce(&mut SolveApp) -> R) -> R {
+    let before = TOOL.with(|c| c.replace(app.tool.as_ref().map(tool_state)));
+    let out = f(app);
+    TOOL.with(|c| *c.borrow_mut() = before);
+    out
+}
+
+/// Whether a tool's click is running ([`with_clicked_tool`]).
+pub(crate) fn clicking() -> bool {
+    TOOL.with(|c| c.borrow().is_some())
 }
 
 /// Snap a cursor point on the sketch plane to what is inferred while drawing: a crossing of
@@ -785,32 +1034,33 @@ pub fn refine_snap(
     app: &SolveApp,
     proj: &Proj,
     sk: &solidcraft_engine::sketch::Sketch,
-    plane: &solidcore_record::Plane,
+    plane: &cad_values::Plane,
     lp: Vec2,
 ) -> Option<(Vec2, Option<String>)> {
     crate::inference::clear();
     LINED.with(|l| *l.borrow_mut() = None);
+    CLOUD_SNAP.with(|c| c.set(None));
     // Millimetres per pixel here.
     let (a, b) = (proj.to_screen(plane.to_world(lp))?, proj.to_screen(plane.to_world(lp + Vec2::X))?);
     let px = 1.0 / (a.distance(b) as f64).max(1e-9);
     let tol = 7.0 * px;
-    // The tool's points and kind (a click takes the tool out of the app while it runs, so the
-    // last hover's are kept: a rectangle's click takes no Line tool inference its hover didn't).
+    // The tool's points and kind (a click takes the tool out of the app while it runs, so it is
+    // the clicked tool's: a rectangle's click takes no Line tool inference its hover didn't). With
+    // no tool, none: a tool that has ended leaves nothing for a later paste or pick (#29526).
     let (own, line_tool, arc_tool) = match app.tool.as_ref() {
-        Some(t) => {
-            let own: (Vec<Vec2>, bool, bool) = (t.pts.iter().map(|p| p.0).collect(), t.cmd == "sketch.line", t.cmd == "sketch.arc.three_point");
-            TOOL.with(|c| *c.borrow_mut() = own.clone());
-            own
-        }
-        None => TOOL.with(|c| c.borrow().clone()),
+        Some(t) => tool_state(t),
+        None => TOOL.with(|c| c.borrow().clone()).unwrap_or_default(),
     };
-    // With `sketch_align_points` off, a click takes the Line tool's inferences, as before.
     // The 3-Point Arc takes none of them, on hover or on click, when its tangent snap is on (#20719).
     let arc_snap = arc_tool && app.preferences.sketch_arc_tangent_snap;
-    let line_tool = if app.preferences.sketch_align_points { line_tool } else { app.tool.as_ref().is_none_or(|t| t.cmd == "sketch.line") };
     let line_tool = line_tool && !arc_snap;
     let prev = own.last().copied();
-    let mid_only = crate::tool_modifiers::target_midpoint();
+    // A snap held with `]` or `[` stands instead of what the cursor is on: a fixed place is a
+    // locked snap, and on a curve the point goes on as if the cursor were on that curve.
+    let held = crate::snap_cycle::held(app, sk, lp);
+    let lp = held.as_ref().map_or(lp, crate::snap_cycle::Snap::at);
+    let free = held.is_none();
+    let mid_only = free && crate::tool_modifiers::target_midpoint();
     // Shift midpoint mode: widen the midpoint capture a little and skip other inferences.
     let mid_tol = if mid_only { tol * 1.5 } else { tol };
     let align_points = app.preferences.sketch_align_points;
@@ -836,11 +1086,14 @@ pub fn refine_snap(
 
     // 1. Locked positional snaps: model/sketch vertices, curve crossings, midpoints, recent tracking
     // crossings, off-circle tangent points, and circle centers/rims.
+    let mut reference_point = false;
     let mut locked: Option<(Vec2, &'static str, Option<String>, Vec<SnapTarget>, Option<crate::inference::Inference>)> = None;
-    for h in pick(app, proj, a) {
+    let hits = if free { pick(app, proj, a) } else { Vec::new() };
+    for h in hits.iter().cloned() {
         if let Hit::Vertex { point, body } = h {
             use solidcraft_engine::snap::SnapKind;
-            let vertex = Some(format!("vertex:{},{},{}", point.x, point.y, point.z));
+            // A later vertex can guide a click, but cannot become a linked sketch point.
+            let vertex = app.session.can_link_sketch_vertex(&body, point).then(|| format!("vertex:{},{},{}", point.x, point.y, point.z));
             let (label, arg) = match crate::snap_wake::woken_at(app, point).map(|p| p.kind) {
                 Some(SnapKind::Centre | SnapKind::FaceCentre) => ("Ctr", None),
                 Some(SnapKind::Middle) => ("Mid", None),
@@ -849,11 +1102,18 @@ pub fn refine_snap(
                 Some(SnapKind::Vertex) | None => ("Pt", vertex),
             };
             let local = plane.to_local(point);
+            reference_point = matches!(app.viewport.woken.item.as_ref(), Some(solidcraft_engine::Sel::ExternalSketchCurve { sketch, .. }) if Some(*sketch) != active_sketch(app))
+                && crate::snap_wake::woken_at(app, point).is_some();
             locked = Some((local, label, arg, vec![SnapTarget::Point(local)], None));
             break;
         }
     }
+    if let Some(crate::snap_cycle::Snap::At { at, label, arg, curves }) = &held {
+        locked =
+            Some((*at, *label, Some(arg.clone()), curves.iter().cloned().map(SnapTarget::Curve).chain([SnapTarget::Point(*at)]).collect(), None));
+    }
     if locked.is_none()
+        && free
         && !mid_only
         && let Some((q, i, j)) = solidcraft_engine::sketch::nearest_curve_intersection(sk, lp, tol)
         && let (Some(ca), Some(cb)) = (sk.curves.get(i), sk.curves.get(j))
@@ -861,7 +1121,7 @@ pub fn refine_snap(
         let arg = Some(format!("x:{}+{}:{},{}", ca.id, cb.id, q.x, q.y));
         locked = Some((q, "X", arg, vec![SnapTarget::Curve(ca.id.clone()), SnapTarget::Curve(cb.id.clone())], None));
     }
-    if locked.is_none() {
+    if locked.is_none() && free {
         let mut best_mid: Option<(f64, String, Vec2)> = None;
         for (i, c) in sk.curves.iter().enumerate() {
             if let solidcraft_engine::sketch::CurveKind::Line { .. } = c.kind
@@ -878,12 +1138,34 @@ pub fn refine_snap(
             locked = Some((m, "Mid", Some(format!("mid:{id}")), vec![SnapTarget::Curve(id)], None));
         }
     }
+    // A shown point-cloud sample under the cursor (#14352), when the Sketch Palette asks for it:
+    // the point goes where the sample projects straight onto the sketch plane, not where the
+    // cursor's ray meets the plane. The model's vertices and the sketch's own crossings and
+    // midpoints come first. The pick already leaves out hidden, filtered and clipped samples and
+    // those out of reach on screen. No snap argument: the point keeps plain coordinates and is
+    // never tied to the cloud, so moving, reloading or deleting the cloud leaves it in place.
+    // The snap is for drawing: the Dimension tool and paste don't take it.
+    if locked.is_none()
+        && free
+        && !mid_only
+        && app.preferences.sketch_snap_to_point_clouds
+        && !NO_CLOUD_SNAP.with(Cell::get)
+        && !app.tool.as_ref().is_some_and(|t| t.kind == Kind::Dimension)
+        && let Some(projection) = hits.iter().find_map(|h| match h {
+            Hit::PointCloudPoint { point, .. } => solidcraft_engine::point_cloud_pick::project_onto_sketch(*point, plane),
+            _ => None,
+        })
+    {
+        CLOUD_SNAP.with(|c| c.set(Some(projection)));
+        locked = Some((projection.local, CLOUD_SNAP_BADGE, None, vec![SnapTarget::Point(projection.local)], None));
+    }
     // The two most recent midpoints or centres: snap where their axes meet. Off unless Sketch
     // preferences ask for it. One reference stays a visual guide. Shift skips this. With
     // `sketch_align_points` on, the point lines up with both references below, as it would
     // without this snap (#20859); otherwise it is a free coordinate and adds no constraint.
     let mut crossing = None;
     if locked.is_none()
+        && free
         && !mid_only
         && app.preferences.sketch_recent_snap
         && let Some(meeting) = app.viewport.tracking.meeting_of(sk, plane, proj, a)
@@ -892,6 +1174,7 @@ pub fn refine_snap(
         crossing = Some(meeting);
     }
     if locked.is_none()
+        && free
         && !mid_only
         && line_tool
         && let Some(pr) = prev
@@ -919,7 +1202,8 @@ pub fn refine_snap(
     // on (#20719), exact: the point of that tangent circle nearest the cursor. It and the centre
     // snap below win over an earlier snap when their point is nearer the cursor.
     let mut arc_locked = false;
-    if !mid_only
+    if free
+        && !mid_only
         && arc_snap
         && let [start, end] = own[..]
         && let Some(i) = crate::inference::arc_tangent(sk, start, end, lp, tol)
@@ -929,7 +1213,8 @@ pub fn refine_snap(
         arc_locked = true;
     }
     // 3-Point Arc: the centre lands on a sketch point (#20719); the click keeps it there.
-    if !mid_only
+    if free
+        && !mid_only
         && arc_snap
         && !(arc_locked && locked.as_ref().is_some_and(|l| l.1 == "T"))
         && let [start, end] = own[..]
@@ -941,6 +1226,7 @@ pub fn refine_snap(
     }
     if let Some((p, label, arg, lock_targets, inf)) = locked {
         let mut state = SnapState::new(p);
+        state.reference = reference_point && !arc_locked;
         state.push_label(label);
         for t in lock_targets {
             match t {
@@ -987,9 +1273,10 @@ pub fn refine_snap(
     }
 
     // 2. Non-locked candidates: curve "On", Line-tool H/V or directional inference, and point alignment.
-    // The free coordinate still follows the grid: on a crossing of the drawn grid's lines when
-    // the point can be on one, and on the finer lattice between the crossings otherwise (#7114).
-    let (minor, fine) = solidcraft_engine::view::sketch_grid_step(app.cam.half_height());
+    // The free coordinate still follows the grid: on a drawn crossing when the lined-up coordinate
+    // is on one, and on the drawn step otherwise. The lattice is that step (#7114).
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, 0.0);
+    let (minor, fine) = solidcraft_engine::view::sketch_grid_step_with(app.cam.half_height(), grid_ctx);
     // `fixed` is the coordinate the point lines up with, on the other axis: the crossing has to
     // run through it. With Snap off (Sketch Palette) the grid holds the point as before.
     let g = |free: f64, fixed: f64| {
@@ -1001,7 +1288,9 @@ pub fn refine_snap(
     };
 
     let mut best_on: Option<(f64, usize, String, Vec2)> = None;
-    if !mid_only {
+    if let Some(crate::snap_cycle::Snap::On { at, index, id }) = &held {
+        best_on = Some((0.0, *index, id.clone(), *at));
+    } else if !mid_only {
         for (i, c) in sk.curves.iter().enumerate() {
             let (d, q) = match sk.shape(i) {
                 Some(sh) => (sh.dist(lp), sh.project(lp)),
@@ -1244,6 +1533,17 @@ pub fn refine_snap(
         return finish(state, lined, None);
     }
 
+    // 3. A single horizontal or vertical guide that shows takes the cursor onto it (#25163); the
+    // free coordinate follows the grid as above. Shift and Snap off leave the cursor where it is.
+    if !mid_only
+        && !sk.view.no_snap
+        && app.viewport.tracking.meeting(sk, plane, proj, a).is_none()
+        && let Some((from, horizontal)) = app.viewport.tracking.single_guide(sk, proj, lp, a, &|p: Vec2| proj.to_screen(plane.to_world(p)))
+    {
+        let at = if horizontal { Vec2::new(g(lp.x, from.y), from.y) } else { Vec2::new(from.x, g(lp.y, from.x)) };
+        return finish(SnapState::new(at), lined, None);
+    }
+
     SNAP.with(|s| *s.borrow_mut() = None);
     None
 }
@@ -1266,7 +1566,11 @@ pub fn glyph_group(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Vec<Stri
 /// midpoints together, so it would be left floating).
 pub fn glyph_deletion(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> Vec<solidcraft_engine::Sel> {
     use solidcraft_engine::{Sel, sketch::ConstraintKind::Midpoint};
-    let group = glyph_group(sk, id);
+    // A group's own constraints are not the user's to delete here.
+    let held = crate::sketch_group_canvas::held_set(sk);
+    let all = glyph_group(sk, id);
+    let free: Vec<String> = all.iter().filter(|g| !held.contains(g.as_str())).cloned().collect();
+    let group = if free.is_empty() { all } else { free };
     let shared = match sk.constraints.iter().find(|c| c.id == id).map(|c| &c.kind) {
         Some(Midpoint { p, .. }) if group.len() > 1 => Some(*p),
         _ => None,
@@ -1292,17 +1596,53 @@ pub fn active_glyph_deletion(app: &SolveApp, id: &str) -> Vec<solidcraft_engine:
     }
 }
 
+/// The screen boxes of the constraint and fixed glyphs drawn last frame, `glyph` pixels a side
+/// with a 2-pixel rim: what a badge or a dimension value placed beside them keeps clear of.
+pub(crate) fn glyph_rects(glyph: f32) -> Vec<egui::Rect> {
+    let boxed = |list: &RefCell<Vec<(String, Pos2)>>| -> Vec<egui::Rect> {
+        list.borrow().iter().map(|(_, c)| egui::Rect::from_center_size(*c, egui::vec2(glyph, glyph)).expand(2.0)).collect()
+    };
+    let mut rects = GLYPHS.with(boxed);
+    rects.extend(FIXED_GLYPHS.with(boxed));
+    rects
+}
+
+/// A view the glyphs were drawn in: its window and canvas.
+pub(crate) type GlyphView = (egui::ViewportId, egui::Rect);
+
+/// [`glyph_rects`] of the glyphs the view `view` drew last; none for a view that drew none.
+pub(crate) fn glyph_rects_in(view: GlyphView, glyph: f32) -> Vec<egui::Rect> {
+    GLYPHS_BY_VIEW.with(|v| {
+        v.borrow()
+            .iter()
+            .find(|(k, _)| *k == view)
+            .map(|(_, centres)| centres.iter().map(|c| egui::Rect::from_center_size(*c, egui::vec2(glyph, glyph)).expand(2.0)).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Keep the glyph centres `view` drew this frame for [`glyph_rects_in`].
+fn keep_view_glyphs(view: GlyphView, centres: Vec<Pos2>) {
+    const VIEWS: usize = 8;
+    GLYPHS_BY_VIEW.with(|v| {
+        let mut v = v.borrow_mut();
+        v.retain(|(k, _)| *k != view);
+        if v.len() >= VIEWS {
+            v.remove(0);
+        }
+        v.push((view, centres));
+    });
+}
+
+/// The side of the glyphs drawn this frame, in screen pixels.
+pub(crate) fn glyph_px_now() -> f32 {
+    GLYPH_PX.with(Cell::get)
+}
+
 /// The constraint glyph under a screen position (its constraint id).
 pub fn glyph_at(pos: Pos2) -> Option<String> {
     let reach = GLYPH_PX.with(Cell::get) * 0.6;
     GLYPHS.with(|g| nearest_glyph(g.borrow().iter().map(|(id, c)| (id.as_str(), *c)), pos, reach).map(|(id, _)| id.to_owned()))
-}
-
-/// The glyph within `reach` of `pos` whose centre is nearest (its id and centre). Large glyphs'
-/// hit regions overlap, so the first one in reach could be a neighbour of the one under the
-/// pointer (#10794); hover and click both pick with this rule, and so do the plane handles.
-pub(crate) fn nearest_glyph<K>(glyphs: impl IntoIterator<Item = (K, Pos2)>, pos: Pos2, reach: f32) -> Option<(K, Pos2)> {
-    glyphs.into_iter().filter(|(_, c)| c.distance(pos) <= reach).min_by(|a, b| a.1.distance(pos).total_cmp(&b.1.distance(pos)))
 }
 
 /// Constraint glyphs drawn last frame: (constraint id, screen centre).
@@ -1317,6 +1657,13 @@ struct DetachPreview {
     point_rect: egui::Rect,
     glyph_rect: egui::Rect,
     distance_mm: f64,
+}
+
+/// Whether the simulated break-off glyph owns a right-click at `pos`.
+pub fn detach_simulated_hit(app: &SolveApp, pos: Pos2) -> bool {
+    active_sketch(app).is_some()
+        && !app.ui.pick_off.iter().any(|x| x == "constraints")
+        && DETACH_PREVIEW.with(|cell| cell.borrow().as_ref().is_some_and(|preview| preview.glyph_rect.expand(3.0).contains(pos)))
 }
 
 /// If `pos` is over the simulated coincident break-off glyph, detach that curve from the point.
@@ -1346,14 +1693,16 @@ fn selected_detach_curve(app: &SolveApp, sid: u64, sk: &solidcraft_engine::sketc
     }
     app.session.selection.iter().rev().find_map(|sel| match sel {
         solidcraft_engine::Sel::SketchCurve { id, sketch } if sketch.is_none_or(|s| s == sid) => {
-            sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci)).map(|ci| (id.clone(), ci))
+            sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci) && sk.group_refusal(id).is_none()).map(|ci| (id.clone(), ci))
         }
-        solidcraft_engine::Sel::SketchMidpoint { id } => sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci)).map(|ci| (id.clone(), ci)),
+        solidcraft_engine::Sel::SketchMidpoint { id } => {
+            sk.curve_index(id).filter(|&ci| !sk.is_linked_curve(ci) && sk.group_refusal(id).is_none()).map(|ci| (id.clone(), ci))
+        }
         _ => None,
     })
 }
 
-fn point_is_detachable_for_curve(sk: &solidcraft_engine::sketch::Sketch, ci: usize, pi: usize) -> bool {
+pub(crate) fn point_is_detachable_for_curve(sk: &solidcraft_engine::sketch::Sketch, ci: usize, pi: usize) -> bool {
     if !sk.curves.get(ci).is_some_and(|c| c.kind.uses(pi)) {
         return false;
     }
@@ -1407,7 +1756,7 @@ pub fn delete_glyph(app: &mut SolveApp) -> bool {
             _ => None,
         })
         .collect();
-    let _ = app.run("sketch.delete", json!({ "entities": entities, "preserve_projection_link": app.ui.project_link_tools }));
+    let _ = app.run("sketch.delete", json!({ "entities": entities, "preserve_projection_link": true }));
     true
 }
 
@@ -1427,16 +1776,6 @@ enum Mode {
     Steps,
 }
 
-/// Whether a click with tool `id` acts on `hit`: what is under the pointer lights up only when
-/// the tool takes it, so the hover shows what a click does and lights nothing over a view the
-/// tool draws (Continuity Analysis's seam colours on a face the tool ignores).
-pub fn takes(id: &str, hit: &Hit) -> bool {
-    match id {
-        "inspect.continuity" => matches!(hit, Hit::Edge { .. }),
-        _ => true,
-    }
-}
-
 /// Whether a tool places points on the sketch plane (and so takes snap points, #11229).
 pub fn places_points(t: &Tool) -> bool {
     match t.kind {
@@ -1444,6 +1783,13 @@ pub fn places_points(t: &Tool) -> bool {
         Kind::Ext => matches!(mode(t.cmd), Some(Mode::Points(_))),
         _ => false,
     }
+}
+
+/// Whether a click with tool `id` can take model geometry as such (a face to project, to
+/// intersect or to draw on), not only points and curves of the sketch. A tool with no mode of
+/// its own counts as one that can.
+pub(crate) fn picks_model(id: &str) -> bool {
+    matches!(mode(id), None | Some(Mode::ModelRef | Mode::Steps))
 }
 
 fn mode(id: &str) -> Option<Mode> {
@@ -1454,7 +1800,7 @@ fn mode(id: &str) -> Option<Mode> {
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.fit_curves_to_section" | "sketch.isoparametric_curve" => Mode::ModelRef,
         "sketch.repair_link" => Mode::ModelRef,
         "inspect.curvature_comb" | "canvas.insert" | "canvas.decal" => Mode::ModelRef,
-        "inspect.minimum_radius" | "inspect.center_of_mass" | "inspect.isocurve" | "inspect.continuity" => Mode::ModelRef,
+        "inspect.minimum_radius" | "inspect.center_of_mass" | "inspect.isocurve" | "inspect.control_net" | "inspect.continuity" => Mode::ModelRef,
         "sketch.trim" | "sketch.extend" | "sketch.break" => Mode::CurveAt,
         "sketch.line.midpoint" => Mode::Points(2),
         "sketch.arc.tangent" => Mode::Points(2),
@@ -1494,6 +1840,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         dim_history: Vec::new(),
         dims_stage: usize::MAX,
         dims_focus: false,
+        square: false,
         arc_turn: 0.0,
         lined: Vec::new(),
         chain: Default::default(),
@@ -1501,8 +1848,13 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         classic: false,
         arc_modes: false,
         rotatable: crate::sketch_dims::last_rectangle_rotatable(),
+        spline_degree: 3,
         preselected: false,
         finished: false,
+        spline_handles: Vec::new(),
+        brush: Default::default(),
+        dimension_orientation: Default::default(),
+        radial: None,
     })
 }
 
@@ -1520,19 +1872,20 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.project" => "Project: click edges, faces, vertices, other sketches' curves, axes or planes",
             "sketch.repair_link" => "Repair Link: click the edge, face, vertex or sketch curve the projection should follow now",
             "sketch.intersect" => "Intersect: click faces, edges or other sketches' curves to cut with the sketch plane",
-            "sketch.include_3d" => "Include 3D Geometry: click edges or vertices",
+            "sketch.include_3d" => "Include 3D Geometry: click edges, faces, vertices, or other sketches' curves and points",
             "sketch.fit_curves_to_section" => "Fit Curves to Mesh Section: click a body",
             "sketch.isoparametric_curve" => "Isoparametric Curve: click a point on a face (Shift: along)",
             "inspect.curvature_comb" => "Curvature comb: click sketch curves or model edges",
             "inspect.minimum_radius" => "Minimum radius: click sketch curves, edges or faces",
             "inspect.center_of_mass" => "Center of mass of all bodies; click a body for its own",
             "inspect.isocurve" => "Isocurves: click faces",
+            "inspect.control_net" => tr!("inspect.hint.control_net"),
             "inspect.continuity" => "Continuity: click an edge for its numbers (the button again turns the colours off)",
-            "canvas.insert" => solidcraft_ui_text::tr("canvas.place_hint"),
-            "canvas.decal" => solidcraft_ui_text::tr("canvas.decal_place_hint"),
-            "sketch.trim" => tr("sketch.hint.trim"),
-            "sketch.extend" => tr("sketch.hint.extend"),
-            "sketch.break" => tr("sketch.hint.break"),
+            "canvas.insert" => tr!("canvas.place_hint"),
+            "canvas.decal" => tr!("canvas.decal_place_hint"),
+            "sketch.trim" => tr!("sketch.hint.trim"),
+            "sketch.extend" => tr!("sketch.hint.extend"),
+            "sketch.break" => tr!("sketch.hint.break"),
             "sketch.line.midpoint" => "Midpoint line: click the middle, then an end",
             "sketch.arc.tangent" => "Tangent arc: click the end of a line or arc, then the arc's end",
             "sketch.ellipse" => "Ellipse: click the centre, the end of the major axis, then a point on it",
@@ -1553,7 +1906,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.constrainer" => "Constrain: click one or two entities; right-click to apply",
             "sketch.constraint.polygon" => "Polygon: click the lines of a closed chain; right-click to apply",
             "sketch.centerline" => "Centerline: click lines",
-            "sketch.project_to_surface" => "Project to surface: click curves of other sketches, right-click, then click the face",
+            "sketch.project_to_surface" => tr!("sketch.hint.project_to_surface"),
             "sketch.intersection_curve" => "Intersection curve: click two faces or curves of other sketches",
             "sketch.spun_profile" => "Spun profile: click the body, then the axis line",
             _ => return None,
@@ -1582,11 +1935,11 @@ fn project_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, hits: &[Hit]) {
     } else if let Some(r) = hits.iter().find_map(|h| model_ref(app, h)) {
         vec![r]
     } else {
-        app.set_status(app.tr("sketch.project.nothing_under_cursor").to_string(), true);
+        app.set_status(tr!(app, "sketch.project.nothing_under_cursor").to_string(), true);
         return;
     };
     if refs.is_empty() {
-        app.set_status(app.tr("sketch.project.nothing_under_cursor").to_string(), true);
+        app.set_status(tr!(app, "sketch.project.nothing_under_cursor").to_string(), true);
         return;
     }
     // A command failure is already reported by `SolveApp::run`. A refusal that returns
@@ -1602,7 +1955,9 @@ fn project_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, hits: &[Hit]) {
 fn hole_under_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec<Value>> {
     let (origin, dir) = proj.ray(pos);
     let state = crate::open_meshing::shown_world(app);
-    let rim = solidcraft_engine::doc::project::hole_rim_along_ray(&state, origin, dir, |name| app.session.body_visible(name))?;
+    let rim = solidcraft_engine::doc::project::hole_rim_along_ray(&state, origin, dir, |name| {
+        app.session.body_visible(name) && app.display_opacity(name) > 0.0
+    })?;
     let refs: Vec<Value> = rim.edges.iter().filter(|p| p.is_finite()).map(|p| json!({"edge": [p.x, p.y, p.z], "body": rim.body})).collect();
     (!refs.is_empty()).then_some(refs)
 }
@@ -1620,27 +1975,28 @@ pub(crate) fn start_repair(app: &mut SolveApp, link: &str) {
     app.start("sketch.repair_link");
 }
 
-/// Translate Project's default-off session choice into explicit command inputs. Shared by dialog preview,
-/// deferred requests and immediate commands; an explicit caller's choice is kept.
+/// Translate the projection workflow's defaults into explicit command inputs: strict
+/// occurrence references and link-preserving deletes. Shared by dialog preview, deferred
+/// requests and immediate commands; an explicit caller's choice is kept.
 pub(crate) fn projection_policy(app: &SolveApp, command: &str, params: &mut Value) {
     if matches!(command, "sketch.project" | "sketch.intersect" | "sketch.include_3d") {
         if let Some(object) = params.as_object_mut() {
-            object.entry("strict_occurrence_references").or_insert(json!(app.ui.project_link_tools));
+            object.entry("strict_occurrence_references").or_insert(json!(true));
         }
-        if app.ui.project_link_tools && params.get("strict_occurrence_references").and_then(Value::as_bool) == Some(true) {
+        if params.get("strict_occurrence_references").and_then(Value::as_bool) == Some(true) {
             projection_paths(app, params);
         }
     }
     if matches!(command, "sketch.delete" | "selection.delete")
         && let Some(object) = params.as_object_mut()
     {
-        object.entry("preserve_projection_link").or_insert(json!(app.ui.project_link_tools));
+        object.entry("preserve_projection_link").or_insert(json!(true));
     }
 }
 
-/// Put the placement actually displayed by the viewport into opt-in projection requests.
-/// Model bodies carry a world instance name; sketches are displayed at their first placement
-/// (`world_state`), so a repeated sketch pick must name that path rather than become ambiguous.
+/// Put the placement actually displayed by the viewport into projection requests that take
+/// the strict occurrence policy. Model bodies carry a world instance name; sketches are displayed at their first placement
+/// that is placed now (`world_state`), so a repeated sketch pick must name that path rather than become ambiguous.
 pub(crate) fn projection_paths(app: &SolveApp, params: &mut Value) {
     let doc = &app.session.doc;
     let state = app.session.model.state();
@@ -1654,7 +2010,7 @@ pub(crate) fn projection_paths(app: &SolveApp, params: &mut Value) {
             bodies.iter().find(|(world, ..)| world == body).map(|(_, _, _, path, _)| path.clone())
         } else if let Some(sketch) = reference.get("sketch") {
             let key = sketch.as_str().map(str::to_string).or_else(|| sketch.as_u64().map(|id| id.to_string()));
-            key.and_then(|key| doc.find_feature(&key)).map(|feature| doc.first_path(feature.component))
+            key.and_then(|key| doc.find_feature(&key)).map(|feature| doc.first_placed_path(feature.component))
         } else {
             None
         };
@@ -1683,8 +2039,17 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
         Hit::Face { body, point, .. } => json!({"face": [point.x, point.y, point.z], "body": body}),
         Hit::SketchCurve { sketch, id, .. } if Some(*sketch) != active => json!({"sketch": sketch, "curve": id}),
         Hit::SketchPoint { sketch, id, .. } if Some(*sketch) != active => json!({"sketch": sketch, "point": id}),
-        Hit::Axis { name } => json!({"axis": name}),
-        Hit::Plane { name, .. } => json!({"plane": name}),
+        Hit::SketchPoint3d { sketch, id, .. } if Some(*sketch) != active => {
+            let wire = id.strip_suffix(":0")?;
+            let st = crate::open_meshing::session_world(&app.session);
+            let ss = st.sketch(*sketch)?;
+            ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
+            json!({"sketch": sketch, "point": wire})
+        }
+        // A construction axis or plane by its id when the pick carries one: another can share its
+        // name (#28984); an origin axis or plane by its name.
+        Hit::Axis { name, feature } => json!({"axis": solidcraft_engine::Sel::pick_key(name, *feature)}),
+        Hit::Plane { name, feature, .. } => json!({"plane": solidcraft_engine::Sel::pick_key(name, *feature)}),
         _ => return None,
     })
 }
@@ -1775,7 +2140,7 @@ fn round_nice(x: f64) -> f64 {
     if !(x.is_finite() && x > 0.0) {
         return 1.0;
     }
-    let p = 10f64.powf(x.log10().floor());
+    let p = 10f64.det_powf(x.det_log10().floor());
     let m = x / p;
     let n = if m < 1.5 {
         1.0
@@ -1798,11 +2163,12 @@ pub(crate) fn two_tangent_default_radius(app: &SolveApp, tool: &Tool) -> f64 {
 }
 
 /// The fewest distinct points a spline closed into a loop takes: 3 for a fit spline, and degree +
-/// 1 for a control spline (the engine's rule for a closed control spline).
-fn closed_loop_min_points(cmd: &str) -> Option<usize> {
-    match cmd {
+/// 1 for a control spline (the engine's rule for a closed control spline), which closes only at
+/// degree 3 to 9: Control Point Spline at degree 1 or 2 does not close (#12323).
+fn closed_loop_min_points(tool: &Tool) -> Option<usize> {
+    match tool.cmd {
         "sketch.spline.fit_point" => Some(3),
-        "sketch.spline.control_point" => Some(4),
+        "sketch.spline.control_point" if tool.spline_degree >= 3 => Some(usize::from(tool.spline_degree) + 1),
         "sketch.spline.control_point_5" => Some(6),
         _ => None,
     }
@@ -1810,7 +2176,7 @@ fn closed_loop_min_points(cmd: &str) -> Option<usize> {
 
 /// A click with an extra tool.
 pub fn periodic_start_snap(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2) -> Option<Vec2> {
-    let least = closed_loop_min_points(tool.cmd)?;
+    let least = closed_loop_min_points(tool)?;
     if tool.pts.len() < least || crate::drag_snap::suppressed() {
         return None;
     }
@@ -1860,9 +2226,20 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 let _ = app.run(cmd, json!({"faces": [[at.x, at.y, at.z]], "add": true}));
             }
         }
+        Mode::ModelRef if cmd == "inspect.control_net" => {
+            let face = hits.iter().find_map(|h| if let Hit::Face { point, .. } = h { Some(*point) } else { None });
+            // The face's net joins those shown (the viewport draws them, `Session::control_nets`);
+            // a face with no control net says why on the status line.
+            if let Some(at) = face {
+                let _ = app.run(cmd, json!({"faces": [[at.x, at.y, at.z]], "add": true}));
+            }
+        }
         Mode::ModelRef if cmd == "inspect.continuity" => {
             // The edge measured again, added to the seams shown, and its numbers pinned there.
-            let edge = hits.iter().filter(|h| takes(cmd, h)).find_map(|h| if let Hit::Edge { mid, .. } = h { Some(*mid) } else { None });
+            let edge = hits
+                .iter()
+                .filter(|h| crate::pick_policy::tool_takes(app, cmd, h))
+                .find_map(|h| if let Hit::Edge { mid, .. } = h { Some(*mid) } else { None });
             if let Some(mid) = edge
                 && let Ok(v) = app.run(cmd, json!({"edges": [[mid.x, mid.y, mid.z]], "add": true}))
                 && let Some(seam) = v["bodies"][0]["edges"].get(0)
@@ -1884,12 +2261,14 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
             }
         }
         Mode::ModelRef if matches!(cmd, "canvas.insert" | "canvas.decal") => {
-            let Some(path) = IMAGE.with(|i| i.borrow().clone()) else { return };
             let decal = cmd == "canvas.decal";
             // A plane the view shows edge-on can't show the image: at the origin its square is
             // under the cursor too, and the image went onto it out of sight (#4717).
             let (_, ray) = proj.ray(pos);
-            let seen = |name: &str| crate::dialogs::plane_by_name(&app.session, name).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len());
+            // The picked plane by its id when it carries one (#28984), else by name.
+            let seen = |name: &str, feature: Option<u64>| {
+                crate::dialogs::plane_of_pick(&app.session, name, feature).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len())
+            };
             let target = hits.iter().find_map(|h| match h {
                 // The picked body and face, as Create Sketch sends them: a point alone makes the
                 // engine search every face of every body, which gives up on a large design.
@@ -1900,7 +2279,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         *point,
                     ))
                 }
-                Hit::Plane { name, point } if !decal && seen(name) => Some((json!(name), *point)),
+                Hit::Plane { name, point, feature } if !decal && seen(name, *feature) => {
+                    Some((json!(solidcraft_engine::Sel::pick_key(name, *feature)), *point))
+                }
                 _ => None,
             });
             // Empty space while sketching: the sketch plane.
@@ -1916,28 +2297,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 ))
             });
             let Some((plane, at)) = target else { return };
-            // On the plane of the sketch being edited, the image follows a construction rectangle
-            // drawn around it in that sketch (#18405), when the tool's option in the Sketch Palette
-            // asks for it (`sketch_palette`, "Frame the image in the sketch"). The engine
-            // decides whether the image lies on that plane ("auto"); off it, the image is free.
-            // With no sketch open, the image is framed in a new sketch on its own plane (true).
-            let frame = app.preferences.frame_images_in_sketch.then(|| if app.session.active_sketch.is_some() { json!("auto") } else { json!(true) });
-            let mut p = if decal {
-                json!({"path": path, "face": if plane.get("face").is_some() { plane } else { Value::Null }})
-            } else {
-                json!({"path": path, "plane": plane, "at": [at.x, at.y, at.z]})
-            };
-            if let (Some(frame), Some(o)) = (frame, p.as_object_mut()) {
-                o.insert("frame".into(), frame);
-            }
-            if let Ok(v) = app.run(cmd, p) {
-                IMAGE.with(|i| *i.borrow_mut() = None);
-                app.tool = None;
-                // A framed image is placed and sized by its rectangle's constraints, not the card.
-                if let Some(id) = v["canvas"].as_u64().filter(|_| v.get("frame").is_none()) {
-                    app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, id, false));
-                }
-            }
+            place_image(app, cmd, plane, at);
         }
         Mode::ModelRef if cmd == "sketch.project" => project_click(app, proj, pos, &hits),
         Mode::ModelRef => {
@@ -1959,7 +2319,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     let Some(link) = REPAIR.with(|l| l.borrow().clone()) else { return };
                     if app.run(cmd, json!({"link": link, "ref": r})).is_ok() {
                         REPAIR.with(|l| *l.borrow_mut() = None);
-                        app.set_status(solidcraft_ui_text::tr("sketch.projection_repaired"), false);
+                        app.set_status(tr!("sketch.projection_repaired"), false);
                         ENDED.with(|e| e.set(true));
                     }
                 }
@@ -1971,39 +2331,54 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
         Mode::CurveAt => {
             let curve = active_sketch(app).and_then(|active| {
                 hits.iter().find_map(|hit| match hit {
-                    Hit::SketchCurve { sketch, id, .. } if *sketch == active => Some(id.clone()),
+                    Hit::SketchCurve { sketch, id, point, .. } if *sketch == active => Some((active, id.clone(), *point)),
                     _ => None,
                 })
             });
-            if let (Some(id), Some((p, _))) = (curve, at) {
-                if cmd == "sketch.extend" && EXTEND_PAIR.with(Cell::get) {
-                    // The pair chord picks the two curves to extend to where they meet: the first
-                    // click remembers its curve and point (in point_picks, which nothing draws for
-                    // Extend), the second runs the command with both, each growing from the end
-                    // nearest the point clicked on it.
-                    match tool.picks.first().cloned() {
-                        None => {
-                            tool.picks.push(id);
-                            tool.point_picks.push(xy(p));
-                            app.set_tool_hint("Extend: Shift-click the second curve");
-                        }
-                        Some(first) if first != id => {
-                            let first_pt = tool.point_picks.first().cloned();
-                            tool.picks.clear();
-                            tool.point_picks.clear();
-                            let mut params = json!({"curves": [first, id]});
-                            if let Some(first_pt) = first_pt {
-                                params["at"] = json!([first_pt, xy(p)]);
-                            }
-                            let _ = app.run(cmd, params);
-                        }
-                        Some(_) => {}
-                    }
+            if let Some((active, id, hit_point)) = curve {
+                let is_wire = solved_sketch(app, active).is_some_and(|ss| ss.sketch.wire_index(&id).is_some());
+                let at_val = if is_wire && matches!(cmd, "sketch.trim" | "sketch.extend") {
+                    Some(json!([hit_point.x, hit_point.y, hit_point.z]))
                 } else {
-                    tool.picks.clear();
-                    tool.point_picks.clear();
-                    let p = if cmd == "sketch.break" { picked_shared_end(app, &id, &hits).unwrap_or(p) } else { p };
-                    let _ = app.run(cmd, json!({"curve": id, "at": xy(p)}));
+                    at.map(|(p, _)| {
+                        let p = if cmd == "sketch.break" { picked_shared_end(app, &id, &hits).unwrap_or(p) } else { p };
+                        xy(p)
+                    })
+                };
+                if let Some(at_val) = at_val {
+                    if cmd == "sketch.extend" && EXTEND_PAIR.with(Cell::get) {
+                        // The pair chord picks the two curves to extend to where they meet: the first
+                        // click remembers its curve and point (in point_picks, which nothing draws for
+                        // Extend), the second runs the command with both, each growing from the end
+                        // nearest the point clicked on it.
+                        match tool.picks.first().cloned() {
+                            None => {
+                                tool.picks.push(id);
+                                tool.point_picks.push(at_val);
+                                app.set_tool_hint("Extend: Shift-click the second curve");
+                            }
+                            Some(first) if first != id => {
+                                let first_pt = tool.point_picks.first().cloned();
+                                tool.picks.clear();
+                                tool.point_picks.clear();
+                                let mut params = json!({"curves": [first, id]});
+                                if let Some(first_pt) = first_pt {
+                                    params["at"] = json!([first_pt, at_val]);
+                                }
+                                let _ = app.run(cmd, params);
+                            }
+                            Some(_) => {}
+                        }
+                    } else {
+                        tool.picks.clear();
+                        tool.point_picks.clear();
+                        // A cut of a projected curve stays live: say so (#8979).
+                        if let Ok(done) = app.run(cmd, json!({"curve": id, "at": at_val}))
+                            && (done.pointer("/result/follows").or_else(|| done.get("follows"))).is_some_and(Value::is_string)
+                        {
+                            app.set_tool_hint(tr!(app, "sketch.hint.trim-follows").to_string());
+                        }
+                    }
                 }
             }
         }
@@ -2013,7 +2388,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 // right-click finish and all previously saved splines stay natural.
                 // A stored click whose snap the Undo button took away goes as the place clicked.
                 let points: Vec<_> = tool.pts.iter().map(|p| arg(&crate::tools::standing(app, p))).collect();
-                let params = json!({"points": points, "periodic": true});
+                let mut params = json!({"points": points, "periodic": true});
+                if cmd == "sketch.spline.control_point" && tool.spline_degree != 3 {
+                    params["degree"] = json!(tool.spline_degree);
+                }
                 if app.run(cmd, params).is_ok() {
                     tool.pts.clear();
                     crate::sketch_dims::reset(tool);
@@ -2088,7 +2466,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         }
                         tool.picks.clear();
                     } else {
-                        app.set_tool_hint(app.tr("ui.intersection_curve_second_pick").to_string());
+                        app.set_tool_hint(tr!(app, "ui.intersection_curve_second_pick").to_string());
                     }
                 }
             }
@@ -2104,20 +2482,87 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     tool.picks.clear();
                 }
             }
-            _ => {
-                // sketch.project_to_surface: curves of other sketches, then (after a right-click) a face.
-                let staged = tool.picks.last().is_some_and(|x| x == "|");
-                if staged {
-                    if let Some(r) = hits.iter().find_map(|h| model_ref(app, h)).filter(|r| r.get("face").is_some()) {
-                        let curves: Vec<Value> = tool.picks.iter().filter(|x| *x != "|").filter_map(|x| serde_json::from_str(x).ok()).collect();
-                        let _ = app.run(cmd, json!({"curves": curves, "face": r["face"], "body": r["body"]}));
-                        tool.picks.clear();
-                    }
-                } else if let Some(r) = hits.iter().find_map(|h| model_ref(app, h)).filter(|r| r.get("curve").is_some()) {
-                    tool.picks.push(r.to_string());
-                }
-            }
+            _ => project_to_surface_click(app, tool, &hits),
         },
+    }
+}
+
+/// A click with Project to Surface. A curve of another sketch is picked (clicked again, it is
+/// dropped); once curves are picked, a click on a face projects them onto it straight away. A
+/// curve under the cursor comes before the face, unless the right-click that once had to come
+/// between the curves and the face was given: then the face comes first, so a face can be
+/// clicked where a curve of another sketch lies over it. A face clicked before any curve says
+/// what to click first. A projection that is
+/// refused keeps the curves, so another face can be tried; one that left curves out (they miss
+/// the face) says which.
+fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
+    let cmd = "sketch.project_to_surface";
+    let staged = tool.picks.last().is_some_and(|x| x == "|");
+    let refs: Vec<Value> = hits.iter().filter_map(|h| model_ref(app, h)).collect();
+    let face = refs.iter().find(|r| r.get("face").is_some());
+    if let Some(r) = refs.iter().find(|r| r.get("curve").is_some()).filter(|_| !(staged && face.is_some())) {
+        tool.picks.retain(|x| x != "|");
+        let key = r.to_string();
+        if let Some(i) = tool.picks.iter().position(|x| *x == key) {
+            tool.picks.remove(i);
+        } else {
+            tool.picks.push(key);
+        }
+        app.set_tool_hint(project_to_surface_hint(app, tool));
+        return;
+    }
+    let Some(r) = face else { return };
+    tool.picks.retain(|x| x != "|");
+    if tool.picks.is_empty() {
+        app.set_status(tr!(app, "sketch.hint.project_to_surface.curves_first").to_string(), true);
+        return;
+    }
+    let curves: Vec<Value> = tool.picks.iter().filter_map(|x| serde_json::from_str(x).ok()).collect();
+    let mut params = json!({"curves": curves, "face": r["face"], "body": r["body"]});
+    if surface_along_curves() {
+        params["direction"] = json!("curve");
+    }
+    if surface_past_edge() {
+        params["past_edge"] = json!(true);
+    }
+    match app.run(cmd, params) {
+        Ok(v) => {
+            tool.picks.clear();
+            let left_out: Vec<&str> = v
+                .get("skipped")
+                .and_then(Value::as_array)
+                .map(|s| s.iter().filter_map(|c| c.get("curve").and_then(Value::as_str)).collect())
+                .unwrap_or_default();
+            // A curve the face's surface could not be continued far enough for stops short of its
+            // end: say so, unless curves were left out, which is said instead.
+            let cut = v.get("cut_at_edge").and_then(Value::as_array).is_some_and(|cut| !cut.is_empty());
+            if left_out.is_empty() && cut {
+                let text = tr!(app, "ui.project_surface_cut_at_edge").to_string();
+                app.set_status(text, false);
+            } else if left_out.is_empty() {
+                app.set_tool_hint(project_to_surface_hint(app, tool));
+            } else {
+                let landed = v.get("links").and_then(Value::as_array).map_or(0, Vec::len).to_string();
+                let count = left_out.len().to_string();
+                let curves = left_out.join(", ");
+                // Curve ids are names, so the text is shown as built.
+                app.set_localized_status(
+                    tr!(app, "sketch.hint.project_to_surface.left_out", landed = &landed, count = &count, curves = &curves).to_string(),
+                    true,
+                );
+            }
+        }
+        Err(e) => app.set_status(e, true),
+    }
+}
+
+/// What Project to Surface asks for next: curves, or with curves picked, the face (or more).
+fn project_to_surface_hint(app: &SolveApp, tool: &Tool) -> String {
+    if tool.picks.is_empty() {
+        tr!(app, "sketch.hint.project_to_surface").to_string()
+    } else {
+        let count = tool.picks.len().to_string();
+        tr!(app, "sketch.hint.project_to_surface.face", count = &count).to_string()
     }
 }
 
@@ -2167,6 +2612,14 @@ pub(crate) fn place_point(app: &mut SolveApp, tool: &mut Tool, p: (Vec2, Option<
         app.set_status(hint(tool.cmd).unwrap_or_default(), true);
         return;
     }
+    // A spline's neighbouring points must differ: a second click on the same spot (an accidental
+    // double click) is dropped, where it used to lose the whole spline on finishing (#26644).
+    if matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        && !crate::sketch3d::drawing(app)
+        && tool.pts.last().is_some_and(|last| last.0.dist(p.0) < 1e-9)
+    {
+        return;
+    }
     tool.pts.push(p);
     if n > 0 && tool.pts.len() >= n {
         if run_points(app, tool) {
@@ -2209,10 +2662,18 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
             let r = c.0.dist(a.0);
             json!({"center": xy(c.0), "start": xy(a.0), "end": xy(b.0), "width": slot_width(2.0 * (w.0.dist(c.0) - r).abs())})
         }
+        // A degree other than the cubic comes from the palette's Degree row (#12323).
+        ("sketch.spline.control_point", pts) if pts.len() >= 2 && t.spline_degree != 3 => {
+            json!({"points": pts.iter().map(arg).collect::<Vec<_>>(), "degree": t.spline_degree})
+        }
         ("sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5", pts) if pts.len() >= 2 => {
             json!({"points": pts.iter().map(arg).collect::<Vec<_>>()})
         }
+        // The palette's Continuity row; Tangent (G1), the command's default, is not sent.
         ("sketch.blend_curve", [a, b]) => match (&a.1, &b.1) {
+            (Some(x), Some(y)) if app.ui.blend_curve_continuity > 1 => {
+                json!({"a": x, "b": y, "continuity": crate::ui_kit::continuity::word(app.ui.blend_curve_continuity)})
+            }
             (Some(x), Some(y)) => json!({"a": x, "b": y}),
             _ => return false,
         },
@@ -2228,20 +2689,58 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
 /// Drops the picks of a curve-picking tool that no longer name a curve or point of the active
 /// sketch, with their click places, so the user picks again instead of the command refusing the
 /// stale id on every try: the Undo button can take away a picked curve and leaves the tool on
-/// (#23086). An origin axis pick (`x`, `y` or a JSON reference) is kept. Run on every frame
-/// before the value boxes are decided, so 2-Tangent Circle's Radius box goes with the pair.
-/// After a drop the boxes start over and true is returned, for the caller to show the hint.
+/// (#23086). The constraint tools that pick entities (Parallel, Coincident, ...) drop theirs too, a
+/// preselected pick included, and Horizontal and Vertical their first point (#23602). The
+/// construction line tools drop a lost reference curve, and a segment's start with it (#23702).
+/// The Dimension tool drops a lost pick and the line middles (`mid:<line>`) it snapped to on a lost
+/// line; a `mid:<line>` pick stands while its line does (#23903). A node of a drawn 3D curve
+/// (`<wire>.<index>`) stands for the tools that take one (#29210). An origin axis pick (`x`, `y` or
+/// a JSON reference) is kept. Run on every frame before the value
+/// boxes are decided, so 2-Tangent Circle's Radius box goes with the pair. After a drop the boxes
+/// start over and true is returned, for the caller to show the hint.
 pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
-    if !matches!(mode(t.cmd), Some(Mode::Entities(_))) || t.picks.is_empty() {
+    let entities = matches!(mode(t.cmd), Some(Mode::Entities(_)));
+    let construction = matches!(mode(t.cmd), Some(Mode::Construction));
+    let aligns = t.kind == crate::tools::Kind::HorizontalVertical;
+    let dimension = t.kind == crate::tools::Kind::Dimension;
+    if !(entities || construction || aligns || dimension || matches!(t.kind, crate::tools::Kind::Pick(_)))
+        || (t.picks.is_empty() && t.point_picks.is_empty())
+    {
         return false;
     }
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = active_sketch(app).and_then(|s| st.sketch(s)) else { return false };
-    let stands =
-        |id: &str| ss.sketch.curve_index(id).is_some() || ss.sketch.resolve_point(id).is_some() || matches!(id, "x" | "y") || id.starts_with('{');
+    // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
+    let stands = |id: &str| {
+        ss.sketch.curve_index(id).is_some()
+            || crate::tools::takes_drawn_3d_curve(t.cmd, Some(&ss.sketch), id)
+            // A node of a drawn 3D curve, `<wire>.<index>`, for the tools that take one (#29210).
+            || (ss.sketch.wire_point(id).is_some() && crate::tools::takes_drawn_3d_point(t.cmd))
+            // A corner added with Include 3D Geometry, a one-point linked wire (#29215, #30208).
+            || (crate::tools::takes_drawn_3d_point(t.cmd) && ss.sketch.wires.iter().any(|w| w.id == id && w.link.is_some() && w.pts.len() == 1))
+            || ss.sketch.resolve_point(id).is_some()
+            || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
+            || matches!(id, "x" | "y")
+            || (crate::tools::takes_plane_pick(t.cmd)
+                && (solidcraft_engine::sketch::OriginPlane::from_name(id).is_some()
+                    || app.session.doc.features.iter().any(|f| {
+                        matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. }) && f.name == id
+                    })))
+            || id.starts_with('{')
+    };
+    // Horizontal and Vertical keep their first point, a point's id or a line's middle, until
+    // the second one is picked; a dimension keeps the middles it snapped to.
+    let points_dropped = (aligns || dimension) && {
+        let before = t.point_picks.len();
+        t.point_picks.retain(|point| match point {
+            Value::String(id) => stands(id),
+            other => other.get("midpoint").and_then(Value::as_str).is_none_or(stands),
+        });
+        t.point_picks.len() != before
+    };
     let keep: Vec<bool> = t.picks.iter().map(|id| stands(id)).collect();
     if keep.iter().all(|k| *k) {
-        return false;
+        return points_dropped;
     }
     // Each click adds its pick and its place together, after any preselected picks, which have
     // no place: the places belong to the last picks.
@@ -2254,8 +2753,20 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     });
     let mut flags = keep.iter();
     t.picks.retain(|_| flags.next().copied().unwrap_or(true));
+    // A dimension's first pick turns into its line's middle when a second entity joins; the middle
+    // stays among the snapped points. With the second one gone, the pick is the line again, as a
+    // first click on the middle leaves it.
+    if dimension
+        && let [only] = t.picks.as_mut_slice()
+        && let Some(line) = only.strip_prefix("mid:").map(str::to_string)
+    {
+        *only = line;
+    }
     crate::sketch_dims::reset(t);
-    t.picks_dropped = t.picks.is_empty();
+    // A constraint tool ends on a right-click whatever it holds; only a tool that applies on one
+    // keeps on for it, and a construction line tool, whose right-click clears its reference and
+    // keeps on.
+    t.picks_dropped = (entities || construction) && t.picks.is_empty();
     true
 }
 
@@ -2266,14 +2777,28 @@ pub(crate) fn keep_on_right_click(app: &mut SolveApp) -> bool {
     app.tool.as_mut().is_some_and(|t| std::mem::take(&mut t.picks_dropped) && t.picks.is_empty())
 }
 
-/// Where on the active sketch the hit for entity `id` is, in sketch coordinates.
-fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> {
+/// Where on the active sketch the hit for entity `id` is, in sketch coordinates. A body's edge is
+/// named by its reference ([`model_ref`]), and its place is the click's, seen square to the sketch.
+pub(crate) fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> {
     let sid = active_sketch(app)?;
     let st = crate::open_meshing::session_world(&app.session);
     let plane = st.sketch(sid)?.plane;
     hits.iter().find_map(|h| match h {
         Hit::SketchPoint { sketch, id: hit, at } if *sketch == sid && hit == id => Some(*at),
         Hit::SketchCurve { sketch, id: hit, point, .. } if *sketch == sid && hit == id => Some(plane.to_local(*point)),
+        Hit::Edge { point, .. } if model_ref(app, h).map(|r| r.to_string()).as_deref() == Some(id) => Some(plane.to_local(*point)),
+        _ => None,
+    })
+}
+
+/// Where on the active sketch the click on another sketch's curve is, in sketch coordinates: that
+/// curve is picked as its projection, which the hits do not name.
+pub(crate) fn foreign_curve_place(app: &SolveApp, hits: &[Hit]) -> Option<Vec2> {
+    let sid = active_sketch(app)?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let plane = st.sketch(sid)?.plane;
+    hits.iter().find_map(|h| match h {
+        Hit::SketchCurve { sketch, point, .. } if *sketch != sid => Some(plane.to_local(*point)),
         _ => None,
     })
 }
@@ -2300,6 +2825,30 @@ fn run_entities(app: &mut SolveApp, t: &Tool) -> bool {
         _ => return false,
     };
     app.run(t.cmd, params).is_ok()
+}
+
+/// Finish Sketch with a spline still being placed: add the spline to the sketch before the
+/// drawing tool goes away, as a right-click does (#7958). False when the command refused the
+/// points: the tool and its points stay, so the sketch stays open and the error can be
+/// corrected. A spline with fewer than two points makes no curve and is left as it was.
+/// Cancel Sketch never comes here.
+pub(crate) fn commit_pending_spline(app: &mut SolveApp) -> bool {
+    let Some(mut tool) =
+        app.tool.take_if(|tool| matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5"))
+    else {
+        return true;
+    };
+    if tool.pts.len() < 2 {
+        app.tool = Some(tool);
+        return true;
+    }
+    let added = run_points(app, &tool);
+    if added {
+        tool.pts.clear();
+        crate::sketch_dims::reset(&mut tool);
+    }
+    app.tool = Some(tool);
+    added
 }
 
 /// Right-click with an extra tool: finish a chain or move to the next stage. Returns false
@@ -2458,11 +3007,37 @@ fn extend_preview_uncached(sk: &solidcraft_engine::sketch::Sketch, ci: usize, ho
     if let solidcraft_engine::sketch::CurveKind::Arc { .. } = kind {
         return solidcraft_engine::cmd::extend_arc_preview(sk, ci, hover_pos);
     }
+    // Open splines carry their end span on, up to the first geometry in the way.
+    if let solidcraft_engine::sketch::CurveKind::Spline { periodic: false, .. } = kind {
+        return solidcraft_engine::cmd::extend_spline_preview(sk, ci, hover_pos);
+    }
+    // Conics carry on along the conic itself.
+    if let solidcraft_engine::sketch::CurveKind::Conic { .. } = kind {
+        return solidcraft_engine::cmd::extend_conic_preview(sk, ci, hover_pos);
+    }
     let solidcraft_engine::sketch::CurveKind::Line { a, b } = kind else { return None };
     let at_b = hover_pos.dist(sk.point(b)?) <= hover_pos.dist(sk.point(a)?);
     let end = sk.point(if at_b { b } else { a })?;
     let hit = solidcraft_engine::cmd::extend_preview(sk, ci, hover_pos)?;
     Some(vec![end, hit])
+}
+
+/// 3D world polyline of the piece Trim would remove from drawn 3D wire `id`, when Trim is active.
+pub(crate) fn trim_hover_piece_3d(app: &SolveApp, sketch: u64, id: &str, hit_point: Vec3) -> Option<Vec<Vec3>> {
+    app.tool.as_ref().filter(|t| t.cmd == "sketch.trim")?;
+    if active_sketch(app) != Some(sketch) {
+        return None;
+    }
+    solidcraft_engine::cmd::trim_wire_piece(&app.session, sketch, id, solidcraft_engine::sketch::WirePick::World(hit_point))
+}
+
+/// 3D world polyline Extend would add to drawn 3D wire `id`, when single-curve Extend is active.
+fn extend_preview_piece_3d(app: &SolveApp, sketch: u64, id: &str, hit_point: Vec3) -> Option<Vec<Vec3>> {
+    app.tool.as_ref().filter(|t| t.cmd == "sketch.extend" && t.picks.is_empty())?;
+    if active_sketch(app) != Some(sketch) {
+        return None;
+    }
+    solidcraft_engine::cmd::extend_wire_preview(&app.session, sketch, id, solidcraft_engine::sketch::WirePick::World(hit_point))
 }
 
 /// Rubber band for point tools and pick markers.
@@ -2476,20 +3051,22 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let Some(ss) = st.sketch(sid) else { return };
     let to = |p: Vec2| proj.to_screen(ss.plane.to_world(p));
     let tk = solidcraft_theme::Tokens::get();
-    if let Some(crate::viewport::Hit::SketchCurve { sketch, id, .. }) = &app.viewport.hover
-        && let Some(piece) = trim_hover_piece(app, *sketch, id)
-    {
-        let world: Vec<_> = piece.iter().map(|p| ss.plane.to_world(*p)).collect();
-        // In the error colour, thicker than a hover: it is what the click deletes.
-        crate::tools::paint_sketch_path(&world, 0, painter, proj, Stroke::new(4.5, tk.error));
-    }
-    // Extend preview: the line or arc that would be added (or the end that would move).
-    if let Some(crate::viewport::Hit::SketchCurve { sketch, id, .. }) = &app.viewport.hover
-        && let Some(preview_line) = extend_preview_piece(app, *sketch, id)
-    {
-        let world: Vec<_> = preview_line.iter().map(|p| ss.plane.to_world(*p)).collect();
-        // Draw the preview extension line using preview_new color (same as fillet/chamfer preview)
-        crate::tools::paint_sketch_path(&world, 0, painter, proj, Stroke::new(2.0, tk.preview_new.gamma_multiply(0.9)));
+    if let Some(crate::viewport::Hit::SketchCurve { sketch, id, point, .. }) = &app.viewport.hover {
+        let trim_world = trim_hover_piece(app, *sketch, id)
+            .map(|piece| piece.iter().map(|p| ss.plane.to_world(*p)).collect::<Vec<_>>())
+            .or_else(|| trim_hover_piece_3d(app, *sketch, id, *point));
+        if let Some(world) = trim_world {
+            // In the error colour, thicker than a hover: it is what the click deletes.
+            crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(4.5, tk.error));
+        }
+        // Extend preview: the line or arc that would be added (or the end that would move).
+        let extend_world = extend_preview_piece(app, *sketch, id)
+            .map(|preview_line| preview_line.iter().map(|p| ss.plane.to_world(*p)).collect::<Vec<_>>())
+            .or_else(|| extend_preview_piece_3d(app, *sketch, id, *point));
+        if let Some(world) = extend_world {
+            // Draw the preview extension line using preview_new color (same as fillet/chamfer preview)
+            crate::tools::paint_sketch_path(&world, 0, 0.0, painter, proj, Stroke::new(2.0, tk.preview_new.gamma_multiply(0.9)));
+        }
     }
     let stroke = Stroke::new(1.5, tk.sketch_accent);
     // A Trim drag: the pieces it will remove, then the path drawn so far.
@@ -2513,7 +3090,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     let faint = Stroke::new(1.0, tk.sketch_accent.gamma_multiply(0.6));
     let mode = crate::sketch_palette::mode(app);
     for w in t.pts.windows(2) {
-        crate::tools::paint_sketch_path(&[ss.plane.to_world(w[0].0), ss.plane.to_world(w[1].0)], mode, painter, proj, faint);
+        crate::tools::paint_sketch_path(&[ss.plane.to_world(w[0].0), ss.plane.to_world(w[1].0)], mode, 0.0, painter, proj, faint);
     }
     // Placing a conic's apex: the curve is the preview, and the two tangent legs it is built
     // from are a faint guide. A full-strength cursor rubber band here read as a straight line
@@ -2523,18 +3100,18 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         let hw = ss.plane.to_world(*h);
         if legs {
             if let Some(first) = t.pts.first() {
-                crate::tools::paint_sketch_path(&[ss.plane.to_world(first.0), hw], mode, painter, proj, faint);
+                crate::tools::paint_sketch_path(&[ss.plane.to_world(first.0), hw], mode, 0.0, painter, proj, faint);
             }
-            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, painter, proj, faint);
+            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, 0.0, painter, proj, faint);
         } else if crate::sketch_line_arc::in_arc_mode(t) {
             // The Line tool switched to tangent arcs: the arc a click makes, or (straight ahead,
             // where there is none) only a faint guide.
             match crate::sketch_line_arc::preview_arc(&ss.sketch, t, *h) {
                 Some(arc) => crate::tools::paint_preview_curve(arc, &ss.plane, painter, proj, stroke, mode),
-                None => crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, painter, proj, faint),
+                None => crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, 0.0, painter, proj, faint),
             }
         } else {
-            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, painter, proj, stroke);
+            crate::tools::paint_sketch_path(&[ss.plane.to_world(last.0), hw], mode, 0.0, painter, proj, stroke);
         }
     }
     if let Some(hover) = t.hover.as_ref()
@@ -2553,8 +3130,30 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     for id in t.picks.iter().filter(|x| *x != "|") {
         if let Some(ci) = ss.sketch.curve_index(id) {
             crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+        } else if let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)) {
+            let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+            crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
+        } else if let Some(sp) = ss.sketch.wire_point(id).and_then(|p| ss.sketch.wire_point_at(&p)).and_then(|p| proj.to_screen(p)) {
+            crate::tools::highlight_point(painter, sp);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
+        } else if crate::tools::is_constraint_pick_tool(t)
+            && let Some(sp) = serde_json::from_str(id).ok().and_then(|pick| crate::tools::external_pick_screen_pos(app, &pick, proj))
+        {
+            // A body's edge selected before Curvature started, lit where the other constraints light it.
+            crate::tools::highlight_point(painter, sp);
+        } else if let Ok(pick) = serde_json::from_str::<Value>(id)
+            && let Some(ext) = pick.get("sketch").and_then(Value::as_u64).and_then(|s| st.sketch(s))
+            && let Some(curve) = pick.get("curve").and_then(Value::as_str)
+        {
+            // A curve of another sketch (Project to Surface, Intersection Curve) is lit in that
+            // sketch's own plane (#15083).
+            if let Some(ci) = ext.sketch.curve_index(curve) {
+                crate::tools::highlight_curve(&ext.sketch, ci, &ext.plane, painter, proj, &mut display_budget);
+            } else if let Some(w) = ext.sketch.wire_index(curve).and_then(|wi| ext.sketch.wires.get(wi)) {
+                let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
+            }
         }
     }
 }
@@ -2581,7 +3180,7 @@ const CURSOR_REACH: f32 = 32.0;
 
 /// The widest the hovered glyph's label text may be in `bounds`: the view less the label's
 /// 3-pixel padding on each side (#10794).
-fn glyph_label_wrap_width(bounds: egui::Rect) -> f32 {
+pub(crate) fn glyph_label_wrap_width(bounds: egui::Rect) -> f32 {
     (bounds.width() - 6.0).max(1.0)
 }
 
@@ -2654,14 +3253,15 @@ pub fn constraint_glyphs_visible_at_scale(px_per_mm: f32, hide_when_zoomed_out: 
     !hide_when_zoomed_out || px_per_mm >= MIN_GLYPH_PX_PER_MM || span_px() >= MIN_GLYPH_SPAN_PX
 }
 
-/// The larger side, in screen pixels, of the bounds of the active sketch's points and curves. It
+/// The larger side, in screen pixels, of the bounds of planar geometry and 3D wire fit points. It
 /// stops measuring once that reaches `MIN_GLYPH_SPAN_PX`, so a large sketch costs no more.
 fn sketch_span_px(ss: &solidcraft_engine::doc::SolvedSketch, proj: &Proj) -> f32 {
     let sk = &ss.sketch;
     let at = sk.points.iter().map(|p| p.pos).chain((0..sk.curves.len()).flat_map(|c| sk.polyline(c)));
     let mut r = egui::Rect::NOTHING;
-    for q in at {
-        if let Some(p) = proj.to_screen(ss.plane.to_world(q)) {
+    let world = at.map(|q| ss.plane.to_world(q)).chain(sk.wires.iter().flat_map(|w| w.fit.iter().copied()));
+    for q in world {
+        if let Some(p) = proj.to_screen(q) {
             r.extend_with(p);
             if r.width().max(r.height()) >= MIN_GLYPH_SPAN_PX {
                 return r.width().max(r.height());
@@ -2692,21 +3292,97 @@ fn glyph_constraints(sk: &solidcraft_engine::sketch::Sketch) -> impl Iterator<It
     })
 }
 
+/// Whether a constraint refers to the selected point or curve. Selecting a point also
+/// exposes constraints on curves that use that point, so clicking a tangent endpoint can
+/// reveal its line/circle constraint without turning on every other badge (#18817).
+fn constraint_matches_selection(
+    sk: &solidcraft_engine::sketch::Sketch,
+    kind: &solidcraft_engine::sketch::ConstraintKind,
+    selected: &[solidcraft_engine::Sel],
+) -> bool {
+    let (curves, points) = constraint_entities(kind);
+    selected.iter().any(|item| match item {
+        solidcraft_engine::Sel::SketchCurve { id, .. } => curves.iter().any(|&index| sk.curves.get(index).is_some_and(|curve| curve.id == *id)),
+        solidcraft_engine::Sel::SketchPoint { id } => {
+            points.iter().any(|&index| sk.points.get(index).is_some_and(|point| point.id == *id))
+                || curves.iter().any(|&index| {
+                    sk.curves
+                        .get(index)
+                        .is_some_and(|curve| curve.kind.point_ids().into_iter().any(|p| sk.points.get(p).is_some_and(|point| point.id == *id)))
+                })
+        }
+        _ => false,
+    })
+}
+
+/// A shared glyph is visible when any constraint represented by it qualifies. In
+/// particular, a failing or selected second Midpoint constraint must not disappear
+/// because glyph_constraints() chose the first as the displayed representative.
+fn glyph_group_visible_when_selected(
+    sk: &solidcraft_engine::sketch::Sketch,
+    id: &str,
+    selected: &[solidcraft_engine::Sel],
+    picked: Option<&str>,
+    is_failing: impl Fn(&String) -> bool,
+) -> bool {
+    let group = glyph_group(sk, id);
+    sk.constraints.iter().filter(|c| group.contains(&c.id)).any(|c| {
+        is_failing(&c.id)
+            || picked == Some(c.id.as_str())
+            || selected.iter().any(|sel| matches!(sel, solidcraft_engine::Sel::SketchConstraint { id } if id == &c.id))
+            || constraint_matches_selection(sk, &c.kind, selected)
+    })
+}
+
 /// Pixels on screen for one millimetre along the sketch plane's U axis, near the plane origin.
-fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
+pub(crate) fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
     let a = proj.to_screen(plane.to_world(Vec2::ZERO))?;
     let b = proj.to_screen(plane.to_world(Vec2::new(1.0, 0.0)))?;
     Some(a.distance(b))
 }
 
+/// The constraint kind's name in the interface language, used by the glyph hover label.
+/// `ConstraintKind::name()` is the stable English key the glyph icons also use, so the match
+/// keeps that spelling and only changes what the reader sees.
+fn constraint_name(app: &SolveApp, kind: &solidcraft_engine::sketch::ConstraintKind) -> String {
+    match kind.name() {
+        "Pattern" => tr!(app, "ui.sketch_constraint_name.pattern").to_string(),
+        "Coincident" => tr!(app, "ui.sketch_constraint_name.coincident").to_string(),
+        "PointAlong" => tr!(app, "ui.sketch_constraint_name.point_along").to_string(),
+        "Horizontal" => tr!(app, "ui.sketch_constraint_name.horizontal").to_string(),
+        "Vertical" => tr!(app, "ui.sketch_constraint_name.vertical").to_string(),
+        "Parallel" => tr!(app, "ui.sketch_constraint_name.parallel").to_string(),
+        "Perpendicular" => tr!(app, "ui.sketch_constraint_name.perpendicular").to_string(),
+        "Collinear" => tr!(app, "ui.sketch_constraint_name.collinear").to_string(),
+        "Tangent" => tr!(app, "ui.sketch_constraint_name.tangent").to_string(),
+        "Equal" => tr!(app, "ui.sketch_constraint_name.equal").to_string(),
+        "Concentric" => tr!(app, "ui.sketch_constraint_name.concentric").to_string(),
+        "MidPoint" => tr!(app, "ui.sketch_constraint_name.midpoint").to_string(),
+        "Symmetry" => tr!(app, "ui.sketch_constraint_name.symmetry").to_string(),
+        "Fix" => tr!(app, "ui.sketch_constraint_name.fix").to_string(),
+        "Pierce" => tr!(app, "ui.sketch_constraint_name.pierce").to_string(),
+        "LinearDimension" => tr!(app, "ui.sketch_constraint_name.linear_dimension").to_string(),
+        "RadialDimension" => tr!(app, "ui.sketch_constraint_name.radial_dimension").to_string(),
+        "DiameterDimension" => tr!(app, "ui.sketch_constraint_name.diameter_dimension").to_string(),
+        "AngularDimension" => tr!(app, "ui.sketch_constraint_name.angular_dimension").to_string(),
+        "Smooth" => tr!(app, "ui.sketch_constraint_name.smooth").to_string(),
+        "ArcLengthDimension" => tr!(app, "ui.sketch_constraint_name.arc_length_dimension").to_string(),
+        "LinearDiameterDimension" => tr!(app, "ui.sketch_constraint_name.linear_diameter_dimension").to_string(),
+        "OffsetDimension" => tr!(app, "ui.sketch_constraint_name.offset_dimension").to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Pos2>) {
     let Some(sid) = active_sketch(app) else {
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     };
     // While a dimension's value is typed, the glyphs sit where that value puts their geometry.
     let st = crate::dim_view::preview_world(app).unwrap_or_else(|| crate::open_meshing::session_world(&app.session));
     let Some(ss) = st.sketch(sid) else {
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     };
@@ -2714,8 +3390,10 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     let glyph = glyph_px(app.preferences.constraint_glyph_scale);
     let scale = glyph / GLYPH;
     GLYPH_PX.with(|g| g.set(glyph));
+    let view = (painter.ctx().viewport_id(), proj.rect);
     if ss.sketch.view.hide_constraints {
-        GLYPHS.with(|g| g.borrow_mut().clear());
+        clear_glyphs(view);
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     }
@@ -2725,7 +3403,8 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     if let Some(scale) = px_per_mm
         && !constraint_glyphs_visible_at_scale(scale, app.preferences.hide_constraint_glyphs_zoomed_out, || sketch_span_px(ss, proj))
     {
-        GLYPHS.with(|g| g.borrow_mut().clear());
+        clear_glyphs(view);
+        crate::sketch_group_canvas::clear();
         DETACH_PREVIEW.with(|c| *c.borrow_mut() = None);
         return;
     }
@@ -2734,49 +3413,117 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     // Where each glyph goes: beside its entity (to its left, away from the line), every entity
     // of a two-entity constraint getting one; glyphs that would overlap step along. A glyph
     // that would sit on a dimension's value goes to the other side of its line.
-    let dim_texts: Vec<egui::Rect> = crate::dim_view::text_rects().into_iter().map(|(_, r)| r.expand(2.0)).collect();
+    // The value being placed too: drawn this frame before the glyphs, where automatic placement
+    // put it against last frame's glyphs, so no glyph steps onto it (#29994 review).
+    let dim_texts: Vec<egui::Rect> =
+        crate::dim_view::text_rects().into_iter().map(|(_, r)| r).chain(crate::dim_view::draft_obstacle()).map(|r| r.expand(2.0)).collect();
     let on_dim = |p: Pos2| {
         let r = egui::Rect::from_center_size(p, egui::vec2(glyph, glyph));
         dim_texts.iter().any(|d| d.intersects(r))
     };
-    let mut placed: Vec<(String, Pos2, Pos2)> = Vec::new();
-    for c in glyph_constraints(&ss.sketch) {
-        for (at, dir) in glyph_anchors(&ss.sketch, &c.kind) {
-            let Some(base) = proj.to_screen(ss.plane.to_world(at)) else { continue };
-            // The entity's direction on screen, and its side.
-            let side = match dir.and_then(|d| proj.to_screen(ss.plane.to_world(at + d))) {
-                Some(q) => {
-                    let t = (q - base).normalized();
-                    if t.length() > 0.5 { egui::vec2(-t.y, t.x) } else { egui::vec2(0.7, -0.7) }
-                }
-                None => egui::vec2(0.7, -0.7),
-            };
-            let step = if dir.is_some() { egui::vec2(side.y, -side.x) } else { egui::vec2(1.0, 0.0) };
-            let free = |sp: Pos2| !placed.iter().any(|(_, q, _)| q.distance(sp) < glyph + 1.0);
-            let start = |s: egui::Vec2| base + s * (glyph * 0.9);
-            let side = if on_dim(start(side)) && !on_dim(start(-side)) { -side } else { side };
-            // Step along until clear of other glyphs, preferring a spot clear of dimension
-            // values too.
-            let settle = |avoid_dims: bool| {
-                let mut sp = start(side);
-                for _ in 0..12 {
-                    if free(sp) && !(avoid_dims && on_dim(sp)) {
-                        return Some(sp);
-                    }
-                    sp += step * (glyph + 2.0);
-                }
-                None
-            };
-            let sp = settle(true).or_else(|| settle(false)).unwrap_or_else(|| start(side) + step * (12.0 * (glyph + 2.0)));
-            placed.push((c.id.clone(), sp, base));
+    let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
+    // A glyph a group hides; only a MidPoint glyph stands for a group of constraints.
+    let hides = |c: &solidcraft_engine::sketch::Constraint| match c.kind {
+        _ if hidden.is_empty() => false,
+        solidcraft_engine::sketch::ConstraintKind::Midpoint { .. } => crate::sketch_group_canvas::held(&hidden, &glyph_group(&ss.sketch, &c.id)),
+        _ => hidden.contains(c.id.as_str()),
+    };
+    let mut anchors: Vec<(String, Option<Fixed>, Vec3, Option<Vec3>)> = Vec::new();
+    for c in glyph_constraints(&ss.sketch).filter(|c| !hides(c)) {
+        if app.ui.constraint_glyphs_selected_only
+            && !glyph_group_visible_when_selected(&ss.sketch, &c.id, &app.session.selection, picked.as_deref(), |id| ss.report.failing.contains(id))
+        {
+            continue;
         }
+        anchors.extend(
+            glyph_anchors(&ss.sketch, &c.kind)
+                .into_iter()
+                .map(|(at, dir)| (c.id.clone(), None, ss.plane.to_world(at), dir.map(|d| ss.plane.dir_to_world(d)))),
+        );
+    }
+    // Geometry fixed by its own flag rather than a Fix constraint shows the Fix glyph too.
+    for (id, fixed, at, dir) in fixed_anchors(&ss.sketch) {
+        if app.ui.constraint_glyphs_selected_only && !fixed_matches_selection(&ss.sketch, fixed, &app.session.selection) {
+            continue;
+        }
+        anchors.push((id, Some(fixed), ss.plane.to_world(at), dir.map(|d| ss.plane.dir_to_world(d))));
+    }
+    for c in &ss.sketch.wire_constraints {
+        if wire_glyph_kind(&c.kind).is_none() {
+            continue;
+        }
+        if app.ui.constraint_glyphs_selected_only
+            && !constraint_is_failing(&ss.report, &c.id)
+            && picked.as_deref() != Some(c.id.as_str())
+            && !app.session.selection.iter().any(|s| match s {
+                solidcraft_engine::Sel::SketchConstraint { id } => id == &c.id,
+                solidcraft_engine::Sel::SketchCurve { id, .. } => c.kind.wires().contains(&id.as_str()),
+                solidcraft_engine::Sel::SketchPoint { id } => selected_wire_point(&ss.sketch, sid, id).is_some_and(|p| c.kind.points().contains(&p)),
+                _ => false,
+            })
+        {
+            continue;
+        }
+        anchors.extend(wire_glyph_anchors(&ss.sketch, &c.kind).into_iter().map(|at| (c.id.clone(), None, at, None)));
+    }
+    let mut placed: Vec<(String, Pos2, Pos2, Option<Fixed>)> = Vec::new();
+    for (id, fixed, at, dir) in anchors {
+        let Some(base) = proj.to_screen(at) else { continue };
+        // The entity's direction on screen, and its side.
+        let side = match dir.and_then(|d| proj.to_screen(at + d)) {
+            Some(q) => {
+                let t = (q - base).normalized();
+                if t.length() > 0.5 { egui::vec2(-t.y, t.x) } else { egui::vec2(0.7, -0.7) }
+            }
+            None => egui::vec2(0.7, -0.7),
+        };
+        let step = if dir.is_some() { egui::vec2(side.y, -side.x) } else { egui::vec2(1.0, 0.0) };
+        let free = |sp: Pos2| !placed.iter().any(|(_, q, _, _)| q.distance(sp) < glyph + 1.0);
+        let start = |s: egui::Vec2| base + s * (glyph * 0.9);
+        let side = if on_dim(start(side)) && !on_dim(start(-side)) { -side } else { side };
+        // Step along until clear of other glyphs, preferring a spot clear of dimension
+        // values too.
+        let settle = |avoid_dims: bool| {
+            let mut sp = start(side);
+            for _ in 0..12 {
+                if free(sp) && !(avoid_dims && on_dim(sp)) {
+                    return Some(sp);
+                }
+                sp += step * (glyph + 2.0);
+            }
+            None
+        };
+        let sp = settle(true).or_else(|| settle(false)).unwrap_or_else(|| start(side) + step * (12.0 * (glyph + 2.0)));
+        placed.push((id, sp, base, fixed));
     }
     // The hovered glyph instance (a Parallel draws one per entity, all with the same id).
-    let hovered_at =
-        hover.and_then(|h| nearest_glyph(placed.iter().map(|(id, q, _)| (id.as_str(), *q)), h, glyph * 0.6)).map(|(id, q)| (id.to_owned(), q));
-    let hovered = hovered_at.as_ref().map(|(id, _)| id.clone());
+    let hovered_at = hover
+        .and_then(|h| nearest_glyph(placed.iter().map(|(id, q, _, fixed)| ((id.as_str(), *fixed), *q)), h, glyph * 0.6))
+        .map(|((id, fixed), q)| (id.to_owned(), fixed, q));
+    let hovered = hovered_at.as_ref().filter(|(_, fixed, _)| fixed.is_none()).map(|(id, _, _)| id.clone());
+    let hovered_fixed = hovered_at.as_ref().and_then(|(_, fixed, _)| *fixed);
+    let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
+    // A hovered Fix glyph of fixed geometry lights that geometry up.
+    match hovered_fixed {
+        Some(Fixed::Curve(ci)) => {
+            crate::tools::paint_curve(&ss.sketch, ci, &ss.plane, painter, proj, Stroke::new(3.0, tk.accent.gamma_multiply(0.7)), &mut display_budget);
+        }
+        Some(Fixed::Point(pi)) => {
+            if let Some(q) = ss.sketch.point(pi).and_then(|q| proj.to_screen(ss.plane.to_world(q))) {
+                painter.circle_filled(q, 4.5, tk.accent);
+            }
+        }
+        None => {}
+    }
     // The hovered (or selected) constraint's entities lit up.
-    if let Some(id) = hovered.as_ref().or(picked.as_ref()) {
+    if let Some(id) = hovered.as_ref().or(if hovered_fixed.is_some() { None } else { picked.as_ref() }) {
+        if let Some(c) = ss.sketch.wire_constraints.iter().find(|c| &c.id == id) {
+            for wire in c.kind.wires() {
+                if let Some(w) = ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)) {
+                    crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, Stroke::new(3.0, tk.accent.gamma_multiply(0.7)));
+                }
+            }
+        }
         let group = glyph_group(&ss.sketch, id);
         let (cs, ps) = ss.sketch.constraints.iter().filter(|c| group.contains(&c.id)).map(|c| constraint_entities(&c.kind)).fold(
             (Vec::new(), Vec::new()),
@@ -2786,7 +3533,6 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
                 (cs, ps)
             },
         );
-        let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
         for ci in cs {
             crate::tools::paint_curve(&ss.sketch, ci, &ss.plane, painter, proj, Stroke::new(3.0, tk.accent.gamma_multiply(0.7)), &mut display_budget);
         }
@@ -2796,11 +3542,33 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             }
         }
     }
+    let held = crate::sketch_group_canvas::held_set(&ss.sketch);
     let mut drawn: Vec<(String, Pos2)> = Vec::new();
-    for (id, sp, base) in &placed {
-        let Some(c) = ss.sketch.constraints.iter().find(|c| &c.id == id) else { continue };
+    let mut drawn_fixed: Vec<(String, Pos2)> = Vec::new();
+    for (id, sp, base, fixed) in &placed {
+        if let Some(fixed) = fixed {
+            let lit = hovered_fixed == Some(*fixed);
+            let col = if lit { tk.accent } else { tk.glyph_text };
+            if sp.distance(*base) > glyph * 1.6 {
+                painter.line_segment([*base, *sp], Stroke::new(0.8, tk.text_dim.gamma_multiply(0.6)));
+            }
+            let r = egui::Rect::from_center_size(*sp, egui::vec2(glyph, glyph));
+            painter.rect_filled(r, tk.radius_sm.saturating_sub(1), if lit { tk.accent_soft } else { tk.glyph_bg });
+            painter.rect_stroke(r, tk.radius_sm.saturating_sub(1), Stroke::new(1.0, if lit { col } else { tk.glyph_edge }), egui::StrokeKind::Inside);
+            crate::icons::paint_icon(painter, r.shrink(2.0 * scale), "c_fix", f32::from(col.a()) / 255.0);
+            drawn_fixed.push((id.clone(), *sp));
+            continue;
+        }
+        let kind = ss
+            .sketch
+            .constraints
+            .iter()
+            .find(|c| &c.id == id)
+            .map(|c| c.kind.clone())
+            .or_else(|| ss.sketch.wire_constraints.iter().find(|c| &c.id == id).and_then(|c| wire_glyph_kind(&c.kind)));
+        let Some(kind) = kind else { continue };
         let group = glyph_group(&ss.sketch, id);
-        let failing = group.iter().any(|g| ss.report.failing.contains(g));
+        let failing = group.iter().any(|g| constraint_is_failing(&ss.report, g));
         // Redundant (already implied by the others, but holding): dimmed, not an error.
         let redundant = !failing && group.iter().all(|g| ss.report.redundant.contains(g));
         let selected = picked.as_deref() == Some(id.as_str())
@@ -2812,6 +3580,8 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             tk.accent
         } else if redundant {
             tk.glyph_text.gamma_multiply(0.45)
+        } else if crate::sketch_group_canvas::held(&held, &group) {
+            tk.glyph_text.gamma_multiply(crate::sketch_group_canvas::HELD_FADE)
         } else {
             tk.glyph_text
         };
@@ -2834,11 +3604,13 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
                 "sketch_rect_pattern"
             }
         });
-        if let Some(icon) = pattern_icon.or_else(|| glyph_icon(c.kind.name())) {
+        if let Some(icon) = pattern_icon.or_else(|| glyph_icon(kind.name())) {
             crate::icons::paint_icon(painter, r.shrink(2.0 * scale), icon, f32::from(col.a()) / 255.0);
         }
         drawn.push((id.clone(), *sp));
     }
+    let taken: Vec<Pos2> = drawn.iter().chain(&drawn_fixed).map(|(_, p)| *p).collect();
+    let group_label = crate::sketch_group_canvas::paint(app, ss, painter, proj, glyph, hover, &taken);
     // Simulated coincident break-off glyph (selected curve + hovered shared endpoint).
     let mut detach_tooltip: Option<(egui::Rect, String)> = None;
     let next_detach = resolve_detach_target(app, sid, &ss.sketch, hover, scale).and_then(|(curve_id, pi, point_id)| {
@@ -2861,7 +3633,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
                 egui::vec2(0.0, -1.0),
                 egui::vec2(0.0, 1.0),
             ];
-            let free = |sp: Pos2| !placed.iter().any(|(_, q, _)| q.distance(sp) < glyph + 2.0) && !on_dim(sp);
+            let free = |sp: Pos2| !placed.iter().any(|(_, q, _, _)| q.distance(sp) < glyph + 2.0) && !on_dim(sp);
             let center = dirs.iter().map(|d| base + *d * (glyph * 1.15)).find(|&sp| free(sp)).unwrap_or(base + dirs[0] * (glyph * 1.15));
             egui::Rect::from_center_size(center, egui::vec2(glyph, glyph))
         });
@@ -2872,29 +3644,41 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         painter.rect_stroke(glyph_rect, rounding, Stroke::new(1.2, tk.accent), egui::StrokeKind::Inside);
         crate::icons::paint_icon(painter, glyph_rect.shrink(2.0 * scale), "c_coincident", 1.0);
         if lit {
-            detach_tooltip = Some((glyph_rect, format!("Coincident on {curve_id} (right-click to detach)")));
+            detach_tooltip = Some((glyph_rect, tr!(app, "ui.sketch_detach_tooltip", curve_id = &curve_id)));
         }
         let distance_mm = 10.0 / px_per_mm.unwrap_or(1.0).max(1e-3) as f64;
         Some(DetachPreview { curve_id, point_id, point_rect, glyph_rect, distance_mm })
     });
     DETACH_PREVIEW.with(|c| *c.borrow_mut() = next_detach);
 
-    if let (Some((anchor_rect, label)), Some(h)) = (detach_tooltip, hover) {
-        let g =
-            painter.layout(label, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small), tk.text, glyph_label_wrap_width(proj.rect));
-        let chip = glyph_label_rect(h, anchor_rect, g.size() + egui::vec2(6.0, 6.0), proj.rect);
-        crate::scenario::publish_rect("sketch:glyph_label", chip);
-        painter.rect_filled(chip, tk.radius_sm.saturating_sub(1), tk.panel);
-        painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + egui::vec2(3.0, 3.0), g, tk.text);
-    } else if let (Some((id, at_glyph)), Some(h)) = (hovered_at, hover)
-        && let Some(c) = ss.sketch.constraints.iter().find(|c| c.id == id)
-    {
-        let ids = glyph_group(&ss.sketch, &id).join(", ");
-        let label = if ss.report.redundant.contains(&id) {
-            format!("{} ({ids}), redundant: already implied by other constraints", c.kind.name())
-        } else {
-            format!("{} ({ids})", c.kind.name())
+    let constraint_label = hovered_at.and_then(|(id, fixed, at_glyph)| {
+        let label = match fixed {
+            // Fixed by its own flag: the glyph names the geometry it holds.
+            Some(_) => {
+                let name = tr!(app, "ui.sketch_constraint_name.fix").to_string();
+                tr!(app, "ui.sketch_constraint_label", name = &name, ids = &id)
+            }
+            None => {
+                let kind = ss
+                    .sketch
+                    .constraints
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.kind.clone())
+                    .or_else(|| ss.sketch.wire_constraints.iter().find(|c| c.id == id).and_then(|c| wire_glyph_kind(&c.kind)))?;
+                let ids = glyph_group(&ss.sketch, &id).join(", ");
+                let name = constraint_name(app, &kind);
+                if ss.report.redundant.contains(&id) {
+                    tr!(app, "ui.sketch_constraint_label_redundant", name = &name, ids = &ids)
+                } else {
+                    tr!(app, "ui.sketch_constraint_label", name = &name, ids = &ids)
+                }
+            }
         };
+        Some((label, at_glyph))
+    });
+    let detach_label = detach_tooltip.map(|(rect, label)| (label, rect.center()));
+    if let (Some((label, at_glyph)), Some(h)) = (detach_label.or(constraint_label).or(group_label), hover) {
         // Wrapped to the view's width so a narrow view never clips it (#10794).
         let g =
             painter.layout(label, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small), tk.text, glyph_label_wrap_width(proj.rect));
@@ -2906,7 +3690,9 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         // A label cut to fit beside the cursor shows only what fits in its chip.
         painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + egui::vec2(3.0, 3.0), g, tk.text);
     }
+    keep_view_glyphs(view, drawn.iter().chain(drawn_fixed.iter()).map(|(_, c)| *c).collect());
     GLYPHS.with(|g| *g.borrow_mut() = drawn);
+    FIXED_GLYPHS.with(|g| *g.borrow_mut() = drawn_fixed);
 }
 
 /// The curves and points a constraint ties together.
@@ -2922,6 +3708,7 @@ fn constraint_entities(k: &solidcraft_engine::sketch::ConstraintKind) -> (Vec<us
         Midpoint { p, l } => (vec![l], vec![p]),
         PointOnCurve { p, c } | PointAlong { p, c, .. } => (vec![c], vec![p]),
         Symmetric { p, q, l } => (vec![l], vec![p, q]),
+        SymmetricLines { a, b, l } => (vec![a, b, l], vec![]),
         Horizontal { l } | Vertical { l } => (vec![l], vec![]),
         Parallel { a, b }
         | Perpendicular { a, b }
@@ -2931,6 +3718,151 @@ fn constraint_entities(k: &solidcraft_engine::sketch::ConstraintKind) -> (Vec<us
         | Tangent { a, b }
         | Smooth { a, b } => (vec![a, b], vec![]),
         _ => (vec![], vec![]),
+    }
+}
+
+/// Geometry fixed by its own flag rather than by a Fix constraint (a curve's index, or a
+/// point's), whose Fix glyph stands for no constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fixed {
+    Curve(usize),
+    Point(usize),
+}
+
+/// Whether `rect` is clear of the constraint and Fix glyphs drawn this frame.
+pub(crate) fn clear_of_glyphs(rect: egui::Rect) -> bool {
+    let side = GLYPH_PX.with(Cell::get);
+    let covers = |(_, c): &(String, Pos2)| egui::Rect::from_center_size(*c, egui::vec2(side, side)).intersects(rect);
+    !GLYPHS.with(|g| g.borrow().iter().any(covers)) && !FIXED_GLYPHS.with(|f| f.borrow().iter().any(covers))
+}
+
+/// The middle of curve `ci`: where a one-curve constraint's glyph goes, and where a constraint
+/// tool numbers the curve as a pick (#28169).
+pub(crate) fn curve_middle(sk: &solidcraft_engine::sketch::Sketch, ci: usize) -> Option<Vec2> {
+    glyph_anchors(sk, &solidcraft_engine::sketch::ConstraintKind::Horizontal { l: ci }).first().map(|&(at, _)| at)
+}
+
+/// Where the Fix glyphs of geometry fixed by its own flag go: every fixed curve (a line, arc,
+/// circle, spline…) at its middle, and every fixed point (one placed by parameters, say) that no
+/// locked curve already shows as fixed. The origin and projected geometry are always fixed
+/// and draw none; neither do an equation curve's fit points or an offset's points, which their
+/// formulas or source curves place.
+fn fixed_anchors(sk: &solidcraft_engine::sketch::Sketch) -> Vec<(String, Fixed, Vec2, Option<Vec2>)> {
+    let mut out = Vec::new();
+    for (ci, cu) in sk.curves.iter().enumerate() {
+        if cu.fixed
+            && cu.link.is_none()
+            // At the middle of the curve, where a one-curve constraint's glyph goes.
+            && let Some(&(at, dir)) = glyph_anchors(sk, &solidcraft_engine::sketch::ConstraintKind::Horizontal { l: ci }).first()
+        {
+            out.push((cu.id.clone(), Fixed::Curve(ci), at, dir));
+        }
+    }
+    // The points of locked and equation curves, found in one pass over the curves.
+    let mut shown_by_curve = vec![false; sk.points.len()];
+    for (ci, cu) in sk.curves.iter().enumerate() {
+        if sk.curve_locked(ci) || sk.equations.iter().any(|e| e.curve == cu.id) {
+            for pi in cu.kind.point_ids() {
+                if let Some(shown) = shown_by_curve.get_mut(pi) {
+                    *shown = true;
+                }
+            }
+        }
+    }
+    let mut offset_pinned = vec![false; sk.points.len()];
+    sk.mark_offset_pinned_points(&mut offset_pinned);
+    for (pi, pt) in sk.points.iter().enumerate() {
+        if pi != 0
+            && pt.fixed
+            && pt.link.is_none()
+            && !shown_by_curve.get(pi).copied().unwrap_or(false)
+            && (pt.exprs.is_some() || !offset_pinned.get(pi).copied().unwrap_or(false))
+        {
+            out.push((pt.id.clone(), Fixed::Point(pi), pt.pos, None));
+        }
+    }
+    out
+}
+
+/// Whether fixed geometry is selected (a fixed curve, or one of its points), so its Fix glyph
+/// shows with "selected constraints only".
+fn fixed_matches_selection(sk: &solidcraft_engine::sketch::Sketch, fixed: Fixed, selected: &[solidcraft_engine::Sel]) -> bool {
+    let point_id = |pi: usize| sk.points.get(pi).map(|p| p.id.as_str());
+    selected.iter().any(|item| match (item, fixed) {
+        (solidcraft_engine::Sel::SketchCurve { id, .. }, Fixed::Curve(ci)) => sk.curves.get(ci).is_some_and(|c| &c.id == id),
+        (solidcraft_engine::Sel::SketchPoint { id }, Fixed::Curve(ci)) => {
+            sk.curves.get(ci).is_some_and(|c| c.kind.point_ids().into_iter().any(|p| point_id(p) == Some(id.as_str())))
+        }
+        (solidcraft_engine::Sel::SketchPoint { id }, Fixed::Point(pi)) => point_id(pi) == Some(id.as_str()),
+        _ => false,
+    })
+}
+
+/// Forget the glyphs drawn, when none draw this frame: `view` then shows none, and Automatic
+/// placement no longer keeps clear of the ones it drew before (#29997 review). Other views keep
+/// theirs.
+fn clear_glyphs(view: GlyphView) {
+    keep_view_glyphs(view, Vec::new());
+    GLYPHS.with(|g| g.borrow_mut().clear());
+    FIXED_GLYPHS.with(|g| g.borrow_mut().clear());
+}
+
+/// Fix glyphs of geometry fixed by its own flag drawn last frame: (curve or point id, screen
+/// centre).
+pub fn fixed_glyph_positions() -> Vec<(String, Pos2)> {
+    FIXED_GLYPHS.with(|g| g.borrow().clone())
+}
+
+/// The planar constraint whose marker icon and name a 3D constraint shares, if it has a marker.
+/// The indices in it are placeholders.
+fn wire_glyph_kind(k: &solidcraft_engine::sketch::WireConstraintKind) -> Option<solidcraft_engine::sketch::ConstraintKind> {
+    use solidcraft_engine::sketch::{ConstraintKind as C, WireConstraintKind as W};
+    Some(match k {
+        W::Coincident { .. } => C::Coincident { p: 0, q: 0 },
+        W::Fix { .. } => C::Fix { p: 0 },
+        W::Parallel { .. } | W::ParallelToPlane { .. } => C::Parallel { a: 0, b: 0 },
+        W::Perpendicular { .. } => C::Perpendicular { a: 0, b: 0 },
+        W::Collinear { .. } => C::Collinear { a: 0, b: 0 },
+        W::Equal { .. } => C::Equal { a: 0, b: 0 },
+        W::Tangent { .. } => C::Tangent { a: 0, b: 0 },
+        W::PointOnLine { .. } | W::PointOnCurve { .. } | W::OnPlane { .. } => C::Coincident { p: 0, q: 0 },
+        W::AlongAxis { .. } => C::Parallel { a: 0, b: 0 },
+        _ => return None,
+    })
+}
+
+/// Both solvers retain failing constraints in their own reports.
+fn constraint_is_failing(report: &solidcraft_engine::sketch::SolveReport, id: &str) -> bool {
+    report.failing.iter().any(|g| g == id) || report.wires.as_ref().is_some_and(|r| r.failing.iter().any(|g| g == id))
+}
+
+/// Resolve a wire endpoint selection, checking the owner of a scoped viewport pick.
+pub(crate) fn selected_wire_point(sk: &solidcraft_engine::sketch::Sketch, sid: u64, id: &str) -> Option<solidcraft_engine::sketch::WirePoint> {
+    if let Some((owner, point)) = id.split_once(':') {
+        if owner.parse::<u64>().ok()? != sid {
+            return None;
+        }
+        let (wire, index) = point.rsplit_once(':')?;
+        return sk.wire_point(&format!("{wire}@{index}"));
+    }
+    sk.wire_point(id)
+}
+
+/// Where a 3D constraint's markers go, in the world: its point, or the middle of each line.
+fn wire_glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::sketch::WireConstraintKind) -> Vec<Vec3> {
+    use solidcraft_engine::sketch::WireConstraintKind as W;
+    match k {
+        W::Coincident { a, .. } => sk.wire_point_at(a).into_iter().collect(),
+        W::Fix { p, .. } | W::PointOnLine { p, .. } | W::PointOnCurve { p, .. } | W::OnPlane { p, .. } => sk.wire_point_at(p).into_iter().collect(),
+        _ => k
+            .wires()
+            .into_iter()
+            .filter_map(|id| {
+                let w = sk.wires.get(sk.wire_index(id)?)?;
+                // Drawn line endpoints are exact world geometry, independent of its display mesh.
+                Some(w.fit.first()?.lerp(*w.fit.last()?, 0.5))
+            })
+            .collect(),
     }
 }
 
@@ -2961,6 +3893,7 @@ fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::
             sk.point(p).zip(sk.point(q)).map(|(a, b)| ((a + b) * 0.5, None)).into_iter().collect()
         }
         Horizontal { l } | Vertical { l } => mid(l).into_iter().collect(),
+        SymmetricLines { a, b, .. } => [mid(a), mid(b)].into_iter().flatten().collect(),
         Parallel { a, b }
         | Perpendicular { a, b }
         | Collinear { a, b }
@@ -2982,8 +3915,7 @@ pub(crate) fn current_snap_labels() -> Vec<&'static str> {
 /// or the tool-cursor badge.
 fn clear_snap_badge_rect(app: &SolveApp, painter: &egui::Painter, view_rect: egui::Rect, sp: egui::Pos2, size: egui::Vec2, glyph: f32) -> egui::Rect {
     let default_rect = crate::tool_cursor::clear_of_badge(app, painter, view_rect, egui::Rect::from_min_size(sp + egui::vec2(12.0, -24.0), size));
-    let glyph_rects: Vec<egui::Rect> =
-        GLYPHS.with(|g| g.borrow().iter().map(|(_, c)| egui::Rect::from_center_size(*c, egui::vec2(glyph, glyph)).expand(2.0)).collect());
+    let glyph_rects = glyph_rects(glyph);
     let clear_of_glyphs = |cand: egui::Rect| !glyph_rects.iter().any(|g| g.intersects(cand));
     if clear_of_glyphs(default_rect) {
         return default_rect;
@@ -3052,11 +3984,18 @@ fn paint_badge_row(
     let glyph = glyph_px(app.preferences.constraint_glyph_scale);
     let scale = glyph / GLYPH;
     let gap = (3.0 * scale).round();
-    let badges: Vec<(&'static str, Option<&'static str>, f32)> = items
+    let font = egui::FontId::proportional(tk.font_micro * scale);
+    let badges: Vec<(String, Option<&'static str>, f32)> = items
         .iter()
         .map(|&(label, icon)| {
-            let w = if icon.is_some() { glyph } else { (24.0 * scale).max(glyph) };
-            (label, icon, w)
+            if icon.is_some() {
+                return (String::new(), icon, glyph);
+            }
+            // A word on a badge is said in the app's language; a symbol ("+") is not a word.
+            let text = if label == CLOUD_SNAP_BADGE { tr!(app, "sketch.cloud_snap_badge").to_string() } else { label.to_string() };
+            let text_w = painter.layout_no_wrap(text.clone(), font.clone(), tk.accent).size().x + 6.0 * scale;
+            let w = (24.0 * scale).max(glyph).max(text_w);
+            (text, icon, w)
         })
         .collect();
     let total_w: f32 = badges.iter().map(|(_, _, w)| *w).sum::<f32>() + gap * badges.len().saturating_sub(1) as f32;
@@ -3071,7 +4010,7 @@ fn paint_badge_row(
         match icon {
             Some(icon) => crate::icons::paint_accented(painter, badge.shrink(2.0 * scale), icon, None, 1.0),
             None => {
-                painter.text(badge.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(tk.font_micro * scale), tk.accent);
+                painter.text(badge.center(), egui::Align2::CENTER_CENTER, label, font.clone(), tk.accent);
             }
         }
         x += w + gap;
@@ -3108,7 +4047,13 @@ fn snap_hint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             }
             SnapTarget::Point(pt) => {
                 if let Some(pt_sp) = proj.to_screen(ss.plane.to_world(*pt)) {
-                    crate::tools::highlight_point(painter, pt_sp);
+                    if snap.reference && *pt == snap.at {
+                        let t = solidcraft_theme::Tokens::view();
+                        painter.circle_filled(pt_sp, 4.0, t.sketch_projected);
+                        painter.circle_stroke(pt_sp, 6.0, Stroke::new(2.0, t.sketch_projected));
+                    } else {
+                        crate::tools::highlight_point(painter, pt_sp);
+                    }
                 }
             }
             SnapTarget::Curve(_) => {}
@@ -3121,7 +4066,59 @@ fn snap_hint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.add(egui::Shape::dashed_line(&[from, sp], Stroke::new(1.0, tk.rubber_band), 5.0, 4.0));
     }
     crate::scenario::publish_count("sketch_align_guides", guides.len() as f64);
+    if let Some(cloud) = cloud_snap().filter(|c| snap.labels.contains(&CLOUD_SNAP_BADGE) && c.local.dist(snap.at) < 1e-9) {
+        paint_cloud_snap(app, painter, proj, sp, &cloud);
+    }
     paint_snap_badges(app, painter, proj.rect, sp, &snap.labels, true);
+}
+
+/// The point-cloud snap's feedback (#14352): the measured sample in 3D, a dashed line from it
+/// straight down to where the sketch point goes (`at`, on screen), and how far off the plane the
+/// sample lies, so the projection is never read as a measurement on the plane.
+fn paint_cloud_snap(
+    app: &SolveApp,
+    painter: &egui::Painter,
+    proj: &Proj,
+    at: egui::Pos2,
+    cloud: &solidcraft_engine::point_cloud_pick::SketchProjection,
+) {
+    let Some(sample) = proj.to_screen(cloud.sample) else { return };
+    let view = solidcraft_theme::Tokens::view();
+    let tk = solidcraft_theme::Tokens::get();
+    // The sample: a ring, so it reads apart from the filled point the sketch will get.
+    painter.circle_stroke(sample, 5.0, Stroke::new(2.0, view.sketch_projected));
+    // Where the sample lies on the plane's normal through the point, the line has no length and
+    // draws nothing. Only the part inside the view is dashed: in a grazing view the projection
+    // can lie far off screen, and every dash is a shape.
+    painter.extend(crate::ui_kit::dashed_line(&[sample, at], proj.rect, Stroke::new(1.0, view.sketch_projected), 4.0, 3.0));
+    crate::tools::highlight_point(painter, at);
+    let label = cloud_snap_label(app, cloud.off_plane);
+    let font = egui::FontId::proportional(tk.font_micro);
+    let anchor = sample + egui::vec2(9.0, -9.0);
+    let galley = painter.layout_no_wrap(label, font, tk.text);
+    // Kept inside the view, so the offset still reads with the sample by an edge or corner.
+    let rect = keep_inside(egui::Align2::LEFT_BOTTOM.anchor_size(anchor, galley.size()), proj.rect.shrink(3.0));
+    // In a view from straight above the sample is at the pointer, where the tool's badge is.
+    let rect = crate::tool_cursor::clear_of_badge(app, painter, proj.rect, rect);
+    painter.rect_filled(rect.expand(3.0), tk.radius_sm.saturating_sub(1), tk.panel.gamma_multiply(0.85));
+    painter.galley(rect.min, galley, tk.text);
+    crate::scenario::publish_rect("viewport:cloud_snap_offset", rect);
+    crate::scenario::publish_count("sketch_cloud_snap_off_plane_mm", cloud.off_plane);
+}
+
+/// How far the snapped sample lies off the sketch plane, as the view says it. It is a reading, so
+/// it is rounded to the Length decimals preference as other lengths in the view are.
+pub(crate) fn cloud_snap_label(app: &SolveApp, off_plane_mm: f64) -> String {
+    let distance = crate::prefs::format_length(off_plane_mm.abs(), &app.session.doc.units, app.preferences.length_decimals);
+    tr!(app, "sketch.cloud_snap_off_plane", distance = &distance).to_string()
+}
+
+/// `rect` moved the least that puts it inside `within` (its top left corner when it is larger).
+fn keep_inside(rect: egui::Rect, within: egui::Rect) -> egui::Rect {
+    let dx = (within.right() - rect.right()).min(0.0) + (within.left() - rect.left()).max(0.0);
+    let dy = (within.bottom() - rect.bottom()).min(0.0) + (within.top() - rect.top()).max(0.0);
+    let moved = rect.translate(egui::vec2(dx, dy));
+    moved.translate(egui::vec2((within.left() - moved.left()).max(0.0), (within.top() - moved.top()).max(0.0)))
 }
 
 /// Per frame, after the viewport is drawn: constraint glyphs, snap hints and analysis marks.
@@ -3132,7 +4129,12 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     SHIFT.with(|c| c.set(iso.contains(ModAction::IsoCurveAlternate)));
     let pair = crate::tool_modifiers::resolve(&[], crate::tool_modifiers::descriptor("sketch.extend"), held, Trigger::Press);
     EXTEND_PAIR.with(|c| c.set(pair.contains(ModAction::ExtendPair)));
-    glyphs(app, painter, proj, ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(proj.rect)));
+    glyphs(
+        app,
+        painter,
+        proj,
+        ui.input(|i| i.pointer.hover_pos()).filter(|_| !crate::viewport::sketch_dragging(app) && ui.rect_contains_pointer(proj.rect)),
+    );
     snap_hint(app, painter, proj);
     combs(app, painter, proj);
     comb_options_card(app, ui.ctx(), proj);
@@ -3143,15 +4145,86 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
 }
 
 #[cfg(test)]
+mod glyph_view_tests {
+    /// #29997 review: the glyphs each view drew are kept for that view only. With two Model
+    /// windows, Automatic placement in one avoided the glyphs the other drew last, at that
+    /// window's camera, so a free spot could be refused for a glyph not shown there.
+    #[test]
+    fn glyph_rects_are_kept_per_view() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let (a, b) = ((egui::ViewportId::ROOT, rect), (egui::ViewportId::from_hash_of("second window"), rect));
+        super::keep_view_glyphs(a, vec![egui::pos2(50.0, 50.0)]);
+        super::keep_view_glyphs(b, vec![egui::pos2(200.0, 100.0), egui::pos2(220.0, 100.0)]);
+        let in_a = super::glyph_rects_in(a, 15.0);
+        assert_eq!(in_a.len(), 1);
+        assert!(in_a[0].contains(egui::pos2(50.0, 50.0)) && !in_a[0].contains(egui::pos2(200.0, 100.0)));
+        assert_eq!(super::glyph_rects_in(b, 15.0).len(), 2);
+        let other = (egui::ViewportId::ROOT, egui::Rect::from_min_size(egui::pos2(400.0, 0.0), egui::vec2(400.0, 300.0)));
+        assert!(super::glyph_rects_in(other, 15.0).is_empty(), "a view that drew none has none");
+    }
+}
+
+#[cfg(test)]
 mod glyph_zoom_tests {
     use super::{
         CURSOR_REACH, GLYPH, MIN_GLYPH_PX_PER_MM, MIN_GLYPH_SPAN_PX, constraint_glyphs_visible_at_scale, glyph_label_rect, glyph_label_wrap_width,
         glyph_px, nearest_glyph,
     };
 
+    #[test]
+    fn wire_glyph_span_and_scoped_endpoint_selection() {
+        let mut h = crate::scenario::Harness::new();
+        let sid = h.app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.options", serde_json::json!({"sketch_3d":true})).unwrap();
+        let id = h.app.run("sketch.line3d", serde_json::json!({"points":[[0,0,0],[400,0,0]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let ss = state.sketch(sid).unwrap();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let proj = crate::viewport::projection(&h.app, rect);
+        let a = proj.to_screen(cad_values::Vec3::ZERO).unwrap();
+        let b = proj.to_screen(cad_values::Vec3::new(400.0, 0.0, 0.0)).unwrap();
+        // A single straight wire's projected bounds are exactly its two endpoints' bounds.
+        let expected = (a.x - b.x).abs().max((a.y - b.y).abs());
+        assert!(expected > 0.0);
+        assert_eq!(super::sketch_span_px(ss, &proj), expected);
+        let endpoint = super::selected_wire_point(&ss.sketch, sid, &format!("{sid}:{id}:0")).unwrap();
+        assert_eq!(endpoint, ss.sketch.wire_point(&format!("{id}@0")).unwrap());
+        assert!(super::selected_wire_point(&ss.sketch, sid + 1, &format!("{sid}:{id}:0")).is_none());
+        assert!(super::selected_wire_point(&ss.sketch, sid, &format!("{sid}:{id}:99")).is_none());
+        let mut report = ss.report.clone();
+        report.failing.clear();
+        report.wires.get_or_insert_with(Default::default).failing = vec!["wire-failure".into()];
+        assert!(super::constraint_is_failing(&report, "wire-failure"));
+        assert!(!super::constraint_is_failing(&report, "other"));
+        report.wires = None;
+        report.failing.push("planar-failure".into());
+        assert!(super::constraint_is_failing(&report, "planar-failure"));
+    }
+
     /// A sketch that is small on screen.
     fn small() -> f32 {
         40.0
+    }
+
+    #[test]
+    fn constraint_glyph_names_read_in_the_interface_language() {
+        use solidcraft_engine::sketch::ConstraintKind;
+
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.preferences.language = "zh".into();
+        let _scope = solidcraft_ui_text::scope("zh");
+        assert_eq!(super::constraint_name(&app, &ConstraintKind::Collinear { a: 0, b: 1 }), "共线");
+        assert_eq!(super::constraint_name(&app, &ConstraintKind::Midpoint { p: 0, l: 1 }), "中点");
+        assert_eq!(super::constraint_name(&app, &ConstraintKind::Fix { p: 0 }), "固定");
+        assert_eq!(tr!(app, "ui.sketch_constraint_label", name = "共线", ids = "k22"), "共线（k22）");
+        assert_eq!(tr!(app, "ui.sketch_constraint_label_redundant", name = "共线", ids = "k22"), "共线（k22），冗余：已由其它约束隐含");
+        assert_eq!(tr!(app, "ui.sketch_detach_tooltip", curve_id = "l3"), "与 l3 重合（右键可解除）");
+
+        // The same labels use plain parentheses when the interface is English.
+        app.preferences.language = "en".into();
+        let _en_scope = solidcraft_ui_text::scope("en");
+        assert_eq!(tr!(app, "ui.sketch_constraint_label", name = "Fix", ids = "k7"), "Fix (k7)");
+        assert_eq!(super::constraint_name(&app, &ConstraintKind::Collinear { a: 0, b: 1 }), "Collinear");
     }
 
     #[test]
@@ -3201,6 +4274,74 @@ mod glyph_zoom_tests {
         assert_eq!(anchors.len(), 1);
         assert!(anchors.first().is_some_and(|(at, dir)| (at.x - 2.5).abs() < 1e-9 && at.y.abs() < 1e-9 && dir.is_none()));
         assert_eq!(crate::icons::markers::glyph_icon(k.name()), Some("c_midpoint"));
+    }
+
+    /// Opt-in filtering ties visible glyphs to selected curves and points, including a
+    /// curve's endpoints. Without a selection the normal glyph list is untouched (#18817).
+    #[test]
+    fn selected_geometry_can_reveal_its_constraint_glyphs() {
+        use solidcraft_engine::Sel;
+        use solidcraft_engine::sketch::{ConstraintKind, CurveKind, Sketch};
+        let mut sk = Sketch::new();
+        let a = sk.add_point(super::Vec2::new(0.0, 0.0), None).unwrap();
+        let b = sk.add_point(super::Vec2::new(20.0, 0.0), None).unwrap();
+        let other = sk.add_point(super::Vec2::new(0.0, 20.0), None).unwrap();
+        let line = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        let horizontal = ConstraintKind::Horizontal { l: line };
+        let curve = Sel::SketchCurve { id: sk.curves[line].id.clone(), sketch: None };
+        assert!(super::constraint_matches_selection(&sk, &horizontal, &[curve]));
+        assert!(super::constraint_matches_selection(&sk, &horizontal, &[Sel::SketchPoint { id: sk.points[a].id.clone() }]));
+        assert!(super::constraint_matches_selection(&sk, &horizontal, &[Sel::SketchPoint { id: sk.points[b].id.clone() }]));
+        assert!(!super::constraint_matches_selection(&sk, &horizontal, &[]), "unselected geometry has no filtered glyph");
+        assert!(
+            !super::constraint_matches_selection(&sk, &horizontal, &[Sel::SketchPoint { id: sk.points[other].id.clone() }]),
+            "unrelated points do not reveal every constraint"
+        );
+        let point_constraint = ConstraintKind::Fix { p: other };
+        assert!(super::constraint_matches_selection(&sk, &point_constraint, &[Sel::SketchPoint { id: sk.points[other].id.clone() }]));
+        assert!(!super::constraint_matches_selection(&sk, &point_constraint, &[Sel::SketchPoint { id: sk.points[a].id.clone() }]));
+        assert!(!crate::UiState::default().constraint_glyphs_selected_only, "the old display remains the default");
+    }
+
+    /// A shared midpoint badge must remain visible if any represented constraint fails or
+    /// belongs to the selection, even when the first constraint is not the relevant one.
+    #[test]
+    fn grouped_midpoint_glyph_respects_all_members() {
+        use solidcraft_engine::Sel;
+        use solidcraft_engine::sketch::{Constraint, ConstraintKind, CurveKind, Sketch};
+        let mut sk = Sketch::new();
+        let a = sk.add_point(super::Vec2::new(0.0, 0.0), None).unwrap();
+        let b = sk.add_point(super::Vec2::new(10.0, 0.0), None).unwrap();
+        let c = sk.add_point(super::Vec2::new(5.0, -5.0), None).unwrap();
+        let d = sk.add_point(super::Vec2::new(5.0, 5.0), None).unwrap();
+        let mid = sk.add_point(super::Vec2::new(5.0, 0.0), None).unwrap();
+        let other = sk.add_point(super::Vec2::new(20.0, 20.0), None).unwrap();
+        let line1 = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        let line2 = sk.add_curve(CurveKind::Line { a: c, b: d }, None).unwrap();
+        for (id, line) in [("first", line1), ("second", line2)] {
+            sk.constraints.push(Constraint {
+                id: id.into(),
+                kind: ConstraintKind::Midpoint { p: mid, l: line },
+                param: None,
+                driven: false,
+                driven_param: None,
+                text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
+            });
+        }
+        assert_eq!(super::glyph_constraints(&sk).count(), 1, "both constraints share a glyph");
+        assert_eq!(super::glyph_group(&sk, "first").len(), 2);
+        let show = |selected: &[Sel], picked: Option<&str>, failing: &str| {
+            super::glyph_group_visible_when_selected(&sk, "first", selected, picked, |id| id.as_str() == failing)
+        };
+        assert!(!show(&[], None, ""), "no matching selection hides the grouped badge");
+        assert!(show(&[], None, "second"), "a failure in the second constraint shows the shared error glyph");
+        assert!(show(&[], Some("second"), ""), "picking the second constraint reveals the group");
+        assert!(show(&[Sel::SketchConstraint { id: "second".into() }], None, ""), "explicitly selecting the second constraint reveals the group");
+        assert!(show(&[Sel::SketchCurve { id: sk.curves[line2].id.clone(), sketch: None }], None, ""), "selecting the second line reveals the group");
+        assert!(!show(&[Sel::SketchPoint { id: sk.points[other].id.clone() }], None, ""), "unrelated geometry does not reveal the group");
     }
 
     #[test]
@@ -3364,6 +4505,7 @@ mod glyph_zoom_tests {
             ("+", None),
             ("Ext", None),
             ("Ctr", None),
+            ("Scan", None),
         ] {
             assert_eq!(crate::icons::markers::snap_icon(snap), expected, "snap label {snap}");
             if let Some(icon) = expected {
@@ -3374,6 +4516,7 @@ mod glyph_zoom_tests {
 
     #[test]
     fn is_constraint_pick_tool_matches_pick_hv_and_entity_constraint_tools() {
+        solidcraft_engine_app::install();
         for cmd in [
             "sketch.constraint.parallel",
             "sketch.constraint.coincident",
@@ -3498,10 +4641,34 @@ mod glyph_zoom_tests {
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { .. })), "PointOnCurve missing");
     }
 
+    /// #29997 review: a view that drew glyphs and then hides them records none, so Automatic
+    /// placement no longer keeps clear of glyphs it does not show; another view keeps its own.
+    /// On the old code the hidden view's last glyphs stayed in its entry.
+    #[test]
+    fn a_view_that_hides_its_glyphs_keeps_none_for_placement() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [30, 0]], "infer": true})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.settle();
+        h.frames(2);
+        let drawn = super::GLYPHS_BY_VIEW.with(|v| v.borrow().iter().find(|(_, c)| !c.is_empty()).map(|(k, _)| *k));
+        let view = drawn.expect("the view drew the Horizontal glyph");
+        let other = (egui::ViewportId::from_hash_of("another window"), view.1);
+        super::keep_view_glyphs(other, vec![egui::pos2(10.0, 10.0)]);
+        h.app.run("sketch.options", json!({"show_constraints": false})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(super::glyph_rects_in(view, 15.0).is_empty(), "the hiding view keeps no glyphs");
+        assert_eq!(super::glyph_rects_in(other, 15.0).len(), 1, "the other window keeps its own");
+    }
+
     #[test]
     fn snap_badge_avoids_placed_constraint_glyphs() {
+        use cad_values::Vec2;
         use serde_json::json;
-        use solidcore_record::Vec2;
         use solidcraft_engine::geom::prelude::*;
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -3534,10 +4701,11 @@ mod glyph_zoom_tests {
         let default_center = sp + egui::vec2(12.0, -24.0) + egui::vec2(glyph * 0.5, glyph * 0.5);
         super::GLYPHS.with(|g| g.borrow_mut().push((placed[0].0.clone(), default_center)));
         let ctx = crate::fonts::test_context();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view_rect), ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(view_rect), ..Default::default() }, |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             super::paint_snap_badges(&h.app, &painter, view_rect, sp, &["V", "Mid"], true);
-        });
+        })
+        .drop_without_applying_deltas();
         let preview_rect = crate::scenario::rect_of("viewport:snap_hint").expect("snap_hint rect");
         let obstacle = egui::Rect::from_center_size(default_center, egui::vec2(glyph, glyph));
         assert!(!preview_rect.intersects(obstacle), "preview {preview_rect:?} overlaps obstacle glyph {obstacle:?} (orig {glyph_center:?})");
@@ -3545,9 +4713,70 @@ mod glyph_zoom_tests {
     }
 
     #[test]
-    fn line_tangent_to_circle_previews_and_commits_both_tangent_and_coincident() {
+    fn fixed_geometry_shows_a_fix_glyph_until_it_is_released() {
         use serde_json::json;
-        use solidcore_record::Vec2;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "Y", "expression": "30 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[20, 0], [40, 10]], "infer": false, "ids": ["l"]})).unwrap();
+        h.app.run("sketch.point", json!({"point": [30, "Y"], "id": "p", "connect": false})).unwrap();
+        // An equation curve's fit points are fixed, placed by its formula: they show no glyph.
+        h.app.run("sketch.equation_curve", json!({"x": "t", "y": "t * t - 30", "start": -2, "end": 2})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.settle();
+        h.frames(2);
+        let shown = || super::fixed_glyph_positions().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        // Only the point placed by an expression is fixed so far.
+        assert_eq!(shown(), vec!["p".to_string()]);
+
+        // A fixed circle and a fixed line each show the Fix glyph, as their own geometry, not
+        // as a constraint a click would pick.
+        h.app.run("sketch.constraint.fix", json!({"entities": ["c", "l"], "fixed": true})).unwrap();
+        h.settle();
+        h.frames(2);
+        let mut got = shown();
+        got.sort();
+        assert_eq!(got, vec!["c".to_string(), "l".to_string(), "p".to_string()]);
+        assert!(super::glyph_positions().iter().all(|(id, _)| !["c", "l", "p"].contains(&id.as_str())));
+        let glyphs = super::fixed_glyph_positions();
+        for (i, (a, p)) in glyphs.iter().enumerate() {
+            assert!(glyphs.iter().skip(i + 1).all(|(_, q)| q.distance(*p) >= 14.0), "{a}'s Fix glyph overlaps another");
+        }
+
+        h.app.run("sketch.constraint.fix", json!({"entities": ["c", "l", "p"], "fixed": false})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(shown().is_empty(), "released geometry keeps a Fix glyph: {:?}", shown());
+    }
+
+    #[test]
+    fn offset_endpoints_do_not_show_undeletable_fix_glyphs() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "Y", "expression": "30 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        // Analytic offset of a rectangle and convex offset of a rounded rectangle.
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -12], "p1": [20, 12]})).unwrap();
+        h.app.run("sketch.offset", json!({"curves": ["l1"], "distance": 5, "side": [0, 25]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [50, -12], "p1": [80, 12]})).unwrap();
+        h.app.run("sketch.fillet", json!({"points": ["l9.start", "l9.end", "l10.end", "l11.end"], "radius": "2 mm"})).unwrap();
+        h.app.run("sketch.offset", json!({"curves": ["l9"], "distance": 1, "side": [65, 0]})).unwrap();
+        // A point placed by an expression still shows its own Fix glyph.
+        h.app.run("sketch.point", json!({"point": [0, "Y"], "id": "p_expr", "connect": false})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.settle();
+        h.frames(2);
+        let shown: Vec<String> = super::fixed_glyph_positions().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(shown, vec!["p_expr".to_string()], "offset endpoints must not draw Fix glyphs: {shown:?}");
+    }
+
+    #[test]
+    fn line_tangent_to_circle_previews_and_commits_both_tangent_and_coincident() {
+        use cad_values::Vec2;
+        use serde_json::json;
         use solidcraft_engine::sketch::ConstraintKind;
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -3593,3 +4822,152 @@ mod continuity_tests;
 #[cfg(test)]
 #[path = "sketch_trim_drag_ui_tests.rs"]
 mod trim_drag_ui_tests;
+
+#[cfg(test)]
+mod project_surface_tests {
+    use cad_geom::det::DetMath;
+    use serde_json::json;
+
+    /// Project to Surface's Direction choice (#6994): with a top sketch open, a rectangle drawn on a
+    /// front plane meets a vertical cylinder only along its own sketch's normal. Choosing Source
+    /// sketch in the tool's options and picking as a user does puts its four sides on the
+    /// cylinder; the choice stays for the next use and This sketch sets it back.
+    #[test]
+    fn the_direction_choice_projects_along_the_curves_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 40})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+        // On XZ the sketch's y runs along world -Z: the rectangle is x -8..8, z 10..30, at y = 40.
+        let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+        h.app
+            .run("sketch.line", json!({"points": [[-8, -10], [8, -10], [8, -30], [-8, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]}))
+            .unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        super::set_surface_along_curves(false);
+        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+        h.settle();
+        h.frames(2);
+        let at = crate::scenario::handle_at("sketch_palette:project_surface:along_curves").expect("the tool's options offer Source sketch");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(super::surface_along_curves());
+
+        // The picks the tool takes: four curves of the other sketch, a right-click, the face.
+        for curve in ["l0", "l1", "l2", "l3"] {
+            let pick = json!({"sketch": src, "curve": curve}).to_string();
+            h.app.tool.as_mut().unwrap().picks.push(pick);
+        }
+        h.app.tool.as_mut().unwrap().picks.push("|".into());
+        h.step(&json!({"click": {"world": [0, -20, 20]}})).unwrap();
+        h.settle();
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sketch.wires.len(), 4, "the four sides on the cylinder");
+        for w in &sketch.wires {
+            assert!(w.pts.iter().all(|p| (p.x.det_hypot(p.y) - 20.0).abs() < 1e-3 && p.z > 10.0 - 1e-3 && p.z < 30.0 + 1e-3), "{}", w.id);
+        }
+        drop(state);
+
+        let at = crate::scenario::handle_at("sketch_palette:project_surface:along_sketch").expect("the tool's options offer This sketch");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(!super::surface_along_curves());
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::handle_at("sketch_palette:project_surface:along_sketch").is_none(), "the choice goes with the tool");
+    }
+
+    /// Project to Surface's Continue past the face's edge (#34823): a line at x = 0, y = 40 from
+    /// z = 40 up to z = 60 over a cylinder of radius 20 up to z = 50. Ticked in the tool's options
+    /// and picked as a user does, it lands on the wall at y = 20 and goes on past the top edge to
+    /// z = 60; the tick stays for the next use, and a second click clears it.
+    #[test]
+    fn continue_past_the_edge_projects_beyond_the_face() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 20})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+        // On XZ the sketch's y runs along world -Z: the line is x = 0, z 40..60, at y = 40.
+        let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, -40], [0, -60]], "ids": ["l"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XZ", "offset": 60})).unwrap();
+        super::set_surface_past_edge(false);
+        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+        h.settle();
+        h.frames(2);
+        let at = crate::scenario::handle_at("sketch_palette:toggle:project_surface_past_edge")
+            .expect("the tool's options offer Continue past the face's edge");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(super::surface_past_edge());
+
+        let pick = json!({"sketch": src, "curve": "l"}).to_string();
+        h.app.tool.as_mut().unwrap().picks.push(pick);
+        h.app.tool.as_mut().unwrap().picks.push("|".into());
+        h.step(&json!({"click": {"world": [0, 20, 20]}})).unwrap();
+        h.settle();
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sketch.wires.len(), 1, "the near wall's line");
+        let w = &sketch.wires[0];
+        assert!(w.pts.iter().all(|p| p.x.abs() < 1e-3 && (p.y - 20.0).abs() < 1e-3), "{:?}", w.pts);
+        let top = w.pts.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!((top - 60.0).abs() < 1e-3, "past the top edge to the line's end: {top}");
+        drop(state);
+
+        let at = crate::scenario::handle_at("sketch_palette:toggle:project_surface_past_edge").expect("still offered");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(!super::surface_past_edge());
+        h.step(&json!({"key": "Escape"})).unwrap();
+    }
+
+    /// Project to Surface without the right-click: with curves of another sketch picked, a click
+    /// on the face projects them at once. A rectangle wider than the cylinder lands its two level
+    /// sides; its upright sides miss the wall, and the status line names them. A face clicked
+    /// before any curve projects nothing and says to pick curves first.
+    #[test]
+    fn a_click_on_the_face_projects_the_picked_curves_and_names_those_that_miss() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 40})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+        // On XZ the sketch's y runs along world -Z: the rectangle is x -30..30, z 10..30, at y = 40.
+        let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+        h.app
+            .run("sketch.line", json!({"points": [[-30, -10], [30, -10], [30, -30], [-30, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]}))
+            .unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XZ", "offset": 60})).unwrap();
+        super::set_surface_along_curves(false);
+        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+        h.settle();
+
+        h.step(&json!({"click": {"world": [0, 20, 20]}})).unwrap();
+        h.settle();
+        let (said, _, error) = h.app.status.clone().unwrap();
+        assert!(error && said.contains("first"), "{said}");
+        let wires = |h: &crate::scenario::Harness| {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.wires.len()
+        };
+        assert_eq!(wires(&h), 0);
+
+        for curve in ["l0", "l1", "l2", "l3"] {
+            let pick = json!({"sketch": src, "curve": curve}).to_string();
+            h.app.tool.as_mut().unwrap().picks.push(pick);
+        }
+        h.step(&json!({"click": {"world": [0, 20, 20]}})).unwrap();
+        h.settle();
+        assert_eq!(wires(&h), 2, "the two level sides on the near half of the wall");
+        let (said, _, _) = h.app.status.clone().unwrap();
+        assert!(said.contains("l1") && said.contains("l3") && !said.contains("l0"), "{said}");
+        assert!(h.app.tool.as_ref().unwrap().picks.is_empty(), "the picks start over");
+    }
+}

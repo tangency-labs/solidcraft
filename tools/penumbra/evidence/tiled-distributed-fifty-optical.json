@@ -1,0 +1,30 @@
+{
+  "radeon": {
+    "reversed_input_byte_identical": {
+      "png": true,
+      "exr": true
+    },
+    "pixels_with_changed_rgb_last_tint": 1014,
+    "control_vs_dispersed_linear_rgb_rmse": 3.59504002275971e-05,
+    "peak_absolute_difference": 0.006985574960708618,
+    "alpha_exact": true,
+    "output_pixels": [
+      287,
+      151
+    ]
+  },
+  "software": {
+    "reversed_input_byte_identical": {
+      "png": true,
+      "exr": true
+    },
+    "pixels_with_changed_rgb_last_tint": 1014,
+    "control_vs_dispersed_linear_rgb_rmse": 3.5950402379139746e-05,
+    "peak_absolute_difference": 0.006985574960708618,
+    "alpha_exact": true,
+    "output_pixels": [
+      287,
+      151
+    ]
+  }
+}

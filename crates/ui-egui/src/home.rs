@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use solidcraft_engine::Session;
+use solidcraft_engine::io::vfs::same_path_text;
 
 use crate::SolveApp;
 use crate::start_page;
@@ -36,12 +37,12 @@ fn placed_bodies(s: &Session) -> usize {
     root + placements.iter().map(|(c, _, _)| per_component.get(c).copied().unwrap_or(0)).sum::<usize>()
 }
 const SAMPLE_PICTURES: [&[u8]; 6] = [
-    include_bytes!("../../../assets/samples/exports/0.png"),
-    include_bytes!("../../../assets/samples/exports/1.png"),
-    include_bytes!("../../../assets/samples/exports/2.png"),
-    include_bytes!("../../../assets/samples/exports/3.png"),
-    include_bytes!("../../../assets/samples/exports/4.png"),
-    include_bytes!("../../../assets/samples/exports/5.png"),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/0.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/1.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/2.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/3.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/4.png")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/5.png")),
 ];
 
 /// What a background job makes: a key ("sample:N" or a path), the picture, and for samples the
@@ -105,18 +106,28 @@ impl HomeState {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn wait_for_existence_checks(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while self.recent.iter().any(|p| !self.present.contains_key(p)) && std::time::Instant::now() < deadline {
-            for rx in &self.present_rx {
-                while let Ok((p, generation, there, summary)) = rx.try_recv() {
-                    if self.generation.get(&p).copied().unwrap_or(0) != generation {
-                        continue;
-                    }
-                    self.present.insert(p.clone(), there);
-                    self.signed.insert(p, summary);
+        // A path asked about again keeps its old `present` answer: `signed` says the new one is in.
+        let waiting = |h: &Self, p: &String| !h.present.contains_key(p) || (h.present_asked.contains(p) && !h.signed.contains_key(p));
+        while self.recent.iter().any(|p| waiting(self, p)) && std::time::Instant::now() < deadline {
+            let answers: Vec<_> = self.present_rx.iter().flat_map(|rx| rx.try_iter()).collect();
+            for (p, generation, there, summary) in answers {
+                if self.generation.get(&p).copied().unwrap_or(0) == generation {
+                    self.answered(p, there, summary);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Keep the background check's answer for a recent design.
+    fn answered(&mut self, path: String, there: bool, summary: Option<solidcraft_engine::io::ProvenanceSummary>) {
+        // Back again: a picture that could not be made while it was away is made now. Cleared
+        // here, not when asked, so that a late failure of an earlier try cannot stay.
+        if self.present.insert(path.clone(), there) == Some(false) && there {
+            self.thumbs.remove(&path);
+            self.failed.remove(&path);
+        }
+        self.signed.insert(path, summary);
     }
     pub fn ready_recents(&self) -> usize {
         self.recent.iter().filter(|p| self.thumbs.get(*p).is_some_and(Option::is_some)).count()
@@ -137,11 +148,30 @@ impl HomeState {
         self.section = Section::Start;
         // Returning from another document cancels an earlier, unfinished sample selection.
         self.wanted = None;
+        self.recheck_missing();
+    }
+
+    /// Ask again about the recent designs found missing: a drive may be plugged in since, or a
+    /// file moved back. The mark stays until the new answer arrives.
+    fn recheck_missing(&mut self) {
+        for path in &self.recent {
+            // Only an answered "not there" (its `signed` entry says it was answered), so a check
+            // still under way is not started twice.
+            if self.present.get(path) == Some(&false) && self.signed.remove(path).is_some() {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.present_asked.remove(path);
+            }
+        }
     }
 
     /// Put a design at the top of the recent list.
     pub fn add_recent(&mut self, path: &str) {
-        self.recent.retain(|p| p != path);
+        // Opened or saved just now, so reachable: the Mac App Store build keeps a bookmark to
+        // reopen it after a relaunch (#26091). A no-op in every other build.
+        solidcraft_bookmarks::remember(std::path::Path::new(path));
+        // The same file spelt another way (`D:/a.sc` and `D:\a.sc` on Windows) is one entry (#27583).
+        // Text only: the list is kept on the window thread, and a recent design may be on a slow share.
+        self.recent.retain(|p| !same_path_text(p, path));
         self.recent.insert(0, path.to_string());
         self.recent.truncate(MAX_RECENT);
         self.opened_at.insert(path.to_string(), web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
@@ -153,16 +183,33 @@ impl HomeState {
         #[cfg(not(target_arch = "wasm32"))]
         self.present_asked.remove(path);
         // Opening or saving a design undoes an earlier removal from the list.
-        self.forgotten.remove(path);
+        self.forgotten.retain(|p| !same_path_text(p, path));
         // A fresh open or save earns another attempt at the picture.
         self.failed.remove(path);
+    }
+
+    /// Ask again whether each recent design's file is there. A host whose files arrive after the
+    /// page first draws (the web build reads its browser storage, which takes a moment after
+    /// each reload) calls this once they are in: until then the answers were "missing", and
+    /// they were kept, so a design stored in the browser stayed marked missing and got no picture.
+    pub fn recheck_recent(&mut self) {
+        for path in &self.recent {
+            self.present.remove(path);
+            self.signed.remove(path);
+            self.thumbs.remove(path);
+            self.failed.remove(path);
+            *self.generation.entry(path.clone()).or_default() += 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.present_asked.remove(path);
+        }
     }
 
     /// Drop a design from the recent list and remember that the user did so, so a host that
     /// rebuilds the list from its stored designs (the web build) does not add it back.
     pub fn forget(&mut self, path: &str) {
-        self.recent.retain(|p| p != path);
-        self.opened_at.remove(path);
+        solidcraft_bookmarks::forget(std::path::Path::new(path));
+        self.recent.retain(|p| !same_path_text(p, path));
+        self.opened_at.retain(|p, _| !same_path_text(p, path));
         self.thumbs.remove(path);
         self.signed.remove(path);
         *self.generation.entry(path.to_string()).or_default() += 1;
@@ -210,7 +257,7 @@ fn cache_path(key: &str) -> Option<std::path::PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (meta.ctime(), meta.ctime_nsec()).hash(&mut h);
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()).hash(&mut h);
     }
     Some(pictures_dir()?.join(format!("{:016x}.png", h.finish())))
 }
@@ -268,22 +315,34 @@ fn cached(key: &str) -> Option<PreviewImage> {
 const MAX_PICTURE_BYTES: usize = 512 * 1024;
 
 fn decode_thumbnail(bytes: Vec<u8>) -> Option<PreviewImage> {
+    checked_thumbnail(bytes).ok()
+}
+
+/// Decode a picture with the bounds every card uses, or say why it can't be shown.
+fn checked_thumbnail(bytes: Vec<u8>) -> Result<PreviewImage, String> {
     if bytes.len() > MAX_PICTURE_BYTES {
-        return None;
+        return Err(format!("{} KiB, over the {} KiB limit", bytes.len().div_ceil(1024), MAX_PICTURE_BYTES / 1024));
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+    let png = || image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+    let (width, height) = png().into_dimensions().map_err(|_| "not a readable PNG".to_string())?;
+    if [width as usize, height as usize] != THUMB {
+        return Err(format!("{width} x {height} pixels, not {} x {}", THUMB[0], THUMB[1]));
+    }
+    let mut reader = png();
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(THUMB[0] as u32);
     limits.max_image_height = Some(THUMB[1] as u32);
     limits.max_alloc = Some((THUMB[0] * THUMB[1] * 8) as u64);
     reader.limits(limits);
-    let image = reader.decode().ok()?.to_rgba8();
+    let image = reader.decode().map_err(|_| "not a readable PNG".to_string())?.to_rgba8();
     // A capture with no visible pixels is unusable: try the portable picture or rebuild it.
-    (image.width() as usize == THUMB[0] && image.height() as usize == THUMB[1] && image.as_raw().iter().skip(3).step_by(4).any(|alpha| *alpha != 0))
-        .then(|| PreviewImage {
-            picture: egui::ColorImage::from_rgba_unmultiplied(THUMB, image.as_raw()),
-            shadow: solidcraft_engine::thumbnail::shadow(&bytes).map(footprint),
-        })
+    if !image.as_raw().iter().skip(3).step_by(4).any(|alpha| *alpha != 0) {
+        return Err("every pixel is transparent".into());
+    }
+    Ok(PreviewImage {
+        picture: egui::ColorImage::from_rgba_unmultiplied(THUMB, image.as_raw()),
+        shadow: solidcraft_engine::thumbnail::shadow(&bytes).map(footprint),
+    })
 }
 
 /// Imported STEP/mesh files open as unsaved designs, with no session path. Cache their
@@ -402,6 +461,8 @@ pub(crate) fn part_picture(key: &str) -> Option<PreviewImage> {
         return Some(img);
     }
     let mut s = Session::default();
+    // A picture shows the parts as read: it does not wait for the check of them.
+    s.set_answers_import_checks(false);
     s.execute("doc.open", &serde_json::json!({ "path": key })).ok()?;
     remember_file(&s, key)
 }
@@ -421,9 +482,15 @@ fn picture(key: &str) -> Option<PreviewImage> {
     solidcraft_engine::io::read_design_thumbnail_file(key).and_then(decode_thumbnail)
 }
 
-/// A sample's shipped picture. Its model is built only when the sample is selected.
+/// A sample's shipped picture. Its model is built only when the sample is selected. A picture
+/// the card can't use is logged with the reason: the card shows its placeholder instead.
 fn sample_picture(i: usize) -> Option<PreviewImage> {
-    decode_thumbnail(SAMPLE_PICTURES.get(i)?.to_vec())
+    checked_thumbnail(SAMPLE_PICTURES.get(i)?.to_vec())
+        .map_err(|why| {
+            let name = solidcraft_engine::sample::samples().get(i).map_or("?", |s| s.name);
+            log::warn!("Start page: the picture of sample {i} ({name}) is not shown: {why}. See assets/samples/README.md.");
+        })
+        .ok()
 }
 
 /// Build what a key stands for (on the web, which has no threads; elsewhere [`make_watched`]).
@@ -455,6 +522,8 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
         return (key.to_string(), Some(img), None);
     }
     let mut s = Session::default();
+    // A picture shows the parts as read: it does not wait for the check of them.
+    s.set_answers_import_checks(false);
     let built = match sample {
         Some(i) => solidcraft_engine::sample::samples().get(i).is_some_and(|smp| {
             let ok = s.run_script(&(smp.script)()).is_ok();
@@ -463,6 +532,9 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
             s.mark_saved();
             ok
         }),
+        // A recent STEP file that may need more memory than the machine can spare is not imported
+        // for its picture: Home's card shows its placeholder, and opening it stays the person's choice (#28021).
+        None if too_big_for_a_picture(key) => false,
         None => s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok(),
     };
     if !built || stopped() {
@@ -477,6 +549,12 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
         None => remember_file(&s, key),
     };
     (key.to_string(), img, sample.map(|_| s))
+}
+
+/// A file Home must not import just to draw its card: a STEP file the machine may not have the
+/// memory to read ([`solidcraft_engine::io::limits::memory_short`]). The same file still opens when asked for.
+fn too_big_for_a_picture(key: &str) -> bool {
+    solidcraft_engine::io::vfs::len(key).ok().and_then(|size| solidcraft_engine::io::limits::memory_short(key, size)).is_some()
 }
 
 /// Send every readable picture before starting any cold model work. A portable picture in a
@@ -654,11 +732,11 @@ fn want(h: &mut HomeState, key: &str) {
     }
 }
 
-/// Open a built-in sample (a copy of the design made for its picture).
+/// Open a built-in sample: a design of its own, from the one made for its picture.
 pub fn open_sample(app: &mut SolveApp, i: usize) {
     match app.home.samples.get(&i) {
         Some(s) => {
-            let mut copy = s.scratch();
+            let mut copy = s.opened_copy();
             copy.mark_saved();
             crate::documents::adopt(app, copy);
             app.home.open = false;
@@ -682,7 +760,7 @@ pub fn open_recent(app: &mut SolveApp, path: &str) {
             restore(path);
             return;
         }
-        app.set_status(format!("{} is no longer there", crate::display_user_path(path)), true);
+        app.set_localized_status(format!("{} is no longer there", crate::display_user_path(path)), true);
         return;
     }
     app.open_chosen_file(path);
@@ -712,13 +790,10 @@ fn ask_present(h: &mut HomeState, ctx: &egui::Context, recent: &[String]) {
                 h.present_rx.push(rx);
             }
         }
-        for rx in &h.present_rx {
-            while let Ok((p, generation, there, summary)) = rx.try_recv() {
-                if h.generation.get(&p).copied().unwrap_or(0) != generation {
-                    continue;
-                }
-                h.present.insert(p.clone(), there);
-                h.signed.insert(p, summary);
+        let answers: Vec<_> = h.present_rx.iter().flat_map(|rx| rx.try_iter()).collect();
+        for (p, generation, there, summary) in answers {
+            if h.generation.get(&p).copied().unwrap_or(0) == generation {
+                h.answered(p, there, summary);
             }
         }
     }
@@ -731,9 +806,8 @@ fn ask_present(h: &mut HomeState, ctx: &egui::Context, recent: &[String]) {
                 continue;
             }
             let there = solidcraft_engine::io::vfs::exists(p);
-            h.present.insert(p.clone(), there);
             let summary = there.then(|| solidcraft_engine::io::read_design_provenance_summary_file(p)).flatten();
-            h.signed.insert(p.clone(), summary);
+            h.answered(p.clone(), there, summary);
         }
     }
 }
@@ -750,15 +824,21 @@ enum FileAction {
     Back,
     Section(Section),
     New(&'static str),
+    /// A Linked design's part, assembly or drawing file (`new_linked`), after MisterMakerNL's #26746.
+    NewPart,
+    NewAssembly,
+    NewDrawingFile,
     Open,
     Import,
     Save,
     SaveAs,
     Export(&'static str),
+    DrawingExport,
     Mesh,
     ViewDxf,
     Properties,
     Settings,
+    ImportSettings,
     Shortcuts,
     Crashes,
     About,
@@ -779,6 +859,10 @@ enum FileAction {
 
 /// File view replaces the workspace while keeping the open design and its history intact.
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // Coming back to the window: the file may have been put back meanwhile.
+    if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+        app.home.recheck_missing();
+    }
     poll(app, ui.ctx());
     let file_menu_open = ui.ctx().data(|data| data.get_temp::<bool>(egui::Id::unique("sc_file_menu"))).unwrap_or(false);
     let interactive = !app.file_picker_busy() && !app.file_load_holds() && !file_menu_open;
@@ -795,7 +879,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !app.help.about
         && !app.crashes.open
         && !app.help.menu
-        && !egui::Popup::is_any_open(ui.ctx())
+        && !(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         && app.issue_report.draft.is_none()
         // A file waiting for its unit is asked on this page too (#15598): its Escape gives the
         // question up, and does not close the page behind it.
@@ -813,7 +897,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !app.prefs_window.shell.open
         && !app.help.about
         && !app.crashes.open
-        && !egui::Popup::is_any_open(ui.ctx())
+        && !(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         && app.issue_report.draft.is_none()
         && !crate::documents::active_is_blank(app)
     {
@@ -854,10 +938,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let page = start_page::Page {
         id: "home",
-        name: app.tr("ui.start_page").into(),
+        name: tr!(app, "ui.start_page").into(),
         interactive,
         back: Some(start_page::Back {
-            template: app.tr("home.back").into(),
+            template: template!(app, "home.back").into(),
             document: app.session.doc.name.as_str().into(),
             shortcut: "Esc".into(),
             chosen: FileAction::Back,
@@ -868,16 +952,25 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         title: match app.home.section {
             Section::Start => app.tr_label("Start").into(),
             Section::Recovery => app.tr_label("Recover").into(),
-            Section::Export => app.tr("home.export").into(),
+            Section::Export => tr!(app, "home.export").into(),
         },
         hint: app
-            .tr(match app.home.section {
+            .tr_by_id(match app.home.section {
                 Section::Start => "home.start_hint",
                 Section::Recovery => "home.recovery_hint",
                 Section::Export => "home.export_hint",
             })
             .into(),
-        error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| message.as_str().into()),
+        error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| {
+            if let Some(text) = crate::prefs::import_limit_notice(app) {
+                start_page::PageError {
+                    message: text.into(),
+                    action: Some((tr!(app, "prefs.open_import_settings").into(), FileAction::ImportSettings)),
+                }
+            } else {
+                start_page::PageError { message: message.as_str().into(), action: None }
+            }
+        }),
         body: match app.home.section {
             Section::Start => start_page::Body::Start(Box::new(start_body(app))),
             Section::Recovery => start_page::Body::Reviews(recovery_body(app)),
@@ -906,18 +999,19 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     } else {
         format!("{} ({})", app.tr_label("Recover"), app.recoverable.len()).into()
     };
+    let export = design || (crate::drawing_workspace::active(app) && app.session.open_drawing.is_some());
     let nav: [(&str, start_page::Label<'_>, String, Option<Section>, bool, FileAction); 12] = [
         ("home:start", app.tr_label("Start").into(), String::new(), Some(Section::Start), true, FileAction::Section(Section::Start)),
         ("home:new", app.tr_label("New").into(), format!("{primary}N"), None, true, FileAction::New("preferred")),
-        ("home:open", app.tr("ui.open").into(), format!("{primary}O"), None, true, FileAction::Open),
+        ("home:open", tr!(app, "ui.open").into(), format!("{primary}O"), None, true, FileAction::Open),
         ("home:recover", recover, String::new(), Some(Section::Recovery), true, FileAction::Section(Section::Recovery)),
-        ("home:save", app.tr("ui.save").into(), format!("{primary}S"), None, design, FileAction::Save),
-        ("home:save_as", app.tr("ui.save_as").into(), format!("{primary}{shift}S"), None, design, FileAction::SaveAs),
-        ("home:export", app.tr("home.export").into(), String::new(), Some(Section::Export), design, FileAction::Section(Section::Export)),
-        ("home:properties", app.tr("home.properties").into(), String::new(), None, design, FileAction::Properties),
-        ("home:settings", app.tr("home.settings").into(), format!("{primary},"), None, true, FileAction::Settings),
-        ("home:shortcuts", app.tr("home.shortcuts").into(), String::new(), None, true, FileAction::Shortcuts),
-        ("home:crashes", app.tr("home.crashes").into(), String::new(), None, true, FileAction::Crashes),
+        ("home:save", tr!(app, "ui.save").into(), format!("{primary}S"), None, design, FileAction::Save),
+        ("home:save_as", tr!(app, "ui.save_as").into(), format!("{primary}{shift}S"), None, design, FileAction::SaveAs),
+        ("home:export", tr!(app, "home.export").into(), String::new(), Some(Section::Export), export, FileAction::Section(Section::Export)),
+        ("home:properties", tr!(app, "home.properties").into(), String::new(), None, design, FileAction::Properties),
+        ("home:settings", tr!(app, "home.settings").into(), format!("{primary},"), None, true, FileAction::Settings),
+        ("home:shortcuts", tr!(app, "home.shortcuts").into(), String::new(), None, true, FileAction::Shortcuts),
+        ("home:crashes", tr!(app, "home.crashes").into(), String::new(), None, true, FileAction::Crashes),
         ("home:about", app.tr_label("About SolidCraft").into(), String::new(), None, true, FileAction::About),
     ];
     let mut rail = Vec::with_capacity(nav.len() + 2 + crate::links::LINKS.len() + 1);
@@ -939,7 +1033,7 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     for link in crate::links::LINKS {
         rail.push(start_page::RailItem::Entry(start_page::RailEntry {
             id: format!("home:{}", link.id).into(),
-            label: solidcraft_ui_text::tr(link.label).into(),
+            label: solidcraft_ui_text::tr_by_id(link.label).into(),
             shortcut: String::new().into(),
             selected: false,
             enabled: true,
@@ -959,7 +1053,7 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
             .unwrap_or_else(|| entry.name.as_str().into());
         let single = app.recoverable.len() == 1;
         start_page::Banner {
-            title: solidcraft_ui_text::format("home.recovery_count", &[("count", &app.recoverable.len().to_string())]).into(),
+            title: tr!("home.recovery_count", count = &app.recoverable.len().to_string()).into(),
             before_filename: " · ".into(),
             filename,
             after_filename: format!(" · {}", crate::recovery_ui::ago(entry.saved_at)).into(),
@@ -968,18 +1062,30 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
             discard: Some(if single {
                 (app.tr_label("Discard").into(), FileAction::Recovery(0, false))
             } else {
-                (app.tr("recovery.discard_all").into(), FileAction::DiscardAllRecovery)
+                (tr!(app, "recovery.discard_all").into(), FileAction::DiscardAllRecovery)
             }),
-            close: Some((app.tr("home.recovery_hide").into(), FileAction::HideRecoveryBanner)),
+            close: Some((tr!(app, "home.recovery_hide").into(), FileAction::HideRecoveryBanner)),
         }
     });
     let shortcut = if cfg!(target_os = "macos") { "⌘O" } else { "Ctrl+O" };
-    let open_hint = solidcraft_ui_text::format("home.open_hint", &[("shortcut", shortcut)]);
+    let open_hint = tr!("home.open_hint", shortcut = shortcut);
     let tiles = [
-        ("home:new_mm", "new", app.tr("home.new_mm"), start_page::Label::from(app.tr("home.new_mm_hint")), true, FileAction::New("mm")),
-        ("home:new_inches", "new", app.tr("home.new_inches"), app.tr("home.new_inches_hint").into(), false, FileAction::New("in")),
-        ("home:open_tile", "open", app.tr("home.open"), open_hint.into(), false, FileAction::Open),
-        ("home:import", "import", app.tr("home.import"), app.tr("home.import_hint").into(), false, FileAction::Import),
+        // A Unified design: everything in one .sc, as ever, first.
+        ("home:new_mm", "new", tr!(app, "home.new_mm"), start_page::Label::from(tr!(app, "home.new_unified_hint")), true, FileAction::New("mm")),
+        ("home:new_inches", "new", tr!(app, "home.new_inches"), tr!(app, "home.new_unified_inches_hint").into(), false, FileAction::New("in")),
+        // A Linked design: parts, assemblies and drawings in files of their own that link.
+        ("home:new_part", "box", tr!(app, "home.new_part"), tr!(app, "home.new_part_hint").into(), false, FileAction::NewPart),
+        ("home:new_assembly", "component", tr!(app, "home.new_assembly"), tr!(app, "home.new_assembly_hint").into(), false, FileAction::NewAssembly),
+        (
+            "home:new_drawing_file",
+            "drawing_base_view",
+            tr!(app, "home.new_drawing_file"),
+            tr!(app, "home.new_drawing_file_hint").into(),
+            false,
+            FileAction::NewDrawingFile,
+        ),
+        ("home:open_tile", "open", tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
+        ("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
     ]
     .into_iter()
     .map(|(id, icon, title, hint, primary, chosen)| start_page::Tile {
@@ -997,7 +1103,7 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         .enumerate()
         .map(|(index, sample)| start_page::Sample {
             title: app.tr_label(sample.name).into(),
-            description: (if app.home.wanted == Some(index) { app.tr("home.opening") } else { app.tr_label(sample.about) }).into(),
+            description: (if app.home.wanted == Some(index) { tr!(app, "home.opening") } else { app.tr_label(sample.about) }).into(),
             icon: start_page::Icon::Kit("box"),
             thumbnail: texture(app.home.thumbs.get(&format!("sample:{index}")).and_then(Option::as_ref)),
             chosen: FileAction::Sample(index),
@@ -1007,10 +1113,10 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
         banner,
         actions_title: app.tr_label("New").into(),
         actions: start_page::Tiles { grid: "home_new", tiles },
-        recent_title: app.tr("home.recent").into(),
-        recent_empty: app.tr("home.recent_empty").into(),
+        recent_title: tr!(app, "home.recent").into(),
+        recent_empty: tr!(app, "home.recent_empty").into(),
         recent,
-        samples_title: app.tr("home.samples").into(),
+        samples_title: tr!(app, "home.samples").into(),
         samples,
     }
 }
@@ -1019,40 +1125,32 @@ fn recent_entry<'a>(app: &'a SolveApp, index: usize, path: &'a str) -> start_pag
     // Keep the extension so plate.step and plate.stl are not both "plate" (#9081).
     let title = std::path::Path::new(path).file_name().map_or_else(|| path.into(), |name| name.to_string_lossy());
     let missing = !available(app, path);
-    let when = if app.session.path.as_deref() == Some(path) { app.tr("home.open_now").to_string() } else { recent_time(app, path) };
+    let when = if app.session.path.as_deref() == Some(path) { tr!(app, "home.open_now").to_string() } else { recent_time(app, path) };
     let shown_path: start_page::Label<'a> = if missing {
-        format!("{} · {}", app.tr("home.missing"), friendly_path(path)).into()
+        format!("{} · {}", tr!(app, "home.missing"), friendly_path(path)).into()
     } else if path.starts_with("/disk/") {
         app.tr_label("On your computer").into()
     } else if path.starts_with("/opfs/") {
-        app.tr("home.in_this_browser").into()
+        tr!(app, "home.in_this_browser").into()
     } else {
         friendly_path(path).into()
     };
-    let mut menu = vec![start_page::MenuEntry {
-        label: app.tr_label("Remove from list").into(),
-        icon: "delete".into(),
-        chosen: FileAction::ForgetRecent(index),
-    }];
+    let mut menu = vec![(crate::ui_kit::Item::action("forget", app.tr_label("Remove from list"), "delete"), FileAction::ForgetRecent(index))];
     if !cfg!(target_arch = "wasm32") {
-        menu.push(start_page::MenuEntry {
-            label: app.tr_label("Show in folder").into(),
-            icon: "folder".into(),
-            chosen: FileAction::ShowInFolder(index),
-        });
+        menu.push((crate::ui_kit::Item::action("folder", app.tr_label("Show in folder"), "folder"), FileAction::ShowInFolder(index)));
     }
     let mut kind = recent_kind(app, path);
     let mut security = None;
     if let Some(Some(summary)) = app.home.signed.get(path) {
-        kind = format!("{kind} · {}", app.tr("home.signed"));
+        kind = format!("{kind} · {}", tr!(app, "home.signed"));
         let trusted = summary
             .fingerprint
             .as_deref()
             .is_some_and(|fingerprint| crate::documents::trusted_fingerprint(&app.preferences.trusted_signing_keys, fingerprint));
         security = Some(match (trusted, &summary.signer, &summary.fingerprint) {
-            (true, Some(signer), _) => app.tr("home.signed_by").replace("{key}", signer),
-            (_, _, Some(fingerprint)) => app.tr("home.signed_by").replace("{key}", fingerprint),
-            _ => app.tr("home.signed_unchecked").to_string(),
+            (true, Some(signer), _) => tr!(app, "home.signed_by", key = signer),
+            (_, _, Some(fingerprint)) => tr!(app, "home.signed_by", key = fingerprint),
+            _ => tr!(app, "home.signed_unchecked").to_string(),
         });
     }
     start_page::Recent {
@@ -1077,8 +1175,12 @@ fn texture(textures: Option<&PreviewTextures>) -> Option<crate::ui_kit::PreviewA
 /// Abbreviate only an actual home-directory ancestor; the source path is kept for actions.
 pub(crate) fn friendly_path(path: &str) -> String {
     let shown = crate::display_user_path(path);
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    abbreviated_path(shown, home.as_deref().map(std::path::Path::new))
+    abbreviated_path(shown, home_folder().as_deref())
+}
+
+/// The user's home folder, as the environment names it.
+pub(crate) fn home_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)
 }
 
 fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
@@ -1091,24 +1193,28 @@ fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
 
 /// Kind column for a recent file: Design for `.sc`/legacy, else STEP, STL, … (#9081).
 fn recent_kind(app: &SolveApp, path: &str) -> String {
-    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
-    if solidcraft_engine::io::is_design_ext(ext) || ext.eq_ignore_ascii_case("json") {
-        return app.tr("home.design_workspace").to_string();
+    // A Creo version number (`plate.prt.3`) is not the extension.
+    let ext = solidcraft_engine::io::cad_extension(path).unwrap_or_default();
+    let ext = ext.as_str();
+    // The Linked design file types say which they are; each is a design all the same.
+    if ext.eq_ignore_ascii_case(solidcraft_engine::io::PART_EXT) {
+        return tr!(app, "home.kind_part").to_string();
     }
-    let label = match ext.to_ascii_lowercase().as_str() {
-        "step" | "stp" => "STEP",
-        "igs" | "iges" => "IGES",
-        "stl" => "STL",
-        "3mf" => "3MF",
-        "obj" => "OBJ",
-        "glb" | "gltf" => "glTF",
-        "fcstd" => "FreeCAD",
-        "3dm" => "Rhino",
-        "usd" | "usda" | "usdc" | "usdz" => "OpenUSD",
-        other if !other.is_empty() => return other.to_ascii_uppercase(),
-        _ => return app.tr("home.design_workspace").to_string(),
-    };
-    label.to_string()
+    if ext.eq_ignore_ascii_case(solidcraft_engine::io::ASSEMBLY_EXT) {
+        return tr!(app, "home.kind_assembly").to_string();
+    }
+    if ext.eq_ignore_ascii_case(solidcraft_engine::io::DRAWING_EXT) {
+        return tr!(app, "home.kind_drawing").to_string();
+    }
+    if solidcraft_engine::io::is_design_ext(ext) || ext.eq_ignore_ascii_case("json") {
+        return tr!(app, "home.design_workspace").to_string();
+    }
+    // A CAD or mesh format by its name; any other file by its extension.
+    match solidcraft_engine::io::formats::import_for_path(path) {
+        Some(format) if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) => format.label.to_string(),
+        _ if !ext.is_empty() => ext.to_ascii_uppercase(),
+        _ => tr!(app, "home.design_workspace").to_string(),
+    }
 }
 
 fn recent_time(app: &SolveApp, path: &str) -> String {
@@ -1120,21 +1226,21 @@ fn recent_time(app: &SolveApp, path: &str) -> String {
 pub(crate) fn recent_time_at(app: &SolveApp, time: u64, now: u64) -> String {
     let seconds = now.saturating_sub(time);
     if seconds < 60 {
-        return app.tr("home.opened_just_now").to_string();
+        return tr!(app, "home.opened_just_now").to_string();
     }
     let (key, count) = if seconds < 3600 {
         ("home.opened_minutes_ago", seconds / 60)
     } else if seconds < 86400 {
         ("home.opened_hours_ago", seconds / 3600)
     } else if seconds < 172800 {
-        return app.tr("home.yesterday").to_string();
+        return tr!(app, "home.yesterday").to_string();
     } else {
         let date = solidcraft_engine::crash::utc(time);
         let date = date.split_once('T').map_or(date.as_str(), |(date, _)| date);
         let mut parts = date.rsplitn(3, '-');
         let day = parts.next().unwrap_or("").trim_start_matches('0');
         let month = parts.next().unwrap_or("");
-        return solidcraft_ui_text::format("home.short_date", &[("day", day), ("month", app.tr(&format!("home.month_{month}")))]);
+        return tr!("home.short_date", day = day, month = app.tr_by_id(&format!("home.month_{month}")));
     };
     solidcraft_ui_text::format(key, &[("count", &count.to_string())])
 }
@@ -1147,25 +1253,24 @@ fn recovery_body(app: &SolveApp) -> start_page::Reviews<'_, FileAction> {
         .enumerate()
         .map(|(index, entry)| start_page::Review {
             title: entry.name.as_str().into(),
-            detail: solidcraft_ui_text::format(
+            detail: tr!(
                 "recovery.detail",
-                &[
-                    ("file", entry.path.as_deref().unwrap_or(app.tr("recovery.never_saved"))),
-                    ("features", &entry.features.to_string()),
-                    ("when", &crate::recovery_ui::ago(entry.saved_at)),
-                ],
+                file = entry.path.as_deref().unwrap_or(tr!(app, "recovery.never_saved")),
+                features = &entry.features.to_string(),
+                when = &crate::recovery_ui::ago(entry.saved_at)
             )
             .into(),
             recover: (app.tr_label("Recover").into(), FileAction::Recovery(index, true)),
             discard: (app.tr_label("Discard").into(), FileAction::Recovery(index, false)),
         })
         .collect();
-    start_page::Reviews { empty: app.tr("home.recovery_empty").into(), items }
+    start_page::Reviews { empty: tr!(app, "home.recovery_empty").into(), items }
 }
 
 fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
     let formats = [
         ("step", "STEP", Some("home.export_step_hint"), FileAction::Export("step")),
+        ("igs", "IGES", None, FileAction::Export("igs")),
         ("mesh", "Mesh", Some("home.export_mesh_hint"), FileAction::Mesh),
         ("view_dxf", "DXF", None, FileAction::ViewDxf),
         ("obj", "OBJ", None, FileAction::Export("obj")),
@@ -1177,7 +1282,7 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
         ("sdf", "SDF", None, FileAction::Export("sdf")),
         ("json", "JSON", Some("home.export_json_hint"), FileAction::Export("json")),
     ];
-    let tiles = formats
+    let mut tiles: Vec<_> = formats
         .into_iter()
         // cadmpeg's Rhino writer needs a temporary file, which the browser has not.
         .filter(|(id, ..)| *id != "3dm" || !cfg!(target_arch = "wasm32"))
@@ -1187,13 +1292,26 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
             title: if id == "view_dxf" {
                 app.tr_label("Export Current View as DXF…").into()
             } else {
-                format!("{} {}…", app.tr("home.export"), app.tr_label(format)).into()
+                format!("{} {}…", tr!(app, "home.export"), app.tr_label(format)).into()
             },
-            hint: hint.map_or(format, |key| app.tr(key)).into(),
+            hint: hint.map_or(format, |key| app.tr_by_id(key)).into(),
             primary: false,
             chosen,
         })
         .collect();
+    if crate::drawing_workspace::active(app) && app.session.open_drawing.is_some() {
+        tiles.insert(
+            0,
+            start_page::Tile {
+                id: "home:export:drawing".into(),
+                icon: start_page::Icon::Kit("export"),
+                title: format!("{}…", tr!(app, "ui.drawing_export.title")).into(),
+                hint: "PDF, SVG, PNG, DXF".into(),
+                primary: false,
+                chosen: FileAction::DrawingExport,
+            },
+        );
+    }
     start_page::Tiles { grid: "home_exports", tiles }
 }
 
@@ -1215,6 +1333,9 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
                 crate::prefs::apply_new_design_units(app, units);
             }
         }
+        FileAction::NewPart => crate::new_linked::new_part(app),
+        FileAction::NewAssembly => crate::new_linked::new_assembly(app),
+        FileAction::NewDrawingFile => crate::new_linked::new_drawing_file(app),
         FileAction::Open => app.pick_open(|app, path| {
             if let Some(path) = path {
                 app.open_chosen_file(&path);
@@ -1238,6 +1359,10 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
             app.home.open = false;
             crate::toolbar::export(app, ext);
         }
+        FileAction::DrawingExport => {
+            app.home.open = false;
+            app.start("drawing.export");
+        }
         FileAction::Mesh => {
             app.home.open = false;
             app.start("file.save_mesh");
@@ -1251,9 +1376,9 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
             app.start("document.metadata");
         }
         FileAction::Settings => crate::prefs::open_at(app, 0),
+        FileAction::ImportSettings => crate::prefs::open_import_limit(app),
         FileAction::Shortcuts => {
             app.keymap.open = true;
-            app.keymap.read_only = true;
         }
         FileAction::Crashes => crate::help::run(app, ctx, "crashes"),
         FileAction::About => crate::help::run(app, ctx, "about"),
@@ -1291,7 +1416,7 @@ mod tests {
     /// the design's own. Past [`PICTURE_MAX_BODIES`] no picture is made.
     #[test]
     fn a_designs_picture_is_left_out_past_a_count_of_its_placed_bodies() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "body_name": "Own"})).unwrap();
         let c = s.execute("component.create", &serde_json::json!({"name": "Part", "grounded": false})).unwrap();
         for k in 0..10 {
@@ -1321,28 +1446,28 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn library_cache_identity_tracks_replacements_with_preserved_mtime() {
+        use std::os::unix::fs::MetadataExt;
+
         let h = crate::scenario::Harness::new();
         let path = h.dir.join("replaced.sc");
+        let replacement = h.dir.join("replacement.sc");
         std::fs::write(&path, b"old").unwrap();
-        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let original = std::fs::metadata(&path).unwrap();
         let before = cache_path(path.to_str().unwrap()).unwrap();
-        // The change time ticks at the kernel's coarse clock (one jiffy, often 4 ms or more), so a
-        // replacement inside the same tick is indistinguishable by metadata. Replace until it ticks.
-        use std::os::unix::fs::MetadataExt;
-        let ctime = |p: &std::path::Path| std::fs::metadata(p).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
-        let first = ctime(&path);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            std::fs::write(&path, b"new").unwrap();
-            std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
-            if ctime(&path) != first || std::time::Instant::now() > deadline {
-                break;
-            }
-        }
-        assert_ne!(ctime(&path), first, "the change time never moved");
-        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
-        assert_ne!(cache_path(path.to_str().unwrap()).unwrap(), before);
+        // Keep both files alive until rename, so their inodes cannot be reused.
+        std::fs::write(&replacement, b"new").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original.modified().unwrap()))
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(original.len(), after.len());
+        assert_eq!(original.modified().unwrap(), after.modified().unwrap());
+        assert_ne!((original.dev(), original.ino()), (after.dev(), after.ino()));
+        assert_ne!(before, cache_path(path.to_str().unwrap()).unwrap());
     }
 
     #[test]
@@ -1382,6 +1507,8 @@ mod tests {
         assert_eq!(recent_kind(&app, "/tmp/plate.STL"), "STL");
         assert_eq!(recent_kind(&app, "/tmp/plate.3mf"), "3MF");
         assert_eq!(recent_kind(&app, "/tmp/plate.obj"), "OBJ");
+        assert_eq!(recent_kind(&app, "/tmp/plate.prt"), "Creo");
+        assert_eq!(recent_kind(&app, "/tmp/plate.prt.3"), "Creo");
     }
 
     #[test]
@@ -1412,14 +1539,18 @@ mod tests {
     #[test]
     fn shipped_sample_pictures_are_bounded_and_match_the_current_scripts() {
         use sha2::{Digest, Sha256};
-        let hashes: Vec<String> = serde_json::from_str(include_str!("../../../assets/samples/exports/scripts.json")).unwrap();
+        let hashes: Vec<String> =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/samples/exports/scripts.json"))).unwrap();
         let samples = solidcraft_engine::sample::samples();
         assert_eq!(samples.len(), SAMPLE_PICTURES.len());
         assert_eq!(hashes.len(), samples.len());
         for (i, sample) in samples.iter().enumerate() {
             let script = serde_json::to_vec(&(sample.script)()).unwrap();
             assert_eq!(hashes.get(i).unwrap(), &format!("{:x}", Sha256::digest(script)), "regenerate the preview for {}", sample.name);
-            assert_eq!(sample_picture(i).unwrap().picture.size, THUMB);
+            let picture = SAMPLE_PICTURES.get(i).unwrap().to_vec();
+            if let Err(why) = checked_thumbnail(picture) {
+                panic!("the picture of sample {i} ({}) can't be shown: {why}; see assets/samples/README.md", sample.name);
+            }
         }
         assert!(sample_picture(samples.len()).is_none());
     }
@@ -1447,6 +1578,86 @@ mod tests {
         assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("no longer there")));
     }
 
+    /// The web build draws the start page before its browser storage has loaded, so a stored
+    /// design is first answered "missing"; once the files are in, asking again says it is there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_design_marked_missing_before_its_files_loaded_is_found_by_asking_again() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-recheck-{}-{nonce}.solidcraft", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut h = crate::scenario::Harness::new();
+        let ctx = egui::Context::default();
+        h.app.home.recent = vec![key.clone()];
+        let recent = h.app.home.recent.clone();
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(!available(&h.app, &key), "the file is not there yet");
+        std::fs::write(&path, b"not a design").unwrap();
+        // Nothing asks again by itself: the answer was kept.
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(!available(&h.app, &key));
+        h.app.home.recheck_recent();
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(available(&h.app, &key), "asked again, the file is found");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A design that was away (a drive not plugged in, a moved file) is looked for again when the
+    /// user comes back: to the Start page, or to the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_design_that_is_back_is_no_longer_marked_missing() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-back-{}-{nonce}.solidcraft", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        for by_window in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.recent = vec![key.clone()];
+            h.app.home.open = true;
+            h.frames(2);
+            h.app.home.wait_for_existence_checks();
+            h.frames(2);
+            assert!(!available(&h.app, &key), "the file is not there yet");
+            std::fs::write(&path, b"not a design").unwrap();
+            if by_window {
+                h.frame_with(vec![egui::Event::WindowFocused(true)]);
+            } else {
+                h.app.home.show(h.app.session.revision);
+                h.frames(1);
+            }
+            h.app.home.wait_for_existence_checks();
+            h.frames(2);
+            assert!(available(&h.app, &key), "the file is back (by window: {by_window})");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// A picture job started while the file was away may fail after the user has come back: the
+    /// failure does not stay once the file is found.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_that_failed_while_a_recent_design_was_away_is_tried_again() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-late-{}-{nonce}.solidcraft", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        std::fs::write(&path, b"not a design").unwrap();
+        let mut h = crate::scenario::Harness::new();
+        let ctx = egui::Context::default();
+        h.app.home.recent = vec![key.clone()];
+        let recent = h.app.home.recent.clone();
+        h.app.home.present.insert(key.clone(), false);
+        install(&mut h.app.home, &ctx, &key, None);
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(available(&h.app, &key));
+        assert!(!h.app.home.thumb_failed(&key), "the old failure is forgotten");
+        assert!(!h.app.home.thumbs.contains_key(&key), "and the picture is asked for again");
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// Rebuild the shipped pictures from the authoritative sample command scripts.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1456,18 +1667,23 @@ mod tests {
         assert!(crate::gpu::test_picture_renderer());
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/exports");
         std::fs::create_dir_all(&dir).unwrap();
+        let embedded = std::path::Path::new(env!("OUT_DIR")).join("package-inputs/assets/samples/exports");
+        std::fs::create_dir_all(&embedded).unwrap();
         let mut hashes = Vec::new();
         for (i, sample) in solidcraft_engine::sample::samples().into_iter().enumerate() {
             let began = std::time::Instant::now();
             let script = (sample.script)();
-            let mut session = Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.run_script(&script).unwrap();
             let png = solidcraft_engine::thumbnail::encode(&render(&session).unwrap()).unwrap();
-            std::fs::write(dir.join(format!("{i}.png")), png).unwrap();
+            std::fs::write(dir.join(format!("{i}.png")), &png).unwrap();
+            std::fs::write(embedded.join(format!("{i}.png")), &png).unwrap();
             hashes.push(format!("{:x}", Sha256::digest(serde_json::to_vec(&script).unwrap())));
             eprintln!("{}: {:.3} s", sample.name, began.elapsed().as_secs_f64());
         }
-        std::fs::write(dir.join("scripts.json"), serde_json::to_vec_pretty(&hashes).unwrap()).unwrap();
+        let hashes = serde_json::to_vec_pretty(&hashes).unwrap();
+        std::fs::write(dir.join("scripts.json"), &hashes).unwrap();
+        std::fs::write(embedded.join("scripts.json"), &hashes).unwrap();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1482,7 +1698,7 @@ mod tests {
         let bytes = b"{\"thumbnail_test\":true}";
         std::fs::write(&path, bytes).unwrap();
         let key = path.to_string_lossy().to_string();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length":10,"width":10,"height":10})).unwrap();
         s.path = Some(key.clone());
         let image = remember_file(&s, &key).unwrap();
@@ -1503,7 +1719,7 @@ mod tests {
         if !crate::gpu::test_picture_renderer() {
             return;
         }
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for body in &session.world_state().unwrap().bodies {
             body.mesh();
@@ -1511,7 +1727,7 @@ mod tests {
         let bytes = session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).unwrap();
         let png = solidcraft_engine::io::read_design_thumbnail(&bytes).unwrap();
         let image = decode_thumbnail(png).unwrap();
-        assert_eq!(image.picture.size, THUMB);
+        assert_eq!(image.picture.resolution(), THUMB);
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-portable-thumb-{}-{nonce}.solidcraft", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
@@ -1523,6 +1739,17 @@ mod tests {
         assert!(!cache_path(&key).unwrap().exists(), "fallback rebuilding would create a local picture");
         std::fs::remove_file(path).unwrap();
         assert!(decode_thumbnail(vec![0; 600_000]).is_none());
+        // A picture the card can't use says why, with the size it found.
+        let mut wide = Vec::new();
+        image::RgbaImage::from_pixel(640, 400, image::Rgba([90, 90, 90, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut wide), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(checked_thumbnail(wide).err().unwrap(), "640 x 400 pixels, not 512 x 384");
+        assert_eq!(checked_thumbnail(vec![0; 600_000]).err().unwrap(), "586 KiB, over the 512 KiB limit");
+        assert_eq!(checked_thumbnail(vec![0; 24]).err().unwrap(), "not a readable PNG");
+        let mut clear = Vec::new();
+        image::RgbaImage::new(512, 384).write_to(&mut std::io::Cursor::new(&mut clear), image::ImageFormat::Png).unwrap();
+        assert_eq!(checked_thumbnail(clear).err().unwrap(), "every pixel is transparent");
         assert!(decode_thumbnail(vec![0; 24]).is_none());
     }
 
@@ -1552,7 +1779,7 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         let blank = solidcraft_viewport::png(THUMB[0], THUMB[1], vec![0; THUMB[0] * THUMB[1] * 4]).unwrap();
         let visible = solidcraft_viewport::png(THUMB[0], THUMB[1], vec![128; THUMB[0] * THUMB[1] * 4]).unwrap();
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for (name, embedded) in [("visible", &visible), ("blank", &blank)] {
             let bytes = solidcraft_engine::io::write_design_container_with_thumbnail(
@@ -1571,7 +1798,7 @@ mod tests {
             std::fs::write(&cache, &blank).unwrap();
             let (_, image, _) = make(&key);
             let image = image.unwrap();
-            assert!(image.picture.pixels.iter().any(|pixel| pixel.a() != 0), "{name}: Home must show visible pixels");
+            assert!(image.picture.pixels().iter().any(|pixel| pixel.a() != 0), "{name}: Home must show visible pixels");
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "recovering a picture must not change the design");
             if name == "visible" {
                 assert_eq!(image, decode_thumbnail(visible.clone()).unwrap());
@@ -1655,7 +1882,7 @@ mod tests {
     #[test]
     fn pictures_of_designs_opened_one_after_another_are_all_kept() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         let keys: Vec<String> = (0..3)
             .map(|i| {
@@ -1693,11 +1920,11 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-import-thumb-{}-{nonce}.step", std::process::id()));
         let key = path.to_string_lossy().into_owned();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
         let original = std::fs::read(&path).unwrap();
-        let mut opened = Session::default();
+        let mut opened = solidcraft_engine_app::session();
         opened.execute("doc.open", &serde_json::json!({"path":key})).unwrap();
         assert!(opened.path.is_none(), "an imported file is an unsaved design");
         let mut home = HomeState::default();
@@ -1719,6 +1946,26 @@ mod tests {
         std::fs::remove_file(png).unwrap();
     }
 
+    /// #28021: a recent STEP file that may need more memory than there is for it is not imported
+    /// at startup to draw its card; its card settles on the placeholder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_step_file_too_big_for_the_memory_is_not_imported_for_its_picture() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-too-big-{}-{nonce}.step", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut part = Session::default();
+        part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
+        part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
+        let stop = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        // As if the machine could spare 1 MB: the file is over it.
+        let (made, _, rebuilt) = solidcraft_kernel::step_with_memory_to_spare(1, || make_watched(&key, &stop));
+        assert_eq!(made, key);
+        assert!(rebuilt.is_none());
+        assert_eq!(stop.features().1, 0, "the file was imported for its picture");
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn portable_pictures_are_sent_before_any_cold_recent_is_built() {
@@ -1728,7 +1975,7 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-fast-thumb-{}-{nonce}.solidcraft", std::process::id()));
         let key = path.to_string_lossy().into_owned();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for b in &s.world_state().unwrap().bodies {
             b.mesh();
@@ -1752,7 +1999,7 @@ mod tests {
     #[test]
     fn closing_stops_the_cold_recent_pictures_instead_of_waiting_for_them() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         let keys: Vec<String> = (0..4)
             .map(|n| {
@@ -1821,7 +2068,7 @@ mod tests {
         assert!(!h.app.agent_chat.open);
 
         // Deliver a ready sample during Home's paint, after the panel services' frame tick.
-        h.app.home.samples.insert(0, Session::default());
+        h.app.home.samples.insert(0, solidcraft_engine_app::session());
         h.app.home.wanted = Some(0);
         h.frames(3);
         assert!(!h.app.home.open);
@@ -1896,17 +2143,51 @@ mod tests {
         assert_eq!(app.home.recent.len(), MAX_RECENT);
     }
 
+    /// One file spelt two ways is one entry (#27583): saving it again moves its entry to the top,
+    /// removing it removes both spellings, and saved preferences that hold both show it once.
+    /// Redundant separators and `.` count on every desktop; `/` against `\` and the drive
+    /// letter's case count on Windows only, where they name the same file.
+    #[test]
+    fn one_design_spelt_two_ways_is_listed_once() {
+        let spellings: Vec<(&str, &str)> = if cfg!(windows) {
+            vec![(r"D:\d\a.sc", "D:/d/a.sc"), (r"D:\d\a.sc", r"d:\d\a.sc"), (r"D:\d\a.sc", r"D:\d\.\a.sc")]
+        } else {
+            vec![("/d/a.sc", "/d/./a.sc"), ("/d/a.sc", "/d//a.sc")]
+        };
+        for (one, other) in spellings {
+            let mut h = HomeState::default();
+            h.add_recent(one);
+            h.add_recent("/d/b.sc");
+            h.add_recent(other);
+            assert_eq!(h.recent, [other, "/d/b.sc"], "{one} and {other}");
+            assert_eq!(h.opened_at.len(), 2, "{one} and {other}");
+            h.forget(one);
+            assert_eq!(h.recent, ["/d/b.sc"], "{one} and {other}");
+            assert!(h.opened_at.keys().all(|p| p == "/d/b.sc"), "{one} and {other}");
+
+            let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            app.load_prefs(&serde_json::json!({ "recent": [one, "/d/b.sc", other] }).to_string());
+            assert_eq!(app.home.recent, [one, "/d/b.sc"], "{one} and {other}");
+        }
+        // Different files stay apart, and case beyond the drive letter is never folded.
+        assert!(!same_path_text("/d/a.sc", "/d/b.sc"));
+        assert!(!same_path_text("/d/A.sc", "/d/a.sc"));
+        #[cfg(not(windows))]
+        assert!(!same_path_text("/d/a\\b.sc", "/d/a/b.sc"), "a backslash is part of a Unix file name");
+    }
+
     /// Samples build in the background and make a picture; picking one opens its design.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn sample_card_makes_a_picture_and_opens() {
+        solidcraft_engine_app::install();
         if !crate::gpu::test_picture_renderer() {
             return;
         }
         let (key, img, session) = make("sample:0");
         assert_eq!(key, "sample:0");
         let img = img.unwrap();
-        assert_eq!(img.picture.size, THUMB);
+        assert_eq!(img.picture.resolution(), THUMB);
         let s = session.unwrap();
         assert_eq!(s.doc.name, "Sample Plate");
         assert!(!s.is_dirty() && s.undo.is_empty());
@@ -1991,8 +2272,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let asked: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>> = Default::default();
         let log = asked.clone();
-        h.app.services.pick_open = Some(Box::new(move |extensions| {
-            log.borrow_mut().push(extensions.iter().map(|e| e.to_string()).collect());
+        h.app.services.pick_open = Some(Box::new(move |filters: &[crate::OpenFilter]| {
+            log.borrow_mut().push(filters.first().map(|filter| filter.extensions.clone()).unwrap_or_default());
             Box::pin(std::future::ready(None))
         }));
         h.app.home.show(0);
@@ -2033,6 +2314,15 @@ mod tests {
         let glb = std::fs::read(h.dir.join(format!("{}.glb", h.app.session.doc.name))).unwrap_or_default();
         assert!(glb.starts_with(b"glTF"), "{} bytes", glb.len());
         assert_eq!(h.app.session.doc.to_json(), original, "export leaves the design unchanged");
+        // The IGES tile (#29685) writes an IGES file: column 73 of its first line is the Start
+        // section's `S`.
+        h.app.home.show(0);
+        click_file(&mut h, "home:export");
+        click_file(&mut h, "home:export:igs");
+        h.settle();
+        let iges = std::fs::read_to_string(h.dir.join(format!("{}.igs", h.app.session.doc.name))).unwrap_or_default();
+        assert_eq!(iges.lines().next().and_then(|line| line.chars().nth(72)), Some('S'), "{iges}");
+        assert_eq!(h.app.session.doc.to_json(), original, "export leaves the design unchanged");
     }
 
     /// #5296: the GLB tile writes an assembly's occurrences as named nodes; with the
@@ -2063,6 +2353,32 @@ mod tests {
         let flat = nodes(&mut h);
         assert_eq!(flat.len(), 3, "the root and the two placed bodies");
         assert!(flat.iter().all(|n| n.get("matrix").is_none() && n["name"] != "Bracket:1"), "{flat:?}");
+    }
+
+    /// #31153: the STEP tile keeps `:1`, `:2` occurrence suffixes by default; with
+    /// `step_export_instance_suffix` off it writes clean base occurrence names.
+    #[test]
+    fn the_step_tile_follows_the_instance_suffix_preference() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", serde_json::json!({"name":"Bracket"})).unwrap();
+        h.app.run("solid.box", serde_json::json!({"length":10,"width":12,"height":14})).unwrap();
+        h.app.run("component.activate", serde_json::json!({"component":"root"})).unwrap();
+        h.app.run("occurrence.copy", serde_json::json!({"component":"Bracket","translate":[0,40,0]})).unwrap();
+        let export_step = |h: &mut crate::scenario::Harness| -> String {
+            h.app.home.show(0);
+            click_file(h, "home:export");
+            click_file(h, "home:export:step");
+            h.settle();
+            std::fs::read_to_string(h.dir.join(format!("{}.step", h.app.session.doc.name))).unwrap()
+        };
+        assert!(h.app.preferences.step_export_instance_suffix, "on by default");
+        let with_suffix = export_step(&mut h);
+        assert!(with_suffix.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket:1','Bracket:1',"), "{with_suffix}");
+        assert!(with_suffix.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket:2','Bracket:2',"), "{with_suffix}");
+        h.app.preferences.step_export_instance_suffix = false;
+        let clean = export_step(&mut h);
+        assert_eq!(clean.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE('Bracket','Bracket',").count(), 2, "{clean}");
+        assert!(!clean.contains("Bracket:1") && !clean.contains("Bracket:2"), "{clean}");
     }
 
     #[test]
@@ -2144,7 +2460,7 @@ mod tests {
     fn the_entry_that_opens_preferences_carries_the_windows_name() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.show(0);
-        assert_eq!(solidcraft_ui_text::tr("home.settings"), solidcraft_ui_text::tr("ui.preferences"), "one name for the window");
+        assert_eq!(solidcraft_ui_text::tr_by_id("home.settings"), solidcraft_ui_text::tr_by_id("ui.preferences"), "one name for the window");
         click_file(&mut h, "home:settings");
         assert!(h.app.prefs_window.shell.open, "the entry opens Preferences");
     }
@@ -2179,11 +2495,19 @@ mod tests {
         h.app.home.show(0);
         h.frames(5);
         let page = crate::scenario::rect_of("home:page").unwrap();
-        let first = crate::scenario::rect_of("home:new_mm").unwrap();
-        for id in ["home:new_mm", "home:new_inches", "home:open_tile", "home:import"] {
+        // The New tiles (a Unified design's two, then a Linked design's part, assembly and
+        // drawing), Open and Import, in reading order: rows of tiles that share their top.
+        let tiles =
+            ["home:new_mm", "home:new_inches", "home:new_part", "home:new_assembly", "home:new_drawing_file", "home:open_tile", "home:import"];
+        let mut previous: Option<egui::Rect> = None;
+        for id in tiles {
             let rect = crate::scenario::rect_of(id).unwrap();
-            assert!((rect.top() - first.top()).abs() < 0.5, "{id}: action tiles must share a row");
             assert!(page.contains_rect(rect), "{id}: card is off screen");
+            if let Some(before) = previous {
+                let same_row = (rect.top() - before.top()).abs() < 0.5;
+                assert!(if same_row { rect.left() > before.right() } else { rect.top() >= before.bottom() }, "{id}: action tiles must read in rows");
+            }
+            previous = Some(rect);
         }
         let first = crate::scenario::rect_of("home:sample:0").unwrap();
         for i in 0..6 {
@@ -2227,5 +2551,23 @@ mod tests {
         click_file(&mut h, "home:new_inches");
         assert_eq!(h.app.docs.count(), 2);
         assert_eq!(h.app.session.doc.units, "in");
+    }
+
+    /// A recent design that is gone says so with its file name as it is in German: a name that
+    /// reads like an engine sentence is not translated.
+    #[test]
+    fn german_recent_design_gone_status_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "de".into();
+        let path = std::env::temp_dir().join(format!("{sentence}-gone-{}.sc", std::process::id())).to_string_lossy().into_owned();
+        super::open_recent(&mut app, &path);
+        let status = app.status.clone().map(|s| s.0).unwrap_or_default();
+        assert_eq!(status, format!("{} is no longer there", crate::display_user_path(&path)));
+        assert!(!status.contains(&stitch), "{status}");
     }
 }

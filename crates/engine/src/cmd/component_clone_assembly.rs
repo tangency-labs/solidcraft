@@ -179,7 +179,7 @@ fn validate_map<K: Ord, V: Ord>(map: &BTreeMap<K, V>) -> Result<()> {
 
 /// Remap certified naming tokens, rather than replacing digit substrings (F1 must not
 /// alter F10). Body-based legacy names are remapped only through an explicit identity map.
-fn face_name(name: &str, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> Option<String> {
+pub(super) fn face_name(name: &str, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> Option<String> {
     let body = name.match_indices(':').filter_map(|(end, _)| bodies.get_key_value(name.get(..end)?)).next_back();
     // A name that reads, on no copied body's prefix (whose name may look like a feature token),
     // is remapped by its structure: every feature that made a face must map; one around a piece
@@ -268,6 +268,9 @@ fn origin(
                     remap(datum)?;
                 }
             }
+            solidcraft_doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } => {
+                datum_side(inner, occurrences, doc)?;
+            }
             _ => {}
         }
         Some(())
@@ -295,6 +298,7 @@ fn report(messages: &mut Vec<String>, kind: &str, name: &str) {
 /// Called with a scratch document after geometry cloning. Only wholly internal records
 /// are copied; cross-boundary relationships are reported and omitted without truncation.
 /// The assembly is swapped in only after every map, allocation and aggregate check passes.
+#[cfg(test)]
 pub(super) fn clone_assembly(
     doc: &mut Document,
     source: &Document,
@@ -360,7 +364,17 @@ pub(super) fn clone_assembly_with_joint_ids(
     let mut joint_names = a.joints.iter().map(|j| j.name.clone()).collect();
     let mut joints = BTreeMap::new();
     let mut touched_joints = BTreeSet::new();
-    for old in &source.assembly.joints {
+    // The joints a flexible occurrence of a linked subassembly has from its linked design, and
+    // its pose, are that link's: a copy that is no occurrence of the link is rigid, as the
+    // linked design was saved.
+    let linked: BTreeSet<u64> = source
+        .links
+        .values()
+        .filter_map(|link| link.tree.as_ref())
+        .flat_map(|tree| tree.flexible.values())
+        .flat_map(|joints| joints.values().copied())
+        .collect();
+    for old in source.assembly.joints.iter().filter(|old| !linked.contains(&old.id)) {
         if !occurrences.contains_key(&old.a.occurrence) && !occurrences.contains_key(&old.b.occurrence) {
             continue;
         }

@@ -1,0 +1,15 @@
+{
+ "sources": [
+  "tangency-labs/solidcraft#29970"
+ ],
+ "what": "Cone rim r3 round on a diameter-24.41 bore, foot-then-top; cone_rim_round_lands_on_bore_rim.",
+ "source": "analytic",
+ "method": "Volume: test lines 1102-1103, 1143-1148: cylinder R40 h8 plus frustum R20 to R14.6 h24 minus bore R12.2 h32 gives 15278.4*pi; top round removes axial-section integral 100.53881526421513, giving 47897.97038334205; V = 47897.97038334205 + 258.666374826613 - pi*32*((24.41/2)^2 - 12.2^2). Foot addition is 0 without foot round, otherwise integral pi*((23.2-sqrt(16-t^2))^2-(19.1-0.225*t)^2), t=-4..-36/41, = 258.666374826613 (lines 1143-1145). Body count: line 1140 asserts 1. Shells: line 1141 asserts 1. Valid: valid_volume (lines 86-90) asserts no validity errors. Relative tolerance: line 1148 asserts volume error / expected < 1e-9.",
+ "body_count": 1,
+ "shells": 1,
+ "valid": true,
+ "volume_mm3": 48144.369467174925,
+ "tolerance": {
+  "rel": 1e-09
+ }
+}

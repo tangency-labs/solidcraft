@@ -61,7 +61,7 @@ impl Brep {
     /// that covers it is proven to reach no topology it does not bound. Every other test is
     /// [`Brep::check`]'s.
     pub fn check_stitched(&self, level: CheckLevel) -> Result<CheckReport> {
-        core::check_scoped(self.core(), level, false, solidcore_ops::check::ValidityScope::Stitched)
+        core::check_scoped(self.core(), level, solidcore_ops::check::ValidityScope::Stitched)
     }
 
     /// [`Brep::check`]'s tests of faces `faces` with their loops and of edges `edges` with the
@@ -75,11 +75,28 @@ impl Brep {
         core::check_local(self.core(), faces, edges, level)
     }
 
+    /// The corners of face `face`'s surface (an index in the body's face order) where its u and
+    /// v directions are parallel, as points: what the check's first surface test refuses
+    /// (`SmSurface::Test #1 Bad Surf FlatCorner`). Empty when it has none; a corner where a side
+    /// collapses to a point is none. An index past the faces is [`crate::Error::Argument`].
+    pub fn face_flat_corners(&self, face: usize) -> Result<Vec<[f64; 3]>> {
+        core::face_flat_corners(self.core(), face)
+    }
+
+    /// Whether a UV trim has a span that reads as one point by its face's surface at the middle
+    /// of the trim. [`Brep::check`] also asks that the span is one point on the surface itself,
+    /// so it can pass a trim this names.
+    pub fn has_trim_pole_at_middle(&self) -> Result<bool> {
+        core::has_trim_pole_at_middle(self.core())
+    }
+
     /// [`Brep::check`] of a body nobody else reads, which it takes: the token over this thread's
     /// work ([`crate::stop`]) stops it ([`crate::Error::Cancelled`]). A check left part way may
     /// leave the body's caches half-built, so it runs only on a body it consumes.
+    ///
+    /// The check runs on this body itself, with no copy of it: nothing reads it afterwards.
     pub fn check_owned(self, level: CheckLevel) -> Result<CheckReport> {
-        core::check_with(self.core(), level, true)
+        core::check_owned(self.body, level)
     }
 }
 
@@ -116,6 +133,11 @@ mod tests {
         }
         assert!(matches!(b.check_local(&[6], &[], CheckLevel::All), Err(crate::Error::Argument)));
         assert!(matches!(b.check_local(&[], &[12], CheckLevel::All), Err(crate::Error::Argument)));
+        // a box's faces have square corners; a face past them is an argument error
+        for f in 0..6 {
+            assert!(b.face_flat_corners(f).unwrap().is_empty(), "face {f}");
+        }
+        assert!(matches!(b.face_flat_corners(6), Err(crate::Error::Argument)));
     }
 
     #[test]

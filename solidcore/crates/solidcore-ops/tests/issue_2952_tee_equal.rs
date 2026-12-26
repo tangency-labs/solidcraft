@@ -16,6 +16,7 @@
     clippy::indexing_slicing,
     clippy::disallowed_methods
 )] // test: the closed forms use roots and trigonometry
+use solidcore::math::det;
 
 #[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
 mod solidcraft_fixes;
@@ -57,7 +58,7 @@ fn rounded(r: f64) -> Body {
     let picks: Vec<usize> = [30.0_f64, 45.0, 120.0]
         .iter()
         .map(|d| {
-            let (s, c) = d.to_radians().sin_cos();
+            let (s, c) = det::sin_cos(d.to_radians());
             edge_at(&body, [8.0 * s, 8.0 * c, 8.0 * s])
         })
         .collect();
@@ -89,7 +90,7 @@ fn angle_at(k: &Kernel, b: &Brep, e: EdgeId, p: Point3) -> f64 {
     };
     let n = normal(face::surface(b, *f).unwrap().unwrap());
     let m = normal(face::surface(b, *g).unwrap().unwrap());
-    n.cross(m).length().atan2(n.dot(m).abs())
+    det::atan2(n.cross(m).length(), n.dot(m).abs())
 }
 
 fn graded(r: f64) {
@@ -97,15 +98,16 @@ fn graded(r: f64) {
     let report = body.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "r {r}: {}", report.text);
     let (k, b) = kernel_copy(&body);
-    // the tee's 5, one round per edge of the half ellipse
-    assert_eq!(b.face_list().len(), 8, "r {r}");
+    // the tee's 5 and one round: the half ellipse is a mitre's half between the pipes, its
+    // pieces joined across the pipes' seams turned through its end, so one face rounds it
+    assert_eq!(b.face_list().len(), 6, "r {r}");
 
     // both rails on the half ellipse x = z, G1, at stations along the spine
     let big_r = 8.0 + r;
     let scale = 8.0 / big_r;
     for i in 1..24 {
         let th = std::f64::consts::PI * f64::from(i) / 24.0;
-        let (t, y) = (big_r * th.sin(), big_r * th.cos());
+        let (t, y) = (big_r * det::sin(th), big_r * det::cos(th));
         for q in [
             Point3::new(t, y * scale, t * scale),
             Point3::new(t * scale, y * scale, t),

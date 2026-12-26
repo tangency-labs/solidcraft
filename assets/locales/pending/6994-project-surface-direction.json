@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.project_surface_along_sketch": "This sketch",
+    "ui.project_surface_along_curves": "Source sketch",
+    "ui.project_surface_direction_tip": "Which way the curves are projected onto the face: along the normal of this sketch, or along the normal of the source sketch each curve is drawn in."
+  },
+  "ar": {
+    "ui.project_surface_along_sketch": "هذا الرسم",
+    "ui.project_surface_along_curves": "الرسم المصدر",
+    "ui.project_surface_direction_tip": "اتجاه إسقاط المنحنيات على الوجه: على امتداد العمودي على هذا الرسم، أو على امتداد العمودي على الرسم الذي رُسم فيه كل منحنى."
+  },
+  "de": {
+    "ui.project_surface_along_sketch": "Diese Skizze",
+    "ui.project_surface_along_curves": "Quellskizze",
+    "ui.project_surface_direction_tip": "In welche Richtung die Kurven auf die Fläche projiziert werden: entlang der Normalen dieser Skizze oder entlang der Normalen der Skizze, in der jede Kurve gezeichnet ist."
+  },
+  "he": {
+    "ui.project_surface_along_sketch": "סקיצה זו",
+    "ui.project_surface_along_curves": "סקיצת המקור",
+    "ui.project_surface_direction_tip": "הכיוון שבו העקומות מוטלות על הפאה: לאורך הנורמל של סקיצה זו, או לאורך הנורמל של הסקיצה שבה שורטטה כל עקומה."
+  },
+  "ja": {
+    "ui.project_surface_along_sketch": "このスケッチ",
+    "ui.project_surface_along_curves": "元のスケッチ",
+    "ui.project_surface_direction_tip": "曲線を面に投影する方向：このスケッチの法線方向、または各曲線が描かれたスケッチの法線方向。"
+  },
+  "ko": {
+    "ui.project_surface_along_sketch": "이 스케치",
+    "ui.project_surface_along_curves": "원본 스케치",
+    "ui.project_surface_direction_tip": "곡선을 면에 투영하는 방향: 이 스케치의 법선 방향 또는 각 곡선이 그려진 스케치의 법선 방향입니다."
+  },
+  "vi": {
+    "ui.project_surface_along_sketch": "Bản phác thảo này",
+    "ui.project_surface_along_curves": "Phác thảo nguồn",
+    "ui.project_surface_direction_tip": "Hướng chiếu các đường cong lên mặt: theo pháp tuyến của bản phác thảo này, hoặc theo pháp tuyến của bản phác thảo chứa từng đường cong."
+  },
+  "zh": {
+    "ui.project_surface_along_sketch": "此草图",
+    "ui.project_surface_along_curves": "源草图",
+    "ui.project_surface_direction_tip": "曲线投影到面上的方向：沿此草图的法向，或沿每条曲线所在草图的法向。"
+  }
+}

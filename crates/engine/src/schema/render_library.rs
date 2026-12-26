@@ -151,13 +151,12 @@ impl Default for LibraryTargetsParams {
     }
 }
 
-/// Read a library surface's original base-colour map, as PNG bytes checked against their
-/// recorded hash. This is the source picture, not a render of the material. It needs a build
-/// with the bundled render library.
+/// Preview a hash-checked bundled source. Surface previews are original base-colour PNGs;
+/// HDR previews are fixed-exposure equirectangular PNGs from the actual source, not CAD renders.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPreviewParams {
-    /// The surface's id: `SURF-` and its number, as `render.library.list` gives it.
+    /// The exact surface or HDR id (`SURF-…` or `HDR-…`) from `render.library.list`.
     pub id: String,
 }
 
@@ -390,10 +389,10 @@ pub struct SceneBounds {
     pub max: [f64; 3],
 }
 
-/// What `render.library.preview` returns: a surface's original base-colour map.
+/// What `render.library.preview` returns: a surface map or a bounded HDR source panorama.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LibraryPreview {
-    /// The surface's id.
+    /// The selected library resource's id.
     pub id: String,
     /// Always `image/png`.
     pub mime: String,
@@ -401,7 +400,7 @@ pub struct LibraryPreview {
     pub sha256: String,
     /// The PNG file's bytes, each 0 to 255.
     pub bytes: Vec<u8>,
-    /// Always `authored_base_color_source_map_not_a_render`: the source picture, not a render.
+    /// Identifies an authored base-colour source map or a fixed-exposure HDR source panorama.
     pub fidelity: String,
     /// Always false.
     pub document_changed: bool,
@@ -452,39 +451,13 @@ reads_option!(read_revision -> u64);
 /// The ids the handlers look up: 1 to 128 ASCII letters, digits, hyphens or underscores.
 const ID_PATTERN: &str = "^[A-Za-z0-9_-]{1,128}$";
 
-/// The fields of a render setup a `set` patch may name, as `render.settings.get` gives them.
-/// `patched_settings` reads the patched setup as a `RenderSetup`, which refuses any other key.
-const SETUP_FIELDS: &[&str] = &[
-    "backend",
-    "mode",
-    "camera",
-    "width",
-    "height",
-    "format",
-    "exposure_ev",
-    "environment_rotation",
-    "environment_intensity",
-    "background",
-    "job",
-    "surfaces",
-    "optics",
-    "coats",
-    "stage",
-];
-
-/// `set`: changes to the setup, which `patched_settings` in `cmd/render.rs` refuses unless it is
-/// an object of at most 15 fields, with its own message. The type takes any value, so the
-/// handler keeps that message; the schema says what it takes.
+/// Use the same setup patch contract as Save Render Settings.
 fn set_schema(_: &mut SchemaGenerator) -> Schema {
-    let properties: Map<String, Value> = SETUP_FIELDS.iter().map(|field| (field.to_string(), Value::Object(Map::new()))).collect();
-    json_schema!({
-        "description": "Changes to the render setup before the command works on it, as `render.settings.set` takes them: an object of at most 15 of the setup's fields. Default: none.",
-        "type": "object",
-        "properties": properties,
-        "additionalProperties": false,
-        "maxProperties": 15,
-        "default": {}
-    })
+    let mut schema = super::render_settings::setup_patch_schema(
+        "Changes to the render setup before the command works on it, as render.settings.set takes them. Default: none.",
+    );
+    schema.insert("default".into(), serde_json::json!({}));
+    schema
 }
 
 fn id_schema(_: &mut SchemaGenerator) -> Schema {
@@ -647,7 +620,9 @@ pub struct EnvironmentApplyParams {
     #[schemars(with = "f64", range(min = 0.0, max = 100.0), default = "one")]
     pub intensity: Option<f64>,
     /// A CPU setup's samples per lighting estimate: 1, 4, 16 or 64. A GPU setup reads it and
-    /// ignores it. Default: 16.
+    /// ignores it. Default: 16. This is independent of camera sampling:
+    /// set.job.options.primary_samples defaults to 1; choose 4 or 16 for
+    /// fixed CPU antialiasing, or configure progressive sampling.
     #[serde(default, deserialize_with = "read_u32", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u32", default = "sixteen")]
     pub samples: Option<u32>,
@@ -1277,7 +1252,3 @@ pub struct StudioApplied {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "render_library_tests.rs"]
-mod tests;

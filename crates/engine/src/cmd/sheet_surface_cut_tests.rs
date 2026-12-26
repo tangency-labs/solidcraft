@@ -4,10 +4,11 @@
 //! face on the sheet's surface; a cut through a pocket takes it with the material; what the
 //! sheet can't keep is refused, and the sheet stays as it was.
 
-use solidcraft_develop::prelude::*;
-use std::f64::consts::{PI, SQRT_2};
+use cad_geom::det::DetMath;
+use solidcraft_derive::json;
+use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 use super::*;
 
@@ -72,6 +73,216 @@ fn a_hole_drilled_through_a_folded_sheet_is_a_cut_out_of_its_flat() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// #32780: a base, a leg bent up from it, and on the leg an end flange folded back over the base
+/// and a side flange whose top end stands 1 mm into the end flange's thickness. The end flange's
+/// faces show that end unevenly, before any cut. A hole 2 mm deep in the base under the end
+/// flange, 78 mm below it, was refused as reaching a bend or a seam: read with the cut, the end
+/// flange was held to faces that agree, though the hole left it as it was. The hole is cut,
+/// π · 2.5² · 2 mm³, where the same hole clear of the end flange always was, and stays through an
+/// unfold and a refold.
+#[test]
+fn a_hole_in_the_base_under_a_flange_whose_faces_differ_is_cut() {
+    // The sheet's body, whatever it is called.
+    let exact_volume =
+        |s: &Session| s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume));
+    // Under the end flange in the middle, clear of it, and under it near the side flange.
+    for (x, y) in [(12.0, 30.0), (60.0, 30.0), (12.0, 5.0)] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "name": "Web"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[0, 30, 2]], "height": "80", "angle": "90 deg", "position": "inside", "name": "Leg"}),
+        );
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[2, 30, 80]], "height": "25", "angle": "90 deg", "position": "inside", "name": "End"}),
+        );
+        let side = json!({"type": "edge", "edges": [[2, 0, 40]], "height": "25", "angle": "90 deg", "position": "inside", "start_setback": "1",
+            "end_setback": "1", "name": "Side"});
+        run(&mut s, "sheet.flange", side);
+        let v0 = exact_volume(&s);
+        run(&mut s, "solid.hole", json!({"position": [x, y, 0], "direction": [0, 0, 1], "diameter": "5", "depth": "2", "name": "H"}));
+        let want = v0 - PI * 2.5 * 2.5 * 2.0;
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "at {x}, {y}: {} vs {want}", exact_volume(&s));
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "at {x}, {y}, refolded: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// A 200 x 100 base with a 30 high wall inside along its edge at y = 100, unfolded, a cut in the
+/// flat from (150, 80) across the wall's bend and on past the base's end at x = 200, and folded
+/// again: the cut leaves new free edges on the base, the one along it from (150, 80) to (200, 80).
+fn cut_across_the_wall() -> Session {
+    let mut s = session();
+    rule(&mut s, "AL2", T, 0.44, 2.0, T);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "name": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 100, T]], "height": 30, "position": "inside"}));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [150, 80, -1], "length": 51, "width": 80, "height": 4, "operation": "cut"}));
+    run(&mut s, "sheet.refold", json!({}));
+    s
+}
+
+/// Checks that a 15 high edge flange inside on the edge from (150, 80) to (200, 80) of
+/// [`cut_across_the_wall`], whose volume was `v0` and its round faces `c0`, stands there.
+fn flanged_on_the_cut_edge(s: &mut Session, v0: f64, c0: Option<u64>) {
+    let bends = flat(s)["bends"].as_array().cloned().unwrap_or_default();
+    // The wall's bend, which the cut left 150 long, and the new flange's bend along the 50 long edge.
+    let mut lengths: Vec<f64> = bends.iter().filter_map(|b| b["length"].as_f64()).collect();
+    lengths.sort_by(f64::total_cmp);
+    assert!(lengths.len() == 2 && (lengths[0] - 50.0).abs() < 1e-9 && (lengths[1] - 150.0).abs() < 1e-9, "{bends:?}");
+    // The new bend adds its two round faces, inside and outside.
+    assert!(c0.is_some(), "the body's faces are classified");
+    assert_eq!(cylinders(s), c0.map(|c| c + 2));
+    // Inside, the flange's outer face stays on the edge's line, so along its 50 the base gives
+    // up the bend's outside setback, (R + T) tan 45° = 4, and the flange adds its leg,
+    // 15 - (R + T) = 11, T thick, and its bend, a quarter of the ring between R and R + T. The
+    // base runs on past the bend's end at (150, 80), so the rule's bend relief (a slot T wide,
+    // T / 2 deep) cuts from it, T thick, a slot from T / 2 inside the bend's start out past the
+    // bend's allowance π/2 (R + K T) and the leg to the slot's width beyond the flange's far edge.
+    let (r, leg, ba) = (2.0, 15.0 - 4.0, PI / 2.0 * (2.0 + 0.44 * T));
+    let slot = T * (T / 2.0 + ba + leg + T);
+    let want = v0 + T * 50.0 * (leg - 4.0) + 50.0 * PI / 4.0 * ((r + T) * (r + T) - r * r) - T * slot;
+    assert!((exact_volume(s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(s));
+}
+
+/// The round faces of the body.
+fn cylinders(s: &mut Session) -> Option<u64> {
+    run(s, "inspect.measure", json!({}))["bodies"][0]["face_types"]["cylinder"].as_u64()
+}
+
+/// A cut in the flat that runs from the base across the wall's bend and takes that end of the
+/// bend away leaves new free edges on the base. Folded again, an edge flange takes the one along
+/// the base, as it takes an edge of a cut that stops short of the bend (#25042).
+#[test]
+fn an_edge_flange_takes_an_edge_that_a_flat_cut_across_a_bend_leaves() {
+    let mut s = cut_across_the_wall();
+    let (v0, c0) = (exact_volume(&s), cylinders(&mut s));
+    // The edge from (150, 80) to (200, 80), on the base's top face, kept by its name.
+    run(&mut s, "sheet.flange", json!({"edges": [[175, 80, T]], "height": 15, "position": "inside", "name": "Lip"}));
+    let named = s.doc.find_feature("Lip").map(|f| f.edge_names.clone()).unwrap_or_default();
+    assert!(named.first().is_some_and(|n| !n.is_empty()), "{named:?}");
+    flanged_on_the_cut_edge(&mut s, v0, c0);
+}
+
+/// A pick on that edge 1 from its end at (200, 80) lies within reach (twice the thickness) of
+/// the base's end at x = 200 as well, whose edge in the base's outline still runs on where the
+/// cut took the material. The edge the cut left is the nearer, and the flange stands on it.
+#[test]
+fn an_edge_flange_picked_near_the_end_of_an_edge_a_flat_cut_across_a_bend_leaves_takes_it() {
+    let mut s = cut_across_the_wall();
+    let (v0, c0) = (exact_volume(&s), cylinders(&mut s));
+    run(&mut s, "sheet.flange", json!({"edges": [[199, 80, T]], "height": 15, "position": "inside"}));
+    flanged_on_the_cut_edge(&mut s, v0, c0);
+}
+
+/// An 80 x 50 base with a flange along y = 0, its end past x = 70 cut off through the base, the
+/// bend and the flange at once, or both ends (x 10 ... 70). A flange added then on the far edge is as
+/// long as what is left of that edge, wherever along it the pick lies. It ran on to x = 80.
+#[test]
+fn an_edge_flange_is_as_long_as_the_edge_a_cut_across_a_bend_beside_it_left() {
+    for (from, pick) in [(0.0, 35.0), (0.0, 69.0), (10.0, 35.0), (10.0, 11.0)] {
+        let what = format!("cut to x {from} ... 70, picked at {pick}");
+        let mut s = session();
+        rule(&mut s, "AL2", T, 0.44, 2.0, T);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "name": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[40, 0, T]], "height": 15, "position": "inside"}));
+        let whole = exact_volume(&s);
+        let long = 70.0 - from;
+        run(&mut s, "solid.box", json!({"corner": [70, -10, -10], "length": 20, "width": 80, "height": 40, "operation": "cut"}));
+        if from > 0.0 {
+            run(&mut s, "solid.box", json!({"corner": [-10, -10, -10], "length": 10.0 + from, "width": 80, "height": 40, "operation": "cut"}));
+        }
+        let v0 = exact_volume(&s);
+        assert!((v0 - whole * long / 80.0).abs() < 1e-6 * v0, "{what}: cut to {v0}");
+        run(&mut s, "sheet.flange", json!({"edges": [[pick, 50, T]], "height": 15, "position": "inside"}));
+        let bends = flat(&mut s)["bends"].as_array().cloned().unwrap_or_default();
+        let lengths: Vec<f64> = bends.iter().filter_map(|b| b["length"].as_f64()).collect();
+        assert!(lengths.len() == 2 && lengths.iter().all(|l| (l - long).abs() < 1e-9), "{what}: {bends:?}");
+        // Inside, the base gives up the bend's outside setback (R + T) = 4 along the edge, and the
+        // flange adds its leg, 15 - 4, and its bend, a quarter of the ring between R and R + T.
+        let want = v0 + long * (T * (11.0 - 4.0) + PI / 4.0 * ((2.0 + T) * (2.0 + T) - 4.0));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{what}: {} vs {want}", exact_volume(&s));
+        for command in ["sheet.unfold", "sheet.refold"] {
+            run(&mut s, command, json!({}));
+        }
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{what}, refolded: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// `sheet-flange-edge-shortened-by-cut-0.70.0.sc` was saved by the released SolidCraft 0.70.0
+/// (`solidcraft-cli run --save`): an 80 x 50 base with a flange along y = 0, everything past x = 60
+/// cut off with a box, and a flange on the edge at y = 50, which that release built 80 long on the
+/// 60 that are left. It opens as saved, the rebuild says the plate came out differently, and Undo
+/// shows the flange as long as its edge.
+#[test]
+fn an_edge_flange_past_a_cut_saved_by_0_70_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-edge-shortened-by-cut-0.70.0.sc");
+    let far = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"]["max"][0].as_f64().unwrap_or(f64::NAN);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = exact_volume(&opened);
+    assert!((far(&mut opened) - 80.0).abs() < 1e-6, "shown as 0.70.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((far(&mut opened) - 60.0).abs() < 1e-6, "rebuilt: {}", far(&mut opened));
+    let bends = flat(&mut opened)["bends"].as_array().cloned().unwrap_or_default();
+    assert!(bends.len() == 2 && bends.iter().all(|b| b["length"].as_f64().is_some_and(|l| (l - 60.0).abs() < 1e-9)), "{bends:?}");
+}
+
+/// 30 high, the flange lies flat from its bend's start at y = 80 - 4 out past its allowance
+/// π/2 (R + K T) and its leg, 30 - 4, to y = 106.5, across the wall's bend, which starts at
+/// y = 100 - 4 = 96: where the cut took the wall's material, which would come back. It is refused.
+#[test]
+fn an_edge_flange_on_an_edge_a_flat_cut_across_a_bend_leaves_is_refused_where_it_lies_on_the_bend() {
+    let mut s = cut_across_the_wall();
+    let v0 = exact_volume(&s);
+    let e = s.execute("sheet.flange", &json!({"edges": [[175, 80, T]], "height": 30, "position": "inside"})).unwrap_err().to_string();
+    assert!(e.contains("make the flange lower"), "{e}");
+    assert!((exact_volume(&s) - v0).abs() < 1e-9 * v0, "{} vs {v0}", exact_volume(&s));
+}
+
+/// `sheet-flange-cut-across-bend-near-end-0.67.1.sc` was saved by the released SolidCraft 0.67.1
+/// (`solidcraft-cli run`, headless) from [`cut_across_the_wall`] with a 15 high edge flange
+/// inside, `Lip`, picked at (199, 80): that release built it on the base's end at x = 200, 80
+/// long. Opened now, the design is shown as saved at first, the rebuild beside the window says the
+/// plate came out differently and keeps it as saved, and Undo shows the flange on the cut's edge
+/// (#25042). A file another release saved is evaluated again whatever its fingerprints
+/// (`native_cache.rs` `standing`); the edge flange's own salt, for a model kept by fingerprint, is
+/// checked in `crates/doc` (`eval_cost_tests.rs`).
+#[test]
+fn an_edge_flange_picked_near_the_end_of_a_cut_edge_saved_by_0_67_1_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-cut-across-bend-near-end-0.67.1.sc");
+    let mut fresh = cut_across_the_wall();
+    let (v0, c0) = (exact_volume(&fresh), cylinders(&mut fresh));
+    run(&mut fresh, "sheet.flange", json!({"edges": [[199, 80, T]], "height": 15, "position": "inside", "name": "Lip"}));
+    let rebuilt = exact_volume(&fresh);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = exact_volume(&opened);
+    assert!((saved - rebuilt).abs() > 1.0, "shown as 0.67.1 saved it at first: {saved} mm³, rebuilt {rebuilt} mm³");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    flanged_on_the_cut_edge(&mut opened, v0, c0);
+}
+
 /// A vertical base carries a web with two parallel flanges bent down from it. A triangle below
 /// the bends clips the free corner of each flange in one Through All cut.
 #[test]
@@ -115,10 +326,11 @@ fn a_through_all_notch_cuts_both_parallel_flanges() {
         assert_eq!(after["results"][1]["class"], "outside");
         let measure = run(s, "inspect.measure", json!({"bodies": ["Plate"]}));
         let body = &measure["bodies"][0];
-        // Each clipped corner adds one face, three edges and two net vertices.
-        assert_eq!(body["faces"], 28);
-        assert_eq!(body["edges"], 70);
-        assert_eq!(body["vertices"], 42);
+        // Both inside-position corners now close (30 faces, 68 edges, 40 vertices before the cut),
+        // and each clipped corner adds one face, three edges and two net vertices (V - E + F = 2).
+        assert_eq!(body["faces"], 32);
+        assert_eq!(body["edges"], 74);
+        assert_eq!(body["vertices"], 44);
         assert_eq!(body["kernel"]["shells"], 1);
     };
     check_folded(&mut s);
@@ -237,6 +449,57 @@ fn a_round_in_an_inside_corner_of_a_cut_out_is_an_arc_of_the_cut_out() {
     }
 }
 
+/// Through-thickness rounds in a cutout ending on the bend's tangent line stay in the flat
+/// panel. Each round puts back the part of a square outside a quarter circle (#27298).
+#[test]
+fn rounds_in_a_cutout_ending_at_a_bend_line_stay_in_the_panel() {
+    let mut s = session();
+    rule(&mut s, "R2", T, 0.44, 2.0, T);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [{"point": [0, 30, T]}], "height": 20, "angle": 90}));
+    let before_cut = exact_volume(&s);
+    engrave(&mut s, "Cutout", T, [-10.0, 16.0], [10.0, 26.0], T, true);
+    let radius = 3.0;
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 16, 1], [-10, 16, 1]], "radius": radius, "name": "RoundsAway"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 26, 1], [-10, 26, 1]], "radius": radius, "name": "RoundsAtBend"}));
+
+    let want = before_cut - 20.0 * 10.0 * T + 4.0 * radius * radius * (1.0 - PI / 4.0) * T;
+    let check = |s: &mut Session| {
+        let got = exact_volume(s);
+        assert!((got - want).abs() < 1e-5, "volume {got}, expected {want}");
+        let pattern = flat(s);
+        let cutouts = pattern["cutout_shapes"].as_array().unwrap();
+        assert_eq!(cutouts.len(), 1);
+        let arcs: Vec<_> = cutouts[0]["segments"].as_array().unwrap().iter().filter_map(|segment| segment.get("arc")).collect();
+        assert_eq!(arcs.len(), 4, "{arcs:?}");
+        let zone = pattern["bend_zones"].as_array().unwrap();
+        assert_eq!(zone.len(), 1);
+        let at = |i: usize| zone[0][i].as_f64().unwrap();
+        // The narrow axis of the rectangular bend zone is perpendicular to its tangent lines.
+        let axis = usize::from(at(1) - at(0) > at(3) - at(2));
+        let mut distances = Vec::new();
+        for arc in arcs {
+            assert!((arc["sweep_deg"].as_f64().unwrap().abs() - 90.0).abs() < 1e-6, "{arc}");
+            assert!((arc["radius"].as_f64().unwrap() - radius).abs() < 1e-6, "{arc}");
+            let center = arc["center"][axis].as_f64().unwrap();
+            distances.push((center - at(2 * axis)).abs().min((center - at(2 * axis + 1)).abs()));
+        }
+        distances.sort_by(f64::total_cmp);
+        // At the tangent line the centers are R away. At the opposite end of the cutout the
+        // centers are its 10 mm depth less R away.
+        for (got, want) in distances.into_iter().zip([radius, radius, 10.0 - radius, 10.0 - radius]) {
+            assert!((got - want).abs() < 1e-6, "arc center is {got} mm from the bend, expected {want}");
+        }
+    };
+    check(&mut s);
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    check(&mut s);
+}
+
 /// A round in an inside corner of a cut-out that widens through the sheet (a variable radius)
 /// gives material back with walls not square to the sheet: refused, and the sheet stays as it was.
 #[test]
@@ -251,7 +514,8 @@ fn a_round_widening_through_the_sheet_in_an_inside_corner_of_a_cut_out_is_refuse
 }
 
 /// What a sheet can't keep is refused, and the sheet stays as it was: a blind drill point and a
-/// chamfered face edge (walls not square to the sheet), a notch through a bend from the edge.
+/// chamfered face edge (walls not square to the sheet), and a slanted cut through a bend from the
+/// edge.
 #[test]
 fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
     let refused = |cmd: &str, p: Value| {
@@ -265,9 +529,40 @@ fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
     let e = refused("solid.hole", json!({"position": [50, 30, T], "type": "drilled", "diameter": 4, "depth": 1, "tip_angle": "118 deg"}));
     assert!(e.contains("not square to the sheet"), "{e}");
     let e = refused("solid.chamfer", json!({"edges": [[50, 60, T]], "distance": 0.5}));
-    assert!(e.contains("not square to the sheet"), "{e}");
-    let e = refused("solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
+    assert!(e.contains("chamfers an edge of the sheet's outline across the thickness"), "{e}");
+    let e = refused("solid.cylinder", json!({"base": [-2, -2, -2], "axis": [1, 1, 1], "radius": 5, "height": 30, "operation": "cut"}));
     assert!(e.contains("reaches the edge of") && e.contains("across a bend"), "{e}");
+}
+
+/// A round on an edge of the sheet's outline across the thickness (#19688), on a flat sheet,
+/// folded or unfolded, is refused with what to do instead, and the sheet stays as it was. The
+/// corner rounded through the thickness instead folds: away from the flange, it takes the part of
+/// an r × r square outside the quarter circle through the sheet, as on the sheet folded without it.
+#[test]
+fn a_round_on_an_outline_edge_across_the_thickness_says_to_round_the_corner_instead() {
+    for (folded, unfolded) in [(false, false), (true, false), (true, true)] {
+        let mut s = plate();
+        if folded {
+            run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+        }
+        if unfolded {
+            run(&mut s, "sheet.unfold", json!({}));
+        }
+        let v = exact_volume(&s);
+        let e = s.execute("solid.fillet", &json!({"edges": [[50, 60, T]], "radius": 0.3})).err().map(|e| e.to_string()).unwrap_or_default();
+        let case = format!("folded {folded}, unfolded {unfolded}");
+        assert!(e.contains("`Plate`: Fillet1 rounds an edge of the sheet's outline across the thickness"), "{case}: {e}");
+        assert!(e.ends_with("can't be kept in sheet metal yet, so round the corner through the thickness instead"), "{case}: {e}");
+        assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "{case}: the sheet changed");
+    }
+    let r = 3.0;
+    let mut s = plate();
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 60, 1]], "radius": r}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    let mut square = plate();
+    run(&mut square, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    let want = exact_volume(&square) - (1.0 - PI / 4.0) * r * r * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
 /// A hole drilled through a plate at a slant is cut from the flat as its shadow, as a shop cuts
@@ -277,13 +572,114 @@ fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
 fn a_hole_at_a_slant_is_cut_from_the_flat_as_its_shadow() {
     let mut s = plate();
     let (r, tilt) = (4.0, 30f64.to_radians());
-    let axis = [tilt.sin(), 0.0, tilt.cos()];
+    let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
     let base = [50.0 - 10.0 * axis[0], 30.0, 1.0 - 10.0 * axis[2]];
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
-    let hole = PI * r * r / tilt.cos() + 2.0 * r * T * tilt.tan();
+    let hole = PI * r * r / tilt.det_cos() + 2.0 * r * T * tilt.det_tan();
     let want = (100.0 * 60.0 - hole) * T;
     // The outline is a curve through exact points, within the model's tolerance of them.
     assert!((exact_volume(&s) - want).abs() < 1e-5 * hole * T, "{} vs {want}", exact_volume(&s));
+    // A drill of radius 2 at the same slant, by the same two terms.
+    let mut s = plate();
+    let r = 2.0;
+    run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
+    let hole = PI * r * r / tilt.det_cos() + 2.0 * r * T * tilt.det_tan();
+    let want = (100.0 * 60.0 - hole) * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-4 * hole * T, "{} vs {want}", exact_volume(&s));
+}
+
+/// What a hole of radius `r` along `axis` takes from a panel square to `normal`, in the sheet's
+/// thickness: the hull of its two ellipses, `r / cos` by `r`, `T tan` apart.
+fn slanted_hole(r: f64, axis: [f64; 3], normal: [f64; 3]) -> f64 {
+    let [a, n] = [axis, normal].map(|v| Vec3::new(v[0], v[1], v[2]));
+    let cos = (a.dot(n) / a.length()).abs();
+    (PI * r * r / cos + 2.0 * r * T * (1.0f64 - cos * cos).sqrt() / cos) * T
+}
+
+/// Holes of 1 to 1.5 mm at a slant through a flanged sheet (#39198). A wall's fold is followed
+/// from its corner on one face to its corner on the other; the hole's other fold starts as near
+/// as a step, square across the hole, and rounding decided whether it was taken for the end.
+#[test]
+fn small_holes_at_a_slant_through_a_flanged_sheet_are_cut_as_their_shadows() {
+    let (up, out) = ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+    let slant = 0.75f64.sqrt();
+    for (width, height, base, r, axis, normal) in [
+        (100, 20, [60.0, 47.0, 8.0], 0.5, [0.874042, 0.360509, -0.3257051], out),
+        (100, 40, [60.0, 44.0, 4.0], 0.5, [-1.0, 0.0, -1.0], up),
+        (100, 40, [60.0, 39.4, 4.0], 0.5, [0.0, 0.4833378, -0.8754339], up),
+        (100, 20, [60.0, 46.0, 4.0], 0.5, [0.1637376, -0.4710216, -0.8667921], up),
+        (100, 20, [60.0, 43.81, 8.0], 0.5, [-0.7919089, -0.5213341, -0.3179482], up),
+        (100, 40, [60.0, 43.62, 3.49], 0.5, [0.0744783, 0.2015395, -0.9766447], up),
+        (120, 40, [60.0, 44.78, 10.0], 0.75, [slant, 0.0, -0.5], up),
+        (120, 40, [60.0, 44.21, 10.0], 0.64, [slant, 0.0, -0.5], up),
+    ] {
+        let mut s = session();
+        rule(&mut s, "Test", T, 0.5, 2.0, 2.0);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [width, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, T]], "angle": "90 deg", "height": height}));
+        let before = exact_volume(&s);
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 60, "base": base, "axis": axis, "operation": "cut"}));
+        let (took, want) = (before - exact_volume(&s), slanted_hole(r, axis, normal));
+        assert!((took - want).abs() < 1e-3 * want, "r={r} {base:?} {axis:?}: {took} vs {want}");
+    }
+}
+
+/// `sheet-small-slanted-hole-0.71.0.sc` was saved by the released SolidCraft 0.71.0
+/// (`solidcraft-cli run --save`): a hole 0.31 mm wide, half a degree off square, in the web of a
+/// flanged 1 mm sheet. That release took 3.2 % too little for it, 0.075091 mm³; its shadow is
+/// 0.077631 (#39198). It opens as saved, the rebuild says that the plate came out differently,
+/// and Undo shows the hole at its size.
+#[test]
+fn a_small_slanted_hole_saved_by_0_71_0_says_it_came_out_differently() {
+    let (r, tilt, way) = (0.1546, 0.4708864573913729f64.to_radians(), 169.81465173369563f64.to_radians());
+    let axis = [tilt.det_sin() * way.det_cos(), tilt.det_sin() * way.det_sin(), tilt.det_cos()];
+    // Its hull through the 1 mm sheet.
+    let want = PI * r * r / tilt.det_cos() + 2.0 * r * tilt.det_tan();
+    let mut plain = session();
+    rule(&mut plain, "S", 1.0, 0.5, 2.0, 2.0);
+    run(&mut plain, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut plain, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut plain, "sketch.finish", json!({}));
+    run(&mut plain, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut plain, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 1]], "angle": "90 deg", "height": "20 mm"}));
+    let whole = exact_volume(&plain);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-small-slanted-hole-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = whole - exact_volume(&opened);
+    assert!((saved - 0.075091).abs() < 1e-5, "opened as saved: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((whole - exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", whole - exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = whole - exact_volume(&opened);
+    assert!((rebuilt - want).abs() < 1e-3 * want, "rebuilt: {rebuilt} vs {want}");
+
+    let base = [57.0 - 4.0 * axis[0], 20.45 - 4.0 * axis[1], 0.5 - 4.0 * axis[2]];
+    run(&mut plain, "solid.cylinder", json!({"radius": r, "height": 8, "base": base, "axis": axis, "operation": "cut"}));
+    let cut = whole - exact_volume(&plain);
+    assert!((cut - want).abs() < 1e-3 * want, "cut now: {cut} vs {want}");
+}
+
+/// Holes from 0.2 to 1.5 mm wide at 20 to 70 degrees, whichever way they lean.
+#[test]
+fn small_holes_at_any_slant_through_a_plate_are_cut_as_their_shadows() {
+    for r in [0.1, 0.3, 0.75] {
+        for tilt in [20f64, 45.0, 70.0].map(f64::to_radians) {
+            for way in [0f64, 37.0, 90.0].map(f64::to_radians) {
+                let mut s = plate();
+                let axis = [tilt.det_sin() * way.det_cos(), tilt.det_sin() * way.det_sin(), tilt.det_cos()];
+                let base = [50.0 - 10.0 * axis[0], 30.0 - 10.0 * axis[1], 1.0 - 10.0 * axis[2]];
+                run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
+                let (took, want) = (100.0 * 60.0 * T - exact_volume(&s), slanted_hole(r, axis, [0.0, 0.0, 1.0]));
+                assert!((took - want).abs() < 2e-3 * want, "r={r} tilt={tilt} way={way}: {took} vs {want}");
+            }
+        }
+    }
 }
 
 /// The same slanted hole in a plate 1500 long: the shadow reads the walls in steps of a hundredth
@@ -297,10 +693,10 @@ fn a_hole_at_a_slant_in_a_plate_over_a_metre_long_is_cut_as_its_shadow() {
     run(&mut s, "solid.box", json!({"length": 1500, "width": 60, "height": T, "body_name": "Plate"}));
     run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [750, 30, T]}));
     let (r, tilt) = (4.0, 30f64.to_radians());
-    let axis = [tilt.sin(), 0.0, tilt.cos()];
+    let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
     let base = [750.0 - 10.0 * axis[0], 30.0, 1.0 - 10.0 * axis[2]];
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
-    let hole = PI * r * r / tilt.cos() + 2.0 * r * T * tilt.tan();
+    let hole = PI * r * r / tilt.det_cos() + 2.0 * r * T * tilt.det_tan();
     let want = (1500.0 * 60.0 - hole) * T;
     assert!((exact_volume(&s) - want).abs() < 1e-3 * hole * T, "{} vs {want}", exact_volume(&s));
 }
@@ -484,7 +880,7 @@ fn a_rolls_flat_has_lines_where_it_starts_and_ends_and_halfway_between() {
     let mut kinds: Vec<&str> = lines.iter().map(|l| l.0.as_str()).collect();
     kinds.sort_unstable();
     assert_eq!(kinds, ["end", "middle", "start"], "{flat}");
-    let length = |l: &(String, [f64; 2], [f64; 2])| (l.2[0] - l.1[0]).hypot(l.2[1] - l.1[1]);
+    let length = |l: &(String, [f64; 2], [f64; 2])| (l.2[0] - l.1[0]).det_hypot(l.2[1] - l.1[1]);
     assert!(lines.iter().all(|l| (length(l) - 40.0).abs() < 1e-6), "{lines:?}");
     // The middle line lies halfway across the roll's flat, which is half a turn round its neutral
     // surface wide. A roll's neutral surface lies at mid-thickness (K 0.5, not the rule's 0.44):
@@ -537,7 +933,8 @@ fn a_hole_drilled_through_a_roll_is_cut_as_its_shadow() {
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [0, 40, 20], "axis": "Y", "operation": "cut"}));
     // sin(angle) = (r / 48) sin(phi): the rim's length r cos(phi) either side, at each angle.
     let k = r / 48.0;
-    let area = simpson(|phi: f64| 2.0 * r * phi.cos() * k * phi.cos() / (1.0 - (k * phi.sin()).powi(2)).sqrt(), -PI / 2.0, PI / 2.0, 2000);
+    let area =
+        simpson(|phi: f64| 2.0 * r * phi.det_cos() * k * phi.det_cos() / (1.0 - (k * phi.det_sin()).det_powi(2)).sqrt(), -PI / 2.0, PI / 2.0, 2000);
     let want = v0 - roll_prism(area);
     assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{} vs {want}", exact_volume(&s));
 }
@@ -551,7 +948,7 @@ fn a_ball_through_a_roll_is_cut_where_it_turns_edge_on() {
     let v0 = exact_volume(&s);
     run(&mut s, "solid.sphere", json!({"radius": 6, "center": [0, 49, 20], "operation": "cut"}));
     // At height 6 sin(phi) from its middle, its section 6 cos(phi) across, 49 from the axis.
-    let area = simpson(|phi: f64| 2.0 * (6.0 * phi.cos() / 49.0).asin() * 6.0 * phi.cos(), -PI / 2.0, PI / 2.0, 2000);
+    let area = simpson(|phi: f64| 2.0 * (6.0 * phi.det_cos() / 49.0).det_asin() * 6.0 * phi.det_cos(), -PI / 2.0, PI / 2.0, 2000);
     let want = v0 - roll_prism(area);
     assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{} vs {want}", exact_volume(&s));
 }
@@ -564,7 +961,7 @@ fn a_ball_centred_on_a_rolls_face_is_cut_where_it_turns_edge_on() {
     let mut s = half_roll();
     let v0 = exact_volume(&s);
     run(&mut s, "solid.sphere", json!({"radius": 6, "center": [0, 50, 20], "operation": "cut"}));
-    let area = simpson(|phi: f64| 2.0 * (6.0 * phi.cos() / 50.0).asin() * 6.0 * phi.cos(), -PI / 2.0, PI / 2.0, 2000);
+    let area = simpson(|phi: f64| 2.0 * (6.0 * phi.det_cos() / 50.0).det_asin() * 6.0 * phi.det_cos(), -PI / 2.0, PI / 2.0, 2000);
     let want = v0 - roll_prism(area);
     assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{} vs {want}", exact_volume(&s));
 }
@@ -583,9 +980,9 @@ fn spread(s: f64, d: f64) -> f64 {
     } else if edge_on < 48.0 {
         48.0
     } else {
-        return (s / d).asin();
+        return (s / d).det_asin();
     };
-    ((d * d + rho * rho - s * s) / (2.0 * d * rho)).clamp(-1.0, 1.0).acos()
+    ((d * d + rho * rho - s * s) / (2.0 * d * rho)).clamp(-1.0, 1.0).det_acos()
 }
 
 /// Across the tangency: a ball's centre stepped through the roll's outside face, where its fold
@@ -599,7 +996,7 @@ fn a_ball_stepped_through_a_rolls_face_is_cut_alike_either_side() {
         let mut s = half_roll();
         let v0 = exact_volume(&s);
         run(&mut s, "solid.sphere", json!({"radius": 6, "center": [0, d, 20], "operation": "cut"}));
-        let area = simpson(|phi: f64| 2.0 * spread(6.0 * phi.cos(), d) * 6.0 * phi.cos(), -PI / 2.0, PI / 2.0, 20000);
+        let area = simpson(|phi: f64| 2.0 * spread(6.0 * phi.det_cos(), d) * 6.0 * phi.det_cos(), -PI / 2.0, PI / 2.0, 20000);
         let want = v0 - roll_prism(area);
         assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{d}: {} vs {want}", exact_volume(&s));
     }
@@ -624,7 +1021,7 @@ fn shadows_a_sheet_cannot_keep_are_refused_with_the_reason() {
     let v = exact_volume(&s);
     let tilt = 30f64.to_radians();
     let e = s
-        .execute("solid.cylinder", &json!({"radius": 5, "height": 40, "base": [50.0, 20.0 * tilt.sin(), -20.0 * tilt.cos()], "axis": [0.0, -tilt.sin(), tilt.cos()], "operation": "cut"}))
+        .execute("solid.cylinder", &json!({"radius": 5, "height": 40, "base": [50.0, 20.0 * tilt.det_sin(), -20.0 * tilt.det_cos()], "axis": [0.0, -tilt.det_sin(), tilt.det_cos()], "operation": "cut"}))
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
@@ -675,7 +1072,7 @@ impl Flanged {
     /// The sheet with `cuts` drawn on `panel` built: its volume, and the sheet.
     fn cut_on(&self, panel: usize, cuts: Vec<Region2>) -> solidcraft_doc::Result<(f64, solidcraft_doc::SurfaceSheet)> {
         let mut sheet = self.sheet.clone();
-        sheet.sheet.cuts.extend(cuts.into_iter().map(|region| solidcraft_develop::Cut { panel, region }));
+        sheet.sheet.cuts.extend(cuts.into_iter().map(|region| solidcraft_feature_sheet_metal::Cut { panel, region }));
         let body = sheet.build()?;
         Ok((solidcraft_kernel::measure_mass(&body).map_or(f64::NAN, |m| m.volume), sheet))
     }
@@ -752,7 +1149,7 @@ fn a_hole_across_a_tangent_line_is_cut_from_the_plate_and_the_bend() {
     let (w, (v0, _)) = (f.width, f.cut(Vec::new()));
     // Its center 1 into the plate: the cap past the tangent line lies in the bend.
     let (r, d): (f64, f64) = (2.5, 1.0);
-    let cap = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let cap = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
     let across = Region2 { outer: disc(f.at(70.0, -d), r), holes: Vec::new() };
     let inside = Region2 { outer: disc(f.at(20.0, w / 2.0), 1.0), holes: Vec::new() };
     let (v, _) = f.cut(vec![across, inside]);
@@ -799,7 +1196,7 @@ fn a_drill_through_a_bend_is_cut_as_its_shadow() {
     let (r, inside) = (2.0, 10.0);
     let d = std::f64::consts::FRAC_1_SQRT_2;
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [50, 12, 12], "axis": [0, -d, -d], "operation": "cut"}));
-    let removed = simpson(|x: f64| ((r * r - x * x).max(0.0).sqrt() / inside).asin(), -r, r, 20000) * T * (2.0 * inside + T);
+    let removed = simpson(|x: f64| ((r * r - x * x).max(0.0).sqrt() / inside).det_asin(), -r, r, 20000) * T * (2.0 * inside + T);
     let want = v0 - removed;
     assert!((exact_volume(&s) - want).abs() < 1e-5 * removed, "{} vs {want}", exact_volume(&s));
 }
@@ -814,16 +1211,61 @@ fn a_hole_through_a_plate_that_runs_into_its_bend_is_cut_from_both() {
     // Its center 1 into the plate from the tangent line y = 12.
     let (r, d, inside): (f64, f64, f64) = (3.0, 1.0, 10.0);
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 30, "base": [50, 12.0 + d, -5], "axis": "Z", "operation": "cut"}));
-    let cap = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+    let cap = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
     // In the bend, the fiber turned phi meets the drill where its inside end comes within the
     // drill's half chord s of its center: 10 sin phi <= s - 1.
     let reach = (r * r - d * d).sqrt();
     let bend =
-        simpson(|x: f64| (((r * r - x * x).max(0.0).sqrt() - d) / inside).clamp(0.0, 1.0).asin(), -reach, reach, 20000) * T * (2.0 * inside + T)
+        simpson(|x: f64| (((r * r - x * x).max(0.0).sqrt() - d) / inside).clamp(0.0, 1.0).det_asin(), -reach, reach, 20000) * T * (2.0 * inside + T)
             / 2.0;
     let removed = (PI * r * r - cap) * T + bend;
     let want = v0 - removed;
     assert!((exact_volume(&s) - want).abs() < 1e-5 * removed, "{} vs {want}", exact_volume(&s));
+}
+
+/// #15881: a 100 x 60 base flange sketched on XY (2.5 mm sheet up from z = 0, R 2.5, K 0.44)
+/// with a 20 mm flange down from its edge y = 60, and a 12 mm circle sketched on its top at
+/// (50, 56), cut 10 mm down, failed: the cut is square to the plate but runs on through the bend
+/// into the flange. The bend's axis runs along x at y = 55, z = -2.5, its metal 2.5 to 5 from it;
+/// the flange's metal is y 57.5 to 60. The cut takes its shadow: through the plate, the disc's
+/// cap short of the tangent line y = 55; in the bend, each fibre the drill meets, which loses the
+/// drill's widest chord over it; in the flange, down to z = -7.5, the drill's chord at y = 57.5
+/// through its thickness.
+#[test]
+fn a_hole_cut_down_through_a_base_flange_into_its_bend_and_flange_is_cut_from_each() {
+    let mut s = session();
+    rule(&mut s, "Steel", 2.5, 0.44, 2.5, 2.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Outline", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 0]], "height": 20}));
+    let v0 = exact_volume(&s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Hole"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 56], "radius": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Hole", "profiles": [0], "operation": "cut", "direction": "negative", "distance": "10 mm", "exact_regions": true}),
+    );
+    let (r, d, t): (f64, f64, f64) = (6.0, 1.0, 2.5);
+    let cap = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+    // the fibre turned phi from the plate runs from 2.5 to 5 from the axis, y - 56 = rho cos phi - 1
+    // along it; the drill meets it with its chord at the fibre's nearest point to its centre
+    let chord = |phi: f64| {
+        let (near, far) = (2.5 * phi.det_cos() - d, 5.0 * phi.det_cos() - d);
+        let gap = if near <= 0.0 && far >= 0.0 { 0.0 } else { near.abs().min(far.abs()) };
+        2.0 * (r * r - gap * gap).max(0.0).sqrt()
+    };
+    let bend = simpson(chord, 0.0, PI / 2.0, 200_000) * (5.0 * 5.0 - 2.5 * 2.5) / 2.0;
+    let flange = 2.0 * (r * r - 1.5f64.det_powi(2)).sqrt() * 5.0 * t;
+    let removed = cap * t + bend + flange;
+    let v = exact_volume(&s);
+    assert!(((v0 - v) - removed).abs() < 1e-5 * removed, "removed {} vs {removed}", v0 - v);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
 }
 
 /// A drill that stops inside a bend is refused, and the sheet stays as it was.
@@ -977,7 +1419,7 @@ fn a_cut_across_a_bend_from_the_flats_edge_at_a_slant_or_short_of_through_is_ref
     let c = place.point(Vec3::new(f.at(1.0, f.width / 2.0).x, f.at(1.0, f.width / 2.0).y, 0.0));
     let tilt = 30f64.to_radians();
     let along = place.vector(Vec3::new(f.along.x, f.along.y, 0.0));
-    let axis = Vec3::new(0.0, 0.0, tilt.cos()) + along * tilt.sin();
+    let axis = Vec3::new(0.0, 0.0, tilt.det_cos()) + along * tilt.det_sin();
     let base = c - axis * 10.0;
     let drill = json!({"radius": 3, "height": 20, "base": [base.x, base.y, base.z], "axis": [axis.x, axis.y, axis.z], "operation": "cut"});
     let (lo, hi) = edge_notch(&f);
@@ -1019,7 +1461,7 @@ fn a_cut_across_a_bend_from_the_flats_edge_at_a_slant_or_short_of_through_is_ref
 fn cuts_take_what_each_takes_alone_in_any_order_folded_or_flat() {
     let d = std::f64::consts::FRAC_1_SQRT_2;
     let tilt = 30f64.to_radians();
-    let axis = [tilt.sin(), 0.0, tilt.cos()];
+    let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
     // Through the plate to y = 20, the bend's quarter (its axis at y = z = 12) and the flange
     // to z = 20.
     let slot = |x: f64| ("solid.box", json!({"corner": [x, -10, -10], "length": 4, "width": 30, "height": 30, "operation": "cut"}));
@@ -1272,6 +1714,160 @@ fn a_round_hole_just_short_of_a_walls_end_at_a_closed_corner_is_a_hole_of_the_wa
     assert_eq!(after.2, before.2 + 1, "one more cut-out");
 }
 
+/// The tray of #36786: a 100 x 80 base on XY (T 2.5) with a wall 40 high outside each edge, where
+/// Corner Join runs the walls along x = 100 and x = 0 on over the ends of the other two, whole
+/// (`full_overlap`). Those walls were made as long as their edges, y 0..80, and the walls they
+/// cover stand one bend outside the base, so each runs on past its own outline.
+fn overlapping_tray() -> Session {
+    let mut s = session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Sketch1", "body_name": "Plate"}));
+    let edges = json!([[50, 0, 2.5], [100, 40, 2.5], [50, 80, 2.5], [0, 40, 2.5]]);
+    run(&mut s, "sheet.flange", json!({"edges": edges, "height": 40, "position": "outside"}));
+    let edge = |side: &str| format!("F3:bend.inner:F2:side:{side}|F3:top:F2:side:{side}");
+    for covering in ["l2", "l4"] {
+        for covered in ["l1", "l3"] {
+            run(&mut s, "sheet.corner_join", json!({"covering": edge(covering), "covered": edge(covered), "kind": "full_overlap"}));
+        }
+    }
+    s
+}
+
+/// #36786: a cut in the metal an overlap runs on past a wall's own outline takes what it covers.
+/// The wall along x = 100 (see `overlapping_tray`) lies at x 102.5..105 and the two it covers end
+/// at its inside face, so its ends run on by the sheet's thickness, 2.5, from the outline's ends at
+/// y = 82.5 and −2.5 to y = 85 and −5. Each cut goes square through the wall, so the sheet loses
+/// T = 2.5 times what the cut covers of it, folded, and the flat's material loses that area. By
+/// hand, z 20..30 unless given: across the whole overlap from inside the outline, y 82..85, 30 mm²;
+/// in the overlap alone, up to its end (y 83..85) or drawn past it (y 83..90), 20 mm²; short of its
+/// end, y 82..84 and from inside the outline to y 83, 20 and 30 mm²; up to the outline's end,
+/// y 80..82.5, 25 mm²; a round hole of radius 0.8 in the overlap, 0.64π, and one of radius 1 on
+/// the outline's end, π. The other end is the same turned round: y −5..−3, 20 mm².
+#[test]
+fn a_cut_in_the_metal_an_overlap_runs_past_a_walls_outline_takes_what_it_covers() {
+    let whole = overlapping_tray();
+    let (v0, flat0) = (exact_volume(&whole), flat_exact(&whole));
+    let rect = |a: f64, b: f64| ("sketch.rectangle.two_point", json!({"p0": [a, 20], "p1": [b, 30]}));
+    let round = |y: f64, r: f64| ("sketch.circle.center", json!({"center": [y, 25], "radius": r}));
+    // Whether the wall's outline can hold the cut, so that the sheet keeps none of its own.
+    let cases = [
+        ("across the overlap", rect(82.0, 85.0), 30.0, true),
+        ("in the overlap", rect(83.0, 85.0), 20.0, false),
+        ("in the overlap and past it", rect(83.0, 90.0), 20.0, false),
+        ("short of the overlap's end", rect(82.0, 84.0), 20.0, false),
+        ("from inside the outline", rect(80.0, 83.0), 30.0, false),
+        ("up to the outline's end", rect(80.0, 82.5), 25.0, false),
+        ("clear inside the outline", rect(70.0, 80.0), 100.0, true),
+        ("a hole in the overlap", round(83.7, 0.8), 0.64 * PI, false),
+        ("a hole on the outline's end", round(82.5, 1.0), PI, false),
+        ("in the overlap at the other end", rect(-5.0, -3.0), 20.0, false),
+    ];
+    for (what, (command, params), area, in_outline) in cases {
+        let mut s = overlapping_tray();
+        run(&mut s, "sketch.create", json!({"name": "Cut", "plane": {"origin": [105, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, command, params);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 2.5, "direction": "negative", "operation": "cut"}));
+        let (lost, want) = (v0 - exact_volume(&s), 2.5 * area);
+        assert!((lost - want).abs() < 1e-6 * v0, "{what}: the sheet lost {lost} of {want}");
+        let flat = flat_exact(&s);
+        assert!((flat0.0 - flat.0 - area).abs() < 1e-6 * flat0.0, "{what}: the flat lost {} of {area}", flat0.0 - flat.0);
+        assert_eq!(flat.3 == flat0.3, in_outline, "{what}: {} cuts of the sheet's", flat.3);
+    }
+}
+
+/// Two cuts in one overlap (see the test above), one after the other, each take what they cover:
+/// y 83..85 by z 20..30 and by z 32..36, 20 and 8 mm². Unfolded and folded again, the sheet weighs
+/// the same.
+#[test]
+fn two_cuts_in_one_overlap_each_take_what_they_cover() {
+    let mut s = overlapping_tray();
+    let v0 = exact_volume(&s);
+    let mut want = v0;
+    for (name, lo, hi) in [("Low", 20.0, 30.0), ("High", 32.0, 36.0)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [105, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [83, lo], "p1": [85, hi]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": name, "distance": 2.5, "direction": "negative", "operation": "cut"}));
+        want -= 2.5 * 2.0 * (hi - lo);
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * v0, "{name}: {} vs {want}", exact_volume(&s));
+    }
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * v0, "folded again: {} vs {want}", exact_volume(&s));
+}
+
+/// Two countersinks from either side of the wall that meet in the same overlap, or across the end of
+/// the wall's outline, leave metal between them that neither face shows. A cut 2 mm by 10 mm over
+/// both takes it too: all it takes is the holes' and 2 · 10 · 2.5 = 50 mm³ of the sheet as it was.
+#[test]
+fn a_cut_over_opposing_countersinks_in_an_overlap_takes_the_metal_between_them() {
+    let v0 = exact_volume(&overlapping_tray());
+    for (y, cs) in [(83.9, 1.2), (82.4, 1.6)] {
+        let mut s = overlapping_tray();
+        for (x, way, z) in [(105.0, -1.0, 24.6), (102.5, 1.0, 25.4)] {
+            let hole = json!({"position": [x, y, z], "direction": [way, 0, 0], "type": "countersink", "diameter": 0.4,
+                "cs_diameter": cs, "cs_angle": "90 deg", "depth": 2.5});
+            run(&mut s, "solid.hole", hole);
+        }
+        run(&mut s, "sketch.create", json!({"name": "Cut", "plane": {"origin": [105, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [y - 1.0, 20], "p1": [y + 1.0, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 2.5, "direction": "negative", "operation": "cut"}));
+        let lost = v0 - exact_volume(&s);
+        assert!((lost - 50.0).abs() < 1e-6 * v0, "countersinks at y {y}: the sheet lost {lost} of 50");
+    }
+}
+
+/// A cut in the same overlap drawn on the unfolded sheet, x 120..130 by y 83..85, square through
+/// T = 2.5: flat, the sheet loses 2.5 · 20 = 50 mm³, and the wall's flat part keeps its thickness,
+/// so folded again it has lost the same.
+#[test]
+fn a_cut_in_an_overlap_drawn_on_the_flat_takes_what_it_covers() {
+    let mut s = overlapping_tray();
+    let folded = exact_volume(&s);
+    run(&mut s, "sheet.unfold", json!({}));
+    let flat = exact_volume(&s);
+    run(&mut s, "sketch.create", json!({"name": "Cut", "plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [120, 83], "p1": [130, 85]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 2.5, "operation": "cut"}));
+    assert!((flat - exact_volume(&s) - 50.0).abs() < 1e-6 * flat, "flat, it lost {}", flat - exact_volume(&s));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((folded - exact_volume(&s) - 50.0).abs() < 1e-6 * folded, "folded again, it lost {}", folded - exact_volume(&s));
+}
+
+/// #36785: a notch in the end of a wall that overlaps its neighbour (see `overlapping_tray`) is
+/// mirrored to the wall's other end, and with it to the wall across the tray, where the same notch
+/// drawn builds. The notch, y 82..85 by z 20..30, goes square through T = 2.5 and takes the whole
+/// overlap from inside the wall's outline: 75 mm³, and as much each time it is mirrored, 300 in all.
+/// The flat's material loses 30 mm² for each. Unfolded and folded again, the sheet weighs the same.
+#[test]
+fn a_notch_in_an_overlap_mirrors_to_the_walls_other_end() {
+    let mut s = overlapping_tray();
+    let (v0, flat0) = (exact_volume(&s), flat_exact(&s));
+    let lost = |s: &Session, notches: f64| {
+        let (got, want) = (v0 - exact_volume(s), 75.0 * notches);
+        assert!((got - want).abs() < 1e-6 * v0, "{notches} notches: the sheet lost {got} of {want}");
+        let (got, want) = (flat0.0 - flat_exact(s).0, 30.0 * notches);
+        assert!((got - want).abs() < 1e-6 * flat0.0, "{notches} notches: the flat lost {got} of {want}");
+    };
+    run(&mut s, "sketch.create", json!({"name": "Notch", "plane": {"origin": [105, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [82, 20], "p1": [85, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Notch", "distance": 2.5, "direction": "negative", "operation": "cut"}));
+    lost(&s, 1.0);
+    run(&mut s, "solid.mirror", json!({"features": ["Extrude1"], "plane": {"origin": [0, 40, 0], "normal": [0, 1, 0]}}));
+    lost(&s, 2.0);
+    run(&mut s, "solid.mirror", json!({"features": ["Extrude1", "Mirror1"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
+    lost(&s, 4.0);
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    lost(&s, 4.0);
+}
+
 /// A U channel of 3 mm steel bent R5.25 from a contour run 440 along z, with four
 /// blade holes D4.5 drilled through its top web where the web runs into its bend: each hole
 /// crosses the line where the flat web turns tangent into the round. The crossing points sit on
@@ -1384,6 +1980,70 @@ fn press_in_hardware_cuts_its_mounting_hole_and_records_the_hardware() {
     run(&mut s, "sheet.refold", json!({}));
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want);
     assert_eq!(flat_circles(&mut s).len(), 1);
+}
+
+/// #9015: in an inch design, a stud's length `1 - w` (`w` 0.2 in) is saved as 0.8 in (20.32 mm),
+/// what the command answered, and not as 1 mm less 5.08 mm.
+#[test]
+fn a_stud_length_beside_a_parameter_is_saved_as_the_command_read_it() {
+    let mut s = plate();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let reply = run(&mut s, "sheet.hardware", json!({"kind": "stud", "thread": "M4", "length": "1 - w", "position": [30, 30, T]}));
+    let answered = reply["hardware"]["length"].as_f64().unwrap();
+    assert!((answered - 20.32).abs() < 1e-9, "{answered}");
+    let Some(sk) = s.model.state().surface_sheets.first().cloned() else { panic!("the plate is a sheet") };
+    let saved: Vec<Option<f64>> = sk.hardware.iter().map(|h| h.length).collect();
+    assert!(matches!(saved.as_slice(), [Some(l)] if (l - 20.32).abs() < 1e-9), "{saved:?}");
+}
+
+/// #30852: `stud-length-beside-parameter-0.62.0.sc`, saved by 0.62.0: a 100 x 60 x 2 plate made a
+/// sheet, then an inch design with `w` at 0.02 in and an M4 stud of length `1 - w` at (30, 30).
+/// 0.62.0 read the bare 1 in millimetres and kept the stud 0.492 mm long. A window shows that at
+/// once; the rebuild reads 0.98 in (24.892 mm) and says the hardware came out differently. The
+/// plate is the same shape, so it is shown as rebuilt. The same file with its results numbered
+/// as this build numbers them (a build after 0.62.0 and before this reading) is rebuilt too.
+#[test]
+fn a_stud_saved_by_0_62_with_a_length_beside_a_parameter_says_it_came_out_differently() {
+    use std::io::{Read as _, Write as _};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stud-length-beside-parameter-0.62.0.sc");
+    let lengths =
+        |s: &Session| -> Vec<Option<f64>> { s.model.state().surface_sheets.iter().flat_map(|sk| sk.hardware.iter().map(|h| h.length)).collect() };
+    // The same file with each feature's result tag at this build's numbers.
+    let dir = tempfile::tempdir().unwrap();
+    let retagged = dir.path().join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    for file in [path, retagged] {
+        // Checked as 0.62.0's run checked it (each feature), so its model is taken at once.
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert!(matches!(lengths(&s).as_slice(), [Some(l)] if (l - 0.492).abs() < 1e-9), "{file:?} shown as saved: {:?}", lengths(&s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("press-in hardware (Hole1) came out differently"), "{file:?}: {said}");
+        assert!(said.contains("length 0.492 mm saved, 24.892 mm rebuilt"), "{file:?}: {said}");
+        assert!(matches!(lengths(&s).as_slice(), [Some(l)] if (l - 24.892).abs() < 1e-9), "{file:?} rebuilt: {:?}", lengths(&s));
+        assert_eq!(s.doc.features.len(), 3, "{file:?}: the plate is the same shape, nothing is kept as saved");
+    }
 }
 
 /// A stud's or standoff's length is saved with it and does not change the hole; a nut has none.
@@ -1675,7 +2335,7 @@ fn a_mirrored_sheet_copy_keeps_its_hardware() {
 fn hardware_in_a_sheet_drawn_at_an_angle_is_found_through_every_rebuild() {
     let mut s = session();
     rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
-    let (sin, cos) = 33f64.to_radians().sin_cos();
+    let (sin, cos) = 33f64.to_radians().det_sin_cos();
     let turned = |x: f64, y: f64| json!([x * cos - y * sin, x * sin + y * cos]);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Skew"}));
     run(&mut s, "sketch.line", json!({"points": [turned(0.0, 0.0), turned(100.0, 0.0), turned(100.0, 60.0), turned(0.0, 60.0)], "closed": true}));
@@ -1775,7 +2435,7 @@ fn the_flat_pattern_lists_each_hardware_hole() {
 /// Volume removed by a through countersunk hole of bore radius `r`, outer countersink radius `rc`,
 /// included angle `angle_deg` through a flat panel `t` thick.
 fn countersink_volume(r: f64, rc: f64, angle_deg: f64, t: f64) -> f64 {
-    let tan_h = (angle_deg.to_radians() / 2.0).tan();
+    let tan_h = (angle_deg.to_radians() / 2.0).det_tan();
     let cs_depth = ((rc - r) / tan_h).min(t);
     let r_end = (rc - cs_depth * tan_h).max(r);
     let frustum = PI * cs_depth / 3.0 * (rc * rc + rc * r_end + r_end * r_end);
@@ -2008,4 +2668,874 @@ fn cuts_on_a_tear_corner_sheet_far_from_origin_succeed_and_slant_across_bend_is_
         .to_string();
     assert!(err.contains("not supported yet at a slant, on a roll or across a bend"), "{err}");
     assert!((exact_volume(&s) - v).abs() < 1e-6 * v, "sheet changed after refused cut: {} vs {v}", exact_volume(&s));
+}
+
+/// Issue #23743's part: a 1.6 mm rule (R 1, K 0.48), a 100 x 80 plate, a 60 mm wall on its x = 100
+/// edge and an 8 mm lip on the wall's top; two 15 x 5 slots 10 mm up, cut symmetric 300 mm from a
+/// plane through the origin square to the X axis but for a tilt, through the wall. Tilted by
+/// 1e-7 to 2e-5 rad, the slots' walls move less across the thickness than the cut's outline is
+/// joined within: the wall takes the slots as cut-outs, as from the square plane, 2 x (15 x 5 +
+/// pi 2.5²) x 1.6 = 302.832 mm³ from 21229.423.
+#[test]
+fn slots_cut_from_a_plane_a_hair_off_square_go_through_the_wall_as_from_a_square_one() {
+    for tilt in [0.0, 1e-7, 1e-6, 1e-5, 2e-5] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.6 mm", "k_factor": 0.48, "bend_radius": "1 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 40, 0]], "height": "60 mm", "angle": "90 deg", "position": "outside", "flip": true}));
+        run(&mut s, "sheet.flange", json!({"edges": [[101.8, 40, 60]], "height": "8 mm", "angle": "90 deg", "position": "inside"}));
+        assert!((volume(&mut s) - 21229.423).abs() < 1e-3, "{}", volume(&mut s));
+        let plane = json!({"origin": [0, 0, 0], "x_dir": [-2.0 * tilt, 1.0, -tilt], "y_dir": [-tilt, -2.0 * tilt, 1.0]});
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Slots"}));
+        for (a, b) in [(20.0, 35.0), (45.0, 60.0)] {
+            run(&mut s, "sketch.line", json!({"points": [[a, 10.0], [b, 10.0]]}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [b, 12.5], "start": [b, 10.0], "end": [b, 15.0]}));
+            run(&mut s, "sketch.line", json!({"points": [[b, 15.0], [a, 15.0]]}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [a, 12.5], "start": [a, 15.0], "end": [a, 10.0]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Slots", "distance": "300 mm", "direction": "symmetric", "operation": "cut"}));
+        assert!((volume(&mut s) - 20926.591).abs() < 1e-3, "tilt {tilt}: {}", volume(&mut s));
+        assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(2), "tilt {tilt}");
+    }
+}
+
+/// #23744: an R8 corner round whose arc runs tangent a hair inside the plate's edge leaves a step
+/// that short along the edge. Where the step was shorter than half the sewn body's tolerance
+/// (1.2e-4 mm here, so from about 2e-5 to 6e-5 mm), SMLib's check refused the cut; a plain solid
+/// plate took it. The corner is rounded at every offset, and the body takes a later hole.
+#[test]
+fn a_corner_round_tangent_a_hair_inside_the_edge_cuts_and_takes_a_later_hole() {
+    for d in [1e-5, 3e-5, 5e-5, 6e-5, 1e-4] {
+        let mut s = Session::default();
+        s.set_validation(solidcraft_kernel::Validation::EachFeature);
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.6 mm", "k_factor": 0.48, "bend_radius": "1 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        let c = 8.0 + d;
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Corner"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [c, 8.3], "start": [d, 8.3], "end": [c, 0.3]}));
+        run(&mut s, "sketch.line", json!({"points": [[c, 0.3], [c, -8.0], [-8.0, -8.0], [-8.0, 8.3], [d, 8.3]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Corner", "distance": "5 mm", "direction": "symmetric", "operation": "cut"}));
+        let round = 9600.0 - (c * 8.3 - PI * 16.0) * 1.6;
+        assert!((volume(&mut s) - round).abs() < 1e-3, "d {d}: {} vs {round}", volume(&mut s));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [50, 30], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": "5 mm", "direction": "symmetric", "operation": "cut"}));
+        assert!((volume(&mut s) - (round - PI * 9.0 * 1.6)).abs() < 1e-3, "d {d}: {}", volume(&mut s));
+        assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), Some(1), "d {d}");
+    }
+}
+
+/// #19690: a 1 mm sheet whose outline is a closed spline about 1000 mm across has a notch whose
+/// wall passes 0.00002 mm from the point where the spline closes. The notch leaves an edge of
+/// about 1.8e-5 mm there, finer than the sheet body's own tolerance (its size times 1e-7, about
+/// 7.9e-5 mm). Reading a later cut back onto the panel split that edge off the panel's outline
+/// as a loop of its own, and the planar face builder refused it ("planar regions: solidcore
+/// failed (status 1001)"). The sheet is folded, and three holes 0.4 mm deep, of radius 0.2 mm,
+/// each take a pocket of pi 0.2^2 0.4 from the flat panel; moving the body keeps its volume.
+#[test]
+fn holes_in_a_folded_spline_sheet_with_a_notch_a_hair_from_its_seam_are_cut() {
+    let part = |s: &Session| {
+        let st = s.model.state();
+        st.bodies.iter().find(|b| b.name == "Part").map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume))
+    };
+    let mut s = session();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Stock", "thickness": "1.0 mm", "k_factor": 0.44, "bend_radius": "1.0 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"name": "Base", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    let outline = json!([[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [-0.0, -110.0], [329.0, -65.7]]);
+    run(&mut s, "sketch.spline.fit_point", json!({"periodic": true, "points": outline}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Part"}));
+    // the notch's circle passes 0.00002 mm clear of the spline's seam at (500, 0)
+    let notch = json!({"radius": 0.24, "height": 0.5, "base": [499.97444631152314, 0.2386534453952397, 0.5], "axis": "Z", "operation": "cut", "targets": ["Part"]});
+    run(&mut s, "solid.cylinder", notch);
+    run(&mut s, "sheet.fold", json!({"points": [[200.0, -200.0, 1.0], [200.0, 200.0, 1.0]], "angle": "90 deg", "radius": "1.0 mm"}));
+    let folded = part(&s);
+    let pocket = PI * 0.2 * 0.2 * 0.4;
+    let hole =
+        json!({"radius": 0.2, "height": 0.4, "base": [-300.0, -0.6, 0.6], "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Hole1"});
+    run(&mut s, "solid.cylinder", hole);
+    let one = folded - pocket;
+    assert!((part(&s) - one).abs() < 1e-6, "{} vs {one}", part(&s));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [0.0, 1.0, 0.0], "count1": 3, "spacing1": 0.6}));
+    let three = folded - 3.0 * pocket;
+    assert!((part(&s) - three).abs() < 1e-6, "{} vs {three}", part(&s));
+    run(&mut s, "solid.move", json!({"bodies": ["Part"], "axis": [1.0, 0.0, 0.0], "angle": "17 deg", "origin": [0.0, 0.0, 0.0]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Part"], "axis": [0.0, 0.0, 1.0], "angle": "31 deg", "origin": [0.0, 0.0, 0.0]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Part"], "translate": [10000.0, 0.0, 0.0]}));
+    assert!((part(&s) - three).abs() < 1e-6, "moved: {} vs {three}", part(&s));
+}
+
+/// #22817: a small blind hole drilled into a flat 60 x 40 x 1.5 sheet is a pocket of its flat.
+/// The pocket's floor fills the hole in the face it is drilled from: the same circle, one of the
+/// two a rounding larger. Where the floor came out the smaller, the sheet took the two for faces
+/// apart and refused the cut ("the holes take all the material"). The first nine rows are the
+/// sizes and places the issue found refused, drilled from the top; two the issue found built,
+/// where the rounding goes the other way; two drilled from the bottom face.
+#[test]
+fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
+    let t = 1.5;
+    for (center, r, depth, top) in [
+        ([0.0, 0.0], 0.3, 0.6, true),
+        ([0.0, 0.0], 0.3, 0.3, true),
+        ([0.0, 0.0], 0.3, 0.2, true),
+        ([0.0, 0.0], 0.3, 0.15, true),
+        ([0.0, 0.0], 0.3, 0.1, true),
+        ([0.0, 0.0], 0.15, 0.6, true),
+        ([5.0, 3.0], 0.1, 0.6, true),
+        ([5.0, 3.0], 0.9, 0.6, true),
+        ([-18.0, -0.9], 0.3, 0.6, true),
+        ([0.0, 0.0], 0.3, 0.4, true),
+        ([5.0, 3.0], 0.3, 0.6, true),
+        ([0.0, 0.0], 0.3, 0.6, false),
+        ([-18.0, -0.9], 0.3, 0.6, false),
+    ] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Stock", "thickness": "1.5 mm", "k_factor": 0.44, "bend_radius": "1.5 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"name": "Base", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-30, -20], "p1": [30, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Part"}));
+        let base = [center[0], center[1], if top { t - depth } else { 0.0 }];
+        let hole = json!({"radius": r, "height": depth, "base": base, "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Hole1"});
+        let case = format!("centre {center:?}, radius {r}, depth {depth}, from the top {top}");
+        if let Err(e) = s.execute("solid.cylinder", &hole) {
+            panic!("{case}: {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{case}: {m}");
+        // The sheet less the hole. The bound is far above the rounding of the volume integral and
+        // far below the smallest hole here (0.0188 mm³).
+        let want = 60.0 * 40.0 * t - PI * r * r * depth;
+        assert!((volume(&mut s) - want).abs() < 1e-9 * want, "{case}: {} vs {want}", volume(&mut s));
+        let p = pockets(&mut s);
+        assert!(
+            p.len() == 1
+                && p[0]["side"] == (if top { "top" } else { "bottom" })
+                && (p[0]["depth_mm"].as_f64().unwrap_or(f64::NAN) - depth).abs() < 1e-9
+                && p[0]["cutouts"].as_array().is_some_and(Vec::is_empty),
+            "{case}: {p:?}"
+        );
+        assert!(flat_circles(&mut s).is_empty(), "{case}");
+        // The pocket is the hole's circle where the hole is: its outline (a polyline whose
+        // corners lie on the circle, no more than 1e-3 from it between them) round its box's
+        // centre, which lies as far from the flat's centre along each side of the flat as the
+        // hole from the sheet's (the flat may lie turned or seen from its other face).
+        let (lo, hi) = pocket_box(&p[0]);
+        let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+        let outline: Vec<[f64; 2]> =
+            p[0]["outline"].as_array().into_iter().flatten().filter_map(|q| Some([q[0].as_f64()?, q[1].as_f64()?])).collect();
+        assert!(!outline.is_empty() && outline.iter().all(|q| ((q[0] - c[0]).det_hypot(q[1] - c[1]) - r).abs() < 2e-3), "{case}: {outline:?}");
+        let corners: Vec<[f64; 2]> = flat(&mut s)["outline"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|q| Some([q[0].as_f64()?, q[1].as_f64()?]))
+            .collect();
+        let mid = |i: usize| (corners.iter().map(|q| q[i]).fold(f64::MAX, f64::min) + corners.iter().map(|q| q[i]).fold(f64::MIN, f64::max)) / 2.0;
+        assert!(
+            ((c[0] - mid(0)).abs() - center[0].abs()).abs() < 2e-3 && ((c[1] - mid(1)).abs() - center[1].abs()).abs() < 2e-3,
+            "{case}: pocket at {c:?}, flat's centre at {:?}",
+            [mid(0), mid(1)]
+        );
+    }
+}
+
+/// `sheet-slot-equal-halves-0.62.0.sc` was saved by SolidCraft 0.62.0: a 20 x 10 x 1 panel read
+/// with `sheet.recognize`, a 0.2 mm slot cut down its middle, then a flange on the edge at x = 20.
+/// 0.62.0 kept the right half as the panel. The left half is kept now, so the flange's edge is on a
+/// loose piece. Opened, the design says it came out differently and keeps what was saved.
+#[test]
+fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot-halves.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-slot-equal-halves-0.62.0.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    assert!((volume(&mut s) - 231.562).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(volume(&mut s) < 199.0, "rebuilt, the flange has no edge: {}", volume(&mut s));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "and says so");
+}
+
+/// The sheet of `a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened`
+/// without its hole, and with the circle at y = 4 cut through it (derived there).
+fn tangent_hole_volumes() -> (f64, f64) {
+    let whole = 60.0 * (40.0 * 2.5 + PI / 4.0 * 18.75);
+    let n = 8192;
+    let step = PI / f64::from(n);
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let c = (-PI / 2.0 + f64::from(i) * step).det_cos();
+            let weight = if i == 0 || i == n { 1.0 } else { f64::from(2 + 2 * (i % 2)) };
+            weight * c * (((1.0 + c) / 2.5).det_asin() - ((1.0 - c) / 5.0).det_asin())
+        })
+        .sum();
+    let cut = whole - 9.375 * sum * step / 3.0;
+    (whole, cut)
+}
+
+/// #31849: `sheet-cut-tangent-to-bend-refused-0.69.0.sc`, saved by the 0.69.0 release CLI, is a
+/// 60 x 30 x 2.5 sheet with a flange 20 high bent up inside its edge at y = 0 (inner radius 2.5),
+/// and a circle of radius 1 cut through it (`Hole`). The circle's centre was at y = 3.99, which
+/// 0.69.0 cut, and then at y = 4, where it touches the bend line at y = 5 and 0.69.0 refused it.
+///
+/// The bend takes 5 mm of each leg, so the sheet holds 60 (25 + 15) 2.5 mm^3 flat and
+/// 60 pi/4 (5^2 - 2.5^2) in the bend. The cut is square through the thickness: every fibre that
+/// meets the cylinder goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle
+/// u from the bend line, and hold the points y = 5 - r sin u, r in [2.5, 5]. At x = 30 + sin a the
+/// cylinder spans 4 - c .. 4 + c, c = cos a, so the fibres with 5 sin u >= 1 - c and
+/// 2.5 sin u <= 1 + c meet it. A radian of the bend holds (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of
+/// x, and dx = c da (Simpson). Nothing past the bend line is cut. The design opens as saved, the
+/// note says that it came out differently, and Undo shows it cut.
+#[test]
+fn a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened() {
+    let (whole, cut) = tangent_hole_volumes();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-tangent-to-bend-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {} vs {whole}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.name == "Hole" && r.error.is_some()), "0.69.0 refused the cut");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    // The outline's curves in the bend are fitted through points, not held exactly.
+    assert!((volume(&mut opened) - cut).abs() < 5e-3, "rebuilt: {} vs {cut}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
+/// Slanted holes of radius 1.5 through a bend, their axis on the bend line y = 46 or 0.01 mm
+/// beside it. The plate is 100 x 50 x 2 with a flange up at y = 50 (inner radius 2, K 0.5). It
+/// holds 100 (46 + h - 4) 2 mm^3 flat, h the flange's height, and 100 pi/4 (4^2 - 2^2) in the
+/// bend: 17342.4778 mm^3 for h = 40 and 10542.4778 for h = 6. Before #31849 the holes at y = 46 left
+/// 17287.6487 and 10520.5500.
+///
+/// The cut is square through the thickness, so every fibre that meets the cylinder goes. The flat
+/// fibre at (x, y) holds z in 0 .. 2. The bend's fibre at the angle u holds y = 46 + r sin u,
+/// z = 4 - r cos u, r in 2 .. 4. With (a, 0, c) the unit axis, the cylinder is
+/// 2 sqrt(1.5^2 - (y - y0)^2) / |c| wide in x at (y, z), round x = 60 + (z - 8) a / c. What a fibre's
+/// line along x loses is the reach of those widths over the fibre. Summed over y in the flat, at
+/// 2 mm^3 per mm^2, and over u in the bend, at (4^2 - 2^2) / 2 = 6 mm^3 per radian and mm of x
+/// (Simpson), the holes take 54.7487, 54.8380 and 54.9287 mm^3 at y0 = 45.99, 46 and 46.01, and
+/// 21.9301 mm^3 on the 6 mm flange. The outline is fitted through points, its fold in the bend in
+/// steps of 1 mm, which leaves about 0.01 mm^3.
+#[test]
+fn slanted_holes_centred_on_the_bend_line_are_cut() {
+    let steep = [-0.866_025_4, 0.0, -0.5];
+    let upright = [0.277_172_3, 0.0, -0.960_820_2];
+    for (y, height, axis, whole, hole) in [
+        (45.99, "40 mm", steep, 17_342.477_8, 54.748_7),
+        (46.0, "40 mm", steep, 17_342.477_8, 54.838_0),
+        (46.01, "40 mm", steep, 17_342.477_8, 54.928_7),
+        (46.0, "6 mm", upright, 10_542.477_8, 21.930_1),
+    ] {
+        let mut s = session();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "S2", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "2 mm", "gap": "2 mm", "active": true}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 2]], "angle": "90 deg", "height": height}));
+        let before = exact_volume(&s);
+        assert!((before - whole).abs() < 1e-3, "y={y} {height}: {before} vs {whole}");
+        run(&mut s, "solid.cylinder", json!({"base": [60, y, 8], "radius": 1.5, "height": 60, "axis": axis, "operation": "cut"}));
+        let took = before - exact_volume(&s);
+        assert!((took - hole).abs() < 0.02, "y={y} {height}: {took} vs {hole}");
+        let measure = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measure["bodies"][0]["closed"], json!(true), "{measure}");
+    }
+}
+
+/// #31849: slanted holes whose outline in the flat nearly follows their rim, or closes with a step
+/// under a micron long in the middle of the bend. The first two (a hole of radius 1.4 centred
+/// 0.01 mm before the bend line, leaning one way and the other) failed with "a loop whose turning
+/// its area does not decide" when leaning towards +x. The other four lean along the flange and
+/// took the whole bend with them, 952 mm^3 instead of 23. The volumes are summed over the fibres
+/// as in the test above; a hole leaning along the flange also starts inside the sheet, so a fibre
+/// counts where it meets the cylinder past its base.
+#[test]
+fn slanted_holes_near_the_bend_line_keep_the_bend() {
+    let (diagonal, shallow) = ([0.0, FRAC_1_SQRT_2, -FRAC_1_SQRT_2], [0.0, 0.866_025_4, -0.5]);
+    let lean = 0.277_170_43;
+    for (width, height, base, radius, axis, hole) in [
+        (120, 40, [60.0, 45.99, 8.0], 1.4, [lean, 0.0, -0.960_820_77], 19.0917),
+        (120, 40, [60.0, 45.99, 8.0], 1.4, [-lean, 0.0, -0.960_820_77], 19.0917),
+        (100, 20, [60.0, 44.0, 4.0], 1.5, diagonal, 23.1509),
+        (100, 6, [60.0, 45.0, 4.4], 1.5, shallow, 22.7009),
+        (100, 20, [60.0, 45.0, 4.79], 2.57, diagonal, 65.3712),
+        (100, 40, [60.0, 46.0, 2.52], 3.19, shallow, 78.0232),
+    ] {
+        let mut s = session();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "S2", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "2 mm", "gap": "2 mm", "active": true}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [width, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 2]], "angle": "90 deg", "height": format!("{height} mm")}));
+        let before = exact_volume(&s);
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": radius, "height": 60, "axis": axis, "operation": "cut"}));
+        let took = before - exact_volume(&s);
+        assert!((took - hole).abs() < 0.02, "{base:?} along {axis:?}: {took} vs {hole}");
+        let measure = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measure["bodies"][0]["closed"], json!(true), "{measure}");
+    }
+}
+
+/// #31849: slanted holes whose outline crosses a bend line on a run of pieces a ten-thousandth of a
+/// millimetre long. The flat cut lost the whole bend there, once the wall too, 4971 mm^3 for a hole
+/// of 37. The first five are cut right, where main lost the bend as well (570 mm^3 and more), and
+/// must stay so. The others may be refused, with the sheet as it was, until the flat cut is right.
+/// The volumes are summed over the fibres as in the test above.
+#[test]
+fn a_slanted_hole_never_takes_the_bend_with_it() {
+    for (must_cut, height, base, radius, axis, hole) in [
+        (true, 40, [60.0, 46.0, 4.0], 1.83, [-0.347_580_2, 0.602_026_6, -0.718_854_7], 38.6932),
+        (true, 20, [60.0, 45.99, 5.05], 2.02, [-0.584_020_9, 0.472_930_8, -0.659_739_4], 59.4489),
+        (true, 20, [60.0, 45.0, 7.59], 1.86, [0.629_687_9, 0.502_673_3, -0.592_294_5], 53.9768),
+        (true, 40, [60.0, 45.99, 4.0], 1.86, [0.304_410_4, 0.749_672_4, -0.587_644], 38.788),
+        (true, 20, [60.0, 45.99, 4.0], 1.56, [-0.536_323_3, 0.536_323_3, -0.651_701_4], 33.8559),
+        (false, 20, [60.0, 46.0, 8.0], 1.5, [-0.594_687_301_590_615_8, 0.594_687_301_590_615_9, -0.541_012_039_287_245_3], 36.9662),
+        (false, 20, [60.0, 45.99, 8.0], 1.6, [-0.582_589_5, 0.603_289_1, -0.544_639], 40.1513),
+        (false, 40, [60.0, 46.06, 6.04], 1.66, [-0.373_667_2, 0.647_210_6, -0.664_448_1], 32.9176),
+        (false, 20, [60.0, 45.0, 4.0], 1.46, [0.504_257_7, 0.504_257_7, -0.701_033_7], 27.0174),
+        (false, 20, [60.0, 45.0, 4.0], 1.25, [0.490_842_4, 0.490_842_4, -0.719_824_6], 20.2105),
+    ] {
+        let mut s = session();
+        rule(&mut s, "S2", 2.0, 0.5, 2.0, 2.0);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [120, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 2]], "angle": "90 deg", "height": height}));
+        let before = exact_volume(&s);
+        let made = s.execute("solid.cylinder", &json!({"base": base, "radius": radius, "height": 60, "axis": axis, "operation": "cut"}));
+        assert!(made.is_ok() || !must_cut, "{base:?} along {axis:?}: {made:?}");
+        let (took, want) = (before - exact_volume(&s), if made.is_ok() { hole } else { 0.0 });
+        assert!((took - want).abs() < 0.1, "{base:?} along {axis:?}: {took} vs {want}, {made:?}");
+    }
+}
+
+/// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet
+/// of the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then
+/// a circle of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter
+/// set to 4 mm. 0.70.0 refused `Hole` there and still built `Hole2`: the sheet less pi 9 2.5. The
+/// design opens as saved, the note says that it came out differently, and Undo shows both holes.
+#[test]
+fn a_hole_after_a_cut_tangent_to_the_bend_line_is_kept_when_a_0_70_0_design_is_opened() {
+    let (whole, cut) = tangent_hole_volumes();
+    let hole = PI * 9.0 * 2.5;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-tangent-then-hole-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = whole - hole;
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.70.0 saved it: {} vs {saved}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.name == "Hole" && r.error.is_some()), "0.70.0 refused the cut");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    // The outline's curves in the bend are fitted through points, not held exactly.
+    let both = cut - hole;
+    assert!((volume(&mut opened) - both).abs() < 5e-3, "rebuilt: {} vs {both}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
+/// A Base Flange is a lone panel: a slot down its middle leaves two equal halves, and the panel
+/// keeps the left one, so a flange goes on the edge at x = 0 (the right half's was kept before).
+#[test]
+fn a_slot_down_a_base_flange_keeps_its_left_half() {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    engrave(&mut s, "Slot", 5.0, [9.9, -1.0], [10.1, 11.0], 10.0, true);
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 5, T]], "height": 5}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// A 100 x 50 base, T 2, R 2, K 0.5, with a 90° wall 40 high on y = 50.
+/// The base keeps y 0..46, the bend is the quarter annulus y 46..50, and the
+/// wall's flat leg is 36 high (z 4..40), so the part holds 16400 + 300π mm³.
+fn bent_wall() -> Session {
+    bent_wall_of("40 mm")
+}
+
+fn bent_wall_of(height: &str) -> Session {
+    let mut s = session();
+    // The rule's gap defaults to the thickness. One wall has no corner to close, so the gap
+    // takes nothing from the solid. A gap of 0 is refused.
+    rule(&mut s, "S2", T, 0.5, 2.0, T);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, T]], "angle": "90 deg", "height": height}));
+    s
+}
+
+fn plate_bounds(s: &Session) -> (f64, f64, f64, f64) {
+    let state = s.model.state();
+    let body = &state.bodies.iter().find(|b| b.name == "Plate").expect("Plate").body;
+    let o = body.outline_bounds();
+    (o.min.y, o.max.y, o.max.z, o.min.z)
+}
+
+/// #34075: a window through the base and the bend, with one wall exactly on the
+/// upright wall's inside face (y = 48), keeps that wall. The cut takes the base
+/// under the window (20 × 16 × 2) and the bend under it (20 × π/4 × (4² − 2²)),
+/// 640 + 60π, and leaves 15760 + 240π. The mirrored window, through the upright
+/// wall and the bend with its floor exactly on the base's top (z = 2), takes the
+/// same amount and keeps the base.
+#[test]
+fn a_cut_across_a_bend_that_lands_on_the_next_face_keeps_that_wall() {
+    let whole = 16400.0 + 300.0 * PI;
+    let want = 15760.0 + 240.0 * PI;
+    let mut up = bent_wall();
+    let before = exact_volume(&up);
+    assert!((before - whole).abs() < 1e-6 * whole, "before the cut: {before} vs {whole}");
+    run(&mut up, "solid.box", json!({"corner": [40, 30, -10], "length": 20, "width": 18, "height": 20, "operation": "cut", "name": "Cut"}));
+    let got = exact_volume(&up);
+    assert!((got - want).abs() < 1e-4 * want, "the upright wall stays: {got} vs {want}");
+    let (_, max_y, max_z, _) = plate_bounds(&up);
+    assert!((max_z - 40.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
+
+    let mut side = bent_wall();
+    run(&mut side, "solid.box", json!({"corner": [40, 46, 2], "length": 20, "width": 9, "height": 18, "operation": "cut", "name": "Cut"}));
+    let got = exact_volume(&side);
+    assert!((got - want).abs() < 1e-4 * want, "the base stays: {got} vs {want}");
+    let (min_y, _, max_z, _) = plate_bounds(&side);
+    assert!(min_y.abs() < 1e-6 && (max_z - 40.0).abs() < 1e-6, "the base still lies on y = 0: y {min_y} z {max_z}");
+}
+
+/// The same window on a flange 6 mm high. Its flat leg is then the sheet's thickness, 2 mm, so
+/// the width check would take the wall for a bore's band. The wall lies in the shadow as a whole,
+/// and stays. Before the cut the part holds 9600 + 300π. The cut takes 640 + 60π and leaves
+/// 8960 + 240π.
+#[test]
+fn a_cut_that_lands_on_a_6_mm_wall_keeps_that_wall() {
+    let want = 8960.0 + 240.0 * PI;
+    let mut s = bent_wall_of("6 mm");
+    let before = exact_volume(&s);
+    let whole = 9600.0 + 300.0 * PI;
+    assert!((before - whole).abs() < 1e-6 * whole, "before the cut: {before} vs {whole}");
+    run(&mut s, "solid.box", json!({"corner": [40, 30, -10], "length": 20, "width": 18, "height": 20, "operation": "cut", "name": "Cut"}));
+    let got = exact_volume(&s);
+    assert!((got - want).abs() < 1e-4 * want, "the short wall stays: {got} vs {want}");
+    let (_, max_y, max_z, _) = plate_bounds(&s);
+    assert!((max_z - 6.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
+}
+
+/// A slanted hole through the bend of [`bent_wall`]. SolidCraft 0.69.0 and main both build it and
+/// measure 17287.6487 mm³. A region step that cannot work the shadow out keeps the shadow, so
+/// this cut still builds.
+#[test]
+fn a_slanted_hole_through_the_bend_builds_as_before() {
+    let mut s = bent_wall();
+    run(&mut s, "solid.cylinder", json!({"base": [60, 46, 8], "radius": 1.5, "height": 60, "axis": [-0.8660254, 0, -0.5], "operation": "cut"}));
+    let got = exact_volume(&s);
+    let want = 17287.6487;
+    assert!((got - want).abs() < 1e-3, "the slanted hole builds: {got} vs {want}");
+    let (_, max_y, max_z, _) = plate_bounds(&s);
+    assert!((max_z - 40.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
+}
+
+/// `sheet-cut-on-face-0.69.0.sc` was saved by the released SolidCraft 0.69.0 from [`bent_wall`]
+/// with the window of [`a_cut_across_a_bend_that_lands_on_the_next_face_keeps_that_wall`]. That
+/// release took the upright wall: 8560 + 240π mm³. Opened now, the design is shown as saved at
+/// first, the rebuild says the plate came out differently and keeps it as saved, and Undo shows
+/// the wall kept, 15760 + 240π mm³.
+#[test]
+fn a_cut_on_the_next_face_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-on-face-0.69.0.sc");
+    let saved_want = 8560.0 + 240.0 * PI;
+    let rebuilt_want = 15760.0 + 240.0 * PI;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = exact_volume(&opened);
+    assert!((saved - saved_want).abs() < 1e-4 * saved_want, "shown as 0.69.0 saved it: {saved} vs {saved_want}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = exact_volume(&opened);
+    assert!((rebuilt - rebuilt_want).abs() < 1e-4 * rebuilt_want, "rebuilt, the wall stays: {rebuilt} vs {rebuilt_want}");
+}
+
+/// Cuts across a bend that reach the sheet's outline (#21602, #24897) are closed along the flat's
+/// outline, on the hole's side, and take what they cut: a box notch from the plate's edge out
+/// through the flange's top, a cut from a bend's end face along the bend, and a drill down through
+/// the plate, its bend and out through the flange's end. Unfolded and folded again, the sheet
+/// keeps them.
+#[test]
+fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
+    // 1. The flange runs the whole edge y = 0, so the sheet's section is the same all along x: the
+    // notch x 45 to 55, y up to 5, takes 10 / 100 of the body but the plate from y = 5 to 60.
+    {
+        let mut s = plate();
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+        let v0 = exact_volume(&s);
+        run(&mut s, "solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
+        let v1 = exact_volume(&s);
+        let removed = v0 / 10.0 - 10.0 * 55.0 * T;
+        assert!(((v0 - v1) - removed).abs() < 1e-6 * v0, "removed {} vs {removed}", v0 - v1);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&s));
+    }
+
+    // 2. Cut starting on a bend's planar end face and running along the bend (#21602).
+    {
+        let mut s = session();
+        rule(&mut s, "Steel", 2.5, 0.44, 2.5, 2.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Outline", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 0]], "height": 20}));
+        let v0 = exact_volume(&s);
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        run(&mut s, "solid.extrude", json!({"face": [0.0, 55.0 + 3.75 * d, -2.5 + 3.75 * d], "distance": "-4.5 mm", "operation": "cut"}));
+        let v1 = exact_volume(&s);
+        let removed_want = 4.5 * (PI / 4.0) * (5.0 * 5.0 - 2.5 * 2.5);
+        assert!(((v0 - v1) - removed_want).abs() < 1e-3, "removed {} vs {removed_want}", v0 - v1);
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&s));
+    }
+
+    // 3. #24897: the drill of `a_hole_cut_down_through_a_base_flange_into_its_bend_and_flange_is_cut_from_each`
+    // (12 mm at (50, 56), square to the plate) cut 20 deep, on a 10 mm flange: it leaves through
+    // the flange's end. It takes the same shadow: the disc's cap short of the tangent line y = 55
+    // through the plate, each fibre of the bend it meets, and its chord at y = 57.5 all down the
+    // flange, whose length is read from the section, the same all along x.
+    {
+        let mut s = session();
+        rule(&mut s, "Steel", 2.5, 0.44, 2.5, 2.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Outline", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 0]], "height": 10}));
+        let v0 = exact_volume(&s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [50, 56], "radius": 6}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Hole", "profiles": [0], "operation": "cut", "direction": "negative", "distance": "20 mm", "exact_regions": true}),
+        );
+        let v1 = exact_volume(&s);
+        let (r, d, t): (f64, f64, f64) = (6.0, 1.0, 2.5);
+        let cap = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+        let chord = |phi: f64| {
+            let (near, far) = (2.5 * phi.det_cos() - d, 5.0 * phi.det_cos() - d);
+            let gap = if near <= 0.0 && far >= 0.0 { 0.0 } else { near.abs().min(far.abs()) };
+            2.0 * (r * r - gap * gap).max(0.0).sqrt()
+        };
+        let bend = simpson(chord, 0.0, PI / 2.0, 200_000) * (5.0 * 5.0 - 2.5 * 2.5) / 2.0;
+        let flange_len = (v0 / 100.0 - 55.0 * t - PI / 4.0 * (5.0 * 5.0 - 2.5 * 2.5)) / t;
+        let removed = cap * t + bend + 2.0 * (r * r - 1.5f64.det_powi(2)).sqrt() * flange_len * t;
+        assert!(((v0 - v1) - removed).abs() < 1e-5 * removed, "removed {} vs {removed}", v0 - v1);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&s));
+    }
+}
+
+/// A contour flange of a 40 mm line and a quarter arc of radius 20, 60 wide, T 2, K 0.5 and
+/// R 2, laid flat. The arc is a roll: its inner radius is 20 - 2 = 18 and its neutral one 19, so
+/// the flat is 40 + 19 π/2 long, and the roll lies from x = 40 to that end.
+fn rolled_end_laid_flat() -> Session {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.5, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, -20], "start": [40, 0], "end": [60, -20], "clockwise": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let contour = json!({"type": "contour", "sketch": "Section", "curves": ["l1", "a1"], "distance": 60, "body_name": "Plate"});
+    run(&mut s, "sheet.flange", contour);
+    run(&mut s, "sheet.unfold", json!({}));
+    s
+}
+
+/// The flat length of [`rolled_end_laid_flat`].
+const ROLLED_END: f64 = 40.0 + 19.0 * PI / 2.0;
+
+/// A cut through a sheet laid flat that stays on an unrolled roll, clear of the flat panel beside
+/// it, is kept: a hole of the flat, or a notch out over its end, and folded again. It was refused
+/// as reaching a bend or a seam; one across the tangent line at x = 40 was already kept. Each is
+/// 20 wide, and takes its length up to the end of the sheet.
+#[test]
+fn a_cut_within_a_roll_laid_flat_is_kept() {
+    let flat_area = 60.0 * ROLLED_END;
+    // From, to, the length it takes, and the cut-outs it leaves in the flat: over the end it is a
+    // notch of the outline.
+    for (x0, x1, length, holes) in [(50.0, 60.0, 10.0, 1), (60.0, 75.0, ROLLED_END - 60.0, 0), (30.0, 55.0, 25.0, 1)] {
+        let mut s = rolled_end_laid_flat();
+        let v0 = exact_volume(&s);
+        assert!((v0 - flat_area * T).abs() < 1e-6 * v0, "{v0}");
+        engrave(&mut s, "Notch", T, [x0, 20.0], [x1, 40.0], T, true);
+        let want = v0 - length * 20.0 * T;
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{x0}: {} vs {want}", exact_volume(&s));
+        let (area, cutouts) = flat_outline(&mut s);
+        let outline = if holes == 0 { flat_area - length * 20.0 } else { flat_area };
+        assert!((area - outline).abs() < 1e-6 * outline && cutouts == holes, "{x0}: {area} vs {outline}, {cutouts}");
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{x0}, refolded: {} vs {want}", exact_volume(&s));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    }
+}
+
+/// Text cut through a sheet laid flat stays lettering in the flat DXF on a roll, wholly (x from
+/// about 49 to 55) or across the tangent line at x = 40 (from about 38 to 44). An H has 12
+/// straight edges, all on layer TEXT and none on CUT.
+#[test]
+fn text_cut_on_a_roll_laid_flat_stays_lettering() {
+    for x in [48, 37] {
+        let mut s = rolled_end_laid_flat();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": T, "name": "Mark"}));
+        run(&mut s, "sketch.text", json!({"text": "H", "at": [x, 25], "height": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Mark", "distance": T, "operation": "cut", "direction": "negative"}));
+        let out = run(&mut s, "sheet.export_dxf", json!({}));
+        let codes: Vec<&str> = out["dxf"].as_str().unwrap_or_default().lines().map(str::trim).collect();
+        let (mut entity, mut text, mut cut) = ("", 0, 0);
+        for pair in codes.chunks(2) {
+            match pair {
+                ["0", kind] => entity = kind,
+                ["8", "TEXT"] if entity == "LINE" => text += 1,
+                ["8", "CUT"] if entity == "LINE" => cut += 1,
+                _ => {}
+            }
+        }
+        assert_eq!((text, cut), (12, 0), "at {x}");
+    }
+}
+
+/// A pocket on the roll of a sheet laid flat has nowhere in the sheet: still refused, and the
+/// sheet stays as it was.
+#[test]
+fn a_pocket_within_a_roll_laid_flat_is_refused() {
+    let mut s = rolled_end_laid_flat();
+    let v = exact_volume(&s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": T, "name": "Pocket"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 20], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let p = json!({"sketch": "Pocket", "distance": 1, "operation": "cut", "direction": "negative"});
+    let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.ends_with("can't be kept in the sheet yet: it reaches a bend or a seam"), "{e}");
+    assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "the sheet changed");
+}
+
+/// `sheet-cut-on-a-roll-laid-flat-0.69.0.sc` was saved by the released SolidCraft 0.69.0
+/// (`solidcraft-cli run`, headless) from [`rolled_end_laid_flat`] (its body `S`), a box cut 10
+/// long and 20 wide at x = 50 on the roll, and a refold. That release refused the cut, so the
+/// sheet was saved whole. Opened now, it is shown as saved, the rebuild says the sheet came out
+/// differently and keeps it, and Undo shows the cut, 10 · 20 · 2 mm³.
+#[test]
+fn a_cut_on_a_roll_laid_flat_that_0_69_0_refused_says_it_came_out_differently() {
+    let whole = 60.0 * ROLLED_END * T;
+    let volume =
+        |s: &Session| s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-on-a-roll-laid-flat-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&s) - whole).abs() < 1e-6 * whole, "shown as 0.69.0 saved it: {} vs {whole}", volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&s) - whole).abs() < 1e-6 * whole, "kept as saved: {} vs {whole}", volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    let cut = whole - 10.0 * 20.0 * T;
+    assert!((volume(&s) - cut).abs() < 1e-6 * cut, "rebuilt: {} vs {cut}", volume(&s));
+}
+
+/// A circle of radius 1 at y = 4, or of radius 0.75 at y = 4.25, touches the bend/web line at
+/// y = 5. Tangency must complete just as the neighbouring crossing and disjoint cuts do, and
+/// leave a body that can be cut again. A circle of radius 1.1 at y = 3.89 stops 0.01 short.
+#[test]
+fn an_extrude_cut_tangent_to_the_bend_line_completes() {
+    for (y, radius) in [(3.89, 1.1), (3.99, 1.0), (4.01, 1.0), (4.0, 1.0), (4.25, 0.75), (4.1, 0.9), (3.75, 1.25)] {
+        let mut s = session();
+        let volume = |s: &Session| solidcraft_kernel::measure_mass(&s.model.state().bodies.first().unwrap().body).unwrap().volume;
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[30, 0, 2]], "height": "20 mm", "angle": "90 deg", "position": "inside"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [30, y], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = volume(&s);
+        run(&mut s, "solid.extrude", json!({"distance": "9 mm", "operation": "cut"}));
+        // The sheet's cut is square through its thickness: every fibre that meets the cylinder
+        // goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle u from
+        // the fibre at the bend line, and hold the points y = 5 - r sin u, r in [2.5, 5]. At
+        // x = 30 + radius sin a the cylinder spans y - c .. y + c, c = radius cos a, so the fibres meeting it
+        // have 5 sin u >= 5 - y - c and 2.5 sin u <= 5 - y + c. A radian of the bend holds
+        // (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of x. Past the bend line (y = 5) the 2.5 mm
+        // web loses y + c - 5 of its width. Summed over x, dx = c da (Simpson).
+        let n = 8192;
+        let h = PI / n as f64;
+        let mut integral = 0.0;
+        for i in 0..=n {
+            let a = -PI / 2.0 + i as f64 * h;
+            let c = radius * a.det_cos();
+            let bend = ((5.0 - y + c) / 2.5).det_asin() - ((5.0 - y - c).max(0.0) / 5.0).det_asin();
+            let web = (y + c - 5.0).max(0.0);
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 0 {
+                2.0
+            } else {
+                4.0
+            };
+            integral += weight * c * (9.375 * bend + 2.5 * web);
+        }
+        let expected = before - integral * h / 3.0;
+        // The outline's curves in the bend are fitted through points, not held exactly.
+        assert!((volume(&s) - expected).abs() < 5e-3, "y={y} r={radius}: {} vs {expected}", volume(&s));
+        let measure = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measure["bodies"][0]["closed"], json!(true), "{measure}");
+        // The body is fit to be cut again: a hole of radius 3 in the flat part takes pi 9 2.5.
+        let cut_once = volume(&s);
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [15, 20], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "9 mm", "operation": "cut"}));
+        let hole = PI * 9.0 * 2.5;
+        assert!((cut_once - volume(&s) - hole).abs() < 1e-3, "y={y} r={radius}: {} vs {hole}", cut_once - volume(&s));
+        // And rounded: a fillet of radius 3 on the flat part's corner takes (1 - pi/4) 9 2.5.
+        let cut_twice = volume(&s);
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 30, 1.25]], "radius": 3}));
+        let round = (1.0 - PI / 4.0) * 9.0 * 2.5;
+        assert!((cut_twice - volume(&s) - round).abs() < 1e-3, "y={y} r={radius}: {} vs {round}", cut_twice - volume(&s));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "y={y} r={radius}: {:?}", s.model.results);
+    }
+}
+
+/// A 100 x 60 plate of 1 mm sheet with a 30 high flange on y = 0, bent R 2 (K 0.44): the bend is
+/// the quarter ring between radius 2 and 3 about y = z = 3.
+fn thin_bend() -> Session {
+    bend_of(1.0, 0.44, 2.0)
+}
+
+/// [`thin_bend`]'s plate and flange, of sheet `t` thick, bent `radius` with K-factor `k`.
+fn bend_of(t: f64, k: f64, radius: f64) -> Session {
+    let mut s = session();
+    rule(&mut s, "Q", t, k, radius, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t]], "height": 30}));
+    s
+}
+
+/// #38758: two 6 mm holes straight down through a bend, 4.5 apart, took the whole bend without a
+/// message. The part keeps the bend: the second hole is refused, as 0.70.0 refused it, or cut
+/// right, at 8486.63 mm³ (integrated apart from the kernel). Boxes that really take the bend,
+/// both sides of a 10 mm stretch and then the stretch, still do: they leave 5700 - 90·3 - 10·2 mm³
+/// of the plate and 2700 - 90·3 - 10·2 of the flange.
+#[test]
+fn overlapping_holes_through_a_bend_never_take_the_whole_bend() {
+    let hole = |x: f64| json!({"radius": 3, "height": 43, "base": [x, 3, -10], "axis": "Z", "operation": "cut"});
+    let whole = 100.0 * 57.0 + 100.0 * 27.0 + 100.0 * PI / 4.0 * 5.0;
+    let mut s = thin_bend();
+    assert!((exact_volume(&s) - whole).abs() < 1e-6 * whole);
+    run(&mut s, "solid.cylinder", hole(40.0));
+    let one = exact_volume(&s);
+    match s.execute("solid.cylinder", &hole(44.5)) {
+        Ok(_) => assert!((exact_volume(&s) - 8486.63).abs() < 0.05, "{}", exact_volume(&s)),
+        Err(e) => {
+            assert!(e.to_string().contains("would take bend 1"), "{e}");
+            assert!((exact_volume(&s) - one).abs() < 1e-9 * one, "the part stays as it was");
+        }
+    }
+
+    let mut s = thin_bend();
+    for (x, length, to) in [(-5.0, 45.0, 6.0), (50.0, 55.0, 6.0), (38.0, 14.0, 5.0)] {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, -5], "length": length, "width": to + 5.0, "height": to + 5.0, "operation": "cut"}));
+    }
+    assert!((exact_volume(&s) - 7820.0).abs() < 1e-6 * 7820.0, "{}", exact_volume(&s));
+}
+
+/// Small holes straight down through a bend, each with its outline a hair from a point where the
+/// bend is looked at for being lost (#38758): they are cut as before. The volumes are worked out
+/// apart from the kernel.
+#[test]
+fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
+    for (t, k, radius, r, at, want) in
+        [(1.0, 0.44, 2.0, 0.2, [70.893751, 2.24054487], 8792.425), (3.0, 0.5, 10.0, 0.4, [64.45375, 3.0628779], 24558.625)]
+    {
+        let mut s = bend_of(t, k, radius);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": r, "height": radius + t + 40.0, "base": [at[0], at[1], -10], "axis": "Z", "operation": "cut"}),
+        );
+        assert!((exact_volume(&s) - want).abs() < 0.01, "{} vs {want}", exact_volume(&s));
+    }
+}
+
+/// #38758: two holes inside a bend of radius 10, whose outlines are right but which lost the whole
+/// bend as they were cut from the flat, in 0.70.0 too. Refused, or cut right, at 8319.935 mm³
+/// (integrated apart from the kernel). `sheet-cut-loses-a-bend-0.70.0.sc` is that part saved by the
+/// 0.70.0 release, in three pieces: it opens as saved, says that it came out differently, and Undo
+/// shows it with its bend.
+#[test]
+fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
+    let mut s = bend_of(1.0, 0.33, 10.0);
+    let hole = |x: f64, r: f64| json!({"radius": r, "height": 51, "base": [x, 3.441, -10], "axis": "Z", "operation": "cut"});
+    run(&mut s, "solid.cylinder", hole(30.0, 2.19));
+    let one = exact_volume(&s);
+    let rebuilt = match s.execute("solid.cylinder", &hole(34.945, 2.76)) {
+        Ok(_) => 8319.935,
+        Err(e) => {
+            assert!(e.to_string().contains("would take bend 1"), "{e}");
+            one
+        }
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-loses-a-bend-0.70.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 6751.0534;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
 }

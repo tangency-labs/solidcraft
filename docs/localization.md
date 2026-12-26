@@ -1,7 +1,7 @@
 # UI localization
 
-SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Croatian, Italian,
-Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
+SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, Greek, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
+Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Slovak, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
 embedded catalog and one registration there; the preferences selector and validation use the same
 registry.
 
@@ -17,10 +17,41 @@ words on every PC.
 
 `assets/locales/en.json` defines stable message IDs and English fallback text.
 Keep IDs when changing wording. Other catalogs use the same IDs; missing messages fall back
-to English. Use `app.tr("ui.preferences")` for static messages and
-`Locale::format` for full sentences with named placeholders. Translate the entire sentence,
-including punctuation, so a translator can reorder its arguments. Placeholder values are
-inserted literally, even if a document name contains braces.
+to English. Translate the entire sentence, including punctuation, so a translator can reorder
+its arguments. Placeholder values are inserted literally, even if a document name contains braces.
+
+A message is read with `tr!`, which takes its id as written in the catalog:
+
+| | |
+|---|---|
+| `tr!("ui.preferences")` | the text, in the language of the thread that draws |
+| `tr!(app, "ui.preferences")` | the text, in the app's language (or a `Locale`'s) |
+| `tr!("recovery.days_ago", count = &days)` | the text with its placeholders filled; with `app` first, in the app's language |
+| `template!("prefs.export_name_hint")` | the text unfilled, for the few places that want the template itself |
+| `msg!("ui.visible")` | the message, to keep and read later with `tr(msg)` |
+
+The id is checked when the crate compiles, against the English catalog (`en.json`, the shared
+`crates/ui-text/locales/en.json` and the pending files). An id no catalog has, a placeholder
+left without a value and a name the message does not have all stop the build at the call, the
+first with the nearest id. Only English is read then: another language lacking the message is
+still found by `cargo xtask i18n` and the catalogs' tests.
+
+The UI kit (`crates/ui-kit`) is the exception: a shared crate cannot be checked against one
+app's catalog, so its few literal ids are read with `tr_by_id` and checked by the catalogs'
+tests.
+
+`tr` itself takes only what `msg!` made, so `app.tr("ui.preferences")` does not compile. An
+id that is built at run time (a command's label, a row of a table) is read with `tr_by_id`
+(`Locale::text`), and with `Locale::format` for its placeholders; nothing checks such an id
+until it runs, so keep it for ids that cannot be written out.
+
+What the macros put in the program is not the id but its place among the English catalog's
+sorted ids (`solidcraft_ui_text::numbered`). The build packs each catalog as a table of its
+texts in that order, and every catalog but English is embedded as its table alone, without its
+JSON: an id is in the program at most twice (the English catalog's, and the macro's beside its
+place), not once per language. The macro's copy names a message no catalog has, before any
+catalog is installed too, so it never reads as nothing. The tests read every catalog's JSON, and one compares each table with
+it, message by message.
 
 The English-label adapter (`app.tr_label`) supports existing engine and UI tables. It maps
 display text to a message ID, then uses the same catalog lookup. New UI messages should use
@@ -61,7 +92,7 @@ that looks untranslated. Two guards catch that in the build:
 
 - `every_complete_catalog_carries_every_english_message` — adding a key to `en.json`
   without giving it to a complete catalog fails the tests. English is the source catalog,
-  Arabic, Hebrew, Japanese and Chinese are delivered complete; Bosnian, Croatian, Serbian, Georgian and Latvian carry
+  Arabic, Hebrew, Japanese and Chinese are delivered complete; Bosnian, Croatian, Serbian, Georgian, Greek, Latvian and Slovak carry
   every English message today but are not held to it, so a new label may follow later in them; Danish, German, Spanish, Basque, Finnish, Galician, Italian, Korean, Malay, Norwegian Bokmål, Polish, Brazilian Portuguese, European Portuguese, Russian, French, Ukrainian and
   Turkish are partial — their gaps fall back to English and are reported by `cargo xtask i18n` without
   failing the build. A new label needs en, ar, he, ja, zh, de and ko; Russian, French, Ukrainian and Malay may
@@ -117,6 +148,15 @@ formats, units and user-provided names are not translated.
 
 The Georgian catalog (`ka`, shown as ქართული) uses ესკიზი (Sketch), სხეული (Body), ოპერაცია (timeline Feature), შეზღუდვა (Constraint), ზომა (Dimension), ამოწევა (Extrude), ბრუნვით აგება (Revolve), მომრგვალება (Fillet), ფასკა (Chamfer), მასივი (Pattern), შეერთება (Joint), წახნაგი (Face), წიბო (Edge) and წვერო (Vertex); a design is a პროექტი. The Browser panel is მოდელის ხე (model tree) and the timeline ქრონოლოგია, apart from the undo history (ისტორია). Georgian has no letter case, so capitalised English labels are written in ordinary Mkhedruli, never in Mtavruli; a count stays singular after its number, so counted labels are written as `კომპონენტი: {count}`. The catalog is written in Mkhedruli; where no Georgian system font is found, egui's built-in Hack draws it in its monospace design. Command IDs, shortcuts, file formats, units and user-provided names stay unchanged. Written with Claude Code from the meaning of each English string; terminology and doubtful strings decided by a native Georgian speaker (@devius).
 
+The Greek catalog (`el`, shown as Ελληνικά) uses Σκίτσο (Sketch), Σώμα (Body), Έδρα (Face), Ακμή (Edge),
+Κορυφή (Vertex), Χαρακτηριστικό (timeline Feature), Περιορισμός (Constraint), Διάσταση (Dimension), Εξώθηση
+(Extrude), Περιστροφή προφίλ (Revolve), Στρογγύλεμα (Fillet), Λοξότμηση (Chamfer) and Συναρμολόγηση (Assembly); a design
+is a Μοντέλο and a drawing a Σχέδιο. Loft is Μετάβαση διατομών, Draft is Κλίση αποκαλούπωσης, Web is Δίκτυο
+νευρώσεων, a screw Boss is Υποδοχή βίδας while a raised shape in general is an έξαρμα. Commands and buttons are nouns
+(Αποθήκευση, Διαγραφή); instructions address the user in the polite plural. Greek nouns change with the number and
+messages have no plural selection, so a count follows a label (`Σώματα: {count}`). Quotes are «…». Headings in
+capitals carry no accents, except ribbon tab and group names: the app cases those itself, so they are written normally. Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
+
 The Finnish catalog (`fi`, shown as Suomi) uses Luonnos (Sketch), Kappale (Body), Piirre (timeline Feature), Rajoite (Constraint), Mitta (Dimension), Pyöristys (Fillet), Viiste (Chamfer), Pursotus (Extrude) and Pyöräytys (Revolve); a design is a malli and an AI model a tekoälymalli. Draft is Päästö, Flat Pattern is Levityskuva, Hem is Huulos, and Counterbore/Countersink are Upotus/Kartioupotus. Camera and view angles are Nyökkäys (pitch), Kääntö (yaw) and Kallistus (roll); a saved render shot is a Kuvakulma. Finnish puts a space before % (50 %). Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
 The Norwegian Bokmål catalog (`nb`, shown as Norsk bokmål) uses Skisse (Sketch),
@@ -142,6 +182,8 @@ have no plural selection, so a count follows a label (`Bryły: {count}`) or a un
 (`{count} min temu`) rather than an inflected noun. Typography: „…” quotes, an en dash with spaces
 ( – ) and the ellipsis character (…). Command IDs, shortcuts, file formats, units and user-provided
 names stay unchanged.
+
+The Hindi catalog (`hi`, shown as हिन्दी) uses स्केच (Sketch), बॉडी (Body), कॉम्पोनेंट (Component), फ़ीचर (timeline Feature), कंस्ट्रेंट (Constraint), डायमेंशन (Dimension), एक्सट्रूड (Extrude), रिवॉल्व (Revolve), फ़िलेट (Fillet), शैम्फ़र (Chamfer), पैटर्न (Pattern), शेल (Shell) and जॉइंट (Joint); a design is a डिज़ाइन and the Browser panel is ब्राउज़र. The desktop host installs a system Devanagari font (`Nirmala UI` or `Mangal` on Windows, `Kohinoor Devanagari` or `Devanagari Sangam MN` on macOS, `Noto Sans Devanagari` or `Lohit Devanagari` on Linux, or `NotoSansDevanagari-Regular.ttf` in `CRAFT_FONTS_DIR`), placed first among script fallbacks for `hi` so `egui`'s `harfrust` shaper shapes conjuncts and matras in one run while IBM Plex Sans keeps Latin letters, digits and CAD symbols. The web build does not bundle a Devanagari font yet, so browsers stay on English for `hi` and `hi-IN` until one is added (`NO_WEB_FONT` in `crates/ui-text/src/lib.rs`). Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
 One immutable `Locale` type handles all translations. Table widgets without an app reference
 use a render scope that restores the previous locale when it exits, including nested renders.
@@ -184,6 +226,14 @@ kept, so the next visit tries again. The Korean subset covers the whole Hangul s
 Hangul jamo, so Korean text typed into a design renders as well. It carries no Hanja (CJK ideographs):
 a Korean interface fetches the Korean face alone, so Hanja in a design name is not drawn unless the
 Japanese face is fetched too, and the desktop falls back to the system Hangul font, which covers Hanja.
+
+Persian (`fa`, فارسی) uses طرح اولیه (Sketch), بدنه (Body), مؤلفه (Component),
+عملیات (timeline Feature), قید (Constraint), اندازه (Dimension), اکسترود (Extrude),
+گردکردن (Fillet) and پخ (Chamfer). The Browser panel is درخت مدل (model tree), not a web
+browser. Write logical Unicode Persian with Persian ی and ک; join the plural suffix ها
+with ZWNJ, and keep counted nouns singular after a number. Command IDs, file formats,
+units, shortcuts, placeholders and user-provided names stay unchanged. The interface uses
+the existing Arabic-script font and bidirectional-text path. Native-speaker review remains pending.
 
 ## Right-to-left text
 

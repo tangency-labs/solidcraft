@@ -22,11 +22,12 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test helpers
-use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
+use solidcore::boolean::api_brep::{boolean_difference, boolean_union, boolean_union_constrained};
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::Reason;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::topology::brep::p1;
@@ -49,7 +50,7 @@ fn operands(k: &mut Kernel) -> (Brep, Brep) {
     let a = create_box(k, Point3::new(-2.0, 16.0, 0.0), SIDE, SIDE, SIDE).unwrap();
     let mut b = create_box(k, Point3::new(0.0, 0.0, 0.0), SIDE, SIDE, SIDE).unwrap();
     let o = Point3::new(0.0, 0.0, 0.0);
-    let deg = SLOPE.atan().to_degrees();
+    let deg = det::atan(SLOPE).to_degrees();
     api_rotate(
         k,
         Some(TransformObject::Brep(&mut b)),
@@ -134,7 +135,7 @@ fn pocketed_operands(k: &mut Kernel, cut: (f64, f64), z0: f64, h: f64, d: f64) -
         Some(TransformObject::Brep(&mut b)),
         Point3::new(0.0, 0.0, 0.0),
         Vec3::new(0.0, 0.0, 1.0),
-        SLOPE.atan().to_degrees(),
+        det::atan(SLOPE).to_degrees(),
     )
     .unwrap();
     let half = d / SLOPE;
@@ -143,15 +144,38 @@ fn pocketed_operands(k: &mut Kernel, cut: (f64, f64), z0: f64, h: f64, d: f64) -
     (a, b)
 }
 
+/// `boolean_union` refuses A and B, by the guard or by a face that joins nothing.
+fn assert_plain_union_is_refused(k: &mut Kernel, a: Brep, b: Brep, what: &str) {
+    let refused = boolean_union(k, a, b).map(|u| solid_regions(&u));
+    assert!(
+        matches!(
+            refused
+                .as_ref()
+                .err()
+                .and_then(|e| e.failure())
+                .map(|f| &f.reason),
+            Some(Reason::Boolean(
+                BooleanFailure::SolidLeaks { .. } | BooleanFailure::NoRadialEdgeUse
+            ))
+        ),
+        "{what}: plain union: {refused:?}"
+    );
+}
+
 /// The #16350 unions at d = 5e-6 delete faces between a solid and the outside until no solid
 /// region is left. Without the guard they return that region-less body; with it they are
-/// refused, naming a face the deletion would have removed.
+/// refused, naming a face the deletion would have removed. The union is the one a join starts
+/// with (`boolean_union_constrained`). The plain union met the guard too until
+/// tangency-labs/solidcraft#37439 read B's side by its clear edges: it now stops before the
+/// guard, at a face that joins nothing (`NoRadialEdgeUse`), and must still be refused.
 #[test]
 fn wr_619_union_leaking_both_solids_is_refused() {
     for (cut, z0, h) in [((0.5, 3.5), 1.0, 2.0), ((2.0, 5.0), 2.5, 1.0)] {
         let mut k = Kernel::default();
         let (a, b) = pocketed_operands(&mut k, cut, z0, h, 5e-6);
-        let e = match boolean_union(&mut k, a, b) {
+        assert_plain_union_is_refused(&mut k, a, b, &format!("pocket {cut:?}"));
+        let (a, b) = pocketed_operands(&mut k, cut, z0, h, 5e-6);
+        let e = match boolean_union_constrained(&mut k, a, b) {
             Ok(u) => panic!(
                 "pocket {cut:?}: union returned a body with {} solid regions",
                 solid_regions(&u)
@@ -179,20 +203,26 @@ fn wr_619_union_leaking_one_of_two_solids_is_refused() {
     for (cut, z0, h) in [((0.5, 3.5), 1.0, 2.0), ((2.0, 5.0), 2.5, 1.0)] {
         for cube_in_a in [true, false] {
             let mut k = Kernel::default();
-            let (a, b) = pocketed_operands(&mut k, cut, z0, h, 5e-6);
-            let c = create_box(&mut k, Point3::new(40.0, 40.0, 0.0), 2.0, 2.0, 2.0).unwrap();
-            let (a, b) = if cube_in_a {
-                (boolean_union(&mut k, a, c).unwrap(), b)
-            } else {
-                (a, boolean_union(&mut k, b, c).unwrap())
+            let with_the_cube = |k: &mut Kernel| {
+                let (a, b) = pocketed_operands(k, cut, z0, h, 5e-6);
+                let c = create_box(k, Point3::new(40.0, 40.0, 0.0), 2.0, 2.0, 2.0).unwrap();
+                if cube_in_a {
+                    (boolean_union(k, a, c).unwrap(), b)
+                } else {
+                    (a, boolean_union(k, b, c).unwrap())
+                }
             };
+            let (a, b) = with_the_cube(&mut k);
+            let what = format!("pocket {cut:?}, cube in A {cube_in_a}");
+            assert_plain_union_is_refused(&mut k, a, b, &what);
+            let (a, b) = with_the_cube(&mut k);
             let with_cube = if cube_in_a { &a } else { &b };
             assert_eq!(
                 solid_regions(with_cube),
                 2,
                 "pocket {cut:?}: two disjoint solids"
             );
-            let e = match boolean_union(&mut k, a, b) {
+            let e = match boolean_union_constrained(&mut k, a, b) {
                 Ok(mut u) => {
                     let store = AttributeStore::default();
                     let attrs = PropertyAttributes {

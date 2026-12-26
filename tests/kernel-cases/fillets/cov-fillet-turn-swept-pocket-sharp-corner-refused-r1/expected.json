@@ -1,8 +1,12 @@
 {
  "sources": [],
- "what": "the same pocket's floor rounds asked to turn Swept at sharp concave corners: the ball cannot pass a concave corner rounded less than its radius, so it is refused, naming the corner radius that works",
+ "what": "the same pocket's floor rounds asked to turn Swept at sharp concave corners: the ball cannot pass a concave corner, so Swept, rounding the turn only where it can, mitres every corner and is not refused (T-4834; before, Swept refused here naming the corner radius it needed)",
  "source": "analytic",
- "method": "a swept turn sweeps the round's section along the corner's own rounding; a sharp concave corner (R 0 < r 1) has none the ball can follow: refused, naming R >= 1",
- "outcome": "refused",
- "refusal": "at least 1"
+ "method": "plate 40x30x10 with the pocket 20x10x5 (x 10..30, y 10..20, floor z = 5, sharp vertical corners): V0 = 12000 - 1000 = 11000. The floor's concave rounds, r = 1, each add the spandrel A = r^2 (1 - pi/4) along their length (60 in all), and at each mitred corner the two rounds' prisms overlap in r^3 (5/3 - pi/2) = 2 M, M = r^3 (5/6 - pi/4): V = 11000 + 60 A - 8 M = 11012.4926. Faces 11 + 4 rounds = 15.",
+ "body_count": 1,
+ "volume_mm3": 11012.492628836666,
+ "faces": 15,
+ "tolerance": {
+  "rel": 1e-07
+ }
 }

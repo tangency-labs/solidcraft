@@ -9,6 +9,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::add_feature;
+use super::surface::pick_on_body;
 use crate::params::{bad, str_, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::surface_match::MatchSurfaceParams;
@@ -25,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was and the body keeps its name",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), and the body keeps its name",
         ),
 ];
 
@@ -41,12 +42,12 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&target).is_none() {
         return Err(bad(cmd, format!("no body `{target}`")));
     }
-    let faces: Vec<solidcore_record::Vec3> =
+    let mut faces: Vec<solidcraft_kernel::api::record::Vec3> =
         p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if faces.len() > 64 {
         return Err(bad(cmd, "too many points on the face to rebuild"));
     }
-    let edges: Vec<solidcore_record::Vec3> =
+    let mut edges: Vec<solidcraft_kernel::api::record::Vec3> =
         p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list 1 to 10000 points on the target's edge chain"));
@@ -55,6 +56,16 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
         None => Continuity::G2,
         Some(v) => crate::params::continuity(cmd, Some(v), "`order`", Construction::Match)?,
     };
+    // The target is met as it is modelled in the body's frame, so the picks are taken there only
+    // where the two are shown as one.
+    let at_body = pick_on_body(s, &body, cmd)?;
+    if let Some(m) = at_body
+        && pick_on_body(s, &target, cmd)? == at_body
+    {
+        for point in faces.iter_mut().chain(&mut edges) {
+            *point = solidcraft_doc::apply_point(&m, *point);
+        }
+    }
     add_feature(
         s,
         p,
@@ -72,8 +83,9 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::Session;
+    use cad_geom::det::DetMath;
     use serde_json::json;
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
 
     fn run(s: &mut Session, c: &str, p: Value) -> Value {
         s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"))
@@ -88,7 +100,7 @@ mod tests {
             .edges(boss.size() * 1e-2)
             .unwrap()
             .into_iter()
-            .find(|e| e.length > 25.0 && (e.mid.x.hypot(e.mid.y) - 10.0).abs() < 0.05 && e.mid.z > 5.0 && e.mid.z < 25.0)
+            .find(|e| e.length > 25.0 && (e.mid.x.det_hypot(e.mid.y) - 10.0).abs() < 0.05 && e.mid.z > 5.0 && e.mid.z < 25.0)
             .expect("the cylinder has a straight vertical wall seam");
         let (a, b) = (e.points.first().copied(), e.points.last().copied());
         let (a, b) = (a.unwrap_or(e.mid), b.unwrap_or(e.mid));
@@ -103,8 +115,8 @@ mod tests {
         run(s, "sketch.finish", json!({}));
         run(s, "solid.extrude", json!({"sketch": "Round", "distance": 30, "body_name": "Boss"}));
         let seam = picks(s)[0];
-        let a = seam.y.atan2(seam.x);
-        let at = |t: f64| json!([11.0 * t.cos(), 11.0 * t.sin()]);
+        let a = seam.y.det_atan2(seam.x);
+        let at = |t: f64| json!([11.0 * t.det_cos(), 11.0 * t.det_sin()]);
         run(s, "sketch.create", json!({"plane": "XY", "name": "Skirt sketch"}));
         let arc = run(s, "sketch.arc.three_point", json!({"start": at(a), "end": at(a + 60f64.to_radians()), "through": at(a + 30f64.to_radians())}))
             ["created"]["curves"][0]
@@ -115,6 +127,7 @@ mod tests {
         run(s, "surface.extrude", json!({"sketch": "Skirt sketch", "curves": [arc], "distance": 30, "body_name": "Skirt"}));
     }
 
+    #[cfg(feature = "solidcore")]
     /// The seam of a matched skirt, measured back off the two bodies: how far the rebuilt boundary
     /// is from the picked seam line, the angle between the two surfaces' normals across it, and
     /// the continuity it holds.
@@ -125,6 +138,7 @@ mod tests {
         solidcraft_kernel::seam_continuity(&made, &target, &picks(s)).unwrap()
     }
 
+    #[cfg(feature = "solidcore")]
     /// `surface.match`: a skirt meets a cylinder's wall seam at g2; the body keeps its name, undo
     /// and redo move it back and forth, a cold reopen gives the same seam, and what cannot be
     /// matched is refused.
@@ -166,5 +180,105 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": 4, "body_name": "Block"}));
         assert!(s.execute("surface.match", &json!({"body": "Block", "target": "Boss", "edges": picks(&s)})).is_err(), "a solid is not a surface");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// Sheet `A` of #34058: a 20 × 20 patch in XY, with a Ø6 hole at (10, 10) when `hole`, and
+    /// the sheet `Tg` that leaves the edge x = 25 downwards at 45°; and the hole's sketch `H`.
+    fn sheet_and_slope(s: &mut Session, hole: bool) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "body_name": "A"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+        run(s, "sketch.circle.center", json!({"center": [10, 10], "diameter": 6}));
+        run(s, "sketch.finish", json!({}));
+        if hole {
+            run(s, "surface.trim", json!({"body": "A", "curves": {"sketch": "H"}, "keep": [2, 2, 0]}));
+        }
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "T"}));
+        run(s, "sketch.line", json!({"points": [[25, 0], [35, -10]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "T", "curves": ["l1"], "distance": 20, "body_name": "Tg"}));
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// Body `A`'s area (mm²) and kernel edge count, as `inspect.measure` reports them.
+    fn area_and_edges(s: &mut Session) -> (f64, u64) {
+        let m = run(s, "inspect.measure", json!({}));
+        let a = m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "A")).cloned().expect("body A");
+        (a["area_mm2"].as_f64().expect("an area"), a["kernel"]["edges"].as_u64().expect("an edge count"))
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #34058: matching the edge of a sheet with a hole keeps the hole. The issue's design: the
+    /// sheet's edge x = 20 matched G1 to the sloping sheet's edge x = 25. The match carries the
+    /// hole by dropping its edge square onto the rebuilt surface; that edge is the Ø6 sketch
+    /// circle itself (the sheet is the plane z = 0 it was cut on), and the hole does not change
+    /// the rebuilt surface, so the result is what matching the sheet without the hole and then
+    /// trimming it along the same circle dropped square onto its face gives (`direction:
+    /// face_normal`). The hole's edge is within the first trim's tolerance t of the circle, and
+    /// each of the two cut lines within the drop's tolerance t of what it is dropped from, t a
+    /// millionth of the ~32 mm size (3.2e-5 mm): the two cut lines, 2π·3 long, are within 3t of
+    /// each other, so the areas agree within 6π·3·3.2e-5 < 2e-3 mm². The
+    /// face keeps 5 kernel edges (four sides and the hole) and the reply has no warning.
+    #[test]
+    fn surface_match_keeps_a_hole_where_it_was() {
+        let mut s = Session::default();
+        sheet_and_slope(&mut s, true);
+        assert_eq!(area_and_edges(&mut s).1, 5, "the sheet has its hole");
+        let r = run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (area, edges) = area_and_edges(&mut s);
+        let mut oracle = Session::default();
+        sheet_and_slope(&mut oracle, false);
+        run(&mut oracle, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1"}));
+        let (plain, plain_edges) = area_and_edges(&mut oracle);
+        run(&mut oracle, "surface.trim", json!({"body": "A", "curves": {"sketch": "H", "direction": "face_normal"}, "keep": [2, 2, 0]}));
+        let (want, _) = area_and_edges(&mut oracle);
+        println!("#34058: matched with the hole {area} mm², matched then cut {want} mm², without the hole {plain} mm²");
+        assert_eq!(plain_edges, 4);
+        assert_eq!(edges, 5, "the four sides and the hole");
+        assert!((area - want).abs() < 2e-3, "area {area} vs {want}");
+        // The hole keeps its size: the rebuilt surface sags under half a millimetre over the
+        // 25 mm span (the issue's bbox), a slope well under 0.1 where the hole is, so the cut-out
+        // area is the flat Ø6 disc's to under 1% (1/cos of the slope, under 1.005).
+        let cut = plain - area;
+        assert!((cut - 9.0 * std::f64::consts::PI).abs() < 0.01 * 9.0 * std::f64::consts::PI, "the hole cut {cut} mm²");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #34302, the issue's own design: a 20 × 20 sheet `A` with a 4 × 4 notch trimmed into its
+    /// edge y = 0 at x 8..12 (384 mm², 8 kernel edges), its edge x = 20 matched G1 to the edge
+    /// x = 25 of the coplanar sheet `Tg`. The rebuilt surface between the two coplanar edges is the
+    /// plane over x ∈ [0, 25] (500 mm² without the notch), and its edge y = 0 is the sheet's own,
+    /// so the notch drops onto it where it was: 500 − 16 = 484 mm², the notch's three cut lines
+    /// (12 mm) each within the drop's tolerance t (a millionth of the ~40 mm size, 4e-5 mm) of the
+    /// true ones, so within 12·4e-5 < 1e-3 mm²; 8 kernel edges again (four sides, y = 0 in two
+    /// pieces, the notch's three), and no warning. On main the notch was lost: 500 mm², 4 edges.
+    #[test]
+    fn surface_match_keeps_a_notch_in_a_side_it_rebuilds() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "N"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [8, -1], "p1": [12, 4]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "A", "curves": {"sketch": "N"}, "keep": [2, 10, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [25, 0], "p1": [35, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "T", "body_name": "Tg"}));
+        let (before, before_edges) = area_and_edges(&mut s);
+        assert!((before - 384.0).abs() < 1e-6, "the notched sheet: {before} mm²");
+        assert_eq!(before_edges, 8);
+        let r = run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (area, edges) = area_and_edges(&mut s);
+        println!("#34302: matched {area} mm², {edges} kernel edges");
+        assert!((area - 484.0).abs() < 1e-3, "area {area}");
+        assert_eq!(edges, 8, "four sides, y = 0 in two pieces, and the notch's three");
     }
 }

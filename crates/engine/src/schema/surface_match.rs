@@ -7,7 +7,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Construction, Continuity};
 
 use super::check::whole;
@@ -159,7 +159,3 @@ impl JsonSchema for MatchOrder {
         json_schema!({"type": "string", "pattern": "^[gG][123]$"})
     }
 }
-
-#[cfg(test)]
-#[path = "surface_match_tests.rs"]
-mod tests;

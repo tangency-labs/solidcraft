@@ -50,6 +50,10 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 Copy-Item "$env:SystemRoot\System32\where.exe" (Join-Path $Stage 'solidcraft.exe')
 Copy-Item "$env:SystemRoot\System32\where.exe" (Join-Path $Stage 'solidcraft-cli.exe')
 foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $Stage }
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'icons') | Out-Null
+foreach ($kind in 'part', 'assembly', 'drawing', 'drawing-template') {
+  Copy-Item (Join-Path $Root "assets/icons/documents/windows/exports/$kind.ico") (Join-Path $Stage 'icons')
+}
 $Icon = Join-Path $Root 'assets/icons/app/windows/exports/solidcraft.ico'
 
 function Build-Msi([string] $Version, [string] $Wxs, [string] $Name) {
@@ -163,6 +167,12 @@ function Get-Installed([int] $Context) {
   }
   return ,$found
 }
+# The same while msiexec is still working. An upgrade registers the new product, then removes the old
+# one, so a product Windows just listed can be gone before its name is read, and the read throws. That
+# only means "not finished": the wait loops ask again, and the checks after them use Get-Installed.
+function Get-InstalledSoFar([int] $Context) {
+  try { return ,(Get-Installed $Context) } catch { return ,@() }
+}
 function Get-PathEntries([string] $Scope, [string] $Dir) {
   $path = [Environment]::GetEnvironmentVariable('PATH', $Scope)
   return @(($path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $Dir.TrimEnd('\') }).Count
@@ -176,6 +186,10 @@ function Assert-Machine([string] $Version) {
   Check (Test-Path $MachineMenu) 'all users: Start menu shortcut in ProgramData'
   Check ((Get-Command-Value 'HKLM:\Software\Classes\solidcraft\shell\open\command') -like '*--open-url*') 'all users: solidcraft:// under HKLM\Software\Classes'
   Check ((Get-Command-Value 'HKLM:\Software\Classes\.sc') -eq 'Solidcraft.Design') 'all users: .sc under HKLM\Software\Classes'
+  foreach ($type in @(@('.scprt', 'Solidcraft.Part', 'part'), @('.scasm', 'Solidcraft.Assembly', 'assembly'), @('.scdwg', 'Solidcraft.Drawing', 'drawing'), @('.scdwgt', 'Solidcraft.DrawingTemplate', 'drawing-template'))) {
+    Check ((Get-Command-Value "HKLM:\Software\Classes\$($type[0])") -eq $type[1]) "all users: $($type[0]) under HKLM\Software\Classes"
+    Check ((Get-Command-Value "HKLM:\Software\Classes\$($type[1])\DefaultIcon") -like "*\icons\$($type[2]).ico*") "all users: $($type[1]) shows its own icon"
+  }
   Check ((Get-ItemProperty 'HKLM:\Software\SolidCraft' -ErrorAction SilentlyContinue).InstallDir.TrimEnd('\') -ieq $MachineDir) 'all users: HKLM\Software\SolidCraft InstallDir'
   Check ((Get-PathEntries 'Machine' $MachineDir) -eq 1) 'all users: install folder once on the system PATH'
   $v = Get-Installed 4
@@ -194,6 +208,10 @@ function Assert-User([string] $Version) {
   Check (Test-Path $UserMenu) "just for me: Start menu shortcut in the user's profile"
   Check ((Get-Command-Value 'HKCU:\Software\Classes\solidcraft\shell\open\command') -like '*--open-url*') 'just for me: solidcraft:// under HKCU\Software\Classes'
   Check ((Get-Command-Value 'HKCU:\Software\Classes\.sc') -eq 'Solidcraft.Design') 'just for me: .sc under HKCU\Software\Classes'
+  foreach ($type in @(@('.scprt', 'Solidcraft.Part', 'part'), @('.scasm', 'Solidcraft.Assembly', 'assembly'), @('.scdwg', 'Solidcraft.Drawing', 'drawing'), @('.scdwgt', 'Solidcraft.DrawingTemplate', 'drawing-template'))) {
+    Check ((Get-Command-Value "HKCU:\Software\Classes\$($type[0])") -eq $type[1]) "just for me: $($type[0]) under HKCU\Software\Classes"
+    Check ((Get-Command-Value "HKCU:\Software\Classes\$($type[1])\DefaultIcon") -like "*\icons\$($type[2]).ico*") "just for me: $($type[1]) shows its own icon"
+  }
   Check ((Get-ItemProperty 'HKCU:\Software\SolidCraft' -ErrorAction SilentlyContinue).InstallDir.TrimEnd('\') -ieq $UserDir) 'just for me: HKCU\Software\SolidCraft InstallDir'
   Check ((Get-Command-Value 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\solidcraft.exe') -like "$UserDir*") 'just for me: App Paths under HKCU'
   Check ((Get-PathEntries 'User' $UserDir) -eq 1) "just for me: install folder once on the user's PATH"
@@ -205,6 +223,7 @@ function Assert-NoUser {
   Check (-not (Test-Path 'HKCU:\Software\Classes\solidcraft')) 'no solidcraft:// under HKCU'
   Check (-not (Test-Path 'HKCU:\Software\Classes\.sc')) 'no .sc under HKCU'
   Check (-not (Test-Path 'HKCU:\Software\Classes\Solidcraft.Design')) 'no Solidcraft.Design under HKCU'
+  Check (-not (Test-Path 'HKCU:\Software\Classes\.scprt')) 'no .scprt under HKCU'
   Check (-not (Test-Path $UserMenu)) "no Start menu shortcut in the user's profile"
   Check (-not (Test-Path 'HKCU:\Software\SolidCraft')) 'no HKCU\Software\SolidCraft'
   Check ((Get-PathEntries 'User' $UserDir) -eq 0) "not on the user's PATH"
@@ -383,7 +402,7 @@ if ($Ui) {
   Send '{ENTER}'
   Save-Window 'wizard-5-ready'
   Send '{ENTER}'
-  for ($i = 0; $i -lt 120 -and -not ((Test-Path "$UserDir\solidcraft.exe") -and (Get-Installed 2).Count); $i++) { Start-Sleep -Milliseconds 500 }
+  for ($i = 0; $i -lt 120 -and -not ((Test-Path "$UserDir\solidcraft.exe") -and (Get-InstalledSoFar 2).Count); $i++) { Start-Sleep -Milliseconds 500 }
   Save-Window 'wizard-6-finish'
   Send '{ENTER}'
   $p.WaitForExit(60000) | Out-Null
@@ -397,7 +416,7 @@ if ($Ui) {
   Send '{ENTER}'
   Save-Window 'wizard-8-upgrade-ready'
   Send '{ENTER}'
-  for ($i = 0; $i -lt 120 -and ((Get-Installed 2) -notcontains '99.0.2'); $i++) { Start-Sleep -Milliseconds 500 }
+  for ($i = 0; $i -lt 120 -and ((Get-InstalledSoFar 2) -notcontains '99.0.2'); $i++) { Start-Sleep -Milliseconds 500 }
   Save-Window 'wizard-9-upgrade-finish'
   Send '{ENTER}'
   $p.WaitForExit(60000) | Out-Null

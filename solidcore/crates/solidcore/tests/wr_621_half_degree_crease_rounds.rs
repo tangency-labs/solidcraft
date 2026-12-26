@@ -20,6 +20,7 @@ use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Vec3;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::sweep::api_brep::create_taper_extrude;
@@ -34,7 +35,7 @@ fn line(a: (f64, f64), b: (f64, f64)) -> Curve {
 
 /// The rise of the crease above y = 20 for a turn of `turn` degrees.
 fn rise(turn: f64) -> f64 {
-    20.0 * (0.5 * turn * PI / 180.0).tan()
+    20.0 * det::tan(0.5 * turn * PI / 180.0)
 }
 
 /// The creased block, extruded 20 along z.
@@ -94,7 +95,7 @@ fn round(turn: f64, r: f64) -> solidcore::Result<f64> {
 
 fn removed(turn: f64, r: f64) -> f64 {
     let d = turn * PI / 180.0;
-    20.0 * r * r * ((0.5 * d).tan() - 0.5 * d)
+    20.0 * r * r * (det::tan(0.5 * d) - 0.5 * d)
 }
 
 #[test]
@@ -166,11 +167,15 @@ fn nurb_cone(k: &mut Kernel) -> Brep {
 }
 
 /// Edge 8 of `Fillet/nurb_cone.smb` (goldens `blend.fillet_executive_p3`
-/// `stubs4-degenerate-nurb_cone-e8-r0.5`) turns by 0.61 degrees: a crease under the half
-/// degree limit, not a tangent edge. A round of r 0.5 there stands
-/// `r (sec(turn / 2) - 1)` off the edge, under its tolerance, so it is refused as too small
-/// before the solver runs, naming the
-/// smallest radius `tolerance / (sec(turn / 2) - 1)` that rounds it.
+/// `stubs4-degenerate-nurb_cone-e8-r0.5`) turns by 0.61 degrees where it turns least: a crease
+/// under the half degree limit, not a tangent edge. It turns more along its length, to 11.73
+/// degrees, and a round stands off the edge by `r (sec(turn / 2) - 1)` where it turns most
+/// (#31046). A round under the tolerance even there is refused as too small before the
+/// solver runs: r 0.001 stands 5.3e-6 off, under the tolerance 1e-5. A round of r 0.5 stands
+/// 2.6e-3 off there and is not refused as too small. The smallest radius it names is the larger
+/// of the one that stands a tolerance off where the edge turns most (0.0019) and the one whose
+/// width across its faces, `2 r sin(turn / 2)` where it turns least, is eight tolerances of
+/// the body (the narrowest round the blend takes): 0.0076.
 #[test]
 fn wr_621_a_shallow_crease_too_small_to_round_is_refused_before_solving() {
     use solidcore::blend::blend_refusal::{round_too_small, BlendRefusal};
@@ -178,7 +183,8 @@ fn wr_621_a_shallow_crease_too_small_to_round_is_refused_before_solving() {
     // the refusal's query refits the edge's tolerance, so it runs on its own copy
     let mut probe = nurb_cone(&mut k);
     let e = probe.edge_list()[8];
-    let refusal = round_too_small(&k, &mut probe, e, 0.5).unwrap();
+    assert_eq!(round_too_small(&k, &mut probe, e, 0.5).unwrap(), None);
+    let refusal = round_too_small(&k, &mut probe, e, 0.001).unwrap();
     let Some(BlendRefusal::RoundTooSmall {
         edge,
         turn,
@@ -186,23 +192,35 @@ fn wr_621_a_shallow_crease_too_small_to_round_is_refused_before_solving() {
         smallest_radius,
     }) = refusal
     else {
-        panic!("edge 8 at r 0.5: {refusal:?}");
+        panic!("edge 8 at r 0.001: {refusal:?}");
     };
     assert_eq!(edge, e);
-    // a crease: above the half degree limit, below upstream's 2 degrees
+    // a crease where it turns least: above the half degree limit, below upstream's 2 degrees
     assert!(
         turn > 0.5 * PI / 180.0 && turn < 2.0 * PI / 180.0,
         "turn {turn}"
     );
-    let reach = 1.0 / (0.5 * turn).cos() - 1.0;
-    assert!(0.5 * reach < tolerance, "r 0.5 stands {} off", 0.5 * reach);
-    assert_eq!(smallest_radius, tolerance / reach);
-    assert!((smallest_radius - 0.715).abs() < 1e-3, "{smallest_radius}");
+    // where it turns most
+    let widest = 11.7346 * PI / 180.0;
+    let reach = 1.0 / det::cos(0.5 * widest) - 1.0;
+    assert!(
+        0.001 * reach < tolerance,
+        "r 0.001 stands {} off",
+        0.001 * reach
+    );
+    assert!(0.5 * reach > tolerance, "r 0.5 stands {} off", 0.5 * reach);
+    let narrowest = 8.0 * tolerance / (2.0 * det::sin(0.5 * turn));
+    assert!(narrowest > tolerance / reach);
+    assert!(
+        (smallest_radius - narrowest).abs() < 1e-6 * narrowest,
+        "{smallest_radius}, {narrowest}"
+    );
+    assert!((smallest_radius - 0.0076).abs() < 1e-4, "{smallest_radius}");
 
     let mut k = Kernel::default();
     let mut b = nurb_cone(&mut k);
     assert_eq!(b.edge_list()[8], e);
-    let err = fillet_edges(&mut k, &mut b, &[e], 0.5, 1, 1, 1.0).unwrap_err();
+    let err = fillet_edges(&mut k, &mut b, &[e], 0.001, 1, 1, 1.0).unwrap_err();
     assert!(
         matches!(
             err,

@@ -2,7 +2,6 @@
 
 use egui::Id;
 use solidcraft_theme::Tokens;
-use solidcraft_ui_text::tr;
 
 use super::panel::PanelAction;
 use super::{AgentChat, Item, ToolStatus};
@@ -11,14 +10,14 @@ use crate::ui_kit;
 pub(super) fn export_dialog(chat: &mut AgentChat, ctx: &egui::Context) {
     let valid = chat.can_export_conversation();
     let Some(include_tools) = chat.export_tools.as_mut() else { return };
-    let (closed, action) = ui_kit::Confirm::new(Id::unique("sc_assistant_export"), "export", tr("ui.agent_chat_export").trim_end_matches('…'))
-        .actions(tr("ui.save"), tr("ui.cancel"), None)
+    let (closed, action) = ui_kit::Confirm::new(Id::unique("sc_assistant_export"), "export", tr!("ui.agent_chat_export").trim_end_matches('…'))
+        .actions(tr!("ui.save"), tr!("ui.cancel"), None)
         .show(ctx, valid, |ui| {
-            let checkbox = ui_kit::checkbox(ui, tr("ui.agent_chat_export_tools"), include_tools);
+            let checkbox = ui_kit::checkbox(ui, tr!("ui.agent_chat_export_tools"), include_tools);
             solidcraft_ui_registry::publish_target("agent_chat:export_tools", checkbox.rect);
             if *include_tools {
                 ui.add_space(Tokens::get().space_8);
-                ui_kit::text(ui, tr("ui.agent_chat_export_warning"), ui_kit::Text::Report("assistant_export_warning", false));
+                ui_kit::text(ui, tr!("ui.agent_chat_export_warning"), ui_kit::Text::Report("assistant_export_warning", false));
             }
         });
     for (handle, button) in [("agent_chat:export_save", "dialog:ok"), ("agent_chat:export_cancel", "dialog:cancel")] {
@@ -85,7 +84,7 @@ pub(super) fn markdown_snapshot(items: &[Item], include_tools: bool) -> String {
                 push_tool_field(&mut output, "Input", arguments.as_deref(), "json");
                 push_tool_field(&mut output, "Output", result.as_deref(), "");
             }
-            Item::Notice { text, error } if include_tools => {
+            Item::Notice { text, error, .. } if include_tools => {
                 output.push_str(if *error { "## Notice (error)\n\n" } else { "## Notice\n\n" });
                 push_fenced(&mut output, text, "");
             }

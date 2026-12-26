@@ -1,6 +1,7 @@
 use super::*;
 use crate::blur_plan::{self, PxRect, Run};
-use egui_wgpu::{CallbackResources, CallbackTrait, FrameCompositor, ScreenDescriptor, wgpu};
+use egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
+use solidcraft_window_gpu::FrameCompositor;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -59,7 +60,7 @@ struct Host {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: std::sync::Weak<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
-    lost: egui_wgpu::DeviceLost,
+    lost: solidcraft_viewport_gpu::DeviceLost,
     format: wgpu::TextureFormat,
     capability: std::sync::OnceLock<Capability>,
     split: bool,
@@ -108,17 +109,18 @@ impl State {
         self.retire();
         self.failure = None;
         self.hook = None;
+        let window = solidcraft_viewport_egui::window_device(rs);
         self.host = Some(Host {
             adapter: rs.adapter.clone(),
             device_type: rs.adapter.get_info().device_type,
             device: rs.device.clone(),
             queue: rs.queue.clone(),
             renderer: Arc::downgrade(&rs.renderer),
-            lost: rs.device_lost.clone(),
+            lost: window.lost,
             format: rs.target_format,
             capability: std::sync::OnceLock::new(),
             split,
-            msaa: rs.msaa_samples,
+            msaa: window.msaa_samples,
         });
     }
 
@@ -133,7 +135,8 @@ impl State {
                 windows.map.clear();
             }
             if let Some(renderer) = self.host.as_ref().and_then(|h| h.renderer.upgrade()) {
-                renderer.write().frame_compositor = None;
+                let mut renderer = renderer.write();
+                renderer.callback_resources.remove::<solidcraft_window_gpu::Compositor>();
             }
         }
     }
@@ -290,7 +293,9 @@ impl State {
             inner.drawn_before = inner.counts.markers_drawn;
         }
         if let Some(renderer) = host.renderer.upgrade() {
-            renderer.write().frame_compositor = Some(shared.clone());
+            let mut renderer = renderer.write();
+            // The window runner's painter hands whole frames to it.
+            renderer.callback_resources.insert(solidcraft_window_gpu::Compositor(shared.clone()));
         }
         CURRENT.with(|c| *c.borrow_mut() = Some(Current { shared: shared.clone(), window: id }));
         scope
@@ -312,7 +317,7 @@ impl State {
         if validate_radius(hook.blur)? == 0.0 {
             return Err("a panel hook needs a blur radius above 0".into());
         }
-        let (built, error) = egui_wgpu::capture_errors(&host.device, || HookPipeline::new(host, &hook));
+        let (built, error) = solidcraft_viewport_gpu::capture_errors(&host.device, || HookPipeline::new(host, &hook));
         if let Some(error) = error {
             return Err(error.to_string());
         }
@@ -540,7 +545,7 @@ pub fn fixture_state(
             device: device.clone(),
             queue: queue.clone(),
             renderer: Arc::downgrade(renderer),
-            lost: egui_wgpu::DeviceLost::watch(device),
+            lost: solidcraft_viewport_gpu::DeviceLost::watch(device),
             format,
             capability: match policy {
                 FixturePolicy::Production => std::sync::OnceLock::new(),
@@ -725,13 +730,26 @@ pub(super) fn mark(painter: &Painter, rect: Rect, corners: egui::CornerRadius) -
     })
 }
 
+/// A widget's rect this pass, or last pass while its `Ui` has not registered a final rect yet.
+fn widget_rect(ctx: &egui::Context, id: egui::Id) -> Option<egui::WidgetRect> {
+    ctx.viewport(|vp| {
+        let rect = vp.this_pass.widgets.get(id).or_else(|| vp.prev_pass.widgets.get(id)).copied()?;
+        if rect.rect.is_positive() && rect.rect.is_finite() {
+            return Some(rect);
+        }
+        Some(vp.prev_pass.widgets.get(id).copied().unwrap_or(rect))
+    })
+}
+
 /// Hovered (the pointer is over it, on its layer), focused (the keyboard focus is in it) and
 /// floating (a window or dialog, not a docked panel or bar).
-fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
+pub(crate) fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
     let ctx = painter.ctx();
     let layer = painter.layer_id();
     let hovered = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at) && ctx.layer_id_at(at) == Some(layer));
-    let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
+    // Read the focused widget's rect from the pass state, never through `read_response`:
+    // that replays click-away focus handling and drops focus a viewport click just requested.
+    let focused = ctx.memory(|m| m.focused()).and_then(|id| widget_rect(ctx, id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
     let floating = !matches!(layer.order, egui::Order::Background | egui::Order::Middle);
     [hovered, focused, floating].map(|on| if on { 1.0 } else { 0.0 })
 }
@@ -878,12 +896,17 @@ impl Shared {
         if !current {
             inner.gpu = None;
             inner.counts.clear_live();
-            let (gpu, failure) =
-                egui_wgpu::capture_errors(device, || Gpu::new(device, self.host.format, size, steps, offset, self.hook.is_some(), &mut inner.counts));
-            if let Some(error) = failure {
-                log::warn!("blur resources refused: {error}");
-                return fail(windows, "GPU refused blur resources");
-            }
+            let (gpu, failure) = solidcraft_viewport_gpu::capture_errors(device, || {
+                Gpu::new(device, self.host.format, size, steps, offset, self.hook.is_some(), &mut inner.counts)
+            });
+            let gpu = match (gpu, failure) {
+                (Ok(gpu), None) => gpu,
+                (made, failure) => {
+                    let error = failure.map_or_else(|| made.err().map(|e| e.to_string()).unwrap_or_default(), |e| e.to_string());
+                    log::warn!("blur resources refused: {error}");
+                    return fail(windows, "GPU refused blur resources");
+                }
+            };
             inner.gpu = Some(gpu);
             inner.gpu_bytes = bytes;
             inner.counts.live_bytes += bytes;
@@ -892,13 +915,14 @@ impl Shared {
         let Inner { gpu, counts, .. } = &mut *inner;
         let Some(gpu) = gpu else { return false };
         gpu.ready_serial = serial;
-        let (_, failed) = egui_wgpu::capture_errors(device, || {
-            gpu.grow_markers(device, bindings, counts);
-            if let Some(hook) = &self.hook {
+        let (grown, failed) = solidcraft_viewport_gpu::capture_errors(device, || {
+            let grown = gpu.grow_markers(device, bindings, counts);
+            if let (Ok(()), Some(hook)) = (&grown, &self.hook) {
                 gpu.grow_hook_markers(device, hook, bindings);
             }
+            grown
         });
-        if let Some(error) = failed {
+        if let Some(error) = failed.map(|e| e.to_string()).or_else(|| grown.err().map(|e| e.to_string())) {
             log::warn!("blur marker resources refused: {error}");
             return fail(windows, "GPU refused blur marker resources");
         }
@@ -992,7 +1016,7 @@ impl FrameCompositor for Shared {
             }
             if start < end {
                 let mut ui = load_pass(encoder, "blur_ui_segment", &composition);
-                renderer.render_with_mesh_offset(&mut ui, &jobs[start..end], screen, mesh_offset);
+                solidcraft_window_gpu::render_run(renderer, &mut ui, &jobs[start..end], screen, mesh_offset);
                 mesh_offset += jobs[start..end].iter().filter(|job| matches!(&job.primitive, egui::epaint::Primitive::Mesh(_))).count();
                 segment_passes += 1;
             }
@@ -1078,6 +1102,7 @@ fn job_extent(job: &egui::ClippedPrimitive, scale: f32, size: [u32; 2]) -> Optio
             mesh.vertices.iter().fold(Rect::NOTHING, |bounds, vertex| bounds.union(Rect::from_min_max(vertex.pos, vertex.pos)))
         }
         egui::epaint::Primitive::Callback(callback) => callback.rect,
+        egui::epaint::Primitive::Clear(rect) => *rect,
     };
     blur_plan::px_extent(bounds, job.clip_rect, scale, size)
 }
@@ -1206,7 +1231,15 @@ fn attachment_pass(
 }
 
 impl Gpu {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, size: [u32; 2], steps: usize, offset: f32, hook: bool, counts: &mut Counters) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        size: [u32; 2],
+        steps: usize,
+        offset: f32,
+        hook: bool,
+        counts: &mut Counters,
+    ) -> solidcraft_viewport_gpu::Result<Self> {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blur bindings"),
             entries: &[
@@ -1278,7 +1311,7 @@ impl Gpu {
         counts.pipelines_created += 4;
         counts.live_pipelines += 4;
         let composition = Target::new(device, size, format, counts);
-        let presentation = Binding::new(device, &layout, &sampler, &composition.view, [0.0; 12], counts);
+        let presentation = Binding::new(device, &layout, &sampler, &composition.view, [0.0; 12], counts)?;
         let mut chain: Vec<Step> = Vec::new();
         let mut dimensions = Vec::with_capacity(steps + 1);
         dimensions.push(size);
@@ -1291,7 +1324,7 @@ impl Gpu {
             let mut p = [0.0; 12];
             p[0] = offset;
             p[1] = u8::from(index == 0 && !format.is_srgb()) as f32;
-            let binding = Binding::new(device, &layout, &sampler, input, p, counts);
+            let binding = Binding::new(device, &layout, &sampler, input, p, counts)?;
             let target = Target::new(device, *dims, wgpu::TextureFormat::Rgba16Float, counts);
             chain.push(Step { target, binding, down: true, level: index as u32 + 1, dims: *dims });
         }
@@ -1299,12 +1332,12 @@ impl Gpu {
             let input = chain.last().map_or(&composition.view, |s| &s.target.view);
             let mut p = [0.0; 12];
             p[0] = offset;
-            let binding = Binding::new(device, &layout, &sampler, input, p, counts);
+            let binding = Binding::new(device, &layout, &sampler, input, p, counts)?;
             let target = Target::new(device, *dims, wgpu::TextureFormat::Rgba16Float, counts);
             chain.push(Step { target, binding, down: false, level: level as u32, dims: *dims });
         }
         let snapshot = hook.then(|| Target::new(device, size, format, counts));
-        Self {
+        Ok(Self {
             size,
             steps,
             composition,
@@ -1320,7 +1353,7 @@ impl Gpu {
             layout,
             sampler,
             ready_serial: 0,
-        }
+        })
     }
     fn grow_hook_markers(&mut self, device: &wgpu::Device, hook: &HookPipeline, count: usize) {
         let (Some(snapshot), Some(last)) = (&self.snapshot, self.chain.last()) else { return };
@@ -1328,11 +1361,12 @@ impl Gpu {
             self.hook_markers.push(hook.binding(device, &snapshot.view, &last.target.view));
         }
     }
-    fn grow_markers(&mut self, device: &wgpu::Device, count: usize, counts: &mut Counters) {
-        let Some(last) = self.chain.last() else { return };
+    fn grow_markers(&mut self, device: &wgpu::Device, count: usize, counts: &mut Counters) -> solidcraft_viewport_gpu::Result<()> {
+        let Some(last) = self.chain.last() else { return Ok(()) };
         while self.markers.len() < count {
-            self.markers.push(Binding::new(device, &self.layout, &self.sampler, &last.target.view, [0.0; 12], counts));
+            self.markers.push(Binding::new(device, &self.layout, &self.sampler, &last.target.view, [0.0; 12], counts)?);
         }
+        Ok(())
     }
 }
 
@@ -1365,13 +1399,13 @@ impl Binding {
         view: &wgpu::TextureView,
         params: Params,
         counts: &mut Counters,
-    ) -> Self {
-        use wgpu::util::DeviceExt as _;
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("blur parameters"),
-            contents: &bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+    ) -> solidcraft_viewport_gpu::Result<Self> {
+        let uniform = solidcraft_viewport_gpu::buffer_init(
+            device,
+            "blur parameters",
+            &bytes_of(&params),
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        )?;
         counts.buffers_created += 1;
         counts.live_buffers += 1;
         counts.live_bytes += 48;
@@ -1386,6 +1420,6 @@ impl Binding {
         });
         counts.bind_groups_created += 1;
         counts.live_bind_groups += 1;
-        Self { uniform, group }
+        Ok(Self { uniform, group })
     }
 }

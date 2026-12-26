@@ -7,9 +7,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, PoisonError};
 
-use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
-use solidcore::primitive::api_primitives as primitives;
 
 use crate::{Error, Result};
 
@@ -53,10 +51,10 @@ mod trim_tests;
 
 #[cfg(test)]
 pub(crate) use convert::from_arrays;
-pub(crate) use convert::{from_arrays_with_shell_order, to_arrays, to_arrays_sampled_trims};
+pub(crate) use convert::{MAX_VALUE, from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
-    area, bounds, check, check_local, check_scoped, check_with, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
-    is_manifold_solid, mass_properties, solid_count,
+    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, clearly_encloses_volume, curve_face_gap_bound,
+    curve_face_side_gap_bound, edge_face_distance, face_flat_corners, has_trim_pole_at_middle, is_manifold_solid, mass_properties, solid_count,
 };
 
 /// A solidcore body: solidcore-ops' own, with its own lock (solidcore's operations take
@@ -74,12 +72,12 @@ pub(crate) fn fixes() -> UpstreamFixes {
     UpstreamFixes::all()
 }
 
-/// A new kernel, with this backend's fixes and the shared recertify memo ([`start`] sets it).
+/// A new kernel, with this backend's fixes and the shared memos ([`start`] sets them).
 fn fresh() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = fixes();
-    if let Some(m) = SHARED_RECERTIFY_MEMO.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-        k.recertify_memo = std::sync::Arc::clone(m);
+    if let Some(m) = SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        k.share_memos(m);
     }
     k
 }
@@ -128,16 +126,19 @@ const MOST_RUNNING: usize = 256;
 
 static POOL: Mutex<Pool<Kernel>> = Mutex::new(Pool { idle: Vec::new(), running: 0, most_idle: 8, most_running: MOST_RUNNING });
 
-/// The recertify memo every kernel of this pool shares with solidcore-ops' session's
-/// ([`start`] names it there): a certificate one kernel finished serves the next, whatever
-/// pool made it (a hit returns what recertifying the same blend again returns, so sharing
-/// changes no answer, only the work).
-static SHARED_RECERTIFY_MEMO: Mutex<Option<std::sync::Arc<std::sync::Mutex<solidcore_ops::session::RecertifyMemo>>>> = Mutex::new(None);
+/// The memos every kernel of this pool shares with solidcore-ops' session's ([`start`] names
+/// them there: `SharedMemos`, the blends recertified, the loop area signs certified and the
+/// neighbourhoods a check found clean): what one kernel worked out serves the next, whatever
+/// pool made it (a hit returns what working it out again returns, so sharing changes no
+/// answer, only the work). A feature's operations run on this pool and the check of its
+/// bodies on the session's, so without them the check met almost none of what the
+/// operations and the checks before it had seen.
+static SHARED_MEMOS: Mutex<Option<solidcore_ops::session::SharedMemos>> = Mutex::new(None);
 
 /// Names this crate's fixes ([`fixes`]) to solidcore-ops' session, once: the kernels of its
-/// calls then run with the fixes this crate's own kernels run with ([`fresh`]). Without it
-/// solidcore-ops runs with every fix off, so a call the app makes through solidcore-ops (a
-/// measure, a planar boolean) ran on another kernel behaviour than the modelling beside it.
+/// calls then run with the fixes this crate's own kernels run with ([`fresh`]). A call the app
+/// makes through solidcore-ops before this runs with them too: the workspace builds
+/// solidcore-ops with its feature `all-fixes`.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -146,12 +147,11 @@ pub(crate) fn start() {
         if let Err(e) = solidcore_ops::session::set_fixes(on) {
             log::warn!(target: "smlib", "solidcore-ops' session did not take the fixes: {e}");
         }
-        // every kernel this backend's pool and solidcore-ops' session make shares one
-        // recertify memo: a certificate finished once serves the next kernel, whichever
-        // pool made it
-        let memo = std::sync::Arc::new(std::sync::Mutex::new(solidcore_ops::session::RecertifyMemo::default()));
-        *SHARED_RECERTIFY_MEMO.lock().unwrap_or_else(PoisonError::into_inner) = Some(std::sync::Arc::clone(&memo));
-        solidcore_ops::session::set_recertify_memo(memo);
+        // every kernel this backend's pool and solidcore-ops' session make shares one set of
+        // memos: what one kernel worked out serves the next, whichever pool made it
+        let memos = solidcore_ops::session::SharedMemos::default();
+        *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(memos.clone());
+        solidcore_ops::session::set_shared_memos(memos);
     });
 }
 
@@ -177,14 +177,16 @@ pub(crate) fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Res
 
 /// What a call must not find from the calls before it: the same operation on the same bodies
 /// answers the same on any kernel, however much that kernel did first. (The stations it
-/// remembers; marks, identities and what is only kept to reuse memory change no answer, and a
-/// kernel holds no position in a random sequence: each sampling call draws from the start of the
-/// seed's. The certificates it finished, kept by the exact content of their inputs
-/// (`recertify_memo`, the curve analyses), are the answers running them again gives, so they
+/// remembers, and that a boolean is under way: one that failed part way leaves the context saying
+/// so, and solves on a surface go by it. Marks, identities and what is only kept to reuse memory
+/// change no answer, and a kernel holds no position in a random sequence: each sampling call draws
+/// from the start of the seed's. The certificates it finished, kept by the exact content of their inputs
+/// (`certificates`, the curve analyses), are the answers running them again gives, so they
 /// stay. Tolerances and fixes are the same on every kernel.)
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = Default::default();
     k.upstream_ub_passed.clear();
+    k.context.set_doing_boolean(false);
 }
 
 /// A kernel kept out of use until dropped ([`crate::hold_a_kernel`]).
@@ -245,6 +247,8 @@ fn call_on<T: dump::Answer>(
     };
     start_clean(&mut k);
     k.cancel = stop.clone();
+    // "Certify geometry" as this thread's work names it (`crate::certifying`)
+    k.certify_geometry = solidcore_ops::session::certifies();
     // A profiler span per call: where the kernel's time goes.
     let _span = solidcraft_profile::span("solidcore", call);
     let in_flight = dump::in_flight(call);
@@ -262,7 +266,7 @@ fn call_on<T: dump::Answer>(
     let r = match caught {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => {
-            code = Some(crate::failure::FailureCode::of_kernel(call, &e));
+            code = Some(e.failure_code(call));
             Err(Error::Solidcore(format!("{call}: {e}")))
         }
         Err(p) => {
@@ -305,20 +309,13 @@ fn call_on<T: dump::Answer>(
     r
 }
 
-/// A call the capi checks for `SM_SUCCESS`, treating any other status as no answer: an error
-/// that stands for an SMLib status exactly ([`SolidError::sm_status`](solidcore::SolidError::sm_status),
-/// solidcore#1452) is `None`. Every other solidcore error
-/// (unported code, invalid input to an adapter, a missing record...) is not a status the C++
-/// path returns, so it fails the call instead of hiding as a skipped entity. So does a status
-/// error whose cause chain holds a solidcore-side failure or a cancellation
-/// ([`SolidError::is_status_answer`](solidcore::SolidError::is_status_answer)), or a blend
-/// certificate that spent its work budget
-/// ([`SolidError::is_not_certified`](solidcore::SolidError::is_not_certified)), the rule of
-/// solidcore-ops' `session::answer`.
+/// Use the same rule as solidcore-ops for a query that gives no answer.
+/// [`solidcore_ops::error::is_no_answer`] keeps unported calls, cancellations and
+/// exhausted blend certificates visible as errors even when another failure wraps them.
 pub(crate) fn answer<T>(r: std::result::Result<T, solidcore::SolidError>) -> std::result::Result<Option<T>, solidcore::SolidError> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_status_answer() && !std::iter::successors(Some(&e), |e| e.cause()).any(|e| e.is_not_certified()) => Ok(None),
+        Err(e) if solidcore_ops::error::is_no_answer(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -354,60 +351,56 @@ pub(crate) fn with_own_body<T: dump::Answer>(
     call_on(call, &[("brep", body)], stop, |k| f(k, &mut body.kernel()))
 }
 
-/// An axis-aligned box from its lower corner (`SmApiCreateBox`, as `smlib_make_box` checks it:
-/// every edge length positive).
+/// An axis-aligned box from its lower corner, every edge length positive
+/// ([`solidcore_ops::make_box`]).
 pub(crate) fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<Body> {
-    if !origin.iter().chain(&size).all(|x| x.is_finite()) || !size.iter().all(|&s| s > 0.0) {
-        return Err(Error::Argument);
-    }
-    let [x, y, z] = size;
-    run("create_box", |k| primitives::create_box(k, Vec3::new(origin[0], origin[1], origin[2]), x, y, z)).map(Body::from_kernel)
+    call::ops("create_box", || solidcore_ops::make_box(origin, size))
 }
 
-fn point(p: [f64; 3]) -> Result<Vec3> {
-    if !p.iter().all(|x| x.is_finite()) {
-        return Err(Error::Argument);
-    }
-    Ok(Vec3::new(p[0], p[1], p[2]))
-}
-
-/// A cylinder about +Z from its base centre (`SmApiCreateCylinder`, as `smlib_make_cylinder`
-/// checks it: radius and height positive).
+/// A cylinder about +Z from its base centre, radius and height positive
+/// ([`solidcore_ops::make_cylinder`]).
 pub(crate) fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Result<Body> {
-    let o = point(origin)?;
-    if !(radius > 0.0 && height > 0.0 && radius.is_finite() && height.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_cylinder", |k| primitives::create_cylinder(k, o, radius, height)).map(Body::from_kernel)
+    call::ops("create_cylinder", || solidcore_ops::make_cylinder(origin, radius, height))
 }
 
-/// A sphere (`SmApiCreateSphere`; radius positive).
+/// A sheet of one face on the B-spline surface a control net gives
+/// ([`solidcore_ops::net_sheet::sheet_from_net`]), taken as a body with the record's order: the
+/// outer error is the call's (a cancel, a panic, the kernel failing while it builds the sheet or
+/// reads it back as a body), the inner one the net's typed refusal.
+#[allow(clippy::type_complexity)]
+pub(crate) fn sheet_from_net(
+    degree: [usize; 2],
+    knots: Option<[Vec<f64>; 2]>,
+    points: &[Vec<[f64; 3]>],
+    weights: Option<&[Vec<f64>]>,
+) -> Result<std::result::Result<(Body, solidcore_ops::net_sheet::NetSheet), solidcore_ops::net_sheet::NetSheetRefusal>> {
+    use solidcore_ops::net_sheet::{NetSheetRefusal, sheet_from_net};
+    call::ops("sheet_from_net", || {
+        let (record, sheet) = match sheet_from_net(degree, knots, points, weights) {
+            Ok(made) => made,
+            // The kernel's own failure, a stop among them, is the call's, not a refusal of the net.
+            Err(NetSheetRefusal::Failed(e)) => return Err(e),
+            Err(why) => return Ok(Err(why)),
+        };
+        let (body, _) = Body::from_record(&record, true)?;
+        Ok(Ok((body, sheet)))
+    })
+}
+
+/// A sphere, radius positive ([`solidcore_ops::make_sphere`]).
 pub(crate) fn make_sphere(center: [f64; 3], radius: f64) -> Result<Body> {
-    let o = point(center)?;
-    if !(radius > 0.0 && radius.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_sphere", |k| primitives::create_sphere(k, o, radius)).map(Body::from_kernel)
+    call::ops("create_sphere", || solidcore_ops::make_sphere(center, radius))
 }
 
-/// A cone or frustum about +Z (`SmApiCreateCone`; `smlib_make_cone`'s checks: base radius and
-/// height positive, top radius at least 0 and not the base radius).
+/// A cone or frustum about +Z: base radius and height positive, top radius at least 0 and not
+/// the base radius ([`solidcore_ops::make_cone`]).
 pub(crate) fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, height: f64) -> Result<Body> {
-    let o = point(origin)?;
-    let ok = base_radius > 0.0 && top_radius >= 0.0 && height > 0.0 && top_radius != base_radius;
-    if !(ok && base_radius.is_finite() && top_radius.is_finite() && height.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_cone", |k| primitives::create_cone(k, o, base_radius, top_radius, height)).map(Body::from_kernel)
+    call::ops("create_cone", || solidcore_ops::make_cone(origin, base_radius, top_radius, height))
 }
 
-/// A ring torus about +Z (`SmApiCreateTorus`; major radius > minor radius > 0).
+/// A ring torus about +Z, major radius > minor radius > 0 ([`solidcore_ops::make_torus`]).
 pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Body> {
-    let o = point(center)?;
-    if !(minor_radius > 0.0 && minor_radius < major_radius && major_radius.is_finite()) {
-        return Err(Error::Argument);
-    }
-    run("create_torus", |k| primitives::create_torus(k, o, major_radius, minor_radius)).map(Body::from_kernel)
+    call::ops("create_torus", || solidcore_ops::make_torus(center, major_radius, minor_radius))
 }
 
 /// The enclosed volume (`SmApiBrepComputeVolume`, [`Body::volume`]), its accuracy clamped as
@@ -459,6 +452,23 @@ mod tests {
         assert!(make_box([0.0; 3], [1.0, -1.0, 1.0]).is_err());
         let b = make_box([0.0; 3], [1.0; 3]).unwrap();
         assert!(volume(&b, f64::INFINITY).is_err());
+    }
+
+    /// A boolean that fails part way leaves its kernel's context saying that one is under way. The
+    /// next call on that kernel starts without it.
+    #[test]
+    fn a_boolean_that_failed_is_not_under_way_in_the_next_call() {
+        for _ in 0..20 {
+            let failed: Result<()> = run("fails", |k| {
+                k.context.set_doing_boolean(true);
+                let stopped = CancelToken::new();
+                stopped.cancel();
+                k.cancel = Some(stopped);
+                k.check_cancelled("failed part way")
+            });
+            assert!(failed.is_err());
+            assert!(run("next", |k| Ok(!k.context.doing_boolean())).unwrap());
+        }
     }
 
     #[test]

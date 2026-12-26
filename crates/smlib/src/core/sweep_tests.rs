@@ -3,6 +3,7 @@
 //!
 //! The profiles are built straight into solidcore curves from the curve lists.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::mpsc;
@@ -136,16 +137,16 @@ fn case(name: &str) -> Case {
         // Leaning in by θ, the walls' offsets overlap at the corners and are trimmed where they
         // cross, under every rule: the frustum from side 20 to 20 - 2 h tanθ.
         "extrude_square_drafted_round" => {
-            let top = 20.0 - 2.0 * 10.0 * theta.tan();
+            let top = 20.0 - 2.0 * 10.0 * theta.det_tan();
             c(Op::Extrude(square(0.0, 0.0, 20.0, 0.0), Z, 10.0, theta, DraftCorner::Round, true), Expect::Volume(frustum(400.0, top * top, 10.0)))
         }
         "extrude_square_drafted_curvature" => {
-            let top = 20.0 - 2.0 * 10.0 * theta.tan();
+            let top = 20.0 - 2.0 * 10.0 * theta.det_tan();
             c(Op::Extrude(square(0.0, 0.0, 20.0, 0.0), Z, 10.0, theta, DraftCorner::Curvature, true), Expect::Volume(frustum(400.0, top * top, 10.0)))
         }
         // No corner: the cone frustum from radius 5 to 5 - h tanθ.
         "extrude_circle_drafted" => {
-            let r2 = 5.0 - 10.0 * theta.tan();
+            let r2 = 5.0 - 10.0 * theta.det_tan();
             c(Op::Extrude(disc(), Z, 10.0, theta, DraftCorner::default(), true), Expect::Volume(frustum(PI * 25.0, PI * r2 * r2, 10.0)))
         }
         // A strip 2 wide leaning in 10° over 10: the long walls meet across the short ones
@@ -160,16 +161,32 @@ fn case(name: &str) -> Case {
                 DraftCorner::Curvature,
                 true,
             ),
-            Expect::Volume(4.0 * (3.0 * 20.0 - 2.0) / (12.0 * 10f64.to_radians().tan())),
+            Expect::Volume(4.0 * (3.0 * 20.0 - 2.0) / (12.0 * 10f64.to_radians().det_tan())),
         ),
         // The same strip leaning in so that its long walls meet just at the far end
-        // (10 tan θ = 1): the far end would pinch to the ridge, so it is refused.
+        // (10 tan θ = 1): it closes there into its ridge with no far cap, the hip
+        // roof at t = 0.1, 4 (60 - 2) / 1.2 = 580 / 3.
         "extrude_draft_ridge_on_far_end" => c(
             Op::Extrude(
                 polygon(&[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 2.0, 0.0], [0.0, 2.0, 0.0]]),
                 Z,
                 10.0,
-                0.1f64.atan(),
+                0.1f64.det_atan(),
+                DraftCorner::Curvature,
+                true,
+            ),
+            Expect::Volume(580.0 / 3.0),
+        ),
+        // A 30 x 30 square with its corner (30, 30) cut back 1 along both sides, leaning in
+        // 45°: the bevel's wall closes at d = 1 / (2 - √2) = 1 + √2 / 2 (the inset sides
+        // x = y = 30 - d meet on its inset x + y = 59 - d√2) while the square is still open.
+        // To exactly that height the far cap would pinch: refused there (#29957).
+        "extrude_draft_pinch_on_far_end" => c(
+            Op::Extrude(
+                polygon(&[[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 29.0, 0.0], [29.0, 30.0, 0.0], [0.0, 30.0, 0.0]]),
+                Z,
+                1.0 + 0.5 * std::f64::consts::SQRT_2,
+                0.25 * std::f64::consts::PI,
                 DraftCorner::Curvature,
                 true,
             ),
@@ -232,6 +249,13 @@ fn case(name: &str) -> Case {
                 Op::Sweep(polygon(&[[0.0, -22.0, -1.5], [0.0, -18.0, -1.5], [0.0, -18.0, 1.5], [0.0, -22.0, 1.5]]), path, SweepFrame::Follow, true),
                 Expect::About(12.0 * (2.0 * (44.0 + 24.0) + 16.0 * PI), 1e-4),
             )
+        }
+        // The same rectangle with a 2 x 1 hole in its middle round the same path: each loop sweeps
+        // a tube closing on itself, the hole's taken from the outline's. Pappus: (12 - 2) L.
+        "sweep_a_ring_round_a_closed_path" => {
+            let Op::Sweep(mut profile, path, frame, cap) = case("sweep_round_a_closed_path").op else { panic!() };
+            profile.extend(polygon(&[[0.0, -21.0, -0.5], [0.0, -21.0, 0.5], [0.0, -19.0, 0.5], [0.0, -19.0, -0.5]]));
+            c(Op::Sweep(profile, path, frame, cap), Expect::About(10.0 * (2.0 * (44.0 + 24.0) + 16.0 * PI), 1e-9))
         }
         // The frustum of a square pyramid: side 20 to 10 over 10.
         "loft_two_squares" => {
@@ -310,7 +334,7 @@ fn on_core(op: &Op) -> crate::Result<Body> {
         Op::Extrude(p, d, dist, draft, corner, cap) => extrude(p, *d, *dist, *draft, *corner, *cap),
         Op::Revolve(p, o, a, angle, cap) => revolve(p, *o, *a, *angle, *cap),
         Op::Sweep(p, path, frame, cap) => sweep_placed(p, path, *frame, *cap).map(|(b, _)| b),
-        Op::Loft(s, d, cap) => loft(s, *d, *cap),
+        Op::Loft(s, d, cap) => loft(s, *d, *cap, Default::default()),
         Op::LoftToPoint(s, apex) => loft_to_point(s, *apex),
         Op::Stations(p, s, e) => sweep_stations(p, s, *e),
         Op::Screw(p, o, a, pitch, turns, tol) => screw_sweep(p, *o, *a, *pitch, *turns, None, *tol, false),
@@ -341,7 +365,7 @@ fn judge(name: &str, who: &str, expect: &Expect, got: Got) -> Got {
     match (expect, &got) {
         (Expect::Corner(why), Err(g)) => {
             assert!(
-                matches!(g, Error::Corner { why: w, at } if w == why && at.iter().all(|x| x.is_finite())),
+                matches!(g, Error::Corner { why: w, at, .. } if w == why && at.iter().all(|x| x.is_finite())),
                 "{name}: {who} failed otherwise: {g:?}"
             )
         }
@@ -394,12 +418,14 @@ cases!(
     extrude_circle_drafted,
     extrude_draft_wall_closes,
     extrude_draft_ridge_on_far_end,
+    extrude_draft_pinch_on_far_end,
     revolve_rectangle_full,
     revolve_rectangle_quarter,
     sweep_circle_straight,
     sweep_circle_along_an_arc,
     sweep_along_a_bent_path,
     sweep_round_a_closed_path,
+    sweep_a_ring_round_a_closed_path,
     loft_two_squares,
     loft_two_circles,
     loft_to_point_pyramid,
@@ -439,6 +465,26 @@ fn arcs_on_one_circle_sweep_one_wall() {
     }
 }
 
+/// tangency-labs/solidcraft#11224: a rectangle swept round a closed rounded rectangle, turning
+/// with it, is built exactly, piece by piece: each of the rectangle's four sides sweeps a plane
+/// along each of the path's five line pieces (its bottom line is cut where the profile stands),
+/// and round each of its four arcs the two sides square to the arcs' axis sweep flat sectors of
+/// a ring (planes) and the two along it cylinders, of radius 6 and 10. So 5 · 4 + 4 · 2 = 28
+/// planes and 4 · 2 = 8 cylinders, no B-spline wall (the curve sweep fitted every wall as one),
+/// and the volume is Pappus' to 1e-9.
+#[test]
+fn a_closed_path_of_lines_and_arcs_sweeps_planes_and_cylinders() {
+    let Op::Sweep(profile, path, frame, cap) = case("sweep_round_a_closed_path").op else { panic!() };
+    let body = sweep_placed(&profile, &path, frame, cap).unwrap().0;
+    let (rec, _) = native(&to_arrays(&body).unwrap()).unwrap();
+    solidcore_ops::record_check::validate(&rec).unwrap();
+    let want = BTreeMap::from([("cylinder".to_owned(), 8), ("plane".to_owned(), 28)]);
+    assert_eq!(kinds(&rec), want);
+    let v = volume(&body, 1e-8).unwrap();
+    let pappus = 12.0 * (2.0 * (44.0 + 24.0) + 16.0 * PI);
+    assert!(rel(v, pappus) < 1e-9, "{v} against {pappus}");
+}
+
 fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-9)
 }
@@ -450,7 +496,7 @@ fn same_motion(a: &Affine, b: &Affine) -> bool {
 /// The motions of a quarter turn about the z axis: by 0, π/4 and π/2.
 fn quarter_turn() -> [Affine; 3] {
     [0.0, FRAC_PI_2 / 2.0, FRAC_PI_2].map(|a: f64| {
-        let (c, s) = (a.cos(), a.sin());
+        let (c, s) = (a.det_cos(), a.det_sin());
         Affine { m: [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]], t: [0.0; 3] }
     })
 }
@@ -529,7 +575,7 @@ fn samples(got: &[(Curve, [f64; 2])], n: usize) -> Vec<Vec<[f64; 3]>> {
 
 /// The length of the section curves, from chords.
 fn length(pts: &[Vec<[f64; 3]>]) -> f64 {
-    pts.iter().flat_map(|p| p.windows(2)).map(|w| (0..3).map(|i| (w[1][i] - w[0][i]).powi(2)).sum::<f64>().sqrt()).sum()
+    pts.iter().flat_map(|p| p.windows(2)).map(|w| (0..3).map(|i| (w[1][i] - w[0][i]).det_powi(2)).sum::<f64>().sqrt()).sum()
 }
 
 /// A loft from a 10 x 10 square at z = 0 to a 6 x 6 one at z = 10 (degree 1): its front wall
@@ -542,7 +588,7 @@ fn square_frustum() -> Vec<Vec<Curve>> {
 #[test]
 fn a_lofted_wall_section_is_the_line_across_it() {
     let got = timed("section", || {
-        let b = loft(&square_frustum(), 1, true).unwrap();
+        let b = loft(&square_frustum(), 1, true, Default::default()).unwrap();
         face_section(&b, [5.0, 1.0, 5.0], 0.01, [0.0, 0.0, 5.0], [0.0, 0.0, 1.0], 1e-6)
     })
     .unwrap();
@@ -610,8 +656,8 @@ fn hostile_arguments_are_refused() {
     assert_eq!(revolve(&sq, [0.0; 3], Z, 0.0, true).err(), Some(Error::Argument), "no angle");
     assert_eq!(revolve(&sq, [0.0; 3], Z, 7.0, true).err(), Some(Error::Argument), "more than a turn");
     assert_eq!(revolve(&sq, [f64::INFINITY; 3], Z, 1.0, true).err(), Some(Error::Argument));
-    assert_eq!(loft(std::slice::from_ref(&sq), 1, true).err(), Some(Error::Argument), "one section");
-    assert_eq!(loft(&[sq.clone(), sq.clone()], 4, true).err(), Some(Error::Argument), "degree 4");
+    assert_eq!(loft(std::slice::from_ref(&sq), 1, true, Default::default()).err(), Some(Error::Argument), "one section");
+    assert_eq!(loft(&[sq.clone(), sq.clone()], 4, true, Default::default()).err(), Some(Error::Argument), "degree 4");
     assert_eq!(loft_to_point(&sq, [0.5, 0.5, 0.0]).err(), Some(Error::Argument), "apex in the base's plane");
     // A circle lofts to a point above it: the cone, pi r^2 h / 3 (#11216); in its plane it is refused.
     let cone = loft_to_point(&[circle([0.0; 3], Z, [1.0, 0.0, 0.0], 1.0)], Z).unwrap_or_else(|e| panic!("circle base: {e:?}"));
@@ -640,10 +686,12 @@ fn hostile_arguments_are_refused() {
     assert_eq!(face_section(&b, [0.5; 3], 0.01, [0.5; 3], [0.0; 3], 1e-6).err(), Some(Error::Argument), "no plane normal");
 }
 
-/// Parity: SolidCraft's sweep along a path none of its exact sweeps takes (a closed path, a
-/// corner, a curve) is solidcore-ops' `curve_sweep` under the capi's contract, bit for bit: the
-/// body's native bytes and the three placements, or a refusal from both. Round a closed path the
-/// profiles with holes are swept loop by loop there, the holes' tubes taken away.
+/// Parity: SolidCraft's sweep along a path none of its own exact sweeps takes (a closed path, a
+/// corner, a curve) is solidcore-ops', bit for bit: the body's native bytes and the three
+/// placements, or a refusal from both. Turning with a closed loop of lines and arcs that is
+/// solidcore-ops' exact sweep round it, `sweep_round_closed_path` (tangency-labs/solidcraft#11224);
+/// any other, and translated, `curve_sweep` under the capi's contract. Round a closed path the
+/// profiles with holes are swept loop by loop in both, the holes' tubes taken away.
 #[test]
 fn routed_curve_sweeps_are_solidcore_ops() {
     use super::sweep::ops_curves;
@@ -691,7 +739,15 @@ fn routed_curve_sweeps_are_solidcore_ops() {
             for (frame, of) in [(SweepFrame::Follow, ops::SweepFrame::Follow), (SweepFrame::Translate, ops::SweepFrame::Translate)] {
                 for cap in [true, false] {
                     let ours = sweep_placed(profile, path, frame, cap);
-                    let direct = ops::curve_sweep(&ops_curves(profile), &ops_curves(path), of, cap, solidcore_ops::Contract::Closed);
+                    let (curves, along) = (ops_curves(profile), ops_curves(path));
+                    let exact = match frame {
+                        SweepFrame::Follow => ops::sweep_round_closed_path(&curves, &along, cap),
+                        SweepFrame::Translate => Ok(None),
+                    };
+                    let direct = match exact {
+                        Ok(Some(built)) => Ok(built),
+                        _ => ops::curve_sweep(&curves, &along, of, cap, solidcore_ops::Contract::Closed),
+                    };
                     match (ours, direct) {
                         (Ok((b, m)), Ok((ob, om))) => {
                             assert_eq!(b.to_smb(false).unwrap(), ob.to_smb(false).unwrap(), "{frame:?} {cap} {profile:?} {path:?}");
@@ -708,4 +764,90 @@ fn routed_curve_sweeps_are_solidcore_ops() {
         }
     }
     assert!(swept >= 24, "{swept} sweeps compared");
+}
+
+/// The sides of a tab `long` along +X from `foot`, the middle of its base, `radius` wide either way
+/// with a half-round end. A draft that uses that end up is refused: a smaller round goes on as a
+/// sharp corner (#38114).
+fn half_round_tab([x, y]: [f64; 2], long: f64, radius: f64) -> [Curve; 3] {
+    let (end, low, high) = (x + long, y - radius, y + radius);
+    [
+        line([x, low, 0.0], [end, low, 0.0]),
+        Curve::Arc { center: [end, y, 0.0], axis: Z, reference: [1.0, 0.0, 0.0], radius, start: -FRAC_PI_2, end: FRAC_PI_2 },
+        line([end, high, 0.0], [x, high, 0.0]),
+    ]
+}
+
+/// solidcraft#36572: a wall that closes before the far end is refused with the size of what
+/// closes, how far from the start, and a distance and a draft that build. Leaning in 45° over 5
+/// each part closes as far on as its half width or its radius: the half-round end, of radius 1, of a
+/// tab on a square at 1. With a strip 0.2 wide on that square too, the strip closes first, at 0.1,
+/// and is the one named, though the kernel refuses the round before it looks at the strip.
+#[test]
+fn a_wall_that_closes_says_the_lowest_closing_and_what_builds() {
+    use crate::sweeps::{ClosingPart, WallClosing};
+    let sides = |rest: &[[f64; 3]]| {
+        let mut c = vec![line([0.0; 3], [20.0, 0.0, 0.0]), line([20.0, 0.0, 0.0], [20.0, 9.0, 0.0])];
+        c.extend(half_round_tab([20.0, 10.0], 5.0, 1.0));
+        let ends = std::iter::once([20.0, 11.0, 0.0]).chain(rest.iter().copied()).collect::<Vec<_>>();
+        c.extend(ends.windows(2).map(|w| line(w[0], w[1])));
+        c
+    };
+    let square = sides(&[[20.0, 20.0, 0.0], [0.0, 20.0, 0.0], [0.0; 3]]);
+    let with_strip = sides(&[[20.0, 20.0, 0.0], [0.2, 20.0, 0.0], [0.2, 40.0, 0.0], [0.0, 40.0, 0.0], [0.0; 3]]);
+    let slope = 0.25 * PI;
+    for (profile, part, size, depth) in [(square, ClosingPart::Arc, 1.0, 1.0), (with_strip, ClosingPart::Strip, 0.2, 0.1)] {
+        let build = |distance: f64, draft: f64| extrude(&profile, Z, distance, draft, DraftCorner::Curvature, true);
+        let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = build(5.0, slope) else { panic!("{part:?}") };
+        let WallClosing { distance: Some(distance), draft: Some(draft), .. } = c else { panic!("{c:?}") };
+        assert_eq!(c.part, part);
+        assert!((c.depth - depth).abs() < 1e-6 && c.size.is_some_and(|s| (s - size).abs() < 1e-6), "{c:?}");
+        let gentlest = (depth / 5.0).det_atan() * 180.0 / PI;
+        assert!(distance < depth && distance > 0.99 * depth && draft < gentlest && draft > 0.99 * gentlest, "{c:?}");
+        assert!(build(distance, slope).is_ok() && build(5.0, draft / 180.0 * PI).is_ok(), "{c:?}");
+    }
+}
+
+/// solidcraft#36572: at the height a strip closes, its end wall closes and the corner at its foot
+/// reaches its other side. Whichever the kernel takes first, for any width beside the strip and any
+/// curve the outline starts at, it is the strip that closes: 0.2 wide and leaning in 45°, at 0.1.
+#[test]
+fn a_strip_is_named_wherever_its_outline_starts() {
+    for wide in [2.0, 10.0] {
+        for x in [0.0, 20.0] {
+            let corners = [[0.0, 0.0], [wide, 0.0], [wide, 20.0], [0.2, 20.0], [0.2, 40.0], [0.0, 40.0]].map(|[u, v]| [x + u, v, 0.0]);
+            for first in 0..corners.len() {
+                let mut outline: Vec<Curve> = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| line(*a, *b)).collect();
+                outline.rotate_left(first);
+                for lean in [0.25 * PI, 0.05] {
+                    let refused = extrude(&outline, Z, 10.0, lean, DraftCorner::Curvature, true);
+                    let at = format!("{wide} wide at {x} from curve {first}, leaning {lean}: {:?}", refused.as_ref().err());
+                    let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = refused else { panic!("{at}") };
+                    assert_eq!(c.part, crate::sweeps::ClosingPart::Strip, "{at}");
+                    assert!((c.depth * lean.det_tan() - 0.1).abs() < 1e-6 && c.distance.is_some() && c.draft.is_some(), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// solidcraft#36572: of the half-round ends of eight tabs, of radii 8 to 1 in the profile's order,
+/// the one of radius 1 closes first, though the kernel looks at it last: leaning in 45°, at 1.
+#[test]
+fn a_draft_that_closes_many_rounds_names_the_smallest() {
+    let mut comb = vec![line([0.0; 3], [40.0, 0.0, 0.0])];
+    let mut foot = [40.0, 0.0, 0.0];
+    for (tab, radius) in (0..8).zip((1..=8).rev()) {
+        let (radius, middle) = (f64::from(radius), 10.0 + 20.0 * f64::from(tab));
+        comb.push(line(foot, [40.0, middle - radius, 0.0]));
+        comb.extend(half_round_tab([40.0, middle], 10.0, radius));
+        foot = [40.0, middle + radius, 0.0];
+    }
+    let top = [40.0, 160.0, 0.0];
+    comb.extend([line(foot, top), line(top, [0.0, 160.0, 0.0]), line([0.0, 160.0, 0.0], [0.0; 3])]);
+    let build = |distance: f64| extrude(&comb, Z, distance, 0.25 * PI, DraftCorner::Curvature, true);
+    let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = build(20.0) else { panic!("built") };
+    assert_eq!(c.part, crate::sweeps::ClosingPart::Arc);
+    assert!((c.depth - 1.0).abs() < 1e-6 && c.size.is_some_and(|r| (r - 1.0).abs() < 1e-6), "{c:?}");
+    assert!(c.distance.is_some_and(|d| d < 1.0 && build(d).is_ok()), "{c:?}");
 }

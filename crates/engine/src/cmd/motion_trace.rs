@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, JointOrigin, Snap};
 use solidcraft_doc::motion::{MotionTrace, TraceMotion};
 use solidcraft_doc::{IDENTITY, apply_point};
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::{bad, bool_};
 use crate::{Result, Session};
@@ -121,39 +121,94 @@ fn placed_world(s: &Session, path: &[u64]) -> Result<solidcraft_doc::Mat> {
 
 /// Only the moving graph connected to the trace/driver is followed. Grounded anchors stop
 /// traversal, so another mechanism attached to the same ground does not invalidate this one.
-fn graph(s: &Session, t: &MotionTrace) -> (BTreeSet<u64>, BTreeSet<u64>) {
+pub(super) fn graph(s: &Session, t: &MotionTrace) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let (occurrences, ids, _) = gather(s, t);
+    (occurrences, ids)
+}
+
+/// [`graph`], and how many occurrences, joints and links it looked at on the way: each occurrence
+/// and joint reached is followed once, however long the chain.
+pub(super) fn gather(s: &Session, t: &MotionTrace) -> (BTreeSet<u64>, BTreeSet<u64>, usize) {
     let a = &s.doc.assembly;
     // With contact enabled another mechanism can be an obstacle. Its joint frames and
     // stationary placements are then dependencies too, even without a joint to this trace.
     if a.contact_enabled {
-        return (s.doc.occurrences.iter().map(|o| o.id).collect(), a.joints.iter().map(|j| j.id).collect());
+        return (s.doc.occurrences.iter().map(|o| o.id).collect(), a.joints.iter().map(|j| j.id).collect(), 0);
     }
-    let anchor = |id: u64| id == 0 || s.doc.occurrences.iter().any(|o| o.id == id && o.grounded);
+    // One look through the design says what each occurrence and joint leads to.
+    let mut looked = 0;
+    let grounded: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
+    let anchor = |id: u64| id == 0 || grounded.contains(&id);
+    // The occurrence a component's contents sit in: its first placement, as `first_path` takes it.
+    let mut placement: BTreeMap<u64, u64> = BTreeMap::new();
+    for o in &s.doc.occurrences {
+        looked += 1;
+        placement.entry(o.component).or_insert(o.id);
+    }
+    let mut holders: BTreeMap<u64, u64> = BTreeMap::new();
+    for o in &s.doc.occurrences {
+        looked += 1;
+        if let Some(holder) = placement.get(&o.parent).filter(|_| o.parent != 0) {
+            holders.insert(o.id, *holder);
+        }
+    }
+    let mut ends: BTreeMap<u64, Vec<[u64; 2]>> = BTreeMap::new();
+    let mut held: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for j in a.joints.iter().take(joints::MAX_JOINTS) {
+        looked += 1;
+        ends.entry(j.id).or_default().push([j.a.occurrence, j.b.occurrence]);
+        if !j.suppressed {
+            for o in [j.a.occurrence, j.b.occurrence].into_iter().filter(|o| !anchor(*o)) {
+                held.entry(o).or_default().push(j.id);
+            }
+        }
+    }
+    let mut linked: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for l in a.links.iter().take(joints::MAX_JOINTS) {
+        looked += 1;
+        linked.entry(l.a).or_default().push(l.b);
+        linked.entry(l.b).or_default().push(l.a);
+    }
     let mut occurrences: BTreeSet<u64> = t.occurrence.iter().copied().collect();
     let mut ids: BTreeSet<u64> = match &t.motion {
         TraceMotion::Joint { joint, .. } => BTreeSet::from([*joint]),
         TraceMotion::Study { study } => a.studies.iter().find(|m| m.id == *study).into_iter().flat_map(|m| m.keys.iter().map(|k| k.joint)).collect(),
     };
+    // What was reached and not yet followed.
+    let mut parts: Vec<u64> = occurrences.iter().copied().collect();
+    let mut drivers: Vec<u64> = ids.iter().copied().collect();
     loop {
-        let before = (occurrences.len(), ids.len());
-        for j in a.joints.iter().take(joints::MAX_JOINTS) {
-            if ids.contains(&j.id) || (!j.suppressed && [j.a.occurrence, j.b.occurrence].iter().any(|o| !anchor(*o) && occurrences.contains(o))) {
-                ids.insert(j.id);
-                occurrences.extend([j.a.occurrence, j.b.occurrence]);
+        if let Some(j) = drivers.pop() {
+            for o in ends.get(&j).into_iter().flatten().flatten() {
+                looked += 1;
+                if occurrences.insert(*o) {
+                    parts.push(*o);
+                }
             }
-        }
-        for l in a.links.iter().take(joints::MAX_JOINTS) {
-            if ids.contains(&l.a) || ids.contains(&l.b) {
-                ids.extend([l.a, l.b]);
+            for other in linked.get(&j).into_iter().flatten() {
+                looked += 1;
+                if ids.insert(*other) {
+                    drivers.push(*other);
+                }
             }
-        }
-        let parents: Vec<_> = s.doc.occurrences.iter().filter(|o| occurrences.contains(&o.id)).flat_map(|o| s.doc.first_path(o.parent)).collect();
-        occurrences.extend(parents);
-        if before == (occurrences.len(), ids.len()) {
+        } else if let Some(o) = parts.pop() {
+            for j in held.get(&o).into_iter().flatten() {
+                looked += 1;
+                if ids.insert(*j) {
+                    drivers.push(*j);
+                }
+            }
+            if let Some(holder) = holders.get(&o) {
+                looked += 1;
+                if occurrences.insert(*holder) {
+                    parts.push(*holder);
+                }
+            }
+        } else {
             break;
         }
     }
-    (occurrences, ids)
+    (occurrences, ids, looked)
 }
 
 fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
@@ -161,7 +216,7 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     // The plan reads only driving inputs, not the picked point or displayed placement.
     let p = params(t, at);
     placed_world(s, &t.occurrence)?;
-    let (default, given, plan) = super::motion_plan(s, &p, CMD)?;
+    let (default, given, mut plan) = super::motion_plan(s, &p, CMD)?;
     let n = super::sample_count(&p, default.min(super::MAX_TRACE), super::MAX_TRACE, CMD)?;
     let (occurrences, ids) = graph(s, t);
     let st = s.model.state();
@@ -206,7 +261,26 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
         })
         .collect();
     let study = match &t.motion {
-        TraceMotion::Study { study } => s.doc.assembly.studies.iter().find(|m| m.id == *study).map(|m| json!([m.steps, m.keys])),
+        TraceMotion::Study { study } => match s.doc.assembly.studies.iter().find(|m| m.id == *study) {
+            Some(m) => {
+                let resolved = if m.has_model_keys() { m.clone() } else { super::resolve_study(s, m, CMD)? };
+                let config_rows: Vec<_> = resolved
+                    .configs
+                    .iter()
+                    .map(|c| {
+                        s.doc
+                            .configs
+                            .row(solidcraft_doc::config::RowKey::Name(&c.config))
+                            .map(|row| json!([row.name, row.cells]))
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                let config_table =
+                    if resolved.configs.is_empty() { Value::Null } else { json!([&s.doc.configs.columns, &s.doc.configs.rules, config_rows]) };
+                Some(json!([resolved.steps, resolved.keys, resolved.configs, resolved.params, config_table]))
+            }
+            None => None,
+        },
         _ => None,
     };
     let contact = if s.doc.assembly.contact_enabled {
@@ -220,7 +294,8 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     // A plan fills unkeyed coordinates from the current pose. They belong to the retained
     // branch seed instead; normalizing the small value vectors avoids copying the document
     // merely to check whether a cached trace is still valid.
-    let mut ends = [plan(s, 0, n), plan(s, n - 1, n)];
+    let mut scratch = s.scratch();
+    let mut ends = [plan(&mut scratch, 0, n)?, plan(&mut scratch, n - 1, n)?];
     for end in &mut ends {
         for (id, values) in end {
             if let Some(seed) = seeds.get(id) {
@@ -288,8 +363,9 @@ fn sample(s: &Session, t: &MotionTrace) -> Result<Vec<Vec3>> {
 /// Refresh generated curves once after the input model and joint origins are current. A
 /// failed dependency retains the last curve and publishes a warning instead of a stale success.
 pub(crate) fn refresh(s: &mut Session) {
-    // Designs without associations pay no dependency-walk or geometry-check cost.
-    if s.doc.assembly.traces.is_empty() {
+    // Designs without associations (and scratch evaluation copies) pay no trace-refresh cost
+    // and must not recursively re-enter `inputs`/`sample` during `StudyModelApplier` resets.
+    if s.is_copy || s.doc.assembly.traces.is_empty() {
         s.motion_traces.entries = Default::default();
         s.motion_traces.history = Default::default();
         return;

@@ -148,14 +148,23 @@ fn knot_spec(p: Option<&Param>) -> KnotSpec {
 
 /// Distinct knots and multiplicities, checked against `n_ctrl` points of `degree` before
 /// anything is expanded (a file can claim multiplicities that would need gigabytes).
-fn knots(mults: Option<&Param>, values: Option<&Param>, n_ctrl: usize, degree: usize) -> R<(Vec<f64>, Vec<usize>)> {
-    let m: Vec<usize> = mults
-        .and_then(Param::as_list)
-        .ok_or("B-spline without knot multiplicities")?
+fn knots(mults: Option<&Param>, values: Option<&Param>, n_ctrl: usize, degree: usize) -> R<(Vec<f64>, Vec<usize>, std::ops::Range<usize>)> {
+    let listed = mults.and_then(Param::as_list).ok_or("B-spline without knot multiplicities")?;
+    let values = values.and_then(Param::as_list).ok_or("B-spline without knots")?;
+    // Each multiplicity is at least one, so no valid list is longer than this: refused before
+    // either list is converted (#32001).
+    let most = n_ctrl + degree + 1;
+    if listed.len() > most || values.len() > most {
+        return Err("too many knots for the control points".into());
+    }
+    let m: Vec<usize> = listed
         .iter()
-        .map(|x| x.as_i64().filter(|v| *v >= 1 && *v as usize <= degree + 1).map(|v| v as usize).ok_or_else(|| "bad knot multiplicity".to_string()))
+        .map(|x| {
+            // Checked before narrowing: on wasm32 `as usize` would wrap a huge count to a small one.
+            x.as_i64().and_then(|v| usize::try_from(v).ok()).filter(|v| *v >= 1 && *v <= most).ok_or_else(|| "bad knot multiplicity".to_string())
+        })
         .collect::<R<_>>()?;
-    let raw: Vec<f64> = values.and_then(Param::as_list).ok_or("B-spline without knots")?.iter().map(|x| num(Some(x), "knot")).collect::<R<_>>()?;
+    let raw: Vec<f64> = values.iter().map(|x| num(Some(x), "knot")).collect::<R<_>>()?;
     if m.len() != raw.len() || raw.windows(2).any(|w| w.first() > w.get(1)) {
         return Err("knots must not decrease, one multiplicity each".into());
     }
@@ -163,21 +172,40 @@ fn knots(mults: Option<&Param>, values: Option<&Param>, n_ctrl: usize, degree: u
     let (mut k, mut mm): (Vec<f64>, Vec<usize>) = (Vec::with_capacity(raw.len()), Vec::with_capacity(raw.len()));
     for (x, n) in raw.into_iter().zip(m) {
         match (k.last(), mm.last_mut()) {
-            (Some(last), Some(lm)) if *last == x => *lm += n,
+            (Some(last), Some(lm)) if *last == x => {
+                *lm = lm.checked_add(n).ok_or("knot multiplicity overflow")?;
+            }
             _ => {
                 k.push(x);
                 mm.push(n);
             }
         }
     }
-    let m = mm;
-    if k.len() < 2 || m.iter().any(|v| *v > degree + 1) {
-        return Err("bad knot vector".into());
+    let mut m = mm;
+    if k.len() < 2 || m.iter().skip(1).take(m.len().saturating_sub(2)).any(|v| *v > degree + 1) {
+        return Err("bad knot multiplicity: fewer than two knots or interior exceeds degree + 1".into());
     }
     if m.iter().try_fold(0usize, |a, v| a.checked_add(*v)) != Some(n_ctrl + degree + 1) {
         return Err("knot multiplicities do not match the control points".into());
     }
-    Ok((k, m))
+    let start = m.first().copied().unwrap_or(0).saturating_sub(degree + 1);
+    let end = m.last().copied().unwrap_or(0).saturating_sub(degree + 1);
+    let stop = n_ctrl.checked_sub(end).ok_or("too few active control points")?;
+    if stop <= start || stop - start <= degree {
+        return Err("too few active control points".into());
+    }
+    // Cox-de Boor: N_i,p has support [U_i,U_(i+p+1)]. Excess copies of
+    // the first/last knot give exactly zero-width support to the corresponding
+    // leading/trailing controls. Delete those basis functions and knot copies
+    // together; every remaining basis function (including rational weights) is
+    // identical, with the same parameter domain. No fitting or tolerance.
+    if let Some(first) = m.first_mut() {
+        *first -= start;
+    }
+    if let Some(last) = m.last_mut() {
+        *last -= end;
+    }
+    Ok((k, m, start..stop))
 }
 
 /// Knots of a B-spline given by its type alone (BEZIER_, UNIFORM_, QUASI_UNIFORM_CURVE).
@@ -475,7 +503,9 @@ impl<'a> Reader<'a> {
             return self.bspline_curve(e, s, dim);
         }
         let p = e.params();
-        let positive = |x: f64, what: &str| if x > 0.0 { Ok(x) } else { Err(format!("{what} must be positive")) };
+        let positive = |x: f64, what: &str| {
+            if x > 0.0 { Ok(x) } else { Err(format!("{what} must be positive")) }
+        };
         match e.name() {
             "LINE" => {
                 let origin = self.point_scaled(reference(p.get(1), "line point")?, s, dim)?;
@@ -608,7 +638,9 @@ impl<'a> Reader<'a> {
             return Err(format!("pcurve representation is {}", rep.name()));
         }
         let items = rep.params().get(1).and_then(Param::as_list).ok_or("pcurve representation without items")?;
-        let [item] = items else { return Err("pcurve representation must hold one curve".into()) };
+        let [item] = items else {
+            return Err("pcurve representation must hold one curve".into());
+        };
         let kinds = Self::param_kinds(&surface);
         let curve = self.curve_2d(reference(Some(item), "pcurve curve")?, kinds, depth)?;
         Ok(Associated::Pcurve(Pcurve { surface, curve }))
@@ -645,22 +677,23 @@ impl<'a> Reader<'a> {
         if ids.len() > MAX_CTRL {
             return Err("B-spline with too many control points".into());
         }
-        let points: Vec<P3> = ids.iter().map(|c| self.point_scaled(reference(Some(c), "control point")?, s, dim)).collect::<R<_>>()?;
-        let (knots, multiplicities, knot_spec) = match &with_knots {
+        let mut points: Vec<P3> = ids.iter().map(|c| self.point_scaled(reference(Some(c), "control point")?, s, dim)).collect::<R<_>>()?;
+        let (knots, multiplicities, knot_spec, active) = match &with_knots {
             Some(k) => {
-                let (kv, m) = knots(k.first(), k.get(1), points.len(), degree)?;
-                (kv, m, knot_spec(k.get(2)))
+                let (kv, m, active) = knots(k.first(), k.get(1), points.len(), degree)?;
+                (kv, m, knot_spec(k.get(2)), active)
             }
             None => {
                 let spec = spec_of_type(e);
                 let (kv, m) = implied_knots(spec, points.len(), degree)?;
-                (kv, m, spec)
+                (kv, m, spec, 0..points.len())
             }
         };
         let weights = match e.record("RATIONAL_B_SPLINE_CURVE") {
-            Some(r) => Some(weights(r.first(), points.len())?),
+            Some(r) => Some(weights(r.first(), points.len())?.get(active.clone()).ok_or("active weights out of range")?.to_vec()),
             None => None,
         };
+        points = points.get(active).ok_or("active controls out of range")?.to_vec();
         Ok(Curve::BSpline(Box::new(BSplineCurve {
             degree,
             points,
@@ -698,7 +731,9 @@ impl<'a> Reader<'a> {
         }
         let p = e.params();
         let position = |r: &Self| r.placement(reference(p.get(1), "surface placement")?);
-        let positive = |x: f64, what: &str| if x > 0.0 { Ok(x) } else { Err(format!("{what} must be positive")) };
+        let positive = |x: f64, what: &str| {
+            if x > 0.0 { Ok(x) } else { Err(format!("{what} must be positive")) }
+        };
         match e.name() {
             "PLANE" => Ok(Surface::Plane { position: position(self)? }),
             "CYLINDRICAL_SURFACE" => {
@@ -707,8 +742,12 @@ impl<'a> Reader<'a> {
             "CONICAL_SURFACE" => {
                 let radius = self.length(p.get(2), "radius")?;
                 let semi_angle = self.angle(p.get(3), "semi angle")?;
-                if radius < 0.0 || !(semi_angle.abs() > 1e-12 && semi_angle.abs() < std::f64::consts::FRAC_PI_2 - 1e-12) {
-                    return Err("cone with a negative radius or a semi angle outside (0, 90°)".into());
+                // ISO 10303-42 rules only the cone's radius (>= 0), not its semi-angle: at a
+                // zero semi-angle the cone formula is the cylinder formula's, so the cone is
+                // read as written and the topology layer reads one within the file's tolerance
+                // of a cylinder as that cylinder (#33823).
+                if radius < 0.0 || semi_angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-12 {
+                    return Err("cone with a negative radius or a semi angle outside (-90°, 90°)".into());
                 }
                 Ok(Surface::Cone { position: position(self)?, radius, semi_angle })
             }
@@ -791,11 +830,15 @@ impl<'a> Reader<'a> {
         if nu == 0 || nv == 0 || points.iter().any(|r| r.len() != nv) {
             return Err("ragged B-spline control net".into());
         }
-        let ((u_knots, u_multiplicities), (v_knots, v_multiplicities), knot_spec) = match &with_knots {
+        let ((u_knots, u_multiplicities, u_active), (v_knots, v_multiplicities, v_active), knot_spec) = match &with_knots {
             Some(k) => (knots(k.first(), k.get(2), nu, u_degree)?, knots(k.get(1), k.get(3), nv, v_degree)?, knot_spec(k.get(4))),
             None => {
                 let spec = spec_of_type(e);
-                (implied_knots(spec, nu, u_degree)?, implied_knots(spec, nv, v_degree)?, spec)
+                {
+                    let (uk, um) = implied_knots(spec, nu, u_degree)?;
+                    let (vk, vm) = implied_knots(spec, nv, v_degree)?;
+                    ((uk, um, 0..nu), (vk, vm, 0..nv), spec)
+                }
             }
         };
         let weights = match e.record("RATIONAL_B_SPLINE_SURFACE") {
@@ -804,10 +847,19 @@ impl<'a> Reader<'a> {
                 if w.len() != nu {
                     return Err("weights do not match the control net".into());
                 }
-                Some(w.iter().map(|row| weights(Some(row), nv)).collect::<R<_>>()?)
+                Some(w.iter().map(|row| weights(Some(row), nv)).collect::<R<Vec<_>>>()?)
             }
             None => None,
         };
+        fn active_net<T: Clone>(net: &[Vec<T>], u: std::ops::Range<usize>, v: std::ops::Range<usize>) -> R<Vec<Vec<T>>> {
+            net.get(u)
+                .ok_or("active rows out of range")?
+                .iter()
+                .map(|row| row.get(v.clone()).map(<[_]>::to_vec).ok_or_else(|| "active columns out of range".into()))
+                .collect()
+        }
+        points = active_net(&points, u_active.clone(), v_active.clone())?;
+        let weights = weights.map(|w| active_net(&w, u_active, v_active)).transpose()?;
         Ok(Surface::BSpline(Box::new(BSplineSurface {
             u_degree,
             v_degree,
@@ -830,7 +882,8 @@ impl<'a> Reader<'a> {
 /// parent's parameters. A mirror would turn the surface over, and a scale would stretch the
 /// length parameters of a plane, a cylinder or a cone (the pcurves on it would no longer fit),
 /// so those are not supported; a sphere's or a torus's parameters are angles and a B-spline
-/// surface's are its own, so they take a scale.
+/// surface's are its own, so they take a scale. A swept surface's profile is moved as a
+/// CURVE_REPLICA's is, keeping its parameter, so it takes a scale too.
 fn replicate_surface(parent: &Surface, t: &Transform) -> R<Surface> {
     if !t.is_proper() {
         return Err("not supported yet: a SURFACE_REPLICA that mirrors".into());
@@ -868,8 +921,17 @@ fn replicate_surface(parent: &Surface, t: &Transform) -> R<Surface> {
             moved.points = b.points.iter().map(|row| row.iter().map(|p| t.point(*p)).collect()).collect();
             Surface::BSpline(Box::new(moved))
         }
-        Surface::Revolution { .. } | Surface::Extrusion { .. } | Surface::Offset { .. } | Surface::RectangularTrimmed { .. } => {
-            return Err("not supported yet: a SURFACE_REPLICA of a swept, offset or trimmed surface".into());
+        Surface::Revolution { profile, axis } => Surface::Revolution {
+            profile: Arc::new(crate::topology::replicate(profile, t, 0)?),
+            axis: Axis1 { origin: t.point(axis.origin), direction: t.direction(axis.direction) },
+        },
+        Surface::Extrusion { profile, direction, magnitude } => Surface::Extrusion {
+            profile: Arc::new(crate::topology::replicate(profile, t, 0)?),
+            direction: t.direction(*direction),
+            magnitude: magnitude * k,
+        },
+        Surface::Offset { .. } | Surface::RectangularTrimmed { .. } => {
+            return Err("not supported yet: a SURFACE_REPLICA of an offset or trimmed surface".into());
         }
     })
 }

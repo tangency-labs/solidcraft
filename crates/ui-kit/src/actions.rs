@@ -64,6 +64,15 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
         ButtonTone::Selected => selected_button_palette(&t),
         ButtonTone::Normal | ButtonTone::Ghost => (t.control_fill, t.form_ink),
     };
+    // A primary action keeps the theme's on-accent ink when a slightly deeper accent lets it read
+    // (white on Dark's blue rather than black on it); such a fill darkens on hover and press.
+    let deepened = match solidcraft_theme::deepened_for(ink, fill) {
+        Some(deeper) if accented && matches!(tone, ButtonTone::Primary) && deeper != fill => {
+            fill = deeper;
+            true
+        }
+        _ => false,
+    };
     if enabled {
         if accented {
             let amount = if pressed {
@@ -73,7 +82,7 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
             } else {
                 0.0
             };
-            fill = fill.lerp_to_gamma(t.form_ink, amount);
+            fill = if deepened { solidcraft_theme::darkened(fill, amount) } else { fill.lerp_to_gamma(t.form_ink, amount) };
         } else if pressed {
             (fill, ink) = (t.selected_bg, t.selected_ink);
             // Some built-in themes share their hover and selection colours.
@@ -134,6 +143,14 @@ pub fn icon_button_at(ui: &mut Ui, rect: egui::Rect, icon: &str, label: &str) ->
     icon_button_colored(ui, rect, icon, label, None)
 }
 
+/// [`icon_button_at`] that stays lit while `on`: the selected fill behind its icon, and it reports
+/// itself selected (`on`) to screen readers, like a toggle in a toolbar. Tokens: icon button
+/// tokens; `selected_bg, selected_ink`.
+pub fn icon_toggle_at(ui: &mut Ui, rect: egui::Rect, icon: &str, label: &str, on: bool) -> Response {
+    let id = ui.make_persistent_id(("icon_toggle", icon, label));
+    icon_button_with_state(ui, id, rect, icon, label, None, IconPresentation::Normal, Some(on))
+}
+
 /// What [`filter_button_at`] drew: the button, its badge (when something is picked) and what the
 /// open list's `add` returned.
 pub struct FilterButton<R> {
@@ -153,7 +170,7 @@ pub fn filter_button_at<R>(ui: &mut Ui, rect: egui::Rect, icon: &str, label: &st
         let size = vec2((galley.size().x + t.space_4).max(galley.size().y), galley.size().y);
         let badge = egui::Rect::from_min_size(egui::pos2(rect.right() - size.x, rect.top()), size);
         ui.painter().rect_filled(badge, size.y / 2.0, t.accent);
-        ui.painter().galley(badge.center() - galley.size() / 2.0, galley, t.on_accent);
+        ui.painter().galley(crate::text::centred_in(ui.painter(), &galley, badge.center()), galley, t.on_accent);
         badge
     });
     let popup = crate::Container::new(ui.ctx(), crate::Surface::Popup).menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
@@ -200,12 +217,55 @@ fn icon_button_presentation(
     ink: Option<egui::Color32>,
     presentation: IconPresentation,
 ) -> Response {
+    let id = ui.make_persistent_id(("icon_button", icon, label));
+    icon_button_with_id(ui, id, rect, icon, label, ink, presentation)
+}
+
+pub(super) fn quiet_icon_button_with_id(ui: &mut Ui, id: egui::Id, rect: egui::Rect, icon: &str, label: &str) -> Response {
+    icon_button_with_id(ui, id, rect, icon, label, None, IconPresentation::Quiet)
+}
+
+fn icon_button_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    icon: &str,
+    label: &str,
+    ink: Option<egui::Color32>,
+    presentation: IconPresentation,
+) -> Response {
+    icon_button_with_state(ui, id, rect, icon, label, ink, presentation, None)
+}
+
+/// An icon button; with `on` given, a toggle that paints and reports its state.
+#[allow(clippy::too_many_arguments)]
+fn icon_button_with_state(
+    ui: &mut Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    icon: &str,
+    label: &str,
+    ink: Option<egui::Color32>,
+    presentation: IconPresentation,
+    on: Option<bool>,
+) -> Response {
     let t = Tokens::get();
-    let response = ui.interact(rect, ui.make_persistent_id(("icon_button", icon, label)), egui::Sense::click());
-    if response.clicked() {
-        response.request_focus();
+    let response = ui.interact(rect, id, egui::Sense::click());
+    // A pointer click is the action. Holding the keyboard on the icon made the next
+    // shortcut look like typing, so Isolate did nothing after Select (#33830).
+    // Enter or Space on an icon that already has the keyboard still keeps it, so Tab
+    // continues from that icon.
+    if response.clicked_by(egui::PointerButton::Primary) {
+        ui.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
     }
-    if response.hovered() && presentation != IconPresentation::Bare {
+    let lit = on == Some(true);
+    if lit {
+        ui.painter().rect_filled(rect, t.control_radius, t.selected_bg);
+    } else if response.hovered() && presentation != IconPresentation::Bare {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);
     }
     let paint = if presentation == IconPresentation::Mirrored { crate::icons::paint_ink_mirrored } else { crate::icons::paint_ink };
@@ -217,7 +277,9 @@ fn icon_button_presentation(
             _ => rect.shrink(t.form_icon_inset),
         },
         icon,
-        ink.unwrap_or(if response.hovered() || response.has_focus() {
+        ink.unwrap_or(if lit {
+            t.selected_ink
+        } else if response.hovered() || response.has_focus() {
             t.form_ink
         } else if presentation == IconPresentation::Quiet {
             t.form_dim.lerp_to_gamma(t.control_fill, 0.35)
@@ -225,7 +287,10 @@ fn icon_button_presentation(
             t.form_dim
         }),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label)));
+    match on {
+        Some(on) => response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, solidcraft_ui_text::tr_label(label))),
+        None => response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label))),
+    }
     pointer_on_hover(ui, &response);
     response.backing_on_hover_text(solidcraft_ui_text::tr_label(label))
 }
@@ -320,6 +385,24 @@ fn action_button_space(primary: bool, tokens: &Tokens) -> (f32, f32) {
     if primary { (tokens.space_16, tokens.space_24 * 3.0) } else { (tokens.space_12, 0.0) }
 }
 
+/// The footer width a tool card's one row of translated actions needs: the buttons, the side
+/// insets and the busy spinner's slot beside them (#29323). OK is measured in its bold face, so
+/// the width does not change when the inputs become valid.
+pub(super) fn footer_row_width(ui: &Ui, ok: &str, cancel: &str, apply: Option<&str>) -> f32 {
+    let t = Tokens::get();
+    let buttons = footer_labels(ok, cancel, apply)
+        .map(|(label, action)| {
+            let primary = action == Action::Ok;
+            let (padding, min_width) = action_button_space(primary, &t);
+            let font = if primary { crate::type_face::bold(t.font_label) } else { egui::FontId::proportional(t.font_label) };
+            let size = ui.painter().layout_no_wrap(solidcraft_ui_text::tr_label(label).to_owned(), font, t.form_ink).size();
+            (size.x.ceil() + padding * 2.0).max(min_width)
+        })
+        .sum::<f32>();
+    let gaps = (footer_labels(ok, cancel, apply).count().saturating_sub(1) as f32) * t.space_6;
+    buttons + gaps + t.space_12 * 2.0 + t.space_16 + t.space_8
+}
+
 /// The height of a stacked footer when the translated labels do not fit in one row.
 /// Measure before laying out the scrollable body so the footer always has its own space.
 pub(super) fn stacked_footer_height(ui: &Ui, ok: &str, cancel: &str, apply: Option<&str>, valid: bool) -> Option<f32> {
@@ -376,7 +459,8 @@ pub(super) fn draw_footer(
 ) -> Action {
     let Footer { apply: apply_label, status, selected, danger, confirm, corners, secondary_left, nothing_to_apply, no_rule } = options;
     let t = Tokens::get();
-    let ok_enabled = ok_enabled && !ok_label.is_empty();
+    let valid = ok_enabled;
+    let ok_enabled = valid && !ok_label.is_empty();
     // The footer is a full-width band (the card has no margin of its own): its own fill, a rule
     // on top, and the buttons right-aligned with 10 pt above/below and 12 pt at the sides.
     let height = stacked_height.unwrap_or(t.form_footer_height) + if confirm { t.space_4 } else { 0.0 };
@@ -390,6 +474,7 @@ pub(super) fn draw_footer(
     if !no_rule {
         t.secondary_hline(ui.painter(), band.x_range(), band.top(), t.dialog_rule);
     }
+    crate::container::remember_dialog_footer(ui, band);
     solidcraft_ui_registry::publish_rect("dialog:footer", band);
     solidcraft_ui_registry::publish_count("dialog:ok:enabled", f64::from(ok_enabled && ui.is_enabled()));
     let stacked = stacked_height.is_some();
@@ -397,7 +482,7 @@ pub(super) fn draw_footer(
     let inner = band.shrink2(vec2(inset, t.space_10));
     solidcraft_ui_registry::publish_rect("dialog:footer:actions", inner);
     let mut action = if ui.is_enabled() { keyboard(ui.ctx(), ok_enabled) } else { Action::None };
-    let look = ActionLook::new(ok_enabled, !nothing_to_apply, selected, danger);
+    let look = ActionLook::new(ok_enabled, valid && !nothing_to_apply, selected, danger);
     if apply_label.is_some() {
         let live = if confirm { !nothing_to_apply } else { look.live(Action::Apply) };
         solidcraft_ui_registry::publish_count("dialog:apply:enabled", f64::from(live && ui.is_enabled()));
@@ -410,7 +495,7 @@ pub(super) fn draw_footer(
             if stacked {
                 ui.spacing_mut().item_spacing.y = t.space_6;
             }
-            for (label, kind) in footer_labels(ok_label, cancel_label, apply_label.filter(|_| !confirm)) {
+            for (label, kind) in footer_labels(ok_label, cancel_label, apply_label.filter(|_| !confirm && !secondary_left)) {
                 let (mut padding, mut min_width) = action_button_space(look.primary(kind), &t);
                 if stacked {
                     padding = padding.min(inner.width() / 8.0).floor();
@@ -426,7 +511,7 @@ pub(super) fn draw_footer(
     });
     let left_rect = egui::Rect::from_min_max(inner.min, egui::pos2((actions_left - t.space_8).max(inner.left()), inner.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        if let Some(label) = apply_label.filter(|_| confirm) {
+        if let Some(label) = apply_label.filter(|_| confirm || secondary_left) {
             let marked = selected == Some(Action::Apply);
             let tone = if !secondary_left {
                 ButtonTone::Ghost
@@ -481,11 +566,12 @@ impl ActionLook {
         Self { ok_enabled, apply_enabled, selected, danger }
     }
 
-    /// Cancel always works; OK and Apply need valid inputs, and Apply also something to apply.
+    /// Cancel always works; OK needs valid inputs and an OK button; Apply needs valid inputs and
+    /// something to apply (even on a placing card with no OK button, #35481).
     fn live(&self, kind: Action) -> bool {
         match kind {
             Action::Cancel => true,
-            Action::Apply => self.ok_enabled && self.apply_enabled,
+            Action::Apply => self.apply_enabled,
             Action::Ok | Action::None => self.ok_enabled,
         }
     }
@@ -530,7 +616,9 @@ fn action_button(ui: &mut Ui, label: &str, kind: Action, look: &ActionLook, padd
         _ => "dialog:cancel",
     };
     solidcraft_ui_registry::publish_target(key, response.rect);
-    solidcraft_ui_registry::publish_handle(&format!("dialog:{label}"), response.rect.center());
+    // OK keeps its script handle when a window with Apply calls it Done.
+    let handle = if kind == Action::Ok && label == solidcraft_ui_text::tr("ui.dialog_done") { "OK" } else { label };
+    solidcraft_ui_registry::publish_handle(&format!("dialog:{handle}"), response.rect.center());
     response
 }
 
@@ -604,10 +692,14 @@ impl<'a> HeaderActions<'a> {
 
     /// Draws the buttons; returns what was clicked, or what Enter and Esc ask for.
     pub fn show(&self, ui: &mut Ui, ok_enabled: bool) -> Action {
-        let ok_enabled = ok_enabled && self.rect(Action::Ok).is_some();
+        let valid = ok_enabled;
+        let ok_enabled = valid && self.rect(Action::Ok).is_some();
         solidcraft_ui_registry::publish_count("dialog:ok:enabled", f64::from(ok_enabled && ui.is_enabled()));
+        if self.rect(Action::Apply).is_some() {
+            solidcraft_ui_registry::publish_count("dialog:apply:enabled", f64::from(valid && ui.is_enabled()));
+        }
         let mut action = if ui.is_enabled() { keyboard(ui.ctx(), ok_enabled) } else { Action::None };
-        let look = ActionLook::new(ok_enabled, true, None, false);
+        let look = ActionLook::new(ok_enabled, valid, None, false);
         let padding = Tokens::get().space_8;
         for (kind, label, rect) in &self.slots {
             let builder = egui::UiBuilder::new()
@@ -704,7 +796,8 @@ fn button_row_surface<const N: usize>(ui: &mut Ui, key: &str, states: [bool; N],
 }
 
 /// Shared button variants preserve native sizing and enabled-button translation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Button {
     DangerOutlined,
     Normal,
@@ -768,6 +861,8 @@ fn button_widget(label: egui::WidgetText, options: Button) -> impl egui::Widget 
     }
 }
 
+/// A push button in one of the kit's variants. Runs `on_press` when pressed.
+#[crate::plugin]
 pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) -> Response {
     let label = label.into();
     let key = label.text().to_owned();
@@ -787,6 +882,20 @@ pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) 
     pointer_on_hover(ui, &response);
     let key = if matches!(options, Button::Enabled(_)) { solidcraft_ui_text::tr_label(&key) } else { &key };
     publish_button(ui, &response, key);
+    response
+}
+
+/// A named icon on the standard button, including its selected and disabled appearances.
+pub(crate) fn named_icon_button(ui: &mut Ui, label: &str, icon: &str, style: Button) -> Response {
+    let response = button(ui, super::fields::leading_icon_text(label), style);
+    let tone = match style {
+        Button::SmallSelected => ButtonTone::Selected,
+        Button::Primary => ButtonTone::Primary,
+        Button::DangerOutlined => ButtonTone::DangerOutlined,
+        _ => ButtonTone::Normal,
+    };
+    let ink = button_appearance(ui, Some(&response), tone).ink;
+    crate::icons::paint_ink(ui.painter(), super::fields::leading_icon_rect(ui, response.rect), icon, ink);
     response
 }
 
@@ -841,9 +950,22 @@ pub fn wide_primary_button(ui: &mut Ui, label: &str) -> Response {
     response
 }
 
+/// A secondary action that keeps its half of a paired footer when the primary action is gone.
+/// The empty half keeps a second tap on the old primary action from hitting Cancel.
+pub fn wide_secondary_with_empty_primary(ui: &mut Ui, secondary: &str) -> Response {
+    wide_action_row(ui, secondary, |ui, size| {
+        let _ = ui.allocate_space(size);
+    })
+    .0
+}
+
 /// A full-width row of a secondary action and the primary one, side by side in the order every
 /// dialog footer uses (Cancel left of OK), each half the row: `(secondary, primary)`.
 pub fn wide_secondary_and_primary(ui: &mut Ui, secondary: &str, primary: &str) -> (Response, Response) {
+    wide_action_row(ui, secondary, |ui, size| wide_pair_button(ui, size, primary, ButtonTone::Primary))
+}
+
+fn wide_action_row<R>(ui: &mut Ui, secondary: &str, primary: impl FnOnce(&mut Ui, egui::Vec2) -> R) -> (Response, R) {
     let t = Tokens::get();
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_6 as i8))
@@ -851,23 +973,24 @@ pub fn wide_secondary_and_primary(ui: &mut Ui, secondary: &str, primary: &str) -
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = t.space_6;
                 let size = vec2(dimension((ui.available_width() - t.space_6) / 2.0), t.form_button_height);
-                let add = |ui: &mut Ui, label: &str, tone: ButtonTone| {
-                    let mut text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
-                    if matches!(tone, ButtonTone::Primary) {
-                        text = text.bold_face();
-                    }
-                    let response = ui.add_sized(size, styled_button(ui, text.into(), tone).corner_radius(t.control_radius));
-                    t.button_bevel(ui, &response, false);
-                    pointer_on_hover(ui, &response);
-                    response
-                };
-                let secondary = add(ui, secondary, ButtonTone::Normal);
-                let primary = add(ui, primary, ButtonTone::Primary);
-                (secondary, primary)
+                let secondary = wide_pair_button(ui, size, secondary, ButtonTone::Normal);
+                (secondary, primary(ui, size))
             })
             .inner
         })
         .inner
+}
+
+fn wide_pair_button(ui: &mut Ui, size: egui::Vec2, label: &str, tone: ButtonTone) -> Response {
+    let t = Tokens::get();
+    let mut text = RichText::new(solidcraft_ui_text::tr_label(label)).size(t.font_label);
+    if matches!(tone, ButtonTone::Primary) {
+        text = text.bold_face();
+    }
+    let response = ui.add_sized(size, styled_button(ui, text.into(), tone).corner_radius(t.control_radius));
+    t.button_bevel(ui, &response, false);
+    pointer_on_hover(ui, &response);
+    response
 }
 
 #[cfg(test)]
@@ -881,10 +1004,10 @@ fn publish_button(ui: &Ui, response: &Response, label: &str) {
 }
 
 /// Nested action menu in a dense table. Tokens: scope control/font tokens.
-pub fn action_menu<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    let response = super::Menu::button(ui, solidcraft_ui_text::tr_label(label), |ui| super::scope(ui, add));
-    solidcraft_ui_registry::publish_target(&format!("dialog:menu:{label}"), response.response.rect);
-    response
+pub fn action_menu(ui: &mut Ui, label: &str, items: &[super::Item]) -> Option<super::Item> {
+    let button = super::text_button(ui, solidcraft_ui_text::tr_label(label), true);
+    solidcraft_ui_registry::publish_target(&format!("dialog:menu:{label}"), button.rect);
+    super::Menu::button_items(&button, items)
 }
 
 /// Borderless compact table actions. Existing star glyphs keep their identities; arrows
@@ -935,7 +1058,19 @@ fn compact_button_presentation(ui: &mut Ui, glyph: &str, tooltip: &str, enabled:
                     crate::icons::paint_ink(ui.painter(), icon, "chevron", ink);
                 }
             } else {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(t.font_label), ink);
+                let font = egui::FontId::proportional(t.font_label);
+                let galley = ui.painter().layout_no_wrap(glyph.into(), font.clone(), ink);
+                let bounds = galley.mesh_bounds;
+                if bounds.is_positive() && bounds.is_finite() {
+                    // CENTER_CENTER aligns the font's metrics box, but no bundled face draws the
+                    // star: a system fallback draws it, and its ink rides high inside that box
+                    // (#26755). Centre the ink itself on the button; the horizontal placement
+                    // stays as it was.
+                    let pos = egui::pos2(rect.center().x - galley.rect.width() / 2.0, rect.center().y - bounds.center().y);
+                    ui.painter().galley(pos, galley, ink);
+                } else {
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, font, ink);
+                }
             }
             response.widget_info(|| {
                 if toggle {

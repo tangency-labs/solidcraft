@@ -1,7 +1,14 @@
-    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #e8ebf0; }
-    #solidcraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    /* The loading screen: dark like the app's default theme; light when the app last was (index.html). */
+    :root { color-scheme: dark; --load-bg: #1f232b; --load-text: #c8ced8; --load-track: #3a414d; --load-fill: #5aa2f0; }
+    :root[data-tone="light"] { color-scheme: light; --load-bg: #e8ebf0; --load-text: #4a5060; --load-track: #cfd5de; --load-fill: #2678da; }
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--load-bg); }
+    #solidcraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
     #solidcraft_loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
-      color: #4a5060; font: 14px system-ui, sans-serif; background: #e8ebf0; z-index: 10; transition: opacity 300ms ease; }
+      gap: 20px; color: var(--load-text); font: 14px system-ui, sans-serif; background: var(--load-bg); z-index: 10; transition: opacity 300ms ease; }
     #solidcraft_loading.done { opacity: 0; pointer-events: none; }
-    #solidcraft_loading img { width: min(60vmin, 360px); height: auto; }
-    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    #solidcraft_loading img { width: min(28vmin, 160px); height: auto; }
+    #solidcraft_loading p { margin: 0; min-height: 1.4em; font-variant-numeric: tabular-nums; text-align: center; max-width: 90vw; }
+    #solidcraft_progress { width: min(70vw, 320px); height: 6px; border-radius: 3px; background: var(--load-track); overflow: hidden; }
+    #solidcraft_progress > div { width: 0; height: 100%; border-radius: 3px; background: var(--load-fill); }
+    #solidcraft_progress.unknown > div { visibility: hidden; }
+    #solidcraft_progress[hidden] { display: none; }

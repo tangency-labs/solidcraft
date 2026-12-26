@@ -6,6 +6,8 @@
 //   scan:  one workgroup turns the counts into where each level's placements start;
 //   place: each placement copies itself to its slot.
 // While the view moves, `pick` also leaves out the placements the last frame's depth hides.
+// In a frame that moves bodies, `pick` tests each placement where its motion puts it, as the
+// draw shader moves it (`placement_motion` in viewport.wgsl); `place` copies it unmoved.
 
 struct View {
     vp: mat4x4<f32>,
@@ -30,6 +32,8 @@ struct View {
     hiz: vec4<u32>,
     // x: the whole-body hovered placement's index, y: 1 when there is one.
     hover: vec4<u32>,
+    // x: the first motion slot that moves this frame, y: one past the last (both 0: none).
+    motion: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -46,6 +50,40 @@ struct View {
 // Per placement: its triangles' entry and slot, its edges' entry and slot (NONE: not drawn).
 @group(0) @binding(4) var<storage, read_write> picks: array<u32>;
 @group(0) @binding(5) var hiz: texture_2d<f32>;
+// The scene's palette (`Rg32Uint`, 2048 entries to a row): an entry's second word holds its
+// body's motion slot above its low byte.
+@group(0) @binding(6) var pal: texture_2d<u32>;
+// The motion table (`motions.rs`): three texels a slot, each row of the motion less the
+// identity, 512 slots to a row.
+@group(0) @binding(7) var motions: texture_2d<f32>;
+
+// The motion slot placement `at` (in `scene`) is drawn moved by this frame, else 0: its own
+// word, else its palette entry's, when that slot moves this frame (as `placement_motion` reads it).
+fn motion_slot(at: u32) -> u32 {
+    if view.motion.y == 0u {
+        return 0u;
+    }
+    var s = scene[at + 15u];
+    if s == 0u {
+        let c = scene[at + 12u] & 0x7fffffffu;
+        s = textureLoad(pal, vec2<i32>(i32(c & 2047u), i32(c >> 11u)), 0).y >> 8u;
+    }
+    if s < view.motion.x || s >= view.motion.y {
+        return 0u;
+    }
+    return s;
+}
+
+// Row `k` of motion `m`, less the identity.
+fn motion_row(m: u32, k: i32) -> vec4<f32> {
+    return textureLoad(motions, vec2<i32>(i32(m & 511u) * 3 + k, i32(m >> 9u)), 0);
+}
+
+// Row `k` of the placement rows `r` moved by motion `m` (`motions::after` on the CPU).
+fn moved_row(m: u32, k: i32, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, own: vec4<f32>) -> vec4<f32> {
+    let d = motion_row(m, k);
+    return own + d.x * r0 + d.y * r1 + d.z * r2 + vec4<f32>(0.0, 0.0, 0.0, d.w);
+}
 
 // Whether a box (corners `lo`, `hi` moved by the rows) lies wholly behind the depth the last
 // frame drew where the box would be seen in that frame's view: its nearest point farther than the
@@ -162,9 +200,18 @@ fn pick(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
     picks[i * 4u] = NONE;
     picks[i * 4u + 2u] = NONE;
     let at = i * SCENE_PLACEMENT_WORDS;
-    let r0 = vec4<f32>(f(at), f(at + 1u), f(at + 2u), f(at + 3u));
-    let r1 = vec4<f32>(f(at + 4u), f(at + 5u), f(at + 6u), f(at + 7u));
-    let r2 = vec4<f32>(f(at + 8u), f(at + 9u), f(at + 10u), f(at + 11u));
+    var r0 = vec4<f32>(f(at), f(at + 1u), f(at + 2u), f(at + 3u));
+    var r1 = vec4<f32>(f(at + 4u), f(at + 5u), f(at + 6u), f(at + 7u));
+    var r2 = vec4<f32>(f(at + 8u), f(at + 9u), f(at + 10u), f(at + 11u));
+    let m = motion_slot(at);
+    if m != 0u {
+        let s0 = r0;
+        let s1 = r1;
+        let s2 = r2;
+        r0 = moved_row(m, 0, s0, s1, s2, s0);
+        r1 = moved_row(m, 1, s0, s1, s2, s1);
+        r2 = moved_row(m, 2, s0, s1, s2, s2);
+    }
     let part = view.parts_at + scene[at + PLACEMENT_WORDS] * 16u;
     let lo = vec3<f32>(f(part), f(part + 1u), f(part + 2u));
     let hi = vec3<f32>(f(part + 4u), f(part + 5u), f(part + 6u));

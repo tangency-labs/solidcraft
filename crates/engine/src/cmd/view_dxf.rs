@@ -11,10 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_io::{DxfFile, DxfLayerId, DxfLinetype, DxfShape};
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_viewport::Camera;
 
 use super::CommandSpec;
@@ -31,7 +31,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Current Vi
     .noundo()
     .contract(&CONTRACT)
     .output(output_schema_for::<ViewDxfResult>)
-    .params("camera: Camera (current view); hidden?: omit|dashed (default omit); tolerance?: 0.0001..1 mm (curve chord tolerance, default 0.01); curves?: lines|arcs (lines, default, writes the short lines the view is built from; arcs writes visible circles and arcs as CIRCLE and ARC); zero?: target|origin (where the drawing's 0,0 is: the camera target, default, or the model origin as seen from the camera); section?: [{origin, normal}] (up to 6 planes the view is cut with, the normal side left out, the cut faces' outlines drawn; default the session's Section Analysis, [] draws bodies whole); path?: .dxf file (else returns dxf text). Visible placed bodies and shown sketches' profile curves (no construction geometry, points, dimensions or constraints); 2D LINE/LWPOLYLINE entities on VISIBLE/HIDDEN layers (sketch curves on SKETCH), mm; finished sketches are hidden behind bodies, the active sketch is drawn on top; perspective projected onto the camera target plane; no viewport crop or overlays.")];
+    .params("camera: Camera (current view); hidden?: omit|dashed (default omit); tolerance?: 0.0001..1 mm (curve chord tolerance, default 0.01); curves?: lines|arcs (lines, default, writes the short lines the view is built from; arcs writes visible circles and arcs as CIRCLE and ARC); tangent_edges?: bool (default true; false leaves out the edges where two faces run smoothly into each other, as a flat face into a fillet; one that is also the outline stays); zero?: target|origin (where the drawing's 0,0 is: the camera target, default, or the model origin as seen from the camera); section?: [{origin, normal}] (up to 6 planes the view is cut with, the normal side left out, the cut faces' outlines drawn; default the session's Section Analysis, [] draws bodies whole); path?: .dxf file (else returns dxf text). Visible placed bodies and shown sketches' profile curves (no construction geometry, points, dimensions or constraints); 2D LINE/LWPOLYLINE entities on VISIBLE/HIDDEN layers (sketch curves on SKETCH), mm; finished sketches are hidden behind bodies, the active sketch is drawn on top; perspective projected onto the camera target plane; no viewport crop or overlays.")];
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cam: Camera =
@@ -65,6 +65,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(v)) if v == "arcs" => true,
         _ => return Err(bad(CMD, "curves must be lines or arcs")),
     };
+    let tangent_joins = match p.get("tangent_edges") {
+        None | Some(Value::Bool(true)) => false,
+        Some(Value::Bool(false)) => true,
+        _ => return Err(bad(CMD, "tangent_edges must be true or false")),
+    };
     let tolerance = match p.get("tolerance") {
         None => 0.01,
         Some(v) => v.as_f64().filter(|t| (0.0001..=1.0).contains(t)).ok_or_else(|| bad(CMD, "tolerance must be 0.0001..1 mm"))?,
@@ -79,8 +84,16 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let planes = section_planes(s, p)?;
     let started = web_time::Instant::now();
     Stage::new("dxf_meshes", 1).check().map_err(|e| bad(CMD, refused(e)))?;
-    let (world, uncut_meshes) = sectioned(s.world_state()?, &planes, |b| s.body_visible(&b.name))?;
-    let meshes = mesh_lines::prepare(s, &world, CMD, tolerance, mesh_lines::Ask::default(), |b| s.body_visible(&b.name), refused)?;
+    let (world, uncut_meshes) = sectioned(s.world_state()?, &planes, |b| s.body_visible(&b.name), ModelBody::section)?;
+    let meshes = mesh_lines::prepare(
+        s,
+        &world,
+        CMD,
+        tolerance,
+        mesh_lines::Ask { tangent_joins, ..Default::default() },
+        |b| s.body_visible(&b.name),
+        refused,
+    )?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     // The sketch runs (up to 4,000,000 points) go once the lines are made, not through writing.
     let view = View::from_camera(&cam);
@@ -116,6 +129,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         DxfFile::for_current_view_export(drawing.lines.len(), drawing.sketch.len(), sketch_points)?
     };
+    // Validate the original source counts before fitting: recognition must not bypass the
+    // combined source-entity cap. Keep only sparse recognized sketch shapes, not a copy of
+    // every ordinary line/path, and give short arcs their writer's actual extent budget.
+    let planned = if as_arcs {
+        let plan = PlannedViewArcs::sketch(&drawing.sketch, tolerance, &writing)?;
+        file =
+            DxfFile::for_current_view_arc_export_with_sketch_arcs(drawing.lines.len(), drawing.sketch.len(), sketch_points, &plan.arc_source_points)?;
+        plan
+    } else {
+        PlannedViewArcs::default()
+    };
     let visible_layer = file.declare_layer("VISIBLE", 7, DxfLinetype::Continuous, None)?;
     let hidden_layer = if dashed { Some(file.declare_layer("HIDDEN", 8, DxfLinetype::Hidden, None)?) } else { None };
     let sketch_layer =
@@ -145,7 +169,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         push_all(&mut file, Some(visible_layer), visible_lines.into_iter().map(|(a, b)| DxfShape::Line(a, b)).collect())?;
         push_all(&mut file, hidden_layer, hidden_paths)?;
     }
-    let sketch = sketch_entities(drawing.sketch, dashed, &mut file, hidden_layer, sketch_layer)?;
+    let sketch = sketch_entities(drawing.sketch, planned.sketch_shapes, dashed, &mut file, hidden_layer, sketch_layer)?;
     let text = solidcraft_io::write_dxf_file(&file)?;
     writing.check().map_err(|e| bad(CMD, refused(e)))?;
     let stats = ViewDxfStats {
@@ -153,7 +177,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         shared_meshes: meshes.meshes.len(),
         triangles: meshes.triangle_count(),
         mesh_bytes: meshes.bytes,
-        worker_limit: mesh_lines::WORKERS,
+        worker_limit: mesh_lines::every_core(),
         segments: drawing.segments,
         occlusion_work: drawing.work,
         prepare_ms,
@@ -213,33 +237,61 @@ fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
 }
 
 /// `world` with each body `shown` picks cut by every one of `planes`, the side each faces kept
-/// ([`ModelBody::section`], which remembers the cut), and a body with nothing left left out; and how
-/// many shown mesh bodies are drawn whole, having no faces to cut. Without planes, `world` as it is.
-fn sectioned(world: Arc<ModelState>, planes: &[Plane], shown: impl Fn(&ModelBody) -> bool) -> Result<(Arc<ModelState>, usize)> {
-    if planes.is_empty() {
-        return Ok((world, 0));
-    }
-    let mut state = ModelState::clone(&world);
-    let (mut keep, mut meshes, mut cut, mut left) = (Vec::with_capacity(state.bodies.len()), 0, 0, 0);
-    for body in &mut state.bodies {
-        if !shown(body) || body.body.is_mesh() {
-            meshes += usize::from(shown(body));
-            keep.push(true);
+/// (`cut`: [`ModelBody::section`], which remembers the cut), and a body with nothing left left out;
+/// and how many shown mesh bodies are drawn whole, having no faces to cut. Without planes, `world`
+/// as it is. The bodies are cut side by side, as a drawing's section view cuts them, each by its
+/// planes in turn; an error is the first failing body's in the state's order.
+fn sectioned(
+    world: Arc<ModelState>,
+    planes: &[Plane],
+    shown: impl Fn(&ModelBody) -> bool,
+    cut: impl Fn(&ModelBody, &Plane) -> solidcraft_doc::Result<Option<ModelBody>> + Sync,
+) -> Result<(Arc<ModelState>, usize)> {
+    let Some((first, rest)) = planes.split_first() else { return Ok((world, 0)) };
+    let mut meshes = 0;
+    let mut to_cut = Vec::new();
+    for (index, body) in world.bodies.iter().enumerate() {
+        if !shown(body) {
             continue;
         }
-        cut += 1;
-        let mut kept = Some(body.clone());
-        for plane in planes {
-            let Some(whole) = kept else { break };
-            kept = whole.section(plane).map_err(|e| bad(CMD, format!("the section can't cut {}: {e}", body.name)))?;
-        }
-        keep.push(kept.is_some());
-        if let Some(kept) = kept {
-            left += 1;
-            *body = kept;
+        if body.body.is_mesh() {
+            meshes += 1;
+        } else {
+            to_cut.push((index, body));
         }
     }
-    if cut > 0 && left == 0 && meshes == 0 {
+    // A body is cut where it lies, not cloned first: each cut makes a new body.
+    let cut_one = |body: &ModelBody| -> std::result::Result<Option<ModelBody>, String> {
+        let says = |e: solidcraft_doc::DocError| format!("the section can't cut {}: {e}", body.name);
+        let mut kept = cut(body, first).map_err(says)?;
+        for plane in rest {
+            let Some(whole) = &kept else { break };
+            kept = cut(whole, plane).map_err(says)?;
+        }
+        Ok(kept)
+    };
+    let outcomes: Vec<Result<Option<ModelBody>>> = if to_cut.len() > 1 {
+        solidcraft_kernel::map_with_local_pools(&to_cut, mesh_lines::WORKERS, |&(_, body)| Ok(cut_one(body)))
+            .into_iter()
+            .map(|outcome| outcome.map_err(crate::EngineError::from).and_then(|kept| kept.map_err(|e| bad(CMD, e))))
+            .collect()
+    } else {
+        to_cut.iter().map(|&(_, body)| cut_one(body).map_err(|e| bad(CMD, e))).collect()
+    };
+    let mut state = ModelState::clone(&world);
+    let mut keep = vec![true; state.bodies.len()];
+    let mut left = 0;
+    for (&(index, _), outcome) in to_cut.iter().zip(outcomes) {
+        let kept = outcome?;
+        left += usize::from(kept.is_some());
+        if let Some(slot) = keep.get_mut(index) {
+            *slot = kept.is_some();
+        }
+        if let (Some(kept), Some(slot)) = (kept, state.bodies.get_mut(index)) {
+            *slot = kept;
+        }
+    }
+    if !to_cut.is_empty() && left == 0 && meshes == 0 {
         return Err(bad(CMD, "the section cuts away every visible body: move or flip its planes"));
     }
     let mut kept = keep.into_iter();
@@ -251,7 +303,12 @@ fn sectioned(world: Arc<ModelState>, planes: &[Plane], shown: impl Fn(&ModelBody
 fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "DXF export cancelled".into(),
-        Refused::Work | Refused::MeshBuffers(_) | Refused::MeshTriangles(_) | Refused::ViewNodes(_) | Refused::SketchPoints(_) => {
+        Refused::Work
+        | Refused::Pieces { .. }
+        | Refused::MeshBuffers(_)
+        | Refused::MeshTriangles(_)
+        | Refused::ViewNodes(_)
+        | Refused::SketchPoints(_) => {
             format!("{e}: hide bodies or sketches, or increase tolerance")
         }
         Refused::EyePlane => format!("{e}: zoom out before exporting"),
@@ -271,24 +328,63 @@ fn push_all(file: &mut DxfFile<DxfShape>, layer: Option<DxfLayerId>, shapes: Vec
     Ok(())
 }
 
+/// Sparse, per-visible-path recognition. A failed or mixed recognition keeps the original
+/// path unchanged; lines from separate curves are never joined into a new sketch entity.
+#[derive(Default)]
+struct PlannedViewArcs {
+    sketch_shapes: Vec<(usize, DxfShape)>,
+    arc_source_points: Vec<usize>,
+}
+
+impl PlannedViewArcs {
+    fn sketch(paths: &[mesh_lines::Path], tolerance: f64, writing: &Stage) -> Result<Self> {
+        let mut plan = Self::default();
+        for (index, path) in paths.iter().enumerate() {
+            writing.check().map_err(|e| bad(CMD, refused(e)))?;
+            // Two points are already exactly the line that the old producer writes.
+            if path.hidden || path.points.len() <= 2 {
+                continue;
+            }
+            let shape = arcs::fit(&path.points, path.closed, tolerance);
+            writing.check().map_err(|e| bad(CMD, refused(e)))?;
+            let Some(shape) = shape else { continue };
+            plan.sketch_shapes.try_reserve(1).map_err(|_| bad(CMD, "cannot allocate recognized sketch shapes"))?;
+            if matches!(shape, DxfShape::Arc { .. }) {
+                plan.arc_source_points.try_reserve(1).map_err(|_| bad(CMD, "cannot allocate sketch arc source counts"))?;
+                plan.arc_source_points.push(path.points.len());
+            }
+            plan.sketch_shapes.push((index, shape));
+        }
+        Ok(plan)
+    }
+}
+
 /// Sketch runs as entities: visible ones on SKETCH, hidden ones dashed on HIDDEN or omitted.
 /// Returns the number of SKETCH entities.
 fn sketch_entities(
     paths: Vec<mesh_lines::Path>,
+    planned_shapes: Vec<(usize, DxfShape)>,
     dashed: bool,
     file: &mut DxfFile<DxfShape>,
     hidden_layer: Option<DxfLayerId>,
     sketch_layer: Option<DxfLayerId>,
 ) -> Result<usize> {
     let mut count = 0;
-    for path in paths.into_iter().filter(|p| dashed || !p.hidden) {
+    let mut planned = planned_shapes.into_iter().peekable();
+    for (index, path) in paths.into_iter().enumerate().filter(|(_, p)| dashed || !p.hidden) {
         let layer = (if path.hidden { hidden_layer } else { sketch_layer }).ok_or_else(|| bad(CMD, "missing sketch DXF layer"))?;
         count += usize::from(!path.hidden);
-        let shape = match <[Vec2; 2]>::try_from(path.points) {
-            Ok([a, b]) => DxfShape::Line(a, b),
-            Err(points) => DxfShape::Polyline { points },
+        let shape = match planned.next_if(|(planned_index, _)| *planned_index == index) {
+            Some((_, shape)) => shape,
+            None => match <[Vec2; 2]>::try_from(path.points) {
+                Ok([a, b]) => DxfShape::Line(a, b),
+                Err(points) => DxfShape::Polyline { points },
+            },
         };
         file.push(layer, shape, None)?;
+    }
+    if planned.next().is_some() {
+        return Err(bad(CMD, "unconsumed planned sketch geometry"));
     }
     Ok(count)
 }
@@ -326,7 +422,7 @@ fn connect(lines: Vec<(Vec2, Vec2)>) -> Vec<mesh_lines::Path> {
             }
             points.reverse();
         }
-        result.push(mesh_lines::Path { points, hidden: true });
+        result.push(mesh_lines::Path { points, closed: false, hidden: true });
     }
     result
 }

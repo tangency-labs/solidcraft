@@ -112,8 +112,8 @@ fn swatches_keep_pixels_and_cached_textures_until_the_package_is_reloaded() {
     save([137, 61, 23, 128]);
     let images = read_swatches(&dir, &entries);
     let swatch = &images.swatches["oak.png"];
-    assert_eq!(swatch.image.size, [128, 64]);
-    assert_eq!(swatch.image.pixels[0], egui::Color32::from_rgba_unmultiplied(137, 61, 23, 128));
+    assert_eq!(swatch.image.resolution(), [128, 64]);
+    assert_eq!(swatch.image.pixels()[0], egui::Color32::from_rgba_unmultiplied(137, 61, 23, 128));
     let ctx = crate::fonts::test_context();
     let texture = swatch.texture(&ctx);
     assert_eq!(swatch.texture(&ctx).id, texture.id);
@@ -145,6 +145,7 @@ fn the_command_icon_and_option_pictures_are_drawn_where_the_command_is() {
         groups: Default::default(),
         entries: vec![seat.clone()],
         ribbon_groups: Vec::new(),
+        panel_entries: Default::default(),
         images: Default::default(),
         declarations: Default::default(),
         swatches: Default::default(),
@@ -155,6 +156,9 @@ fn the_command_icon_and_option_pictures_are_drawn_where_the_command_is() {
         pictures: Vec::new(),
         updates: None,
         themes: Vec::new(),
+        screen: None,
+        screen_shader: None,
+        screen_frames: false,
     };
     assert_eq!(command_icon(&plugin, &seat), GENERIC, "no image read: the generic plugin icon");
     plugin.images = load(&dir, "inserts", &plugin.entries);
@@ -210,7 +214,6 @@ fn ribbon_group_icons_are_loaded_from_the_package_and_missing_or_invalid_images_
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn importer_icons_reach_ribbon_buttons_menus_and_dialogs_with_the_command_fallback() {
-    use crate::app_bar::FileRow;
     use crate::plugin_menu::{command_icon, open_entry, ribbon_buttons, rows};
     use crate::plugin_slots::{Slot, items};
 
@@ -268,8 +271,10 @@ fn importer_icons_reach_ribbon_buttons_menus_and_dialogs_with_the_command_fallba
     }
     assert_eq!(ribbon_buttons(&h.app).iter().map(|b| b.icon.as_str()).collect::<Vec<_>>(), expected);
     let plugin_rows = rows(&h.app);
-    let FileRow::Sub { rows: sub, .. } = &plugin_rows[3] else { panic!("one submenu for these importer entries") };
-    let menu_icons: Vec<_> = sub.iter().filter_map(|row| if let FileRow::Item(item) = row { Some(item.icon.as_str()) } else { None }).collect();
+    let menu_node = &plugin_rows[3];
+    assert!(!menu_node.children.is_empty(), "one submenu for these importer entries");
+    let sub = &menu_node.children;
+    let menu_icons: Vec<_> = sub.iter().map(|item| &*item.icon).collect();
     let mut expected_menu = expected.clone();
     *expected_menu.last_mut().unwrap() = "";
     assert_eq!(menu_icons, expected_menu, "an unannotated Plugins menu row keeps its previous appearance");
@@ -287,7 +292,7 @@ fn importer_icons_reach_ribbon_buttons_menus_and_dialogs_with_the_command_fallba
     let file_icons: Vec<_> = file
         .iter()
         .filter_map(|row| match row {
-            FileRow::Item(item) if item.id.starts_with("imports.") => Some(item.icon.as_str()),
+            item if item.id.starts_with("imports.") => Some(&*item.icon),
             _ => None,
         })
         .collect();
@@ -296,11 +301,227 @@ fn importer_icons_reach_ribbon_buttons_menus_and_dialogs_with_the_command_fallba
         let groups = crate::plugin_slots::ribbon_groups(&h.app, ui, "INSPECT");
         let group = groups[0].group(ui);
         assert_eq!(group.buttons.iter().map(|button| button.icon).collect::<Vec<_>>(), expected);
-        assert_eq!(group.more.iter().map(|row| row.icon).collect::<Vec<_>>(), expected);
+        assert_eq!(group.more.iter().map(|row| row.icon.clone()).collect::<Vec<_>>(), expected);
     });
     for (i, icon) in expected.iter().enumerate() {
         open_entry(&mut h.app, 0, i);
         assert_eq!(h.app.plugin_menu.dialogs.pop().unwrap().icon, *icon);
     }
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn panel_button_package_icons_load_and_missing_or_refused_images_show_label_alone() {
+    use solidcraft_engine::plugin::{PanelSnapshot, ui as model};
+
+    let root = package("panel-icons", &[("cam/icons/up.svg", SEAT), ("cam/icons/bad.svg", "<svg><text>bad</text></svg>")]);
+    let dir = root.join("cam");
+    let manifest = json!({
+        "id": "cam", "name": "CAM", "version": "1", "capabilities": ["commands@0.2", "ui@0.1"],
+        "runtime": {
+            "module": "plugin.wasm",
+            "commands": [],
+            "entries": ["move-up", "move-down", "bad-icon", "outside-icon", "stock", "plain", "run"],
+            "ui": {
+                "ui_version": 1,
+                "panels": [{
+                    "id": "ops",
+                    "title": "Operations",
+                    "zones": ["right"],
+                    "layout": {
+                        "root": 0,
+                        "nodes": [
+                            {"widget": {"group": [1, 2]}},
+                            {"widget": {"toolbar": [
+                                {"label": "Same", "icon": "icons/up.svg", "entry": "move-up"},
+                                {"label": "Same", "icon": "icons/missing.svg", "entry": "move-down"},
+                                {"label": "Same", "icon": "icons/bad.svg", "entry": "bad-icon"},
+                                {"label": "Same", "icon": "../up.svg", "entry": "outside-icon"},
+                                {"label": "Same", "icon": "box", "entry": "stock"},
+                                {"label": "Same", "icon": null, "entry": "plain"}
+                            ]}},
+                            {"widget": {"button": {"label": "Same", "icon": "icons/up.svg", "entry": "run"}}}
+                        ]
+                    }
+                }]
+            }
+        }
+    });
+    std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), []).unwrap();
+
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.session.plugin_state.packages.insert("cam".into(), dir.to_string_lossy().into_owned());
+    app.plugin_menu.listed = crate::plugin_menu::list(&app, None);
+    assert_eq!(app.plugin_menu.listed.len(), 1);
+    let listed = &app.plugin_menu.listed[0];
+    assert_eq!(listed.images.keys().collect::<Vec<_>>(), ["icons/up.svg"], "only valid package SVGs are loaded");
+    let registered = listed.images["icons/up.svg"].as_str();
+    assert!(registered.starts_with("plugin:cam:icons/up.svg:"), "{registered}");
+    assert!(!solidcraft_ui_kit::icons::resolve(registered).placeholder);
+
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("icons/up.svg"), Some(&listed.images)), Some(registered));
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("icons/missing.svg"), Some(&listed.images)), None);
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("icons/bad.svg"), Some(&listed.images)), None);
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("../up.svg"), Some(&listed.images)), None);
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("box"), Some(&listed.images)), Some("box"));
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(None, Some(&listed.images)), None);
+
+    let panel = PanelSnapshot {
+        plugin: "cam".into(),
+        units: "mm".into(),
+        plugin_name: "CAM".into(),
+        approval: listed.approval.clone(),
+        ui_version: listed.declarations.ui_version,
+        panel: listed.declarations.panels[0].clone(),
+        data: model::PanelData::default(),
+        visible: true,
+        visibility_revision: 0,
+    };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    crate::test_support::frame(
+        &ctx,
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 300.0))), ..Default::default() },
+        |ui| {
+            crate::panel_runtime::draw_plugin_panel_with_images(ui, &panel, Some(&listed.images), 0, &mut actions, "mm", 0);
+        },
+    );
+    let width = |entry: &str| crate::scenario::rect_of(&format!("plugin-panel:cam:ops:button:{entry}")).unwrap().width();
+    let plain_w = width("plain");
+    assert!(width("move-up") > plain_w, "valid package SVG icon is drawn next to the toolbar button label");
+    assert!(width("run") > plain_w, "valid package SVG icon is drawn next to the standalone button label");
+    assert!(width("stock") > plain_w, "host registry icon keeps drawing next to the label");
+    assert_eq!(width("move-down"), plain_w, "missing package SVG falls back to label alone");
+    assert_eq!(width("bad-icon"), plain_w, "refused package SVG falls back to label alone");
+    assert_eq!(width("outside-icon"), plain_w, "outside package SVG falls back to label alone");
+
+    // Panel icons share the 64-image cap with entry icons.
+    let cap_dir = package("panel-cap", &[("z-panel.svg", SEAT)]);
+    let mut options = Vec::new();
+    for index in 0..MAX_IMAGES {
+        let name = format!("a-{index:02}.svg");
+        std::fs::write(cap_dir.join(&name), SEAT).unwrap();
+        options.push(json!({"const": index.to_string(), "x-solidcraft-icon": name}));
+    }
+    let cap_entry = entry(json!({"type":"object","properties":{"choice":{"type":"string","oneOf":options}}}));
+    let over_button = model::ButtonSpec { label: "Over".into(), icon: Some("z-panel.svg".into()), entry: "seat".into(), enabled: None };
+    let cap_ui = model::Declarations {
+        ui_version: 1,
+        panels: vec![model::PanelSpec {
+            id: "ops".into(),
+            title: "Operations".into(),
+            zones: vec![model::DockZone::Right],
+            initially_visible: true,
+            default_height: None,
+            layout: model::Layout { root: 0, nodes: vec![model::Node { widget: model::Widget::Button(over_button) }] },
+        }],
+        workspaces: Vec::new(),
+    };
+    let capped = load_all(&cap_dir, "cap", &[cap_entry], &[], Some(&cap_ui));
+    assert_eq!(capped.len(), MAX_IMAGES);
+    assert!(!capped.contains_key("z-panel.svg"), "65th image across entries and panel buttons is omitted");
+
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(cap_dir);
+}
+
+/// An RGBA PNG of one colour.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255])).write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// A panel's picture comes from inside its package on every system: the path a plugin gives is
+/// refused by its text when Windows would read it as another folder or drive, whatever system
+/// this runs on, and a file too large to be one is not read.
+#[test]
+fn a_panel_picture_never_leaves_its_package() {
+    let root = package("picture", &[]);
+    let dir = root.join("package");
+    std::fs::create_dir_all(dir.join("pictures")).unwrap();
+    std::fs::write(dir.join("pictures/ok.png"), png(8, 4)).unwrap();
+    std::fs::write(root.join("secret.png"), png(8, 4)).unwrap();
+    assert_eq!(package_picture(&dir, "pictures/ok.png").unwrap().resolution(), [8, 4]);
+
+    let absolute = root.join("secret.png").to_string_lossy().into_owned();
+    // On Unix a backslash or a colon is an ordinary character of a name, so files with these very
+    // names are inside the package: refused all the same.
+    #[cfg(unix)]
+    for name in ["..\\secret.png", "C:\\secret.png", "C:secret.png", "pictures\\ok.png"] {
+        std::fs::write(dir.join(name), png(8, 4)).unwrap();
+    }
+    for outside in [
+        "../secret.png",
+        "pictures/../../secret.png",
+        "..\\secret.png",
+        "pictures\\..\\..\\secret.png",
+        "pictures\\ok.png",
+        "\\secret.png",
+        "\\\\host\\share\\secret.png",
+        "\\\\?\\C:\\secret.png",
+        "C:\\secret.png",
+        "C:/secret.png",
+        "C:secret.png",
+        "/secret.png",
+        absolute.as_str(),
+        "pictures//ok.png",
+        "./pictures/ok.png",
+        "",
+    ] {
+        let why = package_picture(&dir, outside).expect_err(outside);
+        assert!(why.contains("not a relative PNG") || why.contains("only .png"), "{outside:?} is refused by its text: {why}");
+    }
+
+    let limit = solidcraft_engine::plugin::swatches::IMAGE_MAX_BYTES;
+    let mut large = png(8, 4);
+    large.resize(limit + 1, 0);
+    std::fs::write(dir.join("large.png"), large).unwrap();
+    assert!(package_picture(&dir, "large.png").unwrap_err().contains("512 KiB"));
+    std::fs::write(dir.join("wide.png"), png(1025, 1)).unwrap();
+    assert!(package_picture(&dir, "wide.png").unwrap_err().contains("1024"));
+    std::fs::write(dir.join("text.png"), "not a picture").unwrap();
+    assert!(package_picture(&dir, "text.png").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("secret.png"), dir.join("link.png")).unwrap();
+        assert!(package_picture(&dir, "link.png").unwrap_err().contains("link"));
+        std::os::unix::fs::symlink(&root, dir.join("up")).unwrap();
+        assert!(package_picture(&dir, "up/secret.png").unwrap_err().contains("link"));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The window's thread never waits for a picture: the first draw has none, and it is there once
+/// its thread is done. A replaced package (another approval) is read again, and no more than
+/// [`MAX_PANEL_PICTURES`] are kept.
+#[test]
+fn a_panel_picture_is_read_off_the_window_thread_and_again_after_an_update() {
+    let dir = package("picture-thread", &[]);
+    std::fs::write(dir.join("a.png"), png(8, 4)).unwrap();
+    let ctx = egui::Context::default();
+    let wait = |approval: &str| {
+        assert!(panel_picture(&ctx, &dir, approval, "a.png").is_none(), "not read while the window draws");
+        for _ in 0..1000 {
+            if let Some(texture) = panel_picture(&ctx, &dir, approval, "a.png") {
+                return texture.resolution();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the picture never came");
+    };
+    assert_eq!(wait("one"), [8, 4]);
+    std::fs::write(dir.join("a.png"), png(6, 6)).unwrap();
+    assert_eq!(panel_picture(&ctx, &dir, "one", "a.png").unwrap().resolution(), [8, 4]);
+    assert_eq!(wait("two"), [6, 6]);
+
+    for index in 0..MAX_PANEL_PICTURES * 2 {
+        assert!(panel_picture(&ctx, &dir, "two", &format!("none-{index}.png")).is_none());
+    }
+    let kept = ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<PanelPictures>>>(egui::Id::unique("plugin-panel-pictures")).clone()
+    });
+    assert!(kept.lock().unwrap().0.len() <= MAX_PANEL_PICTURES);
+    let _ = std::fs::remove_dir_all(dir);
 }

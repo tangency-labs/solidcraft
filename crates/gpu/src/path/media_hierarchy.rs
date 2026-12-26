@@ -1,7 +1,7 @@
 //! Exact retained-f32 surface contact and oriented containment. Bounds accelerate
 //! candidate selection; disjoint overlapping bounds never imply nested media.
 use super::scene::{Triangle, reserved};
-use solidcore_record::Vec3;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     job::{CancelToken, ErrorCode, JobError, Result},
     optical_boundary::{ContactIndex, forbidden_contact, origin_crossing},

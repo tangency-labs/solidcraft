@@ -1,4 +1,5 @@
-use solidcore_record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 
 use super::*;
 use crate::WireSpace;
@@ -30,6 +31,10 @@ fn references_name_ends_through_points_and_fit_indices() {
     assert_eq!(sk.wire_point(&format!("{l}.1")), Some(WirePoint { wire: l.clone(), index: 1 }));
     assert_eq!(sk.wire_point(&format!("{a}.through")), Some(WirePoint { wire: a.clone(), index: 1 }));
     assert_eq!(sk.wire_point(&q), Some(WirePoint { wire: q.clone(), index: 0 }));
+    // `@` names the same points as `.` (#31004).
+    assert_eq!(sk.wire_point(&format!("{l}@1")), Some(WirePoint { wire: l.clone(), index: 1 }));
+    assert_eq!(sk.wire_point(&format!("{a}@through")), Some(WirePoint { wire: a.clone(), index: 1 }));
+    assert_eq!(sk.wire_point(&format!("{l}@2")), None);
     // A line has no through point, no third fit point, and a line alone is not a point.
     assert_eq!(sk.wire_point(&format!("{l}.through")), None);
     assert_eq!(sk.wire_point(&format!("{l}.2")), None);
@@ -222,6 +227,7 @@ fn a_new_id_never_takes_a_3d_constraint_s_id() {
         kind: WireConstraintKind::AlongAxis { line: a, axis: Axis::Z },
         param: None,
         driven: false,
+        driven_param: None,
     });
     sk.validate_wire_constraints().unwrap();
     sk.clear_id_counters();
@@ -229,14 +235,14 @@ fn a_new_id_never_takes_a_3d_constraint_s_id() {
     let mut one = sk.clone();
     let fresh = one.fresh("k").unwrap();
     assert!(!taken.contains(&fresh), "{fresh} is a 3D constraint's id ({k1}, {k2})");
-    let p = one.add_point(solidcore_record::Vec2::new(1.0, 1.0), None).unwrap();
+    let p = one.add_point(cad_values::Vec2::new(1.0, 1.0), None).unwrap();
     assert!(!taken.contains(&one.points[p].id));
     let mut batched = sk.clone();
     let mut batch = batched.batch();
-    let q = batch.add_point(solidcore_record::Vec2::new(1.0, 1.0), None).unwrap();
+    let q = batch.add_point(cad_values::Vec2::new(1.0, 1.0), None).unwrap();
     assert!(!taken.contains(&batch.sketch().points[q].id), "a batch made the 3D constraint id {}", batch.sketch().points[q].id);
-    assert!(matches!(batch.add_point(solidcore_record::Vec2::new(2.0, 2.0), Some(&k2)), Err(crate::SketchError::Duplicate(_))));
-    assert!(matches!(batch.add_point(solidcore_record::Vec2::new(2.0, 2.0), Some("p1")), Err(crate::SketchError::Duplicate(_))));
+    assert!(matches!(batch.add_point(cad_values::Vec2::new(2.0, 2.0), Some(&k2)), Err(crate::SketchError::Duplicate(_))));
+    assert!(matches!(batch.add_point(cad_values::Vec2::new(2.0, 2.0), Some("p1")), Err(crate::SketchError::Duplicate(_))));
 }
 
 #[test]
@@ -271,6 +277,7 @@ fn hostile_saved_constraints_are_refused() {
         kind: WireConstraintKind::Fix { p: WirePoint { wire: l.clone(), index: 7 }, at: v(0.0, 0.0, 0.0), exprs: None },
         param: None,
         driven: false,
+        driven_param: None,
     });
     assert!(sk.validate_wire_constraints().is_err());
     // As a design is opened, one naming a point its curve no longer has is dropped instead.
@@ -281,6 +288,7 @@ fn hostile_saved_constraints_are_refused() {
         kind: WireConstraintKind::Fix { p: WirePoint { wire: l.clone(), index: 0 }, at: v(f64::NAN, 0.0, 0.0), exprs: None },
         param: None,
         driven: false,
+        driven_param: None,
     });
     assert!(sk.validate_wire_constraints().is_err());
     sk.wire_constraints.clear();
@@ -290,6 +298,7 @@ fn hostile_saved_constraints_are_refused() {
             kind: WireConstraintKind::AlongAxis { line: l.clone(), axis: Axis::X },
             param: None,
             driven: false,
+            driven_param: None,
         });
     }
     assert!(sk.validate_wire_constraints().is_err(), "duplicate ids");
@@ -300,6 +309,7 @@ fn hostile_saved_constraints_are_refused() {
         kind: WireConstraintKind::AlongAxis { line: l.clone(), axis: Axis::X },
         param: None,
         driven: false,
+        driven_param: None,
     };
     sk.wire_constraints = (0..crate::MAX_CONSTRAINTS + 1).map(along).collect();
     sk.validate_wire_constraints().unwrap();
@@ -337,6 +347,24 @@ fn curves_drawn_one_at_a_time_join_the_ends_they_meet_once() {
     assert!(close(at(&sk, &q), at(&sk, &format!("{b}.end"))));
     // 4 classes of points free (12) and the world line (6); the axis takes 2.
     assert_eq!(rep.dof, 3 * 3 + 6 - 2 + 3 - 3);
+}
+
+#[test]
+fn explicitly_joined_ink_ends_do_not_add_redundant_automatic_joints() {
+    let mut sk = Sketch::new();
+    let corner = v(10.0, 1.0, 1.0);
+    let a = line(&mut sk, corner, v(0.0, 0.0, 0.0));
+    let b = line(&mut sk, corner, v(10.0, 10.0, 1.0));
+    let ink = line(&mut sk, corner, v(10.0, 1.0, 10.0));
+    sk.wires.last_mut().unwrap().ink_diameter = Some(1.0);
+    let ink_end = WirePoint { wire: ink.clone(), index: 0 };
+    assert!(sk.join_drawn_ends(&[ink]).unwrap().is_empty());
+    for wire in [&a, &b] {
+        let end = WirePoint { wire: wire.clone(), index: 0 };
+        sk.add_wire_constraint(WireConstraintKind::Coincident { a: end, b: ink_end.clone() }).unwrap();
+    }
+    assert!(sk.join_drawn_ends(&[a, b]).unwrap().is_empty());
+    assert_eq!(sk.wire_constraints.len(), 2);
 }
 
 #[test]
@@ -449,6 +477,7 @@ fn a_saved_constraint_cannot_take_another_entity_s_id() {
         kind: WireConstraintKind::AlongAxis { line: l.clone(), axis: Axis::X },
         param: None,
         driven: false,
+        driven_param: None,
     });
     assert!(sk.validate_wire_constraints().is_err());
     // A direction a hair off an axis is not along it.
@@ -547,6 +576,45 @@ fn a_radius_dimension_resizes_an_arc_through_fixed_ends() {
     assert!(rep.ok, "{rep:?}");
     let w = &sk.wires[sk.wire_index(&arc).unwrap()];
     assert!((w.arc.unwrap().radius - 8.0).abs() < 1e-7, "{:?}", w.arc);
+}
+
+#[test]
+fn a_diameter_and_an_arc_length_resize_an_arc_through_fixed_ends() {
+    // Half a turn of radius 5 between fixed ends 10 apart, so 5π long.
+    let half = || {
+        let mut sk = Sketch::new();
+        let arc = sk.add_drawn_arc_in(&[v(-5.0, 0.0, 0.0), v(0.0, 5.0, 0.0), v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+        fix_all(&mut sk, &format!("{arc}.start"));
+        fix_all(&mut sk, &format!("{arc}.end"));
+        (sk, arc)
+    };
+    let shape = |sk: &Sketch, arc: &str| sk.wires[sk.wire_index(arc).unwrap()].arc.unwrap();
+    let (mut sk, arc) = half();
+    let length = sk.measure_wire_dimension(&WireConstraintKind::ArcLength { arc: arc.clone(), value: 0.0 }).unwrap();
+    assert!((length - 5.0 * std::f64::consts::PI).abs() < 1e-9, "{length}");
+    sk.add_wire_dimension(WireConstraintKind::Diameter { arc: arc.clone(), value: 16.0 }, None, false).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    assert!((shape(&sk, &arc).radius - 8.0).abs() < 1e-7, "{:?}", shape(&sk, &arc));
+    // A radius would only repeat or contradict the diameter.
+    assert!(sk.add_wire_dimension(WireConstraintKind::Radius { arc, value: 8.0 }, None, false).is_err());
+    // Shorter than half a turn, and longer.
+    for want in [12.0, 25.0] {
+        let (mut sk, arc) = half();
+        sk.add_wire_dimension(WireConstraintKind::ArcLength { arc: arc.clone(), value: want }, None, false).unwrap();
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{want}: {rep:?}");
+        let made = shape(&sk, &arc);
+        let length = made.radius * crate::arc_sweep(&made);
+        assert!((length - want).abs() < 1e-6, "{want}: {length}");
+    }
+    let (mut sk, arc) = half();
+    assert!(sk.add_wire_dimension(WireConstraintKind::ArcLength { arc: arc.clone(), value: 0.0 }, None, false).is_err());
+    // The whole arc's length would not fit its pieces.
+    sk.add_wire_dimension(WireConstraintKind::ArcLength { arc: arc.clone(), value: 12.0 }, None, false).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    let middle = at(&sk, &format!("{arc}.through"));
+    let e = sk.break_drawn_wire(&arc, &[middle]).unwrap_err().to_string();
+    assert!(e.contains("sets the length"), "{e}");
 }
 
 #[test]
@@ -664,7 +732,7 @@ fn an_angle_stalled_beside_a_solved_distance_is_still_turned() {
     let rep = sk.solve_wires(None);
     assert!(rep.ok, "{rep:?}");
     let w = at(&sk, &format!("{b}.end"));
-    assert!((w.len() - 700.0).abs() < 1e-6 && (w.dot(dir) / w.len() - 40f64.to_radians().cos()).abs() < 1e-9, "{w:?}");
+    assert!((w.len() - 700.0).abs() < 1e-6 && (w.dot(dir) / w.len() - 40f64.to_radians().det_cos()).abs() < 1e-9, "{w:?}");
 }
 
 #[test]
@@ -793,7 +861,7 @@ fn angles_to_a_plane_drive_from_lying_in_it_to_standing_square() {
         let d = at(&sk, &format!("{l}.end")) - at(&sk, &format!("{l}.start"));
         d * (1.0 / d.len())
     };
-    assert!((dir(&flat).z - 80f64.to_radians().sin()).abs() < 1e-9, "{:?}", dir(&flat));
+    assert!((dir(&flat).z - 80f64.to_radians().det_sin()).abs() < 1e-9, "{:?}", dir(&flat));
     assert!(dir(&slope).z.abs() < 1e-9, "{:?}", dir(&slope));
     assert!((dir(&up).z - 1.0).abs() < 1e-9, "{:?}", dir(&up));
 }
@@ -933,7 +1001,7 @@ fn a_tangent_at_the_arc_s_start_from_the_line_s_end_runs_back_before_it() {
 }
 
 /// A 3D curve included from the model (a link's wire), with its exact curve.
-fn included(sk: &mut Sketch, pts: &[Vec3], curve: Option<solidcore_record::brep::Curve>) -> String {
+fn included(sk: &mut Sketch, pts: &[Vec3], curve: Option<solidcraft_kernel::api::record::brep::Curve>) -> String {
     let source = crate::LinkSource::Edge { body: "Body1".into(), at: pts[0] };
     let link = sk.add_link_with_wires(crate::LinkKind::Include, source, &[], &[pts.to_vec()]).unwrap();
     if let Some(curve) = curve {
@@ -944,7 +1012,7 @@ fn included(sk: &mut Sketch, pts: &[Vec3], curve: Option<solidcore_record::brep:
 
 #[test]
 fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
-    use solidcore_record::brep::{Curve, Frame};
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
     let mut sk = Sketch::new();
     // A straight model edge from (0,0,10) to (50,0,10), and a circular one of radius 20 about
     // (0,0,30) in a plane parallel to XY.
@@ -953,7 +1021,7 @@ fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
     let rim_pts: Vec<Vec3> = (0..=16)
         .map(|k| {
             let t = k as f64 * std::f64::consts::TAU / 16.0;
-            v(20.0 * t.cos(), 20.0 * t.sin(), 30.0)
+            v(20.0 * t.det_cos(), 20.0 * t.det_sin(), 30.0)
         })
         .collect();
     let circle = Curve::Circle { frame: Frame { origin: [0.0, 0.0, 30.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 20.0 };
@@ -986,10 +1054,10 @@ fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
 
 #[test]
 fn a_drawn_point_is_held_to_the_sketchs_own_2d_point_line_and_circle() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let mut sk = Sketch::new();
     // The sketch on a plane 10 above XY, its x along world X and y along world Y.
-    sk.frame = crate::model::SketchFrame(solidcore_record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    sk.frame = crate::model::SketchFrame(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
     let p2 = sk.add_point(Vec2::new(5.0, 5.0), None).unwrap();
     let p2 = sk.points[p2].id.clone();
     let l2 = sk.add_line(Vec2::new(0.0, 20.0), Vec2::new(10.0, 20.0), None, None, None).unwrap();
@@ -1008,11 +1076,44 @@ fn a_drawn_point_is_held_to_the_sketchs_own_2d_point_line_and_circle() {
     let end = at(&sk, &format!("{a}.end"));
     assert!((end.y - 20.0).abs() < 1e-7 && (end.z - 10.0).abs() < 1e-7, "on the 2D line, in the sketch plane: {end:?}");
     let qa = at(&sk, &q);
-    assert!((qa.z - 10.0).abs() < 1e-7 && (((qa.x - 40.0).powi(2) + qa.y * qa.y).sqrt() - 8.0).abs() < 1e-7, "{qa:?}");
+    assert!((qa.z - 10.0).abs() < 1e-7 && (((qa.x - 40.0).det_powi(2) + qa.y * qa.y).sqrt() - 8.0).abs() < 1e-7, "{qa:?}");
     // Without the sketch's plane the 2D geometry has no place: the constraints do not solve.
     sk.frame = crate::model::SketchFrame(None);
     let rep = sk.solve_wires(None);
     assert!(!rep.ok && rep.failing.len() == 3, "{rep:?}");
+}
+
+#[test]
+fn equal_takes_included_model_edges_and_2d_curves() {
+    use cad_values::Vec2;
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
+    let mut sk = Sketch::new();
+    sk.frame = crate::model::SketchFrame(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    let l2 = sk.add_line(Vec2::new(0.0, 20.0), Vec2::new(12.0, 20.0), None, None, None).unwrap();
+    let l2 = sk.curves[l2].id.clone();
+    let c2 = sk.add_circle(Vec2::new(40.0, 0.0), 8.0, None, None).unwrap();
+    let c2 = sk.curves[c2].id.clone();
+    let edge = included(&mut sk, &[v(0.0, 0.0, 10.0), v(50.0, 0.0, 10.0)], Some(Curve::Line { start: [0.0, 0.0, 10.0], end: [50.0, 0.0, 10.0] }));
+    let circle = Curve::Circle { frame: Frame { origin: [0.0, 0.0, 30.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 20.0 };
+    let rim = included(&mut sk, &[v(20.0, 0.0, 30.0), v(0.0, 20.0, 30.0), v(-20.0, 0.0, 30.0), v(20.0, 0.0, 30.0)], Some(circle));
+    let arc = |sk: &mut Sketch, x: f64| {
+        sk.add_drawn_arc_in(&[v(x, 0.0, 0.0), v(x + 10.0, 10.0, 3.0), v(x + 20.0, 0.0, 6.0)], WireSpace::Component).unwrap()
+    };
+    let (a, b) = (line(&mut sk, v(1.0, 2.0, 12.0), v(30.0, 5.0, 15.0)), line(&mut sk, v(1.0, 9.0, 12.0), v(30.0, 9.0, 19.0)));
+    let (c, d) = (arc(&mut sk, 0.0), arc(&mut sk, 100.0));
+    // Either order.
+    for (x, y) in [(&a, &l2), (&edge, &b), (&c, &c2), (&rim, &d)] {
+        let k = sk.equal_kind(x, y).unwrap();
+        sk.add_wire_constraint(k).unwrap();
+    }
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    let length = |sk: &Sketch, id: &str| at(sk, &format!("{id}.start")).dist(at(sk, &format!("{id}.end")));
+    assert!((length(&sk, &a) - 12.0).abs() < 1e-7 && (length(&sk, &b) - 50.0).abs() < 1e-7);
+    let radius = |sk: &Sketch, id: &str| sk.measure_wire_dimension(&WireConstraintKind::Radius { arc: id.into(), value: 1.0 }).unwrap();
+    assert!((radius(&sk, &c) - 8.0).abs() < 1e-6 && (radius(&sk, &d) - 20.0).abs() < 1e-6, "{} {}", radius(&sk, &c), radius(&sk, &d));
+    // A line is not equal to a circle, and two fixed curves hold nothing.
+    assert!(sk.equal_kind(&a, &c2).is_none() && sk.equal_kind(&edge, &l2).is_none() && sk.equal_kind(&rim, &c2).is_none());
 }
 
 #[test]
@@ -1026,7 +1127,7 @@ fn a_drawn_point_is_held_on_a_model_plane_once_it_is_resolved() {
     let rep = sk.solve_wires(None);
     assert!(!rep.ok && rep.failing == vec![k.clone()], "unresolved: {rep:?}");
     let n = v(1.0, 0.0, 1.0) * std::f64::consts::FRAC_1_SQRT_2;
-    let resolved = solidcore_record::Plane::from_normal(v(0.0, 0.0, 5.0), n).unwrap();
+    let resolved = cad_values::Plane::from_normal(v(0.0, 0.0, 5.0), n).unwrap();
     if let Some(PlaneOf::Model(m)) = sk.wire_constraints[0].kind.plane_mut() {
         m.resolved = Some(resolved);
     }
@@ -1054,8 +1155,8 @@ fn constraints_that_move_nothing_or_fix_fixed_geometry_are_refused() {
     let err = sk.add_wire_constraint(WireConstraintKind::Fix { p: s, at: Vec3::ZERO, exprs: None }).unwrap_err().to_string();
     assert!(err.contains("only those can be fixed"), "{err}");
     // A curve fixed in the world cannot lean on the sketch's 2D geometry.
-    sk.frame = crate::model::SketchFrame(solidcore_record::Plane::new(Vec3::ZERO, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
-    let p2 = sk.add_point(solidcore_record::Vec2::new(1.0, 1.0), None).unwrap();
+    sk.frame = crate::model::SketchFrame(cad_values::Plane::new(Vec3::ZERO, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    let p2 = sk.add_point(cad_values::Vec2::new(1.0, 1.0), None).unwrap();
     let p2 = sk.points[p2].id.clone();
     let w = sk.add_drawn_wire_in(&[v(2.0, 2.0, 2.0)], WireSpace::World).unwrap();
     let held = WireConstraintKind::Coincident { a: sk.wire_point(&w).unwrap(), b: sk.point_operand(&p2).unwrap() };
@@ -1066,8 +1167,8 @@ fn constraints_that_move_nothing_or_fix_fixed_geometry_are_refused() {
 #[test]
 fn a_rejected_anchor_keeps_its_dependent_group_but_valid_groups_still_commit() {
     let mut sk = Sketch::new();
-    sk.frame = crate::model::SketchFrame(Some(solidcore_record::Plane::XY));
-    let reference = sk.add_point(solidcore_record::Vec2::new(0.0, 0.0), None).unwrap();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
+    let reference = sk.add_point(cad_values::Vec2::new(0.0, 0.0), None).unwrap();
     let reference_id = sk.points[reference].id.clone();
     let a = sk.add_drawn_wire_in(&[Vec3::ZERO], WireSpace::Component).unwrap();
     let b = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
@@ -1098,16 +1199,16 @@ fn model_plane_constraints_never_mix_component_planes_with_world_fixed_points() 
     let q = sk.add_drawn_wire_in(&[v(3.0, 4.0, 20.0)], WireSpace::World).unwrap();
     let p = sk.wire_point(&q).unwrap();
     let plane = PlaneOf::Model(Box::new(ModelPlane {
-        source: crate::LinkSource::Plane { name: "Shelf".into() },
+        source: crate::LinkSource::ConstructionPlane { feature: 7 },
         face_name: None,
         resolved_face: None,
-        resolved: Some(solidcore_record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),
+        resolved: Some(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),
     }));
     let kind = WireConstraintKind::OnPlane { p: p.clone(), plane };
     let error = sk.add_wire_constraint(kind.clone()).unwrap_err().to_string();
     assert!(error.contains("fixed in the world"), "{error}");
     // A constraint read from an old design must also fail without moving its world point.
-    sk.wire_constraints.push(WireConstraint { id: "loaded".into(), kind, param: None, driven: false });
+    sk.wire_constraints.push(WireConstraint { id: "loaded".into(), kind, param: None, driven: false, driven_param: None });
     let report = sk.solve_wires(None);
     assert!(!report.ok && report.failing == ["loaded"], "{report:?}");
     assert_eq!(at(&sk, &q), v(3.0, 4.0, 20.0));
@@ -1127,7 +1228,7 @@ fn face_dimension_identity_keeps_pick_coordinates_without_accepting_duplicate_pi
             source: crate::LinkSource::Face { body: "Body1".into(), at },
             face_name: Some(name.into()),
             resolved_face: Some(if name == "top" { 0 } else { 1 }),
-            resolved: Some(solidcore_record::Plane::XY),
+            resolved: Some(cad_values::Plane::XY),
         }))
     };
     sk.add_wire_dimension(
@@ -1151,4 +1252,624 @@ fn face_dimension_identity_keeps_pick_coordinates_without_accepting_duplicate_pi
     .unwrap();
     assert!(matches!(&sk.wire_constraints[0].kind.model_plane().unwrap().source,
         crate::LinkSource::Face { at, .. } if *at == v(1.0,2.0,0.0)));
+}
+
+/// Build a perturbed 3D staircase of `segments` joined lines starting at the fixed origin,
+/// cycling along +X, +Y, +Z with length 10 mm each (`3 * segments` free unknowns, 0 DOF).
+/// Constraints are added in a coprime stride order (valid when `segments` is not a multiple of
+/// 37) so the variable numbering is non-sequential, as in interactive 3D sketches.
+fn staircase_chain(segments: usize) -> (Sketch, Vec<String>, Vec<Vec3>) {
+    const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+    let target = |m: usize| v(10.0 * m.div_ceil(3) as f64, 10.0 * ((m + 1) / 3) as f64, 10.0 * (m / 3) as f64);
+    let init = |m: usize| {
+        let p = target(m);
+        if m == 0 {
+            p
+        } else {
+            let f = m as f64;
+            p + v(0.8 * (f * 0.7).det_sin(), 0.8 * (f * 1.1).det_cos(), 0.8 * (f * 0.5).det_sin())
+        }
+    };
+    let expected: Vec<Vec3> = (0..=segments).map(target).collect();
+    let mut sk = Sketch::new();
+    let mut ids = Vec::with_capacity(segments);
+    for i in 0..segments {
+        let id = line(&mut sk, init(i), init(i + 1));
+        if i > 0 {
+            let a = sk.wire_point(&format!("{}.end", ids[i - 1])).unwrap();
+            let b = sk.wire_point(&format!("{id}.start")).unwrap();
+            sk.add_wire_constraint(WireConstraintKind::Coincident { a, b }).unwrap();
+        }
+        ids.push(id);
+    }
+    let origin = sk.wire_point(&format!("{}.start", ids[0])).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: origin, at: Vec3::ZERO, exprs: None }).unwrap();
+    for k in 0..segments {
+        let i = (k * 37) % segments;
+        let id = &ids[i];
+        sk.add_wire_constraint(WireConstraintKind::AlongAxis { line: id.clone(), axis: AXES[i % 3] }).unwrap();
+        let a = sk.wire_point(&format!("{id}.start")).unwrap();
+        let b = sk.wire_point(&format!("{id}.end")).unwrap();
+        sk.add_wire_dimension(WireConstraintKind::Distance { a, b, value: 10.0 }, None, false).unwrap();
+    }
+    (sk, ids, expected)
+}
+
+/// Build the raw LM `WireConstraintKind`s, initial vector `x0`, and expected point positions for
+/// the same perturbed 3D staircase of `segments` segments, with unknowns permuted by stride 37.
+fn staircase_lm_problem(segments: usize) -> (Vec<WireConstraintKind>, Vec<f64>, Vec<Vec3>) {
+    const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+    let target = |m: usize| v(10.0 * m.div_ceil(3) as f64, 10.0 * ((m + 1) / 3) as f64, 10.0 * (m / 3) as f64);
+    let init = |m: usize| {
+        let p = target(m);
+        let f = m as f64;
+        p + v(0.8 * (f * 0.7).det_sin(), 0.8 * (f * 1.1).det_cos(), 0.8 * (f * 0.5).det_sin())
+    };
+    let expected: Vec<Vec3> = (1..=segments).map(target).collect();
+    let mut x0 = vec![0.0; 3 * segments];
+    for i in 0..segments {
+        let var = (i * 37) % segments;
+        let coords = xyz(init(i + 1));
+        x0[3 * var..3 * var + 3].copy_from_slice(&coords);
+    }
+    let dummy = WirePoint { wire: String::new(), index: 0 };
+    let mut kinds = Vec::with_capacity(2 * segments);
+    for i in 0..segments {
+        kinds.push(WireConstraintKind::AlongAxis { line: String::new(), axis: AXES[i % 3] });
+        kinds.push(WireConstraintKind::Distance { a: dummy.clone(), b: dummy.clone(), value: 10.0 });
+    }
+    (kinds, x0, expected)
+}
+
+fn staircase_blocks(kinds: &[WireConstraintKind], segments: usize) -> Vec<Block<'_>> {
+    kinds
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .flat_map(|(i, pair)| {
+            let p0 = if i == 0 { Pt::At(Vec3::ZERO) } else { Pt::Var(((i - 1) * 37) % segments) };
+            let p1 = Pt::Var((i * 37) % segments);
+            [Block::new("axis", &pair[0], vec![p0, p1]), Block::new("dist", &pair[1], vec![p0, p1])]
+        })
+        .collect()
+}
+
+#[test]
+fn sparse_3d_wire_chain_matches_dense_across_threshold() {
+    // Both below (n = 30 < 64, dense) and above (n = 90 >= 64, sparse) SPARSE_MIN_VARS.
+    for segments in [10usize, 30usize] {
+        let (mut sk, ids, expected) = staircase_chain(segments);
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "segments={segments}: {rep:?}");
+        assert_eq!(rep.dof, 0, "segments={segments}");
+        for (i, id) in ids.iter().enumerate() {
+            assert!(close(at(&sk, &format!("{id}.start")), expected[i]), "seg {i} start");
+            assert!(close(at(&sk, &format!("{id}.end")), expected[i + 1]), "seg {i} end");
+        }
+    }
+    // Direct A/B parity on n = 90: sparse Cholesky matches dense coordinates and uses far fewer FLOPs.
+    let segments = 30;
+    let n = 3 * segments;
+    let (kinds, x0, expected) = staircase_lm_problem(segments);
+    let blocks = staircase_blocks(&kinds, segments);
+    let mut dense_work = 0.0;
+    let Lm::Done(dense_x) = lm_with_threshold(&blocks, n, &x0, None, &mut dense_work, usize::MAX) else {
+        panic!("dense LM did not finish");
+    };
+    let mut sparse_work = 0.0;
+    let Lm::Done(sparse_x) = lm_with_threshold(&blocks, n, &x0, None, &mut sparse_work, SPARSE_MIN_VARS) else {
+        panic!("sparse LM did not finish");
+    };
+    assert!(blocks.iter().all(|b| b.holds(&dense_x)));
+    assert!(blocks.iter().all(|b| b.holds(&sparse_x)));
+    for (i, want) in expected.iter().enumerate() {
+        let var = (i * 37) % segments;
+        let pd = Block::at(&dense_x, var);
+        let ps = Block::at(&sparse_x, var);
+        assert!(close(pd, *want) && close(ps, *want), "point {i}: dense={pd:?} sparse={ps:?} want={want:?}");
+        assert!(pd.dist(ps) < 1e-9, "dense vs sparse mismatch at {i}: {pd:?} vs {ps:?}");
+    }
+    assert!(sparse_work < dense_work / 10.0, "expected sparse work ({sparse_work}) << dense work ({dense_work})");
+    // Exercise the `hold` (drag) path above SPARSE_MIN_VARS (n = 90): leave the last length free.
+    let (mut sk, ids, expected) = staircase_chain(30);
+    let last_id = ids[29].clone();
+    sk.wire_constraints.retain(|c| !matches!(&c.kind, WireConstraintKind::Distance { a, .. } if a.wire == last_id));
+    let dragged = sk.wire_point(&format!("{last_id}.end")).unwrap();
+    let w = sk.wire_index(&last_id).unwrap();
+    let pulled = expected[30] + v(0.0, 0.0, 5.0);
+    sk.wires[w].fit[1] = pulled;
+    let rep = sk.solve_wires(Some(&dragged));
+    assert!(rep.ok, "held sparse solve failed: {rep:?}");
+    assert_eq!(rep.dof, 1);
+    assert!(close(at(&sk, &format!("{last_id}.end")), pulled), "{:?} != {pulled:?}", at(&sk, &format!("{last_id}.end")));
+}
+
+#[test]
+#[ignore = "A+B benchmark comparing dense vs sparse Cholesky on a 150-point 3D wire chain (n = 450)"]
+fn bench_3d_wire_lm_150_point_chain_sparse_vs_dense() {
+    use std::time::Instant;
+
+    let segments = 150;
+    let n = 3 * segments;
+    let (kinds, x0, expected) = staircase_lm_problem(segments);
+    let blocks = staircase_blocks(&kinds, segments);
+
+    let t_dense = Instant::now();
+    let mut dense_work = 0.0;
+    let Lm::Done(dense_x) = lm_with_threshold(&blocks, n, &x0, None, &mut dense_work, usize::MAX) else {
+        panic!("dense LM did not finish");
+    };
+    let dense_ms = t_dense.elapsed().as_secs_f64() * 1e3;
+
+    let t_sparse = Instant::now();
+    let mut sparse_work = 0.0;
+    let Lm::Done(sparse_x) = lm_with_threshold(&blocks, n, &x0, None, &mut sparse_work, SPARSE_MIN_VARS) else {
+        panic!("sparse LM did not finish");
+    };
+    let sparse_ms = t_sparse.elapsed().as_secs_f64() * 1e3;
+
+    assert!(blocks.iter().all(|b| b.holds(&dense_x)));
+    assert!(blocks.iter().all(|b| b.holds(&sparse_x)));
+    let max_diff = expected.iter().enumerate().fold(0.0_f64, |acc, (i, want)| {
+        let var = (i * 37) % segments;
+        let pd = Block::at(&dense_x, var);
+        let ps = Block::at(&sparse_x, var);
+        assert!(close(pd, *want) && close(ps, *want), "point {i}: dense={pd:?} sparse={ps:?} want={want:?}");
+        acc.max(pd.dist(ps))
+    });
+    assert!(max_diff < 1e-8, "dense vs sparse max_diff={max_diff:e}");
+    assert!(sparse_work < dense_work / 50.0, "expected sparse work ({sparse_work}) << dense work ({dense_work})");
+
+    let (mut sk, ids, sk_expected) = staircase_chain(segments);
+    let t_e2e = Instant::now();
+    let rep = sk.solve_wires_with(None, false);
+    let e2e_ms = t_e2e.elapsed().as_secs_f64() * 1e3;
+    assert!(rep.ok, "{rep:?}");
+    for (i, id) in ids.iter().enumerate() {
+        assert!(close(at(&sk, &format!("{id}.end")), sk_expected[i + 1]), "e2e seg {i} end");
+    }
+
+    println!(
+        "3D wire LM {segments}-point chain (n={n}): dense={dense_ms:.2} ms (work={dense_work:.0} ops) | sparse={sparse_ms:.2} ms (work={sparse_work:.0} ops) | speedup={:.1}x | max_diff={max_diff:.2e} | solve_wires_with(count=false)={e2e_ms:.2} ms",
+        dense_ms / sparse_ms.max(1e-9),
+    );
+}
+
+/// #31004: a 2D point named like `<wire>@<n>` stays that point as a constraint operand.
+#[test]
+fn a_2d_point_with_an_at_in_its_id_is_not_read_as_a_wire_point() {
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let id = format!("{l}@1");
+    sk.add_point(cad_values::Vec2::new(3.0, 4.0), Some(&id)).unwrap();
+    assert_eq!(sk.point_operand(&id), Some(WirePoint { wire: id.clone(), index: 0 }));
+    // Without such a point, the `@` form still names the wire's point.
+    assert_eq!(sk.point_operand(&format!("{l}@0")), Some(WirePoint { wire: l.clone(), index: 0 }));
+}
+
+#[test]
+fn a_filleted_3d_corner_tied_to_moved_anchors_solves_with_zero_dof() {
+    let mut sk = Sketch::new();
+    let p0 = v(0.0, 0.0, -20.0);
+    let p1 = v(0.0, 0.0, -10.0);
+    let p2 = v(20.0, 0.0, -10.0);
+    let l0 = line(&mut sk, p0, p1);
+    let l1 = line(&mut sk, p1, p2);
+    sk.join_drawn_ends(&[l0.clone(), l1.clone()]).unwrap();
+    fix_all(&mut sk, &format!("{l0}.start"));
+    fix_all(&mut sk, &format!("{l0}.end"));
+    fix_all(&mut sk, &format!("{l1}.end"));
+
+    let done = sk.fillet_drawn_lines(&l0, &l1, 3.0).unwrap();
+    let corner = done.corner.expect("fixed corner creates virtual point");
+    sk.add_wire_dimension(WireConstraintKind::Radius { arc: done.arc.clone(), value: 3.0 }, None, false).unwrap();
+
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok && rep.dof == 0, "initial fillet should have 0 dof: {rep:?}");
+
+    let rot_y = |p: Vec3, deg: f64| -> Vec3 {
+        let (s, c) = deg.to_radians().det_sin_cos();
+        Vec3::new(p.x * c + p.z * s, p.y, -p.x * s + p.z * c)
+    };
+    let set_fix = |sk: &mut Sketch, wire: &str, pos: Vec3| {
+        for c in &mut sk.wire_constraints {
+            if let WireConstraintKind::Fix { p, at, .. } = &mut c.kind
+                && p.wire == wire
+            {
+                *at = pos;
+            }
+        }
+    };
+
+    for deg in [10.0_f64, 20.0, 40.0, 60.0, 0.0] {
+        set_fix(&mut sk, &l0, rot_y(p0, deg));
+        set_fix(&mut sk, &corner, rot_y(p1, deg));
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "deg={deg}: {rep:?}");
+        assert_eq!(rep.dof, 0, "deg={deg}: {rep:?}");
+        assert!(sk.wire_constraints_hold(), "deg={deg}: {:?}", sk.wire_constraints);
+        let w = &sk.wires[sk.wire_index(&done.arc).unwrap()];
+        let arc = w.arc.expect("valid arc");
+        assert!((arc.radius - 3.0).abs() < 1e-6, "deg={deg}: radius={}", arc.radius);
+        let mid_off = cad_geom::constraint::arc_midpoint(
+            cad_geom::constraint::values::of::<f64>(w.fit[0]),
+            cad_geom::constraint::values::of::<f64>(w.fit[1]),
+            cad_geom::constraint::values::of::<f64>(w.fit[2]),
+        );
+        assert!(mid_off.abs() < 1e-6, "deg={deg}: arc midpoint off bisector by {mid_off}");
+    }
+}
+
+#[test]
+fn a_multi_corner_filleted_chain_tied_to_moved_anchors_solves_with_zero_dof() {
+    let mut sk = Sketch::new();
+    let pts = [v(0.0, 0.0, -30.0), v(0.0, 0.0, -15.0), v(20.0, 0.0, -15.0), v(20.0, 15.0, -15.0), v(40.0, 15.0, -15.0)];
+    let lines: Vec<String> = pts.windows(2).map(|w| line(&mut sk, w[0], w[1])).collect();
+    sk.join_drawn_ends(&lines).unwrap();
+    fix_all(&mut sk, &format!("{}.start", lines[0]));
+    for l in &lines {
+        fix_all(&mut sk, &format!("{l}.end"));
+    }
+
+    let mut arcs: Vec<String> = Vec::new();
+    let mut corners: Vec<String> = Vec::new();
+    for pair in lines.windows(2) {
+        let done = sk.fillet_drawn_lines(&pair[0], &pair[1], 2.5).unwrap();
+        corners.push(done.corner.expect("virtual corner"));
+        if let Some(first) = arcs.first() {
+            sk.add_wire_constraint(WireConstraintKind::Equal { a: first.clone(), b: done.arc.clone(), arcs: true }).unwrap();
+        } else {
+            sk.add_wire_dimension(WireConstraintKind::Radius { arc: done.arc.clone(), value: 2.5 }, None, false).unwrap();
+        }
+        arcs.push(done.arc);
+    }
+
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok && rep.dof == 0, "initial multi-corner: {rep:?}");
+
+    let rot_y = |p: Vec3, deg: f64| -> Vec3 {
+        let (s, c) = deg.to_radians().det_sin_cos();
+        Vec3::new(p.x * c + p.z * s, p.y, -p.x * s + p.z * c)
+    };
+    for c in &mut sk.wire_constraints {
+        if let WireConstraintKind::Fix { p, at, .. } = &mut c.kind {
+            if p.wire == lines[0] {
+                *at = rot_y(pts[0], 45.0);
+            } else if p.wire == corners[0] {
+                *at = rot_y(pts[1], 45.0);
+            }
+        }
+    }
+
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "rotated multi-corner failed: {rep:?}");
+    assert_eq!(rep.dof, 0, "rotated multi-corner dof: {rep:?}");
+    assert!(sk.wire_constraints_hold());
+    for arc_id in &arcs {
+        let arc = sk.wires[sk.wire_index(arc_id).unwrap()].arc.unwrap();
+        assert!((arc.radius - 2.5).abs() < 1e-6, "{arc_id}: radius={}", arc.radius);
+    }
+}
+
+#[test]
+fn an_impossible_moved_fillet_fails_and_reports_only_real_constraint_ids() {
+    let mut sk = Sketch::new();
+    let l0 = line(&mut sk, v(0.0, 0.0, -20.0), v(0.0, 0.0, -10.0));
+    let l1 = line(&mut sk, v(0.0, 0.0, -10.0), v(20.0, 0.0, -10.0));
+    sk.join_drawn_ends(&[l0.clone(), l1.clone()]).unwrap();
+    fix_all(&mut sk, &format!("{l0}.start"));
+    fix_all(&mut sk, &format!("{l0}.end"));
+    fix_all(&mut sk, &format!("{l1}.end"));
+
+    let done = sk.fillet_drawn_lines(&l0, &l1, 3.0).unwrap();
+    let corner = done.corner.unwrap();
+    sk.add_wire_dimension(WireConstraintKind::Radius { arc: done.arc, value: 3.0 }, None, false).unwrap();
+
+    // Collapse the first leg shorter than the 3 mm setback so the fillet can no longer fit.
+    for c in &mut sk.wire_constraints {
+        if let WireConstraintKind::Fix { p, at, .. } = &mut c.kind
+            && p.wire == corner
+        {
+            *at = v(0.0, 0.0, -19.0);
+        }
+    }
+    let rep = sk.solve_wires(None);
+    assert!(!rep.ok, "impossible fillet must fail");
+    assert!(!rep.failing.is_empty(), "failing list must not be empty");
+    let known: std::collections::HashSet<&str> = sk.wire_constraints.iter().map(|c| c.id.as_str()).collect();
+    assert!(rep.failing.iter().all(|id| !id.is_empty() && known.contains(id.as_str())), "unexpected ids: {:?}", rep.failing);
+}
+
+#[test]
+fn perpendicular_to_plane_lifts_even_from_in_plane_start_and_tangent_plane_works() {
+    let mut sk = Sketch::new();
+    // Line drawn flat inside XY, start fixed at (2, 3, 0): nudge lifts it perpendicular to XY.
+    let l = line(&mut sk, v(2.0, 3.0, 0.0), v(12.0, 3.0, 0.0));
+    fix_all(&mut sk, &format!("{l}.start"));
+    sk.add_wire_constraint(WireConstraintKind::PerpendicularToPlane { line: l.clone(), plane: OriginPlane::Xy.into() }).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    let d = at(&sk, &format!("{l}.end")) - at(&sk, &format!("{l}.start"));
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 1.0, "lifted along Z: {d:?}");
+
+    // Drawn 3D arc in a vertical XZ plane tangent to XY at its start.
+    let arc = sk.add_drawn_arc_in(&[v(0.0, 0.0, 4.0), v(5.0, 0.0, 9.0), v(10.0, 0.0, 4.0)], WireSpace::Component).unwrap();
+    let k = sk.tangent_to_plane(&arc, OriginPlane::Xy.into()).unwrap();
+    sk.add_wire_constraint(k).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    let s = at(&sk, &format!("{arc}.start"));
+    assert!(s.z.abs() < 1e-6, "arc end on XY: {s:?}");
+    let arc_tan = arc_end_tangent(&sk, &arc, false);
+    assert!(arc_tan.z.abs() < 1e-6, "arc tangent in XY: {arc_tan:?}");
+
+    // Drawn 3D control-point spline tangent to XY at its start.
+    let sp = sk.add_drawn_control_in(&[v(0.0, 0.0, 2.0), v(4.0, 0.0, 6.0), v(8.0, 2.0, 9.0), v(12.0, 4.0, 12.0)], 3, WireSpace::Component).unwrap();
+    let k = sk.tangent_to_plane(&format!("{sp}.start"), OriginPlane::Xy.into()).unwrap();
+    sk.add_wire_constraint(k).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    let (sp0, sp1) = (at(&sk, &format!("{sp}.0")), at(&sk, &format!("{sp}.1")));
+    assert!(sp0.z.abs() < 1e-6 && sp1.z.abs() < 1e-6);
+    let sp_tan = (sp1 - sp0).normalized().unwrap();
+    assert!(sp_tan.z.abs() < 1e-6, "spline start leg in XY: {sp_tan:?}");
+
+    // JSON round-trip and validation without frame resolved.
+    let json = serde_json::to_string(&sk.wire_constraints).unwrap();
+    let back: Vec<WireConstraint> = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, sk.wire_constraints);
+    sk.validate_wire_constraints().unwrap();
+}
+
+#[test]
+fn tangent_curve_solves_3d_lines_arcs_and_control_splines_to_2d_curves() {
+    use cad_values::Vec2;
+    let mut sk = Sketch::new();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
+    let l2 = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), None, None, None).unwrap();
+    let l2 = sk.curves[l2].id.clone();
+    let c2 = sk.add_circle(Vec2::new(0.0, 0.0), 10.0, None, None).unwrap();
+    let c2 = sk.curves[c2].id.clone();
+
+    // 1. Free 3D line tangent to 2D circle.
+    let l3 = line(&mut sk, v(-5.0, 14.0, 3.0), v(8.0, 15.0, 5.0));
+    let k1 = sk.tangent_relation(&l3, &c2).unwrap();
+    sk.add_wire_constraint(k1).unwrap();
+
+    // 2. Drawn 3D arc (in XZ plane, perpendicular to XY!) tangent to 2D circle at (10, 0, 0).
+    let a3 = sk.add_drawn_arc_in(&[v(11.0, 0.5, 2.0), v(15.0, 0.5, 7.0), v(20.0, 0.5, 2.0)], WireSpace::Component).unwrap();
+    let k2 = sk.tangent_relation(&a3, &c2).unwrap();
+    sk.add_wire_constraint(k2).unwrap();
+
+    // 3. Drawn 3D control-point spline tangent to 2D line at its start.
+    let sp = sk.add_drawn_control_in(&[v(4.0, 2.0, 3.0), v(9.0, 4.0, 5.0), v(14.0, 8.0, 9.0), v(18.0, 10.0, 14.0)], 3, WireSpace::Component).unwrap();
+    let k3 = sk.tangent_relation(&format!("{sp}.start"), &l2).unwrap();
+    sk.add_wire_constraint(k3).unwrap();
+
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+
+    // 3D line lies in XY at distance 10 from origin.
+    let (ls, le) = (at(&sk, &format!("{l3}.start")), at(&sk, &format!("{l3}.end")));
+    assert!(ls.z.abs() < 1e-6 && le.z.abs() < 1e-6, "l3 in XY: {ls:?} {le:?}");
+    let d = (le - ls).normalized().unwrap();
+    assert!((ls.cross(d).len() - 10.0).abs() < 1e-5, "l3 tangent distance 10: {ls:?} {le:?}");
+
+    // 3D arc start lies on 2D circle and shares tangent there.
+    let a_s = at(&sk, &format!("{a3}.start"));
+    assert!(a_s.z.abs() < 1e-6 && ((a_s.x * a_s.x + a_s.y * a_s.y).sqrt() - 10.0).abs() < 1e-5, "a3 on circle: {a_s:?}");
+    let a_tan = arc_end_tangent(&sk, &a3, false);
+    let c_tan = Vec3::Z.cross(a_s).normalized().unwrap();
+    assert!(a_tan.cross(c_tan).len() < 1e-6, "a3 tangent parallel to circle: a_tan={a_tan:?} c_tan={c_tan:?}");
+
+    // Control spline's first two control points lie on l2 (y = 0, z = 0) and first leg is parallel to l2.
+    let (sp0, sp1) = (at(&sk, &format!("{sp}.0")), at(&sk, &format!("{sp}.1")));
+    assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+    let sp_tan = (sp1 - sp0).normalized().unwrap();
+    assert!(sp_tan.cross(Vec3::X).len() < 1e-6, "sp tangent parallel to l2: {sp_tan:?}");
+}
+
+fn arc_end_tangent(sk: &Sketch, id: &str, at_end: bool) -> Vec3 {
+    let w = sk.wires.iter().find(|w| w.id == id).unwrap();
+    let arc = w.arc.as_ref().unwrap();
+    let pt = if at_end { arc.end } else { arc.start };
+    arc.normal.cross(pt - arc.center).normalized().unwrap()
+}
+
+#[test]
+fn operand_classification_for_2d_curves_works_without_resolved_frame() {
+    use cad_values::Vec2;
+    let mut sk = Sketch::new();
+    let l2 = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let l2 = sk.curves[l2].id.clone();
+    let c2 = sk.add_circle(Vec2::new(5.0, 5.0), 4.0, None, None).unwrap();
+    let c2 = sk.curves[c2].id.clone();
+    let a2 = sk.add_arc(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(0.0, 4.0), [None, None, None], None).unwrap();
+    let a2 = sk.curves[a2].id.clone();
+    assert!(sk.frame.0.is_none());
+    assert!(sk.is_line_operand(&l2));
+    assert!(!sk.is_line_operand(&c2));
+    assert!(!sk.is_line_operand(&a2));
+    assert!(sk.is_curve_operand(&l2));
+    assert!(sk.is_curve_operand(&c2));
+    assert!(sk.is_curve_operand(&a2));
+}
+
+#[test]
+fn tangent_endpoint_order_and_plane_line_endpoint_are_preserved() {
+    let mut sk = Sketch::new();
+    // Line starting touching arc.start (1,0,0) while explicit target requests arc.end (-1,0,0).
+    let l = line(&mut sk, v(1.0, 0.0, 0.0), v(1.0, 1.0, 0.0));
+    let arc = sk.add_drawn_arc_in(&[v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(-1.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    // Both explicit endpoints are rejected instead of dropping either.
+    assert!(sk.tangent_relation(&format!("{arc}.start"), &format!("{l}.end")).is_none());
+    // Explicit endpoint on the second operand is preserved as the constrained source curve.
+    let k = sk.tangent_relation(&l, &format!("{arc}.end")).unwrap();
+    match &k {
+        WireConstraintKind::TangentCurve { curve, target, end, curve_is_arc } => {
+            assert_eq!(curve, &arc);
+            assert_eq!(target, &l);
+            assert_eq!(*end, Some(2));
+            assert!(*curve_is_arc);
+        }
+        other => panic!("expected TangentCurve on arc.end, got {other:?}"),
+    }
+
+    // Explicit line endpoint tangent to a plane puts that endpoint on the plane and lies along it.
+    let lp = line(&mut sk, v(0.0, 0.0, 4.0), v(10.0, 0.0, 9.0));
+    let kp = sk.tangent_to_plane(&format!("{lp}.start"), OriginPlane::Xy.into()).unwrap();
+    assert!(matches!(&kp, WireConstraintKind::TangentToPlane { end: Some(0), curve_is_arc: false, .. }));
+    sk.add_wire_constraint(kp).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert!(at(&sk, &format!("{lp}.start")).z.abs() < 1e-6);
+    assert!(at(&sk, &format!("{lp}.end")).z.abs() < 1e-6);
+}
+
+#[test]
+fn fillet_allows_corner_when_line_has_unpinned_infinite_tangent() {
+    use cad_values::Vec2;
+    let mut sk = Sketch::new();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
+    let c = sk.add_circle(Vec2::new(0.0, 0.0), 1.0, None, None).unwrap();
+    let c = sk.curves[c].id.clone();
+    let a = line(&mut sk, v(-10.0, 1.0, 0.0), v(10.0, 1.0, 0.0));
+    let b = line(&mut sk, v(10.0, 1.0, 0.0), v(10.0, 11.0, 0.0));
+    sk.add_wire_constraint(WireConstraintKind::Coincident { a: WirePoint { wire: a.clone(), index: 1 }, b: WirePoint { wire: b.clone(), index: 0 } })
+        .unwrap();
+    let k = sk.tangent_relation(&a, &c).unwrap();
+    assert!(matches!(&k, WireConstraintKind::TangentCurve { end: None, .. }));
+    sk.add_wire_constraint(k).unwrap();
+    sk.fillet_drawn_lines(&a, &b, 1.0).unwrap();
+}
+
+#[test]
+fn midpoint_break_target_is_refused_without_changing_the_sketch() {
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let q = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Midpoint { p: sk.wire_point(&q).unwrap(), line: l.clone() }).unwrap();
+    let before = sk.clone();
+    let err = sk.break_drawn_wire(&l, &[v(8.0, 0.0, 0.0)]).unwrap_err();
+    assert!(err.to_string().contains("midpoint"));
+    assert_eq!(sk, before);
+}
+
+#[test]
+fn midpoint_trim_drops_the_relation_and_uses_its_point_as_a_boundary() {
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let held = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    // Ink is excluded from geometric intersections; the relation still supplies a boundary.
+    sk.wires.iter_mut().find(|w| w.id == held).unwrap().ink_diameter = Some(1.0);
+    let p = sk.point_operand(&held).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Midpoint { p, line: l.clone() }).unwrap();
+    let frame = crate::WireFrame::identity(cad_values::Plane::XY);
+    sk.trim_drawn_wire(&l, &frame, crate::WirePick::World(v(9.0, 0.0, 0.0))).unwrap();
+    // Removing the right half leaves [0,5], while the held point stays at the old midpoint 5.
+    assert!(close(at(&sk, &format!("{l}.start")), v(0.0, 0.0, 0.0)));
+    assert!(close(at(&sk, &format!("{l}.end")), v(5.0, 0.0, 0.0)));
+    assert!(sk.wire_constraints.is_empty());
+    assert!(close(at(&sk, &held), v(5.0, 0.0, 0.0)));
+}
+
+#[test]
+fn midpoint_extend_releases_the_moved_line_or_arc_end() {
+    for arc in [false, true] {
+        let mut sk = Sketch::new();
+        let w = if arc {
+            sk.add_drawn_arc_in(&[v(0.0, 0.0, 0.0), v(5.0, 5.0, 0.0), v(10.0, 0.0, 0.0)], WireSpace::Component).unwrap()
+        } else {
+            line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0))
+        };
+        let target = line(&mut sk, v(10.0, -2.0, 0.0), v(10.0, 2.0, 0.0));
+        sk.add_wire_constraint(WireConstraintKind::Midpoint { p: sk.wire_point(&format!("{w}.end")).unwrap(), line: target }).unwrap();
+        if arc {
+            // The upper semicircle continues clockwise from (10,0) to (5,-5).
+            // Its midpoint target at x=10 only meets the circle at the current end.
+            line(&mut sk, v(4.0, -5.0, 0.0), v(6.0, -5.0, 0.0));
+        }
+        let frame = crate::WireFrame::identity(cad_values::Plane::XY);
+        sk.extend_drawn_wire(&w, &frame, crate::WirePick::World(v(10.0, 0.0, 0.0))).unwrap();
+        assert!(sk.wire_constraints.is_empty());
+        assert!(!close(at(&sk, &format!("{w}.end")), v(10.0, 0.0, 0.0)));
+        if arc {
+            assert!(close(at(&sk, &format!("{w}.end")), v(5.0, -5.0, 0.0)));
+        }
+    }
+}
+
+#[test]
+fn midpoint_planar_endpoint_alias_resolves_to_the_shared_point() {
+    let mut sk = Sketch::new();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
+    sk.add_line(cad_values::Vec2::new(0.0, 0.0), cad_values::Vec2::new(5.0, 0.0), None, None, Some("l1")).unwrap();
+    let shared = sk.resolve_point("l1.end").unwrap();
+    sk.add_line(cad_values::Vec2::new(5.0, 0.0), cad_values::Vec2::new(5.0, 4.0), Some(shared), None, Some("l2")).unwrap();
+    let p = sk.point_operand("l2.start").unwrap();
+    assert_eq!(p, sk.point_operand("l1.end").unwrap());
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    sk.add_wire_constraint(WireConstraintKind::Midpoint { p, line: l }).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    assert_eq!(sk.point_by_ref("l2.start").unwrap().pos, cad_values::Vec2::new(5.0, 0.0));
+}
+
+#[test]
+fn move_towards_allows_an_unrelated_unresolved_face_constraint() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let b = line(&mut sk, v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0));
+    let plane = ModelPlane {
+        source: crate::LinkSource::Face { body: "Body1".into(), at: Vec3::ZERO },
+        face_name: Some("gone".into()),
+        resolved: None,
+        resolved_face: None,
+    };
+    let missing = sk
+        .add_wire_constraint(WireConstraintKind::OnPlane { p: sk.wire_point(&format!("{a}.start")).unwrap(), plane: PlaneOf::Model(Box::new(plane)) })
+        .unwrap();
+    let original_a = sk.wires[sk.wire_index(&a).unwrap()].clone();
+    // Translating B by (0, 2, 0) puts its ends at y = 7 and leaves A untouched.
+    sk.move_drawn_points_towards(&[(b.clone(), 0, v(0.0, 7.0, 0.0)), (b.clone(), 1, v(10.0, 7.0, 0.0))]).unwrap();
+    assert_eq!(at(&sk, &format!("{b}.start")), v(0.0, 7.0, 0.0));
+    assert_eq!(at(&sk, &format!("{b}.end")), v(10.0, 7.0, 0.0));
+    assert_eq!(sk.wires[sk.wire_index(&a).unwrap()], original_a);
+    assert!(!sk.wire_constraints_holding().contains(&missing));
+}
+
+#[test]
+fn move_towards_accepts_a_small_translation_and_rejects_fixed_motion() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0));
+    let b = line(&mut sk, Vec3::ZERO, v(10.0, 0.0, 0.0));
+    for (index, position) in [(0, v(0.0, 5.0, 0.0)), (1, v(10.0, 5.0, 0.0))] {
+        sk.add_wire_constraint(WireConstraintKind::Fix { p: WirePoint { wire: a.clone(), index }, at: position, exprs: None }).unwrap();
+    }
+    // A translation by 1e-5 in X adds that amount to each endpoint's X coordinate. It is small,
+    // but ten times the 1e-6 mm a move must reach towards its target to count (below that is
+    // the solver's own rounding), so it is carried out.
+    let targets = [(b.clone(), 0, v(1e-5, 0.0, 0.0)), (b.clone(), 1, v(10.0 + 1e-5, 0.0, 0.0))];
+    sk.move_drawn_points_towards(&targets).unwrap();
+    assert_eq!(at(&sk, &format!("{b}.start")), targets[0].2);
+    assert_eq!(at(&sk, &format!("{b}.end")), targets[1].2);
+    assert!(sk.wire_constraints_hold());
+    let before = sk.clone();
+    // Both ends of A are fixed: neither can progress towards a unit Y translation.
+    assert!(sk.move_drawn_points_towards(&[(a.clone(), 0, v(0.0, 6.0, 0.0)), (a, 1, v(10.0, 6.0, 0.0))]).is_err());
+    assert_eq!(sk, before, "a rejected candidate must leave the whole sketch intact");
+}
+
+/// A line with a fixed start turns a quarter about it: the targets are the line turned 90 degrees
+/// about Z through the start, so the end goes from (10, 0, 0) to (0, 10, 0) and the 10 mm stays.
+#[test]
+fn move_towards_turns_a_line_about_its_fixed_start_and_keeps_its_length() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, Vec3::ZERO, v(10.0, 0.0, 0.0));
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: WirePoint { wire: a.clone(), index: 0 }, at: Vec3::ZERO, exprs: None }).unwrap();
+    sk.move_drawn_points_towards(&[(a.clone(), 0, Vec3::ZERO), (a.clone(), 1, v(0.0, 10.0, 0.0))]).unwrap();
+    let (start, end) = (at(&sk, &format!("{a}.start")), at(&sk, &format!("{a}.end")));
+    assert!(start.len() < 1e-6, "{start:?}");
+    assert!((end.dist(start) - 10.0).abs() < 1e-6, "{end:?}");
+    assert!(end.dist(v(0.0, 10.0, 0.0)) < 1e-4, "{end:?}");
 }

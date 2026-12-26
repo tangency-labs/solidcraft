@@ -1,6 +1,7 @@
 //! Configuration graph remapping for independent component copies.
 use super::{Column, ConfigTable};
-use crate::{DocError, Result};
+use crate::ids::ObjectId;
+use crate::{DocError, Document, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default)]
@@ -62,9 +63,11 @@ impl ConfigTable {
             let mapped = match column {
                 Column::Param(name) => maps.parameters.get(name).cloned().map(Column::Param),
                 Column::Suppress(id) => maps.features.get(id).copied().map(Column::Suppress),
+                Column::SuppressJoint(_) | Column::SuppressOccurrence(_) | Column::SuppressWeld(_) => None,
                 Column::Material(name) => maps.bodies.get(name).cloned().map(Column::Material),
                 Column::Appearance(name) => maps.bodies.get(name).cloned().map(Column::Appearance),
                 Column::ComponentAppearance(id) => maps.components.get(id).copied().map(Column::ComponentAppearance),
+                Column::SuppressFolder(_) => None,
                 Column::FaceAppearance(target) => {
                     maps.bodies.get(&target.body).zip(maps.features.get(&target.origin_feature)).map(|(body, origin)| {
                         let mut target = target.clone();
@@ -98,7 +101,7 @@ impl ConfigTable {
                     if value.len() > 4096 {
                         return Err(DocError::Invalid("configuration copied value exceeds length limit".into()));
                     }
-                    destination.cells.push(value);
+                    std::sync::Arc::make_mut(destination).cells.push(value);
                 }
             }
         }
@@ -126,6 +129,63 @@ impl ConfigTable {
     }
 }
 
+impl Document {
+    /// Give each copied joint a suppression column that drives it in every row as the rows drive the
+    /// joint it was copied from (`joints` maps old joint ids to the copies'): the cell of the last
+    /// column, in table order, that sets the original, whether its own or a folder column holding it,
+    /// as activation applies them. The copies get their ids only once the assembly is copied, so this
+    /// comes after [`ConfigTable::clone_targets`].
+    pub fn clone_joint_configs(&mut self, joints: &BTreeMap<u64, u64>) -> Result<()> {
+        let folders: BTreeMap<ObjectId, BTreeSet<u64>> = self
+            .configs
+            .columns
+            .iter()
+            .filter_map(|column| match column {
+                Column::SuppressFolder(id) => Some((*id, self.timeline_group_contents(*id).1.into_iter().collect())),
+                _ => None,
+            })
+            .collect();
+        self.configs.clone_joint_columns(joints, &folders)
+    }
+}
+
+impl ConfigTable {
+    fn clone_joint_columns(&mut self, joints: &BTreeMap<u64, u64>, folders: &BTreeMap<ObjectId, BTreeSet<u64>>) -> Result<()> {
+        if self.rows.iter().any(|row| row.cells.len() != self.columns.len()) {
+            return Err(DocError::Invalid("cannot clone an incomplete configuration table".into()));
+        }
+        let mut next = self.clone();
+        for (&original, &copy) in joints {
+            let drivers: Vec<usize> = self
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| match column {
+                    Column::SuppressJoint(id) => *id == original,
+                    Column::SuppressFolder(id) => folders.get(id).is_some_and(|held| held.contains(&original)),
+                    _ => false,
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let Some(&last) = drivers.last() else { continue };
+            let mapped = Column::SuppressJoint(copy);
+            if next.columns.contains(&mapped) {
+                continue;
+            }
+            if next.columns.len() >= super::MAX_COLUMNS {
+                return Err(DocError::Invalid("configuration copy exceeds column limit".into()));
+            }
+            next.columns.push(mapped);
+            for (source, destination) in self.rows.iter().zip(&mut next.rows) {
+                let value = source.cells.get(last).cloned().unwrap_or_default();
+                std::sync::Arc::make_mut(destination).cells.push(value);
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,21 +202,22 @@ mod tests {
                     body: "Old".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),
-                    point: solidcore_record::Vec3::new(1., 1., 2.),
+                    point: cad_values::Vec3::new(1., 1., 2.),
                     certificate: None,
                 }),
             ],
-            rows: vec![ConfigRow {
+            rows: vec![std::sync::Arc::new(ConfigRow {
                 id: 1,
                 name: "Default".into(),
                 cells: vec!["d1 * 2 + d2".into(), "4 mm".into(), "d1".into(), String::new(), String::new()],
-            }],
+            })],
             active: Some("Default".into()),
             rules: vec![ConfigRule {
                 id: "Rule1".into(),
                 name: "Rule1".into(),
                 enabled: true,
                 length_unit: Some("mm".into()),
+                enforce_on_edit: false,
                 condition: RuleCondition::Suppression { feature: 3, value: false },
                 effect: RuleEffect::DriveParameter { parameter: "d1".into(), expression: "d2 * 2 + d1".into() },
             }],
@@ -201,11 +262,11 @@ mod tests {
                     body: "Foreign".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),
-                    point: solidcore_record::Vec3::ZERO,
+                    point: cad_values::Vec3::ZERO,
                     certificate: None,
                 }),
             ],
-            rows: vec![ConfigRow { id: 2, name: "Default".into(), cells: vec!["2 mm".into(), String::new()] }],
+            rows: vec![std::sync::Arc::new(ConfigRow { id: 2, name: "Default".into(), cells: vec!["2 mm".into(), String::new()] })],
             ..Default::default()
         };
         let original = table.clone();

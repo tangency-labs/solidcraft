@@ -1,0 +1,61 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b0": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b1": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b0",
+        "b1"
+      ],
+      "op": "split_body_by_sheet",
+      "outputs": [
+        "b2",
+        "b3"
+      ],
+      "params": {
+        "face": 0
+      }
+    }
+  ],
+  "case": "32150-split-l-block",
+  "expected": {
+    "body_count": 2,
+    "edges": 27,
+    "faces": 13,
+    "method": "A pentagonal prism and a trapezoidal prism have 7 + 6 faces, 15 + 12 edges and 10 + 8 vertices. A 40 mm cube less a 30 × 40 × 20 notch has volume 40000 mm³. In the xz section the sheet runs from (10, 20) to (20, 0). The right trapezoid has area (30 + 20) × 20 / 2 = 500 mm². Both pieces have volume 500 × 40 = 20000 mm³.",
+    "source": "analytic",
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "vertices": 18,
+    "volume_mm3": 40000.0
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "32150-split-l-block.bodies.json.gz",
+  "result": [
+    {
+      "body": "Back",
+      "made": "b2"
+    },
+    {
+      "body": "Front",
+      "made": "b3"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#32150"
+  ],
+  "ungraded": [],
+  "what": "Split an L-shaped block with a sheet from its inside corner to the bottom. A 40 mm cube less a 30 × 40 × 20 notch has volume 40000 mm³. In the xz section the sheet runs from (10, 20) to (20, 0). The right trapezoid has area (30 + 20) × 20 / 2 = 500 mm². Both pieces have volume 500 × 40 = 20000 mm³.",
+  "why_not": []
+}

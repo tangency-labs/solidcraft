@@ -7,6 +7,7 @@
 //! one opening are one undo step.
 
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::{COORDINATES, ColorBy, Filter, Keep, MAX_FILTERS, Names, PLAIN, PointCloud, UNITS, Up, byte, label_color};
 use solidcraft_engine::view::POINT_CLOUDS_FOLDER;
 
@@ -26,13 +27,13 @@ use range_track::{Part, Track, range_track};
 /// Filters the GPU applies; the others are kept but not drawn.
 pub const DRAWN_FILTERS: usize = solidcraft_viewport_gpu::view::FILTERS;
 
-/// The Edit Point Cloud card: the cloud, the undo depth when it opened, what it worked out once
+/// The Edit Point Cloud card: the cloud, where the undo history was when it opened, what it worked out once
 /// for the cloud's data (the automatic height range, the number of dots), its tracks' bars, and
 /// a filter playing.
 #[derive(Clone, Debug)]
 pub struct CloudPanel {
-    pub cloud: u64,
-    pub(crate) depth: usize,
+    pub cloud: ObjectId,
+    pub(crate) start: crate::undo_merge::GestureStart,
     auto: Option<(usize, [u64; 16], Option<[f64; 2]>)>,
     dots: Option<([usize; 3], usize)>,
     tracks: Tracks,
@@ -60,10 +61,10 @@ pub struct Play {
 const PLAY_SECONDS: f64 = 20.0;
 
 /// The names of a cloud's tracks.
-fn filter_key(cloud: u64, k: usize) -> String {
+fn filter_key(cloud: ObjectId, k: usize) -> String {
     format!("point_cloud_{cloud}_filter_{k}")
 }
-fn colour_key(cloud: u64) -> String {
+fn colour_key(cloud: ObjectId) -> String {
     format!("point_cloud_{cloud}_colour")
 }
 
@@ -99,8 +100,15 @@ impl Play {
 }
 
 impl CloudPanel {
-    pub fn new(app: &SolveApp, cloud: u64) -> Self {
-        CloudPanel { cloud, depth: app.session.undo.len(), auto: None, dots: None, tracks: Tracks::default(), play: None }
+    pub fn new(app: &SolveApp, cloud: ObjectId) -> Self {
+        CloudPanel {
+            cloud,
+            start: crate::undo_merge::GestureStart::of(&app.session.undo),
+            auto: None,
+            dots: None,
+            tracks: Tracks::default(),
+            play: None,
+        }
     }
     /// The cloud's automatic height range, worked out again only when its points or placement
     /// change.
@@ -132,7 +140,7 @@ impl CloudPanel {
         }
     }
     /// The range filter `k` of this card's cloud shows now, while it plays.
-    pub fn playing(&self, cloud: u64, k: usize) -> Option<[f64; 2]> {
+    pub fn playing(&self, cloud: ObjectId, k: usize) -> Option<[f64; 2]> {
         self.play.as_ref().filter(|p| self.cloud == cloud && p.filter == k).map(|p| p.now)
     }
 }
@@ -206,7 +214,7 @@ fn legend(ui: &mut egui::Ui, c: &PointCloud, names: &Names) -> Option<i32> {
 }
 
 pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let clouds: Vec<(u64, String, bool)> = app.session.doc.point_clouds.iter().map(|c| (c.id, c.name.clone(), c.visible)).collect();
+    let clouds: Vec<(ObjectId, String, bool)> = app.session.doc.point_clouds.iter().map(|c| (c.id, c.name.clone(), c.visible)).collect();
     if clouds.is_empty() {
         return;
     }
@@ -250,10 +258,11 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
 }
 
 /// The menu of a point cloud.
-pub fn items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     let visible = app.session.doc.point_clouds.iter().find(|c| c.id == id).is_some_and(|c| c.visible);
     vec![
         Item::action("ui.editPointCloud", "Edit Point Cloud", "edit").with(json!({ "cloud": id })),
+        Item::action("scan.align", "Align Scan", "align").with(json!({ "cloud": id })),
         Item::sep(),
         Item::action("pointcloud.delete", "Delete", "delete").with(json!({ "cloud": id })),
         Item::sep(),
@@ -269,7 +278,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let mut edit: Option<Value> = None;
     let mut reload = false;
-    let title = solidcraft_ui_text::format("browser.edit_point_cloud_title", &[("name", &c.name)]);
+    let title = tr!("browser.edit_point_cloud_title", name = &c.name);
     let auto = if c.color_by == ColorBy::Height { m.auto_range(&c) } else { None };
     let dots = m.dots(&c);
     let now = ctx.input(|i| i.time);
@@ -301,7 +310,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_point_cloud_panel"), "point", &title)
         .placed(pivot, at)
         .fields()
-        .actions("", solidcraft_ui_text::tr("ui.close"), None)
+        .actions("", tr!("ui.close"), None)
         .show(ctx, true, |ui| {
             ui_kit::row(ui, solidcraft_ui_text::tr_label("Points"), |ui| ui.label(c.len().to_string()));
             // The dots' size, where some points are dots: those no segment or triangle ends on.
@@ -310,7 +319,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::row(ui, solidcraft_ui_text::tr_label("Dots"), |ui| ui.label(dots.to_string()));
                 }
                 let mut size = c.point_size;
-                if ui_kit::row(ui, solidcraft_ui_text::tr("ui.point_cloud_size"), |ui| ui_kit::slider(ui, &mut size, 0.5..=16.0, Default::default()))
+                if ui_kit::row(ui, tr!("ui.point_cloud_size"), |ui| ui_kit::slider(ui, &mut size, 0.5..=16.0, Default::default()))
                     .changed()
                 {
                     edit = Some(json!({ "cloud": c.id, "point_size": size }));
@@ -320,7 +329,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             let was = units.iter().position(|u| *u == c.units).unwrap_or(0);
             let mut unit = was;
             // A dropdown's response doesn't report the pick: compare the index.
-            ui_kit::row(ui, solidcraft_ui_text::tr("ui.point_cloud_units"), |ui| ui_kit::dropdown(ui, "point_cloud_units", &mut unit, &units));
+            ui_kit::row(ui, tr!("ui.point_cloud_units"), |ui| ui_kit::dropdown(ui, "point_cloud_units", &mut unit, &units));
             if unit != was
                 && let Some(u) = units.get(unit)
             {
@@ -331,7 +340,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             let labels = ["Z", "Y"];
             let was = axes.iter().position(|a| *a == c.up).unwrap_or(0);
             let mut axis = was;
-            ui_kit::row(ui, solidcraft_ui_text::tr("ui.point_cloud_up"), |ui| ui_kit::dropdown(ui, "point_cloud_up", &mut axis, &labels));
+            ui_kit::row(ui, tr!("ui.point_cloud_up"), |ui| ui_kit::dropdown(ui, "point_cloud_up", &mut axis, &labels));
             if axis != was
                 && let Some(a) = axes.get(axis)
             {
@@ -347,7 +356,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 by => COLOR_BY.iter().position(|(b, _)| *b == by).unwrap_or(0),
             };
             let mut by = was;
-            ui_kit::row(ui, solidcraft_ui_text::tr("ui.point_cloud_color_by"), |ui| ui_kit::dropdown(ui, "point_cloud_color_by", &mut by, &labels));
+            ui_kit::row(ui, tr!("ui.point_cloud_color_by"), |ui| ui_kit::dropdown(ui, "point_cloud_color_by", &mut by, &labels));
             if by != was {
                 let name = COLOR_BY.get(by).map(|(b, _)| b.name()).or_else(|| properties.get(by - COLOR_BY.len()).copied());
                 if let Some(name) = name {
@@ -358,7 +367,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             let legend_shown = colored.and_then(|n| label(&c, n));
             match c.color_by {
                 ColorBy::File if c.colors.is_empty() => {
-                    ui_kit::row(ui, "", |ui| ui.weak(solidcraft_ui_text::tr("ui.point_cloud_no_file_colors")));
+                    ui_kit::row(ui, "", |ui| ui.weak(tr!("ui.point_cloud_no_file_colors")));
                 }
                 ColorBy::File => {}
                 ColorBy::Single => {
@@ -379,7 +388,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     {
                         // A ramp over what is shown, unless its range is set.
                         let automatic = c.height_range.is_none();
-                        if ui_kit::checkbox_row(ui, "point_cloud_auto_range", solidcraft_ui_text::tr("ui.point_cloud_auto_range"), automatic) {
+                        if ui_kit::checkbox_row(ui, "point_cloud_auto_range", tr!("ui.point_cloud_auto_range"), automatic) {
                             edit = Some(json!({ "cloud": c.id, "color_range": if automatic { json!(crate::point_clouds::color_range(ui.ctx(), &live)) } else { Value::Null } }));
                         }
                         // The ramp's range is a range on a track of the property, over what the
@@ -553,7 +562,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             if changed {
                 edit = Some(json!({ "cloud": c.id, "filters": filters_json(&filters) }));
             }
-            if !c.source.is_empty() && ui_kit::button(ui, solidcraft_ui_text::tr("ui.point_cloud_reload"), ui_kit::Button::Normal).clicked() {
+            if !c.source.is_empty() && ui_kit::button(ui, tr!("ui.point_cloud_reload"), ui_kit::Button::Normal).clicked() {
                 reload = true;
             }
         });
@@ -573,14 +582,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     if reload {
         crate::network_prompt::reload_cloud(app, c.id, &c.source);
     }
-    if let Some(p) = edit
-        && app.run("pointcloud.edit", p).is_ok()
-    {
-        // One undo step for the whole edit.
-        if app.session.undo.len() > m.depth + 1 {
-            let keep = app.session.undo.get(m.depth).cloned();
-            app.session.undo.truncate(m.depth);
-            app.session.undo.extend(keep);
+    if let Some(p) = edit {
+        m.start.follow_undo(&app.session.undo);
+        if app.run("pointcloud.edit", p).is_ok() {
+            // One undo step for the whole edit.
+            m.start.fold(&mut app.session.undo);
         }
     }
     app.tree.cloud_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
@@ -604,7 +610,7 @@ mod tests {
 ",
         )
         .unwrap();
-        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         let items = super::items(&h.app, id);
         assert!(items.iter().any(|i| i.id == "pointcloud.delete"));
         h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
@@ -617,7 +623,7 @@ mod tests {
         }
         h.app.run("pointcloud.edit", json!({"cloud": id, "color_by": "height"})).unwrap();
         h.frames(2);
-        assert!(h.widget(solidcraft_ui_text::tr("ui.point_cloud_auto_range")).is_some());
+        assert!(h.widget(solidcraft_ui_text::tr_by_id("ui.point_cloud_auto_range")).is_some());
         h.step(&json!({"widget": "Close"})).unwrap();
         h.frames(2);
         assert!(h.app.tree.cloud_panel.is_none());
@@ -652,7 +658,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-browser-play-gone-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = layered_segments(&dir);
-        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         let layer = json!({"property": "layer", "range": [0.0, 2.0]});
         h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "t", "range": [2.0, 5.0]}, layer]})).unwrap();
         let mut card = super::CloudPanel::new(&h.app, id);
@@ -669,6 +675,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #37132: a drag on a filter's track is one undo step, also once the undo history is full and
+    /// no longer grows.
+    #[test]
+    fn a_drag_on_a_filter_track_is_one_undo_step_with_any_history() {
+        for full in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let dir = std::env::temp_dir().join(format!("solidcraft-browser-track-undo-{full}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = layered_segments(&dir);
+            let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
+            h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "t", "range": [2.0, 5.0]}]})).unwrap();
+            if full {
+                h.fill_undo_history();
+            }
+            h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
+            let key = super::filter_key(id, 0);
+            let mut bars = None;
+            for _ in 0..200 {
+                h.frames(1);
+                bars = crate::scenario::rect_of(&format!("range_track:{key}:bars"));
+                if bars.is_some() && h.app.tree.cloud_panel.as_ref().is_some_and(|m| m.tracks.answered(&key)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            h.frames(2);
+            let r = bars.expect("the track is drawn");
+            let range = |h: &crate::scenario::Harness| h.app.session.doc.point_clouds[0].filters[0].range().unwrap();
+            let x = |t: f64| f64::from(r.left()) + t / 10.0 * f64::from(r.width());
+            let y = f64::from(r.center().y);
+            let last = h.app.session.undo.last().unwrap().doc.clone();
+            h.call("ui.drag", json!({"x0": x(5.0), "y0": y, "x1": x(8.5), "y1": y, "steps": 8}));
+            h.frames(2);
+            assert!((range(&h)[1] - 8.5).abs() < 0.1, "full {full}: the end was dragged: {:?}", range(&h));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(range(&h), [2.0, 5.0], "full {full}: one undo takes back the whole drag");
+            let under = &h.app.session.undo.last().unwrap().doc;
+            assert!(std::sync::Arc::ptr_eq(under, &last), "full {full}: the step under the drag is the one made before it");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[test]
     fn a_filter_track_draws_snaps_steps_frames_and_plays() {
         let mut h = crate::scenario::Harness::new();
@@ -676,7 +725,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-browser-track-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = layered_segments(&dir);
-        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         h.app.run("pointcloud.edit", json!({"cloud": id, "color_by": "layer", "filters": [{"property": "t", "range": [2.0, 5.0]}]})).unwrap();
         h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
         let key = super::filter_key(id, 0);

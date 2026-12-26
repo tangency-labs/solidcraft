@@ -1,4 +1,7 @@
 'use strict';
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const pc = require('./pr-checks.js');
@@ -184,12 +187,26 @@ test('findDuplicates: lower number, other author, same issue', () => {
   assert.ok(d[1].draft);
 });
 
-function fakes(pull, { pulls = [], files = [] } = {}) {
+// `pulls` are the PRs that mention the issue asked for, as GitHub's cross-references give them.
+function fakes(pull, { pulls = [], files = [], pageSize = 100 } = {}) {
   const calls = [];
+  const asked = [];
   const github = {
-    paginate: async (fn) => (fn === 'list' ? pulls : files),
+    paginate: async (fn) => { asked.push(fn); assert.equal(fn, 'files'); return files; },
+    graphql: async (query, { number, after }) => {
+      asked.push(number);
+      const all = pulls.filter((p) => new RegExp(`#${number}\\b`).test(p.body)).map((p) => ({ source: {
+        number: p.number, title: p.title, url: p.html_url, state: (p.state || 'open').toUpperCase(), isDraft: !!p.draft, body: p.body,
+        author: p.user, labels: { nodes: p.labels }, repository: { nameWithOwner: p.repo || REPO },
+      } }));
+      const from = Number(after || 0);
+      const nodes = [{ source: {} }, ...all.slice(from, from + pageSize)]; // `{}`: another issue mentions it
+      return { repository: { issueOrPullRequest: { timelineItems: {
+        pageInfo: { hasNextPage: from + pageSize < all.length, endCursor: String(from + pageSize) }, nodes,
+      } } } };
+    },
     rest: {
-      pulls: { list: 'list', listFiles: 'files' },
+      pulls: { listFiles: 'files' },
       issues: {
         addLabels: async (a) => calls.push(['add', a.labels]),
         removeLabel: async (a) => calls.push(['remove', a.name]),
@@ -197,9 +214,10 @@ function fakes(pull, { pulls = [], files = [] } = {}) {
     },
   };
   const failures = [];
-  const core = { setFailed: (m) => failures.push(m), info() {}, notice() {} };
+  const outputs = {};
+  const core = { setFailed: (m) => failures.push(m), info() {}, notice() {}, setOutput: (k, v) => { outputs[k] = v; } };
   const context = { repo: { owner: 'tangency-labs', repo: 'solidcraft' }, payload: { pull_request: pull } };
-  return { github, core, context, calls, failures };
+  return { github, core, context, calls, failures, outputs, asked };
 }
 
 test('checkDuplicate fails with links, skips on label and bots', async () => {
@@ -216,6 +234,84 @@ test('checkDuplicate fails with links, skips on label and bots', async () => {
   f = fakes({ ...me, user: { login: 'dependabot[bot]', type: 'Bot' } }, { pulls: [mk(10, 'bob', 'Fixes #5')] });
   await pc.checkDuplicate(f);
   assert.equal(f.failures.length, 0);
+});
+
+test('checkDuplicate asks only for the issues the PR closes and judges the mentions itself', async () => {
+  const me = mk(50, 'alice', 'Fixes #5, #6');
+  const pulls = [
+    mk(10, 'bob', 'Refs #5'), // mentions it only
+    mk(11, 'bob', 'Fixes #1 and #6', { draft: true }), // second in a list, a draft
+    mk(12, 'bob', 'Fixes #5', { state: 'closed' }),
+    mk(13, 'alice', 'Fixes #5'), // the author's own
+    mk(14, 'bob', 'Fixes #5', { labels: [{ name: 'not-a-duplicate' }] }),
+    mk(15, 'bob', 'Fixes #5', { repo: 'bob/other' }),
+    mk(16, null, 'x', { user: null, body: `Closes ${REPO}#5` }), // a deleted account
+    mk(60, 'bob', 'Fixes #5'), // opened later
+  ];
+  for (const pageSize of [100, 2]) {
+    const f = fakes(me, { pulls, pageSize });
+    const { dups, mentions } = await pc.checkDuplicate(f);
+    assert.equal(mentions, 6);
+    assert.deepEqual(dups.map((d) => [d.number, d.issues, d.draft]), [[11, [6], true], [16, [5], false]]);
+    assert.deepEqual([...new Set(f.asked)], [5, 6]);
+    assert.equal(f.failures.length, 1);
+  }
+});
+
+test('checkDuplicate: an issue number that does not exist has no duplicate, another error is not swallowed', async () => {
+  const f = fakes(mk(50, 'alice', 'Fixes #5'));
+  const failing = (type) => async () => { throw Object.assign(new Error(type), { errors: [{ type }] }); };
+  f.github.graphql = failing('NOT_FOUND');
+  assert.deepEqual((await pc.checkDuplicate(f)).dups, []);
+  f.github.graphql = failing('FORBIDDEN');
+  await assert.rejects(pc.checkDuplicate(f), /FORBIDDEN/);
+});
+
+test('changedFiles reads the list once for all checks of a commit', async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-checks-'));
+  t.after(() => fs.rmSync(temp, { recursive: true }));
+  const files = [{ filename: 'crates/a.rs', status: 'modified', patch: '-a\n+b' }];
+  const f = fakes(mk(1, 'a', '', { head: { sha: 'abc' } }), { files });
+  assert.deepEqual(await pc.changedFiles({ ...f, temp }), files);
+  assert.deepEqual(await pc.changedFiles({ ...f, temp }), files);
+  assert.deepEqual(f.asked, ['files']);
+  f.context.payload.pull_request.head.sha = 'def';
+  await pc.changedFiles({ ...f, temp });
+  assert.equal(f.asked.length, 2);
+});
+
+const limited = (headers = {}, status = 403) =>
+  Object.assign(new Error('API rate limit exceeded for installation ID 1.'), { status, response: { headers } });
+
+test('rateLimitWait tells a used-up limit from other errors', () => {
+  const now = Date.parse('2026-12-24T03:48:00Z');
+  assert.equal(pc.rateLimitWait(limited({ 'x-ratelimit-reset': String(now / 1000 + 600) }), now), 601);
+  assert.equal(pc.rateLimitWait(limited({ 'retry-after': '30' }, 429), now), 30);
+  assert.equal(pc.rateLimitWait(Object.assign(new Error('x'), { errors: [{ type: 'RATE_LIMITED' }] }), now), 3600);
+  assert.equal(pc.rateLimitWait(Object.assign(new Error('Resource not accessible by integration'), { status: 403 }), now), null);
+  assert.equal(pc.rateLimitWait(Object.assign(new Error('Not Found'), { status: 404 }), now), null);
+  assert.equal(pc.rateLimitWait(new TypeError('x'), now), null);
+});
+
+test('withRateLimit waits once for a short limit, and never passes a check that did not run', async () => {
+  const run = async (errors) => {
+    const f = fakes(mk(1, 'a', ''));
+    const slept = [];
+    const r = await pc.withRateLimit(async () => {
+      if (errors.length) throw errors.shift();
+      return { ok: true };
+    }, { ...f, sleep: async (s) => slept.push(s) });
+    return { r, slept, ...f };
+  };
+  let x = await run([limited({ 'retry-after': '30' })]);
+  assert.deepEqual([x.r, x.slept, x.failures, x.outputs], [{ ok: true }, [30], [], {}]);
+  for (const errors of [[limited({ 'retry-after': '1800' })], [limited({ 'retry-after': '30' }), limited({ 'retry-after': '30' })]]) {
+    x = await run(errors);
+    assert.equal(x.failures.length, 1);
+    assert.match(x.failures[0], /did not run.*hourly limit.*Nothing is wrong with your pull request/);
+    assert.equal(x.outputs.rate_limited, 'true');
+  }
+  await assert.rejects(run([new TypeError('a fault of the script')]), TypeError);
 });
 
 test('checkDefaults fails when missing, passes docs-only and bots', async () => {
@@ -365,6 +461,99 @@ test('checkTestChange flags a kernel fix that edits an existing test (#14640)', 
   f = fakes({ ...pr, body: `${pr.body}\nTest change: the old pipe radius reached past the bend centre` }, { files: PR_14640 });
   assert.equal((await pc.checkTestChange(f)).reason, 'the old pipe radius reached past the bend centre');
   assert.equal(f.failures.length, 0);
+});
+
+// A pull-file object for SLOWDOWNS_ACCEPTED with the given patch lines.
+const slowdowns = (patch, extra = {}) => ({
+  filename: pc.SLOWDOWNS_FILE, status: 'modified', additions: 1, deletions: 0,
+  patch: ['@@ -1,3 +1,4 @@', ...patch].join('\n'), ...extra,
+});
+
+test('addedSlowdowns reads only the cases a PR newly accepts', () => {
+  // A new line, with tabs and spaces between case and reason; context lines and comments do not count.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns([' # header', '+ladder/04-x/012-loft\t3x the exact fit, fixes #25995', '+# a comment', '+', ' areas/old kept'])]), [
+    { case: 'ladder/04-x/012-loft', reason: '3x the exact fit, fixes #25995' },
+  ]);
+  // A reworded reason, a lower limit or a moved line accepts nothing new; a removed line is the list shrinking.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 2x old words', '+areas/a 2x new words', '-areas/b 3x gone'])]), []);
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a 2x why'])]), []);
+  // A raised limit lets the case get slower: it needs the label like a new line (as the gate counts it).
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a 40x why'])]), [{ case: 'areas/a', reason: '40x why' }]);
+  // A line whose limit can't be read is never covered by the old one: a maintainer looks at it.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a 3x why', '+areas/a lots why'])]), [{ case: 'areas/a', reason: 'lots why' }]);
+  // The same case twice is one acceptance; a case with no reason is still shown (the gate refuses it).
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['+areas/c why', '+areas/c why again', '+areas/d'])]), [
+    { case: 'areas/c', reason: 'why' }, { case: 'areas/d', reason: '' },
+  ]);
+  // A new file counts its lines; the file's own +++/--- header never does.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['--- /dev/null', '+++ b/x', '+areas/e why'], { status: 'added' })]), [{ case: 'areas/e', reason: 'why' }]);
+  // No patch (a diff too large): any addition is for a maintainer to look at.
+  assert.equal(pc.addedSlowdowns([slowdowns([], { patch: undefined, additions: 3 })]).length, 1);
+  assert.deepEqual(pc.addedSlowdowns([slowdowns([], { patch: undefined, additions: 0 })]), []);
+  // Deleting the list, or another file that only looks like it, accepts nothing.
+  assert.deepEqual(pc.addedSlowdowns([slowdowns(['-areas/a x'], { status: 'removed' })]), []);
+  assert.deepEqual(pc.addedSlowdowns([{ ...slowdowns(['+areas/a x']), filename: 'docs/SLOWDOWNS_ACCEPTED' }]), []);
+  assert.deepEqual(pc.addedSlowdowns([]), []);
+});
+
+test('checkSlowdown: the author asks, a maintainer decides with the label', async () => {
+  const pr = mk(26304, 'alice', 'Fix.\n\nChanges a default: no');
+  const files = [{ filename: 'solidcore/src/loft.rs', status: 'modified' }, slowdowns(['+ladder/04-x/012-loft 3x exact fit'])];
+  let f = fakes(pr, { files });
+  assert.deepEqual(await pc.checkSlowdown(f), { added: [{ case: 'ladder/04-x/012-loft', reason: '3x exact fit' }], accepted: false });
+  assert.equal(f.failures.length, 1);
+  assert.match(f.failures[0], /ladder\/04-x\/012-loft — 3x exact fit/);
+  assert.match(f.failures[0], /`slowdown-accepted` label/);
+  assert.match(f.failures[0], /cargo xtask perf/);
+  // The author learns the block lifts on its own: the label, or a fix that drops the line.
+  assert.match(f.failures[0], /stops blocking your pull request as soon as a maintainer adds the label, or as soon as you push a fix/);
+  // The label, added by a maintainer, is the decision: the check re-runs on `labeled` and passes.
+  f = fakes({ ...pr, labels: [{ name: pc.SLOWDOWN_LABEL }] }, { files });
+  assert.equal((await pc.checkSlowdown(f)).accepted, true);
+  assert.equal(f.failures.length, 0);
+  // Another label, even the owner's, is not this decision.
+  f = fakes({ ...pr, labels: [{ name: 'owner-approved' }, { name: 'ready to merge' }] }, { files });
+  await pc.checkSlowdown(f);
+  assert.equal(f.failures.length, 1);
+  // Nothing accepted: nothing to decide. A bot's PR is not checked.
+  f = fakes(pr, { files: [files[0], slowdowns(['-areas/a fixed now'])] });
+  assert.deepEqual(await pc.checkSlowdown(f), { added: [] });
+  assert.equal(f.failures.length, 0);
+  f = fakes({ ...pr, user: { login: 'dependabot[bot]', type: 'Bot' } }, { files });
+  assert.deepEqual(await pc.checkSlowdown(f), { skipped: 'bot' });
+});
+
+test('syncSlowdownLabel takes an approval off once the PR accepts no slowdown, and never adds one', async () => {
+  const pr = mk(26304, 'alice', 'Fix.');
+  const labelled = { ...pr, labels: [{ name: pc.SLOWDOWN_LABEL }] };
+  const accepting = [slowdowns(['+ladder/04-x/012-loft 3x exact fit'])];
+  const fixed = [{ filename: 'solidcore/src/loft.rs', status: 'modified' }];
+  // Still accepting: the maintainer's label stays.
+  let f = fakes(labelled, { files: accepting });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { kept: true });
+  assert.deepEqual(f.calls, []);
+  // The author fixed it instead: the label comes off, so a later line needs a new decision.
+  f = fakes(labelled, { files: fixed });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: true });
+  assert.deepEqual(f.calls, [['remove', pc.SLOWDOWN_LABEL]]);
+  // A line the PR removes is not one it accepts: the label comes off too.
+  f = fakes(labelled, { files: [slowdowns(['-areas/a 2x fixed now'])] });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: true });
+  // No label: nothing to do, and the label is never added here.
+  f = fakes(pr, { files: accepting });
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { kept: false });
+  assert.deepEqual(f.calls, []);
+  // A fork PR's read-only token: a notice, not a failure.
+  f = fakes(labelled, { files: fixed });
+  f.github.rest.issues.removeLabel = async () => { const e = new Error('forbidden'); e.status = 403; throw e; };
+  const notices = [];
+  f.core.notice = (m) => notices.push(m);
+  assert.deepEqual(await pc.syncSlowdownLabel(f), { removed: false });
+  assert.match(notices[0], /could not be taken off/);
+  // Any other error is a real one.
+  f = fakes(labelled, { files: fixed });
+  f.github.rest.issues.removeLabel = async () => { const e = new Error('boom'); e.status = 500; throw e; };
+  await assert.rejects(pc.syncSlowdownLabel(f), /boom/);
 });
 
 test('checkTestChange passes added tests, ledgers, non-kernel PRs and bots', async () => {

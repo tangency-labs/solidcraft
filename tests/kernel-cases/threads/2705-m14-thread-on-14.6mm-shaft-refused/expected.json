@@ -4,9 +4,13 @@
   "tangency-labs/solidcraft#1018",
   "tangency-labs/solidcraft#2853"
  ],
- "what": "a modelled thread on a shaft that isn't the thread's size: refused with the size to use, never a silent change of the shaft",
+ "what": "a modelled M14 thread on a 14.6 mm boss: the boss is set to the thread's major diameter first, then cut",
  "source": "analytic",
- "method": "Decision (#1018, #2853): a modelled thread never changes the size of the shaft it is on; one that isn't the thread's size is refused, naming the size to use. A fill-to-tap-drill or turn-down option would be opt-in, off by default (see #3060), and get its own case. The refusal's numbers, from ISO 68-1 (H = P sqrt3/2, basic depth 5H/8): M14: an external thread's major diameter is 14 mm; a 14.6 mm shaft is above it, so the thread would have to turn the shaft down. Expected message: \"this 14.6 mm shaft is too thick for a modelled M14 thread; make the shaft 14 mm for M14\".",
- "outcome": "refused",
- "refusal": "this 14.6 mm shaft is too thick for a modelled M14 thread; make the shaft 14 mm for M14"
+ "method": "A modelled thread first sets its face to the thread's size, a shaft's to the external thread's major diameter, with no class the basic one (this replaces the refusal of #1018 and #2853, which kept the shaft and refused a size that was not the thread's): ISO 68-1, H = P sqrt3/2, basic depth 5H/8; M14 (P 2): the boss's face, 15 mm tall, is turned from 14.6 to 14 mm. The external groove is P/4 wide at the root radius 7 - 5H/8 = 5.917468 and 7P/8 at the major radius 7, widening 2 tan30 per mm outward; Pappus: 2 pi int r w(r) dr per turn = 50.18900 mm3. The 10 mm of thread run from the boss's free top end and stop inside the boss, so 10/2 = 5 whole turns. V = 20 x 20 x 4 + pi 7^2 15 - 5 x 50.18900 = 3658.1256 mm3. Tolerance 0.3%: faceted helix as for the other thread cases.",
+ "outcome": "solid",
+ "body_count": 1,
+ "volume_mm3": 3658.1256,
+ "tolerance": {
+  "rel": 0.003
+ }
 }

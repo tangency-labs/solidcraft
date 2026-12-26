@@ -15,6 +15,99 @@ use solidcore_record::brep::{Brep, Loop, Surface};
 use crate::error::{Error, Result};
 use crate::session::{run, Answer};
 
+/// Whether the natural orientations of two qualified coplanar supports oppose.
+pub fn opposed(
+    face: &solidcore_record::brep::Face,
+    support: &solidcore_record::brep::Face,
+) -> Result<bool> {
+    let evaluator = |surface: &Surface| {
+        let surface = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
+        solidcore::eval::SurfaceEval::new(&surface).map_err(|_| Error::Argument)
+    };
+    let a = evaluator(&face.surface)?;
+    let b = evaluator(&support.surface)?;
+    a.opposed_to(face.domain, &b, support.domain)
+        .ok_or(Error::Argument)
+}
+
+/// Give a planar tensor face an analytic support, projecting its existing
+/// boundary curves without changing their intervals or weights.
+pub fn planar_tensor(
+    face: &mut solidcore_record::brep::Face,
+    edges: &[solidcore_record::brep::Edge],
+) -> Result<bool> {
+    use solidcore::eval::planar_tensor::PlanarTensor;
+    let surface = solidcore_convert::surface(&face.surface).map_err(|_| Error::Argument)?;
+    let evaluator = solidcore::eval::SurfaceEval::new(&surface).map_err(|_| Error::Argument)?;
+    let Some(plane) = PlanarTensor::of(&evaluator, face.domain) else {
+        return Ok(false);
+    };
+    let mut loops = face.loops.clone();
+    let mut curves = Vec::new();
+    for boundary in &mut loops {
+        let Loop::Edges { edges: uses } = boundary else {
+            return Err(Error::Argument);
+        };
+        for edge_use in uses {
+            let edge = edges.get(edge_use.edge as usize).ok_or(Error::Argument)?;
+            let curve = solidcore_convert::curve(&edge.curve).map_err(|_| Error::Argument)?;
+            let pcurve = plane.parameter_curve(curve).ok_or(Error::Argument)?;
+            edge_use.pcurve = solidcore_convert::record_curve2(pcurve.clone());
+            curves.push(pcurve);
+        }
+    }
+    let domain = PlanarTensor::parameter_box(curves.iter()).ok_or(Error::Argument)?;
+    let xyz = |p: solidcore::Vec3| [p.x, p.y, p.z];
+    face.nurbs = None;
+    face.surface = Surface::Plane {
+        origin: xyz(plane.origin),
+        u_axis: xyz(plane.u),
+        v_axis: xyz(plane.v),
+    };
+    face.domain = domain;
+    face.loops = loops;
+    Ok(true)
+}
+
+/// Exact spline evaluator and parameter map for a native surface record.
+pub fn eval_surface(
+    surface: &Surface,
+    domain: [[f64; 2]; 2],
+) -> Result<(
+    solidcore::eval::plan::EvalSurface,
+    solidcore::eval::surface_plan::Params,
+)> {
+    let surface = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
+    solidcore::eval::surface_plan::eval_surface(&surface, domain).map_err(|error| match error {
+        solidcore::eval::EvalError::Unsupported(_) => {
+            Error::Unsupported("the face has no supported exact evaluator")
+        }
+        other => Error::Record(other.to_string()),
+    })
+}
+
+/// Resolve a point on a qualified chart, retaining the unwrapped branch near a hint.
+pub fn chart_parameters(
+    surface: &solidcore::eval::plan::EvalSurface,
+    point: solidcore_record::Vec3,
+    near: Option<[f64; 2]>,
+    tolerance: f64,
+) -> Option<[f64; 2]> {
+    solidcore::eval::plan::uv::qualified_parameters(surface, point, near, tolerance)
+}
+
+/// Verify that one outer trim follows all sides of the chart rectangle.
+pub fn rectangular_trim(face: &solidcore_record::brep::Face, span: [[f64; 2]; 2]) -> bool {
+    let [Loop::Edges { edges }] = face.loops.as_slice() else {
+        return false;
+    };
+    let curves: Vec<_> = edges
+        .iter()
+        .map(|edge| solidcore_convert::curve2(&edge.pcurve))
+        .collect();
+    solidcore::eval::planar_tensor::rectangular_trim(&curves, span)
+}
+
 /// What a face's exact surface is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Exact {
@@ -87,7 +180,9 @@ impl FaceSurface {
                 None,
                 Some(solidcore_convert::blend::blend(definition)),
             ),
-            (Surface::Blend { .. }, None) => return Err(Error::Argument),
+            (Surface::Blend { .. } | Surface::Sweep { .. }, None) => return Err(Error::Argument),
+            // A sweep is built on its net (its definition is not yet given back).
+            (Surface::Sweep { .. }, Some(net)) => (conv(net)?, None, None),
             (label, form) => (conv(label)?, form.as_ref().map(conv).transpose()?, None),
         };
         let mut boundary = Vec::new();
@@ -107,7 +202,10 @@ impl FaceSurface {
         let domain = f.domain;
         let labelled = !matches!(
             f.surface,
-            Surface::Spline { .. } | Surface::RationalSpline { .. } | Surface::Blend { .. }
+            Surface::Spline { .. }
+                | Surface::RationalSpline { .. }
+                | Surface::Blend { .. }
+                | Surface::Sweep { .. }
         );
         let surface_label = f.surface.clone();
         run("face_surface::of", move |k: &mut Kernel| {
@@ -129,7 +227,7 @@ impl FaceSurface {
                                 minor: t.minor,
                             },
                             None => Exact::Blend {
-                                bound: made.surface.procedural_blend().map_or(0.0, |b| b.bound()),
+                                bound: made.surface.certified_bound(),
                             },
                         }
                     }
@@ -167,6 +265,18 @@ impl FaceSurface {
         })
     }
 
+    /// The point [`FaceSurface::principal_curvatures`] reads at the face's (u, v):
+    /// [`FaceSurface::point`], but for an offset sheet the point of its definition, not its net's.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal of the evaluation.
+    pub fn curvature_point(&self, uv: [f64; 2]) -> Result<[f64; 3]> {
+        run("face_surface::curvature_point", |k| {
+            fe::curvature_point(k, &self.face, uv).map(triple)
+        })
+    }
+
     /// The unit normal at the face's (u, v), `∂S/∂u × ∂S/∂v` made unit.
     ///
     /// # Errors
@@ -176,6 +286,20 @@ impl FaceSurface {
     pub fn normal(&self, uv: [f64; 2]) -> Result<[f64; 3]> {
         run("face_surface::normal", |k| {
             fe::normal(k, &self.face, uv).map(triple)
+        })
+    }
+
+    /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the face's (u, v), signed
+    /// positive where the surface bends towards [`Self::normal`]: the exact surface's, so a
+    /// blend's are its definition's, not its net's.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal at a singular point (a pole, an apex), where the fundamental forms
+    /// degenerate, or of the evaluation.
+    pub fn principal_curvatures(&self, uv: [f64; 2]) -> Result<[f64; 2]> {
+        run("face_surface::principal_curvatures", |k| {
+            fe::principal_curvatures(k, &self.face, uv)
         })
     }
 
@@ -191,6 +315,23 @@ impl FaceSurface {
         let p = solidcore::Vec3::new(p[0], p[1], p[2]);
         run("face_surface::closest_point", |k| {
             fe::nearest(k, &self.face, p, guess).map(|n| Closest {
+                uv: n.uv,
+                point: triple(n.point),
+                distance: n.distance,
+            })
+        })
+    }
+
+    /// The point of the face's surface nearest `p`, searched from the middle of the face's
+    /// parameter box (the kernel's seed): [`Self::closest_point`] without a guess.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::closest_point`].
+    pub fn closest_point_from_middle(&self, p: [f64; 3]) -> Result<Closest> {
+        let p = solidcore::Vec3::new(p[0], p[1], p[2]);
+        run("face_surface::closest_point_from_middle", |k| {
+            fe::nearest_from_middle(k, &self.face, p).map(|n| Closest {
                 uv: n.uv,
                 point: triple(n.point),
                 distance: n.distance,
@@ -252,7 +393,7 @@ pub enum Analytic {
 }
 
 impl Analytic {
-    fn kernel(self) -> solidcore::query::same_surface::Analytic {
+    pub(crate) fn kernel(self) -> solidcore::query::same_surface::Analytic {
         use solidcore::query::same_surface::Analytic as K;
         let v = |p: [f64; 3]| solidcore::Vec3::new(p[0], p[1], p[2]);
         match self {
@@ -320,4 +461,230 @@ pub fn same_surface(
     );
     solidcore::query::same_surface::same_surface(&a.kernel(), &b.kernel(), tol, &region)
         .map_err(crate::error::status)
+}
+
+/// Whether two revolved face surfaces (`PlacedRevolution` or `RationalSpline` recognised as a
+/// revolution, adjusting outward-normal parity when recognition reverses the natural normal) lie
+/// on the same surface of revolution with the same outward side (`a_out`, `b_out`) within `tol`
+/// (`solidcore::query::same_surface::same_revolution`).
+///
+/// # Errors
+///
+/// [`Error::Argument`] if either surface cannot convert; [`Error::Refused`] for a negative or
+/// non-finite tolerance.
+pub fn same_revolution(
+    a: &Surface,
+    a_out: bool,
+    b: &Surface,
+    b_out: bool,
+    tol: f64,
+) -> Result<bool> {
+    let a = solidcore_convert::surface(a).map_err(|_| Error::Argument)?;
+    let b = solidcore_convert::surface(b).map_err(|_| Error::Argument)?;
+    solidcore::query::same_surface::same_revolution(&a, a_out, &b, b_out, tol)
+        .map_err(crate::error::status)
+}
+
+/// The analytic surface `found` (a plane, cylinder, cone, sphere or torus a reader recognised in a
+/// face's NURBS) rebuilt on `form`, that NURBS as written, so a written face reads back to the same
+/// numbers (#24663): the kernel's `AnalyticSupport::build`, which proves that `form` lies on `found`
+/// and evaluates as it at its own parameters, keeps `found`'s placement, radii and semi-angle, and
+/// takes `form` as its NURB. `None` where `found` has no analytic support.
+///
+/// # Errors
+/// The kernel's: `form` off `found` or not its parametrisation, those of the recognisers and
+/// evaluations, a cancellation.
+pub fn analytic_on_written_form(
+    k: &Kernel,
+    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
+    found: &solidcore::surface::surface::Surface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    match AnalyticSupport::of(found) {
+        Some(support) => support.build(k, form).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Whether `surface` passes the kernel's own check of a surface and its base classes
+/// (`Surface::assert_valid`), the one a body's check makes of each of its faces: for a reader that
+/// can choose between two surfaces for a face, before it takes one the body's check would refuse.
+///
+/// # Errors
+/// The kernel's: those of the evaluations the check makes, a cancellation.
+pub fn passes_its_own_check(
+    k: &Kernel,
+    surface: &solidcore::surface::surface::Surface,
+) -> solidcore::Result<bool> {
+    surface.assert_valid(k, None, 0, solidcore::geom::assert_array::ObjectKey(1))
+}
+
+/// Whether face `f` of `b` passes the tests a body's check makes of it at a periodic surface's
+/// seam (`SmFace::Test` 29, 31 and 36): for a reader that can choose between two surfaces for a
+/// face that is already in its body.
+///
+/// # Errors
+/// The kernel's: those of the seam's classification that the check does not ignore, a cancellation.
+pub fn passes_its_seam_tests(
+    k: &Kernel,
+    b: &mut solidcore::topology::Brep,
+    f: solidcore::topology::FaceId,
+) -> solidcore::Result<bool> {
+    Ok(solidcore::topology::face::p4::face_seam_problem(k, b, f)?.is_clear())
+}
+
+/// Whether every edge of face `f` of `b` lies on the face's surface within the edge's tolerance, by
+/// the gap a body's check measures (`SmBrep::Test` 4, "Edge/Surface gap"): for the same reader.
+///
+/// # Errors
+/// The kernel's: those of the face's edge uses and of the gap's calculation, a cancellation.
+pub fn its_edges_lie_on_it(
+    k: &Kernel,
+    b: &mut solidcore::topology::Brep,
+    f: solidcore::topology::FaceId,
+) -> solidcore::Result<bool> {
+    use solidcore::topology::{edge, edgeuse::p1 as edgeuse, face::p2 as face};
+    let Some(faceuse) = face::upward_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    for eu in edgeuse::faceuse_edgeuses(b, faceuse, false, None)? {
+        let Some(e) = edgeuse::edge(b, eu)? else {
+            continue;
+        };
+        let tolerance = edge::tolerance(b, e)?;
+        if edgeuse::max_edge_face_gap(k, b, eu, false)?.is_some_and(|gap| gap.gap_3d > tolerance) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The cone `found` a reader recognised in a face's NURBS `form`, with its own numbers and
+/// generator heights, carrying `form` as its NURB where it evaluates as that form, so the face
+/// writes the same form again and the next read finds the same cone: the kernel's
+/// `found_cone_on_form`. `None` for another surface, or where the cone does not so evaluate.
+///
+/// # Errors
+/// The kernel's: those of the form's knots and of the evaluations, a cancellation.
+pub fn found_cone_on_form(
+    k: &Kernel,
+    found: &solidcore::surface::surface::Surface,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    solidcore::surface::implicit::found_cone_on_form(k, found, form)
+}
+
+/// A sphere, cone, torus, cylinder or plane given by its numbers, as a reader's label names it.
+pub use solidcore::surface::implicit::AnalyticSupport;
+
+/// The surface of a reader's own numbers `label` on `form`, the face's NURBS as written, where
+/// the reader needs it: the kernel's `AnalyticSupport::build_unless_found_stands`. `found` is the
+/// surface the reader worked back out of the form; `None` is returned where the form proves it,
+/// and where the label gives no surface.
+///
+/// # Errors
+/// The kernel's, as [`analytic_on_written_form`]'s.
+pub fn label_unless_found_stands(
+    k: &Kernel,
+    label: &AnalyticSupport,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+    found: Option<&solidcore::surface::surface::Surface>,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    label.build_unless_found_stands(k, form, found)
+}
+
+use solidcore::query::walls_square::Wall;
+
+/// How a loft end on the planar face `face` of `body` (record `record`, numbered by `order`)
+/// follows the faces beside it: the kernel's [`walls_draft`](solidcore::query::walls_square::walls_draft)
+/// of each face beside it, along every edge they share, with the two faces' outward normals at
+/// that edge's middle ([`crate::Body::face_normal_at_edge`]). A normal the kernel cannot give
+/// there (no side faces out, a pole) makes it [`Draft::Other`]. `None` when `face` is past the
+/// record's or is not a plane.
+#[must_use]
+pub fn walls_draft_to(
+    body: &crate::Body,
+    order: &crate::order::Order,
+    record: &Brep,
+    face: usize,
+) -> Option<Draft> {
+    use solidcore::query::walls_square::{walls_draft, WallAt};
+    let f = record.faces.get(face)?;
+    if !matches!(
+        f.surface,
+        Surface::Plane { .. } | Surface::PlaneThrough { .. }
+    ) {
+        return None;
+    }
+    let mut beside = Vec::new();
+    for e in f.loops.iter().flat_map(|l| match l {
+        Loop::Edges { edges } => edges.iter().map(|u| u.edge as usize).collect(),
+        Loop::Vertex { .. } => Vec::new(),
+    }) {
+        let Some(edge) = record.edges.get(e) else {
+            return Some(Draft::Other);
+        };
+        for g in edge
+            .uses
+            .iter()
+            .map(|u| u.face as usize)
+            .filter(|g| *g != face)
+        {
+            let at = (|| {
+                let normal = body.face_normal_at_edge(order, e, g).ok()?.value;
+                let face_normal = body.face_normal_at_edge(order, e, face).ok()?.value;
+                let wall = record
+                    .faces
+                    .get(g)
+                    .map_or(Wall::Other, |w| wall(&w.surface));
+                Some(WallAt {
+                    wall,
+                    normal,
+                    face_normal,
+                })
+            })();
+            match at {
+                Some(at) => beside.push(at),
+                None => return Some(Draft::Other),
+            }
+        }
+    }
+    walls_draft(&wall(&f.surface), &beside)
+}
+
+pub use solidcore::query::walls_square::Draft;
+
+/// A record surface as the kernel's [`walls_square`](solidcore::query::walls_square::walls_square)
+/// takes it.
+fn wall(s: &Surface) -> Wall {
+    match s {
+        Surface::Plane { u_axis, v_axis, .. } => Wall::Plane {
+            u: *u_axis,
+            v: *v_axis,
+        },
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => Wall::PlaneThrough {
+            origin: *origin,
+            u_point: *u_point,
+            v_point: *v_point,
+        },
+        Surface::Cylinder { frame, .. } => Wall::Cylinder {
+            x: frame.x_axis,
+            y: frame.y_axis,
+        },
+        Surface::Cone { frame, .. } => Wall::Cone {
+            x: frame.x_axis,
+            y: frame.y_axis,
+        },
+        Surface::Spline { points, .. } => Wall::Net(
+            points
+                .iter()
+                .map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect())
+                .collect(),
+        ),
+        Surface::RationalSpline { homogeneous, .. } => Wall::Net(homogeneous.clone()),
+        _ => Wall::Other,
+    }
 }

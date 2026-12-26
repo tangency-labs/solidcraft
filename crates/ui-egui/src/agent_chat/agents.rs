@@ -33,9 +33,9 @@ impl Mode {
     }
     pub fn label(self) -> &'static str {
         solidcraft_ui_text::tr(match self {
-            Mode::Ask => "ui.ai_mode_ask",
-            Mode::Edits => "ui.ai_mode_edits",
-            Mode::All => "ui.ai_mode_all",
+            Mode::Ask => msg!("ui.ai_mode_ask"),
+            Mode::Edits => msg!("ui.ai_mode_edits"),
+            Mode::All => msg!("ui.ai_mode_all"),
         })
     }
 }
@@ -108,8 +108,8 @@ impl Protocol {
 const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
 
 /// The service tier requested for an endpoint turn. Default lets the provider choose.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ServiceTier {
     #[default]
     Default,
@@ -117,7 +117,6 @@ pub enum ServiceTier {
     Ultrafast,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ServiceTier {
     pub(super) fn id(self) -> &'static str {
         match self {
@@ -129,9 +128,9 @@ impl ServiceTier {
 
     pub(super) fn label(self) -> &'static str {
         solidcraft_ui_text::tr(match self {
-            Self::Default => "ui.agent_chat_service_tier_default",
-            Self::Fast => "ui.agent_chat_service_tier_fast",
-            Self::Ultrafast => "ui.agent_chat_service_tier_ultrafast",
+            Self::Default => msg!("ui.agent_chat_service_tier_default"),
+            Self::Fast => msg!("ui.agent_chat_service_tier_fast"),
+            Self::Ultrafast => msg!("ui.agent_chat_service_tier_ultrafast"),
         })
     }
 }
@@ -143,6 +142,16 @@ impl ServiceTier {
 pub(super) fn is_opencode_go(base_url: &str) -> bool {
     let u = base_url.trim().to_ascii_lowercase();
     u.starts_with("https://opencode.ai/") && u.contains("/go")
+}
+
+/// A model discovered for a harness/agent and persisted across restarts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CachedAgentModel {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 /// An agent the user added.
@@ -196,8 +205,8 @@ impl Default for AgentConfig {
 pub const DEFAULT_REQUEST_TIMEOUT_S: u64 = 300;
 /// The shortest request timeout an endpoint can have.
 pub const MIN_REQUEST_TIMEOUT_S: u64 = 30;
-/// The longest request timeout an endpoint can have (an hour).
-pub const MAX_REQUEST_TIMEOUT_S: u64 = 3600;
+/// The longest request timeout an endpoint can have (a day, for a slow local model run overnight).
+pub const MAX_REQUEST_TIMEOUT_S: u64 = 86_400;
 
 /// A request timeout in range: seconds from a preferences file, the dialog or the control
 /// channel, rounded and clamped; anything not a finite number is the default.
@@ -278,7 +287,7 @@ impl Entry {
         match self.kind {
             Kind::Api | Kind::Anthropic => format!("{} · {}", self.model, self.base_url),
             Kind::Acp => match (&self.problem, &self.version) {
-                (Some(p), _) => solidcraft_ui_text::format("ui.agent_chat_cannot_start", &[("error", p)]),
+                (Some(p), _) => tr!("ui.agent_chat_cannot_start", error = p),
                 (None, Some(v)) => v.clone(),
                 (None, None) => super::panel::short_command(&self.argv.join(" ")),
             },
@@ -289,19 +298,29 @@ impl Entry {
     pub fn problem_hint(&self) -> Option<String> {
         let problem = self.problem.as_deref()?;
         let program = self.argv.first().map(String::as_str).unwrap_or_default();
-        Some(solidcraft_ui_text::format(
-            "ui.agent_chat_reinstall",
-            &[("agent", &self.name), ("program", program), ("error", problem), ("install", self.install)],
-        ))
+        Some(tr!("ui.agent_chat_reinstall", agent = &self.name, program = program, error = problem, install = self.install))
     }
 }
 
 /// Every agent the chat can use: the installed ones found, then the ones the user added.
 pub fn entries(app: &crate::SolveApp) -> Vec<Entry> {
+    entries_with(
+        #[cfg(not(target_arch = "wasm32"))]
+        app.agent_chat.detection.as_ref(),
+        &app.agent_chat.login_results,
+        &app.preferences,
+    )
+}
+
+pub(super) fn entries_with(
+    #[cfg(not(target_arch = "wasm32"))] detection: Option<&super::discover::Detection>,
+    login_results: &std::collections::HashMap<String, bool>,
+    preferences: &crate::prefs::Prefs,
+) -> Vec<Entry> {
     let mut out = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(d) = &app.agent_chat.detection {
-        out.extend(d.found.iter().map(|f| Entry {
+    if let Some(d) = detection {
+        out.extend(d.found.iter().filter(|f| !preferences.agent_hidden_discovered.contains(f.id)).map(|f| Entry {
             id: f.id.to_string(),
             name: f.name.to_string(),
             kind: Kind::Acp,
@@ -320,10 +339,10 @@ pub fn entries(app: &crate::SolveApp) -> Vec<Entry> {
             install: f.install,
         }));
     }
-    out.extend(app.preferences.agents.iter().map(Entry::from_config));
+    out.extend(preferences.agents.iter().map(Entry::from_config));
     for entry in &mut out {
         if entry.kind == Kind::Acp
-            && let Some(signed_in) = app.agent_chat.login_results.get(&entry.id)
+            && let Some(signed_in) = login_results.get(&entry.id)
         {
             entry.login = if *signed_in { "signed_in" } else { "signed_out" };
         }
@@ -334,8 +353,12 @@ pub fn entries(app: &crate::SolveApp) -> Vec<Entry> {
 /// The agent a conversation uses: the one picked in the panel, else the default, else the first.
 pub fn current(app: &crate::SolveApp) -> Option<Entry> {
     let all = entries(app);
+    pick_entry(&all, app.agent_chat.agent_id.as_deref(), &app.preferences.agent_default)
+}
+
+pub(super) fn pick_entry(all: &[Entry], agent_id: Option<&str>, default_id: &str) -> Option<Entry> {
     let pick = |id: &str| all.iter().find(|e| e.id == id).cloned();
-    app.agent_chat.agent_id.as_deref().and_then(pick).or_else(|| pick(&app.preferences.agent_default)).or_else(|| all.first().cloned())
+    agent_id.and_then(pick).or_else(|| pick(default_id)).or_else(|| all.first().cloned())
 }
 
 /// The permission mode for an agent: its own, else the global one.
@@ -386,24 +409,33 @@ pub struct ApiPreset {
     pub base_url: &'static str,
 }
 
-/// OpenAI-compatible endpoints people use.
+/// OpenAI-compatible endpoints people use: Ollama first (the dialog opens with it), then A to Z (#35571).
 pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "Ollama", base_url: "http://localhost:11434/v1" },
-    ApiPreset { name: "LM Studio", base_url: "http://localhost:1234/v1" },
-    ApiPreset { name: "OpenClaw", base_url: "http://localhost:18789/v1" },
-    ApiPreset { name: "OpenAI", base_url: OPENAI_API_BASE },
-    ApiPreset { name: "Mistral AI", base_url: "https://api.mistral.ai/v1" },
-    ApiPreset { name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai" },
-    ApiPreset { name: "Mammouth AI", base_url: "https://api.mammouth.ai/v1" },
-    ApiPreset { name: "OpenCode Go", base_url: "https://opencode.ai/zen/go/v1" },
-    ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com" },
-    ApiPreset { name: "Qwen", base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
-    ApiPreset { name: "Cheaper Inference", base_url: "https://api.cheaperinference.com/v1" },
-    // UnoRouter serves OpenAI-compatible chat completions and GET /v1/models (#17068).
-    ApiPreset { name: "UnoRouter", base_url: "https://api.unorouter.com/v1" },
     // AI/ML API lists image, video and speech models too; the picker keeps the chat ones (#20006).
     ApiPreset { name: "AI/ML API", base_url: "https://api.aimlapi.com/v1" },
+    ApiPreset { name: "AIGROW", base_url: "https://aigrow.gg/v1" },
+    ApiPreset { name: "Atlara", base_url: "https://api.atlara.ai/v1" },
+    ApiPreset { name: "Atlas Cloud", base_url: "https://api.atlascloud.ai/v1" },
+    ApiPreset { name: "bf16.ai", base_url: "https://api.bf16.ai/v1" },
+    ApiPreset { name: "Cheaper Inference", base_url: "https://api.cheaperinference.com/v1" },
+    ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com" },
+    ApiPreset { name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai" },
+    ApiPreset { name: "Hopscotch", base_url: "https://api.hopscotchlabs.ai/v1" },
+    ApiPreset { name: "LLMTR", base_url: "https://llmtr.com/v1" },
+    ApiPreset { name: "LM Studio", base_url: "http://localhost:1234/v1" },
+    ApiPreset { name: "Mammouth AI", base_url: "https://api.mammouth.ai/v1" },
+    ApiPreset { name: "Mistral AI", base_url: "https://api.mistral.ai/v1" },
+    ApiPreset { name: "Morse", base_url: "https://inference.trymorse.ai/v1" },
+    ApiPreset { name: "OpenAI", base_url: OPENAI_API_BASE },
+    ApiPreset { name: "OpenClaw", base_url: "http://localhost:18789/v1" },
+    ApiPreset { name: "OpenCode Go", base_url: "https://opencode.ai/zen/go/v1" },
     ApiPreset { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1" },
+    ApiPreset { name: "Qwen", base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
+    ApiPreset { name: "Rapid-MLX", base_url: "http://localhost:8000/v1" },
+    // UnoRouter serves OpenAI-compatible chat completions and GET /v1/models (#17068).
+    ApiPreset { name: "UnoRouter", base_url: "https://api.unorouter.com/v1" },
+    ApiPreset { name: "Verda", base_url: "https://inference.verda.com/v1" },
 ];
 
 /// Anthropic-compatible endpoints people use. The base URL is the one their documentation calls
@@ -467,7 +499,7 @@ pub fn normalize_url(url: &str) -> Result<String, String> {
     let u = url.trim().trim_end_matches('/').to_string();
     let lower = u.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) || u.len() < 10 || u.contains(char::is_whitespace) {
-        return Err(solidcraft_ui_text::tr("ui.ai_bad_url").to_string());
+        return Err(tr!("ui.ai_bad_url").to_string());
     }
     Ok(u)
 }
@@ -481,6 +513,7 @@ mod tests {
         assert!(key_safe_for("https://api.openai.com/v1"));
         assert!(key_safe_for("https://api.mammouth.ai/v1"));
         assert!(key_safe_for("https://api.cheaperinference.com/v1"));
+        assert!(key_safe_for("https://llmtr.com/v1"));
         assert!(key_safe_for("http://localhost:11434/v1"));
         assert!(key_safe_for("http://127.0.0.1:1234/v1"));
         assert!(key_safe_for("http://[::1]:8080/v1"));
@@ -589,8 +622,30 @@ mod tests {
         assert_eq!(Kind::Api.id(), "api");
         assert_eq!(Kind::Anthropic.id(), "anthropic");
         assert!(presets(Protocol::OpenAi).iter().all(|p| !p.name.is_empty() && p.base_url.starts_with("http")));
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "Rapid-MLX" && p.base_url == "http://localhost:8000/v1" && key_safe_for(p.base_url))
+        );
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mammouth AI" && key_safe_for(p.base_url)));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Mistral AI" && p.base_url == "https://api.mistral.ai/v1"));
+        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "LLMTR" && key_safe_for(p.base_url)));
+        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Morse" && key_safe_for(p.base_url)));
+        assert!(
+            presets(Protocol::OpenAi)
+                .iter()
+                .any(|p| p.name == "Atlas Cloud" && p.base_url == "https://api.atlascloud.ai/v1" && key_safe_for(p.base_url))
+        );
+        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Atlara" && p.base_url == "https://api.atlara.ai/v1" && key_safe_for(p.base_url)));
+        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "bf16.ai" && p.base_url == "https://api.bf16.ai/v1" && key_safe_for(p.base_url)));
+        assert!(
+            presets(Protocol::OpenAi)
+                .iter()
+                .any(|p| p.name == "Hopscotch" && p.base_url == "https://api.hopscotchlabs.ai/v1" && key_safe_for(p.base_url))
+        );
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "Verda" && p.base_url == "https://inference.verda.com/v1" && key_safe_for(p.base_url))
+        );
+        assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "Verda"));
+        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "AIGROW" && p.base_url == "https://aigrow.gg/v1" && key_safe_for(p.base_url)));
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -602,12 +657,11 @@ mod tests {
                 .any(|p| p.name == "UnoRouter" && p.base_url == "https://api.unorouter.com/v1" && key_safe_for(p.base_url))
         );
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "UnoRouter"), "this preset uses OpenAI-compatible chat completions");
-        // #20006: AI/ML API, OpenAI-compatible over HTTPS, just before OpenRouter.
+        // #20006: AI/ML API, OpenAI-compatible over HTTPS.
         let at = |name: &str| OPENAI_PRESETS.iter().position(|p| p.name == name);
         let aimlapi = at("AI/ML API").expect("AI/ML API preset");
         assert_eq!(OPENAI_PRESETS[aimlapi].base_url, "https://api.aimlapi.com/v1");
         assert!(key_safe_for(OPENAI_PRESETS[aimlapi].base_url));
-        assert_eq!(Some(aimlapi + 1), at("OpenRouter"));
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "AI/ML API"));
         assert!(presets(Protocol::Anthropic).iter().any(|p| p.base_url == "https://api.anthropic.com/v1"));
         for name in ["DeepSeek", "Qwen"] {
@@ -622,7 +676,8 @@ mod tests {
     #[test]
     fn ollama_stays_the_first_preset_and_every_preset_can_take_a_key() {
         assert_eq!(OPENAI_PRESETS.first().map(|p| p.name), Some("Ollama"));
-        assert_eq!(OPENAI_PRESETS.last().map(|p| p.name), Some("OpenRouter"));
+        let rest: Vec<String> = OPENAI_PRESETS[1..].iter().map(|p| p.name.to_lowercase()).collect();
+        assert!(rest.windows(2).all(|w| w[0] < w[1]), "the presets after Ollama are listed A to Z (#35571): {rest:?}");
         assert!(OPENAI_PRESETS.iter().any(|p| p.name == "OpenClaw"));
         for preset in OPENAI_PRESETS.iter().chain(ANTHROPIC_PRESETS) {
             assert_eq!(normalize_url(preset.base_url).as_deref(), Ok(preset.base_url), "{}", preset.name);
@@ -631,19 +686,20 @@ mod tests {
     }
 
     #[test]
-    fn request_timeouts_default_to_300_s_and_stay_between_30_s_and_an_hour() {
+    fn request_timeouts_default_to_300_s_and_stay_between_30_s_and_a_day() {
         assert_eq!(AgentConfig::default().request_timeout_s, 300);
         assert_eq!(request_timeout_s(600.4), 600);
         assert_eq!(request_timeout_s(1.0), 30);
         assert_eq!(request_timeout_s(-5.0), 30);
-        assert_eq!(request_timeout_s(1e300), 3600);
+        assert_eq!(request_timeout_s(7200.0), 7200, "an overnight job on a slow local model");
+        assert_eq!(request_timeout_s(1e300), 86_400);
         assert_eq!(request_timeout_s(f64::NAN), 300);
         assert_eq!(request_timeout_s(f64::INFINITY), 300);
         // An older preferences file has no timeout: the default; a hand-edited one is clamped where used.
         let old: AgentConfig = serde_json::from_str(r#"{"id":"api-1","kind":"api","base_url":"http://localhost:11434/v1","model":"m"}"#).unwrap();
         assert_eq!(old.request_timeout_s, 300);
         let wild: AgentConfig = serde_json::from_str(r#"{"id":"api-2","kind":"api","request_timeout_s":99999}"#).unwrap();
-        assert_eq!(Entry::from_config(&wild).request_timeout_s, 3600);
+        assert_eq!(Entry::from_config(&wild).request_timeout_s, 86_400);
         let saved = AgentConfig { id: "api-3".into(), kind: Kind::Api, request_timeout_s: 1200, ..Default::default() };
         let back: AgentConfig = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
         assert_eq!(back, saved);

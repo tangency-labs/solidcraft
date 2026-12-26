@@ -1,0 +1,29 @@
+{
+  "en": {
+    "browser.trace_fine_wheel": "{modifier}+wheel: slow for 0.01% steps; faster for larger changes."
+  },
+  "fr": {
+    "browser.trace_fine_wheel": "{modifier}+molette : lentement pour 0,01 %, rapidement pour de grandes variations."
+  },
+  "de": {
+    "browser.trace_fine_wheel": "{modifier}+Mausrad: langsam für 0,01 %, schneller für größere Änderungen."
+  },
+  "ar": {
+    "browser.trace_fine_wheel": "{modifier}+عجلة الفأرة: ببطء لخطوات 0.01٪، وبسرعة لتغييرات أكبر."
+  },
+  "he": {
+    "browser.trace_fine_wheel": "{modifier}+גלגלת: לאט לצעדים של 0.01%, מהר לשינויים גדולים יותר."
+  },
+  "ja": {
+    "browser.trace_fine_wheel": "{modifier}+ホイール：ゆっくり回すと0.01%、速く回すと大きく調整します。"
+  },
+  "ko": {
+    "browser.trace_fine_wheel": "{modifier}+휠: 천천히 돌리면 0.01%, 빠르게 돌리면 더 크게 조정합니다."
+  },
+  "vi": {
+    "browser.trace_fine_wheel": "{modifier}+con lăn: chậm để chỉnh 0,01%, nhanh để thay đổi lớn hơn."
+  },
+  "zh": {
+    "browser.trace_fine_wheel": "{modifier}+滚轮：慢速每格调整0.01%，快速进行较大调整。"
+  }
+}

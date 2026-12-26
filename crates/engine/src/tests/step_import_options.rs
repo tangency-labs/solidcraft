@@ -1,8 +1,9 @@
 //! STEP files written by other CAD systems: Y up (`up`) and the names of the bodies (`names`)
 //! on `file.insert_step` and `doc.open`.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_bodies, step_export_products};
 
 use super::run;
@@ -19,12 +20,16 @@ fn frame_file(tag: &str) -> String {
     let post = box_solid(Vec3::ZERO, Vec3::new(4.0, 30.0, 4.0)).unwrap();
     let at = |x: f64, y: f64, z: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, z, 1.0]];
     let part = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Frame".into(),
             bodies: Vec::new(),
             children: vec![
@@ -72,6 +77,8 @@ fn a_step_body_the_file_marks_invisible_comes_in_hidden() {
     std::fs::create_dir_all(&dir).unwrap();
     let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Part".into(),
         bodies: vec![ExportBody { name: "Hidden".into(), body: &body, color: Some([0.9, 0.3, 0.3]) }],
         children: Vec::new(),
@@ -333,6 +340,82 @@ fn a_step_file_can_be_inserted_at_a_matrix() {
     assert!(d.doc.features.is_empty() && d.doc.occurrences.is_empty());
 }
 
+/// `translate` moves the inserted file's component, after `up`, in the same command (one undo
+/// step) and with `split_to_files`; combining it with `matrix` or passing a malformed value is
+/// refused before anything is added.
+#[test]
+fn a_step_file_can_be_inserted_with_translate() {
+    let path = frame_file("translate");
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "translate": [100.0, -25.0, 10.0]}));
+    // The frame (0..40, 0..34, 0..20) shifted by [100, -25, 10].
+    let (lo, hi) = extent(&s);
+    assert!(near(lo, [100.0, -25.0, 10.0]) && near(hi, [140.0, 9.0, 30.0]), "{lo:?} {hi:?} {r}");
+    assert_eq!(r["transform"][3], json!([100.0, -25.0, 10.0, 1.0]), "{r}");
+    assert_eq!(s.undo.len(), 1);
+
+    // Stood up first ((0..40, -20..0, 0..34)), then translated.
+    let mut d = Session::default();
+    let r = run(&mut d, "file.insert_step", json!({"path": path, "up": "y", "translate": [10.0, 20.0, 30.0]}));
+    let (lo, hi) = extent(&d);
+    assert!(near(lo, [10.0, 0.0, 30.0]) && near(hi, [50.0, 20.0, 64.0]), "{lo:?} {hi:?} {r}");
+    assert_eq!(r["transform"][3], json!([10.0, 20.0, 30.0, 1.0]), "{r}");
+
+    // Object form `{x, y, z}` works as `component.insert_design` accepts it.
+    let mut obj = Session::default();
+    run(&mut obj, "file.insert_step", json!({"path": path, "translate": {"x": 5, "y": -3, "z": 2}}));
+    let (lo, hi) = extent(&obj);
+    assert!(near(lo, [5.0, -3.0, 2.0]) && near(hi, [45.0, 31.0, 22.0]), "{lo:?} {hi:?}");
+
+    // Explicit `null` for the other placement parameter is treated as omitted.
+    let mut m_null = Session::default();
+    run(&mut m_null, "file.insert_step", json!({"path": path, "matrix": null, "translate": [10.0, 0.0, 0.0]}));
+    let (lo, hi) = extent(&m_null);
+    assert!(near(lo, [10.0, 0.0, 0.0]) && near(hi, [50.0, 34.0, 20.0]), "{lo:?} {hi:?}");
+
+    let mut t_null = Session::default();
+    run(&mut t_null, "file.insert_step", json!({"path": path, "matrix": [1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 0], "translate": null}));
+    let (lo, hi) = extent(&t_null);
+    assert!(near(lo, [10.0, 0.0, 0.0]) && near(hi, [50.0, 34.0, 20.0]), "{lo:?} {hi:?}");
+
+    // `split_to_files` forwards the translation placement to `component.insert_design`.
+    let parts = std::path::Path::new(&path).parent().unwrap().join("parts");
+    let _ = std::fs::remove_dir_all(&parts);
+    std::fs::create_dir_all(&parts).unwrap();
+    let mut sp = Session::default();
+    run(
+        &mut sp,
+        "file.insert_step",
+        json!({
+            "path": path,
+            "split_to_files": true,
+            "split_folder": parts.to_string_lossy(),
+            "overwrite": true,
+            "translate": [10.0, 20.0, 30.0],
+        }),
+    );
+    let (lo, hi) = extent(&sp);
+    assert!(near(lo, [10.0, 20.0, 30.0]) && near(hi, [50.0, 54.0, 50.0]), "{lo:?} {hi:?}");
+    let _ = std::fs::remove_dir_all(&parts);
+
+    // Combining `translate` and `matrix` is refused before anything is added.
+    let mut both = Session::default();
+    let e = both
+        .execute("file.insert_step", &json!({"path": path, "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "translate": [10, 0, 0]}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("give either matrix or translate, not both"), "{e}");
+    assert!(both.doc.features.is_empty() && both.doc.occurrences.is_empty());
+
+    // Malformed `translate` values are refused cleanly before anything is added.
+    for bad in [json!([1, 2]), json!("shift"), json!([1, "a", 2]), json!([1e9, 0, 0]), json!([7e8, 7e8, 7e8])] {
+        let mut s = Session::default();
+        let e = s.execute("file.insert_step", &json!({"path": path, "translate": bad})).unwrap_err().to_string();
+        assert!(e.contains("`translate` must be [x, y, z] in mm"), "{bad}: {e}");
+        assert!(s.doc.features.is_empty() && s.doc.occurrences.is_empty(), "{bad}");
+    }
+}
+
 /// Generated body labels become part names, and the saved assembly retains its components
 /// and repeated placements without needing the source file.
 #[test]
@@ -415,4 +498,447 @@ fn step_replies_name_a_y_up_exporter() -> std::result::Result<(), Box<dyn std::e
     assert_eq!(reply.get("exporter_up").and_then(Value::as_str), Some("y"), "{reply}");
     std::fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+/// The index counts placed bodies, including the two occurrences of the same post.
+fn check_step_body_index(command: &str, tag: &str) {
+    let path = frame_file(tag);
+    let mut full = Session::default();
+    run(&mut full, command, json!({"path": path}));
+    assert_eq!(body_names(&full), ["Cut-Extrude3", "Boss-Extrude1"]);
+    assert!((total_volume(&mut full) - 4160.0).abs() < 1e-6);
+
+    for (index, name, min, max, volume) in [
+        (0, "Cut-Extrude3", [0.0, 0.0, 0.0], [40.0, 4.0, 20.0], 3200.0),
+        (1, "Boss-Extrude1", [10.0, 4.0, 8.0], [14.0, 34.0, 12.0], 480.0),
+        (2, "Boss-Extrude1", [26.0, 4.0, 8.0], [30.0, 34.0, 12.0], 480.0),
+    ] {
+        let mut s = Session::default();
+        let reply = run(&mut s, command, json!({"path": path, "body_index": index}));
+        assert_eq!(body_names(&s), [name], "{command}, body_index {index}: {reply}");
+        let (lo, hi) = extent(&s);
+        assert!(near(lo, min) && near(hi, max), "{command}, body_index {index}: {lo:?} {hi:?}");
+        assert!((total_volume(&mut s) - volume).abs() < 1e-6, "{command}, body_index {index}");
+
+        let point = [(min[0] + max[0]) / 2.0, max[1], (min[2] + max[2]) / 2.0];
+        let selected = run(&mut s, "select.set", json!({"items": [{"type": "face", "body": name, "point": point}]}));
+        assert_eq!(selected["selected"], 1, "{selected}");
+        let selection = run(&mut s, "selection.get", json!({}));
+        let face = &selection["items"][0];
+        assert_eq!(face["surface"]["type"], "plane", "{selection}");
+        let area = (max[0] - min[0]) * (max[2] - min[2]);
+        assert!((face["area_mm2"].as_f64().unwrap() - area).abs() < 1e-6, "{selection}");
+    }
+}
+
+#[test]
+fn inserting_a_step_body_by_index_keeps_its_placement_and_faces() {
+    check_step_body_index("file.insert_step", "body-index-insert");
+}
+
+#[test]
+fn opening_a_step_body_by_index_keeps_its_placement_and_faces() {
+    check_step_body_index("doc.open", "body-index-open");
+}
+
+#[test]
+fn invalid_step_body_indices_leave_the_design_untouched() {
+    let path = frame_file("body-index-refused");
+    for command in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        let before = s.doc.clone();
+        let undo = s.undo.len();
+        for index in [json!(-1), json!(1.5), json!("1"), json!(true), json!(3)] {
+            let result = s.execute(command, &json!({"path": path, "body_index": index}));
+            let error = result.expect_err(&format!("{command} should refuse body_index {index}")).to_string();
+            assert!(error.contains("body_index"), "{command}, body_index {index}: {error}");
+            assert!(std::sync::Arc::ptr_eq(&s.doc, &before), "{command}, body_index {index} changed the design");
+            assert_eq!(s.undo.len(), undo, "{command}, body_index {index} changed the undo history");
+        }
+    }
+}
+
+#[test]
+fn the_indexed_step_body_rebuilds_without_the_source_file() {
+    let path = frame_file("body-index-save");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path, "body_index": 2}));
+    let design = std::path::Path::new(&path).with_file_name("indexed.sc");
+    run(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "cache": false}));
+    std::fs::remove_file(&path).unwrap();
+
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": design.to_string_lossy()}));
+    assert_eq!(body_names(&reopened), ["Boss-Extrude1"]);
+    let (lo, hi) = extent(&reopened);
+    assert!(near(lo, [26.0, 4.0, 8.0]) && near(hi, [30.0, 34.0, 12.0]), "{lo:?} {hi:?}");
+    assert!((total_volume(&mut reopened) - 480.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_timeline_edit_cannot_change_the_imported_step_body_index() {
+    let path = frame_file("body-index-edit");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path, "body_index": 2}));
+    assert_eq!(body_names(&s), ["Boss-Extrude1"]);
+    let (lo, hi) = extent(&s);
+    assert!(near(lo, [26.0, 4.0, 8.0]) && near(hi, [30.0, 34.0, 12.0]), "{lo:?} {hi:?}");
+
+    let before = s.doc.clone();
+    let feature = s.doc.features[0].id;
+    let result = s.execute("timeline.edit", &json!({"feature": feature, "set": {"body_index": 0}}));
+    assert!(result.is_err(), "timeline.edit accepted a different STEP body index: {result:?}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &before));
+    assert_eq!(body_names(&s), ["Boss-Extrude1"]);
+    let (new_lo, new_hi) = extent(&s);
+    assert!(near(new_lo, lo) && near(new_hi, hi), "{new_lo:?} {new_hi:?}");
+}
+
+/// Insert a linked STEP file with `options`, change the file and Update Links: the component
+/// holds what the insert gave it, also after a save without linked bodies and a reopen.
+fn check_linked_step_reread(tag: &str, options: Value) {
+    let path = frame_file(tag);
+    let mut s = Session::default();
+    let mut params = options.clone();
+    params["path"] = json!(path);
+    run(&mut s, "file.insert_step", params);
+    let kept = |s: &Session| {
+        let records = matches!(&s.doc.features[0].kind, solidcraft_doc::FeatureKind::Import { records: Some(_), .. });
+        (body_names(s), extent(s), s.doc.features[0].body_names.clone(), records)
+    };
+    let before = kept(&s);
+
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push(char::from(10));
+    std::fs::write(&path, text).unwrap();
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["failed"], json!([]), "{options}: {updated}");
+    assert_eq!(kept(&s), before, "{options}");
+
+    let design = std::path::Path::new(&path).with_file_name("linked.sc");
+    run(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "linked_bodies": false}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": design.to_string_lossy()}));
+    assert_eq!(kept(&reopened), before, "{options}, reopened");
+}
+
+#[test]
+fn update_links_reads_only_the_step_body_the_link_took() {
+    check_linked_step_reread("link-body-index", json!({"body_index": 2}));
+    check_linked_step_reread("link-body-index-flat", json!({"body_index": 2, "flatten": true}));
+}
+
+#[test]
+fn update_links_reads_a_step_file_with_the_reader_the_link_took() {
+    check_linked_step_reread("link-reader", json!({"reader": "cadmpeg"}));
+}
+
+/// A file with independent products keeps each selected product below the import component.
+#[test]
+fn an_indexed_step_body_keeps_its_named_root_component() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-options-independent-roots-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("independent.step");
+    let left = box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+    let right = box_solid(Vec3::new(12.0, 7.0, 5.0), Vec3::new(17.0, 13.0, 12.0)).unwrap();
+    let product = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.into(),
+        bodies: vec![ExportBody { name: label.into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let products = [
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Container".into(),
+            bodies: Vec::new(),
+            children: vec![(1, solidcraft_doc::IDENTITY, "Left occurrence".into()), (2, solidcraft_doc::IDENTITY, "Right occurrence".into())],
+        },
+        product("Left product", "Left block", &left),
+        product("Right product", "Right block", &right),
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    // Remove the assembly occurrences and their STEP relationships, leaving the products and
+    // their shapes independently rooted. The exporter writes these relationships last.
+    let first_link = text.lines().find(|line| line.contains("=NEXT_ASSEMBLY_USAGE_OCCURRENCE(")).unwrap();
+    let (definitions, links) = text.split_once(first_link).unwrap();
+    let (_, end) = links.split_once("ENDSEC;").unwrap();
+    std::fs::write(&path, format!("{definitions}ENDSEC;{end}")).unwrap();
+
+    for command in ["file.insert_step", "doc.open"] {
+        let mut full = Session::default();
+        let imported = run(&mut full, command, json!({"path": path}));
+        let names = body_names(&full);
+        assert_eq!(names.len(), 2, "{command}: {imported}");
+        let full_tree = run(&mut full, "component.list", json!({}));
+        let full_components = full_tree["components"].as_array().unwrap();
+        let (index, _) = names.iter().enumerate().find(|(_, name)| *name == "Right block").unwrap();
+        let full_product = full_components.iter().find(|node| node["name"] == "Right product").expect("independent product in full import");
+        assert_eq!(full_product["parent"], imported["component"], "{command}: {full_tree}");
+        assert_eq!(full_product["bodies"], json!(["Right block"]), "{command}: {full_tree}");
+
+        let mut selected = Session::default();
+        let imported = run(&mut selected, command, json!({"path": path, "body_index": index}));
+        assert_eq!(body_names(&selected), ["Right block"], "{command}: {imported}");
+        let (lo, hi) = extent(&selected);
+        assert!(near(lo, [12.0, 7.0, 5.0]) && near(hi, [17.0, 13.0, 12.0]), "{command}: {lo:?} {hi:?}");
+        assert!((total_volume(&mut selected) - 210.0).abs() < 1e-6, "{command}: {imported}");
+
+        let selected_tree = run(&mut selected, "component.list", json!({}));
+        let selected_components = selected_tree["components"].as_array().unwrap();
+        let selected_product = selected_components.iter().find(|node| node["name"] == "Right product");
+        let selected_product = selected_product.unwrap_or_else(|| panic!("{command}: selected product missing in {selected_tree}"));
+        assert_eq!(selected_product["parent"], imported["component"], "{command}: {selected_tree}");
+        assert_eq!(selected_product["bodies"], json!(["Right block"]), "{command}: {selected_tree}");
+        assert!(selected_components.iter().all(|node| node["name"] != "Left product"), "{command}: {selected_tree}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A hand-written unit box. One face has a zero-support control row at u=0.
+#[test]
+fn step_box_with_zero_support_control_row_is_closed() {
+    let mut entities = Vec::new();
+    let mut add = |body: String| {
+        entities.push(body);
+        entities.len()
+    };
+    let corners = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
+    let mut points = Vec::new();
+    let mut vertices = Vec::new();
+    for [x, y, z] in corners {
+        let p = add(format!("CARTESIAN_POINT('',({x},{y},{z}))"));
+        points.push(p);
+        vertices.push(add(format!("VERTEX_POINT('',#{p})")));
+    }
+    let ghost = add("CARTESIAN_POINT('',(99.,99.,99.))".into());
+    let mut edges = std::collections::HashMap::new();
+    let mut faces = Vec::new();
+    for (fi, cycle) in [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]].iter().enumerate() {
+        let mut uses = Vec::new();
+        for j in 0..4 {
+            let a = cycle[j];
+            let b = cycle[(j + 1) % 4];
+            let key = (a.min(b), a.max(b));
+            let (edge, forward) = if let Some(&(edge, start)) = edges.get(&key) {
+                (edge, start == a)
+            } else {
+                let d = [corners[b][0] - corners[a][0], corners[b][1] - corners[a][1], corners[b][2] - corners[a][2]];
+                let dir = add(format!("DIRECTION('',({},{},{}))", d[0], d[1], d[2]));
+                let v = add(format!("VECTOR('',#{dir},1.)"));
+                let line = add(format!("LINE('',#{},#{v})", points[a]));
+                let e = add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", vertices[a], vertices[b]));
+                edges.insert(key, (e, a));
+                (e, true)
+            };
+            uses.push(add(format!("ORIENTED_EDGE('',*,*,#{edge},.{}.)", if forward { "T" } else { "F" })));
+        }
+        let list = |ids: &[usize]| ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+        let lp = add(format!("EDGE_LOOP('',({}))", list(&uses)));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        // Each square is S(u,v)=(1-u)(1-v)P0+u(1-v)P1+uvP2+(1-u)vP3.
+        let [a, b, c, d] = cycle.map(|i| points[i]);
+        let net = if fi == 1 { format!("(#{ghost},#{ghost}),(#{a},#{d}),(#{b},#{c})") } else { format!("(#{a},#{d}),(#{b},#{c})") };
+        let m = if fi == 1 { 3 } else { 2 };
+        let surf = add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,({net}),.UNSPECIFIED.,.F.,.F.,.F.,({m},2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)"));
+        faces.push(add(format!("ADVANCED_FACE('',(#{bound}),#{surf},.T.)")));
+    }
+    let refs = faces.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+    let shell = add(format!("CLOSED_SHELL('',({refs}))"));
+    add(format!("MANIFOLD_SOLID_BREP('UnitBox',#{shell})"));
+    let data = entities.iter().enumerate().map(|(i, e)| format!("#{}={e};", i + 1)).collect::<Vec<_>>().join("\n");
+    let text = format!("ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;{data}ENDSEC;END-ISO-10303-21;");
+    let dir = std::env::temp_dir().join(format!("solidcraft-zero-support-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("box.step");
+    let imported = solidcraft_kernel::step_import(&text).unwrap();
+    assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+    assert_eq!(imported.bodies.len(), 1);
+    assert!(imported.bodies[0].closed);
+    assert_eq!(imported.bodies[0].file_faces, 6);
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path":path.to_string_lossy()}));
+    assert_eq!(r["created_bodies"].as_array().unwrap().len(), 1, "{r}");
+    assert!((total_volume(&mut s) - 1.).abs() < 1e-10);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// SolidCraft 0.69.0 saved `necked-blocks-loose-rim-0.69.0.sc` with one inserted STEP file: blocks
+/// of 12 x 12 x 5 and 8 x 8 x 5 joined through a round hole whose rim's two vertices lie
+/// `1.3 / sqrt(2)` = 0.919 mm off its curves. It refused the rim, so the body came in as surfaces
+/// without the two faces the rim lies on: 10 of its 12. The rim's vertices are now covered by
+/// their tolerance (`exchange-vertex-gap-up-to-the-limit.txt`), so the design is shown as saved at
+/// first, then the rebuild says it came out differently. An inserted file's body is its link's, so
+/// it is shown as rebuilt, not kept as saved: the closed solid of
+/// `12 * 12 * 5 + 8 * 8 * 5` = 1040 mm^3.
+#[test]
+fn a_loose_rim_inserted_by_0_69_0_says_it_came_out_differently() {
+    let body = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{m}");
+        let b = &m["bodies"][0];
+        (b["faces"].as_u64().unwrap(), b["closed"].as_bool().unwrap(), b["volume_mm3"].as_f64())
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/necked-blocks-loose-rim-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(body(&mut opened), (10, false, None), "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("shown as rebuilt"), "{said}");
+    let (faces, closed, volume) = body(&mut opened);
+    assert!(faces == 12 && closed, "{faces} faces, closed: {closed}");
+    assert!(volume.is_some_and(|v| (v - 1040.0).abs() < 1e-6 * 1040.0), "{volume:?} vs 1040");
+}
+
+/// `rounded-cylinder-0.69.0.step` is SolidCraft 0.69.0's export of a cylinder of radius 50 and
+/// height 70 with its top rim rounded 10. One rim vertex at a time is moved 0.9 mm: 0.824 mm along
+/// or across the axis and the rest round the rim. Such a part must never be refused as a whole: it
+/// comes in closed, within 1 mm of the part (its area is about 36 300 mm^2, so its volume within
+/// 36 500 mm^3), or as surfaces with a warning. The vertex where the cylinder meets the rounding
+/// leaves the part's surfaces as they are, so there it also comes in closed with the part's own
+/// volume, `pi (2500*60 + 1600*10 + 80*25 pi + 100*10 - 1000/3)` = 543 337.98 mm^3.
+#[test]
+fn a_rounded_cylinder_with_a_rim_vertex_0_9_mm_off_is_never_refused() {
+    use std::f64::consts::PI;
+    let exact = PI * (2500.0 * 60.0 + 1600.0 * 10.0 + 80.0 * 25.0 * PI + 100.0 * 10.0 - 1000.0 / 3.0);
+    let text = include_str!("fixtures/rounded-cylinder-0.69.0.step");
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-loose-rim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (c, s) = (0.8178681931579773, 0.5754056122601738);
+    let (along, round) = (0.824, (0.81_f64 - 0.824 * 0.824).sqrt());
+    let mut nearest = f64::INFINITY;
+    // The rim vertices where the cylinder meets the rounding, the rounding the top, and the bottom
+    // the cylinder: the vertex, its point's line and its height.
+    for (vertex, point, z) in [(25, 24, 60.0), (73, 72, 70.0), (32, 31, 0.0)] {
+        let r = if vertex == 73 { 40.0 } else { 50.0 };
+        for (out, up) in [(along, 0.0), (-along, 0.0), (0.0, along), (0.0, -along)] {
+            let line = format!("#{vertex}=VERTEX_POINT('',#{point});");
+            assert!(text.contains(&line), "{line}");
+            let p = [(r + out) * c - round * s, (r + out) * s + round * c, z + up];
+            let moved = format!("#{vertex}=VERTEX_POINT('',#900);\n#900=CARTESIAN_POINT('',({:?},{:?},{:?}));", p[0], p[1], p[2]);
+            let path = dir.join("rounded.step");
+            std::fs::write(&path, text.replace(&line, &moved)).unwrap();
+            let mut session = Session::default();
+            let reply = run(&mut session, "file.insert_step", json!({"path": path.to_string_lossy()}));
+            let m = run(&mut session, "inspect.measure", json!({}));
+            assert_eq!(m["body_count"], 1, "#{vertex} {out} {up}: {reply} {m}");
+            let body = &m["bodies"][0];
+            if body["closed"] == json!(true) {
+                let volume = body["volume_mm3"].as_f64().unwrap();
+                assert!((volume - exact).abs() < 36_500.0, "#{vertex} {out} {up}: {volume} vs {exact}");
+                if vertex == 25 {
+                    nearest = nearest.min((volume - exact).abs());
+                }
+            } else {
+                let warned = reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("surfaces"))));
+                assert!(warned, "#{vertex} {out} {up}: {reply}");
+            }
+        }
+    }
+    assert!(nearest < 0.1, "{nearest} mm^3 off {exact}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The same export with a rim vertex moved by (0.546912, -0.059196, 0.712308) mm, 0.9 mm in all. The
+/// move takes each of its three vertices (cylinder to rounding, rounding to top, bottom to
+/// cylinder) 0.824 mm off its rim circle, so each is moved in turn. None may be refused, and at
+/// least one must come in closed as the part itself: its 4 faces (side, bottom, rounding, top), and
+/// its volume. That is the cylinder, `pi 50^2 70`, less the ring the rounding takes off. The ring's
+/// section is a 10 by 10 square less a quarter circle of radius 10. About the axis, the square's
+/// area times its centroid radius is `100 * 45`, and the quarter circle's is
+/// `25 pi (40 + 40 / (3 pi))` = `1000 pi + 1000 / 3`. So the volume is
+/// `pi 50^2 70 - 2 pi (4500 - 1000 pi - 1000 / 3)` = 543 337.98 mm^3.
+#[test]
+fn a_rounded_cylinder_with_a_rim_vertex_moved_0_824_mm_off_its_rim_comes_in_closed() {
+    use std::f64::consts::PI;
+    let exact = PI * 2500.0 * 70.0 - 2.0 * PI * (4500.0 - 1000.0 * PI - 1000.0 / 3.0);
+    let text = include_str!("fixtures/rounded-cylinder-0.69.0.step");
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-moved-rim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (c, s) = (0.8178681931579773, 0.5754056122601738);
+    let by = [0.546912, -0.059196, 0.712308];
+    let mut as_the_part = Vec::new();
+    let mut replies = Vec::new();
+    for (vertex, point, r, z) in [(25, 24, 50.0, 60.0), (73, 72, 40.0, 70.0), (32, 31, 50.0, 0.0)] {
+        let line = format!("#{vertex}=VERTEX_POINT('',#{point});");
+        assert!(text.contains(&line), "{line}");
+        let p = [r * c + by[0], r * s + by[1], z + by[2]];
+        let moved = format!("#{vertex}=VERTEX_POINT('',#900);\n#900=CARTESIAN_POINT('',({:?},{:?},{:?}));", p[0], p[1], p[2]);
+        let path = dir.join("rounded.step");
+        std::fs::write(&path, text.replace(&line, &moved)).unwrap();
+        let mut session = Session::default();
+        let reply = run(&mut session, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let m = run(&mut session, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "#{vertex}: {reply} {m}");
+        let body = &m["bodies"][0];
+        if body["closed"] == json!(true) {
+            let volume = body["volume_mm3"].as_f64().unwrap();
+            if body["faces"] == json!(4) && (volume - exact).abs() < 0.1 {
+                as_the_part.push(vertex);
+            }
+        } else {
+            let warned = reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("surfaces"))));
+            assert!(warned, "#{vertex}: {reply}");
+        }
+        replies.push(format!("#{vertex}: {reply} {m}"));
+    }
+    assert!(!as_the_part.is_empty(), "{replies:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `ring-torus-step-0.67.1.sc` was saved by SolidCraft 0.67.1 from a STEP import of a complete ring
+/// torus (major radius 7 mm, minor radius 2 mm: the face is a surface of revolution of a closed
+/// rational spline profile whose knots start at 10, not 0). That release already brought the ring
+/// in closed, and this build's exchange result number is higher than the one the file was saved
+/// with, so the import is evaluated again on open. It must come out closed with volume
+/// 2 pi^2 R r^2 = 2 pi^2 * 7 * 4 (Pappus: the profile circle's area pi r^2 times the path 2 pi R),
+/// the same body the file kept, so the open has nothing to say about it.
+#[test]
+fn a_ring_torus_step_import_saved_by_0_67_1_opens_closed_with_nothing_to_say() {
+    use std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ring-torus-step-0.67.1.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "the rebuilt ring matches the saved one: {said}");
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{measured}");
+    assert_eq!(bodies[0]["closed"], json!(true), "{measured}");
+    let want = 2.0 * PI * PI * 7.0 * 4.0;
+    let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
+}
+
+/// `tiny-rounds-stepped-bar-0.70.0.sc`, saved by SolidCraft 0.70.0, is the import of
+/// `tests/step-regressions/tiny_rounds_stepped_bar.step`: a stepped bar 1 mm deep with two of its
+/// edges rounded 0.008 mm, in a file stating 0.01 mm. 0.70.0 left the two rounds out, so the
+/// design holds 9 flat faces and no volume.
+///
+/// The design is first shown as saved, then read again from the STEP text it carries as the closed
+/// solid of 11 faces: `8 + 3.5 u - u^2` with sharp corners, where `u = r (sqrt 2 - 1)`, less
+/// `r^2 (tan(pi / 8) - pi / 8)` for each round.
+#[test]
+fn a_bar_with_tiny_rounds_saved_open_by_0_70_0_becomes_a_solid() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tiny-rounds-stepped-bar-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bar = &m["bodies"][0];
+    assert!(bar["closed"] == false && bar["faces"] == 9 && bar["volume_mm3"].is_null(), "shown as saved: {m}");
+    s.settle_recheck(true);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bar = &m["bodies"][0];
+    assert!(m["bodies"].as_array().unwrap().len() == 1 && bar["closed"] == true && bar["faces"] == 11, "{m}");
+    let r = 0.008;
+    let t = std::f64::consts::SQRT_2 - 1.0;
+    let u = r * t;
+    let volume = 8.0 + 3.5 * u - u * u - 2.0 * r * r * (t - std::f64::consts::FRAC_PI_8);
+    let got = bar["volume_mm3"].as_f64().unwrap();
+    assert!((got - volume).abs() < 1e-8, "{got} against {volume}");
 }

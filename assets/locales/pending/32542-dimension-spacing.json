@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.drawing.dimension_spacing.set": "Set Dimension Spacing"
+  },
+  "ar": {
+    "cmd.drawing.dimension_spacing.set": "ضبط تباعد الأبعاد"
+  },
+  "de": {
+    "cmd.drawing.dimension_spacing.set": "Bemaßungsabstand festlegen"
+  },
+  "he": {
+    "cmd.drawing.dimension_spacing.set": "הגדרת מרווח מידות"
+  },
+  "ja": {
+    "cmd.drawing.dimension_spacing.set": "寸法の間隔を設定"
+  },
+  "ko": {
+    "cmd.drawing.dimension_spacing.set": "치수 간격 설정"
+  },
+  "vi": {
+    "cmd.drawing.dimension_spacing.set": "Thiết lập khoảng cách kích thước"
+  },
+  "zh": {
+    "cmd.drawing.dimension_spacing.set": "设置尺寸间距"
+  }
+}

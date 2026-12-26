@@ -29,3 +29,5 @@ solidcore = { path = "../solidcore" }
 solidcore-convert = { path = "../solidcore-convert" }
 solidcore-ops = { path = "../solidcore-ops" }
 solidcore-record = { path = "../solidcore-record" }
+# A net's record spline (checks, weighted products, clamping by knot insertion), shared with `surface.from_net`.
+solidcore-nurbs = { path = "../solidcore-nurbs" }

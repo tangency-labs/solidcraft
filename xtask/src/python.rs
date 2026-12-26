@@ -1,5 +1,7 @@
-//! `cargo xtask python [--cli PATH] [--out DIR]`: the Python client's generated bindings
-//! (`python/src/solidcraft/_generated/`, not committed; docs/python-api.md).
+//! `cargo xtask python [--cli PATH] [--out DIR] [--release VERSION]`: the Python client's generated
+//! bindings (`python/src/solidcraft/_generated/`, not committed; docs/python-api.md). `--release`
+//! names the release whose files the package downloads its CLI from, when that is not the CLI's own
+//! version: a nightly's CLI says `0.53.0`, but its files are `0.53.0-nightly.<date>.<run>.<attempt>`.
 //!
 //! `cargo xtask python wheel --platform TAG --version VERSION [--cli PATH] [--out DIR]`: a wheel of
 //! the package as it stands (generate the bindings first), with `solidcraft-cli` from `--cli` under
@@ -54,12 +56,14 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     let mut cli: Option<PathBuf> = None;
     let mut out = root.join("python/src/solidcraft/_generated");
+    let mut release: Option<String> = None;
     let mut i = 0;
     while let Some(a) = args.get(i) {
         match *a {
             "--cli" => cli = Some(PathBuf::from(args.get(i + 1).ok_or("python: --cli needs a path")?)),
             "--out" => out = PathBuf::from(args.get(i + 1).ok_or("python: --out needs a folder")?),
-            other => return Err(format!("python: unknown argument `{other}` (it takes --cli PATH, --out DIR)")),
+            "--release" => release = Some(args.get(i + 1).ok_or("python: --release needs a version")?.to_string()),
+            other => return Err(format!("python: unknown argument `{other}` (it takes --cli PATH, --out DIR, --release VERSION)")),
         }
         i += 2;
     }
@@ -70,7 +74,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let commands = cli_json(&cli, &["commands", "--schemas"])?;
     let commands = commands.as_array().ok_or("python: `commands --schemas` is not a list")?;
     let (version, tools) = mcp_tools(&cli)?;
-    let files = generate(commands, &tools, &version)?;
+    let files = generate(commands, &tools, &version, release.as_deref().unwrap_or(&version))?;
     std::fs::create_dir_all(&out).map_err(|e| format!("python: {}: {e}", out.display()))?;
     for (name, text) in &files {
         std::fs::write(out.join(name), text).map_err(|e| format!("python: {name}: {e}"))?;
@@ -81,7 +85,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 }
 
 /// Builds `solidcraft-cli` with the `ci` profile, as the fast gate does, and returns its path.
-fn build_cli(root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn build_cli(root: &Path) -> Result<PathBuf, String> {
     let mut build = crate::cargo();
     build.args(["build", "-q", "--profile", "ci", "-p", "solidcraft-cli"]);
     crate::run(build, "cargo build --profile ci -p solidcraft-cli")?;
@@ -89,7 +93,7 @@ fn build_cli(root: &Path) -> Result<PathBuf, String> {
     Ok(target.join("ci").join(if cfg!(windows) { "solidcraft-cli.exe" } else { "solidcraft-cli" }))
 }
 
-fn cli_json(cli: &Path, args: &[&str]) -> Result<Value, String> {
+pub(crate) fn cli_json(cli: &Path, args: &[&str]) -> Result<Value, String> {
     let out = Command::new(cli).args(args).output().map_err(|e| format!("python: {}: {e}", cli.display()))?;
     if !out.status.success() {
         return Err(format!("python: solidcraft-cli {} failed:\n{}", args.join(" "), String::from_utf8_lossy(&out.stderr)));
@@ -132,7 +136,7 @@ fn mcp_tools(cli: &Path) -> Result<(String, Vec<Value>), String> {
     Ok((version.ok_or("python: mcp sent no version")?, tools.ok_or("python: mcp sent no tools/list")?))
 }
 
-fn is_planned(c: &Value) -> bool {
+pub(crate) fn is_planned(c: &Value) -> bool {
     !c["planned"].is_null() && c["planned"] != json!(false)
 }
 
@@ -210,8 +214,7 @@ fn typed(t: &str, s: &Value, defs: &Value, depth: u32) -> String {
     }
 }
 
-/// `A | B`, without `None` (every optional parameter defaults to `None` anyway) and without
-/// repeats; `Any` when it would say nothing useful.
+/// `A | B`, without repeats. The method adds `None` according to the parameter's schema.
 fn union(parts: impl Iterator<Item = String>) -> String {
     let mut seen: Vec<String> = Vec::new();
     for p in parts {
@@ -237,12 +240,61 @@ fn py_value(v: &Value) -> String {
     }
 }
 
+/// Test just JSON null against the input schemas. An unconstrained JSON value (e.g. a
+/// sheet's title block) accepts null too. Bound recursion through local references.
+fn accepts_null(s: &Value, root: &Value, depth: u32) -> bool {
+    if !s.is_object() {
+        return s == true;
+    }
+    if depth > 16 {
+        return false;
+    }
+    let accepts = |v: &Value| accepts_null(v, root, depth + 1);
+    s["$ref"].as_str().is_none_or(|r| r.strip_prefix('#').and_then(|path| root.pointer(path)).is_some_and(accepts))
+        && s.get("type").is_none_or(|t| t == "null" || t.as_array().is_some_and(|ts| ts.iter().any(|t| t == "null")))
+        && s.get("const").is_none_or(Value::is_null)
+        && s["enum"].as_array().is_none_or(|values| values.iter().any(Value::is_null))
+        && s["anyOf"].as_array().is_none_or(|alts| alts.iter().any(accepts))
+        && s["oneOf"].as_array().is_none_or(|alts| alts.iter().filter(|a| accepts(a)).count() == 1)
+        && s["allOf"].as_array().is_none_or(|alts| alts.iter().all(accepts))
+        && !s.get("not").is_some_and(accepts)
+}
+
+/// Raw calls use the same nullability as typed methods, keyed by the original wire names.
+fn nullable_entry(id: &str, input: &Value) -> String {
+    let mut keys = BTreeSet::new();
+    nullable_fields(input, input, 0, &mut keys);
+    let keys: Vec<_> = keys.into_iter().map(lit).collect();
+    if keys.is_empty() { String::new() } else { format!("    {}: {{{}}},\n", lit(id), keys.join(", ")) }
+}
+
+/// A whole-object alternative can introduce nullable fields passed through **extra. Preserve
+/// their explicit null even when another alternative rejects it; the command validates which
+/// alternative its other arguments select.
+fn nullable_fields<'a>(s: &'a Value, root: &'a Value, depth: u32, keys: &mut BTreeSet<&'a str>) {
+    if depth > 16 {
+        return;
+    }
+    if let Some(props) = s["properties"].as_object() {
+        keys.extend(props.iter().filter(|(_, schema)| accepts_null(schema, root, 0)).map(|(key, _)| key.as_str()));
+    }
+    for alternatives in ["oneOf", "anyOf", "allOf"] {
+        for alternative in s[alternatives].as_array().into_iter().flatten() {
+            nullable_fields(alternative, root, depth + 1, keys);
+        }
+    }
+    if let Some(reference) = s["$ref"].as_str().and_then(|r| r.strip_prefix('#')).and_then(|path| root.pointer(path)) {
+        nullable_fields(reference, root, depth + 1, keys);
+    }
+}
+
 /// One parameter of a generated method.
 struct Param {
     key: String,
     name: String,
     ann: String,
     required: bool,
+    nullable: bool,
     doc: String,
 }
 
@@ -262,7 +314,8 @@ fn params(schema: &Value) -> Result<Vec<Param>, String> {
         }
         let ann = annotation(s, schema.get("$defs").unwrap_or(&Value::Null), 0);
         let doc = s["description"].as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
-        out.push(Param { key: key.clone(), name, ann, required: required.contains(key.as_str()) && s.get("default").is_none(), doc });
+        let required = required.contains(key.as_str()) && s.get("default").is_none();
+        out.push(Param { key: key.clone(), name, ann, required, nullable: accepts_null(s, schema, 0), doc });
     }
     out.sort_by_key(|p| !p.required);
     Ok(out)
@@ -280,7 +333,13 @@ fn method(name: &str, id: &str, title: &str, prose: &str, input: &Value, output:
         sig.push("*".into());
     }
     for p in &ps {
-        sig.push(if p.required { format!("{}: {}", p.name, p.ann) } else { format!("{}: {} | None = None", p.name, p.ann) });
+        let none = if (p.nullable || !p.required) && p.ann != "None" { " | None" } else { "" };
+        let default = match (p.required, p.nullable) {
+            (true, _) => "",
+            (false, true) => " = _UNSET",
+            (false, false) => " = None",
+        };
+        sig.push(format!("{}: {}{none}{default}", p.name, p.ann));
     }
     if !closed {
         sig.push("**extra: Any".into());
@@ -381,10 +440,13 @@ fn command_method(name: &str, c: &Value) -> Result<String, String> {
 
 const HEADER: &str = "# Generated by `cargo xtask python` from the build's command registry and MCP tool list.\n# Do not edit; it is not committed. docs/python-api.md\n";
 
-/// The generated files: `commands.py`, `tools.py`, `__init__.py`.
-pub fn generate(commands: &[Value], tools: &[Value], version: &str) -> Result<Vec<(String, String)>, String> {
+/// The generated files: `commands.py`, `tools.py`, `__init__.py`. `version` is the server's, which
+/// the session compares with the one it talks to; `release` is the release whose CLI the package
+/// downloads (`_download.py`), the same except for a nightly.
+pub fn generate(commands: &[Value], tools: &[Value], version: &str, release: &str) -> Result<Vec<(String, String)>, String> {
     let mut root = Node::default();
     let mut index = Vec::new();
+    let mut nullable_commands = String::new();
     for c in commands.iter().filter(|c| !is_planned(c)) {
         let id = c["id"].as_str().ok_or("python: a command has no id")?;
         let mut node = &mut root;
@@ -392,6 +454,7 @@ pub fn generate(commands: &[Value], tools: &[Value], version: &str) -> Result<Ve
             node = node.children.entry(seg.to_string()).or_default();
         }
         node.command = Some(c);
+        nullable_commands += &nullable_entry(id, &c["input"]);
         index.push(format!(
             "    ({}, {}, {}),",
             lit(id),
@@ -402,12 +465,13 @@ pub fn generate(commands: &[Value], tools: &[Value], version: &str) -> Result<Ve
     let mut classes = Vec::new();
     emit_node(&root, &mut Vec::new(), &mut classes)?;
     let commands_py = format!(
-        "{HEADER}from __future__ import annotations\n\nfrom typing import Any, Literal\n\nfrom .._types import Angle, Length, Names, Point2, Point3, Vec3, _Node\n\n\n{}\n\n# (id, label, parameters) of every command, for `solidcraft.find`.\nINDEX: list[tuple[str, str, str]] = [\n{}\n]\n",
+        "{HEADER}from __future__ import annotations\n\nfrom typing import Any, Literal\n\nfrom .._types import Angle, Length, Names, Point2, Point3, Vec3, _Node, _UNSET\n\n\n{}\n\nNULLABLE: dict[str, set[str]] = {{\n{nullable_commands}}}\n\n# (id, label, parameters) of every command, for `solidcraft.find`.\nINDEX: list[tuple[str, str, str]] = [\n{}\n]\n",
         classes.join("\n\n"),
         index.join("\n"),
     );
 
     let mut tool_methods = Vec::new();
+    let mut nullable_tools = String::new();
     let mut seen = BTreeSet::new();
     for t in tools {
         let name = t["name"].as_str().ok_or("python: a tool has no name")?;
@@ -416,15 +480,16 @@ pub fn generate(commands: &[Value], tools: &[Value], version: &str) -> Result<Ve
             return Err(format!("python: tool `{name}` maps to `{id}`, which is taken"));
         }
         let desc = t["description"].as_str().unwrap_or_default();
+        nullable_tools += &nullable_entry(name, &t["inputSchema"]);
         let (title, rest) = desc.split_once(". ").map_or((desc.to_string(), ""), |(a, b)| (format!("{a}."), b));
         tool_methods.push(method(&id, name, &format!("MCP tool `{name}`: {title}"), rest, &t["inputSchema"], &Value::Null, "self.tool_call")?);
     }
     let tools_py = format!(
-        "{HEADER}from __future__ import annotations\n\nfrom typing import Any, Literal\n\nfrom .._types import Angle, Length, Names, Point2, Point3, Vec3\n\n\nclass Tools:\n    \"\"\"Every tool of SolidCraft's MCP server, as a method of the session.\"\"\"\n\n    def tool_call(self, name: str, args: dict[str, Any], extra: dict[str, Any]) -> Any:\n        raise NotImplementedError\n\n{}\n\nTOOL_NAMES: list[str] = [{}]\n",
+        "{HEADER}from __future__ import annotations\n\nfrom typing import Any, Literal\n\nfrom .._types import Angle, Length, Names, Point2, Point3, Vec3, _UNSET\n\n\nclass Tools:\n    \"\"\"Every tool of SolidCraft's MCP server, as a method of the session.\"\"\"\n\n    def tool_call(self, name: str, args: dict[str, Any], extra: dict[str, Any]) -> Any:\n        raise NotImplementedError\n\n{}\n\nNULLABLE: dict[str, set[str]] = {{\n{nullable_tools}}}\n\nTOOL_NAMES: list[str] = [{}]\n",
         tool_methods.join("\n"),
         tools.iter().filter_map(|t| t["name"].as_str()).map(lit).collect::<Vec<_>>().join(", "),
     );
-    let init_py = format!("{HEADER}VERSION = {}\n", lit(version));
+    let init_py = format!("{HEADER}VERSION = {}\nRELEASE = {}\n", lit(version), lit(release));
     Ok(vec![("commands.py".into(), commands_py), ("tools.py".into(), tools_py), ("__init__.py".into(), init_py)])
 }
 
@@ -434,6 +499,14 @@ pub fn generate(commands: &[Value], tools: &[Value], version: &str) -> Result<Ve
 /// `beta` likewise `a`, `b`), and a nightly `0.51.0-nightly.20261127.123.1` is
 /// `0.51.0.dev202611271231`, a development release that sorts by date and run.
 pub fn pep440(version: &str) -> Result<String, String> {
+    // A post release of the Python package alone (`0.51.1.post1`, pypi.yml's source mode): already
+    // PEP 440, on top of the release whose CLI it downloads.
+    if let Some((base, n)) = version.split_once(".post")
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+    {
+        return pep440(base).map(|b| format!("{b}.post{n}")).map_err(|_| format!("python wheel: `{version}` is not a version like 0.51.0.post1"));
+    }
     let (base, pre) = version.split_once('-').unwrap_or((version, ""));
     if base.split('.').count() != 3 || !base.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
         return Err(format!("python wheel: `{version}` is not a version like 0.51.0"));
@@ -616,6 +689,48 @@ mod tests {
     }
 
     #[test]
+    fn nullability_is_independent_of_whether_an_argument_is_required() {
+        let schema = json!({
+            "$defs": {"Group": {"type": ["integer", "null"]}},
+            "properties": {
+                "from": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "group": {"$ref": "#/$defs/Group"},
+                "dpi": {"type": "number", "default": null}
+            },
+            "required": ["group"]
+        });
+        let commands = [json!({"id": "item.set", "input": schema})];
+        let tools = [json!({"name": "set_item", "inputSchema": schema})];
+        let files = generate(&commands, &tools, "1", "1").unwrap();
+        for (source, id) in [(&files[0].1, "item.set"), (&files[1].1, "set_item")] {
+            assert!(source.contains("group: int | None,"), "{source}");
+            assert!(source.contains("from_: str | None = _UNSET"), "{source}");
+            assert!(source.contains("dpi: float | None = None"), "{source}");
+            assert!(source.contains(&format!(r#""{id}": {{"from", "group"}}"#)), "{source}");
+        }
+    }
+
+    #[test]
+    fn only_null_at_the_parameter_level_counts() {
+        let root = json!({"$defs": {"Loop": {"$ref": "#/$defs/Loop"}}});
+        for schema in [json!({"oneOf": [{"type": "string"}, {"const": null}]}), json!({"enum": [1, null]}), json!({"description": "Any JSON"})] {
+            assert!(accepts_null(&schema, &root, 0), "{schema}");
+        }
+        for schema in [json!({"type": "array", "items": {"type": ["number", "null"]}}), json!({"enum": ["null"]}), json!({"$ref": "#/$defs/Loop"})] {
+            assert!(!accepts_null(&schema, &root, 0), "{schema}");
+        }
+    }
+
+    #[test]
+    fn a_whole_object_alternative_can_have_a_nullable_field() {
+        let schema = json!({"oneOf": [
+            {"type": "object", "properties": {"kind": {"const": "nothing"}, "id": {"type": "null"}}},
+            {"type": "object", "properties": {"kind": {"const": "light"}, "id": {"type": "string"}}}
+        ]});
+        assert_eq!(nullable_entry("view.render_select", &schema), "    \"view.render_select\": {\"id\"},\n");
+    }
+
+    #[test]
     fn a_command_that_is_also_a_prefix_is_callable() {
         let cmds = vec![
             json!({"id": "sketch.line", "label": "Line", "params": "points", "input": {"type": "object", "additionalProperties": false, "properties": {"points": {"type": "array"}}, "required": ["points"]}, "output": null}),
@@ -625,7 +740,7 @@ mod tests {
         let tools = vec![
             json!({"name": "measure", "description": "Measure bodies. More.", "inputSchema": {"type": "object", "properties": {"summary": {"type": "boolean"}}}}),
         ];
-        let files = generate(&cmds, &tools, "1.2.3").unwrap();
+        let files = generate(&cmds, &tools, "1.2.3", "1.2.3-nightly.20261130.180.1").unwrap();
         let commands = &files[0].1;
         assert!(commands.contains("class _sketch_line(_Node):"), "{commands}");
         assert!(commands.contains("def __call__(self, *, points: list[Any]) -> Any"), "{commands}");
@@ -633,7 +748,7 @@ mod tests {
         assert!(commands.contains("{\"from\": from_}"), "{commands}");
         assert!(!commands.contains("solid.future"), "planned commands are left out");
         assert!(files[1].1.contains("def measure(self, *, summary: bool | None = None, **extra: Any)"), "{}", files[1].1);
-        assert!(files[2].1.contains("VERSION = \"1.2.3\""));
+        assert!(files[2].1.contains("VERSION = \"1.2.3\"\nRELEASE = \"1.2.3-nightly.20261130.180.1\"\n"), "{}", files[2].1);
     }
 
     #[test]
@@ -645,6 +760,9 @@ mod tests {
         assert!(pep440("0.51").is_err());
         assert!(pep440("0.51.0-weird").is_err());
         assert!(pep440("0.51.0-rc.x").is_err());
+        assert_eq!(pep440("0.51.1.post1").unwrap(), "0.51.1.post1");
+        assert!(pep440("0.51.1.post").is_err());
+        assert!(pep440("0.51.post1").is_err());
     }
 
     #[test]
@@ -657,6 +775,6 @@ mod tests {
     #[test]
     fn a_tool_that_would_hide_a_session_method_stops_the_generator() {
         let tools = vec![json!({"name": "call", "description": "", "inputSchema": {}})];
-        assert!(generate(&[], &tools, "0").is_err_and(|e| e.contains("taken")));
+        assert!(generate(&[], &tools, "0", "0").is_err_and(|e| e.contains("taken")));
     }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{FeatureKind, Model, PlaneRef};
+use cad_values::{Vec2, Vec3};
 use serde_json::json;
-use solidcore_record::{Vec2, Vec3};
 
 fn shell_document() -> (Document, u64, u64) {
     let mut doc = Document::new("certified shell");
@@ -43,15 +43,15 @@ fn face_index(body: &ModelBody, inner: bool) -> usize {
 
 #[test]
 fn shell_planar_raw_bounds_flat_identity_and_clone_remap() {
-    let plane = solidcore_record::Plane::XY;
-    let same = |planes: &[Option<solidcore_record::Plane>]| super::super::styles::shell_plane_family(planes.iter().copied());
+    let plane = cad_values::Plane::XY;
+    let same = |planes: &[Option<cad_values::Plane>]| super::super::styles::shell_plane_family(planes.iter().copied());
     assert!(same(&[Some(plane), Some(plane)]));
     assert!(!same(&[]));
     assert!(!same(&[Some(plane), None]));
     for different in [
-        solidcore_record::Plane { origin: Vec3::X, ..plane },
-        solidcore_record::Plane { x: -plane.x, y: -plane.y, ..plane },
-        solidcore_record::Plane { y: -plane.y, ..plane },
+        cad_values::Plane { origin: Vec3::X, ..plane },
+        cad_values::Plane { x: -plane.x, y: -plane.y, ..plane },
+        cad_values::Plane { y: -plane.y, ..plane },
     ] {
         assert!(!same(&[Some(plane), Some(different)]));
     }
@@ -109,7 +109,7 @@ fn shell_planar_anchor_rebuild_cold_geometry_and_missing_source_errors() {
     let sk = doc
         .add_feature(
             FeatureKind::Sketch {
-                plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) },
+                plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false },
                 sketch,
             },
             Some("Inner face sketch"),
@@ -124,6 +124,7 @@ fn shell_planar_anchor_rebuild_cold_geometry_and_missing_source_errors() {
                 extent: serde_json::from_value(json!({"distance":"2"})).unwrap(),
                 operation: crate::Operation::NewBody,
                 targets: vec![],
+                target_features: Vec::new(),
             },
             Some("Face boss"),
         )
@@ -184,6 +185,8 @@ fn shell_planar_format13_keeps_v12_documents_and_refuses_future() {
         f["kernel_piece_order"] = json!(true);
         f["least_face_piece_order"] = json!(true);
     }
+    // Saved again without an open that settles its joins' piece names (#37253), it says so.
+    legacy["pieces_named_before"] = json!(true);
     assert_eq!(legacy, current, "the migration preserves every prior field");
     legacy["format"] = json!(crate::format::format_string(crate::format::FORMAT + 1));
     assert!(crate::format::read(&legacy.to_string()).unwrap().newer_file.is_some());
@@ -224,6 +227,7 @@ fn regularized_shell_keeps_legacy_and_explicit_single_face_projections_closed() 
                 &[index],
                 &Default::default(),
                 None,
+                false,
             )
             .unwrap();
             assert_eq!(legacy.geom, explicit.geom);
@@ -269,7 +273,10 @@ fn saved_former_strip_projection_asks_for_its_face_again_without_expanding_healt
     sketch.links[0].face_name = Some(former.clone());
     let sk = doc
         .add_feature(
-            FeatureKind::Sketch { plane: PlaneRef::Face { plane, at: Vec3::new(20., 6., 1.), name: Some(former.clone()), anchor: None }, sketch },
+            FeatureKind::Sketch {
+                plane: PlaneRef::Face { plane, at: Vec3::new(20., 6., 1.), name: Some(former.clone()), anchor: None, centred: false },
+                sketch,
+            },
             Some("Saved strip sketch"),
         )
         .unwrap();
@@ -282,6 +289,7 @@ fn saved_former_strip_projection_asks_for_its_face_again_without_expanding_healt
                 extent: serde_json::from_value(json!({"distance":"1"})).unwrap(),
                 operation: crate::Operation::NewBody,
                 targets: vec![],
+                target_features: Vec::new(),
             },
             Some("Saved strip profile material"),
         )
@@ -365,7 +373,7 @@ fn saved_curved_strip_projection_is_named_lost_after_exact_wall_coalescence() {
     sketch.add_link(LinkKind::Project, source, &geometry).unwrap();
     sketch.links[0].face_name = Some(former);
     let sk = doc
-        .add_feature(FeatureKind::Sketch { plane: PlaneRef::Custom { plane: solidcore_record::Plane::YZ }, sketch }, Some("Saved corner strip"))
+        .add_feature(FeatureKind::Sketch { plane: PlaneRef::Custom { plane: cad_values::Plane::YZ }, sketch }, Some("Saved corner strip"))
         .unwrap();
     let boss = doc
         .add_feature(
@@ -376,6 +384,7 @@ fn saved_curved_strip_projection_is_named_lost_after_exact_wall_coalescence() {
                 extent: serde_json::from_value(json!({"distance":"1"})).unwrap(),
                 operation: crate::Operation::NewBody,
                 targets: vec![],
+                target_features: Vec::new(),
             },
             Some("Retained strip material"),
         )
@@ -420,12 +429,14 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
         FeatureKind::Combine {
             target: "Case".into(),
             tools: vec!["Tab".into()],
+            tool_features: Vec::new(),
             operation: crate::Operation::Join,
             keep_tools: false,
             offset: None,
             offset_edges: crate::OffsetEdges::Sharp,
             offset_faces: Vec::new(),
             offset_radius: None,
+            placement: Vec::new(),
         },
         None,
     )
@@ -444,12 +455,14 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
         FeatureKind::Combine {
             target: "Case".into(),
             tools: vec!["Pocket tool".into()],
+            tool_features: Vec::new(),
             operation: crate::Operation::Cut,
             keep_tools: false,
             offset: None,
             offset_edges: crate::OffsetEdges::Sharp,
             offset_faces: Vec::new(),
             offset_radius: None,
+            placement: Vec::new(),
         },
         Some("Pocket"),
     )
@@ -461,7 +474,7 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
     // the patch y 10..20, z 0..20 by its piece name. The kernel leaves the wall one face now: the
     // patch is only that saved name and its rectangle on YZ.
     let at = Vec3::new(0., 15., 1.);
-    let plane = solidcore_record::Plane::YZ;
+    let plane = cad_values::Plane::YZ;
     let current_state = model.state();
     let current = current_state.body("Case").unwrap();
     let stem = crate::naming::face_name_at_body(current, at).unwrap();
@@ -497,6 +510,7 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
                 extent: serde_json::from_value(json!({"distance":"1"})).unwrap(),
                 operation: crate::Operation::NewBody,
                 targets: vec![],
+                target_features: Vec::new(),
             },
             Some("Saved band stock"),
         )
@@ -523,4 +537,38 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
             assert!((solidcraft_kernel::measure(&case.body).unwrap().volume - expected).abs() < 1e-6);
         }
     }
+}
+
+/// The shell's outer support is its source's original plane. Only the offset
+/// inner support depends on the shell having already run in the timeline.
+#[test]
+fn shell_outer_certificate_resolves_before_shell_but_inner_does_not() {
+    let (mut doc, _, _) = shell_document();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let shelled = model.state();
+    let body = shelled.body("Case").unwrap();
+    let outer_index = face_index(body, false);
+    let outer = doc.strong_face_target(body, outer_index, Vec3::default()).unwrap();
+    let inner = doc.strong_face_target(body, face_index(body, true), Vec3::default()).unwrap();
+    let plane = body.body.face_plane(outer_index).unwrap();
+    doc.marker = Some(1);
+    model.evaluate(&doc);
+    let earlier = model.state();
+    let original = earlier.body("Case").unwrap();
+    let indices = doc.configuration_face_indices(original, &outer).unwrap();
+    assert_eq!(indices.len(), 1);
+    assert_eq!(original.body.face_plane(indices[0]), Some(plane));
+    assert!(doc.configuration_face_indices(original, &inner).is_err());
+    let mut wrong = outer.clone();
+    if let Some(FaceCertificate::ShellPlanar { source, .. }) = &mut wrong.certificate {
+        **source = FaceCertificate::Box { axis: 0, high: false };
+    }
+    // The saved role must agree with the certificate, rather than selecting another side.
+    assert!(doc.configuration_face_indices(original, &wrong).is_err());
+
+    // The same original face is not a substitute for a deliberately suppressed
+    // Shell support. Moving before an enabled Shell must remain distinct.
+    doc.features.iter_mut().find(|feature| feature.id == outer.origin_feature).unwrap().suppressed = true;
+    assert!(doc.configuration_face_indices(original, &outer).is_err());
 }

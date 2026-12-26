@@ -14,7 +14,7 @@ use common::edge_at;
 use solidcore_ops::make_cylinder;
 use solidcore_ops::sweep::railed::{
     loft_blend, loft_rails, open_section_turns, point_frames, polyline_rail, section_frames,
-    BlendFrame, Continuity, RailFit, RailLoft, RailSection,
+    section_positions, BlendFrame, Continuity, RailFit, RailLoft, RailSection,
 };
 use solidcore_ops::sweep::Curve;
 use solidcore_ops::Error;
@@ -286,4 +286,64 @@ fn a_polyline_rail_is_a_degree_one_nurbs_and_guides_a_loft() {
     .unwrap();
     assert!(body.volume(1e-10).unwrap() > 0.0);
     assert!(polyline_rail(&[[0.0, 0.0, 0.0]]).is_err());
+}
+
+/// One rail through the middle of both lines, bowing to y = -5 between them: each station moves
+/// with the rail, so the sheet is the line, 20 long, times the parabola's length
+/// `10 (sqrt(5) / 2 + asinh(2) / 4)`.
+#[test]
+fn a_rail_through_the_sections_middles_moves_them_along_it() {
+    let sections = [0.0, 10.0].map(|z| RailSection {
+        origin: [0.0, 0.0, z],
+        normal: [0.0, 0.0, 1.0],
+        curves: vec![line([-10.0, 0.0, z], [10.0, 0.0, z])],
+    });
+    let rail = Curve::Nurbs {
+        degree: 2,
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, -10.0, 5.0, 1.0],
+            [0.0, 0.0, 10.0, 1.0],
+        ],
+    };
+    // Open sections make a sheet, which has nothing to cap.
+    let how = RailLoft {
+        cap: false,
+        ..RailLoft::new(1e-6)
+    };
+    let body = loft_rails(&sections, &[rail], &how).unwrap();
+    let area = body.area(1e-10).unwrap();
+    // 200 (√5/2 + asinh 2 / 4), written out: ops computes no geometry.
+    let want = 295.788_571_508_919_5;
+    assert!((area - want).abs() <= 1e-5 * want, "{area} against {want}");
+    // A rail crossing the middle between the sections still has nothing to turn about there.
+    let crossing = line([-5.0, 0.0, 0.0], [5.0, 0.0, 10.0]);
+    let refused = loft_rails(&sections, &[crossing], &how)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("through the middle of the loft"),
+        "{refused}"
+    );
+}
+
+/// A section held by position alone sits on the stations `section_frames` reads on the same
+/// rim, leaves along the unit of `leave` and bends nowhere; an edge off the body is refused.
+#[test]
+fn a_section_held_by_position_sits_on_its_frames_stations() {
+    let lower = make_cylinder([0.0, 0.0, 0.0], 5.0, 10.0).unwrap();
+    let rim = [edge_at(&lower, [0.0, 5.0, 10.0])];
+    let frames = section_frames(&lower, &rim, [0.0, 0.0, 1.0], 17, 0.2).unwrap();
+    let held = section_positions(&lower, &rim, [0.0, 0.0, 5.0], 17).unwrap();
+    assert_eq!(held.len(), 17);
+    for (h, f) in held.iter().zip(&frames) {
+        assert_eq!(h.p, f.p);
+        assert_eq!(h.leave, [0.0, 0.0, 1.0]);
+        assert_eq!((h.bend, h.bend_change), ([0.0; 3], [0.0; 3]));
+    }
+    assert_eq!(
+        section_positions(&lower, &[99_999], [0.0, 0.0, 1.0], 5).err(),
+        Some(Error::Argument)
+    );
 }

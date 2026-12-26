@@ -1,8 +1,8 @@
 //! Look At on a sketch (#3198): it faces the sketch and frames its geometry, not its plane's
 //! origin, so a sketch drawn far from the origin (an imported part placed there) stays in view.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::scenario::Harness;
@@ -69,6 +69,27 @@ fn look_ats_own_key_faces_the_open_sketch_with_nothing_selected() {
     assert!((h.app.cam.back() - Vec3::new(0.0, 0.0, 1.0)).len() < 1e-6, "a repeat changes nothing: {:?}", h.app.cam.back());
 }
 
+/// With a profile of the open sketch selected, Look At still frames the whole sketch, squared to
+/// the screen; with the sketch finished, its key looks straight at the profile (#33732).
+#[test]
+fn look_ats_own_key_keeps_the_open_sketch_and_faces_a_finished_ones_profile() {
+    let (mut h, id) = far_sketch();
+    crate::keymap::bind(&mut h.app, "view.normal_to", "N", true).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch: id, index: 0 }];
+    for open in [true, false] {
+        h.app.session.active_sketch = open.then_some(id);
+        h.app.cam.yaw = 0.7;
+        h.app.cam.pitch = 0.4;
+        crate::keymap::press(&mut h.app, "N", false);
+        h.settle();
+        assert!((h.app.cam.back() - Vec3::new(0.0, 0.0, 1.0)).len() < 1e-6, "open {open}: {:?}", h.app.cam.back());
+        if open {
+            let (right, _, _) = h.app.cam.basis();
+            assert!(right.x.abs() > 0.999, "the open sketch's x to the right: {right:?}");
+        }
+    }
+}
+
 #[test]
 fn an_empty_sketch_keeps_its_planes_origin() {
     let mut h = Harness::new();
@@ -79,6 +100,97 @@ fn an_empty_sketch_keeps_its_planes_origin() {
     crate::dialogs::look_at_sketch(&mut h.app);
     assert!(near(h.app.cam.target, Vec3::new(0.0, 0.0, 8.0)), "{:?}", h.app.cam.target);
     assert_eq!(h.app.cam.distance, 123.0);
+}
+
+#[test]
+fn look_at_edge_menu_and_ctrl_8_share_the_camera_and_flip() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.look_at_anim = false;
+    h.app.run("solid.box", json!({"body_name":"Block","length":40,"width":30,"height":10})).unwrap();
+    h.settle();
+    h.app.run("select.set", json!({"items":[{"type":"edge","body":"Block","point":[7,0,10]}]})).unwrap();
+    let selection = h.app.session.selection.clone();
+    let before = h.app.cam;
+    for (preset, command) in [("fusion", "ui.lookAt"), ("solidworks", "view.normal_to")] {
+        h.app.preferences.nav = preset.into();
+        let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        let look = items.iter().find(|i| i.id == command && i.enabled).unwrap();
+        crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+        assert!(h.app.session.camera.is_none(), "the menu should follow the view immediately for {preset}");
+        h.frames(90);
+        let back = h.app.cam.back();
+        assert!(back.x.abs() > 0.999999);
+        h.step(&json!({"key":"8","cmd":true})).unwrap();
+        h.frames(90);
+        assert!(h.app.cam.back().dist(-back) < 2e-6);
+        assert_eq!((h.app.cam.distance, h.app.cam.fov), (before.distance, before.fov));
+        assert_eq!(h.app.session.selection, selection);
+    }
+}
+
+#[test]
+fn look_at_mixed_face_and_edge_menu_accepts_the_rim_of_a_curved_wall() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.nav = "fusion".into();
+    h.app.preferences.look_at_anim = false;
+    h.app.run("solid.cylinder", json!({"body_name":"Round","radius":5,"height":10})).unwrap();
+    let wall = json!({"type":"face","body":"Round","point":[3,4,5]});
+    let rim = json!({"type":"edge","body":"Round","point":[3,4,10]});
+    h.app.run("select.set", json!({"items":[wall,rim]})).unwrap();
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let look = items.iter().find(|i| i.id == "ui.lookAt" && i.enabled).unwrap();
+    crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+    // The menu also moves the picture sideways, so that the rim is in the middle of the room beside
+    // the panels. `view_navigation.rs` checks the target itself.
+    assert!(h.app.cam.back().dot(Vec3::Z).abs() > 0.999999);
+    assert!((h.app.cam.target.z - 10.).abs() < 1e-6, "{:?}", h.app.cam.target);
+}
+
+#[test]
+fn finished_curve_menu_offers_both_preserved_zoom_and_whole_sketch_framing() {
+    let (mut h, sketch) = far_sketch();
+    let id = h.app.session.world_state().unwrap().sketch(sketch).unwrap().sketch.curves[0].id.clone();
+    h.app.session.selection = vec![solidcraft_engine::Sel::ExternalSketchCurve { sketch, id }];
+    h.app.cam.distance = 20.;
+    h.app.cam.pitch = 0.3;
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let normal = items.iter().find(|i| i.id == "view.normal_to" && i.enabled).unwrap();
+    crate::context_menu::run_item(&mut h.app, normal, egui::Pos2::ZERO);
+    assert!(h.app.cam.back().z > 0.999999);
+    assert_eq!(h.app.cam.distance, 20.);
+    let look = items.iter().find(|i| i.id == "ui.lookAt" && i.enabled).unwrap();
+    crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+    assert!(near(h.app.cam.target, Vec3::new(340., 490., 8.)));
+    assert!(h.app.cam.distance > 20.);
+}
+
+/// A point of a sketch on XY is picked first, then a curve of one on XZ. The menu is the first
+/// sketch's, and Normal to Selection faces the curve along Y, as Ctrl+8 does.
+#[test]
+fn a_curve_picked_after_another_sketchs_point_can_be_faced_from_the_menu() {
+    let (mut h, flat) = far_sketch();
+    h.app.run("sketch.create", json!({"plane": "XZ", "name": "Upright"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [30, 10]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let upright = h.app.session.doc.find_feature("Upright").map(|f| f.id).unwrap();
+    let (point, curve) = {
+        let world = h.app.session.world_state().unwrap();
+        (world.sketch(flat).unwrap().sketch.points[0].id.clone(), world.sketch(upright).unwrap().sketch.curves[0].id.clone())
+    };
+    h.app.session.selection = vec![
+        solidcraft_engine::Sel::ExternalSketchPoint { sketch: flat, id: point },
+        solidcraft_engine::Sel::ExternalSketchCurve { sketch: upright, id: curve },
+    ];
+    h.app.cam.distance = 20.;
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let edit = items.iter().find(|i| i.id == "ui.editSketch").unwrap();
+    assert_eq!(edit.params, Some(json!({"sketch": flat})));
+    let normal = items.iter().find(|i| i.id == "view.normal_to" && i.enabled).unwrap();
+    crate::context_menu::run_item(&mut h.app, normal, egui::Pos2::ZERO);
+    assert!(h.app.cam.back().y.abs() > 0.999999, "{:?}", h.app.cam.back());
+    assert_eq!(h.app.cam.distance, 20.);
 }
 
 /// The viewport menu's Look At (#4105): the same turn as the navigation bar's, for the planar
@@ -108,7 +220,7 @@ fn the_viewport_menu_looks_at_a_plane_under_the_cursor() {
     let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
     let look = items.iter().find(|i| i.id == "ui.lookAt").cloned().expect("a plane's menu has Look At");
     crate::context_menu::run_item(&mut h.app, &look, egui::Pos2::ZERO);
-    let normal = solidcore_record::Plane::named("XZ").unwrap().normal();
+    let normal = cad_values::Plane::named("XZ").unwrap().normal();
     assert!((h.app.cam.back().cross(normal)).len() < 1e-6, "facing the plane along its normal: {:?}", h.app.cam.back());
 }
 

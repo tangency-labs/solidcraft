@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_sheet::{ANGLE_DISPLAYS, BEND_RELIEF_SHAPES, RELIEF_SHAPES, RULE_FIELDS, Sm, UNFOLD_METHODS, design_rules, unfold_index};
 use crate::ui_kit::{self, Text};
-use solidcraft_ui_text::tr;
+use solidcraft_ui_text::tr_by_id;
 
 const MAX_RULES: usize = 64;
 /// The longest rule name `sheet.manage_rules` takes.
@@ -20,6 +20,7 @@ const MAX_EXPRESSION: usize = 512;
 
 const INVALID_NAME: &str = "sheet.personal_rules.invalid_name";
 const INVALID_VALUES: &str = "sheet.personal_rules.invalid_values";
+const NUMBER_WITHOUT_UNIT: &str = "sheet.personal_rules.number_without_unit";
 
 /// A personal rule: a rule's name and values. Every length carries its unit, so the rule gives
 /// the same sheet in a millimetre or an inch design; `Thickness` and other expressions are kept
@@ -87,8 +88,9 @@ fn field<'a>(values: &'a [String], key: &str) -> &'a str {
     RULE_FIELDS.iter().position(|(k, _)| *k == key).and_then(|i| values.get(i)).map_or("", |v| v.trim())
 }
 
-/// A length as the rule keeps it: a bare number takes the design's unit, and an expression
-/// without a unit is read in it, as the manager's OK would; anything else is kept as written.
+/// A length as the rule keeps it, its numbers without a unit read in `unit`, as the manager's OK
+/// would: a bare number takes the unit, an expression without a unit is read in it, and a number
+/// added to a length gets it (`Thickness + 0.02 in`). Anything else is kept as written.
 fn portable_length(text: &str, unit: &str, lookup: &dyn Fn(&str) -> Result<expr::Value, DocError>) -> Result<String, &'static str> {
     let text = text.trim();
     // A definition (`T = 2`) would name a parameter of this design only.
@@ -99,7 +101,16 @@ fn portable_length(text: &str, unit: &str, lookup: &dyn Fn(&str) -> Result<expr:
         return Ok(format!("{text} {unit}"));
     }
     let value = expr::eval_with(text, lookup).map_err(|_| INVALID_VALUES)?;
-    Ok(if value.unitless() { format!("({text}) * 1 {unit}") } else { text.into() })
+    let units_given = expr::eval_with_units_given(text, lookup).is_some();
+    if value.unitless() {
+        // (`(Thickness + 0.02) / Thickness`: the unit after it says nothing of the 0.02)
+        return if units_given { Ok(format!("({text}) * 1 {unit}")) } else { Err(NUMBER_WITHOUT_UNIT) };
+    }
+    if !units_given {
+        let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+        return expr::with_unit_on_added_numbers(text, unit, scale, lookup).ok_or(NUMBER_WITHOUT_UNIT);
+    }
+    Ok(text.into())
 }
 
 impl Rule {
@@ -140,6 +151,9 @@ impl Rule {
             material: self.material.clone(),
             unfold_method: self.unfold_method.clone(),
             unfold_value: self.unfold_value.clone(),
+            // A personal rule's lengths carry their unit (`portable_length`); the manager's OK
+            // gives the design's rule the design's unit.
+            units: String::new(),
         }
     }
 
@@ -201,18 +215,26 @@ impl Rule {
     /// The rule the manager shows, under `name`. The design must accept it as the manager's OK
     /// would: a positive thickness and a K factor from 0 to 1.
     fn capture(sm: &Sm, name: &str, doc: &Document) -> Result<Self, &'static str> {
-        let Sm::Rules { values, relief, bend_relief, angles, unfold, material, .. } = sm else {
+        let Sm::Rules { pick, values, relief, bend_relief, angles, unfold, material, .. } = sm else {
             return Err(INVALID_VALUES);
         };
         let unfold_method = UNFOLD_METHODS.get(*unfold).copied().unwrap_or("k_factor");
         let (vals, _) = doc.param_values();
-        let unit = expr::length_unit_or_mm(&doc.units);
+        // What a person types is in the design's unit. An expression the design's rule has already
+        // is in the rule's own, which stays when the design's unit changes.
+        let shown = design_rules(doc).into_iter().nth(*pick);
+        let unit = |key: &str| {
+            let text = field(values, key);
+            let rule =
+                shown.as_ref().filter(|rule| !expr::is_bare_number(text) && rule.fields().iter().any(|(k, e, _)| *k == key && e.trim() == text));
+            expr::length_unit_or_mm(rule.map_or(&doc.units, |rule| &rule.units))
+        };
         let lookup = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
-        let thickness = portable_length(field(values, "thickness"), unit, &lookup)?;
+        let thickness = portable_length(field(values, "thickness"), unit("thickness"), &lookup)?;
         let t = expr::eval_with(&thickness, &lookup).and_then(|v| v.to_kind(expr::Kind::Length)).map_err(|_| INVALID_VALUES)?;
         // The other values may use the rule's own thickness, as `rule_values` reads them.
         let with_t = |n: &str| if n == "Thickness" && !vals.contains_key("Thickness") { Ok(expr::Value::length(t)) } else { lookup(n) };
-        let length = |key: &str| portable_length(field(values, key), unit, &with_t);
+        let length = |key: &str| portable_length(field(values, key), unit(key), &with_t);
         let k_factor = field(values, "k_factor");
         if k_factor.is_empty() || !valid_text(k_factor, MAX_EXPRESSION) || expr::definition(k_factor).is_some() {
             return Err(INVALID_VALUES);
@@ -313,8 +335,13 @@ impl<'de> Deserialize<'de> for Library {
 impl Library {
     /// Names are unique ignoring case.
     fn find(&self, name: &str) -> Option<usize> {
-        let name = name.to_lowercase();
-        self.0.iter().position(|rule| rule.name.to_lowercase() == name)
+        if name.is_empty() {
+            return None;
+        }
+        self.0.iter().position(|item| item.name == name).or_else(|| {
+            let folded = name.to_lowercase();
+            self.0.iter().position(|item| item.name.to_lowercase() == folded)
+        })
     }
 
     fn save(&mut self, sm: &Sm, name: &str, doc: &Document) -> Result<(), &'static str> {
@@ -397,166 +424,88 @@ fn shown_name(sm: &Sm, doc: &Document) -> String {
     design_rules(doc).get(*pick).map_or_else(|| name.trim().to_string(), |rule| rule.name.clone())
 }
 
-#[derive(Clone)]
-struct NamePrompt {
-    name: String,
-    renaming: bool,
-}
-
-#[derive(Clone, Default)]
-struct PanelState {
-    selected: String,
-    prompt: Option<NamePrompt>,
-    confirming_delete: bool,
-    error: Option<&'static str>,
-}
-
-fn panel_id() -> egui::Id {
-    egui::Id::unique("personal_sheet_rules_panel")
-}
-
-fn rule_manager(d: &mut Dialog) -> Option<&mut Sm> {
-    match &mut d.kind {
-        Kind::Sheet(sm @ Sm::Rules { .. }) => Some(sm),
-        _ => None,
-    }
-}
+use crate::tool_form::presets::{NamePrompt, PersonalState};
 
 /// One section above the Sheet Metal Rules manager's fields. Only the library is kept in the
 /// preferences; the selection, errors and the naming prompt belong to this dialog.
-pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc: &Document, reset: bool) {
-    let Some(sm) = rule_manager(d) else { return };
-    let id = panel_id();
-    let mut state = if reset { PanelState::default() } else { ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default() };
-    ui_kit::section(ui, "personal_sheet_rules", "sheet.personal_rules.title", false, |ui| {
-        ui.label(tr("sheet.personal_rules.scope"));
-        crate::dialogs::form_row(ui, "sheet.personal_rules.rule", |ui| {
-            let before = library.find(&state.selected).map_or(0, |index| index + 1);
-            let mut selected = before;
-            let dirty = library.modified(&state.selected, sm, doc);
-            let display = library.find(&state.selected).and_then(|index| library.0.get(index)).map_or_else(
-                || tr("sheet.personal_rules.select").to_string(),
-                |rule| {
-                    if dirty { format!("* {}", rule.name) } else { rule.name.clone() }
-                },
-            );
-            let height = ui_kit::row_height();
-            let width = (ui.available_width() - height - ui.spacing().item_spacing.x).max(1.0);
-            ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let response = ui_kit::dropdown_menu(ui, "personal_sheet_rule_choice", &display, |ui| {
-                    let placeholder = ui_kit::list_picker(ui, "personal_sheet_rules_select", tr("sheet.personal_rules.select"), selected == 0);
-                    if placeholder.clicked() {
-                        selected = 0;
-                    }
-                    crate::scenario::publish_handle(
-                        &format!("dialog:sheet.personal_rules.rule:{}", tr("sheet.personal_rules.select")),
-                        placeholder.rect.center(),
-                    );
-                    for (index, rule) in library.0.iter().enumerate() {
-                        let option = ui_kit::list_picker(ui, &format!("personal_sheet_rule_{index}"), &rule.name, selected == index + 1);
-                        if option.clicked() {
-                            selected = index + 1;
-                        }
-                        crate::scenario::publish_handle(&format!("dialog:sheet.personal_rules.rule:{}", rule.name), option.rect.center());
-                    }
-                });
-                response.widget_info(|| {
-                    let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), tr("sheet.personal_rules.rule"));
-                    info.current_text_value = Some(display.clone());
-                    info
-                });
-            });
-            if selected != before {
-                let rule = selected.checked_sub(1).and_then(|index| library.0.get(index));
-                state.selected = rule.map_or_else(String::new, |rule| rule.name.clone());
-                state.error = rule.and_then(|rule| rule.recall(sm, doc).err());
-                state.prompt = None;
-                state.confirming_delete = false;
-            }
-            let modified = library.modified(&state.selected, sm, doc);
-            ui.add_enabled_ui(modified, |ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::hover());
-                let save = ui_kit::icon_button_at(ui, rect, "save", tr("sheet.personal_rules.overwrite"));
-                crate::scenario::publish_target("dialog:sheet.personal_rules:overwrite", save.rect);
-                if save.clicked() {
-                    state.error = library.overwrite(&state.selected, sm, doc).err();
-                    state.confirming_delete = false;
-                }
-            });
-        });
-        let chosen = library.find(&state.selected);
-        // Each button is also a handle (`dialog:sheet.personal_rules:<action>`) for scenarios and the
-        // control channel.
-        let button = |ui: &mut egui::Ui, action: &str, label: &str, enabled: bool| {
-            let response = ui_kit::button(ui, label, ui_kit::Button::Enabled(enabled));
-            crate::scenario::publish_handle(&format!("dialog:sheet.personal_rules:{action}"), response.rect.center());
-            response.clicked()
-        };
-        ui.horizontal_wrapped(|ui| {
-            if button(ui, "save", tr("sheet.personal_rules.save"), true) {
-                state.prompt = Some(NamePrompt { name: shown_name(sm, doc), renaming: false });
-                state.error = None;
-                state.confirming_delete = false;
-            }
-            if button(ui, "rename", tr("sheet.personal_rules.rename"), chosen.is_some()) {
-                state.prompt = Some(NamePrompt { name: state.selected.clone(), renaming: true });
-                state.error = None;
-                state.confirming_delete = false;
-            }
-            if button(ui, "delete", tr("sheet.personal_rules.delete"), chosen.is_some()) {
-                state.confirming_delete = true;
-                state.error = None;
-            }
-        });
-        if state.confirming_delete {
-            ui.label(tr("sheet.personal_rules.delete_prompt"));
-            ui.horizontal_wrapped(|ui| {
-                if button(ui, "confirm_delete", tr("sheet.personal_rules.confirm_delete"), true) {
-                    if let Some(index) = library.find(&state.selected) {
-                        library.0.remove(index);
-                    }
-                    state = PanelState::default();
-                }
-                if ui_kit::button(ui, tr("ui.cancel"), ui_kit::Button::Normal).clicked() {
-                    state.confirming_delete = false;
-                }
-            });
+pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut Dialog, library: &mut Library, doc: &Document) {
+    let Kind::Sheet(sm @ Sm::Rules { .. }) = &mut d.kind else { return };
+    if !host.expanded("personal_sheet_rules", "sheet.personal_rules.title", false) {
+        return;
+    }
+    let state = d.personal_presets.get_or_insert_with(Default::default);
+    let intent = crate::tool_form::presets::personal(
+        host,
+        crate::tool_form::presets::Personal {
+            prefix: "sheet.personal_rules",
+            label: "rule",
+            count: library.0.len(),
+            name: &|index| library.0.get(index).map(|item| item.name.as_str()),
+            active: library.find(&state.selected),
+            selected: &state.selected,
+            modified: library.modified(&state.selected, sm, doc),
+            confirming: state.confirming_delete,
+            error: state.error.filter(|_| state.prompt.is_none()),
+        },
+    );
+    if let Some(selected) = intent.select
+        && selected != state.selected
+    {
+        state.selected = selected;
+        state.error = library.find(&state.selected).and_then(|index| library.0.get(index)).and_then(|item| item.recall(sm, doc).err());
+        state.prompt = None;
+        state.confirming_delete = false;
+    }
+    if intent.overwrite {
+        state.error = library.overwrite(&state.selected, sm, doc).err();
+        state.confirming_delete = false;
+    }
+    if intent.save || intent.rename {
+        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { shown_name(sm, doc) }, renaming: intent.rename });
+        state.error = None;
+        state.confirming_delete = false;
+    }
+    if intent.delete {
+        state.confirming_delete = true;
+        state.error = None;
+    }
+    if intent.confirm {
+        if let Some(index) = library.find(&state.selected) {
+            library.0.remove(index);
         }
-        if state.prompt.is_none()
-            && let Some(error) = state.error
-        {
-            ui_kit::text(ui, tr(error), Text::Report("personal_sheet_rules_error", true));
-        }
-    });
-    ui.ctx().data_mut(|data| data.insert_temp(id, state));
+        **state = PersonalState::default();
+    } else if intent.cancel {
+        state.confirming_delete = false;
+    }
 }
 
 /// Global shortcuts run before dialogs. A pending name prompt owns their keyboard even when
 /// Escape has already left its text field. Stale state cannot block other tools.
-pub(crate) fn name_prompt_open(ctx: &egui::Context, dialog: Option<&Dialog>) -> bool {
-    dialog.is_some_and(|d| matches!(&d.kind, Kind::Sheet(Sm::Rules { .. })))
-        && ctx.data_mut(|data| data.get_temp::<PanelState>(panel_id())).is_some_and(|state| state.prompt.is_some())
+pub(crate) fn name_prompt_open(dialog: Option<&Dialog>) -> bool {
+    dialog
+        .is_some_and(|d| matches!(&d.kind, Kind::Sheet(Sm::Rules { .. })) && d.personal_presets.as_ref().is_some_and(|state| state.prompt.is_some()))
 }
 
 /// Drawn after the manager's card, so the prompt owns input and its footer handles. `true` also
 /// covers the prompt's frame: its Enter and Cancel never reach the manager.
 pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Library, doc: &Document) -> bool {
-    let Some(sm) = rule_manager(d) else { return false };
-    let id = panel_id();
-    let mut state = ctx.data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default();
-    let Some(mut prompt) = state.prompt.take() else { return false };
-    let title = tr(if prompt.renaming { "sheet.personal_rules.rename" } else { "sheet.personal_rules.save" });
+    let Kind::Sheet(sm @ Sm::Rules { .. }) = &mut d.kind else { return false };
+    let Some(mut prompt) = d.personal_presets.as_mut().and_then(|state| state.prompt.take()) else { return false };
+    let state = d.personal_presets.get_or_insert_with(Default::default);
+    let title = tr_by_id(if prompt.renaming { "sheet.personal_rules.rename" } else { "sheet.personal_rules.save" });
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("personal_sheet_rule_name"), "save", title)
-        .actions(if prompt.renaming { tr("sheet.personal_rules.rename") } else { solidcraft_ui_text::tr_label("Save") }, "Cancel", None)
+        .actions(if prompt.renaming { tr!("sheet.personal_rules.rename") } else { solidcraft_ui_text::tr_label("Save") }, "Cancel", None)
         .show(ctx, true, |ui| {
-            ui_kit::row(ui, "sheet.personal_rules.name", |ui| ui_kit::focused_text_field(ui, &mut prompt.name, tr("sheet.personal_rules.name_hint")));
+            ui_kit::row(ui, "sheet.personal_rules.name", |ui| {
+                ui_kit::focused_text_field(ui, &mut prompt.name, tr!("sheet.personal_rules.name_hint"))
+            });
             // Keep an over-long name for a clear error, but bound what the prompt holds.
             if prompt.name.len() > MAX_EXPRESSION {
                 let end = prompt.name.char_indices().map(|(index, _)| index).take_while(|index| *index <= MAX_EXPRESSION).last().unwrap_or(0);
                 prompt.name.truncate(end);
             }
             if let Some(error) = state.error {
-                ui_kit::text(ui, tr(error), Text::Report("personal_sheet_rules_name_error", true));
+                ui_kit::text(ui, tr_by_id(error), Text::Report("personal_sheet_rules_name_error", true));
             }
         });
     ctx.input_mut(|input| {
@@ -575,7 +524,7 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     } else {
         state.prompt = Some(prompt);
     }
-    ctx.data_mut(|data| data.insert_temp(id, state));
+
     true
 }
 

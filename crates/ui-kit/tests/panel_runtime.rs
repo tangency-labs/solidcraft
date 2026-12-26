@@ -162,7 +162,7 @@ impl PanelController for StubController {
     }
 
     fn presentation(&self) -> PanelPresentation {
-        PanelPresentation { title: self.title.clone(), icon: "list".into(), status: None, attention: false, actions: Vec::new() }
+        PanelPresentation { title: self.title.clone(), icon: "list".into(), status: None, attention: false, actions: Vec::new(), menu_heading: None }
     }
 
     fn prepare_lifecycle(&self, _event: &LifecycleEvent) -> PanelResult<()> {
@@ -639,4 +639,88 @@ fn layout_save_and_restore_via_panel_layout_store() {
         let new_card = restored_frame.layout.sections.iter().find(|c| c.section == sec(s)).unwrap();
         assert_eq!(new_card.outer, old_card.outer, "restored rect mismatch for {s}");
     }
+}
+
+/// #34983: clicking a panel's Panel actions (`...`) button or a section's tab overflow button
+/// while its own menu is already open must toggle the menu closed, while clicking another
+/// panel's `...` button switches directly to that panel's menu.
+#[test]
+fn panel_menu_and_tab_overflow_buttons_toggle_closed_on_second_click() {
+    let mut host = TestHost::new(false, None, StubProbe::default());
+    host.dispatch(vec![open_in_zone("menu-a", "sec-a", Zone::Left, 0), open_in_zone("menu-b", "sec-b", Zone::Right, 0)]).unwrap();
+    host.frame(Vec::new());
+
+    // 1. Open menu-a, then click menu-a's `...` button again -> must close.
+    let opened = host.open_menu(id("menu-a"));
+    assert!(opened.menu_bounds.is_some());
+    host.click(HostControlTarget::Pointer(HostPointerTarget::Menu { instance: id("menu-a") }));
+    host.frame(Vec::new());
+    let closed = host.frame(Vec::new());
+    assert!(closed.menu_bounds.is_none(), "clicking the same panel's `...` button again must close its menu");
+
+    // 2. Clicking menu-a's `...` button a third time must reopen it.
+    let reopened = host.open_menu(id("menu-a"));
+    assert!(reopened.menu_bounds.is_some());
+
+    // 3. Clicking menu-b's `...` button while menu-a's menu is open must switch to menu-b's menu.
+    let switched = host.open_menu(id("menu-b"));
+    assert!(switched.menu_bounds.is_some());
+    assert!(
+        switched.controls.iter().any(|c| matches!(&c.target, HostControlTarget::Shared { instance, .. } if instance == &id("menu-b"))),
+        "clicking another panel's `...` button must open that panel's menu"
+    );
+
+    // 4. Pressing on menu-b's `...`, dragging off, and releasing elsewhere must leave it closed,
+    //    and a subsequent click on menu-b's `...` must reopen it.
+    let pos_b = host.control_center(&HostControlTarget::Pointer(HostPointerTarget::Menu { instance: id("menu-b") }));
+    host.frame(vec![egui::Event::PointerMoved(pos_b)]);
+    host.frame(vec![egui::Event::PointerButton {
+        pos: pos_b,
+        pressed: true,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let away = egui::pos2(640.0, 360.0);
+    host.frame(vec![egui::Event::PointerMoved(away)]);
+    host.frame(vec![egui::Event::PointerButton {
+        pos: away,
+        pressed: false,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let after_drag_away = host.frame(Vec::new());
+    assert!(after_drag_away.menu_bounds.is_none(), "pressing on `...` and releasing away must leave the menu closed");
+    let reopened_b = host.open_menu(id("menu-b"));
+    assert!(reopened_b.menu_bounds.is_some(), "next click after drag-away release must reopen the menu");
+
+    // 5. Close menu-b, then test TabOverflow toggle on a crowded tabbed section.
+    host.click(HostControlTarget::Pointer(HostPointerTarget::Menu { instance: id("menu-b") }));
+    host.frame(Vec::new());
+    assert!(host.frame(Vec::new()).menu_bounds.is_none());
+
+    let mut join_tabs = Vec::new();
+    for i in 1..=6 {
+        join_tabs.push(Mutation::Open {
+            kind: PanelKind::new("ext.panel").unwrap(),
+            instance: id(&format!("tab-{i}")),
+            destination: Some(Destination::JoinTab { section: sec("sec-a"), index: i }),
+        });
+    }
+    host.dispatch(join_tabs).unwrap();
+    host.frame(Vec::new());
+    let overflow_target = HostControlTarget::Pointer(HostPointerTarget::TabOverflow { section: sec("sec-a") });
+    host.click(overflow_target.clone());
+    host.frame(Vec::new());
+    let overflow_open = host.frame(Vec::new());
+    assert!(overflow_open.menu_bounds.is_some(), "clicking TabOverflow must open the tab overflow menu");
+
+    host.click(overflow_target.clone());
+    host.frame(Vec::new());
+    let overflow_closed = host.frame(Vec::new());
+    assert!(overflow_closed.menu_bounds.is_none(), "clicking TabOverflow a second time must close its menu");
+
+    host.click(overflow_target);
+    host.frame(Vec::new());
+    let overflow_reopened = host.frame(Vec::new());
+    assert!(overflow_reopened.menu_bounds.is_some(), "clicking TabOverflow a third time must reopen its menu");
 }

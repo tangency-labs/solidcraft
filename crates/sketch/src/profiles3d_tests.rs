@@ -1,7 +1,8 @@
 //! Tests for planar 3D loop detection (#741): the pyramid of the issue report, skew loops,
 //! nesting, tolerance, and the no-duplication rule against the 2D profiles.
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_geom::det::DetMath;
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::model::{CurveKind, Sketch};
@@ -15,9 +16,12 @@ fn wire(id: &str, pts: &[Vec3]) -> crate::wire::Wire {
         space: WireSpace::Component,
         link: None,
         fit: Vec::new(),
+        ink_diameter: None,
+        ink_color: None,
         arc: None,
         control: None,
         exact: Vec::new(),
+        blend: None,
     }
 }
 
@@ -266,9 +270,9 @@ fn many_curves_in_a_planar_3d_loop_finds_profile() {
             let t0 = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
             let t1 = 2.0 * std::f64::consts::PI * ((i + 1) as f64) / (n as f64);
             let tm = 0.5 * (t0 + t1);
-            let p0 = Vec3 { x: r * t0.cos(), y: 0.0, z: r * t0.sin() };
-            let pm = Vec3 { x: r * tm.cos(), y: 0.0, z: r * tm.sin() };
-            let p1 = Vec3 { x: r * t1.cos(), y: 0.0, z: r * t1.sin() };
+            let p0 = Vec3 { x: r * t0.det_cos(), y: 0.0, z: r * t0.det_sin() };
+            let pm = Vec3 { x: r * tm.det_cos(), y: 0.0, z: r * tm.det_sin() };
+            let p1 = Vec3 { x: r * t1.det_cos(), y: 0.0, z: r * t1.det_sin() };
             sk.add_drawn_wire_in(&[p0, pm, p1], WireSpace::Component).unwrap();
         }
         let ps = find_planar_3d_profiles(&sk, Plane::XY);
@@ -295,8 +299,8 @@ fn tilted_non_circular_loop_with_many_curves_is_a_profile() {
             let pts: Vec<Vec3> = (0..5)
                 .map(|s| {
                     let t = t0 + (t1 - t0) * (s as f64) / 4.0;
-                    let r = 60.0 * (1.0 + 0.3 * (3.0 * t).cos());
-                    let (u, v) = (r * t.cos(), r * t.sin());
+                    let r = 60.0 * (1.0 + 0.3 * (3.0 * t).det_cos());
+                    let (u, v) = (r * t.det_cos(), r * t.det_sin());
                     x_dir * u + y_dir * v
                 })
                 .collect();
@@ -318,7 +322,7 @@ fn planar_loop_of_over_two_thousand_segments_is_a_profile() {
     let steps = curves * (fit - 1) * per_span;
     let at = |k: usize| {
         let t = 2.0 * std::f64::consts::PI * (k % steps) as f64 / steps as f64;
-        Vec3 { x: 50.0 * t.cos(), y: 0.0, z: 50.0 * t.sin() }
+        Vec3 { x: 50.0 * t.det_cos(), y: 0.0, z: 50.0 * t.det_sin() }
     };
     let per_curve = (fit - 1) * per_span;
     for c in 0..curves {
@@ -375,7 +379,7 @@ fn a_loop_after_a_long_open_wire_still_spans_its_plane() {
     let helix: Vec<Vec3> = (0..40)
         .map(|i| {
             let t = f64::from(i) * 0.3;
-            Vec3 { x: 10.0 * t.cos(), y: 10.0 * t.sin(), z: 2.0 * t }
+            Vec3 { x: 10.0 * t.det_cos(), y: 10.0 * t.det_sin(), z: 2.0 * t }
         })
         .collect();
     sk.wires.push(wire("helix", &helix));
@@ -398,4 +402,131 @@ fn nothing_without_3d_wires() {
     assert!(find_planar_3d_profiles(&sk, Plane::XY).is_empty());
     sk.view.three_d = true;
     assert!(find_planar_3d_profiles(&sk, Plane::XY).is_empty());
+}
+
+/// A 3D sketch of open polylines and splines in z = 0: each list of points one drawn curve, a
+/// line through two points and a spline through more, `w1`, `w2`… in order.
+fn drawn_flat(curves: &[&[[f64; 2]]]) -> Sketch {
+    let mut sk = Sketch::new();
+    sk.view.three_d = true;
+    for pts in curves {
+        let pts: Vec<Vec3> = pts.iter().map(|[x, y]| Vec3 { x: *x, y: *y, z: 0.0 }).collect();
+        sk.add_drawn_wire_in(&pts, WireSpace::Component).unwrap();
+    }
+    sk
+}
+
+/// The sides of the square of half side `h` about the origin.
+fn square_sides(h: f64) -> [[[f64; 2]; 2]; 4] {
+    [[[-h, -h], [h, -h]], [[h, -h], [h, h]], [[h, h], [-h, h]], [[-h, h], [-h, -h]]]
+}
+
+/// Two splines from (−20, 0) to (12, 0), each the other's mirror image in the x axis, that cross
+/// at (4, 0): a figure eight.
+const EIGHT: [[[f64; 2]; 5]; 2] =
+    [[[-20.0, 0.0], [-8.0, 8.0], [4.0, 0.0], [8.0, -4.0], [12.0, 0.0]], [[-20.0, 0.0], [-8.0, -8.0], [4.0, 0.0], [8.0, 4.0], [12.0, 0.0]]];
+
+/// A loop says whether it runs along the whole of each of its curves (#32026: a solid loft takes
+/// the whole curves). Drawn curves that meet only at their ends do: lines, splines, arcs met
+/// tangentially, one closed spline.
+#[test]
+fn a_loop_of_curves_that_meet_at_their_ends_uses_them_whole() {
+    let whole = |sk: &Sketch, what: &str| {
+        let ps = find_planar_3d_profiles(sk, Plane::XY);
+        assert_eq!(ps.len(), 1, "{what}: {:?}", ps.iter().map(|p| (&p.outer_curves, p.area)).collect::<Vec<_>>());
+        assert!(ps[0].outer_whole && ps[0].holes_whole.is_empty(), "{what}");
+    };
+    let sides = square_sides(10.0);
+    whole(&drawn_flat(&sides.each_ref().map(|s| &s[..])), "a square of lines");
+    whole(&drawn_flat(&[&[[-10.0, 0.0], [-4.0, 7.0], [5.0, 6.0], [10.0, 0.0]], &[[10.0, 0.0], [-10.0, 0.0]]]), "a spline and its chord");
+    whole(&drawn_flat(&[&[[10.0, 0.0], [0.0, 8.0], [-10.0, 0.0], [0.0, -8.0], [10.0, 0.0]]]), "one closed spline");
+    // A slot: two half circles of radius 5 tangent to the lines between them.
+    let at = |x: f64, y: f64| Vec3 { x, y, z: 0.0 };
+    let mut slot = drawn_flat(&[&[[0.0, 5.0], [40.0, 5.0]], &[[40.0, -5.0], [0.0, -5.0]]]);
+    slot.add_drawn_arc_in(&[at(40.0, 5.0), at(45.0, 0.0), at(40.0, -5.0)], WireSpace::Component).unwrap();
+    slot.add_drawn_arc_in(&[at(0.0, -5.0), at(-5.0, 0.0), at(0.0, 5.0)], WireSpace::Component).unwrap();
+    whole(&slot, "a slot");
+}
+
+/// Curves that cross each other or themselves, or run on past the loop, are not used whole; a
+/// curve another one ends on is, where the loop goes on along it.
+#[test]
+fn a_loop_of_parts_of_curves_says_so() {
+    let sides = square_sides(10.0);
+    let with = |more: &[&[[f64; 2]]]| -> Sketch { drawn_flat(&sides.iter().map(|s| &s[..]).chain(more.iter().copied()).collect::<Vec<_>>()) };
+    let found = |sk: &Sketch| {
+        let ps = find_planar_3d_profiles(sk, Plane::XY);
+        assert!(!ps.is_empty());
+        ps
+    };
+
+    // A square halved by a line, ending on its sides or running past them: each half has half of
+    // two sides.
+    for y in [10.0, 15.0] {
+        let halves = found(&with(&[&[[0.0, -y], [0.0, y]]]));
+        assert_eq!(halves.len(), 2);
+        assert!(halves.iter().all(|p| !p.outer_whole && (p.area - 200.0).abs() < 1e-6), "a line to {y}");
+    }
+    // The figure eight's lobe, and the lobe of one spline that crosses itself.
+    let lobe = found(&drawn_flat(&EIGHT.each_ref().map(|s| &s[..])));
+    assert!(lobe.iter().all(|p| !p.outer_whole && p.outer_curves.len() == 2), "two splines that cross");
+    let own = [[12.0, 0.0], [8.0, 6.0], [0.0, 0.0], [-5.0, -4.0], [-8.0, 0.0], [-5.0, 4.0], [0.0, 0.5], [8.0, -6.0], [12.0, 0.0]];
+    assert!(found(&drawn_flat(&[&own])).iter().all(|p| !p.outer_whole), "a spline that crosses itself");
+    // A half disc cut by a line across it: the cap above the line has part of the arc and of the
+    // line, the band below it two parts of the arc.
+    let mut cap = drawn_flat(&[&[[-10.0, 0.0], [10.0, 0.0]], &[[-12.0, 5.0], [12.0, 5.0]]]);
+    let at = |x: f64, y: f64| Vec3 { x, y, z: 0.0 };
+    cap.add_drawn_arc_in(&[at(-10.0, 0.0), at(0.0, 10.0), at(10.0, 0.0)], WireSpace::Component).unwrap();
+    assert!(found(&cap).iter().all(|p| !p.outer_whole), "an arc cut by a line");
+
+    // A triangle on the middle of the square's right side: the square has all of that side, in
+    // three parts, the triangle one part of it.
+    let ps = found(&with(&[&[[10.0, -5.0], [18.0, 0.0]], &[[18.0, 0.0], [10.0, 5.0]]]));
+    assert_eq!(ps.len(), 2, "{:?}", ps.iter().map(|p| (&p.outer_curves, p.area)).collect::<Vec<_>>());
+    for p in &ps {
+        assert_eq!(p.outer_whole, (p.area - 400.0).abs() < 1e-6, "{:?} {}", p.outer_curves, p.area);
+    }
+
+    // The figure eight as the holes of a square round it: the square whole, no hole.
+    let big = square_sides(30.0);
+    let ps = found(&drawn_flat(&big.iter().map(|s| &s[..]).chain(EIGHT.iter().map(|s| &s[..])).collect::<Vec<_>>()));
+    let framed = ps.iter().find(|p| !p.hole_curves.is_empty()).expect("a square with holes");
+    assert!(framed.outer_whole);
+    assert_eq!(framed.holes_whole.len(), framed.hole_curves.len());
+    assert!(framed.holes_whole.iter().all(|w| !w), "{:?}", framed.holes_whole);
+}
+
+/// #36574: a saved Patch keeps its loops by number, so exact arcs must not move their loop ahead
+/// of the loops drawn before it.
+#[test]
+fn loops_of_exact_arcs_are_listed_in_drawing_order() {
+    let v = |x: f64, y: f64| Vec3 { x, y, z: 0.0 };
+    let draw_square = |sk: &mut Sketch| {
+        let c = [v(-20.0, -20.0), v(20.0, -20.0), v(20.0, 20.0), v(-20.0, 20.0)];
+        for k in 0..4 {
+            sk.add_drawn_wire_in(&[c[k], c[(k + 1) % 4]], WireSpace::Component).unwrap();
+        }
+    };
+    let draw_circle = |sk: &mut Sketch| {
+        sk.add_drawn_arc_in(&[v(5.0, 0.0), v(0.0, 5.0), v(-5.0, 0.0)], WireSpace::Component).unwrap();
+        sk.add_drawn_arc_in(&[v(-5.0, 0.0), v(0.0, -5.0), v(5.0, 0.0)], WireSpace::Component).unwrap();
+    };
+    let areas = |square_first: bool| {
+        let mut sk = Sketch::new();
+        sk.view.three_d = true;
+        if square_first {
+            draw_square(&mut sk);
+            draw_circle(&mut sk);
+        } else {
+            draw_circle(&mut sk);
+            draw_square(&mut sk);
+        }
+        find_planar_3d_profiles(&sk, Plane::XY).iter().map(|p| p.area).collect::<Vec<_>>()
+    };
+    // The hole is the disc of radius 5, 25π, and the square is 40 × 40.
+    let disc = 25.0 * std::f64::consts::PI;
+    for (got, want) in [(areas(true), [1600.0 - disc, disc]), (areas(false), [disc, 1600.0 - disc])] {
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{got:?}, expected {want:?}");
+    }
 }

@@ -395,6 +395,8 @@ impl GpuJob {
             lens: self.lens,
             lighting: self.lighting,
             exposure_ev,
+            live_preview: false,
+            no_previews: false,
         };
         options.validate().map_err(|e| DocError::Invalid(e.to_string()))?;
         Ok(options)

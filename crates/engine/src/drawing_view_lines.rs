@@ -5,14 +5,16 @@
 //! on paper. There, an edge that is a circle, or part of one, in a plane parallel to the view is
 //! drawn as its exact arc ([`exact_arcs`]), cut where the mesh says its visibility changes.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
-use solidcraft_geom::paper::{Dashes, Group, Item, MAX_RECORDS, ObjectKind};
+use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, MAX_SIDE_MM, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
@@ -22,7 +24,7 @@ use solidcraft_kernel::hlr::{self, Source, Visibility};
 use super::ShownSet;
 use super::exact::{self, Fallback, PreparedBodies};
 use super::threads::{ThreadLine, threads};
-use crate::mesh_lines::{self, Ask, Origin, Owner, Refused, Scene, View};
+use crate::mesh_lines::{self, Ask, Origin, Owner, Placed, Refused, View};
 use crate::params::bad;
 use crate::{Result, Session};
 
@@ -33,6 +35,48 @@ pub const CHORD_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0;
 /// The finest chord the mesh is asked for, in model millimetres: the view DXF's floor. There is no
 /// coarsest, so a small-scale view (below 1:100) keeps its chord on paper.
 pub const MIN_MODEL_CHORD_MM: f64 = 0.0001;
+/// Largest coordinate and radius a view-local paper arc may have so it still passes
+/// [`solidcraft_geom::paper::check_path`] once placed anywhere on a sheet (`±MAX_SIDE_MM`).
+const MAX_VIEW_ARC_MM: f64 = MAX_COORDINATE_MM - MAX_SIDE_MM;
+
+/// Whether `seg` is a circular arc whose centre and radius fit inside the paper scene's coordinate
+/// bound at every valid sheet placement (non-arc segments always return true). An arc past this
+/// (such as a shallow ellipse from an off-axis section cut, or a large-radius arc magnified in a
+/// detail view) is drawn as chords instead (#34580).
+pub(crate) fn paper_arc_fits(seg: &Seg2) -> bool {
+    !matches!(seg, Seg2::Arc { .. }) || seg.check(MAX_VIEW_ARC_MM).is_ok()
+}
+
+/// Deepest halving when flattening an oversized paper arc into chords (4096 chords max).
+const MAX_ARC_HALVINGS: u32 = 12;
+
+/// Chords of `seg` added to `path`, each within `chord` mm of the arc without raising the
+/// tolerance to `radius * 1e-6` as [`Seg2Geom::polyline`] does. Returns `true` when every chord
+/// meets `chord` mm within [`MAX_ARC_HALVINGS`].
+pub(crate) fn flatten_paper_arc(seg: Seg2, chord: f64, path: &mut Vec<Seg2>) -> bool {
+    flatten_paper_arc_depth(seg, chord, 0, path)
+}
+
+fn flatten_paper_arc_depth(seg: Seg2, chord: f64, depth: u32, path: &mut Vec<Seg2>) -> bool {
+    let Seg2::Arc { sweep, .. } = seg else {
+        path.push(seg);
+        return true;
+    };
+    let (a, b) = (seg.start(), seg.end());
+    let mid = seg.point_at(0.5);
+    let sag = mid.dist(a.lerp(b, 0.5));
+    if sweep.abs() <= std::f64::consts::PI && sag <= chord {
+        path.push(Seg2::Line { a, b });
+        return true;
+    }
+    if depth >= MAX_ARC_HALVINGS {
+        path.push(Seg2::Line { a, b });
+        return false;
+    }
+    let (first, second) = seg.split_half();
+    let one = flatten_paper_arc_depth(first, chord, depth + 1, path);
+    flatten_paper_arc_depth(second, chord, depth + 1, path) && one
+}
 
 /// One source's lines in a view: a placed body's edge or silhouette.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +117,8 @@ pub struct Lines {
 /// from the mesh.
 #[derive(Clone, Debug, Default)]
 pub struct Made {
+    /// Omitted hidden edges of exact bodies, for picking only.
+    pub(crate) covered_edges: Vec<(usize, Source, Seg2)>,
     pub exact: usize,
     pub from_mesh: BTreeMap<Fallback, usize>,
     /// Edges of the bodies drawn exact that came from the mesh: splits between two faces of one
@@ -103,6 +149,8 @@ pub struct Stats {
     pub segments: usize,
     /// Bodies the view prepared for its exact lines; an earlier view of its sheet lent it the rest.
     pub prepared: usize,
+    /// Scenes the view had `hlr` draw for its exact lines; it took the rest as drawn before.
+    pub scenes: usize,
     pub prepare_ms: f64,
     pub projection_ms: f64,
     pub occlusion_ms: f64,
@@ -161,19 +209,24 @@ fn lines_with(
         return Err(bad(cmd, ONE_NAME));
     }
     // The edges a view draws are the display mesh's, the same rule the mesh projection follows.
-    let ask = Ask { tangent_edges: request.tangent_edges, sources: true };
-    let drawn = exact::lines(&placed, shown, frame, request, opts, &|item| mesh_lines::drawn_edges(&item.body.mesh(), ask), prepared)
-        .ok_or_else(|| bad(cmd, refused(Refused::Cancelled)))?;
+    let ask = Ask { tangent_edges: request.tangent_edges, sources: true, tangent_joins: true };
+    let drawn =
+        exact::lines(&placed, shown, frame, request, opts, &|item| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask), prepared)
+            .ok_or_else(|| bad(cmd, refused(Refused::Cancelled)))?;
     let mut made = Made { uncertain: drawn.uncertain, split_edges: drawn.split.len(), ..Made::default() };
     let split: BTreeSet<(usize, usize)> = drawn.split.into_iter().collect();
     let mut stats = Stats {
         bodies: placed.len(),
         prepared: drawn.prepared,
+        scenes: drawn.scenes,
         prepare_ms: drawn.prepare_ms,
         projection_ms: drawn.projection_ms,
         occlusion_ms: drawn.occlusion_ms,
         ..Stats::default()
     };
+    // A later refusal can have sent an entire body to the mesh projection.
+    made.covered_edges = drawn.covered_edges;
+    made.covered_edges.retain(|(i, _, _)| drawn.drawn.get(*i).is_some_and(|lines| lines.is_ok()));
     let mut covered = drawn.covered;
     let mut out = Vec::new();
     let mut from_mesh = vec![false; placed.len()];
@@ -197,7 +250,7 @@ fn lines_with(
             let body = owner.placement as usize;
             from_mesh.get(body) == Some(&true) || matches!(owner.origin, Origin::Edge(edge) if split.contains(&(body, edge as usize)))
         };
-        let meshed = meshed(s, shown, frame, request, model_chord_mm, &keep, cmd)?;
+        let meshed = meshed(&placed, shown, frame, request, model_chord_mm, &keep, prepared, cmd)?;
         out.extend(meshed.lines);
         covered += meshed.covered;
         stats = Stats {
@@ -222,40 +275,84 @@ fn lines_with(
 
 /// The lines the mesh projection draws whose owners `keep` takes, each tested against every shown
 /// body's mesh, with what was covered and what it cost. `model_chord_mm` is the chord the meshes
-/// are asked for.
+/// are asked for; they come from `prepared` when the view before asked for the same ones, and stay
+/// there for the next.
+#[allow(clippy::too_many_arguments)]
 fn meshed(
-    s: &Session,
+    placed: &[Placed<'_>],
     shown: &ShownSet,
     frame: &ViewFrame,
     request: &LineRequest,
     model_chord_mm: f64,
     keep: &dyn Fn(Owner) -> bool,
+    prepared: &mut PreparedBodies,
     cmd: &str,
 ) -> Result<Lines> {
     let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
     let started = web_time::Instant::now();
-    let names: BTreeSet<&str> = shown.bodies.iter().filter_map(|b| shown.body(b)).map(|b| b.name.as_str()).collect();
-    let mut scene = mesh_lines::prepare(
-        s,
-        &shown.state,
-        cmd,
-        model_chord_mm,
-        Ask { tangent_edges, sources: true },
-        |b| names.contains(b.name.as_str()),
-        refused,
-    )?;
-    let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
-    if scene.placements.len() != shown.bodies.len() {
-        return Err(bad(cmd, ONE_NAME));
-    }
-    // The scene places the shown bodies in the shown set's order, one placement each.
-    for (placement, body) in scene.placements.iter_mut().zip(&shown.bodies) {
-        placement.reference = body.reference;
-    }
-    scene.reference_hides_model = reference_hides_model;
+    let of = exact::MeshesOf::new(shown, placed, model_chord_mm, tangent_edges);
+    let has_reference = shown.bodies.iter().any(|body| body.reference);
+    let want_hidden = hidden || (has_reference && reference_hidden);
+    // A section can clip its edges and a reference can change which parts hide others.
+    // Only a plain model view uses the saved intervals, and only in the state that made them.
+    let cacheable = shown.section_edges.is_empty()
+        && shown.cut.is_empty()
+        && shown.uncut.is_none()
+        && shown.closed.is_none()
+        && !has_reference
+        && prepared.serves(&shown.state);
+    let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis()));
+    let saved = key.as_ref().and_then(|key| prepared.projection(key));
+    let (drawing, sources, prepare_ms) = if let Some(view) = saved {
+        let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
+        let drawing = view.intervals.replay(want_hidden).map_err(|e| bad(cmd, refused(e)))?;
+        (drawing, view.sources.clone(), prepare_ms)
+    } else {
+        let (mut scene, index) = prepared.meshes(&shown.state, of, |kept| {
+            let ask = Ask { tangent_edges, sources: true, tangent_joins: true };
+            let scene = mesh_lines::prepare_placed_kept(placed, cmd, model_chord_mm, ask, refused, kept)?;
+            let index = mesh_lines::index_kept(&scene, &[], &mut kept.index).map_err(|e| bad(cmd, refused(e)))?;
+            Ok((scene, index))
+        })?;
+        let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
+        if scene.placements.len() != shown.bodies.len() {
+            return Err(bad(cmd, ONE_NAME));
+        }
+        // The scene places the shown bodies in the shown set's order, one placement each.
+        for (placement, body) in scene.placements.iter_mut().zip(&shown.bodies) {
+            placement.reference = body.reference;
+            if let Some(omit) = shown.section_edges.get(&body.index) {
+                omit.show_wall_edges(&mut placement.visibility, &mut placement.tangent);
+                for edge in &omit.omitted {
+                    if let Some(slot) = placement.visibility.get_mut(*edge) {
+                        *slot = false;
+                    }
+                }
+                placement.edge_clips.clone_from(&omit.partial);
+                placement.silhouette_clips.clone_from(&omit.silhouettes);
+                // Treat the suppressed joins as accounted for so the mesh cannot draw them again
+                // as silhouettes where a face of the cut is seen edge-on.
+                placement.joins.extend(&omit.faces);
+                placement.joins.sort_unstable();
+                placement.joins.dedup();
+            }
+        }
+        scene.reference_hides_model = reference_hides_model;
+        let view = View::orthographic(&frame.basis());
+        let (drawing, intervals) =
+            mesh_lines::drawing_from(&scene, &index, &[], &view, want_hidden, key.is_some()).map_err(|e| bad(cmd, refused(e)))?;
+        let sources = Arc::new(exact::Sources {
+            shared_meshes: scene.meshes.len(),
+            triangles: scene.triangle_count(),
+            tangent: scene.placements.into_iter().map(|p| p.tangent).collect(),
+        });
+        if let (Some(of), Some(intervals)) = (key, intervals) {
+            prepared.keep_projection(exact::Projection { of, intervals, sources: sources.clone() });
+        }
+        (drawing, sources, prepare_ms)
+    };
     let has_model = shown.bodies.iter().any(|b| !b.reference);
     let is_reference = |owner: Owner| shown.bodies.get(owner.placement as usize).is_some_and(|b| b.reference);
-    let drawing = mesh_lines::drawing(&scene, &[], &View::orthographic(&frame.basis())).map_err(|e| bad(cmd, refused(e)))?;
     let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
     let mut covered = 0;
     for line in &drawing.lines {
@@ -273,24 +370,26 @@ fn meshed(
     // that short of the corner.
     let join = 2.0 * drawing.eps;
     let runs: Vec<(Owner, Vec<(bool, Vec<Vec2>)>)> = by_owner.into_iter().map(|(owner, stretches)| (owner, chain(&stretches, join))).collect();
-    let arcs = exact_arcs(shown, &scene, &frame.basis(), &runs);
-    let sampled = hlr::accuracy_on_paper(frame, CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 });
+    let arcs = exact_arcs(shown, placed, &frame.basis(), &runs);
+    let sampled = hlr::scaled(CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 }, frame.paper_map().scale());
     let near = |radius: f64| near(model_chord_mm, radius);
     let mut out = Vec::with_capacity(runs.len());
     for (owner, runs) in runs {
-        let placement = scene.placements.get(owner.placement as usize).ok_or_else(|| bad(cmd, "a line names no placement"))?;
+        let flags = sources.tangent.get(owner.placement as usize).ok_or_else(|| bad(cmd, "a line names no placement"))?;
         let source = match owner.origin {
-            Origin::Edge(edge) => Source::Edge { edge: edge as usize, tangent: placement.tangent.get(edge as usize).copied().unwrap_or(false) },
+            Origin::Edge(edge) => Source::Edge { edge: edge as usize, tangent: flags.get(edge as usize).copied().unwrap_or(false) },
             Origin::Silhouette(face) => Source::Silhouette { face: face as usize },
         };
         let arc = arcs.get(&owner);
         let only = runs.len() == 1;
         let piece = |(is_hidden, points): &(bool, Vec<Vec2>)| {
             let visibility = if *is_hidden { Visibility::Hidden } else { Visibility::Visible };
-            match arc.and_then(|a| on_arc(a, points, only, near, join)) {
-                Some((part, whole)) => {
-                    Piece { visibility, path: vec![frame.seg_to_paper(&part)], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } }
-                }
+            match arc
+                .and_then(|a| on_arc(a, points, only, near, join))
+                .map(|(part, whole)| (frame.seg_to_paper(&part), whole))
+                .filter(|(seg, _)| paper_arc_fits(seg))
+            {
+                Some((seg, whole)) => Piece { visibility, path: vec![seg], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } },
                 None => Piece {
                     visibility,
                     path: points.windows(2).filter_map(|w| Some(frame.seg_to_paper(&Seg2::Line { a: *w.first()?, b: *w.get(1)? }))).collect(),
@@ -302,9 +401,9 @@ fn meshed(
         out.push(ViewLine { shown: owner.placement as usize, reference: is_reference(owner), source, pieces });
     }
     let stats = Stats {
-        bodies: scene.placements.len(),
-        shared_meshes: scene.meshes.len(),
-        triangles: scene.triangles,
+        bodies: placed.len(),
+        shared_meshes: sources.shared_meshes,
+        triangles: sources.triangles,
         segments: drawing.segments,
         prepare_ms,
         projection_ms: drawing.projection_ms,
@@ -341,19 +440,43 @@ pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
 /// parts' visible ones as thin lines, then the model's as visible lines; each with its threads after
 /// it: root lines thin, limit lines as the part's edges.
 pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
-    let stroke = |piece: &Piece, width_mm: f64| {
-        let path: Vec<Seg2> = piece.path.iter().copied().filter_map(drawable).collect();
-        let ends_meet = path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= EPS);
-        // One straight line never closes on itself, however short.
-        let closed = ends_meet && !matches!(path.as_slice(), [Seg2::Line { .. }]);
+    let drawn = |piece: &Piece, width_mm: f64| {
         let hidden = piece.visibility == Visibility::Hidden;
-        let pattern = hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| Dashes { lengths_mm: d.to_vec(), phase_mm: 0.0 });
-        (!path.is_empty()).then_some(Item::Stroke { path, closed, width_mm, pattern })
+        stroke(piece, width_mm, hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| d.to_vec()))
     };
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
-        let pieces = lines.lines.iter().enumerate().filter(move |(_, l)| l.reference == reference);
-        let pieces = pieces.flat_map(|(at, l)| l.pieces.iter().map(move |p| (at, p)));
-        pieces.filter(move |(_, p)| p.visibility == visibility).filter_map(move |(at, p)| Some((stroke(p, width_mm)?, Some(at))))
+        let pieces = lines.lines.iter().enumerate().filter(move |(_, line)| line.reference == reference);
+        pieces.flat_map(move |(at, line)| {
+            let mut phase = cad_geom::path::DashPhase::default();
+            line.pieces.iter().filter_map(move |piece| {
+                if piece.visibility != visibility {
+                    phase.reset();
+                    return None;
+                }
+                let mut item = drawn(piece, width_mm)?;
+                // A source can retain adjacent hidden pieces after tiny visibility islands are
+                // absorbed. Keep their dashes continuous while retaining each stroke's owner.
+                if let Item::Stroke { path, closed, pattern: Some(pattern), .. } = &mut item {
+                    // The finest shared paper grid may give two HLR seam endpoints
+                    // the same printed cell. Carry phase only; keep both points as made.
+                    let ends = path.first().zip(path.last()).map(|(first, last)| [first.start(), last.end()]);
+                    if let Some(ends) = ends {
+                        let same_cell = phase.end().is_some_and(|previous| {
+                            Grid::NANOMETRE.point(previous).ok().zip(Grid::NANOMETRE.point(ends[0]).ok()).is_some_and(|(a, b)| a == b)
+                        });
+                        // Invalid input keeps the original stroke for scene validation; it never
+                        // disappears merely because a phase cannot be carried to the next piece.
+                        pattern.phase_mm =
+                            phase.advance(ends, *closed, path.iter().map(Seg2::length), &pattern.lengths_mm, EPS, same_cell).unwrap_or(0.0);
+                    } else {
+                        phase.reset();
+                    }
+                } else {
+                    phase.reset();
+                }
+                Some((item, Some(at)))
+            })
+        })
     };
     // A thread's piece is one segment: a limit line at the width given, a root line thin.
     let thin_mm = LineKind::Thin.width_mm(group);
@@ -361,7 +484,7 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
         let pieces = lines.threads.iter().filter(move |t| t.reference == reference).flat_map(|t| &t.pieces);
         pieces.filter(move |p| p.visibility == visibility).filter_map(move |p| {
             let width_mm = if p.stroke == ThreadStroke::Limit { width_mm } else { thin_mm.min(width_mm) };
-            Some((stroke(&Piece { visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
+            Some((drawn(&Piece { visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
         })
     };
     let painted = |reference: bool, visibility: Visibility, width_mm: f64| {
@@ -388,19 +511,58 @@ pub(super) fn chain_dashes_mm(dots: usize, group: LineGroup) -> Vec<f64> {
 
 /// A chain line `length_mm` long with `dots` dots in line `group` ([`chain_dashes_mm`]), its pattern
 /// started so the first long dash is centred on the line's middle.
-pub(super) fn chain_line(dots: usize, group: LineGroup, length_mm: f64) -> Dashes {
+pub(crate) fn chain_line(dots: usize, group: LineGroup, length_mm: f64) -> Dashes {
     centred(chain_dashes_mm(dots, group), length_mm)
+}
+
+/// Paper length below which a whole stroke is a crossing spur, not an edge. The spurs seen are
+/// single lines of about 1e-6 mm; ISO 128's thinnest line is 0.13 mm wide.
+const MIN_PAPER_STROKE_MM: f64 = 1e-4;
+
+/// Whether a stroke is under [`MIN_PAPER_STROKE_MM`] long and so left out. Segments of a longer path
+/// stay. An arc too short to sweep is still its chord, which the line tests keep.
+fn omit_short_stroke(raw: &[Seg2], path: &[Seg2]) -> bool {
+    let len: f64 = path.iter().map(Seg2::length).sum();
+    if len.is_finite() && len >= MIN_PAPER_STROKE_MM {
+        return false;
+    }
+    !matches!(
+        raw,
+        [Seg2::Arc { radius, sweep, .. }] if radius.is_finite() && sweep.is_finite() && (radius.abs() < EPS || sweep.abs() < EPS)
+    )
 }
 
 /// `lengths_mm` started where a line `length_mm` long has its first, long dash at its middle. A
 /// length that isn't a finite number of 0 or more is taken as a line with no length.
-fn centred(lengths_mm: Vec<f64>, length_mm: f64) -> Dashes {
+pub(crate) fn centred(lengths_mm: Vec<f64>, length_mm: f64) -> Dashes {
     let period: f64 = lengths_mm.iter().sum();
     let long = lengths_mm.first().copied().unwrap_or_default();
     let length = if length_mm.is_finite() { length_mm.max(0.0) } else { 0.0 };
     let phase = (long / 2.0 - length / 2.0).rem_euclid(period);
     // Rounding can land on the period itself, which a pattern's phase stays below.
     Dashes { lengths_mm, phase_mm: if phase < period { phase } else { 0.0 } }
+}
+
+/// `lines`' visible pieces as phantom lines in line `group` (#13048), as an overlay draws the parts its
+/// position moves: each piece one narrow stroke of ISO 128-20's long dash and two dots
+/// ([`chain_dashes_mm`]). No piece is hidden: an overlay draws none.
+pub fn phantom_items(lines: &Lines, group: LineGroup) -> Vec<Item> {
+    let pieces = lines.lines.iter().flat_map(|line| &line.pieces).filter(|piece| piece.visibility == Visibility::Visible);
+    pieces.filter_map(|piece| stroke(piece, LineKind::Thin.width_mm(group), Some(chain_dashes_mm(2, group)))).collect()
+}
+
+/// `piece` as one stroke `width_mm` wide, dashed `dashes` from its start: closed when it ends where
+/// it starts; nothing when it has no length to draw or is too short to show ([`omit_short_stroke`]).
+fn stroke(piece: &Piece, width_mm: f64, dashes: Option<Vec<f64>>) -> Option<Item> {
+    let path: Vec<Seg2> = piece.path.iter().copied().filter_map(drawable).collect();
+    if omit_short_stroke(&piece.path, &path) {
+        return None;
+    }
+    let ends_meet = path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= EPS);
+    // One straight line never closes on itself, however short.
+    let closed = ends_meet && !matches!(path.as_slice(), [Seg2::Line { .. }]);
+    let pattern = dashes.map(|lengths_mm| Dashes { lengths_mm, phase_mm: 0.0 });
+    (!path.is_empty()).then_some(Item::Stroke { path, closed, width_mm, pattern })
 }
 
 /// `seg`, or nothing where it has no length to draw: a line whose ends are one point. An arc too
@@ -417,7 +579,7 @@ pub(super) fn drawable(seg: Seg2) -> Option<Seg2> {
 /// view, as that arc in the view's plane coordinates, by owner. `planar_edges` is asked only for
 /// curved edges, and once for the placements of one shared mesh turned the same way: a part placed
 /// again that way only shifts on the view's plane.
-fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Vec<(bool, Vec<Vec2>)>)]) -> HashMap<Owner, Seg2> {
+fn exact_arcs(shown: &ShownSet, placed: &[Placed<'_>], basis: &Plane, runs: &[(Owner, Vec<(bool, Vec<Vec2>)>)]) -> HashMap<Owner, Seg2> {
     let mut curved: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
     for (owner, pieces) in runs {
         if let Origin::Edge(edge) = owner.origin
@@ -426,7 +588,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
             curved.entry(owner.placement).or_default().insert(edge as usize);
         }
     }
-    let class = |placement: u32| scene.placements.get(placement as usize).map(|p| (p.mesh, turn(&p.transform)));
+    let class = |placement: u32| placed.get(placement as usize).map(|p| (p.group, turn(&p.transform)));
     let mut classes: BTreeMap<(usize, [u64; 9]), (u32, BTreeSet<usize>)> = BTreeMap::new();
     for (&placement, edges) in &curved {
         if let Some(key) = class(placement) {
@@ -445,7 +607,7 @@ fn exact_arcs(shown: &ShownSet, scene: &Scene, basis: &Plane, runs: &[(Owner, Ve
     let mut out = HashMap::new();
     for (&placement, edges) in &curved {
         let Some((first, arcs)) = class(placement).and_then(|key| found.get(&key)) else { continue };
-        let (Some(here), Some(there)) = (scene.placements.get(placement as usize), scene.placements.get(*first as usize)) else { continue };
+        let (Some(here), Some(there)) = (placed.get(placement as usize), placed.get(*first as usize)) else { continue };
         let shift = shift(&here.transform) - shift(&there.transform);
         let Some(by) = Similarity2::new(1.0, 0.0, Vec2::new(shift.dot(basis.x), shift.dot(basis.y))) else { continue };
         for edge in edges {
@@ -475,22 +637,40 @@ fn one_arc(pieces: &[PlanarPiece]) -> Option<Seg2> {
     Some(Seg2::Arc { center, radius, start, sweep })
 }
 
-/// Whether the arc `next` goes on along the circle of the arc `last` from where it ends, each
-/// `(center, radius, start, sweep)`: centre and radius to 1e-9 of the radius, the start to 1e-9.
-pub(super) fn continues((center, radius, start, sweep): (Vec2, f64, f64, f64), (c, r, s, _): (Vec2, f64, f64, f64)) -> bool {
+/// Whether the arc `next` goes on along the circle of the arc `last` from where it ends, in the same
+/// sweep direction. Each is `(center, radius, start, sweep)`: centre and radius to 1e-9 of the
+/// radius, the start to 1e-9. Both sweeps are finite and `sweep * turn > 0`; a product, not `signum`:
+/// `0.0_f64.signum()` is `1.0`, so a zero sweep would look positive. Opposite signs, zero, NaN or
+/// infinity do not continue.
+pub(super) fn continues((center, radius, start, sweep): (Vec2, f64, f64, f64), (c, r, s, turn): (Vec2, f64, f64, f64)) -> bool {
     let on_from_last = (start + sweep - s).rem_euclid(std::f64::consts::TAU);
     let on_from_last = on_from_last.min(std::f64::consts::TAU - on_from_last);
-    c.dist(center) <= radius * 1e-9 && (r - radius).abs() <= radius * 1e-9 && on_from_last <= 1e-9
+    sweep.is_finite()
+        && turn.is_finite()
+        && sweep * turn > 0.0
+        && c.dist(center) <= radius * 1e-9
+        && (r - radius).abs() <= radius * 1e-9
+        && on_from_last <= 1e-9
 }
 
-/// The sweep of an arc of `sweep` and the arc of `turn` that [`continues`] it, joined: `None` past a
-/// whole turn. Each joint is only within 1e-9 of the last arc's end, so the rounded sum of the pieces'
-/// sweeps can fall either side of a whole turn when they close the circle; a sum within 1e-9 of one
-/// is the whole turn, exactly ±2π, as a circle's own sweep is (#212).
+/// The sweep of an arc of `sweep` and the arc of `turn` that [`continues`] it, joined. `None` when
+/// either sweep is not finite, they oppose or either is zero (`sweep * turn <= 0`), the sum is not
+/// finite, or it is past a whole turn. Each joint is only within 1e-9 of the last arc's end, so the
+/// rounded sum of the pieces' sweeps can fall either side of a whole turn when they close the circle;
+/// a sum within 1e-9 of one is the whole turn, exactly ±2π, as a circle's own sweep is (#212).
+/// `(2π ± 1e-9) - 2π` rounds just past 1e-9, so the window allows one ulp of 2π.
 pub(super) fn joined_sweep(sweep: f64, turn: f64) -> Option<f64> {
+    if !(sweep.is_finite() && turn.is_finite() && sweep * turn > 0.0) {
+        return None;
+    }
     let full = std::f64::consts::TAU;
     let sum = sweep + turn;
-    if (sum.abs() - full).abs() <= 1e-9 {
+    if !sum.is_finite() {
+        return None;
+    }
+    // `(full ± 1e-9) - full` is 1e-9 plus about 8e-17; one ulp of a full turn covers it, 1e-8 does not.
+    let near_full = 1e-9 + (full.next_up() - full);
+    if (sum.abs() - full).abs() <= near_full {
         return Some(full.copysign(sum));
     }
     (sum.abs() < full).then_some(sum)
@@ -520,7 +700,7 @@ pub(super) fn on_arc(arc: &Seg2, points: &[Vec2], only: bool, near: impl Fn(f64)
     let full = std::f64::consts::TAU;
     let sense = sweep.signum();
     // How far round from the arc's start, in its own sense: 0 up to a full turn.
-    let along = |p: Vec2| (((p.y - center.y).atan2(p.x - center.x) - start) * sense).rem_euclid(full);
+    let along = |p: Vec2| (((p.y - center.y).det_atan2(p.x - center.x) - start) * sense).rem_euclid(full);
     if only && points.len() > 2 && first.dist(last) <= near(radius) {
         // One closed run: the whole circle.
         return ((sweep.abs() - full).abs() <= 1e-9).then_some((*arc, true));
@@ -593,12 +773,20 @@ fn chain(stretches: &[(Vec2, Vec2, bool)], join: f64) -> Vec<(bool, Vec<Vec2>)> 
 }
 
 const SIMPLIFY_VIEW: &str = "show fewer parts in the view or use a simpler model";
+/// What to do when a view's hidden lines are most of its pieces.
+const WITHOUT_HIDDEN: &str = "set the view's visual style to visible edges only, or show fewer parts in the view";
 
 /// What a refusal of a view's lines says on a drawing, with what to do about it there.
 fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "drawing the view was cancelled".into(),
-        Refused::Work | Refused::MeshBuffers(_) | Refused::MeshTriangles(_) | Refused::ViewNodes(_) | Refused::SketchPoints(_) => {
+        Refused::Pieces { most, hidden } if hidden > most / 2 => format!("{e}: {WITHOUT_HIDDEN}"),
+        Refused::Work
+        | Refused::Pieces { .. }
+        | Refused::MeshBuffers(_)
+        | Refused::MeshTriangles(_)
+        | Refused::ViewNodes(_)
+        | Refused::SketchPoints(_) => {
             format!("{e}: {SIMPLIFY_VIEW}")
         }
         Refused::EyePlane | Refused::Invalid(_) => e.to_string(),
@@ -608,6 +796,7 @@ fn refused(e: Refused) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A view's lines refused say what happened and what to do on a drawing, never in a DXF's terms.
     #[test]
@@ -621,6 +810,15 @@ mod tests {
             assert_eq!(refused(error), format!("{reason}: show fewer parts in the view or use a simpler model"));
         }
         assert_eq!(refused(Refused::Cancelled), "drawing the view was cancelled");
+        // Too many pieces, most of them hidden: drawing the view without them is what helps.
+        assert_eq!(
+            refused(Refused::Pieces { most: 1_000_000, hidden: 997_301 }),
+            "the lines are cut into more than 1000000 pieces, 997301 of them hidden: set the view's visual style to visible edges only, or show fewer parts in the view"
+        );
+        assert_eq!(
+            refused(Refused::Pieces { most: 1_000_000, hidden: 2_700 }),
+            "the lines are cut into more than 1000000 pieces, 2700 of them hidden: show fewer parts in the view or use a simpler model"
+        );
         assert_eq!(refused(Refused::EyePlane), Refused::EyePlane.to_string());
         let invalid = Refused::Invalid("the model contains invalid coordinates");
         assert_eq!(refused(invalid), invalid.to_string());
@@ -667,6 +865,34 @@ mod tests {
         assert!(matches!(chord, Some(Seg2::Line { .. })), "{chord:?}");
         let scene = solidcraft_geom::paper::Scene::new(Vec2::new(420.0, 297.0), vec![group]);
         assert!(scene.validate().is_ok());
+    }
+
+    #[test]
+    fn paper_arc_fits_rejects_arcs_past_sheet_coordinate_limit() {
+        let ok = Seg2::Arc { center: Vec2::new(-MAX_VIEW_ARC_MM, 0.0), radius: MAX_VIEW_ARC_MM, start: 0.0, sweep: 1e-4 };
+        assert!(paper_arc_fits(&ok));
+        // Still valid after moving to the farthest allowed sheet placement.
+        let placed = ok.mapped(|p| p + Vec2::new(-MAX_SIDE_MM, MAX_SIDE_MM), solidcraft_geom::ArcMap::turn(0.0, false));
+        assert!(solidcraft_geom::paper::check_path(&[placed], false).is_ok());
+
+        let too_big = Seg2::Arc { center: Vec2::new(-200_000.0, 0.0), radius: 200_000.0, start: 0.0, sweep: 1e-4 };
+        assert!(!paper_arc_fits(&too_big));
+        let off_edge = Seg2::Arc { center: Vec2::new(-(MAX_VIEW_ARC_MM + 1.0), 0.0), radius: 100.0, start: 0.0, sweep: 0.5 };
+        assert!(!paper_arc_fits(&off_edge));
+        assert!(paper_arc_fits(&Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }));
+
+        // Flattening a rejected 98,000 mm arc preserves the requested 0.01 mm chord tolerance.
+        let near_limit = Seg2::Arc { center: Vec2::new(-98_000.0, 0.0), radius: 98_000.0, start: -0.01, sweep: 0.02 };
+        assert!(!paper_arc_fits(&near_limit));
+        let mut chords = Vec::new();
+        assert!(flatten_paper_arc(near_limit, 0.01, &mut chords));
+        assert!(chords.len() >= 16, "expected fine chords, got {}", chords.len());
+        for seg in &chords {
+            let Seg2::Line { a, b } = *seg else { panic!("{seg:?}") };
+            let mid = a.lerp(b, 0.5);
+            let radial_err = (mid.dist(Vec2::new(-98_000.0, 0.0)) - 98_000.0).abs();
+            assert!(radial_err <= 0.01, "chord sag {radial_err} > 0.01");
+        }
     }
 
     /// Reference lines come first, whatever order the lines are in, so the model's paint over them,
@@ -753,6 +979,10 @@ mod tests {
         ];
         assert_eq!(strokes, want);
         assert_eq!(paper_lines(&lines, 7, LineGroup::DEFAULT).1, [Some(1), Some(0), Some(0), Some(1), Some(0)], "each stroke's line, in paint order");
+        // What the page and the files colour each stroke as (#18989): the hidden pieces as hidden lines.
+        use solidcraft_io::paper::{LineRole, line_role};
+        let roles: Vec<LineRole> = group.items.iter().map(|item| line_role(group.kind, item.into())).collect();
+        assert_eq!(roles, [LineRole::Hidden, LineRole::Hidden, LineRole::Hidden, LineRole::Ink, LineRole::Ink]);
         let scene = solidcraft_geom::paper::Scene::new(Vec2::new(420.0, 297.0), vec![group]);
         assert!(scene.validate().is_ok());
     }
@@ -837,7 +1067,7 @@ mod tests {
 
     fn at(degrees: f64) -> Vec2 {
         let a = degrees.to_radians();
-        Vec2::new(5.0 * a.cos(), 5.0 * a.sin())
+        Vec2::new(5.0 * a.det_cos(), 5.0 * a.det_sin())
     }
 
     fn near(_: f64) -> f64 {
@@ -903,7 +1133,8 @@ mod tests {
     fn both_ways(s: &Session, view: solidcraft_geom::drawing_view::NamedView, tangent_edges: bool) -> (Lines, Lines) {
         let (set, frame, request) = asked(s, view, tangent_edges);
         let exact = lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
-        let mesh = meshed(s, &set, &frame, &request, CHORD_MM, &|_| true, "test").unwrap();
+        let placed = mesh_lines::placed(s, &set.state, |_| true, "test").unwrap();
+        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
         (exact, mesh)
     }
 
@@ -931,8 +1162,95 @@ mod tests {
         let refused = lines_with(&s, &set, &frame, &request, &budget, &mut PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.made.exact, refused.made.provenance()), (0, "mesh_projection"), "{:?}", refused.made);
         assert_eq!(refused.made.from_mesh, BTreeMap::from([(Fallback::Refused, 1)]));
-        let mesh = meshed(&s, &set, &frame, &request, CHORD_MM, &|_| true, "test").unwrap();
+        let placed = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
+        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.lines.len(), edges(&refused, None)), (mesh.lines.len(), edges(&mesh, None)));
+    }
+
+    /// Force the mesh path with a one-curve exact budget. After rest the sheet releases
+    /// the scene, so a successful redraw without a new scene proves reuse without a clock.
+    #[test]
+    fn mesh_intervals_survive_hidden_line_switches_and_follow_the_sheet_budget() {
+        use solidcraft_geom::drawing_view::NamedView::IsoFrontRight;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+        let (set, frame, request) = asked(&s, IsoFrontRight, false);
+        let budget = hlr::Options { max_tracks: 1, ..exact::options() };
+        let draw = |hidden, prepared: &mut PreparedBodies| {
+            lines_with(&s, &set, &frame, &LineRequest { hidden, ..request }, &budget, prepared, "test").unwrap()
+        };
+        let mut prepared = PreparedBodies::default();
+        // A reference-only style on a model-only view must not precompute hidden intervals.
+        let reference_only = LineRequest { hidden: false, reference_hidden: true, ..request };
+        let visible = lines_with(&s, &set, &frame, &reference_only, &budget, &mut prepared, "test").unwrap();
+        assert_eq!(visible.lines, draw(false, &mut PreparedBodies::default()).lines);
+        prepared.rest();
+        let first = draw(true, &mut prepared);
+        assert_eq!(first.made.provenance(), "mesh_projection");
+        assert!(!edges(&first, Some(Visibility::Hidden)).is_empty());
+        assert!(prepared.holds_meshes());
+        for hidden in [false, true] {
+            prepared.rest();
+            let cached = draw(hidden, &mut prepared);
+            assert!(!prepared.holds_meshes());
+            let cold = draw(hidden, &mut PreparedBodies::default());
+            assert_eq!(cached.lines, cold.lines);
+            assert_eq!(cached.covered, cold.covered);
+            assert_eq!(cached.stats.segments, cold.stats.segments);
+            assert_eq!(cached.stats.triangles, cold.stats.triangles);
+            assert_eq!(cached.stats.shared_meshes, cold.stats.shared_meshes);
+            assert_eq!(!edges(&cached, Some(Visibility::Hidden)).is_empty(), hidden);
+        }
+        prepared.shrink(exact::KeptKind::Index, 0);
+        assert_eq!(prepared.kept_bytes(exact::KeptKind::Index), 0);
+        assert_eq!(draw(true, &mut prepared).lines, first.lines);
+        assert!(prepared.holds_meshes());
+    }
+
+    #[test]
+    fn mesh_intervals_require_the_same_model_view_and_sampling() {
+        use solidcraft_geom::drawing_view::NamedView::{Front, IsoFrontRight};
+        let mut s = Session::default();
+        run(&mut s, "solid.box", serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+        let (set, frame, request) = asked(&s, IsoFrontRight, false);
+        let (_, front, _) = asked(&s, Front, false);
+        let placed = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
+        let draw = |shown: &ShownSet, frame: &ViewFrame, ask: LineRequest, prepared: &mut PreparedBodies| {
+            meshed(&placed, shown, frame, &ask, ask.chord_mm, &|_| true, prepared, "test").unwrap()
+        };
+        let mut prepared = PreparedBodies::default();
+        draw(&set, &frame, request, &mut prepared);
+        let mut moved = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
+        moved[0].transform = solidcraft_doc::rigid(Vec3::new(10., 0., 0.), Vec3::ZERO, Vec3::Z, 0.);
+        let shifted = |cache: &mut PreparedBodies| meshed(&moved, &set, &frame, &request, CHORD_MM, &|_| true, cache, "test").unwrap();
+        let shifted_lines = shifted(&mut prepared);
+        assert_eq!(shifted_lines.lines, shifted(&mut PreparedBodies::default()).lines);
+        assert_ne!(shifted_lines.lines, draw(&set, &frame, request, &mut prepared).lines);
+        let mut section = set.clone();
+        section.section_edges.entry(set.bodies[0].index).or_default().omitted.insert(0);
+        let mut reference = set.clone();
+        reference.bodies[0].reference = true;
+        let visible = LineRequest { hidden: false, ..request };
+        for (shown, basis, ask) in [
+            (&set, &front, visible),
+            (&set, &frame, LineRequest { chord_mm: CHORD_MM * 2., ..visible }),
+            (&set, &frame, LineRequest { tangent_edges: true, ..visible }),
+            (&section, &frame, visible),
+            (&reference, &frame, visible),
+        ] {
+            prepared.rest();
+            let changed = draw(shown, basis, ask, &mut prepared);
+            assert!(prepared.holds_meshes());
+            assert_eq!(changed.lines, draw(shown, basis, ask, &mut PreparedBodies::default()).lines);
+        }
+        prepared.rest();
+        draw(&set, &frame, visible, &mut prepared);
+        assert!(!prepared.holds_meshes());
+        let mut next = set.clone();
+        next.state = Arc::new((*set.state).clone());
+        prepared.carry(&next.state);
+        draw(&next, &frame, visible, &mut prepared);
+        assert!(prepared.holds_meshes());
     }
 
     /// Views of one shown set share the bodies they prepare (#13218): the block's iso view, after its
@@ -969,7 +1287,15 @@ mod tests {
     fn a_view_without_a_parts_first_copy_prepares_the_next() {
         let (s, _) = crate::drawing_scene::tests::two_cubes();
         let (both, frame, request) = asked(&s, solidcraft_geom::drawing_view::NamedView::Front, false);
-        let second = ShownSet { state: both.state.clone(), bodies: both.bodies[1..].to_vec(), uncut: None, cut: Default::default() };
+        let second = ShownSet {
+            state: both.state.clone(),
+            bodies: both.bodies[1..].to_vec(),
+            uncut: None,
+            closed: None,
+            cut: Default::default(),
+            section_edges: Default::default(),
+            part_names: Default::default(),
+        };
         let mut prepared = PreparedBodies::default();
         let drawn = |set: &ShownSet, prepared: &mut PreparedBodies| lines(&s, set, &frame, &request, prepared, "test").unwrap();
         let all = drawn(&both, &mut prepared);
@@ -1003,7 +1329,7 @@ mod tests {
     /// view treats tangent edges: a block in iso, a plate with a hole from the top (its upright edges
     /// seen end on), a box with a rounded edge and a cylinder in iso, a block whose front face is
     /// split, and a prism whose front bends by 0.2°, a join too smooth to show in the shading that
-    /// `hlr` still draws. Each is drawn exact. The same edges are seen; an edge only hidden is one the
+    /// `hlr` still draws. The round's edges and the bend are tangent edges, the split is not. Each is drawn exact. The same edges are seen; an edge only hidden is one the
     /// mesh draws too (the mesh also keeps a hidden stretch under a visible one, which `hlr` leaves
     /// out as covered).
     #[test]
@@ -1025,7 +1351,7 @@ mod tests {
         run(&mut split, "solid.split_face", json!({"body": "Block", "faces": [[50, 0, 10]], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
         let mut creased = Session::default();
         run(&mut creased, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
-        let rise = 50.0 * 0.2_f64.to_radians().tan();
+        let rise = 50.0 * 0.2_f64.to_radians().det_tan();
         run(&mut creased, "sketch.line", json!({"points": [[0, 0], [50, 0], [100, rise], [100, 30], [0, 30]], "closed": true, "infer": false}));
         run(&mut creased, "sketch.finish", json!({}));
         run(&mut creased, "solid.extrude", json!({"distance": 20, "operation": "new"}));
@@ -1046,8 +1372,14 @@ mod tests {
                 assert!(edges(&exact, None).is_subset(&edges(&mesh, None)), "{name}, tangent edges {tangent_edges}");
                 drawn.push(edges(&exact, None).len());
             }
-            // The crease is the one edge the view draws only with tangent edges.
-            assert_eq!(drawn[1] - drawn[0], usize::from(name == "creased"), "{name}: {drawn:?}");
+            // The view draws only with tangent edges the crease, too slight to see, and the round's
+            // two edges, where it meets the top and the side tangentially (#24560).
+            let tangent = match name {
+                "creased" => 1,
+                "rounded" => 2,
+                _ => 0,
+            };
+            assert_eq!(drawn[1] - drawn[0], tangent, "{name}: {drawn:?}");
         }
     }
 
@@ -1096,6 +1428,150 @@ mod tests {
                     let group = Group { object: 1, kind: ObjectKind::View, items: vec![stroke] };
                     solidcraft_geom::paper::Scene::new(Vec2::new(420.0, 297.0), vec![group]).validate().unwrap_or_else(|e| panic!("{case}: {e}"));
                 }
+            }
+        }
+    }
+    /// One projected edge, split as HLR can leave it after absorbing tiny visibility islands.
+    fn fragmented_hidden_edge(count: usize) -> Lines {
+        let step_mm = 20.0 / count as f64;
+        let pieces = (0..count)
+            .map(|index| {
+                let a = Vec2::new(2.0 + index as f64 * step_mm, 5.0);
+                let b = Vec2::new(2.0 + (index + 1) as f64 * step_mm, 5.0);
+                piece(Visibility::Hidden, vec![Seg2::Line { a, b }])
+            })
+            .collect();
+        lines_of(pieces)
+    }
+
+    #[test]
+    fn hidden_dash_run_continues_across_adjacent_pieces_of_one_edge() {
+        let (group, owners) = paper_lines(&fragmented_hidden_edge(200), 7, LineGroup::DEFAULT);
+        assert_eq!(owners, vec![Some(0); 200], "each piece keeps its source owner");
+        let at_four_mm = group.items.get(40).unwrap();
+        let Item::Stroke { pattern: Some(pattern), .. } = at_four_mm else { panic!("a hidden stroke") };
+        assert_eq!(pattern.lengths_mm, [3.0, 0.75]);
+        assert!((pattern.phase_mm - 0.25).abs() < 1e-10, "4 mm along a 3.75 mm pattern: {pattern:?}");
+    }
+
+    #[test]
+    fn hidden_dash_runs_share_only_an_eps_join_or_the_same_canonical_paper_cell() {
+        let seam_end = Vec2::new(203.0, 149.19087868710398);
+        let seam_start = Vec2::new(203.0, 149.19087906243251);
+        let neighbor = Vec2::new(203.0, 149.1908796);
+        assert!(seam_end.dist(seam_start) > EPS);
+        assert_eq!(Grid::NANOMETRE.point(seam_end).unwrap(), Grid::NANOMETRE.point(seam_start).unwrap());
+        assert_ne!(Grid::NANOMETRE.point(seam_end).unwrap(), Grid::NANOMETRE.point(neighbor).unwrap());
+        // These endpoints straddle a rounding boundary but keep the earlier EPS match.
+        let eps_end = Vec2::new(3.0, 5.00000049975);
+        let eps_start = Vec2::new(3.0, 5.00000050025);
+        assert!(eps_end.dist(eps_start) <= EPS);
+        assert_ne!(Grid::NANOMETRE.point(eps_end).unwrap(), Grid::NANOMETRE.point(eps_start).unwrap());
+        // Failed grid conversions must not compare equal to one another.
+        let outside = Vec2::new(1e10, 1.0);
+        assert!(Grid::NANOMETRE.point(outside).is_err());
+        for (case, from, end, next, carry) in [
+            ("measured tee seam", Vec2::new(203.0, 147.99996820303792), seam_end, seam_start, true),
+            ("neighboring paper cell", Vec2::new(203.0, 147.99996820303792), seam_end, neighbor, false),
+            ("EPS across a grid boundary", eps_end - Vec2::Y, eps_end, eps_start, true),
+            ("failed paper coordinates", outside - Vec2::Y, outside, outside + Vec2::Y, false),
+        ] {
+            let segments = [Seg2::Line { a: from, b: end }, Seg2::Line { a: next, b: next + Vec2::Y }];
+            let lines = lines_of(segments.iter().map(|seg| piece(Visibility::Hidden, vec![*seg])).collect());
+            let (group, owners) = paper_lines(&lines, 7, LineGroup::DEFAULT);
+            assert_eq!(owners, [Some(0), Some(0)], "{case}");
+            assert_eq!(group.items.len(), 2, "{case}");
+            for (index, item) in group.items.iter().enumerate() {
+                let Item::Stroke { path, pattern: Some(pattern), .. } = item else { panic!("{case}: a hidden stroke") };
+                assert_eq!(path.as_slice(), [segments[index]], "{case}: stroke coordinates stay untouched");
+                let expected = if index == 1 && carry { end.y - from.y } else { 0.0 };
+                assert!((pattern.phase_mm - expected).abs() < 1e-10, "{case}: {pattern:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_dash_runs_reset_at_gaps_visibility_changes_and_other_sources() {
+        let line = |a, b| Seg2::Line { a: Vec2::new(a, 5.0), b: Vec2::new(b, 5.0) };
+        let mut lines = lines_of(vec![
+            piece(Visibility::Hidden, vec![line(0.0, 1.0)]),
+            piece(Visibility::Hidden, vec![line(1.0, 2.0)]),
+            // Its visible excursion returns to the same point: filtering it out must still end a run.
+            piece(Visibility::Visible, vec![line(2.0, 3.0), line(3.0, 2.0)]),
+            piece(Visibility::Hidden, vec![line(2.0, 4.0)]),
+            piece(Visibility::Hidden, vec![line(5.0, 6.0)]),
+        ]);
+        lines.lines.push(ViewLine {
+            shown: 1,
+            reference: false,
+            source: Source::Edge { edge: 0, tangent: false },
+            pieces: vec![piece(Visibility::Hidden, vec![line(6.0, 7.0)])],
+        });
+        lines.lines.push(ViewLine {
+            shown: 0,
+            reference: true,
+            source: Source::Edge { edge: 1, tangent: false },
+            pieces: vec![piece(Visibility::Hidden, vec![line(7.0, 8.0)])],
+        });
+        let (group, owners) = paper_lines(&lines, 7, LineGroup::DEFAULT);
+        assert_eq!(owners, [Some(2), Some(0), Some(0), Some(0), Some(0), Some(1), Some(0)]);
+        let phases: Vec<Option<f64>> = group
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Stroke { pattern, .. } => pattern.as_ref().map(|pattern| pattern.phase_mm),
+                _ => panic!("only strokes"),
+            })
+            .collect();
+        assert_eq!(phases, [Some(0.0), Some(0.0), Some(1.0), Some(0.0), Some(0.0), Some(0.0), None]);
+    }
+
+    #[test]
+    fn hidden_dash_run_has_real_gaps_in_svg_and_png() {
+        use solidcraft_geom::paper::{NoPictures, Scene};
+        use solidcraft_io::paper::{PngColour, PngOptions, paper_png, paper_svg};
+
+        let evidence = std::env::var_os("SOLIDCRAFT_DRAWING_REVIEW_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let export = |group| {
+            let scene = Scene::new(Vec2::new(24.0, 10.0), vec![group]);
+            let prepared = scene.prepare().unwrap();
+            let (svg, _) = paper_svg(&prepared, &NoPictures, 300.0).unwrap();
+            let mut png = Vec::new();
+            paper_png(&prepared, PngOptions { dpi: 254.0, colour: PngColour::Grey }, &NoPictures, &mut png).unwrap();
+            (svg, png)
+        };
+        let write = |name: &str, svg: &[u8], png: &[u8]| {
+            if let Some(dir) = &evidence {
+                std::fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
+                std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
+            }
+        };
+        for (count, name) in [(200, "segmented-hidden-edge-0p10mm-corrected"), (80, "segmented-hidden-edge-0p25mm-corrected")] {
+            let group = paper_group(&fragmented_hidden_edge(count), 7, LineGroup::DEFAULT);
+            let (svg, png) = export(group.clone());
+            write(name, &svg, &png);
+            let svg = String::from_utf8(svg).unwrap();
+            assert!(svg.contains("stroke-dasharray=\"2.75 1\""));
+            let pixels = image::load_from_memory(&png).unwrap().to_luma8();
+            assert!(pixels.get_pixel(30, 50).0[0] < 32, "{count} pieces: 3 mm lies inside the first dash");
+            assert!(pixels.get_pixel(53, 50).0[0] > 240, "{count} pieces: the pixel at x = 5.3 mm lies inside the first gap");
+            if count == 80 {
+                // Synthetic phase-reset control, not the ticket's Y-pipe: each 0.25 mm
+                // piece restarts the dash. Round caps bridge the neighbouring pieces,
+                // so a point inside the intended gap is painted instead of blank.
+                let mut reset = group;
+                for item in &mut reset.items {
+                    if let Item::Stroke { pattern: Some(pattern), .. } = item {
+                        pattern.phase_mm = 0.0;
+                    }
+                }
+                let (svg, png) = export(reset);
+                write("synthetic-phase-reset-control-0p25mm", &svg, &png);
+                let pixels = image::load_from_memory(&png).unwrap().to_luma8();
+                assert!(pixels.get_pixel(53, 50).0[0] < 32, "the synthetic phase-reset control paints inside the intended gap");
             }
         }
     }

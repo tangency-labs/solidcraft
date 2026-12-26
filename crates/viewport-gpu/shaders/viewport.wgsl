@@ -5,15 +5,15 @@ struct U {
     screen: vec4<f32>, // viewport width, height (px), one past the last motion slot that moves (0: none), silhouettes on (1)
     clip: array<vec4<f32>, 6>, // section planes: normal, d each, the first ones (zero normal: unused)
     cap: vec4<f32>,    // colour of the inside of cut bodies
-    ana: vec4<f32>,    // surface analysis: mode (1 zebra, 2 draft, 3 curvature, 6 values), parameter
-    pull: vec4<f32>,   // draft pull direction
+    ana: vec4<f32>,    // surface analysis: mode and parameters
+    pull: vec4<f32>,   // analysis direction
     acc_u: vec4<f32>,  // accessibility map axes (xyz, offset)
     acc_v: vec4<f32>,
     eye: vec4<f32>,    // eye position, w = 1 for perspective (0: orthographic, looking along -back)
     ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel
     // analysis colours (`theme::AnalysisColors`): draft positive, between, negative; reachable,
-    // blocked; curvature flat, middle, tight
-    ana_c: array<vec4<f32>, 8>,
+    // blocked; curvature flat, middle, tight; thickness clip below-min (black), above-max (white)
+    ana_c: array<vec4<f32>, 10>,
     ana_f: vec4<f32>,  // x = 1: stripe the negative draft and blocked faces
     depth: vec4<f32>,  // x = 1: reversed depth (1 near, 0 far); y, z: the faces' push (`FACE_BIAS`); w: the first motion slot that moves
     // Where the drawn geometry is moved in the world: identity, or a dragged component's move
@@ -167,7 +167,7 @@ fn finish_h(i: u32, hatch: u32) -> u32 {
 }
 
 /// Palette entry `i`'s turn axis in the scene's frame: a point on it (w 1 when the entry has one,
-/// 0 for none) and its direction.
+/// 2 for a sphere about it, 0 for none) and its direction.
 struct Turn {
     at: vec4<f32>,
     along: vec3<f32>,
@@ -210,8 +210,8 @@ struct TOut {
     // every vertex shader that gives none: a struct's fields start at zero).
     @location(4) v: f32,
     @location(5) @interpolate(flat) hv: u32,
-    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (0 for
-    // every vertex shader that gives none), and its direction.
+    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (2 for a
+    // sphere about it; 0 for every vertex shader that gives none), and its direction.
     @location(6) @interpolate(flat) turn_at: vec4<f32>,
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
 };
@@ -352,6 +352,14 @@ fn fs_solid_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) ve
     return c;
 }
 
+/// `fs_solid_flat` while no section is shown (`solid_whole`).
+@fragment
+fn fs_solid_whole_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let t = flat_fragment(i, front);
+    let c = solid_whole(t, front);
+    return c;
+}
+
 @fragment
 fn fs_solid_cut_flat(i: FOut, @builtin(front_facing) front: bool) -> CutOut {
     let t = flat_fragment(i, front);
@@ -415,6 +423,13 @@ fn fs_ao_depth_flat(i: FOut, @builtin(front_facing) front: bool) -> AoDepth {
 @fragment
 fn fs_solid(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = solid(i, front);
+    return c;
+}
+
+/// `fs_solid` while no section is shown (`solid_whole`).
+@fragment
+fn fs_solid_whole(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let c = solid_whole(i, front);
     return c;
 }
 
@@ -570,11 +585,33 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
     if (clipped(i.wp)) { discard; }
+    return solid_shaded(i, front, k, ndv, fw);
+}
+
+/// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
+/// that defers shading until it knows which fragment is nearest (Apple's hidden surface removal)
+/// can't do so for a shader that may discard, and then shades every face under a pixel that
+/// passes the depth test when drawn, back faces too, since these pipelines cull none.
+fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
+    let k = curvature(i);
+    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let fw = fwidth(ndv);
+    return solid_shaded(i, front, k, ndv, fw);
+}
+
+/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
+fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
-        return analysis(i, k);
+        if (u.ana.x > 7.5) {
+            if (thickness_shaded(i)) {
+                return analysis(i, k);
+            }
+        } else if (u.ana.x < 6.5 || overhanging(i)) {
+            return analysis(i, k);
+        }
     }
     // Every shown body is selected: an exact copy of what the highlight pipeline's one-body tint
     // computes (`fs_hl_selected`: `lit_color(i, 1.0, vec4(u.sel.rgb, i.c.a), false)`), so the two
@@ -590,7 +627,7 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     // about 1.5 px wide, on the visible surface only (depth-correct).
     if (u.screen.w > 0.5 && length(i.n) > 0.5 && fw > 1e-6) {
         let a = 1.0 - smoothstep(fw * 0.8, fw * 2.0, abs(ndv));
-        return vec4<f32>(mix(c.rgb, out_color(vec4<f32>(0.07, 0.08, 0.10, 1.0)).rgb, a), c.a);
+        return vec4<f32>(mix(c.rgb, out_color(vec4<f32>(0.07, 0.08, 0.10, 1.0)).rgb, a * select(1.0, STUDIO_SILHOUETTE, in_studio())), c.a);
     }
     return c;
 }
@@ -776,8 +813,34 @@ fn curvature(i: TOut) -> f32 {
     return max(kx, ky);
 }
 
-/// Surface analysis colours: zebra stripes, draft angle bands, curvature map (`k`: the
-/// surface's curvature here, worked out by the caller).
+/// Whether the outward surface slopes past the overhang limit and lies above the plate.
+fn overhanging(i: TOut) -> bool {
+    let direction = u.pull.xyz;
+    let outward = normalize(i.n);
+    let down = -dot(outward, direction);
+    let along_plate = length(cross(outward, direction));
+    // sin(actual angle - limit), with a few f32 ULPs for a normal exactly at the limit.
+    let excess = down * u.ana.z - along_plate * u.ana.y;
+    // Compare the projected point and the plate after rounding to f32 in world coordinates.
+    // Only coordinates contributing to the projection matter, even for a far-off model.
+    let plate = u.ana.w;
+    let slack = max(1e-4, 4.7683716e-7 * (dot(abs(i.wp), abs(direction)) + abs(plate)));
+    return excess > 4.7683716e-7 && dot(i.wp, direction) - plate > slack;
+}
+
+/// Whether Thickness Analysis (mode 8) colours this fragment instead of leaving the body's own
+/// shading: triangles without values (unmeasured or excluded by `edge_margin`) keep body shading,
+/// and in `focus` mode (`u.pull.y > 0.5`) only clipped out-of-range regions are coloured.
+fn thickness_shaded(i: TOut) -> bool {
+    if (i.hv == 0u) { return false; }
+    if (u.pull.y <= 0.5) { return true; }
+    let eps_min = 1e-5 * max(abs(u.ana.z), 1e-3);
+    if (i.v > u.ana.z + eps_min) { return true; }
+    let eps_max = 1e-5 * max(abs(u.ana.y), 1e-3);
+    return u.pull.x > 0.5 && i.v < u.ana.y - eps_max;
+}
+
+/// Surface analysis colours, with `k` the surface's curvature worked out by the caller.
 fn analysis(i: TOut, k: f32) -> vec4<f32> {
     let v = normalize(u.back.xyz);
     var n = normalize(i.n);
@@ -798,6 +861,36 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
         // frame to frame while the view turned (#2153). Straight ahead is white.
         let c = select(0.08, 0.95, s < u.ana.z || abs(x) < 1e-4);
         return out_color(vec4<f32>(vec3<f32>(c), 1.0));
+    }
+    if (u.ana.x > 7.5) {
+        // Thickness Analysis: negated thickness on the curvature ramp from `ana.y` (-thick_end)
+        // to `ana.z` (-min), with out-of-range regions clipped and contrast-hatched in every mode.
+        let eps_min = 1e-5 * max(abs(u.ana.z), 1e-3);
+        if (i.v > u.ana.z + eps_min) {
+            // Below `min`: black with always-on +45 degree light hatch.
+            let c = clip_hatch(i, u.ana_c[8].rgb, u.ana_c[9].rgb, 1.0);
+            return out_color(vec4<f32>(c, 1.0));
+        }
+        let eps_max = 1e-5 * max(abs(u.ana.y), 1e-3);
+        if (u.pull.x > 0.5 && i.v < u.ana.y - eps_max) {
+            // Above `max` (only when `max` is set): shaded white with always-on -45 degree dark hatch.
+            let c = clip_hatch(i, u.ana_c[9].rgb, u.ana_c[8].rgb, -1.0);
+            return out_color(vec4<f32>(c * lit, 1.0));
+        }
+        let t = clamp((i.v - u.ana.y) / max(u.ana.z - u.ana.y, 1e-12), 0.0, 1.0);
+        return out_color(vec4<f32>(ramp(t) * lit, 1.0));
+    }
+    if (u.ana.x < 2.5 || u.ana.x > 6.5) {
+        var c = u.ana_c[1].rgb;
+        // Only over-limit pixels enter this branch for the overhang mode.
+        var bad = true;
+        if (u.ana.x < 2.5) {
+            let a = degrees(asin(clamp(dot(normalize(i.n), normalize(u.pull.xyz)), -1.0, 1.0)));
+            if (a >= u.ana.y) { c = u.ana_c[0].rgb; }
+            bad = a <= -u.ana.y;
+        }
+        if (bad) { c = stripe(i, u.ana_c[2].rgb); }
+        return out_color(vec4<f32>(c * lit, 1.0));
     }
     if (u.ana.x > 5.5) {
         // By the vertices' values, `ana.y` (flat) to `ana.z` (tight); a face without values by
@@ -839,13 +932,6 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
         }
         return out_color(vec4<f32>(min(c, vec3<f32>(1.0)), 1.0));
     }
-    if (u.ana.x < 2.5) {
-        let a = degrees(asin(clamp(dot(normalize(i.n), normalize(u.pull.xyz)), -1.0, 1.0)));
-        var c = u.ana_c[1].rgb;
-        if (a >= u.ana.y) { c = u.ana_c[0].rgb; }
-        if (a <= -u.ana.y) { c = stripe(i, u.ana_c[2].rgb); }
-        return out_color(vec4<f32>(c * lit, 1.0));
-    }
     // Curvature from how fast the normal turns across the pixel.
     let t = clamp(k * u.ana.y, 0.0, 1.0);
     return out_color(vec4<f32>(ramp(t) * lit, 1.0));
@@ -856,12 +942,20 @@ fn ramp(t: f32) -> vec3<f32> {
     return select(mix(u.ana_c[6].rgb, u.ana_c[7].rgb, t * 2.0 - 1.0), mix(u.ana_c[5].rgb, u.ana_c[6].rgb, t * 2.0), t < 0.5);
 }
 
-/// A "bad" analysis face (negative draft, blocked): with the stripes on (colour vision modes), the
+/// A "bad" analysis face (negative draft, overhang, blocked): with the stripes on (colour vision modes), the
 /// section cap's 45 degree hatch over it, so colour is not the only cue.
 fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
     if (u.ana_f.x < 0.5) { return c; }
     let h = fract((i.pos.x + i.pos.y) / 9.0);
     return select(c, c * 0.6, h < 0.22);
+}
+
+/// Always-on 45 degree contrast hatch for Thickness out-of-range regions: `dir = +1` (+45 deg,
+/// light lines on black) for below `min`, and `dir = -1` (-45 deg, dark lines on white) for above
+/// `max`. Mixing toward `contrast` keeps lines visible on pure black and pure white alike.
+fn clip_hatch(i: TOut, base: vec3<f32>, contrast: vec3<f32>, dir: f32) -> vec3<f32> {
+    let h = fract((i.pos.x + dir * i.pos.y) / 9.0);
+    return select(base, mix(base, contrast, 0.55), h < 0.22);
 }
 
 @fragment
@@ -968,11 +1062,47 @@ fn sky_lit(base: vec3<f32>, n: vec3<f32>, diff: f32, fill: f32, visibility: f32)
 }
 
 /// Whether opaque faces get a material finish (`finished`): the modeling viewport sends the
-/// world's up with bit 1 of `sky.w` set (Preferences › Graphics); the product preview and
-/// captures send none.
+/// world's up with bit 1 of `sky.w` set (Preferences › Graphics); the product preview sends
+/// none. A headless picture sends bit 1 with bit 2, which finishes only the faces whose
+/// appearance has a finish (see `only_finished`).
 fn finishes() -> bool {
     return (u32(u.sky.w) & 2u) != 0u && dot(u.sky.xyz, u.sky.xyz) > 0.25;
 }
+
+/// Whether a face without a finish keeps the plain shading, the faces with one finished: a
+/// headless picture (bit 2 of `sky.w`), whose picture must not change where the design's
+/// appearance has no finish.
+fn only_finished() -> bool {
+    return (u32(u.sky.w) & 4u) != 0u;
+}
+
+/// Whether every opaque face is lit by the studio (the modeling viewport): shading tells the faces
+/// apart, so the lines round them are drawn lighter than on plain shading.
+fn in_studio() -> bool {
+    return finishes() && !only_finished() && !classic();
+}
+/// The view is drawn in its classic look (bit 3 of `sky.w`): the classic studio is in the maps
+/// (`Light::Classic` in environment.rs), a face without a material is satin plastic and edges are full.
+fn classic() -> bool {
+    return (u32(u.sky.w) & 8u) != 0u;
+}
+/// The model's own edges in the studio: this share of their width (under a pixel a line is drawn a
+/// pixel wide and fainter, see `line_vertex`), and the silhouettes' strength.
+const STUDIO_EDGE: f32 = 0.5;
+const STUDIO_SILHOUETTE: f32 = 0.3;
+/// The width that marks a model edge (`EDGE_WIDTH` in view.rs).
+const MODEL_EDGE: f32 = 1.3;
+
+/// What a face without a material of its own is made of in the studio: satin machined metal, in the
+/// body's colour. Metallic and perceptual roughness as in glTF, and what it reflects head on.
+const SATIN_METALLIC: f32 = 0.45;
+const SATIN_ROUGHNESS: f32 = 0.34;
+const SATIN_F0: f32 = 0.06;
+/// The studio's exposure, before the tone map.
+const STUDIO_EXPOSURE: f32 = 1.08;
+/// Without perspective every point of a flat face has the same view direction and would reflect one
+/// flat tone. For reflections only, the view leans outward by this much at the window's edges.
+const STUDIO_SPREAD: f32 = 0.4;
 
 // The studio finished faces are lit by (`Environment` in environment.rs), as is (exposure 1),
 // prefiltered for image-based lighting (split-sum). Mip k of the specular map is the studio
@@ -1100,6 +1230,21 @@ fn px_per_mm(p: vec3<f32>, d: vec3<f32>) -> f32 {
     return length((b.xy / b.w - a.xy / a.w) * 0.5 * u.screen.xy);
 }
 
+/// One octave of brushed-metal grain. Taken as fixed components rather than indexing `const vec3`
+/// with a loop counter: Intel's Ivy Bridge OpenGL 4.0 driver (`ig7icd64.dll`) dereferences null in
+/// `glLinkProgram` when a `const vec3` is indexed dynamically.
+fn brush_octave(s: f32, px: f32, along: Along, period: f32, length: f32, weight: f32, seed: f32) -> f32 {
+    let fade = smoothstep(BRUSH_MIN_PX.x, BRUSH_MIN_PX.y, px * period);
+    if (fade <= 0.0) { return 0.0; }
+    // Each line has its own scratch; a pixel between two blends them over a sharp step, so
+    // lines read as lines, not as soft bands.
+    let x = s / period;
+    let g = floor(x);
+    let w = smoothstep(0.3, 0.7, x - g);
+    let line = mix(scratch(g, seed, period, length, along), scratch(g + 1.0, seed, period, length, along), w);
+    return fade * weight * line;
+}
+
 fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: vec4<f32>, turn_along: vec3<f32>) -> Brush {
     // shortcut: no appearance says "brushed", so every metal between polished and blasted is; a
     // brushed flag in the look is the upgrade if polished-but-rough metals need to stay plain.
@@ -1121,7 +1266,13 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
         // The turn about the axis, 0..1, from a frame square to it.
         let e1 = normalize(cross(a, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(a.x) > 0.9)));
         let turn = atan2(dot(radial, cross(a, e1)), dot(radial, e1)) / 6.2831853 + 0.5;
-        if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
+        if (turn_at.w > 1.5 && dot(round_across, round_across) > 1e-8) {
+            // A sphere: rings of latitude about the axis, spaced by the arc from the pole, so the
+            // grooves run on without a jump where a cylinder's and a flat face's rules would meet.
+            across = normalize(round_across);
+            s = length(r) * acos(clamp(dot(r, a) / max(length(r), 1e-9), -1.0, 1.0));
+            along = Along(turn, 1.0, length(radial));
+        } else if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
             // A face across the axis, faced on the lathe: circles about the centre.
             across = normalize(flat_across);
             s = length(radial);
@@ -1134,20 +1285,9 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
         }
     }
     let px = px_per_mm(p, across);
-    var grain = 0.0;
-    for (var k = 0; k < 3; k++) {
-        let period = BRUSH_PERIODS[k];
-        let fade = smoothstep(BRUSH_MIN_PX.x, BRUSH_MIN_PX.y, px * period);
-        if (fade <= 0.0) { continue; }
-        // Each line has its own scratch; a pixel between two blends them over a sharp step, so
-        // lines read as lines, not as soft bands.
-        let x = s / period;
-        let g = floor(x);
-        let w = smoothstep(0.3, 0.7, x - g);
-        let seed = 7919.0 * f32(k);
-        let line = mix(scratch(g, seed, period, BRUSH_LENGTHS[k], along), scratch(g + 1.0, seed, period, BRUSH_LENGTHS[k], along), w);
-        grain += fade * BRUSH_WEIGHTS[k] * line;
-    }
+    let grain = brush_octave(s, px, along, BRUSH_PERIODS.x, BRUSH_LENGTHS.x, BRUSH_WEIGHTS.x, 0.0)
+        + brush_octave(s, px, along, BRUSH_PERIODS.y, BRUSH_LENGTHS.y, BRUSH_WEIGHTS.y, 7919.0)
+        + brush_octave(s, px, along, BRUSH_PERIODS.z, BRUSH_LENGTHS.z, BRUSH_WEIGHTS.z, 15838.0);
     return Brush(across, grain * 2.0 * strength, strength);
 }
 
@@ -1160,15 +1300,31 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
 /// encoded as `lit_color` does.
 fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
     let pbr = (i.h >> 24u) != 0u;
-    let metallic = select(0.0, f32((i.h >> 8u) & 255u) / 255.0, pbr);
-    let satin = select(0.5, f32((i.h >> 16u) & 255u) / 255.0, pbr);
+    // Metal reflects by its colour and scatters nothing, so a dark one would lose what little light
+    // it has: the darker the colour, the more it is paint.
+    let own = srgb_decode(base.rgb);
+    let light = smoothstep(0.02, 0.25, max(own.r, max(own.g, own.b)));
+    let old = classic();
+    let metallic = select(select(SATIN_METALLIC * light, 0.0, old), f32((i.h >> 8u) & 255u) / 255.0, pbr);
+    let satin = select(select(SATIN_ROUGHNESS, 0.5, old), f32((i.h >> 16u) & 255u) / 255.0, pbr);
     let brush = brushing(i.wp, n, metallic, satin, i.turn_at, i.turn_along);
     let roughness = clamp(satin + BRUSH_ROUGHNESS * brush.grain, 0.045, 1.0);
     let a = roughness * roughness;
     // The view per pixel in perspective: a flat face then reflects a gradient, not one colour.
     let back = normalize(u.back.xyz);
     var v = back;
-    if (u.eye.w > 0.5) { v = normalize(u.eye.xyz - i.wp); }
+    // `seen` is the view reflections are looked up with, in a parallel view leaned outward
+    // (`STUDIO_SPREAD`); Fresnel and occlusion keep the true view.
+    var seen = v;
+    if (u.eye.w > 0.5) {
+        v = normalize(u.eye.xyz - i.wp);
+        seen = v;
+    } else {
+        let at = u.vp * vec4<f32>(i.wp, 1.0);
+        let right = normalize(vec3<f32>(u.vp[0].x, u.vp[1].x, u.vp[2].x));
+        let above = normalize(vec3<f32>(u.vp[0].y, u.vp[1].y, u.vp[2].y));
+        seen = normalize(back - select(STUDIO_SPREAD, 0.0, old) * (right * (at.x / at.w) + above * (at.y / at.w)));
+    }
     let nv = clamp(dot(n, v), 0.0, 1.0);
     let up = normalize(u.sky.xyz);
     var front = back - up * dot(back, up);
@@ -1177,12 +1333,12 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let side = cross(up, front);
     // Brushed metal reflects a streak across its grooves: Filament's bent normal for anisotropy
     // (getReflectedVector), along the grooves' cross direction.
-    let streak = cross(brush.across, v);
+    let streak = cross(brush.across, seen);
     // A scratch tilts the surface a little across the grooves, so it catches the light on its own.
     let scratched = normalize(n + brush.across * (BRUSH_TILT * brush.grain));
     let bent = normalize(mix(scratched, cross(streak, brush.across), BRUSH_ANISOTROPY * brush.strength));
     // Filament getSpecularDominantDirection, whose roughness is a (perceptual squared).
-    let r = normalize(mix(reflect(-v, bent), n, a * a));
+    let r = normalize(mix(reflect(-seen, bent), n, a * a));
     let rl = vec3<f32>(dot(r, side), dot(r, up), dot(r, front));
     let nl = vec3<f32>(dot(n, side), dot(n, up), dot(n, front));
     // Khronos getIBLRadianceGGX: lod = perceptual roughness × (mips - 1).
@@ -1190,12 +1346,12 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
     let specular = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod).rgb * specular_ao;
-    let albedo = srgb_decode(base.rgb) * (1.0 + BRUSH_SHADE * brush.grain);
+    let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
     let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
-    let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(0.04)));
+    let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr || old))));
     let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);
-    let mapped = pbr_neutral(mix(dielectric, metal, metallic));
+    let mapped = pbr_neutral(select(STUDIO_EXPOSURE, 1.0, old) * mix(dielectric, metal, metallic));
     if (u.back.w > 0.5) { return vec4<f32>(mapped, base.a); }
     return vec4<f32>(srgb_encode(mapped), base.a);
 }
@@ -1229,7 +1385,11 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         return vec4<f32>(encoded,base.a);
     }
     if (finish && finishes()) {
-        return finished(i, n, visibility, base);
+        // A face with a finish is shaded with it; a face without one keeps the plain shading
+        // where only the faces with a finish are finished (a headless picture).
+        if (!only_finished() || (i.h >> 24u) != 0u) {
+            return finished(i, n, visibility, base);
+        }
     }
     let key = normalize(v * 0.8 + vec3<f32>(-0.3, 0.2, 0.6));
     let diff = max(dot(n, key), 0.0);
@@ -1370,6 +1530,8 @@ fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u
     let lifted = (wbits & 0x80000000u) != 0u;
     var wa = bitcast<f32>(wbits);
     if (lifted) { wa = f32((wbits >> 24u) & 127u) / 8.0; }
+    // Shaded styles only (`screen.w`): a wireframe is nothing but its edges.
+    if (wbits == bitcast<u32>(MODEL_EDGE) && u.screen.w > 0.5 && in_studio()) { wa *= STUDIO_EDGE; }
     let wd = max(wa, 1.0);
     let off = nrm * s * wd * 0.5 + dir * (t * 2.0 - 1.0) * wd * 0.5;
     var z = base.z;
@@ -1403,13 +1565,15 @@ struct IOut {
 @group(1) @binding(1) var img_s: sampler;
 
 @vertex
-fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32) -> IOut {
+fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32, @location(3) s: u32) -> IOut {
     var o: IOut;
-    // On a face it shows over it: the face is pushed back (`FACE_BIAS`).
-    o.pos = u.vp * vec4<f32>(p, 1.0);
+    // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Moved with its body and
+    // placed like its scene, as the face is (`placed_by`).
+    let w = placed_by(placement_motion(s, vec2<u32>(0u)), p);
+    o.pos = u.vp * vec4<f32>(w, 1.0);
     o.uv = uv;
     o.a = a;
-    o.wp = p;
+    o.wp = w;
     return o;
 }
 
@@ -1433,6 +1597,107 @@ fn fs_line_depth(i: LOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_line_all(i: LOut) -> @location(0) vec4<f32> {
     return out_color(i.c);
+}
+
+// A round ink segment on a depth plane. Its screen radius and depth are evaluated at the
+// closest point along the projected centerline, including the two end caps.
+struct InkOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) xy: vec2<f32>, // clip w is 1, so this interpolates linearly on WebGL2 too
+    @location(1) @interpolate(flat) line: vec3<f32>, // screen length and the endpoint radii
+    @location(2) @interpolate(flat) depth: vec4<f32>, // endpoint depths, then reciprocal w
+    @location(3) @interpolate(flat) a: vec3<f32>,
+    @location(4) @interpolate(flat) b: vec3<f32>,
+    @location(5) @interpolate(flat) color: vec4<f32>,
+};
+
+@vertex
+fn vs_ink(@builtin(vertex_index) vi: u32, @location(0) a: vec3<f32>, @location(1) b: vec3<f32>, @location(2) c: u32, @location(3) wbits: u32) -> InkOut {
+    let width = bitcast<f32>(wbits);
+    var pa = a;
+    var pb = b;
+    var ca = u.vp * vec4<f32>(a, 1.0);
+    var cb = u.vp * vec4<f32>(b, 1.0);
+    let za = near_z(ca);
+    let zb = near_z(cb);
+    if (za < 0.0 && zb >= 0.0) {
+        let t = za / (za - zb);
+        pa = mix(a, b, t);
+        ca = mix(ca, cb, t);
+    } else if (zb < 0.0 && za >= 0.0) {
+        let t = zb / (zb - za);
+        pb = mix(b, a, t);
+        cb = mix(cb, ca, t);
+    }
+    let half = u.screen.xy * 0.5;
+    let iw = 1.0 / max(vec2<f32>(ca.w, cb.w), vec2<f32>(1e-6));
+    let sa = ca.xy * iw.x * half;
+    let sb = cb.xy * iw.y * half;
+    let delta = sb - sa;
+    let length_px = length(delta);
+    let dir = select(vec2<f32>(1.0, 0.0), delta / max(length_px, 1e-6), length_px > 1e-6);
+    let nrm = vec2<f32>(-dir.y, dir.x);
+    let radii = min(select(vec2<f32>(width), -width * iw, width < 0.0) * 0.5, vec2<f32>(512.0));
+    let extent = max(max(radii.x, radii.y), 0.5);
+    let right = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0)[vi];
+    let side = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0)[vi];
+    let x = mix(-extent, length_px + extent, right);
+    let y = side * extent;
+    var out: InkOut;
+    let p = sa + x * dir + y * nrm;
+    out.pos = vec4<f32>(p / half, 0.5, 1.0);
+    if (za < 0.0 && zb < 0.0) { out.pos = vec4<f32>(2.0, 2.0, 0.5, 1.0); }
+    out.xy = vec2<f32>(x, y);
+    out.line = vec3<f32>(length_px, radii);
+    out.depth = vec4<f32>(ca.z * iw.x, cb.z * iw.y, iw);
+    out.a = pa;
+    out.b = pb;
+    out.color = palette(c);
+    return out;
+}
+
+struct InkPixel {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+fn ink_pixel(i: InkOut) -> InkPixel {
+    let x = clamp(i.xy.x, 0.0, i.line.x);
+    let closest_b = select((i.depth.y < i.depth.x), (i.depth.y > i.depth.x), reversed());
+    let t = select(select(0.0, 1.0, closest_b), x / max(i.line.x, 1e-6), i.line.x > 1e-6);
+    let radius = mix(i.line.y, i.line.z, t);
+    let draw_radius = max(radius, 0.5);
+    let alpha = i.color.a * (radius / draw_radius);
+    if (alpha <= 0.0) { discard; }
+    if (length(vec2<f32>(i.xy.x - x, i.xy.y)) > draw_radius) { discard; }
+    let depth = mix(i.depth.x, i.depth.y, t);
+    if (!(depth >= 0.0 && depth <= 1.0)) { discard; }
+    let world_t = t * i.depth.w / mix(i.depth.z, i.depth.w, t);
+    if (clipped(mix(i.a, i.b, world_t))) { discard; }
+    let across = i.xy.y / draw_radius;
+    var out: InkPixel;
+    out.color = out_color(vec4<f32>(i.color.rgb * (1.0 - 0.20 * across * across), alpha));
+    out.depth = depth;
+    return out;
+}
+
+@fragment
+fn fs_ink(i: InkOut) -> InkPixel {
+    let pixel = ink_pixel(i);
+    if (pixel.color.a < 1.0) { discard; }
+    return pixel;
+}
+
+@fragment
+fn fs_ink_fractional(i: InkOut) -> InkPixel {
+    let pixel = ink_pixel(i);
+    if (pixel.color.a >= 1.0) { discard; }
+    return pixel;
+}
+
+@fragment
+fn fs_ink_no_depth(i: InkOut) -> @location(0) vec4<f32> {
+    return ink_pixel(i).color;
 }
 
 // Point clouds and their cells (`view/clouds.rs`): dots, segments as beads (or lines when they

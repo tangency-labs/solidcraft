@@ -15,12 +15,11 @@ fn chord_parts(chord: &str) -> Vec<&str> {
     }
 }
 
-/// Natural width of a complete chord in the same mono keycaps used by command search, or of
-/// the host's `unassigned` text for an empty chord.
+/// Natural width including padding for the focus ring and an empty binding's plus cue.
 pub fn shortcut_binding_width(ui: &Ui, chord: &str, unassigned: &str) -> f32 {
     let t = Tokens::get();
     if chord.is_empty() {
-        return super::ContentWidth::label(ui, unassigned) + t.space_8;
+        return super::ContentWidth::label(ui, unassigned) + t.space_12 + t.space_8 + t.space_4 * 2.0;
     }
     let parts = chord_parts(chord);
     parts
@@ -28,6 +27,7 @@ pub fn shortcut_binding_width(ui: &Ui, chord: &str, unassigned: &str) -> f32 {
         .map(|part| ui.painter().layout_no_wrap((*part).to_owned(), FontId::monospace(t.font_small), t.form_dim).size().x + t.space_10)
         .sum::<f32>()
         + t.space_4 * parts.len().saturating_sub(1) as f32
+        + t.space_4 * 2.0
 }
 
 /// One focusable binding, with a separate full keycap for every modifier and key; an empty
@@ -42,10 +42,14 @@ pub fn shortcut_binding(ui: &mut Ui, chord: &str, unassigned: &str, editable: bo
     if editable && response.clicked() {
         response.request_focus();
     }
-    let mut x = rect.left();
+    let mut x = rect.left() + t.space_4;
     if chord.is_empty() {
-        let galley = ui.painter().layout_no_wrap(unassigned.to_owned(), FontId::proportional(t.font_label), t.form_dim);
-        ui.painter().galley(pos2(x + t.space_4, rect.center().y - galley.size().y / 2.0), galley, t.form_dim);
+        let ink = if editable { t.form_primary } else { t.form_dim };
+        let icon = Rect::from_center_size(pos2(x + t.space_12 * 0.5, rect.center().y), vec2(t.space_12, t.space_12));
+        icons::paint_ink(ui.painter(), icon, "plus", ink);
+        let galley = ui.painter().layout_no_wrap(unassigned.to_owned(), FontId::proportional(t.font_label), ink);
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
+        ui.painter().galley(pos2(icon.right() + t.space_8, rect.center().y - galley.size().y / 2.0 - rise), galley, ink);
     } else {
         for part in chord_parts(chord) {
             let width = ui.painter().layout_no_wrap(part.to_owned(), FontId::monospace(t.font_small), t.form_dim).size().x + t.space_10;
@@ -54,7 +58,7 @@ pub fn shortcut_binding(ui: &mut Ui, chord: &str, unassigned: &str, editable: bo
         }
     }
     if response.has_focus() || (editable && response.hovered()) {
-        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.0, t.form_primary), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.shrink(0.5), t.radius_sm, Stroke::new(1.0, t.form_primary), egui::StrokeKind::Inside);
     }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -63,7 +67,7 @@ pub fn shortcut_binding(ui: &mut Ui, chord: &str, unassigned: &str, editable: bo
             if chord.is_empty() { unassigned } else { chord },
         )
     });
-    response
+    if editable { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
 
 /// The shortcut pill at the end of a search field names the key that focuses it, as this platform
@@ -145,6 +149,9 @@ impl SearchBox {
         let response = ui
             .scope_builder(egui::UiBuilder::new().max_rect(editor), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(editor));
+                // As in command search: egui 0.37 floors a text edit's height at the theme's
+                // interact height, which centered the text below the field's middle (#22642).
+                ui.spacing_mut().interact_size.y = editor.height();
                 let mut response = ui.add_sized(
                     editor.size(),
                     // As tall as the frame, not a field's height: the editor stays inside its box.
@@ -178,17 +185,33 @@ impl SearchBox {
 
 /// A stored chord as this platform names it: on macOS Ctrl is the primary modifier, shown as
 /// Cmd, and Alt is Option; elsewhere the chord is unchanged. A recorded macOS Control+Command
-/// chord (`Ctrl+Cmd+…`) names both keys explicitly, so its Ctrl stays.
+/// chord (`Ctrl+Cmd+…`) names both keys explicitly, so its Ctrl stays. So does the Ctrl of a
+/// chord macOS takes with Command ([`TAKEN_WITH_COMMAND`]): only Control reaches the app.
 pub fn chord_label(key: &str) -> String {
     chord_label_for_platform(key, cfg!(target_os = "macos"))
 }
 
+/// Chords that with Command are macOS's own or the app menu's: the app switcher (Tab), Spotlight
+/// (Space), and Quit, Log Out, Hide, Hide Others and Minimize. A stored `Ctrl` chord also answers
+/// the Control key, which is then the one to name.
+const TAKEN_WITH_COMMAND: &[&str] =
+    &["Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Space", "Ctrl+Alt+Space", "Ctrl+Q", "Ctrl+Shift+Q", "Ctrl+H", "Ctrl+Alt+H", "Ctrl+M"];
+
+/// Whether the key `key` reaches the app when `in_browser` says it runs in a browser. F11 toggles
+/// the browser's own fullscreen and the page leaves it to the browser (#26128), so the app must not
+/// offer it as a shortcut there; the desktop keeps it.
+pub fn key_reaches_the_app(key: &str, in_browser: bool) -> bool {
+    !in_browser || key != "F11"
+}
+
 pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
-    let both = key.starts_with("Ctrl+Cmd+");
+    let control = key.starts_with("Ctrl+Cmd+") || TAKEN_WITH_COMMAND.contains(&key);
     key.split('+')
         .map(|part| match (mac, part) {
-            (true, "Ctrl") if !both => "Cmd",
+            (true, "Ctrl") if !control => "Cmd",
             (true, "Alt") => "Option",
+            (_, "OpenBracket") => "[",
+            (_, "CloseBracket") => "]",
             _ => part,
         })
         .collect::<Vec<_>>()
@@ -200,10 +223,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_chord_macos_takes_with_command_is_named_with_control() {
+        for chord in ["Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Space", "Ctrl+Q", "Ctrl+H", "Ctrl+M"] {
+            assert_eq!(chord_label_for_platform(chord, true), chord);
+            assert_eq!(chord_label_for_platform(chord, false), chord);
+        }
+        assert_eq!(chord_label_for_platform("Ctrl+Alt+H", true), "Ctrl+Option+H");
+        // With another modifier set, Command reaches the app.
+        for (chord, mac) in [("Ctrl+Shift+H", "Cmd+Shift+H"), ("Ctrl+Shift+M", "Cmd+Shift+M"), ("Ctrl+Alt+Q", "Cmd+Option+Q")] {
+            assert_eq!(chord_label_for_platform(chord, true), mac);
+        }
+    }
+
+    #[test]
     fn search_field_pill_names_the_shortcut_as_the_platform_names_it() {
         // #22641: the pill was a literal "Ctrl F" even on macOS, where the shortcut is Cmd+F.
         assert_eq!(pill_chord(true), "Cmd F");
         assert_eq!(pill_chord(false), "Ctrl F");
+    }
+
+    #[test]
+    fn a_bracket_key_reads_as_its_character() {
+        for mac in [false, true] {
+            assert_eq!([chord_label_for_platform("OpenBracket", mac), chord_label_for_platform("CloseBracket", mac)], ["[", "]"]);
+        }
+        assert_eq!(chord_label_for_platform("Shift+CloseBracket", false), "Shift+]");
     }
 
     #[test]

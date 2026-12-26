@@ -8,7 +8,7 @@ use crate::BackingTooltipExt as _;
 use crate::{Container, Surface};
 use egui::{Response, RichText, Ui, vec2};
 use solidcraft_theme::Tokens;
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 /// One alignment policy for every kit text input. Align the galley itself rather than
 /// approximating font metrics with integer margins (Plex Mono and Sans differ).
@@ -39,6 +39,18 @@ pub trait Expressions: Send + Sync {
     /// Returns true when either changed the text; that frame's Enter then accepts the change
     /// instead of submitting.
     fn complete(&self, ui: &mut Ui, response: &Response, text: &mut String) -> bool;
+    /// This frame's step count (1.0 per arrow/notch, 10.0 with Shift, 0.1 with Alt) for a
+    /// drag-or-type number field `id`, handling focused arrow/wheel stepping and hovered wheel
+    /// stepping. A host that does not step answers `0.0`.
+    fn numeric_step_delta(&self, _ui: &Ui, _id: egui::Id, _hovered: bool) -> f64 {
+        0.0
+    }
+    /// The width a completing value field keeps clear at its right edge for the host's step
+    /// arrows while they can show, so its text never runs under them. 0 (the default) keeps
+    /// none, and a host returns 0 while its arrows are off, so the layout is then unchanged.
+    fn step_column(&self, _ctx: &egui::Context) -> f32 {
+        0.0
+    }
     /// The display unit for the design unit name `units`: units per millimetre and the unit's
     /// name, as a length field's suffix shows it.
     fn unit_scale(&self, units: &str) -> (f64, &'static str);
@@ -164,10 +176,42 @@ pub fn snap_to_125(raw: f64) -> f64 {
 /// and "2,5" are both 2.5, as a numeric keypad types either depending on the locale. Spaces are
 /// ignored and "−" is a minus, as in egui's own parser. A comma beside a point ("1.234,5") or a
 /// second comma is not guessed at: the text is not a number.
+///
+/// A fraction or mixed number is a number too, as inch sizes are written: "3/4" is 0.75 and
+/// "1 1/2" or "-1 1/2" is 1.5 or -1.5 (the space then parts the whole from the fraction).
 pub fn parse_number(text: &str) -> Option<f64> {
+    if text.contains('/') {
+        return parse_fraction(text);
+    }
     let t: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
     let t = if !t.contains('.') && t.matches(',').count() == 1 { t.replacen(',', ".", 1) } else { t };
     t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// "a/b", "w a/b" or a signed one of those, each part a [`parse_number`]; a zero denominator or
+/// anything more is not a number.
+fn parse_fraction(text: &str) -> Option<f64> {
+    let t = text.trim().replace('\u{2212}', "-");
+    let (negative, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, t.as_str()),
+    };
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    let (whole, fraction) = match parts.as_slice() {
+        [fraction] => (0.0, *fraction),
+        [whole, fraction] if !whole.contains('/') => (parse_number(whole)?, *fraction),
+        _ => return None,
+    };
+    if fraction.matches('/').count() != 1 {
+        return None;
+    }
+    let (n, d) = fraction.split_once('/')?;
+    let (n, d) = (parse_number(n)?, parse_number(d)?);
+    if d == 0.0 || n < 0.0 || d < 0.0 || whole < 0.0 {
+        return None;
+    }
+    let v = whole + n / d;
+    Some(if negative { -v } else { v }).filter(|v| v.is_finite())
 }
 
 /// Expression editor with the application's existing completion and number-focus behaviour.
@@ -232,6 +276,27 @@ pub fn count_field(ui: &mut Ui, value: &mut String, limits: &Count<'_>) -> bool 
     enter
 }
 
+/// The memory key marking a value field that draws step arrows of its own.
+const OWN_ARROWS: &str = "sc_own_step_arrows";
+const HOST_COLUMN: &str = "sc_host_step_column";
+
+/// Whether the value field `id` kept the host's step column clear of its text
+/// ([`Expressions::step_column`]): only such a field has room for the host's arrows, so
+/// an editor drawn without it (a table cell, a value typed on the canvas) shows none. The
+/// mark holds the frame it was set in, so an id an unreserved editor reuses later is not taken
+/// for a reserved one.
+pub fn keeps_step_column(ctx: &egui::Context, id: egui::Id) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|data| data.get_temp::<u64>(id.with(HOST_COLUMN))) == Some(frame)
+}
+
+/// Whether the value field `id` draws step arrows of its own ([`count_field`],
+/// [`stepped_field`]), with their own bounds and steps: a host's arrows leave such a field
+/// alone, so one click is never stepped twice.
+pub fn has_own_arrows(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(id.with(OWN_ARROWS))).unwrap_or(false)
+}
+
 /// Expression editor with up and down step arrows at its right edge, like [`count_field`] for
 /// any value: `next` says what the field's own text steps to for an arrow (`1` up, `-1` down),
 /// and None on an arrow disables it, so an expression can be left as typed. `step` names the
@@ -255,9 +320,28 @@ pub fn stepped_field(ui: &mut Ui, value: &mut String, hint: &str, step: &str, ne
 /// The up and down step arrows at the right edge of a field (`rect`), in a column `width` wide:
 /// `next(1)` and `next(-1)` say what each arrow steps to, None disabling it, and `step` names
 /// the amount for the button's accessible name ("1" for a whole number, "10 deg" for an angle).
-/// Returns what the clicked arrow stepped to. Tokens: `control_border`, `control_radius`,
-/// `selected_bg`, `form_ink`, `form_dim`.
-fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
+/// Returns what the clicked arrow stepped to. Also the app's value fields' arrows under its
+/// value stepping preference (#6477), so both draw and answer alike. Tokens: `control_border`,
+/// `control_radius`, `selected_bg`, `form_ink`, `form_dim`.
+pub fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
+    sensed_step_arrows(ui, (rect, width), row, step, next, egui::Sense::click())
+}
+
+/// [`step_arrows`] that take no keyboard focus, for arrows shown only while the pointer is
+/// over a field or the field has the focus: a focused arrow would hide itself when the pointer
+/// leaves and lose that focus. Up and Down in the field step it from the keyboard.
+pub fn pointer_step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
+    sensed_step_arrows(ui, (rect, width), row, step, next, egui::Sense::CLICK)
+}
+
+fn sensed_step_arrows<V>(
+    ui: &mut Ui,
+    (rect, width): (egui::Rect, f32),
+    row: &str,
+    step: &str,
+    next: impl Fn(i64) -> Option<V>,
+    sense: egui::Sense,
+) -> Option<V> {
     let t = Tokens::get();
     let column = egui::Rect::from_min_max(egui::pos2((rect.right() - width).max(rect.left()), rect.top()), rect.max);
     let painter = ui.painter_at(rect);
@@ -265,7 +349,7 @@ fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &s
     let mut stepped = None;
     for (delta, half, name) in [(1, column.split_top_bottom_at_fraction(0.5).0, "up"), (-1, column.split_top_bottom_at_fraction(0.5).1, "down")] {
         let next = next(delta);
-        let arrow = ui.interact(half, ui.scope_id().with(("sc_count_step", row, name)), egui::Sense::click());
+        let arrow = ui.interact(half, ui.scope_id().with(("sc_count_step", row, name)), sense);
         let enabled = ui.is_enabled() && next.is_some();
         // The arrows stand inside the field, which claims the pointer across its whole rect:
         // they are not text, so each one takes the ordinary cursor back after it. The pointer
@@ -501,6 +585,28 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
     (enter, changed)
 }
 
+/// A date's text field with a month calendar ([`crate::calendar`]) that opens under it when it is
+/// clicked: the date can be typed or picked. `selected` is the date the text reads, if any; the
+/// calendar opens on its month, or on `today`'s. Returns the day picked this frame, for the caller to
+/// write as its dates are written. Tokens: `same as field`; the calendar's.
+pub fn date_field(
+    ui: &mut Ui,
+    value: &mut String,
+    key: &str,
+    selected: Option<crate::calendar::Day>,
+    today: crate::calendar::Day,
+) -> Option<crate::calendar::Day> {
+    let (_, _, response) = editor(ui, value, "", false);
+    crate::calendar::popup(ui, &response, key, selected, today)
+}
+
+/// Plain single-line field that also accepts horizontal wheel and trackpad input.
+/// Returns (Enter, changed). Tokens: `same as field`.
+pub fn scrollable_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
+    let (enter, changed, _) = editor_with(ui, value, hint, false, 0.0, |ui, edit| scroll_text_edit(ui, row_height(), false, edit.clip_text(false)));
+    (enter, changed)
+}
+
 /// Plain field reserving trailing space for an in-field value such as a counter.
 pub fn text_field_reserving(ui: &mut Ui, value: &mut String, hint: &str, reserve: f32) -> (bool, Response) {
     let (enter, _, response) = editor_reserving(ui, value, hint, false, reserve);
@@ -518,7 +624,7 @@ pub fn text_field_tip(ui: &mut Ui, value: &mut String, hint: &str, tip: &str) ->
 /// Tokens: field tokens. Preserves the legacy Edit Dimension focus behavior.
 pub fn focused_field(ui: &mut Ui, value: &mut String) -> bool {
     let (enter, _, response) = editor(ui, value, "", true);
-    response.request_focus();
+    crate::hold_focus(&response);
     enter
 }
 
@@ -526,7 +632,7 @@ pub fn focused_field(ui: &mut Ui, value: &mut String) -> bool {
 /// accepted Enter. Tokens: `same as field`.
 pub fn focused_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> bool {
     let (enter, _, response) = editor(ui, value, hint, false);
-    response.request_focus();
+    crate::hold_focus(&response);
     enter
 }
 
@@ -535,18 +641,111 @@ pub fn focused_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> bool {
 pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String) -> Response {
     super::layout::sized_row(ui, label, row_height() * 3.0, |ui| {
         let t = Tokens::get();
-        let mut response = ui.add_sized(
-            vec2(dimension(ui.available_width()), row_height() * 3.0),
-            text_input(egui::TextEdit::multiline(value))
-                .id(id)
-                .desired_rows(3)
-                .font(egui::FontId::monospace(t.font_label))
-                .background_color(t.input_fill()),
-        );
+        let edit = text_input(egui::TextEdit::multiline(value)).id(id).desired_rows(3).font(egui::FontId::monospace(t.font_label));
+        let mut response = scroll_text_edit(ui, row_height() * 3.0, true, edit);
         super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
         publish(ui, &response, egui::Role::TextInput);
         response
     })
+}
+
+/// A short text typed in place on the canvas (a model note at its callout): it wraps at
+/// `width` and grows with its lines up to `max_height`, then scrolls (the caret stays in sight).
+/// Shift+Enter starts a new line; a plain Enter, returned with the response, is the caller's (it
+/// commits the text). Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
+pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, max_height: f32) -> (Response, bool) {
+    let t = Tokens::get();
+    let focused = ui.memory(|m| m.has_focus(id));
+    let enter = focused
+        && ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                    if !modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl)
+            })
+        });
+    let mut response = egui::ScrollArea::vertical()
+        .id_salt(id.with("scroll"))
+        // The frame around the field is as wide as this area: no wider than the text (#39424).
+        .max_width(dimension(width))
+        .max_height(dimension(max_height).max(t.control_height))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(value)
+                    .id(id)
+                    .hint_text(solidcraft_ui_text::tr_label(hint))
+                    .font(egui::FontId::proportional(t.font_small))
+                    .desired_width(dimension(width))
+                    .desired_rows(1)
+                    .margin(vec2(t.form_inset, t.space_4))
+                    .text_color(t.form_ink)
+                    .background_color(t.input_fill())
+                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
+            )
+        })
+        .inner;
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
+    publish(ui, &response, egui::Role::TextInput);
+    (response, enter)
+}
+
+/// The viewport owns the field chrome; only the editable text and caret scroll.
+fn scroll_text_edit(ui: &mut Ui, height: f32, multiline: bool, edit: egui::TextEdit<'_>) -> Response {
+    use egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
+
+    let t = Tokens::get();
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        let size = vec2(dimension(ui.available_width()), height);
+        let rect = egui::Rect::from_min_size(ui.cursor().min, size);
+        ui.set_clip_rect(ui.clip_rect().intersect(rect));
+        ui.painter().rect_filled(rect, t.control_radius, t.input_fill());
+        // Don't turn vertical wheel input into horizontal motion (or vice versa).
+        ui.style_mut().always_scroll_the_only_direction = false;
+        let area = if multiline {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::horizontal().scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        };
+        let mut response = area
+            .max_width(size.x)
+            .max_height(size.y)
+            .min_scrolled_width(0.0)
+            .min_scrolled_height(0.0)
+            .auto_shrink(false)
+            .animated(false)
+            // A pointer drag belongs to text selection, not scrolling the viewport.
+            .scroll_source(ScrollSource { drag: DragScroll::Never, ..Default::default() })
+            .show(ui, |ui| {
+                let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.form_inset.round() as i8, 0));
+                let width = dimension(ui.available_width());
+                // `add_sized` centres overflowing widgets; grow from the top left instead.
+                let reveal_caret = ui.input(|input| input.key_pressed(egui::Key::Home) || input.key_pressed(egui::Key::End));
+                let output = edit.frame(frame).desired_width(width).min_size(vec2(width, height)).show(ui);
+                if reveal_caret
+                    && output.response.has_focus()
+                    && let Some(cursor) = output.cursor_range
+                {
+                    // TextEdit requests scrolling on cursor changes. Home or End must also
+                    // reveal a caret that was already at the boundary before a wheel scroll.
+                    let origin = output.galley_pos.to_vec2() - vec2(output.galley.rect.left(), 0.0);
+                    let caret = output.galley.pos_from_cursor(cursor.primary).translate(origin);
+                    let axis = usize::from(multiline);
+                    let clip = ui.clip_rect();
+                    if caret.min[axis] < clip.min[axis] || caret.max[axis] > clip.max[axis] {
+                        ui.scroll_to_rect(caret, None);
+                    }
+                }
+                output.response.response
+            })
+            .inner;
+        let visuals = ui.visuals();
+        let stroke = if response.has_focus() { visuals.selection.stroke } else { visuals.widgets.style(&response).bg_stroke };
+        ui.painter().rect_stroke(rect, t.control_radius, stroke, egui::StrokeKind::Inside);
+        // Keep the text editor's ID and events, but anchor menus and scenario handles to the viewport.
+        response.rect = rect;
+        response
+    })
+    .inner
 }
 
 /// Supplied entry in a searchable dropdown. Handles are optional stable application aliases.
@@ -554,6 +753,30 @@ pub struct SearchOption<'a> {
     pub value: &'a str,
     pub label: &'a str,
     pub handle: Option<&'a str>,
+}
+
+/// Outcome of [`SearchRowPainter::paint_row`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchRowPaint {
+    /// Fall back to painting the standard UI label text.
+    Fallback,
+    /// Custom row content fit completely inside the row rect.
+    Painted,
+    /// Custom row content was clipped/faded to fit; show the full label on hover.
+    PaintedTruncated,
+}
+
+/// Optional custom row painter for a searchable dropdown (for example, rendering font names in
+/// their own typeface). Invoked only for rows inside or near the scroll viewport.
+pub trait SearchRowPainter {
+    /// Called once per frame while the popup is open, before visible rows paint.
+    fn begin(&mut self, _ui: &Ui, _row_size: egui::Vec2) {}
+    /// Paint `option` inside `rect` using `ink`.
+    fn paint_row(&mut self, ui: &mut Ui, rect: egui::Rect, option: &SearchOption<'_>, ink: egui::Color32) -> SearchRowPaint;
+    /// Hint that an off-screen row just outside the viewport may scroll into view soon.
+    fn prefetch(&mut self, _option: &SearchOption<'_>) {}
+    /// Called once per frame after visible and overscan rows have been visited.
+    fn end(&mut self, _ctx: &egui::Context) {}
 }
 
 /// Searchable dropdown with an optional custom-value action and loading message.
@@ -576,7 +799,29 @@ pub fn searchable_dropdown(
         current,
         filter,
         options,
-        SearchMenu { custom, pending, icon: None, fit_contents: false, keyboard_selection: false },
+        SearchMenu { custom, pending, icon: None, fit_contents: false, keyboard_selection: false, painter: None },
+    )
+}
+
+/// [`searchable_dropdown`] with a host-supplied [`SearchRowPainter`] for visible rows.
+#[allow(clippy::too_many_arguments)]
+pub fn searchable_dropdown_with_painter(
+    ui: &mut Ui,
+    id: &str,
+    current: &str,
+    filter: &mut String,
+    options: &[SearchOption<'_>],
+    custom: Option<&str>,
+    pending: Option<&str>,
+    painter: &mut dyn SearchRowPainter,
+) -> Option<String> {
+    searchable_dropdown_with(
+        ui,
+        id,
+        current,
+        filter,
+        options,
+        SearchMenu { custom, pending, icon: None, fit_contents: false, keyboard_selection: false, painter: Some(painter) },
     )
 }
 
@@ -600,8 +845,39 @@ pub fn searchable_dropdown_fitting(
         current,
         filter,
         options,
-        SearchMenu { custom: None, pending, icon: None, fit_contents: true, keyboard_selection },
+        SearchMenu { custom: None, pending, icon: None, fit_contents: true, keyboard_selection, painter: None },
     )
+}
+
+/// [`searchable_dropdown_fitting`] with a host-supplied [`SearchRowPainter`] for visible rows.
+#[allow(clippy::too_many_arguments)]
+pub fn searchable_dropdown_fitting_with_painter(
+    ui: &mut Ui,
+    id: &str,
+    current: &str,
+    filter: &mut String,
+    options: &[SearchOption<'_>],
+    pending: Option<&str>,
+    keyboard_selection: bool,
+    painter: &mut dyn SearchRowPainter,
+) -> Option<String> {
+    searchable_dropdown_with(
+        ui,
+        id,
+        current,
+        filter,
+        options,
+        SearchMenu { custom: None, pending, icon: None, fit_contents: true, keyboard_selection, painter: Some(painter) },
+    )
+}
+
+/// The family reached by arrow navigation while this searchable dropdown is open.
+pub fn searchable_dropdown_highlight(ui: &Ui, id: &str) -> Option<String> {
+    let widget = ui.make_persistent_id(egui::IdSalt::new(id));
+    if !egui::ComboBox::is_open(ui.ctx(), widget) {
+        return None;
+    }
+    ui.data(|data| data.get_temp(widget.with("search_keyboard").with("cursor")))
 }
 
 struct SearchMenu<'a> {
@@ -610,6 +886,7 @@ struct SearchMenu<'a> {
     icon: Option<&'static str>,
     fit_contents: bool,
     keyboard_selection: bool,
+    painter: Option<&'a mut dyn SearchRowPainter>,
 }
 
 fn searchable_dropdown_with(
@@ -620,7 +897,7 @@ fn searchable_dropdown_with(
     options: &[SearchOption<'_>],
     menu: SearchMenu<'_>,
 ) -> Option<String> {
-    let SearchMenu { custom, pending, icon, fit_contents, keyboard_selection } = menu;
+    let SearchMenu { custom, pending, icon, fit_contents, keyboard_selection, painter } = menu;
     super::settings_search::note_current(ui, current);
     let mut chosen = None;
     let row = label(ui).to_owned();
@@ -663,6 +940,16 @@ fn searchable_dropdown_with(
         }
     }
     let popup = super::container::show_combo(ui, ui.make_persistent_id(egui::IdSalt::new(id)), combo, |ui| {
+        let t = Tokens::get();
+        let popup_min_width = if painter.is_some() {
+            let most = (ui.ctx().content_rect().width() - t.space_24 * 2.0).max(0.0);
+            dimension(t.form_card_width.min(most))
+        } else {
+            0.0
+        };
+        if popup_min_width > 0.0 {
+            ui.set_min_width(ui.available_width().max(popup_min_width));
+        }
         // Opted-in pickers keep editor focus while arrows move the highlighted result.
         // Only those pickers consume Enter before it reaches an enclosing dialog.
         let search_id = state.with("editor");
@@ -743,12 +1030,90 @@ fn searchable_dropdown_with(
             // Keep the chosen value when newly discovered options change the row order.
             ui.data_mut(|data| data.insert_temp(cursor_id, option.value.to_owned()));
         }
-        egui::ScrollArea::vertical()
+        let scroll_area = egui::ScrollArea::vertical()
             .id_salt(format!("{id}_list"))
-            .max_height(Tokens::get().space_24 * 10.0)
-            .min_scrolled_height(if fit_contents { 0.0 } else { Tokens::get().space_24 * 10.0 })
-            .auto_shrink([false, fit_contents])
-            .show(ui, |ui| {
+            .max_height(t.space_24 * 10.0)
+            .min_scrolled_height(if fit_contents { 0.0 } else { t.space_24 * 10.0 })
+            .auto_shrink([false, fit_contents]);
+        if let Some(row_painter) = painter {
+            let item_h = t.space_24;
+            let spacing = ui.spacing().item_spacing.y;
+            let stride = item_h + spacing;
+            let trailing_pending = !fit_contents && pending.is_some();
+            let total_rows = visible.len() + usize::from(trailing_pending);
+            let total_height = if total_rows == 0 { 0.0 } else { (total_rows as f32 * stride - spacing).max(0.0) };
+            scroll_area.show_viewport(ui, |ui, viewport| {
+                let list_width = dimension(ui.available_width().max(popup_min_width));
+                ui.set_min_size(vec2(list_width, total_height));
+                let origin = ui.max_rect().min;
+                if (up || down)
+                    && let Some(cursor_idx) = cursor
+                {
+                    let cursor_rect =
+                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + cursor_idx as f32 * stride), vec2(list_width, item_h));
+                    ui.scroll_to_rect(cursor_rect, Some(egui::Align::Center));
+                }
+                let first = if stride > 0.0 { (viewport.min.y / stride).floor().max(0.0) as usize } else { 0 };
+                let last = if stride > 0.0 { ((viewport.max.y / stride).ceil().max(0.0) as usize + 1).min(total_rows) } else { total_rows };
+                let visible_end = last.min(visible.len());
+                let visible_start = first.min(visible_end);
+                let text_pad = ui.spacing().button_padding.x;
+                let text_width = (list_width - 2.0 * text_pad).max(0.0);
+                row_painter.begin(ui, vec2(text_width, item_h));
+                let button_font = egui::TextStyle::Button.resolve(ui.style());
+                for index in visible_start..visible_end {
+                    let Some(option) = visible.get(index) else { continue };
+                    let row_rect = egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + index as f32 * stride), vec2(list_width, item_h));
+                    let selected = cursor.map_or(current == option.label, |cursor| cursor == index);
+                    let row_id = ui.make_persistent_id(("search_row", index, option.value));
+                    let response = ui.interact(row_rect, row_id, egui::Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, option.label));
+                    let visuals = ui.style().interact_selectable(&response, selected);
+                    if selected || response.hovered() || response.has_focus() {
+                        ui.painter().rect_filled(row_rect, visuals.corner_radius, visuals.weak_bg_fill);
+                    }
+                    let ink = visuals.text_color();
+                    let text_rect = egui::Rect::from_min_max(
+                        egui::pos2(row_rect.left() + text_pad, row_rect.top()),
+                        egui::pos2((row_rect.right() - text_pad).max(row_rect.left() + text_pad), row_rect.bottom()),
+                    );
+                    let truncated = match row_painter.paint_row(ui, text_rect, option, ink) {
+                        SearchRowPaint::Painted => false,
+                        SearchRowPaint::PaintedTruncated => true,
+                        SearchRowPaint::Fallback => super::text::paint_text_char_elided(ui, text_rect, option.label, button_font.clone(), ink),
+                    };
+                    if let Some(handle) = option.handle {
+                        solidcraft_ui_registry::publish_handle(handle, row_rect.center());
+                    }
+                    let clicked = response.clicked();
+                    if truncated {
+                        response.backing_on_hover_text(option.label);
+                    }
+                    if clicked {
+                        chosen = Some(option.value.to_owned());
+                        ui.close();
+                    }
+                }
+                const OVERSCAN: usize = 4;
+                let pre_start = visible_start.saturating_sub(OVERSCAN);
+                let post_end = (visible_end + OVERSCAN).min(visible.len());
+                for index in (pre_start..visible_start).chain(visible_end..post_end) {
+                    if let Some(option) = visible.get(index) {
+                        row_painter.prefetch(option);
+                    }
+                }
+                row_painter.end(ui.ctx());
+                if trailing_pending
+                    && let Some(pending) = pending
+                    && (first..last).contains(&visible.len())
+                {
+                    let pending_rect =
+                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + visible.len() as f32 * stride), vec2(list_width, item_h));
+                    paint_text(ui, pending_rect, pending, egui::TextStyle::Body.resolve(ui.style()), t.form_dim, false);
+                }
+            });
+        } else {
+            scroll_area.show(ui, |ui| {
                 for (index, option) in visible.iter().enumerate() {
                     let response = ui.selectable_label(cursor.map_or(current == option.label, |cursor| cursor == index), option.label);
                     if (up || down) && cursor == Some(index) {
@@ -766,6 +1131,7 @@ fn searchable_dropdown_with(
                     ui.label(pending);
                 }
             });
+        }
         if fit_contents && let Some(pending) = pending {
             ui.label(pending);
         }
@@ -794,13 +1160,26 @@ const SEARCH_NOTE_SHOWN: usize = 200;
 /// Rows a `search_picker` makes room for when it opens with none.
 const SEARCH_ROWS_AWAITED: usize = 6;
 
-/// One row of a `search_picker`. The value, label and tip are searched; `tip` also shows on hover,
-/// and a change of `group` between rows draws a heading.
+/// Paints a `search_picker` row's symbol in the square it is given, in the ink it is given.
+pub type SearchIcon<'a> = &'a dyn Fn(&egui::Painter, egui::Rect, egui::Color32);
+
+/// One row of a `search_picker`. The value, label, tip and aliases are searched; `tip` also shows
+/// on hover, and a change of `group` between rows draws a heading.
+#[derive(Default)]
 pub struct SearchChoice<'a> {
     pub value: &'a str,
     pub label: &'a str,
     pub tip: &'a str,
     pub group: Option<&'a str>,
+    /// Other words the row is found by, as its label is: "pos" for Position, "mmc" for a maximum
+    /// material modifier.
+    pub aliases: &'a [&'a str],
+    /// The row's symbol, drawn in a square before its label. Once any row has one, every label
+    /// starts after that square, so the list stays aligned.
+    pub icon: Option<SearchIcon<'a>>,
+    /// Why the row can't be picked now: it stays listed, greyed, with this on hover, and neither a
+    /// click nor Enter picks it.
+    pub disabled: Option<&'a str>,
 }
 
 /// What a `search_picker` shows.
@@ -825,6 +1204,29 @@ pub struct SearchPicker<'a> {
     /// with a match opens once something is typed; a fold made by hand stays until the popup closes.
     pub open_group: Option<&'a str>,
     pub enabled: bool,
+    /// The heading over the listed rows; none: "Available models", as the agent chat's pickers say.
+    pub heading: Option<&'a str>,
+    /// The current choice's symbol, drawn before its text on the closed control.
+    pub current_icon: Option<SearchIcon<'a>>,
+}
+
+impl Default for SearchPicker<'_> {
+    fn default() -> Self {
+        Self {
+            id: "",
+            handles: "",
+            current: "",
+            current_value: "",
+            hint: "",
+            choices: &[],
+            custom: false,
+            note: None,
+            open_group: None,
+            enabled: true,
+            heading: None,
+            current_icon: None,
+        }
+    }
 }
 
 /// A `search_picker` choice: a listed value, or one typed into the box.
@@ -851,16 +1253,24 @@ pub fn search_picker(ui: &mut Ui, p: SearchPicker<'_>) -> egui::InnerResponse<Op
     let mut picked = None;
     let response = ui
         .add_enabled_ui(p.enabled, |ui| {
-            let combo = egui::ComboBox::from_id_salt(p.id)
-                .width(dimension(ui.available_width()))
-                .height(Tokens::get().space_24 * 20.0)
-                .selected_text(p.current)
-                .icon(dropdown_arrow)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let side = search_icon_side();
+            let combo = egui::ComboBox::from_id_salt(p.id).width(dimension(ui.available_width())).height(Tokens::get().space_24 * 20.0);
+            let combo = match p.current_icon {
+                // The square the icon is painted in once the control is laid out.
+                Some(_) => combo.selected_text((egui::Atom::custom(egui::IdSalt::new("search_picker_icon"), vec2(side, side)), p.current)),
+                None => combo.selected_text(p.current),
+            };
+            let combo = combo.icon(dropdown_arrow).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             let response = super::container::show_combo(ui, ui.make_persistent_id(egui::IdSalt::new(p.id)), combo, |ui| {
                 picked = search_picker_popup(ui, &p, state)
             })
             .response;
+            if let Some(icon) = p.current_icon {
+                let left = response.rect.left() + ui.spacing().button_padding.x;
+                let square = egui::Rect::from_center_size(egui::pos2(left + side / 2.0, response.rect.center().y), vec2(side, side));
+                let ink = if ui.is_enabled() { ui.visuals().text_color() } else { Tokens::get().text_dim };
+                icon(ui.painter(), square, ink);
+            }
             // Closed: the next opening starts with an empty box that has the focus.
             if !egui::ComboBox::is_open(ui.ctx(), response.id) {
                 ui.data_mut(|data| {
@@ -922,7 +1332,7 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
     let mut searched = String::new();
     let mut hit = |choice: &SearchChoice<'_>| {
         searched.clear();
-        for text in [choice.value, choice.label, choice.tip] {
+        for text in [choice.value, choice.label, choice.tip].into_iter().chain(choice.aliases.iter().copied()) {
             searched.extend(text.chars().take(SEARCH_TEXT_CAP).flat_map(char::to_lowercase));
             searched.push('\n');
         }
@@ -944,8 +1354,11 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
     let custom = (p.custom && !typed.is_empty() && !p.choices.iter().any(|c| c.value == typed)).then_some(typed);
     let mut picked = None;
     let mut toggled: Option<(String, bool)> = None;
+    // Every label starts after the icons' column once any row has an icon.
+    let icons = p.choices.iter().any(|c| c.icon.is_some());
     if search.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-        let found = visible.iter().find(|c| c.value == typed).or_else(|| shown.first());
+        // A greyed row is never the one Enter takes.
+        let found = visible.iter().find(|c| c.value == typed && c.disabled.is_none()).or_else(|| shown.iter().find(|c| c.disabled.is_none()));
         picked = match (typed.is_empty(), found, custom) {
             // Nothing asked for: the choice stands.
             (true, ..) => {
@@ -985,7 +1398,7 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
     ui.allocate_ui(vec2(dimension(width), height), |ui| {
         ui.set_min_height(height);
         if let Some(model) = custom {
-            search_heading(ui, solidcraft_ui_text::tr("ui.agent_chat_custom_heading"), t.space_16);
+            search_heading(ui, solidcraft_ui_text::tr_by_id("ui.agent_chat_custom_heading"), t.space_16);
             let text = solidcraft_ui_text::format("ui.agent_chat_model_custom", &[("model", &compact(model, SEARCH_LABEL_CAP))]);
             let row = search_row(ui, &text, false);
             solidcraft_ui_registry::publish_target(&format!("{}:custom", p.handles), row.rect);
@@ -994,7 +1407,7 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
             }
         }
         if !visible.is_empty() {
-            search_heading(ui, solidcraft_ui_text::tr("ui.agent_chat_models_heading"), t.space_16);
+            search_heading(ui, p.heading.unwrap_or_else(|| solidcraft_ui_text::tr_by_id("ui.agent_chat_models_heading")), t.space_16);
             // Rows of one height, group headings too: only those in view are laid out.
             let list = (ui.available_height() - note_height).max(row_height);
             egui::ScrollArea::vertical()
@@ -1014,14 +1427,20 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
                                 }
                             }
                             SearchRow::Choice(choice) => {
-                                let response = search_row(ui, &compact(choice.label, SEARCH_LABEL_CAP), choice.value == p.current_value);
-                                solidcraft_ui_registry::publish_target(&format!("{}:{}", p.handles, choice.value), response.rect);
-                                let response = if choice.tip.is_empty() {
-                                    response
+                                let label = compact(choice.label, SEARCH_LABEL_CAP);
+                                let selected = choice.value == p.current_value;
+                                let response = if icons || choice.disabled.is_some() {
+                                    search_row_drawn(ui, &label, selected, choice, icons)
                                 } else {
-                                    response.backing_on_hover_text(compact(choice.tip, SEARCH_NOTE_CAP))
+                                    search_row(ui, &label, selected)
                                 };
-                                if response.clicked() {
+                                solidcraft_ui_registry::publish_target(&format!("{}:{}", p.handles, choice.value), response.rect);
+                                let tip = choice.disabled.unwrap_or(choice.tip);
+                                let response = if tip.is_empty() { response } else { response.backing_on_hover_text(compact(tip, SEARCH_NOTE_CAP)) };
+                                if response.clicked() && choice.disabled.is_some() {
+                                    // Typing and Enter go on in the box.
+                                    search.request_focus();
+                                } else if response.clicked() {
                                     picked = Some(Picked::Listed(choice.value.to_owned()));
                                 }
                             }
@@ -1121,7 +1540,7 @@ fn search_group_row(ui: &mut Ui, name: &str, count: usize, open: bool) -> Respon
     super::disclosure(painter, egui::pos2(rect.left() + t.form_inset + t.space_8 * 0.5, y), open, t.text_dim);
     let small = egui::FontId::proportional(t.font_small);
     let title = painter.layout_no_wrap(compact(&name.to_uppercase(), SEARCH_LABEL_CAP), small.clone(), t.text);
-    let title_pos = egui::pos2(rect.left() + t.form_inset + t.space_16, y - title.size().y / 2.0);
+    let title_pos = egui::pos2(rect.left() + t.form_inset + t.space_16, y - title.size().y / 2.0 - egui::galley_cap_ink_rise(painter, &title));
     let title_width = title.size().x;
     painter.galley(title_pos, title, t.text);
     let number = painter.layout_no_wrap(count.to_string(), small, t.text_dim);
@@ -1132,7 +1551,7 @@ fn search_group_row(ui: &mut Ui, name: &str, count: usize, open: bool) -> Respon
         vec2(number.size().x + pad * 2.0, badge_height),
     );
     painter.rect_filled(badge, t.radius_sm, t.chip);
-    painter.galley(egui::pos2(badge.left() + pad, y - number.size().y / 2.0), number, t.text_dim);
+    painter.galley(egui::pos2(badge.left() + pad, y - number.size().y / 2.0 - egui::galley_cap_ink_rise(painter, &number)), number, t.text_dim);
     let (rule_from, rule_to) = (badge.right() + t.space_8, rect.right() - t.form_inset);
     if rule_from < rule_to {
         painter.hline(rule_from..=rule_to, y, egui::Stroke::new(1.0, t.border));
@@ -1143,6 +1562,40 @@ fn search_group_row(ui: &mut Ui, name: &str, count: usize, open: bool) -> Respon
 /// A `search_picker` row: as `list_picker`, but read from the left, as a list of ids is.
 fn search_row(ui: &mut Ui, text: &str, selected: bool) -> Response {
     ui.add_sized(vec2(dimension(ui.available_width()), row_height()), egui::Button::selectable(selected, (text, egui::Atom::grow())))
+}
+
+/// The side of the square a `search_picker` symbol is drawn in.
+fn search_icon_side() -> f32 {
+    row_height() - Tokens::get().space_8
+}
+
+/// A `search_picker` row drawn by hand, for a list with symbols or a greyed row: a symbol's square
+/// (when `icons`), then the label, in the dim ink and taking no clicks when the row is `disabled`.
+fn search_row_drawn(ui: &mut Ui, text: &str, selected: bool, choice: &SearchChoice<'_>, icons: bool) -> Response {
+    let t = Tokens::get();
+    let disabled = choice.disabled.is_some();
+    // A greyed row takes its click only to give the search box its focus back (the caller does).
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, !disabled, selected, text));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let visuals = ui.style().interact_selectable(&response, selected);
+    if selected || (!disabled && (response.hovered() || response.has_focus())) {
+        ui.painter().rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+    }
+    let ink = if disabled { t.text_dim } else { visuals.text_color() };
+    let mut left = rect.left() + ui.spacing().button_padding.x;
+    if icons {
+        let side = search_icon_side();
+        if let Some(icon) = choice.icon {
+            icon(ui.painter(), egui::Rect::from_center_size(egui::pos2(left + side / 2.0, rect.center().y), vec2(side, side)), ink);
+        }
+        left += side + t.space_8;
+    }
+    let text_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2(rect.right() - ui.spacing().button_padding.x, rect.bottom()));
+    paint_text(ui, text_rect, text, egui::TextStyle::Button.resolve(ui.style()), ink, false);
+    response
 }
 
 /// A dim one-line heading in a `search_picker`'s popup.
@@ -1168,7 +1621,8 @@ fn search_popup_width(ui: &Ui, p: &SearchPicker<'_>) -> f32 {
     let t = Tokens::get();
     let longest = p.choices.iter().map(|c| c.label).max_by_key(|label| label.chars().take(SEARCH_LABEL_CAP + 1).count()).unwrap_or("");
     let text = ui.painter().layout_no_wrap(compact(longest, SEARCH_LABEL_CAP), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
-    let wanted = text + ui.spacing().button_padding.x * 2.0 + ui.spacing().scroll.bar_width + t.space_8;
+    let icons = if p.choices.iter().any(|c| c.icon.is_some()) { search_icon_side() + t.space_8 } else { 0.0 };
+    let wanted = text + icons + ui.spacing().button_padding.x * 2.0 + ui.spacing().scroll.bar_width + t.space_8;
     let most = (ui.ctx().content_rect().width() - t.space_24 * 2.0).max(0.0);
     dimension(wanted.max(ui.available_width()).max(t.form_card_width).min(most))
 }
@@ -1187,18 +1641,54 @@ fn editor(ui: &mut Ui, value: &mut String, hint: &str, completion: bool) -> (boo
 
 /// `editor` whose text stops `reserve` points short of its right edge, for controls drawn there.
 fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: bool, reserve: f32) -> (bool, bool, Response) {
+    editor_with(ui, value, hint, completion, reserve, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit))
+}
+
+/// The form editor with a caller-owned draft and widget identity.
+pub(crate) fn buffered_field(ui: &mut Ui, id: egui::Id, value: &mut String, expression: bool) -> Response {
+    let before = value.clone();
+    let mut response = editor_with(ui, value, "", expression, 0.0, |ui, edit| {
+        let edit = if expression { edit } else { edit.font(egui::FontId::proportional(Tokens::get().font_label)) };
+        ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(id))
+    })
+    .2;
+    // An accepted completion rewrites the text after the editor answered: report it as a change.
+    if *value != before {
+        response.mark_changed();
+    }
+    response
+}
+
+fn editor_with(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    completion: bool,
+    reserve: f32,
+    show: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> Response,
+) -> (bool, bool, Response) {
     let t = Tokens::get();
-    let width = dimension(ui.available_width());
+    // A field reserving a column draws arrows of its own there ([`count_field`],
+    // [`stepped_field`]); a completing field keeps the host's step column, if any.
+    let own_arrows = reserve > 0.0;
+    let reserve = if !own_arrows && completion { expressions(ui.ctx()).map_or(0.0, |e| e.step_column(ui.ctx())) } else { reserve };
     let font = egui::FontId::monospace(t.font_label);
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
     if reserve > 0.0 {
         let inset = t.form_inset.round() as i8;
         edit = edit.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 });
     }
-    let mut response = ui.add_sized(vec2(width, row_height()), edit);
+    let mut response = show(ui, edit);
+    if own_arrows {
+        ui.ctx().data_mut(|data| data.insert_temp(response.id.with(OWN_ARROWS), true));
+    } else if reserve > 0.0 {
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.ctx().data_mut(|data| data.insert_temp(response.id.with(HOST_COLUMN), frame));
+    }
     if response.has_focus() {
         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("sc_focused_editor"), response.id));
     }
+    super::keyboard_focus::note_selects_on_arrival(ui.ctx(), response.id);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
     if response.has_focus() {
         super::settings_search::note_key_sink(ui.ctx());
@@ -1221,9 +1711,14 @@ fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: boo
     });
     super::layout::publish_geometry(ui, &response);
     // A completion's Enter accepts the suggestion, rather than submitting the dialog.
+    let edited = response.changed();
     let completed = completion && expressions(ui.ctx()).is_some_and(|e| e.complete(ui, &response, value));
     if completion {
-        super::note_numeric_edit(ui, &response, Some(value), response.changed(), completed);
+        super::note_numeric_edit(ui, &response, Some(value), edited, completed);
+        super::note_value_focus(ui.ctx(), &response);
+    }
+    if completed {
+        response.mark_changed();
     }
     (!completed && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)), response.changed(), response)
 }
@@ -1244,11 +1739,38 @@ pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize,
     dropdown_indexed(ui, id, selected, options, true)
 }
 
+/// In a card that grows ([`super::Panel::grow_label`]), record the width this dropdown needs to
+/// show the widest of `options` in full, `lead` being what it draws before the text. Measuring
+/// from text metrics rather than the painted trigger avoids sub-pixel rounding feedback at
+/// fractional display scales. The enclosing card combines the widest dropdown with the label
+/// column under [`super::Panel::choice_width_key`]. Tokens: the dropdown's.
+fn note_choice_width<'a>(ui: &Ui, options: impl Iterator<Item = &'a str>, lead: f32) {
+    if !(ui.is_visible() || ui.is_sizing_pass() || ui.ctx().will_discard()) {
+        return;
+    }
+    let Some(grow) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<super::layout::GrowLabel>(super::layout::GROW_LABEL)).copied()
+    else {
+        return;
+    };
+    let options: Vec<&str> = options.map(solidcraft_ui_text::tr_label).collect();
+    let needed = super::ContentWidth::dropdown(ui, &options) + lead;
+    let key = super::Panel::choice_needed_key(grow.key);
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|d| {
+        let noted = match d.get_temp::<(u64, f32)>(key) {
+            Some((seen, other)) if seen == pass => other.max(needed),
+            _ => needed,
+        };
+        d.insert_temp(key, (pass, noted));
+    });
+}
+
 fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool) -> Response {
+    let before = *selected;
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
     let row = label(ui).to_string();
     let mut restore_focus = false;
-    let trigger = dropdown_menu(ui, id, text, |ui| {
+    let mut trigger = dropdown_menu(ui, id, text, |ui| {
         for (index, option) in options.iter().enumerate() {
             let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
             solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), response.rect);
@@ -1259,6 +1781,10 @@ fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str
             }
         }
     });
+    note_choice_width(ui, options.iter().copied(), 0.0);
+    if *selected != before {
+        trigger.mark_changed();
+    }
     if restore_focus {
         trigger.request_focus();
         ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
@@ -1269,21 +1795,28 @@ fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str
 /// The standard dropdown with a leading application icon on the current value and each option.
 /// The text job reserves the icon's space; the native combo and selectable items own interaction.
 pub fn dropdown_icons(ui: &mut Ui, id: &str, selected: &mut usize, options: &[(&str, &str)]) -> Response {
+    let before = *selected;
     let (text, icon) = options.get(*selected).copied().unwrap_or(("", ""));
     let row = label(ui).to_owned();
-    dropdown_menu_width(ui, id, text, Some(icon), false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+    let mut trigger = dropdown_menu_width(ui, id, text, Some(icon), false, egui::PopupCloseBehavior::CloseOnClick, |ui| {
         for (index, (text, icon)) in options.iter().enumerate() {
-            let response = ui.selectable_label(*selected == index, dropdown_icon_text(text));
+            let response = ui.selectable_label(*selected == index, leading_icon_text(text));
             paint_dropdown_icon(ui, response.rect, icon);
             solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{text}"), response.rect);
             if response.clicked() {
                 *selected = index;
             }
         }
-    })
+    });
+    let t = Tokens::get();
+    note_choice_width(ui, options.iter().map(|(text, _)| *text), t.space_16 + t.space_6);
+    if *selected != before {
+        trigger.mark_changed();
+    }
+    trigger
 }
 
-fn dropdown_icon_text(text: &str) -> egui::text::LayoutJob {
+pub(super) fn leading_icon_text(text: &str) -> egui::text::LayoutJob {
     let t = Tokens::get();
     let mut job = egui::text::LayoutJob::default();
     job.append(
@@ -1294,13 +1827,14 @@ fn dropdown_icon_text(text: &str) -> egui::text::LayoutJob {
     job
 }
 
-fn paint_dropdown_icon(ui: &Ui, rect: egui::Rect, icon: &str) {
+pub(super) fn leading_icon_rect(ui: &Ui, rect: egui::Rect) -> egui::Rect {
     let t = Tokens::get();
-    let rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + ui.spacing().button_padding.x + t.space_8, rect.center().y),
-        vec2(t.space_16, t.space_16),
-    );
-    crate::icons::paint_ink(ui.painter(), rect, icon, t.form_ink);
+    egui::Rect::from_center_size(egui::pos2(rect.left() + ui.spacing().button_padding.x + t.space_8, rect.center().y), vec2(t.space_16, t.space_16))
+}
+
+fn paint_dropdown_icon(ui: &Ui, rect: egui::Rect, icon: &str) {
+    let rect = leading_icon_rect(ui, rect);
+    crate::icons::paint_ink(ui.painter(), rect, icon, Tokens::get().form_ink);
     solidcraft_ui_registry::publish_rect(&format!("dialog:dropdown_icon:{icon}"), rect);
 }
 
@@ -1308,9 +1842,10 @@ fn paint_dropdown_icon(ui: &Ui, rect: egui::Rect, icon: &str) {
 /// for that option's index, so a choice can be seen before it is picked. Tokens: dropdown tokens,
 /// the tooltip frame.
 pub fn dropdown_previews(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], preview: impl Fn(&mut Ui, usize)) -> Response {
+    let before = *selected;
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
     let row = label(ui).to_string();
-    dropdown_menu(ui, id, text, |ui| {
+    let mut trigger = dropdown_menu(ui, id, text, |ui| {
         for (index, option) in options.iter().enumerate() {
             let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
             solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), response.rect);
@@ -1319,7 +1854,11 @@ pub fn dropdown_previews(ui: &mut Ui, id: &str, selected: &mut usize, options: &
                 solidcraft_ui_registry::publish_rect(&format!("dialog:preview:{row}:{option}"), ui.min_rect());
             });
         }
-    })
+    });
+    if *selected != before {
+        trigger.mark_changed();
+    }
+    trigger
 }
 
 /// [`dropdown`] that also says whether an option was clicked, the one already shown included (a
@@ -1328,20 +1867,67 @@ pub fn dropdown_picked(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
     let row = label(ui).to_string();
     let mut picked = false;
-    dropdown_menu(ui, id, text, |ui| {
+    let trigger = dropdown_menu(ui, id, text, |ui| {
         for (index, option) in options.iter().enumerate() {
             let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
             picked |= response.clicked();
             solidcraft_ui_registry::publish_handle(&format!("dialog:{row}:{option}"), response.rect.center());
         }
     });
+    // The row is a handle as every dropdown's is, so a scenario or the control channel opens it
+    // and picks an option, the same value included.
+    solidcraft_ui_registry::publish_handle(&format!("dialog:{row}"), trigger.rect.center());
     picked
+}
+
+/// [`dropdown`] over a long list, its options under group headings, that opens with its current
+/// choice in the middle of its view, the options on either side of it shown ([`dropdown`] always
+/// opens at the top of its list). `headings` puts a heading over the option at its index; headings
+/// and options are translated. The choice is brought into view once, as the list opens, and the
+/// list scrolls freely after that. Its options are published as [`dropdown`]'s are
+/// (`dialog:<row>:<option>`), and the part of the list in view as `dialog:list:<row>`. Tokens:
+/// dropdown tokens, the menu heading's.
+pub fn dropdown_grouped(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], headings: &[(usize, &str)]) -> Response {
+    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
+    let row = label(ui).to_string();
+    // Whether the list was open the frame before.
+    let was_open = ui.make_persistent_id((id, "open"));
+    let revealed = ui.ctx().data(|d| d.get_temp::<bool>(was_open)).unwrap_or(false);
+    let mut open = false;
+    let trigger = dropdown_menu(ui, id, text, |ui| {
+        open = true;
+        // As wide as its widest heading: a heading is drawn, not laid out, so it would not widen
+        // the list as a long option does, and would run past its edge.
+        let widest = headings.iter().map(|(_, heading)| crate::Menu::heading_width(ui, heading)).fold(0.0, f32::max);
+        ui.set_min_width(widest);
+        solidcraft_ui_registry::publish_rect(&format!("dialog:list:{row}"), ui.clip_rect());
+        for (index, option) in options.iter().enumerate() {
+            for (_, heading) in headings.iter().filter(|(at, _)| *at == index) {
+                crate::Menu::heading(ui, heading);
+            }
+            let response = ui.selectable_value(&mut *selected, index, solidcraft_ui_text::tr_label(option));
+            solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), response.rect);
+            if !revealed && index == *selected && !ui.clip_rect().contains_rect(response.rect) {
+                response.scroll_to_me_animation(Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+                // The list is laid out again where it opens, in the same frame: it is never shown,
+                // nor its options published, at the top first.
+                ui.ctx().request_discard("a long list opens at its choice");
+            }
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(was_open, open));
+    trigger
 }
 
 /// Dropdown with caller-supplied kit choices/actions, including disabled entries and stable
 /// application handles. Tokens: dropdown tokens. Use `dropdown` for a simple indexed list.
 pub fn dropdown_menu(ui: &mut Ui, id: impl egui::AsIdSalt, current: &str, add: impl FnOnce(&mut Ui)) -> Response {
     dropdown_menu_with_close_behavior(ui, id, current, egui::PopupCloseBehavior::CloseOnClick, add)
+}
+
+/// Whether the dropdown with this salt currently has its value popup open.
+pub fn dropdown_is_open(ui: &Ui, id: impl egui::AsIdSalt) -> bool {
+    egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(&id)))
 }
 
 /// A width-bounded toolbar picker. Long selected values and popup rows truncate;
@@ -1433,7 +2019,7 @@ fn dropdown_menu_width(
     } else {
         dimension(ui.available_width())
     };
-    let selected_text = if leading_icon.is_some() { egui::WidgetText::from(dropdown_icon_text(current)) } else { current.into() };
+    let selected_text = if leading_icon.is_some() { egui::WidgetText::from(leading_icon_text(current)) } else { current.into() };
     let widget = ui.make_persistent_id(egui::IdSalt::new(&id));
     let combo = egui::ComboBox::from_id_salt(id)
         .width(width)
@@ -1531,17 +2117,55 @@ pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response 
 
 /// Paired values with compact captions and optional independent scenario/accessibility names.
 pub fn value_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], axes: [&str; 2], names: Option<[&str; 2]>) -> bool {
-    let names = names.unwrap_or(axes);
+    paired_fields(ui, label, values, axes, names.unwrap_or(axes), |ui, value, _| field(ui, value))
+}
+
+/// Keep a pair on one aligned row when both editors have room. A compact form keeps
+/// the group caption and gives each named endpoint its own labelled row.
+pub fn text_pair(ui: &mut Ui, label: &str, values: [&mut String; 2], captions: [&str; 2], names: [&str; 2], hints: [&str; 2]) -> bool {
+    let t = Tokens::get();
+    let width = dimension(ui.available_width());
+    let control_width = width - label_column(ui, label, width) - label_gap(ui, width);
+    // The enclosing field owns the pair. Display names may change when a preceding item is removed.
+    let ids = [0, 1].map(|index| ui.make_persistent_id(("text_pair", index)));
+    let editor = |ui: &mut Ui, value: &mut String, index: usize| {
+        editor_with(ui, value, hints[index], false, 0.0, |ui, edit| {
+            ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit.id(ids[index]))
+        })
+        .0
+    };
+    let endpoint_width = t.control_height + t.space_24;
+    if control_width >= 2.0 * endpoint_width + t.space_8 {
+        return paired_fields(ui, label, values, ["", ""], names, editor);
+    }
+    super::section_heading(ui, label);
+    let mut enter = false;
+    for (index, value) in values.into_iter().enumerate() {
+        enter |= super::row(ui, captions[index], |ui| super::layout::named_control(ui, names[index], |ui| editor(ui, value, index)));
+    }
+    enter
+}
+
+fn paired_fields(
+    ui: &mut Ui,
+    label: &str,
+    values: [&mut String; 2],
+    axes: [&str; 2],
+    names: [&str; 2],
+    mut show: impl FnMut(&mut Ui, &mut String, usize) -> bool,
+) -> bool {
     let t = Tokens::get();
     super::row(ui, label, |ui| {
         let width = ((dimension(ui.available_width()) - t.space_8) / 2.0).max(0.0);
         let mut enter = false;
         ui.spacing_mut().item_spacing.x = t.space_8;
-        for ((axis, value), name) in axes.into_iter().zip(values).zip(names) {
+        for (index, ((axis, value), name)) in axes.into_iter().zip(values).zip(names).enumerate() {
             ui.allocate_ui_with_layout(vec2(width, row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-                ui.label(RichText::new(axis).size(t.font_label).color(t.dialog_label));
-                enter |= super::layout::named_control(ui, name, |ui| field(ui, value));
+                if !axis.is_empty() {
+                    ui.label(RichText::new(axis).size(t.font_label).color(t.dialog_label));
+                }
+                enter |= super::layout::named_control(ui, name, |ui| show(ui, value, index));
             });
         }
         enter
@@ -1576,7 +2200,11 @@ pub fn number_pair_preserving<T: egui::emath::Numeric>(
 /// Retains the established 0.01 step, fractional range and locale parser.
 /// Locale-aware variable-radius position editor. Tokens: `scope control/font tokens`.
 pub fn fraction_field(ui: &mut Ui, value: &mut f64) -> Response {
-    let response = ui.add(egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2).custom_parser(parse_number));
+    let step_changed = super::step_f64(ui, value, Some(0.01..=0.99), 0.01);
+    let mut response = super::add_plain_number(ui, egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2), parse_number);
+    if step_changed {
+        response.mark_changed();
+    }
     solidcraft_ui_registry::publish_target(&format!("dialog:fraction:{}", label(ui)), response.rect);
     response
 }
@@ -1633,6 +2261,8 @@ fn cell_editor_frame(
     reserve: f32,
 ) -> Response {
     let mut t = Tokens::get();
+    let height = super::table::cell_control_height(ui);
+    let cell_inset = super::table::cell_inset(ui);
     let invalid = invalid || cell_invalid(ui);
     let cell_frame = matches!(surface, EditorSurface::Form);
     let frame = !matches!(surface, EditorSurface::Frameless);
@@ -1641,23 +2271,24 @@ fn cell_editor_frame(
         t.form_ink = t.text;
     }
     let editor = text_input(egui::TextEdit::singleline(value))
+        .min_size(vec2(0.0, height))
         .char_limit(limit)
         .id(id)
         .hint_text(solidcraft_ui_text::tr_label(hint))
         .font(if frame { egui::FontId::monospace(t.font_label) } else { egui::FontId::proportional(t.font_label) })
         .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
-        .text_color(if invalid { t.form_error } else { t.form_ink })
+        .text_color(if invalid { t.error_ink() } else { t.form_ink })
         .clip_text(true);
     let editor = if reserve > 0.0 {
-        let inset = t.form_inset.round() as i8;
+        let inset = cell_inset.round() as i8;
         editor.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 })
     } else {
-        editor
+        editor.margin(vec2(cell_inset, 0.0))
     };
     // Own the table border completely: egui's frame, accent overlay and bevel must not
     // compete for the same corners. Keep the reserved in-field control's text margin.
     let editor = if cell_frame {
-        let inset = t.form_inset.round() as i8;
+        let inset = cell_inset.round() as i8;
         editor.frame(
             egui::Frame::NONE
                 .inner_margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 })
@@ -1667,7 +2298,7 @@ fn cell_editor_frame(
     } else if invalid {
         editor.frame(
             egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(t.form_inset as i8, 0))
+                .inner_margin(egui::Margin::symmetric(cell_inset as i8, 0))
                 .fill(t.form_error_fill)
                 .stroke(egui::Stroke::new(1.0, t.form_error))
                 .corner_radius(t.control_radius),
@@ -1677,7 +2308,8 @@ fn cell_editor_frame(
     } else {
         editor.frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.space_8 as i8, 0)))
     };
-    let mut response = ui.add_sized(vec2(dimension(ui.available_width()), row_height()), editor);
+    let mut response = ui.add_sized(vec2(dimension(ui.available_width()), height), editor);
+    super::keyboard_focus::note_selects_on_arrival(ui.ctx(), response.id);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE.limited(limit));
     if frame {
         publish(ui, &response, egui::Role::TextInput);
@@ -1698,22 +2330,73 @@ fn cell_editor_frame(
     response
 }
 
+/// Where the larger cell editor drawn open in this pass is kept: its id and the frame.
+fn larger_cell_editor_id() -> egui::Id {
+    egui::Id::unique("sc_larger_cell_editor")
+}
+
+/// Record that the larger editor of the cell `id` is open in this pass.
+fn note_larger_cell_editor(ctx: &egui::Context, id: egui::Id) {
+    // Read the frame first: the context is locked while its data is written.
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(larger_cell_editor_id(), (id, frame)));
+}
+
+/// Close the larger editor a cell had open in the last pass ([`wide_cell_editor`] or
+/// [`expandable_cell_editor`]) and keep the typing in its cell, which stays in edit with the
+/// focus. Returns whether one was open. For an Escape that a window routes before it draws its
+/// cells (#28413): egui has taken the focus from the editor by then, so it is handed back.
+pub fn close_larger_cell_editor(ctx: &egui::Context) -> bool {
+    let Some((id, frame)) = ctx.data(|d| d.get_temp::<(egui::Id, u64)>(larger_cell_editor_id())) else { return false };
+    ctx.data_mut(|d| d.remove::<(egui::Id, u64)>(larger_cell_editor_id()));
+    if frame.saturating_add(1) < ctx.cumulative_frame_nr() || !ctx.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id)) {
+        return false;
+    }
+    let now = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("expanded"), false);
+        d.insert_temp(id.with("compact"), now);
+    });
+    ctx.memory_mut(|m| {
+        m.move_focus(egui::FocusDirection::None);
+        m.request_focus(id);
+    });
+    true
+}
+
 /// Table cell editor that opens wide while it has the focus and its text no longer fits
 /// (#9358): over the cells to its right up to `right`, wrapping onto as many lines as the text
 /// needs, with `note` (the live value, or an error when its flag is set) under it. Otherwise,
-/// and when there is no room to its right, it is [`cell_editor`]. Enter does not break the
+/// when there is no room to its right, and once [`close_larger_cell_editor`] closed it (until
+/// that edit of the cell ends), it is [`cell_editor`]. Enter does not break the
 /// line: the caller commits on it as for the cell. Tokens: cell_editor tokens, popup frame.
 pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, invalid: bool, right: f32, note: (&str, bool)) -> Response {
     let t = Tokens::get();
+    let height = super::table::cell_control_height(ui);
+    let inset = super::table::cell_inset(ui);
     let invalid = invalid || cell_invalid(ui);
-    let cell = egui::Rect::from_min_size(ui.cursor().min, vec2(dimension(ui.available_width()), row_height()));
+    let cell = egui::Rect::from_min_size(ui.cursor().min, vec2(dimension(ui.available_width()), height));
     let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
     let font = egui::FontId::monospace(t.font_label);
     let text_width = ui.fonts_mut(|f| f.layout_no_wrap(value.clone(), font.clone(), t.form_ink)).size().x;
-    let fits = text_width + 2.0 * t.form_inset <= cell.width();
-    if !focused || fits || right <= cell.right() || !ui.is_rect_visible(cell) {
+    let fits = text_width + 2.0 * inset <= cell.width();
+    // Closed by `close_larger_cell_editor`, it stays in its cell for the rest of that edit only:
+    // the mark is the frame it was last drawn compact in, and it holds while the editor is
+    // drawn in every frame and keeps the focus. The cell's next edit opens wide again.
+    let compact_id = id.with("compact");
+    let now = ui.ctx().cumulative_frame_nr();
+    let marked = ui.data(|d| d.get_temp::<u64>(compact_id));
+    let kept_focus = ui.memory(|m| m.had_focus_last_frame(id));
+    let compact = focused && marked.is_some_and(|at| at == now || (at.saturating_add(1) >= now && kept_focus));
+    if compact {
+        ui.data_mut(|d| d.insert_temp(compact_id, now));
+    } else if marked.is_some() {
+        ui.data_mut(|d| d.remove::<u64>(compact_id));
+    }
+    if !focused || fits || compact || right <= cell.right() || !ui.is_rect_visible(cell) {
         return cell_editor(ui, id, value, hint, invalid);
     }
+    note_larger_cell_editor(ui.ctx(), id);
     // The cell keeps its place in the row; the editor itself floats over it.
     let (rect, _) = ui.allocate_exact_size(cell.size(), egui::Sense::hover());
     ui.painter().rect_filled(rect, t.control_radius, if invalid { t.form_error_fill } else { t.input_fill() });
@@ -1721,16 +2404,20 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
     let (ctx, enabled) = (ui.ctx().clone(), ui.is_enabled());
     let focus_color = solidcraft_theme::TabAccent::number_focus_color(ui);
     let area = Container::new(&ctx, Surface::Popup).area(id.with("wide")).fixed_pos(rect.min).constrain(true).order(egui::Order::Foreground);
+    // An imported theme's fill may be translucent. The editor lies over other cells, so it is
+    // painted as that fill looks on the dialog body, which its error text is chosen for.
+    let popup_background = solidcraft_theme::composite(t.control_fill, t.dialog_body.to_opaque());
     let shown = area.show(&ctx, |ui| {
         ui.visuals_mut().selection.stroke.color = focus_color;
         let frame = Container::popup_frame(ui.style())
-            .fill(t.control_fill)
+            .fill(popup_background)
             .stroke(egui::Stroke::NONE)
             .corner_radius(t.control_radius)
             .inner_margin(0.0)
             .show(ui, |ui| {
                 ui.set_width(width);
                 let editor = text_input(egui::TextEdit::multiline(value))
+                    .min_size(vec2(0.0, height))
                     .id(id)
                     .return_key(None)
                     .desired_rows(1)
@@ -1739,12 +2426,12 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                     .font(font)
                     .frame(
                         egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(t.form_inset as i8, 0))
+                            .inner_margin(egui::Margin::symmetric(inset as i8, 0))
                             .fill(if invalid { t.form_error_fill } else { t.input_fill() })
                             .corner_radius(t.control_radius),
                     )
                     .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
-                    .text_color(if invalid { t.form_error } else { t.form_ink });
+                    .text_color(if invalid { t.error_ink_over(popup_background) } else { t.form_ink });
                 let mut response = ui.add(editor);
                 // The area's first frame is a sizing pass that disables its widgets, and egui
                 // takes the focus from a disabled one: hand it straight back.
@@ -1767,10 +2454,11 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                 publish(ui, &response, egui::Role::TextInput);
                 let (text, error) = note;
                 if !text.is_empty() {
+                    let ink = if error { t.error_report_ink_over(popup_background) } else { t.form_dim };
                     ui.add_space(t.space_2);
                     ui.horizontal(|ui| {
-                        ui.add_space(t.form_inset);
-                        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if error { t.form_error } else { t.form_dim })).wrap());
+                        ui.add_space(inset);
+                        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(ink)).wrap());
                     });
                     ui.add_space(t.space_2);
                 }
@@ -1818,10 +2506,12 @@ impl egui::TextBuffer for SingleLineBuffer<'_> {
 /// Tokens: cell_editor, form_close_size, font_label.
 pub fn expandable_cell_preview(ui: &mut Ui, id: egui::Id, value: &str, handle: &str) -> Response {
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::hover());
+    let height = super::table::cell_control_height(ui);
+    let inset = super::table::cell_inset(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), height), egui::Sense::hover());
     ui.painter().rect_filled(rect, t.control_radius, t.input_fill());
     let text = egui::Rect::from_min_max(rect.min, egui::pos2((rect.right() - t.form_close_size).max(rect.left()), rect.bottom()));
-    paint_text(ui, text.shrink2(vec2(t.form_inset, 0.0)), value, egui::FontId::monospace(t.font_label), t.form_ink, false);
+    paint_text(ui, text.shrink2(vec2(inset, 0.0)), value, egui::FontId::monospace(t.font_label), t.form_ink, false);
     solidcraft_ui_registry::publish_target(handle, rect);
     response.union(expand_cell_button(ui, id, rect, handle, false))
 }
@@ -1833,10 +2523,10 @@ fn expand_cell_button(ui: &mut Ui, id: egui::Id, rect: egui::Rect, handle: &str,
     let button = ui
         .scope_builder(egui::UiBuilder::new().id_salt(id.with("expand_button")).max_rect(button_rect), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(rect.shrink(t.control_border_stroke(t.control_border).width.max(1.0))));
-            super::compact_button(ui, "…", solidcraft_ui_text::tr("ui.expand_text_editor"), true, open)
+            super::compact_button(ui, "…", solidcraft_ui_text::tr_by_id("ui.expand_text_editor"), true, open)
         })
         .inner;
-    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr("ui.expand_text_editor")));
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_by_id("ui.expand_text_editor")));
     solidcraft_ui_registry::publish_target(&format!("{handle}:expand"), button.rect);
     button
 }
@@ -1847,12 +2537,17 @@ fn expand_cell_button(ui: &mut Ui, id: egui::Id, rect: egui::Rect, handle: &str,
 /// Tokens: cell_editor, form_close_size, popup frame and font_label.
 pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, handle: &str) -> Response {
     let t = Tokens::get();
+    let height = super::table::cell_control_height(ui);
+    let inset = super::table::cell_inset(ui);
     let open_id = id.with("expanded");
     let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
     let mut open = focused && ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     let width = dimension(ui.available_width());
-    let anchor = egui::Rect::from_min_size(ui.cursor().min, vec2(width, row_height()));
-    if open && !ui.is_rect_visible(anchor) {
+    let anchor = egui::Rect::from_min_size(ui.cursor().min, vec2(width, height));
+    // A pass being thrown away (a form's label column grew, #32529) shows nothing, so nothing
+    // in it is visible: that is no scroll out of view, and the editor stays open for the rerun.
+    let discarding = ui.ctx().will_discard();
+    if open && !discarding && !ui.is_rect_visible(anchor) {
         ui.memory_mut(|m| m.surrender_focus(id));
         open = false;
     }
@@ -1860,7 +2555,7 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
         let (rect, response) = ui.allocate_exact_size(anchor.size(), egui::Sense::hover());
         ui.painter().rect_filled(rect, t.control_radius, t.input_fill());
         let text = egui::Rect::from_min_max(rect.min, egui::pos2((rect.right() - t.form_close_size).max(rect.left()), rect.bottom()));
-        paint_text(ui, text.shrink2(vec2(t.form_inset, 0.0)), value, egui::FontId::monospace(t.font_label), t.form_ink, false);
+        paint_text(ui, text.shrink2(vec2(inset, 0.0)), value, egui::FontId::monospace(t.font_label), t.form_ink, false);
         response
     } else {
         cell_editor_frame(ui, id, value, hint, false, usize::MAX, EditorSurface::Form, t.form_close_size)
@@ -1881,6 +2576,7 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
         let width = (text_width + 2.0 * t.form_inset).max(width);
         let height = (ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().extra_text_line_spacing) * 5.0 + t.space_8;
         let ctx = ui.ctx().clone();
+        note_larger_cell_editor(&ctx, id);
         let shown = Container::new(&ctx, Surface::Popup)
             .area(id.with("expanded_popup"))
             .fixed_pos(response.rect.min)
@@ -1911,11 +2607,12 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
                                 if opening || button.clicked() || ui.is_sizing_pass() {
                                     response.request_focus();
                                 }
+                                let menu_was_open = crate::Menu::response_is_open(&response);
                                 super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
                                 let enter = ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
                                     egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. } if *modifiers == egui::Modifiers::NONE
                                 )));
-                                if response.has_focus() && enter {
+                                if response.has_focus() && enter && !menu_was_open {
                                     response.surrender_focus();
                                 }
                                 publish(ui, &response, egui::Role::TextInput);
@@ -1927,13 +2624,14 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
             });
         response = shown.inner.with_new_rect(shown.response.rect);
         if egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&response))
+            || crate::Menu::response_is_open(&response)
             || (response.lost_focus() && shown.response.contains_pointer() && ui.input(|i| i.pointer.any_down()))
         {
             response.request_focus();
         }
         solidcraft_ui_registry::publish_target(&format!("{handle}:popup"), response.rect.intersect(shown.response.rect));
         open = opening || ctx.memory(|m| m.has_focus(id));
-    } else {
+    } else if !(open && discarding) {
         open = opening;
     }
     ui.data_mut(|d| d.insert_temp(open_id, open));
@@ -2004,7 +2702,7 @@ pub fn searchable_icon_dropdown(ui: &mut Ui, icon: &'static str, label: &str, fi
         label,
         filter,
         options,
-        SearchMenu { custom: None, pending: None, icon: Some(icon), fit_contents: false, keyboard_selection: false },
+        SearchMenu { custom: None, pending: None, icon: Some(icon), fit_contents: false, keyboard_selection: false, painter: None },
     )
 }
 
@@ -2049,11 +2747,17 @@ pub fn menu_filter(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) ->
 
 /// Behaviour of the one kit slider. Appearance is always owned by `slider`.
 /// Values/ranges stay in caller units; formatting never rounds saved values during drawing.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct Slider {
     pub step: Option<f64>,
+    #[serde(skip)]
+    #[schemars(skip)]
     pub format: fn(f64) -> String,
     pub show_value: bool,
     pub integer: bool,
+    /// A logarithmic range which clamps only on edits.
+    pub logarithmic: bool,
     pub workspace_accent: bool,
     /// Blur's off endpoint uses a muted hollow thumb; positive values use solid accent.
     pub off_endpoint: bool,
@@ -2075,14 +2779,75 @@ pub fn read_only_text(ui: &mut Ui, text: &str) -> Response {
 
 impl Default for Slider {
     fn default() -> Self {
-        Self { step: None, format: |v| format!("{v:.2}"), show_value: true, integer: false, workspace_accent: false, off_endpoint: false }
+        Self {
+            step: None,
+            format: |v| format!("{v:.2}"),
+            show_value: true,
+            integer: false,
+            logarithmic: false,
+            workspace_accent: false,
+            off_endpoint: false,
+        }
     }
+}
+
+/// The static display suffix a slider's formatter appends to an unscaled value (such as `"×"`,
+/// `"pt"` or `"°"`), or `None` when the formatter has no suffix or scales the number (such as
+/// `"100%"` for `1.0`).
+fn format_suffix(format: fn(f64) -> String) -> Option<String> {
+    let split = |v: f64| -> Option<(f64, String)> {
+        let s: String = format(v).chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+        let num_end = s.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(s.len());
+        let num: f64 = s.get(..num_end)?.parse().ok()?;
+        let suffix = s.get(num_end..)?.to_string();
+        Some((num, suffix))
+    };
+    let (n1, s1) = split(1.0)?;
+    let (n2, s2) = split(2.0)?;
+    if !s1.is_empty() && s1 == s2 && (n1 - 1.0).abs() < 1e-6 && (n2 - 2.0).abs() < 1e-6 { Some(s1) } else { None }
+}
+
+/// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
+/// ignored, "−" is a minus, and an unscaled display suffix (such as `"×"` or `"pt"`) is stripped.
+fn typed_number(text: &str, suffix: Option<&str>) -> Option<f64> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    let trimmed = suffix.and_then(|s| text.strip_suffix(s)).unwrap_or(&text);
+    trimmed.parse().ok()
+}
+
+/// Whether `event` changes the text of a focused editor.
+fn edits_text(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Cut
+            | egui::Event::Ime(egui::ImeEvent::Commit(_))
+            | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+    )
 }
 
 /// The only slider element, including stepped preferences and editor-free timeline controls.
 /// Native input, keyboard routing, enabled state and accessibility; one token-painted track/thumb.
 /// Tokens: control_height, space_24/8/4/2, dialog_rule, control_fill, form_primary.
+#[crate::plugin(T = f64)]
 pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
+    let edits_only = options.off_endpoint || options.logarithmic;
+    slider_with_clamping(ui, value, range, options, edits_only)
+}
+
+/// Keep saved values outside the slider's range or between its steps until the user edits them.
+pub fn slider_preserving<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
+    slider_with_clamping(ui, value, range, options, true)
+}
+
+pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    options: Slider,
+    edits_only: bool,
+) -> Response {
     if super::settings_search::suppress_chrome(ui) {
         return super::settings_search::hidden_response(ui);
     }
@@ -2106,17 +2871,65 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
             t.space_4
         };
         ui.spacing_mut().slider_width = dimension(ui.available_width() - reserved);
-        let mut widget =
-            egui::Slider::new(value, range).show_value(options.show_value).handle_shape(egui::style::HandleShape::Circle).trailing_fill(false);
-        if options.off_endpoint {
-            // Blur's step is an editing affordance, not a persisted/API quantisation rule.
+        let mut widget = egui::Slider::new(value, range)
+            .show_value(options.show_value)
+            .handle_shape(egui::style::HandleShape::Circle)
+            .trailing_fill(false)
+            .logarithmic(options.logarithmic);
+        if edits_only {
             widget = widget.clamping(egui::SliderClamping::Edits);
         }
+        // The value box reads its text back when it loses the keyboard, and that text is the
+        // value rounded for display: text nobody edited must not replace the value.
+        let edited = ui.next_auto_id().with("sc_slider_edited");
+        let shown = Rc::new(RefCell::new(String::new()));
         if options.show_value {
-            widget = widget.custom_formatter(move |v, _| (options.format)(v));
+            let (current, ctx) = (Rc::clone(&shown), ui.ctx().clone());
+            let suffix = format_suffix(options.format);
+            // Match egui's effective step and integer mode: `Slider::new` enables integer
+            // mode (`step = 1.0`) for integral `T`, `step_by` overrides that unless
+            // `options.integer` later calls `widget.integer()` (which sets `step = 1.0`).
+            let integer = options.integer || T::INTEGRAL;
+            let step = if options.integer { Some(1.0) } else { options.step.or(T::INTEGRAL.then_some(1.0)) };
+            widget = widget
+                .custom_formatter(move |v, _| {
+                    let text = (options.format)(v);
+                    current.borrow_mut().clone_from(&text);
+                    text
+                })
+                .custom_parser(move |text| {
+                    // Text that matches what is shown counts only when keys made it so: one more
+                    // edit of edited text, or several in this frame. Without one it is the shown
+                    // text itself (also regenerated, as after an `f32` round trip).
+                    if *shown.borrow() == text {
+                        let keys = ctx.input(|i| i.events.iter().filter(|event| edits_text(event)).count());
+                        let was_edited = ctx.data(|data| data.get_temp::<bool>(edited).unwrap_or(false));
+                        if keys == 0 || (keys == 1 && !was_edited) {
+                            return None;
+                        }
+                    }
+                    ctx.data_mut(|data| data.insert_temp(edited, true));
+                    let mut parsed = typed_number(text, suffix.as_deref())?;
+                    // Quantize to the stored representation (clamping, step grid, integer and `T`)
+                    // so `DragValue`'s `EditState::value` equals what `Slider::get_value` reads
+                    // back on the next frame instead of clobbering typed text mid-edit on `f32`
+                    // or stepped sliders (#28681).
+                    let (lo, hi) = (limits.0.min(limits.1), limits.0.max(limits.1));
+                    parsed = parsed.clamp(lo, hi);
+                    if let Some(step) = step.filter(|s| s.is_finite() && *s > 0.0) {
+                        let start = limits.0;
+                        parsed = (start + ((parsed - start) / step).round() * step).clamp(lo, hi);
+                    }
+                    if integer {
+                        parsed = parsed.round().clamp(lo, hi);
+                    }
+                    Some(T::from_f64(parsed).to_f64())
+                });
         }
         if let Some(step) = options.step {
-            widget = widget.step_by(step);
+            // When a step grid is specified, disable egui's smart aim so pixel drags round
+            // cleanly onto every step instead of skipping odd half-steps (#28681).
+            widget = widget.step_by(step).smart_aim(false);
         }
         if options.integer {
             widget = widget.integer();
@@ -2124,23 +2937,26 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
         let layer = ui.layer_id();
         let paint_start = ui.ctx().graphics(|graphics| graphics.get(layer).map_or(egui::layers::ShapeIdx(0), |list| list.next_idx()));
         let response = ui.add(widget);
+        if !response.has_focus() {
+            ui.data_mut(|data| data.remove::<bool>(edited));
+        }
         let slider = egui::Rect::from_min_size(response.rect.min, vec2(ui.spacing().slider_width, response.rect.height()));
         // egui 0.36.2 paints the rail, then the circular handle, then the value editor.
         // Suppress only a positively identified pair added by this widget. A backing
         // rectangle would flatten translucent/blurred parents. Unexpected painting
         // (including an invisible or clipped widget) keeps the native shapes intact.
-        ui.ctx().graphics_mut(|graphics| {
-            let Some(list) = graphics.get_mut(layer) else { return };
+        let native_thumb = ui.ctx().graphics_mut(|graphics| {
+            let list = graphics.get_mut(layer)?;
             let paint_end = list.next_idx();
             if paint_end.0.saturating_sub(paint_start.0) < 2 {
-                return;
+                return None;
             }
             let handle_idx = egui::layers::ShapeIdx(paint_start.0 + 1);
             let rail_height = ui.spacing().slider_rail_height.max(0.0);
             let native_radius = slider.height() / 2.5;
             let native_range = slider.x_range().shrink(native_radius);
             let mut rail_matches = false;
-            let mut handle_matches = false;
+            let mut thumb = None;
             // Indexed reads via mutate_shape are bounded and allocate nothing; do not
             // scan the layer's earlier parent/sibling paints looking for a match.
             list.mutate_shape(paint_start, |entry| {
@@ -2154,19 +2970,21 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
             });
             list.mutate_shape(handle_idx, |entry| {
                 if let egui::Shape::Circle(handle) = &entry.shape {
-                    handle_matches = entry.clip_rect == ui.clip_rect()
+                    let matches = entry.clip_rect == ui.clip_rect()
                         && (handle.center.y - slider.center().y).abs() < 0.01
                         // egui's handle range reverses when the control is narrower
                         // than its diameter; either endpoint still belongs to it.
                         && handle.center.x >= native_range.min.min(native_range.max) - 0.01
                         && handle.center.x <= native_range.min.max(native_range.max) + 0.01
                         && (handle.radius - native_radius).abs() < 0.01;
+                    thumb = matches.then_some(handle.center.x);
                 }
             });
-            if rail_matches && handle_matches {
+            if rail_matches && thumb.is_some() {
                 list.mutate_shape(paint_start, |entry| entry.shape = egui::Shape::Noop);
                 list.mutate_shape(handle_idx, |entry| entry.shape = egui::Shape::Noop);
             }
+            thumb
         });
         if ui.ctx().memory(|memory| memory.focused()).is_some_and(|id| {
             ui.ctx().read_response(id).is_some_and(|focused| response.rect.contains(focused.rect.center()))
@@ -2179,18 +2997,21 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
         let input_radius = ui.text_style_height(&egui::TextStyle::Body).max(ui.spacing().interact_size.y) / 2.5;
         let track = egui::Rect::from_center_size(slider.center(), vec2((slider.width() - input_radius * 2.0).max(0.0), t.space_4));
         let fraction = if limits.1 != limits.0 { ((value.to_f64() - limits.0) / (limits.1 - limits.0)).clamp(0.0, 1.0) as f32 } else { 0.0 };
-        let center = egui::pos2(egui::lerp(track.x_range(), fraction), track.center().y);
-        ui.painter().rect_filled(track, t.control_radius, t.dialog_rule);
-        ui.painter().rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(center.x, track.bottom())), t.control_radius, primary);
-        let off = options.off_endpoint && value.to_f64() == 0.0;
-        let fill = if off {
-            egui::Color32::TRANSPARENT
-        } else if options.off_endpoint {
-            primary
-        } else {
-            t.control_fill
-        };
-        ui.painter().circle(center, t.space_8, fill, egui::Stroke::new(t.space_2, if off { t.form_dim } else { primary }));
+        let center_x = if options.logarithmic { native_thumb } else { Some(egui::lerp(track.x_range(), fraction)) };
+        if let Some(x) = center_x {
+            let center = egui::pos2(x, track.center().y);
+            ui.painter().rect_filled(track, t.control_radius, t.dialog_rule);
+            ui.painter().rect_filled(egui::Rect::from_min_max(track.min, egui::pos2(center.x, track.bottom())), t.control_radius, primary);
+            let off = options.off_endpoint && value.to_f64() == 0.0;
+            let fill = if off {
+                egui::Color32::TRANSPARENT
+            } else if options.off_endpoint {
+                primary
+            } else {
+                t.control_fill
+            };
+            ui.painter().circle(center, t.space_8, fill, egui::Stroke::new(t.space_2, if off { t.form_dim } else { primary }));
+        }
         publish(ui, &response, egui::Role::Slider);
         response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), value.to_f64(), solidcraft_ui_text::tr_label(label(ui))));
         solidcraft_ui_registry::publish_rect(&format!("dialog:slider_track:{}", label(ui)), slider);
@@ -2239,19 +3060,24 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
     ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
     let before = *value;
     let parsed = std::cell::Cell::new(false);
-    let field = egui::DragValue::new(value).range(range).speed(0.01).custom_parser(|text| {
+    let parse = |text: &str| {
         let value = parse_number(text);
         parsed.set(value.is_some());
         value
-    });
-    let field = if plain { field.fixed_decimals(2) } else { field };
+    };
     let mut response = ui.add_sized(vec2(dimension(ui.available_width()), row_height()), |ui: &mut Ui| {
-        let field = if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
-            field.custom_formatter(move |_, _| mixed.to_owned())
+        let step_changed = super::step_f64(ui, value, Some(range.clone()), 0.01);
+        let field = egui::DragValue::new(value).range(range).speed(0.01);
+        let field = if plain { field.fixed_decimals(2) } else { field };
+        let mut resp = if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
+            super::add_number(ui, field, move |_, _| mixed.to_owned(), parse)
         } else {
-            field
+            super::add_plain_number(ui, field, parse)
         };
-        ui.add(field)
+        if step_changed {
+            resp.mark_changed();
+        }
+        resp
     });
     // Entering the first target's existing number still sets every mixed target.
     // Merely focusing and leaving the translated placeholder is inert.
@@ -2268,8 +3094,12 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
 /// Length held in millimetres, dragged or typed in the design's units ("0.5 in", "2 cm + 3 mm" parse).
 /// Tokens: control_height, scope control/font tokens.
 pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> Response {
+    let step_changed = super::step_f64(ui, value, None, 0.5);
     let typed = std::cell::Cell::new(None);
-    let response = ui.add(length_drag(ui, value, units, decimals, &typed));
+    let mut response = add_length(ui, egui::DragValue::new(value).speed(0.5), units, decimals, &typed);
+    if step_changed {
+        response.mark_changed();
+    }
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     Tokens::get().input_bevel(ui, &response);
@@ -2279,8 +3109,12 @@ pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> 
 
 /// A model-space length with tool-specific bounds and drag step, shown in design units.
 pub fn bounded_length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8, range: std::ops::RangeInclusive<f64>, speed: f64) -> Response {
+    let step_changed = super::step_f64(ui, value, Some(range.clone()), speed);
     let typed = std::cell::Cell::new(None);
-    let response = ui.add(length_drag(ui, value, units, decimals, &typed).range(range).speed(speed));
+    let mut response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, decimals, &typed);
+    if step_changed {
+        response.mark_changed();
+    }
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     solidcraft_ui_registry::publish_target(&format!("dialog:length:{}", label(ui)), response.rect);
@@ -2298,7 +3132,11 @@ pub fn angle_field(ui: &mut Ui, value: &mut f64) -> Response {
     if let Some(last) = ui.data(|d| d.get_temp::<f64>(set)).filter(|last| (last - shown).abs() <= 1e-9 * last.abs().max(1.0)) {
         shown = last;
     }
-    let response = ui.add(egui::DragValue::new(&mut shown).speed(1.0).suffix(" deg").custom_parser(parse_number));
+    let step_changed = super::step_f64(ui, &mut shown, None, 1.0);
+    let mut response = super::add_plain_number(ui, egui::DragValue::new(&mut shown).speed(1.0).suffix("°"), parse_number);
+    if step_changed {
+        response.mark_changed();
+    }
     if response.changed() {
         *value = shown;
         ui.data_mut(|d| d.insert_temp(set, shown));
@@ -2310,6 +3148,7 @@ pub fn angle_field(ui: &mut Ui, value: &mut f64) -> Response {
 
 /// Bounded multiline data input. Caller owns validation and keyboard semantics.
 /// Tokens: control_height/fill, form_inset, font_label.
+#[crate::plugin]
 pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, rows: usize, limit: usize) -> Response {
     let t = Tokens::get();
     let mut response = ui.add_sized(
@@ -2382,12 +3221,38 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     clamp_existing: bool,
     compact: bool,
 ) -> Response {
-    let mut widget =
-        egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix).custom_parser(parse_number);
-    if compact {
-        let id = ui.next_auto_id();
+    let id = ui.next_auto_id();
+    let rem_key = id.with("sc_int_step_rem");
+    if T::INTEGRAL && !ui.memory(|m| m.has_focus(id)) && !super::hovered_number(ui, id) {
+        ui.data_mut(|d| d.remove::<f64>(rem_key));
+    }
+    let mut step_changed = false;
+    let delta = super::take_numeric_step_delta(ui) * speed;
+    if delta != 0.0 && delta.is_finite() {
+        let step = if T::INTEGRAL {
+            let mut total = ui.data(|d| d.get_temp::<f64>(rem_key)).unwrap_or(0.0) + delta;
+            let whole = total.trunc();
+            total -= whole;
+            ui.data_mut(|d| d.insert_temp(rem_key, total));
+            whole
+        } else {
+            delta
+        };
+        if step != 0.0 {
+            let next = (value.to_f64() + step).clamp(range.start().to_f64(), range.end().to_f64());
+            let converted = T::from_f64(next);
+            if converted.to_f64() != value.to_f64() {
+                *value = converted;
+                step_changed = true;
+            } else if T::INTEGRAL {
+                ui.data_mut(|d| d.remove::<f64>(rem_key));
+            }
+        }
+    }
+    let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
+    let mut response = if compact {
         let ctx = ui.ctx().clone();
-        widget = widget.custom_formatter(move |value, decimals| {
+        let format = move |value: f64, decimals| {
             if ctx.memory(|memory| memory.has_focus(id)) {
                 value.to_string()
             } else if value.abs() >= 1e6 {
@@ -2395,9 +3260,14 @@ fn bounded_number_field<T: egui::emath::Numeric>(
             } else {
                 egui::emath::format_with_decimals_in_range(value, decimals)
             }
-        });
+        };
+        super::add_number(ui, widget, format, parse_number)
+    } else {
+        super::add_plain_number(ui, widget, parse_number)
+    };
+    if step_changed {
+        response.mark_changed();
     }
-    let response = ui.add(widget);
     if response.has_focus() {
         super::settings_search::note_key_sink(ui.ctx());
     }
@@ -2491,27 +3361,48 @@ pub fn number_fields<T: egui::emath::Numeric>(
 /// as a sum of numbers (`relative_number`).
 /// Tokens: scope control/font tokens. Values are caller data.
 pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -> Response {
-    let now = *value;
-    let response = ui.add(egui::DragValue::new(value).speed(speed).fixed_decimals(decimals).custom_parser(move |s| relative_number(s, now)));
+    // The field reads its text at every key and once more on the frame after Enter, so a sign
+    // ("+30") counts from the value the edit began with, kept while the field has the keyboard,
+    // not from the value an earlier reading already moved it to.
+    let id = ui.next_auto_id();
+    let start = id.with("track_number_start");
+    let now = ui.data(|d| d.get_temp::<f64>(start)).unwrap_or(*value);
+    if ui.memory(|m| m.has_focus(id)) {
+        ui.data_mut(|d| d.insert_temp(start, now));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<f64>(start));
+    }
+    let step_changed = super::step_f64(ui, value, None, speed);
+    let mut response =
+        super::add_plain_number(ui, egui::DragValue::new(value).speed(speed).fixed_decimals(decimals), move |s| relative_number(s, now));
+    if step_changed {
+        response.mark_changed();
+    }
     Tokens::get().input_bevel(ui, &response);
     super::layout::publish_geometry(ui, &response);
     response
 }
 
 /// A value typed as a sum of numbers (`parse_number` each), added to `now` when it
-/// starts with a sign: "+30" moves the value by 30, "0-5" is −5.
+/// starts with a sign: "+30" moves the value by 30, "0-5" is −5. A term keeps its inner spaces,
+/// so "1 1/2" is the mixed number 1.5 and not "11/2"; spaces after a sign are dropped ("+ 1/4").
 fn relative_number(text: &str, now: f64) -> Option<f64> {
-    let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    let text = text.trim().replace('\u{2212}', "-");
     let mut total = if text.starts_with(['+', '-']) { now } else { 0.0 };
     let mut term = String::new();
     let mut prev = ' ';
     for c in text.chars() {
-        if (c == '+' || c == '-') && !term.is_empty() && !matches!(prev, 'e' | 'E') {
+        if c.is_whitespace() && matches!(prev, '+' | '-') && term.trim_end().ends_with(['+', '-']) {
+            continue;
+        }
+        if (c == '+' || c == '-') && !term.trim().is_empty() && !matches!(prev, 'e' | 'E') {
             total += parse_number(&term)?;
             term.clear();
         }
         term.push(c);
-        prev = c;
+        if !c.is_whitespace() {
+            prev = c;
+        }
     }
     total += parse_number(&term)?;
     total.is_finite().then_some(total)
@@ -2540,17 +3431,20 @@ pub fn message_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) 
 /// Keep the stored value untouched unless the user actually changes the field.
 /// The units, formatting and parsing come from the host's [`Expressions`]; without one the
 /// field edits plain millimetres.
-fn length_drag<'a>(ui: &Ui, value: &'a mut f64, units: &str, decimals: u8, typed: &'a std::cell::Cell<Option<String>>) -> egui::DragValue<'a> {
-    let drag = egui::DragValue::new(value).speed(0.5);
+/// A length `drag` in millimetres, shown in `units` with `decimals` places. `typed` takes the
+/// text when it was edited; shown text left as it was keeps the exact value (`add_number`).
+fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8, typed: &std::cell::Cell<Option<String>>) -> Response {
     let Some(host) = expressions(ui.ctx()) else {
-        return drag.suffix(" mm").custom_formatter(move |mm, _| format!("{mm:.*}", usize::from(decimals.min(8)))).custom_parser(parse_number);
+        let places = usize::from(decimals.min(8));
+        return super::add_number(ui, drag.suffix(" mm"), move |mm, _| format!("{mm:.places$}"), parse_number);
     };
     let (scale, unit) = host.unit_scale(units);
     let parser = Arc::clone(&host);
-    drag.suffix(format!(" {unit}")).custom_formatter(move |mm, _| host.length_number(mm, unit, decimals)).custom_parser(move |text| {
+    let parse = move |text: &str| {
         typed.set(Some(text.to_owned()));
         parser.parse_length_mm(text, scale)
-    })
+    };
+    super::add_number(ui, drag.suffix(format!(" {unit}")), move |mm, _| host.length_number(mm, unit, decimals), parse)
 }
 
 /// Small model-anchored value editor. Retains its focus ID and native hit height so it does
@@ -2560,7 +3454,9 @@ fn length_drag<'a>(ui: &Ui, value: &'a mut f64, units: &str, decimals: u8, typed
 /// (what stands in for a value there); `""` for none.
 pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_tab: bool, hint: &str) -> Response {
     let t = Tokens::get();
-    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0);
+    // Its frame's side margins are the theme's text-edit padding.
+    let margins = 2.0 * ui.spacing().button_padding.x;
+    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0, margins);
     // At least that wide: in an area the space left is last frame's width, which can't grow.
     let mut edit = egui::TextEdit::singleline(value).id(id).desired_width(width).min_size(vec2(width, 0.0)).background_color(t.input_fill());
     if !hint.is_empty() {
@@ -2572,6 +3468,7 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
     let mut response = ui.add(edit);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
     t.input_bevel(ui, &response);
+    super::note_value_focus(ui.ctx(), &response);
     let pass = ui.ctx().cumulative_pass_nr();
     let field = (response.id, value.chars().count());
     ui.ctx().data_mut(|data| {
@@ -2587,11 +3484,13 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
 }
 
 /// How wide a value field on the canvas is: `base` for a number, as wide as an expression typed
-/// into it (parameter names, a formula), up to three times `base`.
-fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32) -> f32 {
+/// into it (parameter names, a formula), up to three times `base`. `room` is what it needs beside
+/// its text: a field's own side margins, both together, which also hold the cursor after the
+/// last character. Narrower, the field slides its text left while it is edited and cuts off its
+/// first character (#21922).
+fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32, room: f32) -> f32 {
     let text = ui.fonts_mut(|fonts| fonts.layout_no_wrap(value.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
-    // Room for the cursor after the last character.
-    (text + Tokens::get().space_6).clamp(base, base * 3.0)
+    (text + room).clamp(base, base * 3.0)
 }
 
 /// Placement editor whose owner routes Enter and Tab (including rejected expressions).
@@ -2599,7 +3498,9 @@ fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32) -> f32 {
 pub fn placement_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_body);
-    let size = placement_field_content_size(ui, value);
+    // As wide as its text with the side margins `text_input` gives it, within the room its owner
+    // keeps for it (the content size and those margins).
+    let size = vec2(grown_width(ui, value, &font, placement_base(), 2.0 * t.form_inset), placement_field_content_size(ui, value).y);
     // egui 0.37 floors a text edit's height at the theme's interact height: lower it for this one.
     let interact = std::mem::replace(&mut ui.spacing_mut().interact_size.y, size.y);
     let mut response = ui.add(
@@ -2671,7 +3572,14 @@ pub fn placement_field_content_size(ui: &Ui, value: &str) -> egui::Vec2 {
     let font = egui::FontId::proportional(t.font_body);
     // Retain the native hit target: a taller editor would intercept nearby sketch picks.
     let height = ui.fonts_mut(|fonts| fonts.row_height(&font)) + ui.spacing().extra_text_line_spacing + t.space_4;
-    vec2(grown_width(ui, value, &font, t.control_height * 3.0 - t.space_6), height)
+    // Room for the cursor after the last character.
+    vec2(grown_width(ui, value, &font, placement_base(), t.space_6), height)
+}
+
+/// A placement editor's width for a number.
+fn placement_base() -> f32 {
+    let t = Tokens::get();
+    t.control_height * 3.0 - t.space_6
 }
 
 #[cfg(test)]

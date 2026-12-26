@@ -1,0 +1,140 @@
+{
+  "id": "material-2024-t3-extruded-bar-d-50-mm",
+  "look": "appearance-aluminum-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "2024-T3 extruded bar (D ≤ 50 mm)",
+    "family": "metal",
+    "description": "Constellium Extrusions Děčín material sheet 2024, linked from Constellium's own Děčín download page (https://www.constellium.com/locations/decin/download). Tempers T3 (T3510, T3511). \"Mechanical properties | Minimal values (EN) | Typical\". Extruded bar (EN 755-2 form), not EN 485-2 sheet. The physical table prints no basis and no temperature for specific heat.\nNo allowed page gave a Poisson's ratio for this alloy, so the modulus is a tensile modulus with its printed label.",
+    "designations": [
+      "2024",
+      "AlCu4Mg1"
+    ],
+    "sources": [
+      {
+        "id": "NEW-A8",
+        "title": "Constellium Extrusions Děčín s.r.o., material sheet 2024 (no version printed)",
+        "kind": "public_reference",
+        "license": "Facts cited from Constellium's public page; the page is not copied or redistributed.",
+        "reference": "https://assets.ctfassets.net/e62qtriulv4v/1zWW2Kiy8gAw3weJtIScl7/7f3490ae828bf8d593a766b165b0d246/Material_sheet_2024.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 450000000
+        },
+        "source_id": "NEW-A8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Minimal values (EN)\"; Extruded bars (T3, T3510, T3511), D≤50 mm"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 310000000
+        },
+        "source_id": "NEW-A8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Minimal values (EN)\"; Rp0.2; Extruded bars (T3, T3510, T3511), D≤50 mm"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.08
+        },
+        "source_id": "NEW-A8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "A; \"Minimal values (EN)\"; Extruded bars (T3, T3510, T3511), D≤50 mm"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 120
+        },
+        "source_id": "NEW-A8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "column \"Typical\"; Extruded bars (T3, T3510, T3511), D≤50 mm; scale printed \"HBW (2.5/62.5)\"",
+          "method": "HBW (2.5/62.5)"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2780
+        },
+        "source_id": "NEW-A8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 73000000000
+        },
+        "source_id": "NEW-A8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Young's modulus of elasticity\""
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000229,
+            0.0000229,
+            0.0000229
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-A8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20-100°C"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 874
+        },
+        "source_id": "NEW-A8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; no temperature printed"
+        }
+      }
+    ]
+  }
+}

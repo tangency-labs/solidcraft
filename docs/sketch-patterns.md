@@ -20,6 +20,15 @@ them to its **Entities** input. Each tool previews the result before **OK**;
   Negative spacing reverses the chosen direction. With no direction selected, the first uses sketch X
   and the second is perpendicular to the first. A second quantity of 1 makes
   a single row. Picked sketch lines remain live references as they change.
+  Each direction also has a **Distance Type**, the same four a 3D Rectangular Pattern
+  has: **Quantity and Spacing** (the default), **Quantity and Extent** (the quantity is
+  spread evenly from the original to the last copy: 5 over 80 mm stand 20 mm apart),
+  **Spacing and Extent** (as many copies as fit in the extent, with **Copy at the end**
+  for one more exactly at its end) and **Quantity and List** (a list of gaps separated
+  by semicolons, used in turn and from the start again). The fields follow the type,
+  each takes an expression, and the drag arrow sets the length that is shown. In a
+  command these are `distance1`, `extent1`, `spacing_list1` and `copy_at_end1`, and
+  the same with `2` for the second direction.
 - **Circular Pattern:** pick a **Center** point (or click empty sketch space),
   then set **Quantity** and **Total angle**. A full turn distributes instances
   evenly without duplicating the first; a partial turn includes both endpoints.
@@ -30,6 +39,20 @@ them to its **Entities** input. Each tool previews the result before **OK**;
   Five holes over 90 degrees use 22.5-degree spacing and extend 45 degrees either side.
   Without Center, a positive angle proceeds counterclockwise from the original;
   Flip reverses it.
+
+A rectangular pattern keeps a spacing dimension for each direction set by
+**Quantity and Spacing** with more than one instance along it; `sketch.pattern.rectangular`
+returns their ids as `dimensions`. Each holds the spacing, and its parameter carries the
+spacing's expression. Make one driven (`sketch.toggle_driven`) and other constraints set that
+spacing: a line between two instances made equal to another line, an instance's centre on a
+point, or another pattern's spacing. The dimension then shows the spacing they set. Each
+direction turns driven on its own. The pattern's window shows a driven spacing as its number, to
+6 decimal places of a millimetre, and sends it back with the other values. A spacing within
+0.000001 mm of the driven one is taken as it; a different spacing is refused until its dimension
+drives again. An edit to a quantity of 1 removes the dimension, and the pattern keeps a driving
+spacing's expression for a later quantity. A quantity a parameter takes to 1 keeps the dimension,
+driving or driven; it measures again when the copies come back. Patterns made before this keep
+their own spacing until they are edited.
 
 Circular **Quantity** accepts a unitless parameter or expression, such as `HoleAmount`
 or `HoleAmount + 1`. The expression stays in the editor after applying and reopening;

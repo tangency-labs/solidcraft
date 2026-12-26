@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{DxfFileEntity, DxfVertex};
+use cad_geom::det::DetMath;
 
 struct SourceBudget {
     bytes: usize,
@@ -102,6 +103,23 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
     Ok(file)
 }
 
+/// A text's angle in degrees. TEXT holds it in group 50, in degrees; MTEXT's group 50 is in
+/// radians (DXF reference, MTEXT). MTEXT holds the direction its lines run
+/// in as the vector 11/21, which is how a rotated one is written; with a group 50 as well, the
+/// later of the two in the record is the one that counts (DXF reference, MTEXT).
+fn text_angle_deg(entity: &Ent) -> f64 {
+    let rotation = entity.get(50).map(|r| if entity.kind == "MTEXT" { r.to_degrees() } else { r });
+    let vector = match (entity.get(11), entity.get(21)) {
+        (Some(x), Some(y)) if entity.kind == "MTEXT" && (x != 0.0 || y != 0.0) => Vec2::new(x, y).angle().to_degrees(),
+        _ => return rotation.unwrap_or(0.0),
+    };
+    let position = |code| entity.f.iter().position(|(field, _)| *field == code);
+    match rotation {
+        Some(rotation) if position(50) > position(11) => rotation,
+        _ => vector,
+    }
+}
+
 fn owned_source(text: &str) -> Result<String> {
     let mut owned = String::new();
     owned.try_reserve_exact(text.len()).map_err(|_| IoError::Invalid("DXF source string allocation failed".into()))?;
@@ -112,11 +130,30 @@ fn omitted(kind: &str) -> Result<DxfShape> {
     Ok(DxfShape::SourceOmitted { kind: owned_source(kind)? })
 }
 
+/// Whether the entity's own X axis runs along -X. A circle's and an arc's centre and a
+/// lightweight polyline's vertices are in the entity's OCS. For a -Z normal, the DXF
+/// arbitrary axis algorithm gives -X and +Y as its in-plane axes.
+fn reversed_x(entity: &Ent) -> bool {
+    matches!(
+        (layered_number(entity, 210), layered_number(entity, 220), layered_number(entity, 230)),
+        (Ok(None | Some(0.0)), Ok(None | Some(0.0)), Ok(Some(-1.0)))
+    )
+}
+
 fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mut SourceBudget) -> Result<Vec<DxfFileEntity<DxfShape>>> {
     let mut result = Vec::new();
     result.try_reserve(entities.len()).map_err(|_| IoError::Invalid("DXF typed record allocation failed".into()))?;
     let mut iter = entities.into_iter().peekable();
+    // Whether the records before this one are an INSERT and its attributes.
+    let mut in_insert = false;
     while let Some(entity) = iter.next() {
+        // SEQEND closes the attributes of an INSERT, as it does a polyline's vertices: it is a mark,
+        // not an entity, so nothing is left out with it.
+        if in_insert && entity.kind == "SEQEND" {
+            in_insert = false;
+            continue;
+        }
+        in_insert = entity.kind == "INSERT" || (in_insert && entity.kind == "ATTRIB");
         let pt = |x: f64, y: f64| Vec2::new(x * k, y * k);
         let layer_name = entity.text(8).unwrap_or("0");
         budget.charge(layer_name.len(), 1)?;
@@ -129,14 +166,18 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                 "INSERT" => {
                     let name = entity.text(2).unwrap_or("");
                     budget.charge(name.len(), 1)?;
+                    // The insertion point, the turn and the columns are in the entity's OCS. With
+                    // its X axis reversed, the block placed there is mirrored in X: its X scale and
+                    // its columns run the other way, and it turns the other way.
+                    let side = if reversed_x(&entity) { -1.0 } else { 1.0 };
                     DxfShape::Insert {
                         block: owned_source(name)?,
-                        at: pt(entity.get(10).unwrap_or(0.0), entity.get(20).unwrap_or(0.0)),
-                        scale: Vec2::new(entity.get(41).unwrap_or(1.0), entity.get(42).unwrap_or(1.0)),
-                        angle_deg: entity.get(50).unwrap_or(0.0),
+                        at: pt(side * entity.get(10).unwrap_or(0.0), entity.get(20).unwrap_or(0.0)),
+                        scale: Vec2::new(side * entity.get(41).unwrap_or(1.0), entity.get(42).unwrap_or(1.0)),
+                        angle_deg: side * entity.get(50).unwrap_or(0.0),
                         columns: entity.get(70).unwrap_or(1.0).clamp(1.0, 10_000.0) as usize,
                         rows: entity.get(71).unwrap_or(1.0).clamp(1.0, 10_000.0) as usize,
-                        column_spacing: entity.get(44).unwrap_or(0.0) * k,
+                        column_spacing: side * entity.get(44).unwrap_or(0.0) * k,
                         row_spacing: entity.get(45).unwrap_or(0.0) * k,
                     }
                 }
@@ -149,22 +190,27 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     _ => omitted("POINT")?,
                 },
                 "CIRCLE" => match (entity.get(10), entity.get(20), entity.get(40)) {
-                    (Some(x), Some(y), Some(r)) => {
-                        // The center is in the circle's OCS. For a -Z normal, the DXF
-                        // arbitrary axis algorithm gives -X and +Y as its in-plane axes.
-                        let x = match (layered_number(&entity, 210), layered_number(&entity, 220), layered_number(&entity, 230)) {
-                            (Ok(None | Some(0.0)), Ok(None | Some(0.0)), Ok(Some(-1.0))) => -x,
-                            _ => x,
-                        };
-                        DxfShape::Circle { c: pt(x, y), r: r * k }
-                    }
+                    (Some(x), Some(y), Some(r)) => DxfShape::Circle { c: pt(if reversed_x(&entity) { -x } else { x }, y), r: r * k },
                     _ => omitted("CIRCLE")?,
                 },
                 "ARC" => match (entity.get(10), entity.get(20), entity.get(40), entity.get(50), entity.get(51)) {
+                    // A whole turn (0 to 360 degrees, as some writers store a circle) has ends that
+                    // meet, so as an arc it would have none of its length: it is recorded as the
+                    // circle it draws, judged on the file's own angles.
+                    (Some(x), Some(y), Some(r), Some(a0), Some(a1)) if whole_turns(a0, a1) => {
+                        DxfShape::Circle { c: pt(if reversed_x(&entity) { -x } else { x }, y), r: r * k }
+                    }
+                    // Mirrored in X, the arc runs clockwise from 180 - a0 to 180 - a1 degrees:
+                    // counter-clockwise, as an arc is stored, from 180 - a1 to 180 - a0.
+                    (Some(x), Some(y), Some(r), Some(a0), Some(a1)) if reversed_x(&entity) => {
+                        DxfShape::Arc { c: pt(-x, y), r: r * k, a0: (180.0 - a1).rem_euclid(360.0), a1: (180.0 - a0).rem_euclid(360.0) }
+                    }
                     (Some(x), Some(y), Some(r), Some(a0), Some(a1)) => DxfShape::Arc { c: pt(x, y), r: r * k, a0, a1 },
                     _ => omitted("ARC")?,
                 },
                 "LWPOLYLINE" => {
+                    // Mirrored in X, a bulge turns the other way.
+                    let side = if reversed_x(&entity) { -1.0 } else { 1.0 };
                     let ys = budget.numbers(&entity, 20)?;
                     let count = entity.f.iter().filter(|(c, _)| *c == 10).count().min(ys.len());
                     budget.charge(count, std::mem::size_of::<DxfVertex>())?;
@@ -176,13 +222,13 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         match *code {
                             10 => {
                                 if let Some(y) = ys.get(index) {
-                                    vertices.push(DxfVertex { at: pt(*value, *y), bulge: 0.0 });
+                                    vertices.push(DxfVertex { at: pt(side * *value, *y), bulge: 0.0 });
                                 }
                                 index += 1;
                             }
                             42 => {
                                 if let Some(last) = vertices.last_mut() {
-                                    last.bulge = *value;
+                                    last.bulge = side * *value;
                                 }
                             }
                             _ => {}
@@ -191,30 +237,49 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                     DxfShape::SourcePolyline { vertices, closed: entity.get(70).is_some_and(|v| (v as i64) & 1 == 1) }
                 }
                 "POLYLINE" => {
+                    // Group 70 says what the VERTEX records are (DXF reference, POLYLINE and
+                    // VERTEX): a polygon mesh (16) or a polyface mesh (64) is a surface, whose
+                    // records are not the corners of one line; a spline-fit polyline keeps the
+                    // control points of its frame (VERTEX flag 16) beside the points of its curve.
+                    let flag = |record: &Ent, bits: i64| record.get(70).is_some_and(|v| (v as i64) & bits != 0);
+                    let mesh = flag(&entity, 16 | 64);
+                    // A 2D polyline's vertices are in its OCS, mirrored in X (and its bulges
+                    // turned the other way) when the Z axis is reversed; a 3D polyline's (8) are not.
+                    let side = if reversed_x(&entity) && !flag(&entity, 8) { -1.0 } else { 1.0 };
                     let mut vertices = Vec::new();
                     while iter.peek().is_some_and(|v| v.kind == "VERTEX") {
                         let Some(vertex) = iter.next() else { break };
+                        if mesh || flag(&vertex, 16) {
+                            continue;
+                        }
                         if let (Some(x), Some(y)) = (vertex.get(10), vertex.get(20)) {
                             budget.charge(1, std::mem::size_of::<DxfVertex>())?;
                             budget.copied(1)?;
                             vertices.try_reserve(1).map_err(|_| IoError::Invalid("DXF source vertex allocation failed".into()))?;
-                            vertices.push(DxfVertex { at: pt(x, y), bulge: vertex.get(42).unwrap_or(0.0) });
+                            vertices.push(DxfVertex { at: pt(side * x, y), bulge: side * vertex.get(42).unwrap_or(0.0) });
                         }
                     }
                     if iter.peek().is_some_and(|v| v.kind == "SEQEND") {
                         iter.next();
                     }
-                    DxfShape::SourcePolyline { vertices, closed: entity.get(70).is_some_and(|v| (v as i64) & 1 == 1) }
+                    if mesh { omitted("POLYLINE")? } else { DxfShape::SourcePolyline { vertices, closed: flag(&entity, 1) } }
                 }
                 "ELLIPSE" => match (entity.get(10), entity.get(20), entity.get(11), entity.get(21), entity.get(40)) {
-                    (Some(x), Some(y), Some(mx), Some(my), Some(ratio)) => DxfShape::SourceEllipse {
-                        c: pt(x, y),
-                        major: Vec2::new(mx, my) * k,
-                        major_radius: Vec2::new(mx, my).len() * k,
-                        ratio,
-                        t0: entity.get(41).unwrap_or(0.0),
-                        t1: entity.get(42).unwrap_or(std::f64::consts::TAU),
-                    },
+                    (Some(x), Some(y), Some(mx), Some(my), Some(ratio)) => {
+                        // Centre and major axis are in world coordinates, but the parameters run
+                        // counter-clockwise about the Z axis: with it reversed, the arc from t0 to t1
+                        // is the one from -t1 to -t0, mirrored about the major axis.
+                        let (t0, t1) = (entity.get(41).unwrap_or(0.0), entity.get(42).unwrap_or(std::f64::consts::TAU));
+                        let (t0, t1) = if reversed_x(&entity) { (-t1, -t0) } else { (t0, t1) };
+                        DxfShape::SourceEllipse {
+                            c: pt(x, y),
+                            major: Vec2::new(mx, my) * k,
+                            major_radius: Vec2::new(mx, my).len() * k,
+                            ratio,
+                            t0,
+                            t1,
+                        }
+                    }
                     _ => omitted("ELLIPSE")?,
                 },
                 "SPLINE" => DxfShape::SourceSpline {
@@ -230,13 +295,24 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         let text = text.trim();
                         budget.charge(text.len(), 1)?;
                         budget.copied(text.len())?;
-                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: entity.get(50).unwrap_or(0.0), text: paragraph_text(text)? }
+                        DxfShape::Text {
+                            at: pt(x, y),
+                            height: height * k,
+                            angle_deg: text_angle_deg(&entity),
+                            text: sketch_text(text, entity.kind == "TEXT")?,
+                        }
                     }
                     _ => omitted(&entity.kind)?,
                 },
                 _ => omitted(&entity.kind)?,
             }
         };
+        // Group 60 of 1 hides an entity (DXF reference, common group codes): AutoCAD keeps the
+        // unused visibility states of a dynamic block so. It is no part of the drawing, and not left
+        // out of it either. A polyline has read its vertices by now.
+        if !paper && entity.get(60) == Some(1.0) {
+            continue;
+        }
         // Retain only actual source text; missing or paper-space geometry is
         // still counted by its omitted record without keeping unrelated fields.
         let source = if !paper && matches!(geometry, DxfShape::Text { .. }) {
@@ -266,21 +342,37 @@ pub(super) fn push(out: &mut Vec<Geom2>, geometry: Geom2) -> Result<()> {
     Ok(())
 }
 
+/// Whether an ARC from `a0` to `a1` degrees sweeps a whole number of turns, one or more either
+/// way: 0 to 360, 90 to 450, 360 to 0. Only rounding is allowed for (a writer that converts a
+/// full turn from radians writes 359.99999999999994), so a very short arc across a whole angle
+/// stays an arc. Equal angles are not a turn.
+fn whole_turns(a0: f64, a1: f64) -> bool {
+    let sweep = (a1 - a0).abs();
+    sweep >= 180.0 && (sweep - 360.0 * (sweep / 360.0).round()).abs() <= 1e-13 * sweep
+}
+
 impl DxfFile<DxfShape> {
     /// Project the actual imported source records for the sketch consumer.
     /// Block expansion and metadata interpretation happen here, once per call.
     pub fn sketch_geometry(&self) -> Result<Vec<Geom2>> {
-        project(self)
+        project(self, true)
+    }
+
+    /// As [`Self::sketch_geometry`], but a SPLINE past the sketch's point cap is thinned to the cap
+    /// as it was before #10875 (never split): for a drawing whose split splines would not fit the
+    /// sketch's size limit.
+    pub fn sketch_geometry_thinned(&self) -> Result<Vec<Geom2>> {
+        project(self, false)
     }
 }
 
-pub(super) fn project(file: &DxfFile<DxfShape>) -> Result<Vec<Geom2>> {
+pub(super) fn project(file: &DxfFile<DxfShape>, split_long: bool) -> Result<Vec<Geom2>> {
     if !file.is_sketch_import() {
         return Err(IoError::Invalid("sketch source projection requires SketchImport admission".into()));
     }
     let mut out = Vec::new();
     let mut work = file.source_work();
-    project_records(file, file.entities(), 0, &mut out, &mut work)?;
+    project_records(file, file.entities(), 0, &mut out, &mut work, split_long)?;
     Ok(out)
 }
 
@@ -290,6 +382,7 @@ fn project_records(
     depth: usize,
     out: &mut Vec<Geom2>,
     work: &mut usize,
+    split_long: bool,
 ) -> Result<()> {
     for entity in records {
         visit(work, 1)?;
@@ -301,7 +394,7 @@ fn project_records(
                     continue;
                 }
                 let mut inner = Vec::new();
-                project_records(file, block.entities(), depth + 1, &mut inner, work)?;
+                project_records(file, block.entities(), depth + 1, &mut inner, work, split_long)?;
                 if inner.is_empty() {
                     continue;
                 }
@@ -345,6 +438,9 @@ fn project_records(
             }
             DxfShape::SourcePolyline { vertices, closed } => {
                 let count = if *closed { vertices.len() } else { vertices.len().saturating_sub(1) };
+                // Repeated INSERTs must pay for every segment examined, even
+                // if coincident vertices produce no sketch geometry.
+                visit(work, count)?;
                 for i in 0..count {
                     let (Some(a), Some(b)) = (vertices.get(i), vertices.get((i + 1) % vertices.len())) else { continue };
                     if a.at.dist(b.at) < 1e-12 {
@@ -363,14 +459,14 @@ fn project_records(
                 } else {
                     let u = (major - *c) / a.max(1e-12);
                     let v = u.perp() * (*a * *ratio);
-                    let at = |t: f64| *c + u * (*a * t.cos()) + v * t.sin();
+                    let at = |t: f64| *c + u * (*a * t.det_cos()) + v * t.det_sin();
                     let pieces = (sweep / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().clamp(1.0, 4.0) as usize;
                     let step = sweep / pieces as f64;
-                    let w = (step / 2.0).cos();
+                    let w = (step / 2.0).det_cos();
                     for j in 0..pieces {
                         let (from, to) = (*t0 + step * j as f64, *t0 + step * (j + 1) as f64);
                         let mid = (from + to) / 2.0;
-                        let apex = *c + (u * (*a * mid.cos()) + v * mid.sin()) / w;
+                        let apex = *c + (u * (*a * mid.det_cos()) + v * mid.det_sin()) / w;
                         push(out, Geom2::Conic { a: at(from), apex, b: at(to), rho: w / (1.0 + w) })?;
                     }
                 }
@@ -379,7 +475,7 @@ fn project_records(
                 // The file's own knots and weights give its exact curve (#9355): kept whenever they
                 // are valid and differ from the evenly spaced, unweighted spline a sketch draws
                 // over the points anyway. Anything else imports as before.
-                if let Some(pieces) = knotted_pieces(*degree, ctrl, knots, weights, work) {
+                if let Some(pieces) = knotted_pieces(*degree, ctrl, knots, weights, fit.len() < 2, split_long, work) {
                     for piece in pieces {
                         push(out, piece)?;
                     }
@@ -394,7 +490,8 @@ fn project_records(
             }
             DxfShape::Text { at, height, angle_deg, text } => {
                 let raw = entity.source_text().and_then(|s| s.raw_group1());
-                let text = if let Some(raw) = raw { legacy_text(raw.trim(), work)? } else { copy_text(text, work)? };
+                let mtext = entity.source_text().is_some_and(|s| s.kind() == crate::DxfTextRecordKind::MText);
+                let text = if let Some(raw) = raw { legacy_text(raw.trim(), mtext, work)? } else { copy_text(text, work)? };
                 let at = entity.source_text().and_then(|s| s.first_anchor_mm()).unwrap_or(*at);
                 push(out, Geom2::Text { text, at, height: *height, angle: angle_deg.to_radians() })?;
             }
@@ -409,46 +506,99 @@ fn project_records(
 /// clamped to its domain exactly, by knot insertion) and split where an interior knot repeats
 /// more than the degree (a gap or a break the sketch's splines can't hold). `None` when the
 /// curve is the evenly spaced, unweighted spline the old import draws over the points anyway,
-/// or when the knots or weights are not a valid spline: the caller imports it as before. (A
-/// piece too big for a sketch spline is left to the sketch import, which draws it as before.)
-fn knotted_pieces(degree: f64, ctrl: &[Vec2], knots: &[f64], weights: &[f64], work: &mut usize) -> Option<Vec<Geom2>> {
-    use solidcore_record::Vec3;
+/// or when the knots or weights are not a valid spline: the caller imports it as before.
+///
+/// A spline with more control points than a sketch spline holds is split further, at its knots,
+/// into pieces that each fit one; one with no valid knots of its own (and no fit points to draw
+/// instead) is the evenly spaced spline the sketch draws over its points, and is split as that
+/// (#10875: thinning it to the cap moved the outline off the file's curve).
+fn knotted_pieces(
+    degree: f64,
+    ctrl: &[Vec2],
+    knots: &[f64],
+    weights: &[f64],
+    no_fit: bool,
+    split_long: bool,
+    work: &mut usize,
+) -> Option<Vec<Geom2>> {
+    use cad_values::Vec3;
     use solidcraft_geom::bspline::{self, HPoint};
-    let (n, max) = (ctrl.len(), solidcore_record::MAX_BEZIER_DEGREE);
+    let (n, max) = (ctrl.len(), cad_values::MAX_BEZIER_DEGREE);
     if !(degree.is_finite() && degree >= 1.0 && degree <= max as f64 && degree.fract() == 0.0) {
         return None;
     }
     let p = degree as usize;
-    if n <= p || knots.len() != n + p + 1 || !(weights.is_empty() || weights.len() == n) {
+    let cap = solidcraft_sketch::MAX_SPLINE_POINTS;
+    if n <= p {
         return None;
     }
-    if knots.iter().any(|k| !k.is_finite()) || knots.windows(2).any(|w| w[1] < w[0]) || weights.iter().any(|w| !(w.is_finite() && *w > 0.0)) {
+    let weights_ok = (weights.is_empty() || weights.len() == n) && weights.iter().all(|w| w.is_finite() && *w > 0.0);
+    let even: Vec<f64>;
+    let mut weights = weights;
+    // Knots that never rise over the domain are no more a curve than decreasing ones.
+    let rising = knots.get(p).zip(knots.get(n)).is_some_and(|(lo, hi)| hi > lo);
+    let knots = if knots.len() == n + p + 1 && knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| w[0] <= w[1]) && rising {
+        if !weights_ok {
+            return None;
+        }
+        knots
+    } else if split_long && n > cap && no_fit {
+        // The sketch's own knots for these points: clamped, evenly spaced over [0, 1].
+        visit(work, n + p + 1).ok()?;
+        // The sketch draws these points unweighted; weights the file gave without valid knots
+        // describe no curve, so they are left out too.
+        weights = &[];
+        even = (0..n + p + 1)
+            .map(|i| {
+                if i <= p {
+                    0.0
+                } else if i >= n {
+                    1.0
+                } else {
+                    (i - p) as f64 / (n - p) as f64
+                }
+            })
+            .collect();
+        &even
+    } else {
         return None;
-    }
+    };
     let (min_w, max_w) = weights.iter().fold((f64::INFINITY, 0.0f64), |(a, b), w| (a.min(*w), b.max(*w)));
     let rational = !weights.is_empty() && max_w - min_w > 1e-12 * max_w;
-    let (lo, hi) = (knots[p], knots[n]);
+    let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
     if !(hi > lo) || (hi - lo).is_infinite() {
         return None;
     }
-    // Already what the old import draws: clamped, evenly spaced, unweighted.
+    // Already what the old import draws: clamped, evenly spaced, unweighted. Past the cap it is
+    // split all the same, unless the file gives fit points: the caller draws those, as before.
     let spans = n - p;
     let uniform = knots[..=p].iter().all(|k| *k == lo)
         && knots[n..].iter().all(|k| *k == hi)
         && (0..=spans).all(|i| (knots[p + i] - (lo + (hi - lo) * i as f64 / spans as f64)).abs() <= 1e-9 * (hi - lo));
-    if uniform && !rational {
+    if uniform && !rational && (n <= cap || !split_long || !no_fit) {
         return None;
     }
     visit(work, knots.len() + n).ok()?;
-    let ctrl_h: Vec<HPoint> =
-        ctrl.iter().enumerate().map(|(i, q)| HPoint::weighted(Vec3::new(q.x, q.y, 0.0), if rational { weights[i] } else { 1.0 })).collect();
-    // Break points: the domain's ends, and every interior knot repeated more than the degree.
+    let ctrl_h: Vec<HPoint> = ctrl
+        .iter()
+        .enumerate()
+        .map(|(i, q)| HPoint::weighted(Vec3::new(q.x, q.y, 0.0), if rational { weights.get(i).copied().unwrap_or(1.0) } else { 1.0 }))
+        .collect();
+    // Break points: the domain's ends, every interior knot repeated more than the degree, and
+    // where a piece would pass the cap (#10875). A piece between two cuts has p + 1 control
+    // points plus one per knot strictly inside it, so it is cut at the knot that would take it over.
+    let inside_max = if split_long { cap.checked_sub(p + 1).filter(|m| *m > 0)? } else { usize::MAX };
     let mut cuts = vec![lo];
-    let mut i = p + 1;
+    let (mut i, mut inside) = (p + 1, 0usize);
     while i < n {
         let run = knots[i..].iter().take_while(|k| **k == knots[i]).count();
-        if knots[i] > lo && knots[i] < hi && run > p {
-            cuts.push(knots[i]);
+        if knots[i] > lo && knots[i] < hi {
+            if run > p || inside + run > inside_max {
+                cuts.push(knots[i]);
+                inside = 0;
+            } else {
+                inside += run;
+            }
         }
         i += run;
     }
@@ -456,6 +606,7 @@ fn knotted_pieces(degree: f64, ctrl: &[Vec2], knots: &[f64], weights: &[f64], wo
     let mut pieces = Vec::new();
     for w in cuts.windows(2) {
         let (k, c) = bspline::segment(p, knots, &ctrl_h, w[0], w[1]).ok()?;
+        visit(work, c.len()).ok()?;
         let mut pts = Vec::with_capacity(c.len());
         let mut ws = Vec::with_capacity(c.len());
         for h in &c {
@@ -485,18 +636,52 @@ pub(super) fn copy_text(text: &str, work: &mut usize) -> Result<String> {
     copied.push_str(text);
     Ok(copied)
 }
-fn legacy_text(text: &str, work: &mut usize) -> Result<String> {
+/// MTEXT's formatting codes (`{\fArial;Hi}`) are read as the text they format, not put into
+/// the sketch text literally.
+fn legacy_text(text: &str, mtext: bool, work: &mut usize) -> Result<String> {
     visit(work, text.len())?;
-    paragraph_text(text)
-}
-fn paragraph_text(text: &str) -> Result<String> {
-    let mut copied = String::new();
-    copied.try_reserve_exact(text.len()).map_err(|_| IoError::Invalid("DXF sketch text allocation failed".into()))?;
-    for (index, part) in text.split("\\P").enumerate() {
-        if index > 0 {
-            copied.push('\n');
-        }
-        copied.push_str(part);
+    if mtext && let Some(decoded) = super::text_value::mtext_or_raw(text) {
+        return Ok(decoded);
     }
-    Ok(copied)
+    sketch_text(text, !mtext)
+}
+
+// Sketch TEXT preserves other formatting codes. Consume a literal percent escape in full so its
+// tail cannot start %%c. A malformed MTEXT keeps its previous paragraph-only fallback.
+fn sketch_text(text: &str, diameter_codes: bool) -> Result<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(text.len()).map_err(|_| IoError::Invalid("DXF sketch text allocation failed".into()))?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix(r"\P") {
+            out.push('\n');
+            rest = tail;
+        } else if diameter_codes && let Some(tail) = rest.strip_prefix("%%%") {
+            out.push_str("%%%");
+            rest = tail;
+        } else if diameter_codes
+            && let Some(tail) = rest.strip_prefix("%%c").or_else(|| rest.strip_prefix("%%C")).or_else(|| rest.strip_prefix(r"\U+2300"))
+        {
+            out.push('⌀');
+            rest = tail;
+        } else {
+            let mut chars = rest.chars();
+            out.extend(chars.next());
+            rest = chars.as_str();
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod text_angle_tests {
+    use super::*;
+
+    /// #30843: MTEXT's group 50 is radians, TEXT's is degrees.
+    #[test]
+    fn an_mtext_rotation_is_in_radians() {
+        let entity = |kind: &str, angle: f64| Ent { kind: kind.into(), f: vec![(50, angle)], s: Vec::new() };
+        assert!((text_angle_deg(&entity("MTEXT", std::f64::consts::FRAC_PI_2)) - 90.0).abs() < 1e-9);
+        assert_eq!(text_angle_deg(&entity("TEXT", 90.0)), 90.0);
+    }
 }

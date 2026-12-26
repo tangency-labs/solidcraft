@@ -1,6 +1,6 @@
 # UI icons — read before drawing or assigning one
 
-**Required:** read [STYLE_GUIDE.md](STYLE_GUIDE.md), `design/palette.toml`, and
+**Required:** read [STYLE_GUIDE.md](STYLE_GUIDE.md), `../../color/inputs/palette.toml`, and
 `design/references.toml`. Open the two nearest finished SVG references and inspect
 actual previews in both themes. Do this before choosing geometry or detail.
 

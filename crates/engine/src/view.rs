@@ -2,21 +2,137 @@
 //! grid and the origin. Used by the headless snapshot renderer; the GPU viewport draws the same
 //! content.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
-use solidcore_record::{Plane, Vec2, Vec3};
-use solidcraft_color::AnalysisColors;
+use cad_values::{Plane, Vec2, Vec3};
+use solidcraft_color::{AnalysisColors, KernelKindColors};
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
-use solidcraft_viewport::{Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
+use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
-pub use solidcraft_viewport::grid::{grid_ext, grid_step};
+pub use solidcraft_viewport::grid::{GridLadder, grid_ext, grid_step};
+
+/// Parameters for drawing and snapping the viewport grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridDrawContext {
+    pub ladder: GridLadder,
+    /// Viewport height in pixels; `0` skips minor screen-space fade.
+    pub viewport_height_px: f64,
+}
+
+impl Default for GridDrawContext {
+    fn default() -> Self {
+        Self { ladder: GridLadder::DEFAULT, viewport_height_px: 0.0 }
+    }
+}
+
+impl GridDrawContext {
+    pub fn grid_step(&self, half_height: f64) -> (f64, f64) {
+        self.ladder.grid_step(half_height)
+    }
+}
 
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
-use crate::{Result, SectionPlane, Sel, Session};
+use crate::{EngineError, Result, SectionPlane, Sel, Session};
+
+/// The automatic build plate for the visible model in one build direction.
+pub(crate) struct OverhangPlate {
+    world: std::sync::Weak<solidcraft_doc::ModelState>,
+    direction: Vec3,
+    hidden_bodies: Vec<String>,
+    hidden_occurrences: Vec<Vec<u64>>,
+    hidden_folders: Vec<String>,
+    opacity: Arc<solidcraft_doc::display_opacity::DisplayOpacity>,
+    active_sketch: Option<u64>,
+    model_revision: u64,
+    level: Option<f64>,
+}
+
+impl Session {
+    /// The requested surface shading with the current geometry it needs.
+    pub fn analysis_mode(&self) -> Option<AnalysisMode> {
+        let mode = self.analysis?.mode();
+        let AnalysisMode::Overhang { direction, angle, .. } = mode else { return Some(mode) };
+        Some(AnalysisMode::Overhang { direction, angle, plate_level: self.overhang_plate_level(direction) })
+    }
+
+    pub(crate) fn overhang_body_visible(&self, b: &solidcraft_doc::ModelBody) -> bool {
+        self.body_visible(&b.name) && self.display_opacity(&b.name) > 0.0 && (b.body.is_mesh() || b.body.face_count() > 0)
+    }
+
+    pub(crate) fn overhang_plate_level(&self, direction: Vec3) -> Option<f64> {
+        let world = self.world_state().ok()?;
+        let key = Arc::downgrade(&world);
+        let model_revision = self.model_revision();
+        let visibility = &self.visibility;
+        if let Ok(slot) = self.overhang_plate.lock()
+            && let Some(plate) = slot.as_ref()
+            && plate.world.ptr_eq(&key)
+            && plate.direction == direction
+            && plate.hidden_bodies == visibility.hidden_bodies
+            && plate.hidden_occurrences == visibility.hidden_occurrences
+            && plate.hidden_folders == visibility.hidden_folders
+            && Arc::ptr_eq(&plate.opacity, &visibility.opacity)
+            && plate.active_sketch == self.active_sketch
+            && plate.model_revision == model_revision
+        {
+            return plate.level;
+        }
+
+        let visible = world.bodies.iter().filter(|b| self.overhang_body_visible(b)).map(|b| &b.body);
+        let level = overhang_plate_for_bodies(visible, direction);
+        if let Ok(mut slot) = self.overhang_plate.lock() {
+            *slot = Some(OverhangPlate {
+                world: key,
+                direction,
+                hidden_bodies: visibility.hidden_bodies.clone(),
+                hidden_occurrences: visibility.hidden_occurrences.clone(),
+                hidden_folders: visibility.hidden_folders.clone(),
+                opacity: visibility.opacity.clone(),
+                active_sketch: self.active_sketch,
+                model_revision,
+                level,
+            });
+        }
+        level
+    }
+}
+
+/// The lowest point of the supplied bodies along a unit build direction.
+pub(crate) fn overhang_plate_for_bodies<'a>(bodies: impl Iterator<Item = &'a solidcraft_kernel::Body>, direction: Vec3) -> Option<f64> {
+    let axis = (direction.x, direction.y, direction.z);
+    let onto_z = match axis {
+        (1.0 | -1.0, 0.0, 0.0) | (0.0, 1.0 | -1.0, 0.0) | (0.0, 0.0, 1.0 | -1.0) => None,
+        _ => {
+            // Use the tight box in the build frame: projecting the corners of the world
+            // box would place the plate too low for a curved body or an oblique direction.
+            let Plane { x, y, .. } = Plane::from_normal(Vec3::ZERO, direction)?;
+            Some([[x.x, y.x, direction.x, 0.0], [x.y, y.y, direction.y, 0.0], [x.z, y.z, direction.z, 0.0], [0.0, 0.0, 0.0, 1.0]])
+        }
+    };
+    let mut level = f64::INFINITY;
+    for body in bodies {
+        let low = if let Some(onto_z) = onto_z {
+            solidcraft_kernel::transform_matrix(body, onto_z).ok()?.exact_bounds().ok()?.min.z
+        } else {
+            let bounds = body.exact_bounds().ok()?;
+            match axis {
+                (1.0, 0.0, 0.0) => bounds.min.x,
+                (-1.0, 0.0, 0.0) => -bounds.max.x,
+                (0.0, 1.0, 0.0) => bounds.min.y,
+                (0.0, -1.0, 0.0) => -bounds.max.y,
+                (0.0, 0.0, -1.0) => -bounds.max.z,
+                _ => bounds.min.z,
+            }
+        };
+        level = level.min(low);
+    }
+    level.is_finite().then_some(level)
+}
 
 /// Colours (shared with the GPU viewport).
 pub mod colors {
@@ -37,6 +153,8 @@ pub mod colors {
     pub const SKETCH_PROJECTED: Rgb = Rgb(150, 60, 190);
     /// Linked geometry whose reference was lost.
     pub const SKETCH_LOST: Rgb = Rgb(200, 60, 90);
+    /// The curves of a sketch group and its axis, while the group is not fully constrained.
+    pub const SKETCH_GROUP: Rgb = Rgb(0, 80, 95);
     pub const PROFILE: Rgb = Rgb(255, 196, 120);
     pub const GRID: Rgb = Rgb(196, 202, 212);
     pub const GRID_MAJOR: Rgb = Rgb(170, 178, 190);
@@ -69,7 +187,7 @@ pub struct Palette {
     pub body: Rgb,
     pub body_selected: Rgb,
     /// Sketch curves: under-constrained, fully constrained (in the active sketch), in a finished
-    /// sketch, fixed, projected, with a lost link, construction, centerline.
+    /// sketch, fixed, projected, with a lost link, construction, centerline, a group's.
     pub sketch: Rgb,
     pub sketch_fixed: Rgb,
     pub sketch_done: Rgb,
@@ -78,6 +196,7 @@ pub struct Palette {
     pub sketch_lost: Rgb,
     pub sketch_construction: Rgb,
     pub sketch_centerline: Rgb,
+    pub sketch_group: Rgb,
     /// The origin axes: X, Y, Z.
     pub axes: [Rgb; 3],
     /// What the section cap is tinted toward.
@@ -88,6 +207,8 @@ pub struct Palette {
     pub isocurve: Rgb,
     /// The surface analysis colours.
     pub analysis: AnalysisColors,
+    /// The Surface Types view's colour of each kind of face.
+    pub kernel_kinds: KernelKindColors,
 }
 
 impl Palette {
@@ -108,11 +229,27 @@ impl Palette {
         sketch_lost: colors::SKETCH_LOST,
         sketch_construction: colors::SKETCH_CONSTRUCTION,
         sketch_centerline: colors::SKETCH_CENTERLINE,
+        sketch_group: colors::SKETCH_GROUP,
         axes: [colors::AXIS_X, colors::AXIS_Y, colors::AXIS_Z],
         cap: colors::SECTION_CAP,
         hatch: solidcraft_viewport::SECTION_HATCH,
         isocurve: colors::ISOCURVE,
         analysis: AnalysisColors::DEFAULT,
+        kernel_kinds: KernelKindColors::DEFAULT,
+    };
+
+    /// Built-in dark theme viewport palette (matching `solidcraft_theme`'s dark viewport tokens).
+    pub const DARK: Palette = Palette {
+        background: (Rgb(46, 52, 64), Rgb(46, 52, 64)),
+        background_middle: None,
+        grid: Rgb(59, 65, 76),
+        grid_major: Rgb(73, 79, 90),
+        edge: Rgb(16, 16, 18),
+        body: Rgb(152, 156, 162),
+        sketch: Rgb(92, 150, 255),
+        sketch_fixed: Rgb(232, 234, 238),
+        sketch_locked: Rgb(96, 204, 116),
+        ..Palette::DEFAULT
     };
 }
 
@@ -120,6 +257,23 @@ impl Default for Palette {
     fn default() -> Self {
         Palette::DEFAULT
     }
+}
+
+/// Each face of `body` the Surface Types view colours, with its kind's colour: every face but the
+/// kinds drawn in the body's own colour (a plane).
+pub fn surface_types_face_colors(
+    body: &solidcraft_kernel::Body,
+    colors: &KernelKindColors,
+) -> Vec<(u32, Rgb, Option<solidcraft_viewport::surface::OpaqueSurface>)> {
+    solidcraft_kernel::face_kinds(body)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(f, kind)| {
+            let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
+            let [r, g, b] = colors.of(at)?;
+            Some((u32::try_from(f).ok()?, Rgb(r, g, b), None))
+        })
+        .collect()
 }
 
 /// Pre-warms the display meshes of unmeshed visible bodies in parallel so framing a large assembly
@@ -168,11 +322,19 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 }
 
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
-/// joints and moves place them, and the sketches the view draws (not ones used by a feature,
-/// hidden ones, or ones in hidden components). What Home, Fit and the orbit pivot frame. A model
-/// that cannot be placed is the error.
+/// joints and moves place them (not one at 0% display opacity, which is not drawn), the sketches the view draws (not ones used by a feature,
+/// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
+/// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, true, |body| body.mesh_bounds())
+    bounds_by(s, true, |body| body.mesh_bounds(), true)
+}
+
+/// [`bounds`] without the route lines: the visible product itself. Render lighting aims at
+/// this and scales its controls by it, and Render draws no routes, so a route reaching past
+/// the bodies must not move the lights' aim. Render draws a body at 0% display opacity as its
+/// appearance says, so it counts here.
+pub fn product_bounds(s: &Session) -> Result<Aabb3> {
+    bounds_by(s, true, |body| body.mesh_bounds(), false)
 }
 
 /// The Point Clouds folder's tree key (`Visibility::hidden_folders`).
@@ -188,12 +350,15 @@ pub fn shown_point_clouds(s: &Session) -> impl Iterator<Item = &solidcraft_doc::
 /// ([`solidcraft_kernel::Body::outline_bounds`]), which a face curving out past all of its edges
 /// can exceed. Frames a design whose bodies are still being meshed.
 pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
-    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()))
+    bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()), true)
 }
 
-fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3) -> Result<Aabb3> {
+/// `modelling`: the bounds of the modelling view's picture, which draws saved routes and leaves
+/// out a body at 0% display opacity (`browser.opacity`); Render's picture does neither.
+fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, modelling: bool) -> Result<Aabb3> {
     let st = s.world_state()?;
-    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|x| s.body_visible(&x.name)).collect();
+    let visible: Vec<&solidcraft_doc::ModelBody> =
+        st.bodies.iter().filter(|x| s.body_visible(&x.name) && (!modelling || s.display_opacity(&x.name) > 0.0)).collect();
     if warm {
         warm_mesh_in_place(&visible);
     }
@@ -209,6 +374,15 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
             b.add(p);
         }
     }
+    // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
+    // broken anchor is not drawn, and stays out.
+    if modelling {
+        for (_, points) in s.shown_routes() {
+            for p in points {
+                b.add(p);
+            }
+        }
+    }
     Ok(b)
 }
 
@@ -217,7 +391,7 @@ pub fn sketch_bounds(ss: &solidcraft_doc::SolvedSketch) -> Aabb3 {
     let mut b = Aabb3::EMPTY;
     // All four corners: on a tilted plane two opposite ones don't span the rectangle.
     if let Some((lo, hi)) = ss.sketch.bounds() {
-        for p in [lo, hi, solidcore_record::Vec2::new(lo.x, hi.y), solidcore_record::Vec2::new(hi.x, lo.y)] {
+        for p in [lo, hi, cad_values::Vec2::new(lo.x, hi.y), cad_values::Vec2::new(hi.x, lo.y)] {
             b.add(ss.plane.to_world(p));
         }
     }
@@ -342,40 +516,29 @@ fn smoothstep(x: f64) -> f64 {
 }
 
 /// The cross-fade the view of the given half height is in, if any (#9570).
-fn grid_blend(half_height: f64) -> Option<GridBlend> {
-    let (minor, _) = grid_step(half_height);
+fn grid_blend(half_height: f64, ctx: GridDrawContext) -> Option<GridBlend> {
+    let (minor, _) = ctx.grid_step(half_height);
     let raw = half_height / 10.0;
     // grid_step's floor: no finer level is ever drawn, so there is nothing to fade to.
-    if !raw.is_finite() || !minor.is_finite() || raw <= 1e-3 || minor <= 0.0 {
+    if !raw.is_finite() || !minor.is_finite() || raw <= ctx.ladder.base_unit * 1e-6 || minor <= 0.0 {
         return None;
     }
-    let p = 10f64.powf((minor.log10() + 1e-9).floor());
-    let mantissa = (minor / p).round();
-    // The neighbouring steps of the 1, 2, 5 sequence.
-    let (finer, coarser) = if mantissa < 1.5 {
-        (minor * 0.5, minor * 2.0)
-    } else if mantissa < 3.5 {
-        (minor * 0.5, minor * 2.5)
-    } else {
-        (minor * 0.4, minor * 2.0)
-    };
+    let n = f64::from(ctx.ladder.uniform_factor());
+    let finer = minor / n;
+    let coarser = minor * n;
     let half = GRID_LEVEL_BLEND * 0.5;
-    let l = raw.log10();
+    let l = raw.det_log10();
     // Zooming out, the switch into the coarser level comes at `log10(coarser)`; zooming in,
     // the switch into this level was at `log10(minor)`, below which the finer level returns.
-    let (lo, hi) = if coarser.log10() - l < half {
+    let (lo, hi) = if coarser.det_log10() - l < half {
         (minor, coarser)
-    } else if l - minor.log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
+    } else if l - minor.det_log10() < half && finer >= ctx.ladder.base_unit * 1e-9 {
         (finer, minor)
     } else {
         return None;
     };
-    let s = ((l - hi.log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
-    // The switch from 2 to 5 is the only one whose coarser step is not a whole multiple of the
-    // finer one. It takes the same zoom range as the others, so the grid is cross-fading at the
-    // same zooms as before; its two halves are each as long as half a nested cross-fade.
-    let nested = ((hi / lo) - (hi / lo).round()).abs() < 1e-6;
-    Some(GridBlend { lo, hi, s, nested })
+    let s = ((l - hi.det_log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
+    Some(GridBlend { lo, hi, s, nested: true })
 }
 
 /// The grid levels drawn for a view of the given half height (#9570).
@@ -385,16 +548,21 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
 /// scrolling. Near a switch the drawn grid now cross-fades: the outgoing and incoming levels are
 /// both drawn, weighted by how far the zoom is through the switch (from 2 to 5 one after the
 /// other, see [`grid_lines`]). Away from a switch only the level [`grid_step`] gives is drawn, at
-/// full strength, so the grid looks as it did. The level with the larger weight is always
-/// [`grid_step`]'s, which sketch snapping, dash lengths and the tools keep using unchanged: only
-/// the drawing fades.
+/// full strength, so the grid looks as it did. The level with the larger weight is [`grid_step`]'s.
+/// Sketch snapping uses the lines on screen ([`grid_drawn_step`]): that finer level through the
+/// whole of a nested cross-fade, and [`grid_step`]'s minor away from one.
 pub fn grid_levels(half_height: f64) -> Vec<GridLevel> {
-    let Some(b) = grid_blend(half_height) else {
-        let (minor, major) = grid_step(half_height);
+    grid_levels_with(half_height, GridDrawContext::default())
+}
+
+pub fn grid_levels_with(half_height: f64, ctx: GridDrawContext) -> Vec<GridLevel> {
+    let n = f64::from(ctx.ladder.uniform_factor());
+    let Some(b) = grid_blend(half_height, ctx) else {
+        let (minor, major) = ctx.grid_step(half_height);
         return vec![GridLevel { minor, major, weight: 1.0 }];
     };
     let w_hi = b.share_hi();
-    [GridLevel { minor: b.lo, major: b.lo * 5.0, weight: 1.0 - w_hi }, GridLevel { minor: b.hi, major: b.hi * 5.0, weight: w_hi }]
+    [GridLevel { minor: b.lo, major: b.lo * n, weight: 1.0 - w_hi }, GridLevel { minor: b.hi, major: b.hi * n, weight: w_hi }]
         .into_iter()
         .filter(|g| g.weight > 0.0)
         .collect()
@@ -420,16 +588,21 @@ pub struct GridLineAt {
 /// with their weights added; a line only one level has is drawn as strongly as that level's own
 /// lines, which from 2 to 5 fade one after the other, never both at once.
 pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLineAt> {
+    grid_lines_with(half_height, at, reach, cap, GridDrawContext::default())
+}
+
+pub fn grid_lines_with(half_height: f64, at: f64, reach: f64, cap: i64, ctx: GridDrawContext) -> Vec<GridLineAt> {
     if !at.is_finite() {
         return Vec::new();
     }
+    let radix = ctx.ladder.uniform_factor() as i64;
     // (minor step, share of the cross-fade, strength of its own lines) per level.
-    let levels: Vec<(f64, f32, f32)> = match grid_blend(half_height) {
+    let levels: Vec<(f64, f32, f32)> = match grid_blend(half_height, ctx) {
         Some(b) => {
             let (share_hi, (own_lo, own_hi)) = (b.share_hi(), b.own());
             vec![(b.lo, 1.0 - share_hi, own_lo), (b.hi, share_hi, own_hi)]
         }
-        None => vec![(grid_step(half_height).0, 1.0, 1.0)],
+        None => vec![(ctx.grid_step(half_height).0, 1.0, 1.0)],
     };
     // (line, own strength, shared by two levels)
     let mut out: Vec<(GridLineAt, f32, bool)> = Vec::new();
@@ -441,8 +614,9 @@ pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLi
         let n = ((reach / step) as i64).clamp(1, cap.max(1));
         for i in -n..=n {
             let k = (k0 as i64).saturating_add(i);
-            let major = if k.rem_euclid(5) == 0 { 1.0 } else { 0.0 };
-            out.push((GridLineAt { offset: k as f64 * step - at, weight: share, major }, own, false));
+            let major = if radix > 0 && k.rem_euclid(radix) == 0 { 1.0 } else { 0.0 };
+            let fade = if major > 0.0 { 1.0 } else { ctx.ladder.minor_screen_fade(step, half_height, ctx.viewport_height_px) };
+            out.push((GridLineAt { offset: k as f64 * step - at, weight: share, major }, own * fade, false));
         }
     }
     out.sort_by(|a, b| a.0.offset.total_cmp(&b.0.offset));
@@ -470,9 +644,9 @@ pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLi
 /// half of the cross-fade, and at the middle of it only the lines the two share (every 10 mm)
 /// are drawn. The crossings the user can see are then those, and there is no crossing at 5 mm
 /// to snap to.
-fn grid_drawn_step(half_height: f64) -> f64 {
-    let (minor, _) = grid_step(half_height);
-    let Some(b) = grid_blend(half_height) else {
+fn grid_drawn_step(half_height: f64, ctx: GridDrawContext) -> f64 {
+    let (minor, _) = ctx.grid_step(half_height);
+    let Some(b) = grid_blend(half_height, ctx) else {
         return minor;
     };
     let (own_lo, own_hi) = b.own();
@@ -492,18 +666,30 @@ fn grid_drawn_step(half_height: f64) -> f64 {
 /// do not nest (2 and 5) share only the lines every 10 mm, which is the finer level's major
 /// step.
 fn grid_shared_step(b: &GridBlend) -> f64 {
-    if b.nested { b.hi } else { b.lo * 5.0 }
+    if b.nested { b.hi } else { b.lo * (b.hi / b.lo) }
 }
 
-/// The grid a sketch's points snap to: the crossings of the lines the viewport draws, and the
-/// finer lattice between them.
+/// The grid a sketch's points snap to: the lines on screen, and the same step again.
 ///
-/// The crossings are the lines the viewport draws, so their step is the step of the lines that
-/// are drawn ([`grid_drawn_step`]). The finer lattice is a tenth of the level the grid is drawn
-/// at, so a value that is not on a crossing (an exact inch, say) can still be placed.
+/// Both values are the step of the lines the viewport draws ([`grid_drawn_step`]). Away from a
+/// cross-fade that is [`GridDrawContext::grid_step`]'s minor. Inside a nested cross-fade it is the
+/// finer level, for the whole fade, including the half where `grid_step` still names that finer
+/// level. The snap sits on those lines. There is no second lattice between them.
 pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
-    let (minor, _) = grid_step(half_height);
-    (grid_drawn_step(half_height), minor / 10.0)
+    sketch_grid_step_with(half_height, GridDrawContext::default())
+}
+
+pub fn sketch_grid_step_with(half_height: f64, ctx: GridDrawContext) -> (f64, f64) {
+    let drawn = grid_drawn_step(half_height, ctx);
+    (drawn, drawn)
+}
+
+/// Length snap step for 3D manipulator drags at this zoom, in model millimetres.
+///
+/// The step of the lines on screen (`sketch_grid_step_with`'s second value, the same as its
+/// first): moves and offsets land on the grid the user can see.
+pub fn manipulator_snap_step(half_height: f64, ctx: GridDrawContext) -> f64 {
+    sketch_grid_step_with(half_height, ctx).1
 }
 
 /// The crossing of the drawn grid's lines nearest `p`, when the pointer means that crossing:
@@ -534,7 +720,13 @@ const SKETCH_GRID_EXACT: f64 = 1e-3;
 const SKETCH_GRID_CROSSING_STEPS: f64 = 2.0;
 
 /// Whether the crossing of the drawn grid's lines takes the pointer that is `d` away from it,
-/// when the finer lattice's point is `l` away from it.
+/// when the lattice's point is `l` away from it.
+///
+/// `sketch_grid_step_with` passes the drawn step as both steps. The lattice points are then the
+/// crossings, so rule 1 never keeps a point between them: the two distances are the same, and
+/// the rule asks for a lattice hit that is not also a crossing. The nearest crossing is at most
+/// half a step away, which is inside one step, so rule 2 takes every pointer onto that crossing.
+/// A caller that still passes a finer step keeps the window below.
 ///
 /// The rules, in order:
 ///
@@ -580,13 +772,12 @@ pub fn sketch_grid_point(p: Vec2, minor: f64, fine: f64) -> Vec2 {
     }
 }
 
-/// The free coordinate of a sketch's point that lines up with another point: the crossing of the
-/// drawn grid's lines when the point can be on one, and on the finer lattice between the
-/// crossings otherwise.
+/// The free coordinate of a sketch's point that lines up with another point: a crossing of the
+/// drawn grid when the lined-up coordinate is on one, and the drawn step otherwise.
 ///
 /// `free` is the coordinate the pointer gives and `fixed` the one the point lines up with, on the
-/// other axis. The crossing has to run through `fixed`: a point that lines up with something off
-/// the drawn grid is on no crossing of it, so there the finer lattice holds the point.
+/// other axis. The crossing has to run through `fixed`. The lattice is the drawn step, so a
+/// coordinate that is off a crossing still snaps to a drawn line.
 pub fn sketch_grid_free(free: f64, fixed: f64, minor: f64, fine: f64) -> f64 {
     let on_line = (fixed / minor).round() * minor;
     if (on_line - fixed).abs() > minor * 1e-6 {
@@ -726,59 +917,148 @@ pub fn sketch_lines_with_sampler(
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, None, &[], sampler, &Palette::DEFAULT)
 }
 
-/// [`sketch_lines_with_sampler`] in the colours of `p`.
+/// [`sketch_lines_with_sampler`] for a sketch given a colour of its own (#18115), `own`, which
+/// the caller reads from the design ([`solidcraft_doc::Document::sketch_color`]): the model's
+/// solved copy may still hold an older one, as a colour rebuilds nothing.
+pub fn sketch_lines_in_own_color(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, &[], sampler, &Palette::DEFAULT)
+}
+
+/// The colour each curve of `drawn`, a solved copy of the design's sketch `id`, takes from its
+/// text (#28108); `None` for a text without one and for every other curve. Read from the design by
+/// the text's link: the solved copy may still hold an older colour, as a colour rebuilds nothing.
+pub fn sketch_text_colors(doc: &solidcraft_doc::Document, id: u64, drawn: &Sketch) -> Vec<Option<[u8; 3]>> {
+    let colors: std::collections::HashMap<&str, [u8; 3]> = doc
+        .sketch(id)
+        .into_iter()
+        .flat_map(|sketch| &sketch.links)
+        .filter_map(|link| match &link.source {
+            solidcraft_sketch::LinkSource::Text { color, .. } => color.map(|color| (link.id.as_str(), color)),
+            _ => None,
+        })
+        .collect();
+    if colors.is_empty() {
+        return Vec::new();
+    }
+    drawn.curves.iter().map(|curve| colors.get(curve.link.as_deref()?).copied()).collect()
+}
+
+/// [`sketch_lines_in_own_color`] with individual colours for text curves.
+pub fn sketch_lines_in_own_color_and_text(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, text_colors, sampler, &Palette::DEFAULT)
+}
+
+/// [`sketch_lines_with_sampler`] in the colours of `p`. A sketch's own colour `own` (#18115)
+/// takes the place of the finished-sketch colour while the sketch is not being edited: its
+/// ordinary curves and drawn 3D curves. Projected, lost, locked, construction and centreline
+/// curves keep the palette's colours, and an edited sketch keeps its state colours, which tell
+/// what is still free.
 fn sketch_lines_in(
     sk: &Sketch,
     plane: &Plane,
     active: bool,
     determined: &[bool],
+    own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    let done = match own {
+        Some([r, g, b]) if !active => Rgb(r, g, b),
+        _ => p.sketch_done,
+    };
     let mut out = Vec::new();
+    let in_group: std::collections::HashSet<&str> =
+        sk.groups.iter().flat_map(|b| b.curves.iter().chain(std::iter::once(&b.axis))).map(String::as_str).collect();
+    // While a group is open for editing its contents, they take the group's colour and the rest
+    // of the sketch the colour of a sketch not being edited.
+    let open = if active { sk.open_contents().map(|(_, curves)| curves) } else { None };
+    let shown = sketch_curves_visible(sk);
     for (i, c) in sk.curves.iter().enumerate() {
-        if !sketch_curve_visible(sk, i) {
+        if !shown.get(i).copied().unwrap_or(false) {
             continue;
         }
+        let determined_now = determined.get(i).copied().unwrap_or(false);
+        let opened = open.as_ref().map(|inside| inside.get(i).copied().unwrap_or(false));
         let col = if c.link.is_some() && !sk.is_text_curve(i) {
             if sk.is_lost_curve(i) { p.sketch_lost } else { p.sketch_projected }
         } else if c.fixed {
             p.sketch_locked
+        } else if opened == Some(true) {
+            p.sketch_group
+        } else if opened == Some(false) {
+            p.sketch_done
+        } else if active && !determined_now && in_group.contains(c.id.as_str()) {
+            p.sketch_group
         } else if c.centerline {
             p.sketch_centerline
         } else if c.construction {
-            p.sketch_construction
+            if active && determined.get(i).copied().unwrap_or(false) { p.sketch_fixed } else { p.sketch_construction }
         } else if !active {
-            p.sketch_done
-        } else if determined.get(i).copied().unwrap_or(false) {
+            done
+        } else if determined_now {
             p.sketch_fixed
         } else {
             p.sketch
+        };
+        // Custom text colours apply only to finished, ordinary text curves.
+        // While editing, sketch state colours retain priority.
+        let col = if !active && sk.is_text_curve(i) && !c.fixed && !c.centerline && !c.construction {
+            text_colors.get(i).copied().flatten().map_or(col, |[r, g, b]| Rgb(r, g, b))
+        } else {
+            col
         };
         for part in sampler(sk, i, plane) {
             out.push((part, col, c.construction || c.centerline));
         }
     }
     // Virtual sharp corners (kept by fillets and chamfers): thin extension lines from the
-    // curves to the corner, like construction geometry.
+    // curves to the corner, like construction geometry. An arc's extension comes as short pieces
+    // end to end: they join into one polyline, so its dashes run on instead of restarting at each.
     for (_, ext) in sk.virtual_corners() {
+        let mut run: Vec<Vec2> = Vec::new();
         for (a, b) in ext {
-            out.push((vec![plane.to_world(a), plane.to_world(b)], p.sketch_construction, true));
+            if !run.is_empty() && run.last() != Some(&a) {
+                out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
+                run.clear();
+            }
+            if run.is_empty() {
+                run.push(a);
+            }
+            run.push(b);
+        }
+        if !run.is_empty() {
+            out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
         }
     }
     // 3D curves are in world coordinates already.
     let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
         let col = if w.fit.is_empty() {
             p.sketch_projected
         } else if active {
             p.sketch
         } else {
-            p.sketch_done
+            done
         };
         out.push((w.pts.clone(), col, false));
     }
@@ -796,8 +1076,23 @@ fn sketch_lines_in(
 /// Drawing and picking share this one answer so they cannot drift: geometry that is not on
 /// screen is never clickable, and geometry on screen always is.
 pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
+    curve_visible_with(sk, i, || sk.cut_source_of(i))
+}
+
+/// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources are found
+/// once for the whole sketch, for a loop over its curves.
+pub fn sketch_curves_visible(sk: &Sketch) -> Vec<bool> {
+    let sources = sk.cut_sources();
+    (0..sk.curves.len()).map(|i| curve_visible_with(sk, i, || sources.get(i).copied().unwrap_or(false))).collect()
+}
+
+fn curve_visible_with(sk: &Sketch, i: usize, cut_source: impl FnOnce() -> bool) -> bool {
     let Some(c) = sk.curves.get(i) else { return false };
     if c.spline_handle_of.is_some() || (c.spline_control_polygon_of.is_some() && sk.view.hide_control_polygons) {
+        return false;
+    }
+    // The linked source of a trimmed projection stays in its link, but its pieces stand for it.
+    if c.link.is_some() && c.construction && cut_source() {
         return false;
     }
     if c.link.is_some() && !sk.is_text_curve(i) {
@@ -855,14 +1150,22 @@ pub fn spline_handle_display_line(sk: &Sketch, i: usize) -> Option<(Vec2, Vec2)>
 
 /// Point roles shown and picked individually. Associated offsets keep their generated
 /// fit nodes private until their association is broken, except an open offset's two ends,
-/// which other curves snap and constrain to. Build once per sketch/frame.
+/// which other curves snap and constrain to. A projected control point spline shows its two
+/// ends only. Build once per sketch/frame.
 pub struct SketchPointVisibility<'a> {
     hidden: std::collections::HashSet<&'a str>,
 }
 
 impl<'a> SketchPointVisibility<'a> {
     pub fn new(sk: &'a Sketch) -> Self {
-        let outputs: std::collections::HashSet<&str> = sk.freeform_offsets.iter().map(|o| o.output.as_str()).collect();
+        // A trimmed or chain offset's curves too (#4590 on the tracker): their control points
+        // are the offset's, not the user's, and showed as hundreds of dots along a fillet's rim.
+        let outputs: std::collections::HashSet<&str> = sk
+            .freeform_offsets
+            .iter()
+            .map(|o| o.output.as_str())
+            .chain(sk.freeform_chain_offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)))
+            .collect();
         // A repeated link ID names its first link, as Sketch::link does.
         let mut seen = std::collections::HashSet::new();
         let text: std::collections::HashSet<&str> = sk
@@ -880,10 +1183,36 @@ impl<'a> SketchPointVisibility<'a> {
             .filter(|p| p.link.as_deref().is_some_and(|l| text.contains(l) || concealed.contains(l)))
             .map(|p| p.id.as_str())
             .collect();
-        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str())) {
+        // A projected (linked) control point spline is fixed to its source and its control points
+        // lie off the curve and cannot be moved, so they only cluttered it: it shows as the curve
+        // and its two ends.
+        let projected = |c: &&solidcraft_sketch::Curve| c.link.is_some() && matches!(c.kind, CurveKind::Spline { control: true, .. });
+        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str()) || projected(c)) {
             let ends = curve.kind.ends();
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
+        }
+        // The points of a projected curve that pieces were cut from (#8979), where no other curve
+        // uses them: the trimmed-away end of a projected edge is not there to snap to.
+        let sources = sk.cut_sources();
+        if sources.contains(&true) {
+            let mut shown = vec![false; sk.points.len()];
+            let mut cut = vec![false; sk.points.len()];
+            for (i, curve) in sk.curves.iter().enumerate() {
+                let flags = if sources.get(i).copied().unwrap_or(false) { &mut cut } else { &mut shown };
+                for p in curve.kind.point_ids() {
+                    if let Some(f) = flags.get_mut(p) {
+                        *f = true;
+                    }
+                }
+            }
+            hidden.extend(
+                sk.points
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| cut.get(*i).copied().unwrap_or(false) && !shown.get(*i).copied().unwrap_or(true))
+                    .map(|(_, p)| p.id.as_str()),
+            );
         }
         for handle in sk.curves.iter().flat_map(|curve| match &curve.kind {
             CurveKind::Spline { handles, .. } => handles.as_slice(),
@@ -916,10 +1245,11 @@ pub fn component_color(s: &Session, component: u64) -> Option<[u8; 3]> {
 /// The scene for a headless render, cut by the session's section. A model that cannot be placed
 /// is the error.
 pub fn scene(s: &Session, cam: &Camera) -> Result<Scene> {
-    scene_with_section(s, cam, &s.section)
+    scene_with_section(s, cam, &s.section_cuts())
 }
 
-/// The scene for a headless render, cut by `section` (its planes) instead of the session's:
+/// The scene for a headless render, cut by `section` (its cuts, a slice as its two walls:
+/// [`crate::section_cuts`]) instead of the session's:
 /// the app passes the cut its viewport shows (an open Section Analysis dialog's preview, a
 /// sketch's Slice), so model renders match the window.
 pub fn scene_with_section(s: &Session, cam: &Camera, section: &[SectionPlane]) -> Result<Scene> {
@@ -942,19 +1272,92 @@ pub fn sketch_grid_frame(plane: &Plane, target: Vec3, major: f64) -> (Vec3, Vec3
 
 /// What a headless render draws besides the model: the ground grid and the origin's axes.
 /// Both are on by default; the grid lies on Z 0, so it cuts through a model that straddles it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Guides {
     /// The ground grid.
     pub grid: bool,
     /// The origin's axes. An axis hidden with `browser.visibility` (`X`, `Y`, `Z`, or the whole
     /// `origin` folder) stays hidden whatever this says, as in the viewport.
     pub axes: bool,
+    /// Picture height in pixels. Minor grid lines fade by their spacing on a picture of this
+    /// height, as they do in the window. `0` leaves them at full strength: the caller has no
+    /// picture size.
+    pub viewport_height_px: u32,
+    /// Spacing ladder the grid is drawn with. [`GridLadder::DEFAULT`] is one millimetre
+    /// subdivided by ten. A window picture and a motion export set the design's ladder.
+    pub ladder: GridLadder,
 }
 
 impl Default for Guides {
     fn default() -> Self {
-        Guides { grid: true, axes: true }
+        Guides { grid: true, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }
     }
+}
+
+/// What a model render (`ui.render`, the MCP `screenshot`) takes to show bodies differently in
+/// that one picture: `isolate` and `hide` (body names, as `browser.visibility`'s `items`, or
+/// occurrence paths, as its `paths`) and `opacity` (a list of `browser.opacity` parameters).
+pub const PICTURE_SHOWN_KEYS: [&str; 3] = ["isolate", "hide", "opacity"];
+
+/// Whether `p` asks a model render to show bodies differently ([`PICTURE_SHOWN_KEYS`]).
+pub fn picture_shown_asked(p: &serde_json::Value) -> bool {
+    PICTURE_SHOWN_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// A copy of `s` to draw one picture from ([`Session::drawn_copy`]), showing what `p` asks
+/// ([`PICTURE_SHOWN_KEYS`]): `isolate` first (as `browser.visibility` with `isolate: true`), then
+/// `hide` (as `browser.visibility` with `visible: false`), then each `opacity` (as
+/// `browser.opacity`). Only the copy changes: the design, what it shows and its undo history stay
+/// as they are. `None` when `p` asks for none of them; a target that names nothing is the error.
+pub fn picture_shown(s: &Session, p: &serde_json::Value) -> Result<Option<Session>> {
+    use serde_json::{Value, json};
+    const CMD: &str = "ui.render";
+    if !picture_shown_asked(p) {
+        return Ok(None);
+    }
+    let asked = |k: &str| p.get(k).filter(|v| !v.is_null());
+    // Body names (or other Browser items) and occurrence paths, apart.
+    let targets = |k: &str| -> Result<Option<(Vec<Value>, Vec<Value>)>> {
+        let Some(v) = asked(k) else { return Ok(None) };
+        let list = v
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 10_000)
+            .ok_or_else(|| crate::params::bad(CMD, format!("`{k}` must list 1..10000 body names or occurrence paths ([ids])")))?;
+        let (paths, items): (Vec<Value>, Vec<Value>) = list.iter().cloned().partition(Value::is_array);
+        Ok(Some((items, paths)))
+    };
+    let mut copy = s.drawn_copy();
+    let mut run =
+        |k: &str, id: &str, q: Value| -> Result<()> { copy.execute(id, &q).map(|_| ()).map_err(|e| crate::params::bad(CMD, format!("`{k}`: {e}"))) };
+    if let Some((items, paths)) = targets("isolate")? {
+        let q = match (items.is_empty(), paths.is_empty()) {
+            (false, true) => json!({"visible": true, "isolate": true, "items": items}),
+            (true, false) => json!({"visible": true, "isolate": true, "paths": paths}),
+            _ => return Err(crate::params::bad(CMD, "`isolate` takes body names or occurrence paths, not both")),
+        };
+        run("isolate", "browser.visibility", q)?;
+    }
+    if let Some((items, paths)) = targets("hide")? {
+        if !items.is_empty() {
+            run("hide", "browser.visibility", json!({"visible": false, "items": items}))?;
+        }
+        if !paths.is_empty() {
+            run("hide", "browser.visibility", json!({"visible": false, "paths": paths}))?;
+        }
+    }
+    if let Some(v) = asked("opacity") {
+        let list = v
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 1_000)
+            .ok_or_else(|| crate::params::bad(CMD, "`opacity` must list 1..1000 browser.opacity parameter sets ({percent, bodies?, paths?})"))?;
+        for q in list {
+            if !q.is_object() {
+                return Err(crate::params::bad(CMD, "each `opacity` entry is browser.opacity's parameters: {percent, bodies?, paths?}"));
+            }
+            run("opacity", "browser.opacity", q.clone())?;
+        }
+    }
+    Ok(Some(copy))
 }
 
 /// [`scene_with_section`] with the grid and the axes shown or left out.
@@ -966,7 +1369,7 @@ pub fn scene_with_guides(s: &Session, cam: &Camera, section: &[SectionPlane], gu
 /// Callers can use the same pixel sampler as a GPU viewport without changing the
 /// body, grid, appearance, section or sketch styling policies of [`scene`].
 pub fn scene_with_sketch_sampler(s: &Session, cam: &Camera, sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>) -> Result<Scene> {
-    scene_with_section_and_sketch_sampler(s, cam, &s.section, sampler)
+    scene_with_section_and_sketch_sampler(s, cam, &s.section_cuts(), sampler)
 }
 
 /// A headless scene with an explicit section and supplied sketch display paths.
@@ -987,7 +1390,7 @@ pub fn scene_with_palette(
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Result<Scene> {
-    build_scene(s, cam, section, Guides::default(), sampler, p, false)
+    build_scene(s, cam, section, Guides::default(), sampler, p, false, None)
 }
 
 /// [`scene_with_palette`] with the ground grid and the origin's axes shown or left out.
@@ -999,7 +1402,7 @@ pub fn scene_with_palette_and_guides(
     p: &Palette,
     guides: Guides,
 ) -> Result<Scene> {
-    build_scene(s, cam, section, guides, sampler, p, false)
+    build_scene(s, cam, section, guides, sampler, p, false, None)
 }
 
 /// A picture of the view with cosmetic thread markings explicitly enabled or disabled.
@@ -1013,7 +1416,40 @@ pub fn scene_with_thread_markings(
     guides: Guides,
     cosmetic_threads: bool,
 ) -> crate::Result<Scene> {
-    build_scene(s, cam, section, guides, sampler, p, cosmetic_threads)
+    build_scene(s, cam, section, guides, sampler, p, cosmetic_threads, None)
+}
+
+/// An occurrence path tracked by a GPU motion-table slot during animation export.
+#[derive(Clone, Debug)]
+pub struct TrackedOccurrence {
+    pub slot: u32,
+    pub path: Vec<u64>,
+    pub inv_base: solidcraft_doc::Mat,
+}
+
+/// [`scene_with_palette_and_guides`] that also assigns a GPU motion-table slot (`1..`) to each
+/// visible occurrence placement so rigid animations can move bodies on the GPU without rebuilding
+/// the scene per frame. Returns `None` for the tracked list when the scene contains moving
+/// non-body features (e.g., component sketches, point clouds, or isocurves) or exceeds the GPU
+/// motion table capacity, signalling callers to fall back to per-frame scene rebuilds.
+pub fn scene_with_motion_slots(
+    s: &Session,
+    cam: &Camera,
+    section: &[SectionPlane],
+    p: &Palette,
+    guides: Guides,
+) -> Result<(Scene, Option<Vec<TrackedOccurrence>>)> {
+    let mut tracked = None;
+    let scene = build_scene(s, cam, section, guides, world_curve_parts, p, false, Some(&mut tracked))?;
+    Ok((scene, tracked))
+}
+
+/// The design's shown bodies in the order they become meshes in a model render.
+pub(crate) fn visible_body_meshes<'a>(
+    s: &'a Session,
+    state: &'a solidcraft_doc::ModelState,
+) -> impl Iterator<Item = (usize, &'a solidcraft_doc::ModelBody)> {
+    state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
 }
 
 fn build_scene(
@@ -1024,8 +1460,13 @@ fn build_scene(
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
     cosmetic_threads: bool,
+    tracked_out: Option<&mut Option<Vec<TrackedOccurrence>>>,
 ) -> Result<Scene> {
-    let st = s.world_state()?;
+    // A route can join independently moving occurrences and change shape between frames.
+    // Do not freeze the line in the first scene of an animation that only updates motion slots.
+    let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
+    // The welds' beads are drawn after the bodies, display only (`Session::drawn_world_state`).
+    let st = s.drawn_world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
     let mut sc = Scene {
@@ -1036,7 +1477,7 @@ fn build_scene(
         cap: Some(p.cap),
         plain_cap: !s.section_hatch,
         part_hatch: Some([p.cap, p.hatch[0], p.hatch[1]]),
-        analysis: s.analysis.map(|a| SceneAnalysis { mode: a.mode(), colors: p.analysis }),
+        analysis: s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis }),
         ..Default::default()
     };
     let b = bounds(s)?;
@@ -1069,8 +1510,11 @@ fn build_scene(
         let origin = open_sketch_plane(s)?.map_or(Vec3::ZERO, |pl| pl.origin);
         let (at_u, at_v) = ((c - origin).dot(u), (c - origin).dot(v));
         // Two lines through the point `c + u * t`: one along v, one along u.
+        // Minor lines fade by their spacing on the picture, as they do in the window. With no
+        // picture height they stay at full strength.
+        let grid_ctx = GridDrawContext { ladder: guides.ladder, viewport_height_px: f64::from(guides.viewport_height_px) };
         for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
-            for line in grid_lines(cam.half_height(), at, fade.end, 400) {
+            for line in grid_lines_with(cam.half_height(), at, fade.end, 400, grid_ctx) {
                 let t = line.offset;
                 // The viewport's widths (pixels). The headless picture keeps the palette's two
                 // grid colours: a line two levels share with different kinds is drawn as both,
@@ -1087,6 +1531,7 @@ fn build_scene(
                             alpha: alpha * line.weight * share,
                             width,
                             on_top: false,
+                            motion_slot: 0,
                         });
                     }
                 }
@@ -1097,7 +1542,7 @@ fn build_scene(
     let axis = cam.half_height() * 0.25;
     for ((name, d), col) in [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().zip(p.axes) {
         if guides.axes && !s.visibility.hidden_origin.iter().any(|h| h == name) {
-            sc.lines.push(SceneLine { points: vec![Vec3::ZERO, d * axis], color: col, alpha: 1.0, width: 1.6, on_top: false });
+            sc.lines.push(SceneLine { points: vec![Vec3::ZERO, d * axis], color: col, alpha: 1.0, width: 1.6, on_top: false, motion_slot: 0 });
         }
     }
     let selected_occurrences: Vec<String> = s
@@ -1109,12 +1554,49 @@ fn build_scene(
         })
         .flatten()
         .collect();
-    let mut thread_budget = crate::cosmetic_threads::Budget::default();
+    let mut thread_markings = cosmetic_threads.then(|| crate::cosmetic_threads::Markings::new(&st.threads));
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
     let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
-    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| s.body_visible(&b.name)).collect();
+    // A body at 0% display opacity (`browser.opacity`) is not drawn, so it is not meshed for it.
+    let body_paths = track_motions.then(|| solidcraft_doc::world_body_paths(&s.doc, &s.model.state()));
+    let mut tracked_ok = track_motions
+        && section.is_empty()
+        && s.analysis.is_none()
+        && shown_point_clouds(s).next().is_none()
+        && body_paths.as_ref().is_some_and(|bp| bp.len() == st.bodies.len());
+    let mut slot_by_path: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
+    let mut tracked: Vec<TrackedOccurrence> = Vec::new();
+    let visible_with_idx: Vec<_> = visible_body_meshes(s, &st).collect();
+    let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
-    for body in visible {
+    for (body_idx, body) in visible_with_idx {
+        let motion_slot = if tracked_ok
+            && let Some(path) = body_paths.as_ref().and_then(|bp| bp.get(body_idx))
+            && !path.is_empty()
+        {
+            if let Some(&slot) = slot_by_path.get(path) {
+                slot
+            } else {
+                // Motion table supports slots 1..65535 (`MAX_MOTIONS == 65536`).
+                let next = u32::try_from(tracked.len() + 1).ok().filter(|&n| n < 65_536);
+                let inv_base = s.occurrence_placement(path).ok().and_then(|o| solidcraft_doc::mat_inverse(&o.world));
+                match (next, inv_base) {
+                    (Some(slot), Some(inv_base)) => {
+                        slot_by_path.insert(path.clone(), slot);
+                        tracked.push(TrackedOccurrence { slot, path: path.clone(), inv_base });
+                        slot
+                    }
+                    _ => {
+                        tracked_ok = false;
+                        0
+                    }
+                }
+            }
+        } else {
+            0
+        };
+        // How much of its opacity the body is shown with.
+        let shown = s.display_opacity(&body.name) as f32;
         let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
         let mesh = body.mesh();
         // The body's appearance (or imported colour) and faces with looks of their own, as in
@@ -1122,44 +1604,88 @@ fn build_scene(
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         let color = if selected {
             p.body_selected
-        } else if let Some([r, g, b]) = component_color(s, body.component) {
+        } else if s.surface_types {
+            // Surface Types: a plane keeps the stock grey, whatever look the body has.
+            p.body
+        } else if s.colored_components.is_some() {
+            let [r, g, b] = s.doc.identification_tint(body).color;
             Rgb(r, g, b)
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
-        let face_colors = if selected || s.colored_components.is_some() {
+        let mut all_faces_opaque: Option<bool> = None;
+        let face_colors = if selected {
             Vec::new()
+        } else if s.surface_types {
+            // Surface Types: each face in its kind's colour, whatever look the design gives it.
+            all_faces_opaque = Some(true);
+            surface_types_face_colors(&body.body, &p.kernel_kinds)
+        } else if s.colored_components.is_some() {
+            // Identification colours share the body's opacity and have no surface finish.
+            all_faces_opaque = Some(true);
+            s.doc.identification_faces(body).into_iter().filter_map(|(f, [r, g, b])| Some((u32::try_from(f).ok()?, Rgb(r, g, b), None))).collect()
         } else {
-            s.doc.face_colors(body).into_iter().map(|(f, l)| (f as u32, Rgb(l.color[0], l.color[1], l.color[2]))).collect()
+            let mut out = Vec::new();
+            let mut opaque = true;
+            for (f, l) in s.doc.face_colors(body) {
+                opaque &= l.opacity >= 0.999;
+                // A face with a look of its own takes that look's finish; a see-through one is
+                // drawn as glass, without one.
+                let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
+                let surface = if l.opacity * f64::from(shown) >= f64::from(solidcraft_viewport::SEE_THROUGH) { surface } else { None };
+                out.push((f as u32, Rgb(l.color[0], l.color[1], l.color[2]), surface));
+            }
+            all_faces_opaque = Some(opaque);
+            out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
-        // body is drawn solid, so the selection colour reads.
+        // body is drawn solid but for its display opacity, so the selection colour reads.
         let opacity = if selected { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
-        let cut_solid = !section.is_empty() && body.is_closed() && opacity >= solidcraft_viewport::SEE_THROUGH;
+        // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
+        // shades the body with it, as the modelling viewport does. A body drawn in another
+        // colour (a selection, a coloured component) or drawn see-through has none.
+        let finish = if selected || s.surface_types || s.colored_components.is_some() {
+            None
+        } else {
+            let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
+            if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
+        };
+        let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
+        let thickness = matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
+            .then(|| s.thickness_map(body))
+            .flatten()
+            .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
+        let (drawn_mesh, values) = match thickness {
+            Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
+            None => (Arc::clone(&mesh), None),
+        };
         sc.meshes.push(SceneMesh {
-            mesh: Arc::clone(&mesh),
+            mesh: drawn_mesh,
             color,
             face_colors,
+            finish,
             opacity,
+            shown,
             closed: body.is_closed(),
             hatch: Default::default(),
-            values: None,
+            values,
+            motion_slot,
         });
         let at = sc.meshes.len() - 1;
-        if cosmetic_threads
-            && thread_budget.available()
+        if let Some(markings) = thread_markings.as_mut().filter(|m| m.marks(&body.name))
+            && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
-            && s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999)
+            && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
-            for (a, b) in crate::cosmetic_threads::segments_with_budget(body, &mesh, &st.threads, &mut thread_budget) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false });
+            for (a, b) in markings.segments(body, &mesh) {
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
             }
         }
         for (i, e) in mesh.edges.iter().enumerate() {
             if !mesh.shaded_edge_visible(i) {
                 continue;
             }
-            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: 1.0, width: 1.2, on_top: false });
+            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: shown, width: 1.2, on_top: false, motion_slot });
         }
         // The outline of the body where each section plane cuts what the section keeps, and
         // where two planes' cuts meet.
@@ -1168,7 +1694,7 @@ fn build_scene(
             let cut = section_segments(&mesh, c.origin, c.normal);
             let creases = if section.len() > 1 { section_creases(&cut, &section, i, section_nudge(&mesh)) } else { Vec::new() };
             for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &section, i)).chain(creases) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 1.6, on_top: false });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false, motion_slot: 0 });
                 segments.push((a, b));
             }
         }
@@ -1187,17 +1713,42 @@ fn build_scene(
         }
     }
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
-    for line in s.isocurve_lines().iter().flat_map(|lines| lines.iter()) {
-        sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false });
+    for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
+        tracked_ok = false;
+        sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);
         if !sketch_shown(s, ss.feature) {
             continue;
         }
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
-            sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active });
+        if tracked_ok && s.doc.feature(ss.feature).is_some_and(|f| f.component != 0) {
+            tracked_ok = false;
         }
+        let own = s.doc.sketch_color(ss.feature);
+        let text_colors = sketch_text_colors(&s.doc, ss.feature, &ss.sketch);
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, &mut sampler, p) {
+            sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
+        }
+        for wire in &ss.sketch.wires {
+            if let Some(diameter) = wire.ink_diameter {
+                let color = wire.ink_color.map_or(p.sketch, |[r, g, b]| Rgb(r, g, b));
+                sc.lines.push(SceneLine {
+                    points: wire.pts.clone(),
+                    color,
+                    alpha: 1.0,
+                    width: (diameter * 8.0).clamp(0.5, 1024.0),
+                    on_top: false,
+                    motion_slot: 0,
+                });
+            }
+        }
+    }
+    for (_, points) in s.shown_routes() {
+        sc.lines.push(SceneLine { points, color: p.sketch_centerline, alpha: 1.0, width: 1.6, on_top: true, motion_slot: 0 });
+    }
+    if let Some(out) = tracked_out {
+        *out = tracked_ok.then_some(tracked);
     }
     Ok(sc)
 }
@@ -1514,17 +2065,28 @@ pub fn sketch_shown_at(s: &Session, id: u64, path: &[u64]) -> bool {
     sketch_shown_in(s, id, Some(path))
 }
 
+/// Is this sketch open for editing?
+fn sketch_open(s: &Session, id: u64) -> bool {
+    s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id)
+}
+
+/// Is this sketch open and drawn at the placement `path` whatever is hidden? The open sketch is
+/// drawn where it is edited; its copies at other placements follow their own folders.
+pub fn open_sketch_drawn_at(s: &Session, id: u64, path: &[u64]) -> bool {
+    sketch_open(s, id) && s.feature_path(s.doc.feature(id).map_or(0, |f| f.component)) == path
+}
+
 fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
     let v = &s.visibility;
     let placement_hidden = match path {
         None => !s.feature_placement_visible(id) || s.feature_folder_hidden(id, "sketches"),
         Some(path) => !s.occurrence_visible(path) || s.feature_folder_hidden_at(id, path, "sketches"),
     };
-    if s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id) {
+    if sketch_open(s, id) {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
-    if placement_hidden || v.hidden_sketches.contains(&id) {
+    if placement_hidden || s.sketch_hidden(id, path) {
         return false;
     }
     if s.doc
@@ -1572,12 +2134,14 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         FeatureKind::Extrude { sketch, .. }
         | FeatureKind::Revolve { sketch, .. }
         | FeatureKind::CellGrid { sketch, .. }
+        | FeatureKind::LivingHinge { sketch, .. }
         | FeatureKind::SheetBase { sketch, .. }
         | FeatureKind::SheetContour { sketch, .. }
         | FeatureKind::SheetTab { sketch, .. }
         | FeatureKind::SheetBead { sketch, .. }
         | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
-        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. } => Some(sketch.0),
+        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. }
+        | FeatureKind::SheetFlange { profile: Some(sketch), .. } => Some(sketch.0),
         _ => None,
     })
 }
@@ -1607,12 +2171,13 @@ pub(crate) mod sketch_work {
 /// The camera the design's own Home view goes to, when it keeps one (`view.set_home`, #19972).
 /// Without one, Home frames the model from the iso view ([`home_camera`]).
 pub fn home_view(s: &Session) -> Option<Camera> {
-    s.doc.home_view.as_ref().map(crate::cmd::browser::camera_of)
+    // The Home as it was set, turned into the design's frame: every caller animates or sets to it.
+    s.doc.home_view.as_ref().map(|v| crate::cmd::browser::camera_of(v).in_frame(s.doc.view_frame))
 }
 
 /// Camera framing the model (iso view).
 pub fn home_camera(s: &Session) -> Result<Camera> {
-    let mut c = Camera::default();
+    let mut c = Camera { frame: s.doc.view_frame, ..Camera::default() };
     let b = bounds(s)?;
     if !b.is_empty() {
         c.fit(&solidcraft_render::view_bounds(&b));
@@ -1714,12 +2279,14 @@ pub fn construction_points(s: &Session) -> Vec<(u64, String, Vec3)> {
 fn constructs(s: &Session) -> Vec<(u64, String, solidcraft_doc::construct::ConstructGeom)> {
     use solidcraft_doc::construct::ConstructGeom;
     let st = s.model.state();
+    // Each component's frame once: finding it reads the whole design.
+    let mut frames = std::collections::HashMap::new();
     st.construct
         .iter()
         .filter_map(|c| {
             let f = s.doc.feature(c.feature).filter(|f| !f.suppressed)?;
             // With a joint drag's shown frame, so it follows its part while that is dragged.
-            let m = s.shown_component_transform(f.component);
+            let m = *frames.entry(f.component).or_insert_with(|| s.shown_component_transform(f.component));
             if solidcraft_doc::is_identity(&m) {
                 return Some((c.feature, c.name.clone(), c.geom.clone()));
             }
@@ -1752,7 +2319,59 @@ mod tests {
         let cam = home_camera(&s).unwrap();
         let sc = scene(&s, &cam).unwrap();
         assert!(sc.meshes.iter().any(|m| m.color == Rgb(220, 60, 40)));
-        assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c)| *c == Rgb(40, 170, 80))));
+        assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c, _)| *c == Rgb(40, 170, 80))));
+    }
+
+    #[test]
+    fn a_saved_route_does_not_freeze_in_a_reused_animation_scene() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        let capture = |s: &Session| scene_with_motion_slots(s, &cam, &[], &Palette::DEFAULT, Guides::default()).unwrap();
+        assert!(capture(&s).1.is_some(), "the same assembly without a route can reuse its scene");
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [0, 0, 24]}, {"occurrence": [], "point": [10, 0, 24]}]})).unwrap();
+        let (scene, tracked) = capture(&s);
+        assert!(tracked.is_none(), "a route may change shape, so it cannot be frozen in the animation's first scene");
+        assert!(scene.lines.iter().any(|line| line.on_top && line.points == [Vec3::new(0.0, 0.0, 24.0), Vec3::new(10.0, 0.0, 24.0)]));
+    }
+
+    /// Home and Fit frame the healthy routes the view draws too: a route reaching past the
+    /// bodies is inside the fitted view, and one whose anchor broke stays out, as it is
+    /// not drawn.
+    #[test]
+    fn bounds_frame_the_healthy_routes_the_view_draws() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("component.create", &json!({"name": "Guide"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        s.execute(
+            "route.create",
+            &json!({"name": "Far", "anchors": [{"occurrence": "Guide:1", "point": [2000, 0, 3]}, {"occurrence": "Guide:1", "point": [2010, 0, 3]}]}),
+        )
+        .unwrap();
+        let far = bounds(&s).unwrap();
+        assert_eq!(far.max.x, 2010.0, "both healthy routes are framed: {far:?}");
+        let guide = s.doc.occurrences.iter().find(|o| o.name == "Guide:1").unwrap().id;
+        s.execute("selection.delete", &json!({"occurrences": [guide]})).unwrap();
+        let broken = bounds(&s).unwrap();
+        assert_eq!(broken.max.x, 1010.0, "the broken-anchor route is not drawn, so it does not stretch the frame: {broken:?}");
+    }
+
+    /// Render lights aim at the product and scale their controls by it, and Render draws no
+    /// routes: the product's own bounds stay clear of the route lines Home and Fit frame.
+    #[test]
+    fn product_bounds_leave_the_route_lines_out() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        let framed = bounds(&s).unwrap();
+        let product = product_bounds(&s).unwrap();
+        assert_eq!(framed.max.x, 1010.0, "Home and Fit frame the route: {framed:?}");
+        assert_eq!(product.max.x, 40.0, "Render aims at the product alone: {product:?}");
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:
@@ -1783,12 +2402,66 @@ mod tests {
         assert_eq!(count(&all, &axes), 3);
         assert_eq!(all.lines.len(), scene_with_guides(&s, &cam, &s.section, Guides::default()).unwrap().lines.len());
         let render = |g: Guides| scene_with_guides(&s, &cam, &s.section, g).unwrap();
-        let no_grid = render(Guides { grid: false, axes: true });
+        let no_grid = render(Guides { grid: false, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((count(&no_grid, &grid), count(&no_grid, &axes), count(&no_grid, &[colors::EDGE])), (0, 3, edges));
-        let no_axes = render(Guides { grid: true, axes: false });
+        let no_axes = render(Guides { grid: true, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((count(&no_axes, &grid), count(&no_axes, &axes), count(&no_axes, &[colors::EDGE])), (grid_lines, 0, edges));
-        let bare = render(Guides { grid: false, axes: false });
+        let bare = render(Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT });
         assert_eq!((bare.lines.len(), bare.grid.len()), (edges, 0));
+    }
+
+    /// A model render's own `isolate`, `hide` and `opacity` change what that one picture shows
+    /// (hardware inside a printed part, without making its material see-through), and leave the
+    /// design, what it shows and its undo history as they were.
+    #[test]
+    fn a_render_hides_isolates_and_fades_bodies_for_that_picture_only() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 20, "body_name": "Housing"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "body_name": "Screw"}))
+            .unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "operation": "new", "body_name": "Nut"})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        // The bodies a scene draws, and how opaque.
+        let drawn = |s: &Session| -> Vec<f64> {
+            let sc = scene(s, &cam).unwrap();
+            sc.meshes.iter().map(|m| (m.alpha() * 100.0).round()).collect()
+        };
+        let shown = |p: serde_json::Value| picture_shown(&s, &p).unwrap().unwrap();
+        let vis = |s: &Session| format!("{:?}", crate::schema::browser::VisibilityState::from(&s.visibility));
+        let (undo, dirty, visibility) = (s.undo.len(), s.is_dirty(), vis(&s));
+        assert_eq!(drawn(&s), [100.0, 100.0, 100.0]);
+        assert!(picture_shown(&s, &json!({"grid": false, "hide": null})).unwrap().is_none(), "nothing asked: the design itself");
+
+        let hidden = shown(json!({"hide": ["Housing"]}));
+        assert_eq!(drawn(&hidden), [100.0, 100.0]);
+        assert!(!hidden.body_visible("Housing") && hidden.body_visible("Screw"));
+        let isolated = shown(json!({"isolate": ["Screw"]}));
+        assert!(!isolated.body_visible("Housing") && isolated.body_visible("Screw") && !isolated.body_visible("Nut"));
+        assert_eq!(drawn(&isolated), [100.0]);
+        let both = shown(json!({"isolate": ["Screw", "Nut"], "hide": ["Nut"]}));
+        assert!(both.body_visible("Screw") && !both.body_visible("Nut"), "hide applies after isolate");
+        let faded = shown(json!({"opacity": [{"percent": 25, "bodies": ["Housing"]}]}));
+        assert_eq!(drawn(&faded), [25.0, 100.0, 100.0]);
+
+        // The design is as it was: everything shown, opaque, no undo step, nothing to save.
+        assert_eq!(drawn(&s), [100.0, 100.0, 100.0]);
+        assert_eq!((s.undo.len(), s.is_dirty(), vis(&s)), (undo, dirty, visibility));
+
+        for (bad, says) in [
+            (json!({"hide": ["Nothing"]}), "`hide`"),
+            (json!({"hide": []}), "`hide` must list"),
+            (json!({"hide": "Housing"}), "`hide` must list"),
+            (json!({"isolate": ["Screw", [1]]}), "not both"),
+            (json!({"opacity": [{"percent": 25, "bodies": ["Nothing"]}]}), "`opacity`"),
+            (json!({"opacity": [25]}), "browser.opacity's parameters"),
+        ] {
+            let e = picture_shown(&s, &bad).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        // A section's plain cut faces stay plain in the copy.
+        s.section_hatch = false;
+        let copy = picture_shown(&s, &json!({"hide": ["Nut"]})).unwrap().unwrap();
+        assert!(!copy.section_hatch);
     }
 
     /// An origin axis hidden with `browser.visibility` stays out of headless renders, as it does
@@ -1808,7 +2481,7 @@ mod tests {
         assert_eq!(shown(&s), [colors::AXIS_X, colors::AXIS_Z]);
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": false})).unwrap();
         assert!(shown(&s).is_empty());
-        let sc = scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true }).unwrap();
+        let sc = scene_with_guides(&s, &cam, &[], Guides { grid: true, axes: true, viewport_height_px: 0, ladder: GridLadder::DEFAULT }).unwrap();
         assert!(sc.grid.iter().any(|l| l.color == colors::GRID), "the grid is not part of the origin");
         s.execute("browser.visibility", &json!({"folder": "origin", "visible": true})).unwrap();
         assert_eq!(shown(&s), axes);
@@ -1877,6 +2550,19 @@ mod tests {
         s.analysis = Some(crate::SurfaceAnalysis::Curvature { radius: 5.0 });
         let a = scene(&s, &cam).unwrap().analysis.unwrap();
         assert_eq!((a.mode, a.colors), (solidcraft_viewport::AnalysisMode::Curvature { radius: 5.0 }, Palette::DEFAULT.analysis));
+        assert!(scene(&s, &cam).unwrap().meshes.iter().all(|m| m.values.is_none()));
+        // A Thickness analysis gives each body the thicknesses measured at its mesh's positions,
+        // negated, which the picture colours by.
+        s.execute("inspect.thickness", &json!({"min": 25})).unwrap();
+        let sc = scene(&s, &cam).unwrap();
+        assert_eq!(
+            sc.analysis.unwrap().mode,
+            solidcraft_viewport::AnalysisMode::Thickness { low: -50.0, high: -25.0, clip_low: false, focus: false }
+        );
+        let m = &sc.meshes[0];
+        let values = m.values.as_ref().expect("thickness values");
+        assert_eq!(values.len(), m.mesh.positions.len());
+        assert!(values.iter().all(|v| [-20.0, -30.0, -40.0].iter().any(|t| (v - t).abs() < 1e-4)), "{values:?}");
     }
 
     /// The CPU rasterizer (the last tier of headless pictures, `SOLIDCRAFT_GPU=cpu` or no adapter
@@ -1953,6 +2639,7 @@ mod tests {
                 alpha: 1.0,
                 width: 3.0,
                 on_top: false,
+                motion_slot: 0,
             });
             let img = solidcraft_viewport::render(&sc, &cam, 300, 220);
             let px = || img.rgba.chunks(4);
@@ -2082,20 +2769,15 @@ mod tests {
         assert_eq!(shown(&s), [true; 4], "an edit through doc_mut is read again");
     }
 
-    /// The crossing of the drawn grid's lines takes the pointer when the pointer means it, and
-    /// the finer lattice holds the pointer otherwise (#7114).
+    /// The crossing helper, when a caller passes a finer step than the drawn step (#7114).
     ///
-    /// The numbers are the ones the harness's camera gives: a half height of 80 makes the
-    /// drawn grid's step 5 and the finer lattice's step 0.5.
+    /// Production passes the drawn step for both (`sketch_grid_step_with`). These calls pass a
+    /// step ten times finer, which is the window the helper still has for that caller: a pointer
+    /// on a finer point keeps it, and a pointer within one fine step of a crossing lands on it.
     ///
-    /// A pointer that is exactly on a point of the finer lattice holds that exact value: the
-    /// drawn grid does not carry it off to the crossing beside it. That is what keeps the
-    /// radius of the circle of the scenario `s12_pattern_bodies` at 4: the click at `x=14`
-    /// lands on the lattice's own point 14 and not on the crossing 15 beside it.
-    ///
-    /// A pointer that is not on a lattice point but is within a fine step of a crossing is
-    /// aimed at that crossing: that is the case the issue is about, and the test of the issue
-    /// is the pointer at `20.3125`, a sixteenth of a cell off the crossing 20.
+    /// The numbers below are that window, not the camera. A pointer at `20.3125` with a drawn
+    /// step of 5 and a fine step of 0.5 is a sixteenth of a cell off the crossing 20. A pointer
+    /// exactly on a finer point (`10.5`, `14`) stays there.
     #[test]
     fn the_crossing_of_the_drawn_grid_takes_the_pointer_that_means_it() {
         let point = |p: Vec2, minor: f64| sketch_grid_point(p, minor, minor / 10.0);
@@ -2130,39 +2812,37 @@ mod tests {
 
     /// A point snaps only to a crossing the grid draws (#7114).
     ///
-    /// At the middle of the cross-fade between the levels 2 and 5 the grid draws only the lines
-    /// the two levels share, every 10 mm: the level of 5 mm is not drawn there, so there is no
-    /// crossing at 5 mm for the point to land on. The step the sketch snaps to is the step of
-    /// the lines that are drawn, not the step of the level that is fading out.
+    /// The lattice is the drawn step, so a pointer between the lines lands on a line the grid draws.
     #[test]
     fn a_point_snaps_only_to_a_crossing_the_grid_draws() {
-        // The lines the viewport draws at that zoom: the ones the two levels share.
-        let drawn: Vec<f64> = grid_lines(50.0, 0.0, 40.0, 8).iter().map(|l| l.offset).collect();
-        assert!(drawn.iter().all(|o| (o / 10.0).round() * 10.0 == *o), "the lines drawn: {drawn:?}");
-        assert!(!drawn.iter().any(|o| (*o - 5.0).abs() < 1e-9), "there is no line at 5 mm");
-        // The step the sketch snaps to: the one of the lines that are drawn.
-        let (minor, fine) = sketch_grid_step(50.0);
-        assert_eq!(minor, 10.0, "the step of the lines that are drawn");
-        assert_eq!(fine, 0.5, "the finer lattice's step");
-        // A pointer at 5.3125 is not near a crossing of the drawn grid: it does not land on the
-        // crossing 5 that is not drawn.
-        let p = sketch_grid_point(Vec2::new(5.3125, 10.0), minor, fine);
-        assert!(p.dist(Vec2::new(5.0, 10.0)) > 1e-9, "the point landed on the crossing 5 that is not drawn: {p:?}");
+        let ctx = GridDrawContext::default();
+        let hh = fade_half(ctx, false);
+        let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+        let offsets: Vec<f64> = grid_lines_with(hh, 0.0, drawn * 40.0, 80, ctx).iter().map(|l| l.offset).collect();
+        assert!(offsets.iter().any(|o| (*o - drawn * 6.0).abs() < 1e-6 * drawn), "the grid draws the crossing at {drawn}: {offsets:?}");
+        assert!((fine - drawn).abs() < 1e-9 * drawn.max(1e-12), "half height {hh}: lattice {fine}, drawn {drawn}");
+        // 0.3 of a drawn step short of the crossing is between the lines, and the line takes it.
+        let crossing = drawn * 6.0;
+        let pointer = crossing - drawn * 0.3;
+        let p = sketch_grid_point(Vec2::new(pointer, drawn * 10.0), drawn, fine);
+        assert!(p.dist(Vec2::new(crossing, drawn * 10.0)) < 1e-6 * drawn.max(1.0), "half height {hh}: {pointer} landed at {p:?}, drawn {drawn}");
     }
 
-    /// The finer lattice holds the point when the grid refuses the crossing (#7114).
-    ///
-    /// The grid's helpers never give the pointer back: when there is no crossing to take it, the
-    /// point lands on the finer lattice, which holds the value the user placed.
+    /// Away from a cross-fade the lattice is the drawn step, so a pointer between crossings
+    /// lands on a crossing. Rule 1 does not keep the pointer: the lattice points are the crossings.
     #[test]
-    fn the_fine_lattice_holds_the_point_when_the_grid_refuses_the_crossing() {
-        let (minor, fine) = sketch_grid_step(50.0);
-        // At that zoom the grid draws the lines every 10 mm only: there is no crossing at 5 mm,
-        // so the point lands on the lattice's own point 5.5.
-        let p = sketch_grid_point(Vec2::new(5.3125, 10.0), minor, fine);
-        assert!(p.dist(Vec2::new(5.5, 10.0)) < 1e-9, "the point lands at {p:?}");
-        // The pointer itself is never the answer.
-        assert!(p.dist(Vec2::new(5.3125, 10.0)) > 1e-9, "the point landed on the pointer");
+    fn a_point_between_drawn_lines_lands_on_a_drawn_line() {
+        let ctx = GridDrawContext::default();
+        let hh = outside_fade(ctx);
+        let (minor, fine) = sketch_grid_step_with(hh, ctx);
+        let (step, _) = ctx.grid_step(hh);
+        assert!((fine - minor).abs() < 1e-9 * step.max(1e-12), "half height {hh}: lattice {fine}, drawn {minor}");
+        assert!((minor - step).abs() < 1e-9 * step.max(1e-12), "half height {hh}: drawn {minor}, grid_step minor {step}");
+        let pointer = step * 5.0 + step * 0.3125;
+        let p = sketch_grid_point(Vec2::new(pointer, step * 10.0), minor, fine);
+        let crossing = (pointer / step).round() * step;
+        assert!(p.dist(Vec2::new(crossing, step * 10.0)) < 1e-6 * step.max(1.0), "half height {hh}: {pointer} landed at {p:?}");
+        assert!((pointer - crossing).abs() > 1e-6, "the pointer was already on the line");
     }
 
     /// The crossing of the drawn grid does not take a pointer that is more than two fine steps
@@ -2178,13 +2858,147 @@ mod tests {
         assert!(p.dist(Vec2::new(21.0, 20.0)) < 1e-9, "the point lands at {p:?}");
     }
 
-    /// The nested cross-fade: while the finer level still draws its own lines, the crossings the
-    /// user sees are the finer ones, so a point snaps to them (#9843).
+    /// Manipulator snaps use the lines on screen. A closer view takes a finer step, and a view
+    /// clear of a cross-fade snaps to `grid_step`'s minor, not one radix below it.
+    #[test]
+    fn manipulator_snap_step_uses_the_sketch_fine_lattice() {
+        let ctx = GridDrawContext::default();
+        for hh in [outside_fade(ctx), 40.0, 400.0] {
+            let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+            let snap = manipulator_snap_step(hh, ctx);
+            let (step, _) = ctx.grid_step(hh);
+            assert!((snap - drawn).abs() < 1e-12 && (fine - drawn).abs() < 1e-12, "half height {hh}: snap {snap}, drawn {drawn}, lattice {fine}");
+            if grid_blend(hh, ctx).is_none() {
+                assert!((snap - step).abs() < 1e-9 * step.max(1e-12), "half height {hh}: snap {snap}, grid_step minor {step}");
+                let n = f64::from(ctx.ladder.uniform_factor());
+                assert!((snap - step / n).abs() > 1e-6 * step, "half height {hh}: snap {snap} is one radix below the lines");
+            }
+        }
+        assert!(manipulator_snap_step(400.0, ctx) > manipulator_snap_step(40.0, ctx));
+    }
+
+    /// A coarser radix draws a coarser step, and the snap is that drawn step.
+    #[test]
+    fn manipulator_snap_step_follows_grid_subdivision_factor() {
+        let at = |n: u32, hh: f64| {
+            let ctx = GridDrawContext { ladder: GridLadder::sanitized(1.0, n), viewport_height_px: 0.0 };
+            let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+            let snap = manipulator_snap_step(hh, ctx);
+            assert!((snap - drawn).abs() < 1e-12 && (fine - drawn).abs() < 1e-12, "radix {n}, half height {hh}: snap {snap}, drawn {drawn}");
+            (ctx, snap)
+        };
+        let (ctx5, _) = at(5, outside_fade(GridDrawContext { ladder: GridLadder::sanitized(1.0, 5), viewport_height_px: 0.0 }));
+        let hh = outside_fade(ctx5);
+        let (step, _) = ctx5.grid_step(hh);
+        let snap = manipulator_snap_step(hh, ctx5);
+        assert!((snap - step).abs() < 1e-9 * step.max(1e-12), "half height {hh}: snap {snap}, grid_step minor {step}");
+        assert!((snap - step / 5.0).abs() > 1e-6 * step, "half height {hh}: snap {snap} is minor/5");
+        let late = fade_half(ctx5, false);
+        let (late_step, _) = ctx5.grid_step(late);
+        let late_snap = manipulator_snap_step(late, ctx5);
+        assert!(
+            (late_snap * 5.0 - late_step).abs() < 1e-6 * late_step,
+            "half height {late}: snap {late_snap} is the finer level under grid_step minor {late_step}"
+        );
+    }
+
+    /// Through both halves of a nested cross-fade the lattice is the finer level still drawn,
+    /// and a pointer between those lines snaps to one of them (#9843).
     #[test]
     fn a_nested_cross_fade_snaps_to_the_visible_crossing() {
-        let (minor, fine) = sketch_grid_step(110.0);
-        assert_eq!(minor, 5.0, "the finer level's lines are still drawn");
-        assert_eq!(sketch_grid_point(Vec2::new(5.7, 10.0), minor, fine), Vec2::new(5.0, 10.0));
+        let ctx = GridDrawContext::default();
+        for (early, hh) in [(true, fade_half(ctx, true)), (false, fade_half(ctx, false))] {
+            let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+            let (step, _) = ctx.grid_step(hh);
+            let b = grid_blend(hh, ctx).expect("in a cross-fade");
+            assert!((fine - drawn).abs() < 1e-12, "{early} half height {hh}: lattice {fine}, drawn {drawn}");
+            assert!((drawn - b.lo).abs() < 1e-9 * drawn.max(1e-12), "{early} half height {hh}: drawn {drawn}, finer level {}", b.lo);
+            if early {
+                assert!((step - b.lo).abs() < 1e-9 * step.max(1e-12), "early half height {hh}: grid_step minor {step}, finer level {}", b.lo);
+            } else {
+                assert!((step - b.hi).abs() < 1e-9 * step.max(1e-12), "late half height {hh}: grid_step minor {step}, coarser level {}", b.hi);
+            }
+            let crossing = drawn * 6.0;
+            let pointer = crossing - drawn * 0.3;
+            let p = sketch_grid_point(Vec2::new(pointer, 0.0), drawn, fine);
+            assert!(p.dist(Vec2::new(crossing, 0.0)) < 1e-6 * drawn.max(1.0), "{early} half height {hh}: {pointer} landed at {p:?}, drawn {drawn}");
+        }
+    }
+
+    /// Sketch snap steps follow each ladder's base unit and uniform factor. The lattice is the
+    /// drawn step outside a fade and on both halves of one, and it scales with the base unit.
+    #[test]
+    fn sketch_grid_step_scales_with_base_unit_and_radix() {
+        let bases = [("mm", 1.0), ("cm", 10.0), ("in", 25.4), ("ft", 304.8)];
+        let factors = [2u32, 4, 5, 8, 10, 12];
+        for (_, base_mm) in bases {
+            for factor in factors {
+                let ladder = GridLadder::sanitized(base_mm, factor);
+                let ctx = GridDrawContext { ladder, viewport_height_px: 1000.0 };
+                let n = f64::from(factor);
+                let outside = outside_fade(ctx);
+                let (drawn, fine) = sketch_grid_step_with(outside, ctx);
+                let (step, _) = ctx.grid_step(outside);
+                assert!((fine - drawn).abs() < 1e-9 * drawn.max(1e-12), "base {base_mm} radix {factor}: lattice {fine}, drawn {drawn}");
+                assert!((drawn - step).abs() < 1e-9 * step.max(1e-12), "base {base_mm} radix {factor}: drawn {drawn}, grid_step minor {step}");
+                assert!((drawn - step / n).abs() > 1e-6 * step, "base {base_mm} radix {factor}: drawn {drawn} is one radix below the lines");
+                let unit = GridDrawContext { ladder: GridLadder::sanitized(1.0, factor), viewport_height_px: 1000.0 };
+                let (unit_drawn, _) = sketch_grid_step_with(outside_fade(unit), unit);
+                assert!(
+                    (drawn / base_mm - unit_drawn).abs() < 1e-6 * unit_drawn.max(1e-12),
+                    "base {base_mm} radix {factor}: drawn {drawn} does not scale with the base unit"
+                );
+                for early in [true, false] {
+                    let hh = fade_half(ctx, early);
+                    let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+                    let b = grid_blend(hh, ctx).expect("in a cross-fade");
+                    assert!(
+                        (fine - drawn).abs() < 1e-9 * drawn.max(1e-12) && (drawn - b.lo).abs() < 1e-6 * drawn.max(1e-12),
+                        "base {base_mm} radix {factor} early {early} half height {hh}: drawn {drawn}, lattice {fine}, finer {}",
+                        b.lo
+                    );
+                    let crossing = drawn * 6.0;
+                    let pointer = crossing - drawn * 0.4;
+                    let snapped = sketch_grid_point(Vec2::new(pointer, 0.0), drawn, fine);
+                    assert!(
+                        snapped.dist(Vec2::new(crossing, 0.0)) < 1e-6 * drawn.max(1.0),
+                        "base {base_mm} radix {factor}: {pointer} landed at {snapped:?}"
+                    );
+                    assert!((manipulator_snap_step(hh, ctx) - fine).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    /// A half height clear of a cross-fade, in this ladder's own scale.
+    fn outside_fade(ctx: GridDrawContext) -> f64 {
+        let mut hh = ctx.ladder.base_unit * 10.0;
+        for _ in 0..80 {
+            if grid_blend(hh, ctx).is_none() {
+                return hh;
+            }
+            hh *= 1.05;
+        }
+        panic!("no view clear of a cross-fade from {}", ctx.ladder.base_unit);
+    }
+
+    /// A half height in a nested cross-fade. `early` is the half where `grid_step` still names
+    /// the finer level; the other half is where it has switched to the coarser level.
+    fn fade_half(ctx: GridDrawContext, early: bool) -> f64 {
+        let mut hh = ctx.ladder.base_unit * 1e-2;
+        let end = ctx.ladder.base_unit * 1e6;
+        while hh < end {
+            if let Some(b) = grid_blend(hh, ctx) {
+                let (minor, _) = ctx.grid_step(hh);
+                let (own_lo, _) = b.own();
+                let on_side = if early { (minor - b.lo).abs() < 1e-6 * minor.max(1.0) } else { (minor - b.hi).abs() < 1e-6 * minor.max(1.0) };
+                if b.nested && f64::from(own_lo) > 0.05 && (0.08..0.92).contains(&b.s) && on_side {
+                    return hh;
+                }
+            }
+            hh *= 1.02;
+        }
+        panic!("no {} cross-fade for base {}", if early { "early" } else { "late" }, ctx.ladder.base_unit);
     }
 
     /// Parallel display-mesh pre-warming in `bounds` and `scene` preserves exact bounds, mesh

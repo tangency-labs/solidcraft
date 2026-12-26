@@ -22,6 +22,8 @@ pub(crate) struct State {
     pub content: Option<Rect>,
     /// The status bar along the window's bottom edge, while it is shown (#7243).
     pub status_bar: Option<Rect>,
+    /// What the window's size takes from the main window's parts.
+    pub small_window: crate::small_window::Fit,
 }
 
 /// Register the actual card, so fitting and pointer shielding use the same rectangle.
@@ -40,8 +42,9 @@ pub(crate) fn panel_bounds(app: &SolveApp, mut available: Rect) -> Rect {
         available.min.y = within(card.bottom(), available.top(), available.bottom());
     }
     if crate::render_workspace::active(app) {
-        let bottom = app.shell.cards.iter().map(|r| r.bottom()).fold(available.top() - Tokens::get().space_8, f32::max);
-        available.min.y = (bottom + Tokens::get().space_8).min(available.bottom());
+        let gap = crate::ui_kit::StageBar::gap(app.ui.layout);
+        let bottom = app.shell.cards.iter().map(|r| r.bottom()).fold(available.top() - gap, f32::max);
+        available.min.y = (bottom + gap).min(available.bottom());
     }
     available
 }
@@ -62,12 +65,36 @@ pub(crate) fn host_usable_in(
     app: &SolveApp,
     viewport: Option<Rect>,
 ) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
+    host_usable_with(app, viewport, true)
+}
+
+/// The same region without the floating dialogs: the view's own controls keep their place
+/// under a dialog, which covers them as it covers the rest of the view (#24928). The dialogs
+/// that take the view's full height ([`navigator_clears`]) still move them aside.
+pub(crate) fn host_usable_under_windows(
+    app: &SolveApp,
+    viewport: Option<Rect>,
+) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
+    host_usable_with(app, viewport, false)
+}
+
+fn host_usable_with(
+    app: &SolveApp,
+    viewport: Option<Rect>,
+    with_windows: bool,
+) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
     use crate::panel_runtime::{MAX_USABLE_OBSTACLES, egui_rect, logical_rect, resolve_usable_region};
     use solidcraft_engine::panels::{Rule, error};
     let frame = app.universal_panel_frame().ok_or_else(|| error(Rule::Lifecycle, "universal host geometry is unavailable"))?;
     let windows = app.viewport.host_windows.as_ref().ok_or_else(|| error(Rule::CollectionLimit, "persistent window footprint limit"))?;
     let mut obstacles = frame.layout.usable.obstacles.clone();
-    for bounds in occluding_rects(app, true, false, false).into_iter().chain(windows.iter().copied()).chain(app.viewport.host_confirm) {
+    let clears = if with_windows { Vec::new() } else { navigator_clears(app) };
+    for bounds in occluding_rects(app, true, false, false)
+        .into_iter()
+        .chain(windows.iter().copied().filter(|_| with_windows))
+        .chain(clears)
+        .chain(app.viewport.host_confirm)
+    {
         if !bounds.is_positive() || !bounds.is_finite() || !bounds.intersect(egui_rect(frame.layout.render_domain)).is_positive() {
             continue;
         }
@@ -82,6 +109,32 @@ pub(crate) fn host_usable_in(
     }
     let domain = viewport.map_or(frame.layout.render_domain, |rect| logical_rect(rect.intersect(egui_rect(frame.layout.render_domain))));
     resolve_usable_region(domain, &obstacles)
+}
+
+/// The open dialog the view's axis view and controls move left of rather than sit under, with
+/// the Endplate Connector's Edit Plate window: one that takes the view's full height
+/// ([`crate::dialogs::takes_full_height`]). Nothing for any other dialog.
+pub(crate) fn navigator_clears(app: &SolveApp) -> Vec<Rect> {
+    if !app.dialog.as_ref().is_some_and(|d| crate::dialogs::takes_full_height(&d.kind)) {
+        return Vec::new();
+    }
+    app.viewport.dialog_rect.into_iter().chain(crate::end_plate_canvas::window_rect(app)).collect()
+}
+
+/// The collapsed panel in the top right corner of `view`'s room, where the axis view (`extent` wide)
+/// goes when nothing is there. The axis view stays left of it, as while the panel is open,
+/// instead of under its header.
+pub(crate) fn collapsed_in_corner(app: &SolveApp, view: Rect, extent: f32) -> Option<Rect> {
+    let frame = app.universal_panel_frame()?;
+    // The view runs on behind the ribbon: the corner is that of the room the panels have.
+    let room = crate::panel_runtime::egui_rect(frame.layout.capacity).intersect(view);
+    let corner = Rect::from_min_max(pos2(room.right() - extent, room.top()), pos2(room.right(), room.top() + extent));
+    // Open, a float is grabbed a little beyond its edges, and the axis view keeps clear of that too.
+    let reach = |zone| if zone == solidcraft_engine::panels::Zone::Floating { frame.layout.metrics.floating_grab_reach } else { 0.0 };
+    let collapsed = (frame.layout.sections.iter())
+        .filter(|section| section.collapsed)
+        .map(|section| crate::panel_runtime::egui_rect(section.outer).expand2(egui::vec2(reach(section.zone), 0.0)));
+    collapsed.filter(|bounds| bounds.intersect(corner).is_positive()).reduce(|a, b| if b.left() < a.left() { b } else { a })
 }
 
 fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: bool) -> Vec<Rect> {
@@ -106,17 +159,30 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     // receives transient warnings, so include it only when checking input shields.
     if !fitting {
         rects.extend(app.viewport.dialog_rect);
+        rects.extend(crate::end_plate_canvas::window_rect(app));
     }
     if include_confirm {
         rects.extend(crate::view_confirm::rect(app));
     }
     rects.extend(app.shell.status_bar.filter(|_| crate::status_bar::shown(app)));
+    rects.extend(app.shell.small_window.buttons);
     rects.retain(|r| r.is_finite() && r.is_positive());
     rects
 }
 
 pub(crate) fn covered(app: &SolveApp, p: egui::Pos2) -> bool {
     occluding_rects(app, false, true, true).iter().any(|r| r.contains(p))
+}
+
+/// Whether `p` is over a workspace panel (the Browser, the Bill of Materials, History) with no
+/// card, ribbon, top bar overlay, dialog, floating window or status bar in front of it there.
+pub(crate) fn over_panel(app: &SolveApp, p: egui::Pos2) -> bool {
+    let regions = app.universal_panel_frame().map(|f| f.layout.input.iter().copied().map(crate::panel_runtime::egui_rect).collect::<Vec<_>>());
+    let panel = regions.unwrap_or_default().iter().chain(app.shell.workspace_panels.values()).any(|r| r.contains(p));
+    let fronts = [app.shell.ribbon_overlay, app.viewport.dialog_rect, app.shell.status_bar.filter(|_| crate::status_bar::shown(app))];
+    let windows = app.viewport.host_windows.iter().flatten();
+    let in_front = app.shell.cards.iter().chain(fronts.iter().flatten()).chain(app.shell.top_bar_overlays.iter().flatten()).chain(windows);
+    panel && !in_front.into_iter().any(|r| r.contains(p))
 }
 
 /// The full workspace remains the anchor for independent controls.
@@ -146,19 +212,56 @@ pub(crate) fn workspace_content(app: &SolveApp, content: Rect) -> Rect {
     content
 }
 
-/// Keep bottom readouts above the current shared-host bottom panels.
-pub(crate) fn bottom_readout_rect(app: &SolveApp, mut viewport: Rect) -> Rect {
+/// Keep bottom readouts above the current shared-host bottom panels and the status bar.
+pub(crate) fn bottom_readout_rect(app: &SolveApp, viewport: Rect) -> Rect {
+    bottom_readout(app, viewport, None)
+}
+
+/// [`bottom_readout_rect`] for a card over `column` (x range): only bottom panels under it count.
+pub(crate) fn bottom_readout_under(app: &SolveApp, viewport: Rect, column: egui::Rangef) -> Rect {
+    bottom_readout(app, viewport, Some(column))
+}
+
+fn bottom_readout(app: &SolveApp, mut viewport: Rect, column: Option<egui::Rangef>) -> Rect {
     use solidcraft_engine::panels::Zone;
-    let Some(frame) = app.universal_panel_frame() else { return viewport };
     let gap = Tokens::get().space_8;
+    // The status bar is window chrome along the bottom edge, so a readout pinned to the view's
+    // bottom ends up behind it (#22911); it ends above the bar like above a bottom panel.
+    if let Some(bar) = app.shell.status_bar.filter(|_| crate::status_bar::shown(app)) {
+        viewport.max.y = within(bar.top() - gap, viewport.top(), viewport.bottom());
+    }
+    let Some(frame) = app.universal_panel_frame() else { return viewport };
     for section in &frame.layout.sections {
         let bounds = crate::panel_runtime::egui_rect(section.outer);
+        if column.is_some_and(|column| bounds.right() <= column.min || bounds.left() >= column.max) {
+            continue;
+        }
         let is_bottom_history = section.zone == Zone::Floating && section.instance.0 == "history" && bounds.center().y >= viewport.center().y;
         if (section.zone == Zone::Bottom || is_bottom_history) && bounds.intersect(viewport).is_positive() {
             viewport.max.y = within(bounds.top() - gap, viewport.top(), viewport.bottom());
         }
     }
     viewport
+}
+
+/// The panels along the left of the shared host this frame: the docked ones and a floating
+/// Browser in the left half. Read from the host's layout, which is there before the view paints
+/// (`shell.browser` is only filled in after it).
+pub(crate) fn left_panels(app: &SolveApp) -> Vec<Rect> {
+    use solidcraft_engine::panels::Zone;
+    let Some(frame) = app.universal_panel_frame() else { return Vec::new() };
+    let middle = app.viewport.rect.map_or(f32::INFINITY, |view| view.center().x);
+    frame
+        .layout
+        .sections
+        .iter()
+        .filter(|section| {
+            let browser = matches!(section.instance.0.as_str(), "browser" | "render-browser");
+            section.zone == Zone::Left || (section.zone == Zone::Floating && browser)
+        })
+        .map(|section| crate::panel_runtime::egui_rect(section.outer))
+        .filter(|bounds| bounds.is_positive() && bounds.center().x < middle)
+        .collect()
 }
 
 /// Tool sheets may cover Browser and History, while shell chrome and Assistant stay clear.
@@ -203,7 +306,16 @@ pub(crate) fn panel_top(app: &SolveApp, viewport: Rect, bottom: f32, side: crate
         app.viewport
             .layout
             .as_ref()
-            .map_or(content.top(), |l| if l.axis_view.is_positive() { l.axis_view.bottom().min(bottom) } else { content.top() })
+            .map_or(content.top(), |l| {
+                let mut top = content.top();
+                if l.confirm.is_positive() {
+                    top = top.max(l.confirm.bottom());
+                }
+                if l.axis_view.is_positive() && app.preferences.navigator_position == crate::prefs::NavigatorPosition::TopRight {
+                    top = top.max(l.axis_view.bottom());
+                }
+                top.min(bottom)
+            })
             .min((bottom - 360.0).max(content.top()))
     } else {
         (viewport.top() + crate::viewport::AXIS_VIEW_CLEARANCE).min((bottom - 360.0).max(viewport.top()))

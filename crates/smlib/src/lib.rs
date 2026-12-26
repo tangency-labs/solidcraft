@@ -32,12 +32,25 @@ pub use measure::MassProperties;
 pub use measure::PointClass;
 pub use ops::Blend;
 pub use ops::BooleanOp;
+pub use ops::ChamferCorner;
+pub use ops::ChamferCornerScope;
 pub use ops::ChamferSecond;
+pub use ops::EdgeTurn;
 pub use ops::Hole;
 pub use ops::HoleEdge;
 pub use ops::MAX_POINTS;
 pub use ops::MAX_UNION_BREPS;
+pub use ops::Overflow;
+pub use ops::OverflowScope;
+pub use ops::PairedRiserScope;
+pub use ops::PickedFace;
 pub use ops::Turn;
+pub use ops::chamfer_corner;
+pub use ops::chamfer_corner_scope;
+pub use ops::overflow;
+pub use ops::overflow_scope;
+pub use ops::paired_riser;
+pub use ops::paired_riser_scope;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,13 +63,20 @@ pub enum Error {
     Empty,
     /// SMLib reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
-    /// Selection point `point` is farther than the tolerance from every edge (face).
+    /// Selection point `point` is farther than the tolerance from every candidate vertex, edge or face.
     NoMatch { point: usize },
-    /// Selection point `point` is equally near to two edges (faces).
+    /// Selection point `point` is equally near to two candidate vertices, edges or faces.
     Ambiguous { point: usize },
-    /// No room for the operation: an inward offset (a shell's wall, faces moved in) leaves none
-    /// inside the body, or a blend is larger than the faces it rolls on allow.
+    /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
+    /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
+    /// that leaves none is [`Error::WallLeavesNoRoom`].
     NoRoom,
+    /// A shell's inward wall that leaves no cavity, with its sizes (solidcore-ops'
+    /// `WallLeavesNoRoom`, solidcraft#27213): the wall; how far in from the faces it is offset
+    /// from a point had to be shown to be (more than this: the wall and half the kernel's
+    /// resolution); the deepest point the kernel's room test reached (not a proof; `None` where
+    /// it reached none); and whether a point that deep was found but its distance not proved.
+    WallLeavesNoRoom { wall: f64, needs: f64, deepest: Option<f64>, unproved: bool },
     /// An offset whose walls would meet (a shell's): the offsets of two faces touch without
     /// crossing, a hole's wall offset just reaching a side's, so the result would pinch to
     /// nothing along a line. A thinner or a thicker wall builds.
@@ -67,22 +87,30 @@ pub enum Error {
     /// would meet at that point, which the offset does not build. Moved clear of the edge,
     /// or across it, the feature shells. `detail` is the kernel's own failure, kept whole.
     OutlineTouches { at: [f64; 3], detail: String },
-    /// A blend larger than its faces allow, refused with the largest size that builds it
-    /// (solidcore's fit, `SolidError::FilletRefused`): the size, what it sizes, a point at the
-    /// middle of the edge it was found for, a point on the limiting face, and why there is no room,
-    /// when the refusal names them.
-    TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason> },
+    /// A blend larger than its faces allow, refused with a smaller size (solidcore-ops'
+    /// `Error::TooLarge`): the size, what it sizes, a point at the middle of the edge it was found
+    /// for, a point on the limiting face, and why there is no room, when the refusal names them.
+    /// `builds`: solidcore built the blend at `size` (a blend of one size: solidcore builds its
+    /// estimate once, at the blend's own rigor); else `size` is solidcore's estimate of the
+    /// largest that fits, not shown to build, or 0 where that estimate was built and refused
+    /// (no size named). `below` preserves an open geometric bound independently of
+    /// whether a complete blend has been built at a smaller size.
+    TooLarge { size: f64, kind: FitKind, at: Option<[f64; 3]>, face: Option<[f64; 3]>, why: Option<RoomReason>, builds: bool, below: Option<f64> },
     /// A corner's setback too short for its fill: solidcore's `BlendRefusal::SetbackTooShort`
     /// from the fill's test, the corner's fill not certified at the setback asked. `least` is
     /// the least setback solidcore's fill takes, `at` the corner's point when solidcore gives
     /// it. `builds`: solidcore's fill is the corner, so a setback of `least` builds it; where
     /// another patch replaces it (a G2 corner), `least` is only what solidcore's corner needs,
     /// not a setback shown to build.
-    SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool },
+    /// `rails_cross`: where the rounds' contact lines (rails) cross the corner's edges, the
+    /// farthest from it, when solidcore refused the setback as short of that (`RailsCross`); a
+    /// setback must reach past it.
+    SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool, rails_cross: Option<f64> },
     /// A shell, offset or thicken whose wall is thicker than a face curves: the face's offset
     /// folds (solidcore's `OffsetFailure::Folds`). The largest wall that works,
-    /// when solidcore names one.
-    WallFolds { largest: Option<f64> },
+    /// when solidcore names one, and a point of the face where the fold is proved, when it
+    /// gives one.
+    WallFolds { largest: Option<f64>, at: Option<[f64; 3]> },
     /// SMLib cannot build this operation exactly.
     Unsupported,
     /// A draft refused by the kernel whose drafted face would cut through a face it does not
@@ -99,6 +127,9 @@ pub enum Error {
     /// A blend's edges meet at a vertex of a kind no SMLib blend corner handles yet: solidcore's
     /// reason and the vertex's point, where it notes them.
     CornerUnsupported { why: Option<String>, at: Option<[f64; 3]> },
+    /// A blend whose edge touches another edge of a face beside it tangentially at `at`, where
+    /// that face narrows to a point, so no blend of any size fits there (#16404).
+    FaceClosesToPoint { at: Option<[f64; 3]>, walls_gap: Option<f64> },
     /// A swept turn ([`Turn::Swept`]) solidcore does not build at the corner `at`: `room` where
     /// no radius builds it (a sharp concave side edge between the rounds, solidcore's `NoRoom`),
     /// else not supported there (`CornerUnsupported`: unequal or variable rounds, a corner of
@@ -116,8 +147,15 @@ pub enum Error {
     /// The answer is not exact in the input's geometry (a box that would wrap round its
     /// surface, an analytic surface whose speed across a side varies along it).
     NotExact,
-    /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`.
-    Corner { why: sweeps::CornerRefusal, at: [f64; 3] },
+    /// An extension too far for its surface (solidcore-ops' `TooFar`): why, as the kernel says
+    /// it (a pole, an apex or a full turn reached, a weight vanishing, the length not measurable
+    /// to the kernel's stop; a trimmed face's offset folding or leaving its surface, its grown
+    /// trim running past the surface's continuation or across its outline), and the longest
+    /// distance that works, when the kernel names one. A shorter extension may build.
+    ExtendTooFar { largest: Option<f64>, why: solidcore_ops::extend::ExtendRefusal },
+    /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`;
+    /// for a wall that closes before the far end, where it does, when that is known.
+    Corner { why: sweeps::CornerRefusal, at: [f64; 3], closing: Option<sweeps::WallClosing> },
     /// solidcore found its own state inconsistent part way through a call (a hole it rebuilt did
     /// not close).
     Exception,
@@ -158,25 +196,76 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
+pub use solidcore_ops::offset::{ShellRules, ThickWall};
+
+impl Error {
+    /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
+    /// union can be retried in reverse order or on rebuilt native operands.
+    pub(crate) fn is_radial_sector_failure(&self) -> bool {
+        matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use"))
+    }
+
+    /// Whether a union left one of its solids open to the outside
+    /// (`BooleanFailure::SolidLeaks`), for which it is tried once more in reverse order.
+    pub(crate) fn is_solid_leak(&self) -> bool {
+        matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p4::manifold_boolean") && msg.contains("merged into the outside"))
+    }
+
+    /// Whether `holds` is true of the solidcore-ops error this one stands for: the refusal it
+    /// carries, or a status passed on, as solidcore-ops' own. What a status means is
+    /// solidcore-ops' to say; nothing here reads the number (RFC 0024 §7.3).
+    #[allow(deprecated)] // solidcore-ops' bare status: goes with this crate's own (#25055)
+    fn stands_for(&self, holds: impl Fn(&solidcore_ops::Error) -> bool) -> bool {
+        use solidcore_ops::Error as Ops;
+        match self {
+            Error::Status(status) => holds(&Ops::Status(*status)),
+            Error::Refused(refusal) | Error::RefusedWithDiagnostic { refusal, .. } => holds(refusal),
+            _ => false,
+        }
+    }
+
+    /// A kernel failure with no type yet ([`solidcore_ops::Error::is_generic_kernel_failure`]).
+    pub fn is_generic_kernel_failure(&self) -> bool {
+        self.stands_for(solidcore_ops::Error::is_generic_kernel_failure)
+    }
+
+    /// A profile that reaches across the axis it is turned about
+    /// ([`solidcore_ops::Error::is_axis_inside_face`]).
+    pub fn is_axis_inside_face(&self) -> bool {
+        self.stands_for(solidcore_ops::Error::is_axis_inside_face)
+    }
+
+    /// An operation the kernel failed naming no size or input to change
+    /// ([`solidcore_ops::Error::is_failed_operation`]).
+    pub fn is_failed_operation(&self) -> bool {
+        self.stands_for(solidcore_ops::Error::is_failed_operation)
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Status(1007) => write!(f, "SMLib rejected the input (SM_ERR_INVALID_INPUT)"),
+            Error::Status(_) if self.stands_for(solidcore_ops::Error::is_input_rejected_without_reason) => {
+                write!(f, "SMLib rejected the input (SM_ERR_INVALID_INPUT)")
+            }
             Error::Status(s) => write!(f, "SMLib failed (status {s})"),
             Error::Argument => write!(f, "invalid argument for SMLib"),
             Error::Empty => write!(f, "SMLib returned an empty body"),
             Error::NotSolid => write!(f, "SMLib's result is not a closed solid"),
             Error::NotOneFoot { found } => write!(f, "a classification found {found} nearest points on the face's surface, where one is needed"),
-            Error::NoMatch { point } => write!(f, "selection point {} is not near any edge or face", point + 1),
-            Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two edges or faces", point + 1),
+            Error::NoMatch { point } => write!(f, "selection point {} is not near any vertex, edge or face", point + 1),
+            Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two vertices, edges or faces", point + 1),
             Error::NoRoom => write!(f, "there is no room for it: an offset leaves none inside the body, or a blend is larger than its faces allow"),
+            // solidcore-ops' own words, once
+            &Error::WallLeavesNoRoom { wall, needs, deepest, unproved } => {
+                write!(f, "{}", solidcore_ops::Error::WallLeavesNoRoom { wall, needs, deepest, unproved })
+            }
             Error::WallsTouch => write!(f, "the offset's walls would meet along a line, which leaves no solid there"),
             Error::OutlineTouches { at: [x, y, z], detail } => write!(
                 f,
                 "a face's outline touches itself at ({x:.5}, {y:.5}, {z:.5}), where a corner of one of its loops lies on another, and the offset does not build walls that meet at a point; the kernel's failure: {detail}"
             ),
-            Error::TooLarge { size, kind, at, face, why } => {
+            Error::TooLarge { size, kind, at, face, why, builds, below } => {
                 write!(f, "the blend is larger than its faces allow")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at the edge at ({x:.3}, {y:.3}, {z:.3})")?;
@@ -187,20 +276,33 @@ impl std::fmt::Display for Error {
                 if let Some(why) = why {
                     write!(f, ": {}", why.words_for(*kind))?;
                 }
-                write!(f, "; the largest {} that fits is {size}", kind.word())
+                if *builds {
+                    write!(f, "; it builds at a {} of {size}", kind.word())
+                } else if *size > 0.0 {
+                    write!(f, "; the largest {} that fits is {size}", kind.word())
+                } else if let Some(limit) = below.filter(|v| v.is_finite() && *v > 0.0) {
+                    write!(f, "; the geometry limits the {} to {limit}; a smaller size may still fail at corners", kind.word())
+                } else {
+                    Ok(())
+                }
             }
-            Error::SetbackTooShort { least, at, builds } => {
-                write!(f, "the setback is too short for the corner's fill")?;
+            Error::SetbackTooShort { least, at, builds, rails_cross } => {
+                match rails_cross {
+                    Some(cross) => write!(f, "the setback stops short of where the rounds' contact lines meet, {cross} from the corner")?,
+                    None => write!(f, "the setback is too short for the corner's fill")?,
+                }
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 if *builds {
                     write!(f, "; the smallest setback that builds is {least}")
+                } else if rails_cross.is_some() {
+                    write!(f, "; a setback must be more than that")
                 } else {
                     write!(f, ": solidcore's corner needs a setback of at least {least}")
                 }
             }
-            Error::WallFolds { largest } => {
+            Error::WallFolds { largest, .. } => {
                 write!(f, "the wall is thicker than a face curves, so the face's offset folds")?;
                 match largest {
                     Some(w) => write!(f, "; the largest wall that works is {w}"),
@@ -222,6 +324,24 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
+            Error::FaceClosesToPoint { at, walls_gap } => {
+                if let Some(gap) = walls_gap {
+                    write!(f, "the walls on either side of a face beside the blend's edge touch only along a line")?;
+                    if let Some([x, y, z]) = at {
+                        write!(f, " through ({x:.3}, {y:.3}, {z:.3})")?;
+                    }
+                    return write!(
+                        f,
+                        ", so that face narrows to a point there (it is at most {gap:.3} mm wide beside the edge) and no blend of any size fits there; \
+                         make the walls overlap there, or move them apart by more than twice the blend's size"
+                    );
+                }
+                write!(f, "a face beside the blend's edge narrows to a point")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, ", where the edge touches another edge of that face tangentially, so no blend of any size fits there")
+            }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
                 if let Some([x, y, z]) = at {
@@ -237,15 +357,23 @@ impl std::fmt::Display for Error {
             Error::NoEffect => write!(f, "SMLib made no change: it reported success, but the operation did nothing"),
             Error::ToolStopsShort => write!(f, "the tool runs into the face but ends inside it, so it cuts nothing off"),
             Error::NotExact => write!(f, "SMLib cannot build this exactly in the input's geometry"),
-            Error::Corner { why, at } => {
+            Error::ExtendTooFar { largest, why } => {
+                write!(f, "the extension is too far for its surface ({why:?})")?;
+                match largest {
+                    Some(l) => write!(f, "; the longest that works is {l}"),
+                    None => Ok(()),
+                }
+            }
+            Error::Corner { why, at, closing } => {
                 let at = format!("({:.4}, {:.4}, {:.4})", at[0], at[1], at[2]);
                 match why {
                     sweeps::CornerRefusal::Apart => write!(f, "the draft's continued curves do not meet at the corner at {at}"),
-                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes the wall at {at} before the far end"),
+                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes a wall at {at}, before or at the far end"),
                     sweeps::CornerRefusal::NotExact => {
                         write!(f, "the draft cannot continue the walls exactly: the curve from {at} is neither a line nor an arc")
                     }
-                }
+                }?;
+                closing.iter().try_for_each(|c| write!(f, "{c}"))
             }
             Error::BlendsNotFollowed { exact: true, why } => write!(f, "SMLib cannot build this exactly in the input's geometry: {why}"),
             Error::BlendsNotFollowed { exact: false, why } => write!(f, "SMLib cannot do this yet: {why}"),
@@ -254,6 +382,8 @@ impl std::fmt::Display for Error {
             Error::Solidcore(e) => write!(f, "solidcore: {e}"),
             Error::Refused(e) => write!(f, "{e}"),
             Error::Rejected { operation, reason } => write!(f, "SMLib rejected the input: {reason} ({operation})"),
+            // (#26460) a refusal with no kernel detail is said alone, with no separator after it
+            Error::RefusedWithDiagnostic { refusal, diagnostic } if diagnostic.is_empty() => write!(f, "{refusal}"),
             Error::RefusedWithDiagnostic { refusal, diagnostic } => write!(f, "{refusal}: {diagnostic}"),
             Error::Internal(e) => write!(f, "solidcore failed internally in {e}"),
             Error::Unported(what) => write!(f, "not supported yet: {what}"),
@@ -371,6 +501,14 @@ impl Brep {
         let r = core::transform::copy(self.core()).map(Brep::made_core);
         trace::made("copy", &[self], &r, || serde_json::json!({}));
         r
+    }
+
+    /// Runs `f` with this body, as it is now, told checked: SMLib's whole check of it passed
+    /// (the caller's own check of the same body). The first blend `f` makes of it, unchanged,
+    /// takes it as checked rather than checking it again; any other blend checks its input.
+    /// Tell only a pass.
+    pub fn with_input_checked<R>(&self, f: impl FnOnce() -> R) -> R {
+        core::blend::input_checked_within(self.core(), f)
     }
 
     /// This body moved by the affine `matrix` (column-major: columns 0–2 the images of x, y and

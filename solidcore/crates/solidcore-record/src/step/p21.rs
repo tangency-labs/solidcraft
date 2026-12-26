@@ -24,15 +24,18 @@
 //! capped ([`MAX_PARAMS`]), so is the record count ([`MAX_RECORDS`]), and a repeated id counts
 //! against [`MAX_ENTITIES`]; a number with no digit and an integer beyond i64 are refused; a
 //! leading byte order mark is skipped; `\S\` before a UTF-8 character is kept as written.
+//! Progress counts repeated instances too, so duplicate identifiers cannot suppress cancellation.
 //!
-//! Limit: an ANCHOR, REFERENCE or SIGNATURE section (edition 3) is skipped to the first `ENDSEC;`
-//! in the raw text, so one inside a string in such a section ends the skip early and the rest is
-//! read as sections. No corpus file has these sections.
+//! Limit: ANCHOR, REFERENCE and SIGNATURE sections (edition 3) are skipped without resolving
+//! references or interpreting metadata. The section terminator must be outside quoted data,
+//! resource identifiers and comments.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::IntErrorKind;
+
+use super::short_names::SHORT_NAMES;
 
 /// Largest STEP text [`parse`] and [`parse_with`] read. A caller whose user raised the limit
 /// passes its own to [`parse_with_max_bytes`] (SolidCraft's Preferences › General › Largest file
@@ -77,9 +80,9 @@ pub const MAX_RECORDS: usize = min(MAX_BYTES / BYTES_PER_RECORD, MAX_COUNT);
 /// [`BYTES_PER_PARAM`] bytes of [`MAX_BYTES`].
 ///
 /// [`MAX_BYTES`] alone does not bound memory: `$,` is two bytes and its [`Param`] 48 (on a
-/// 64-bit target), so a hostile text could ask for 24 times its size. A parse also holds its
-/// counts to the same density of its own text, so the memory a text of any content can make the
-/// parse hold stays under [`PEAK_PER_BYTE`] times its size.
+/// 64-bit target), so a hostile text could ask for 24 times its size. The default parse also
+/// holds its counts to the same density of its own text. [`parse_compact_with`] permits denser
+/// aggregates with twice the memory estimate, retaining this absolute count limit.
 pub const MAX_PARAMS: usize = min(MAX_BYTES / BYTES_PER_PARAM, MAX_COUNT);
 
 /// Most memory reading a STEP text takes, for each byte of the text: the text, its parse and the
@@ -105,6 +108,7 @@ struct Limits {
     entities: usize,
     records: usize,
     params: usize,
+    bytes_per_param: usize,
     memory: usize,
 }
 
@@ -113,6 +117,7 @@ const LIMITS: Limits = Limits {
     entities: MAX_ENTITIES,
     records: MAX_RECORDS,
     params: MAX_PARAMS,
+    bytes_per_param: BYTES_PER_PARAM,
     memory: usize::MAX,
 };
 
@@ -133,6 +138,7 @@ impl Limits {
             entities: min(bytes / BYTES_PER_RECORD, MAX_COUNT),
             records: min(bytes / BYTES_PER_RECORD, MAX_COUNT),
             params: min(bytes / BYTES_PER_PARAM, MAX_COUNT),
+            bytes_per_param: BYTES_PER_PARAM,
             memory: usize::MAX,
         }
     }
@@ -144,7 +150,7 @@ impl Limits {
         Self {
             entities: min(self.entities, own.entities),
             records: min(self.records, own.records),
-            params: min(self.params, own.params),
+            params: min(self.params, min(len / self.bytes_per_param, MAX_COUNT)),
             ..self
         }
     }
@@ -313,6 +319,9 @@ pub struct Exchange {
     pub entities: BTreeMap<u64, Entity>,
     /// Ids defined more than once (the first definition is kept).
     pub duplicates: Vec<u64>,
+    /// Length of the text this exchange was parsed from, in bytes, counted before a leading
+    /// byte order mark is stripped. Zero from [`Default`].
+    pub source_bytes: usize,
 }
 
 impl Exchange {
@@ -364,6 +373,8 @@ struct Lexer<'a> {
     /// The last place `line` counted to and the newlines before it, so errors met one after
     /// another while skipping bad header records count each byte once.
     counted: Cell<(usize, usize)>,
+    // Depth and part limits have historically been Syntax errors. Never recover them.
+    limit_hit: bool,
 }
 
 /// Why a text was refused. Its message is the one `parse` returned as a string before it had
@@ -503,6 +514,53 @@ impl Lexer<'_> {
             self.fail(&format!("expected `{}`", c as char))
         }
     }
+    /// Skip an optional metadata section without interpreting its contents.
+    /// A terminator inside a string, comment or resource identifier is data.
+    fn skip_section(&mut self) -> Result<(), Error> {
+        loop {
+            self.ws()?;
+            let Some(c) = self.peek() else {
+                return self.fail("unterminated section");
+            };
+            match c {
+                b'\'' | b'"' | b'<' => {
+                    let end = if c == b'<' { b'>' } else { c };
+                    self.i += 1;
+                    loop {
+                        let Some(next) = self.peek() else {
+                            return self.fail("unterminated section");
+                        };
+                        self.i += 1;
+                        if next == end {
+                            if c == b'\'' && self.peek() == Some(end) {
+                                self.i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                c if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'!') => {
+                    let start = self.i;
+                    while self.peek().is_some_and(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'!')
+                    }) {
+                        self.i += 1;
+                    }
+                    if self
+                        .s
+                        .get(start..self.i)
+                        .is_some_and(|word| word.eq_ignore_ascii_case(b"ENDSEC"))
+                        && self.eat(b';')?
+                    {
+                        return Ok(());
+                    }
+                }
+                _ => self.i += 1,
+            }
+        }
+    }
+
     fn keyword(&mut self) -> Result<String, Error> {
         self.ws()?;
         let st = self.i;
@@ -571,14 +629,21 @@ impl Lexer<'_> {
         loop {
             match self.peek() {
                 None => return self.fail("unterminated string"),
+                Some(b'\'') if self.s.get(self.i + 1) == Some(&b'\'') => {
+                    raw.push(b'\'');
+                    self.i += 2;
+                }
+                // A lone quote ends the string only where a string can end: before `,` or `)`
+                // (after blanks and comments) or at the end of the input. Anywhere else it is an
+                // apostrophe the writer did not double (`'Brut d'usinage'`, #21177), kept as
+                // text. A well-formed file never has a lone quote there, so it reads the same.
+                Some(b'\'') if !self.string_may_end_at(self.i + 1) => {
+                    raw.push(b'\'');
+                    self.i += 1;
+                }
                 Some(b'\'') => {
-                    if self.s.get(self.i + 1) == Some(&b'\'') {
-                        raw.push(b'\'');
-                        self.i += 2;
-                    } else {
-                        self.i += 1;
-                        break;
-                    }
+                    self.i += 1;
+                    break;
                 }
                 Some(b'\n' | b'\r') => self.i += 1,
                 Some(c) => {
@@ -589,16 +654,39 @@ impl Lexer<'_> {
         }
         Ok(decode_string(&raw))
     }
-    fn param(&mut self, depth: usize) -> Result<Param, Error> {
-        if depth > MAX_DEPTH {
-            return self.fail("parameters nested too deeply");
+    /// Whether the next byte at or after `j`, past blanks and `/* */` comments, can follow a
+    /// string: `,`, `)` or the end of the input. Reads ahead without moving.
+    fn string_may_end_at(&self, mut j: usize) -> bool {
+        loop {
+            match self.s.get(j) {
+                None | Some(b',' | b')') => return true,
+                Some(c) if c.is_ascii_whitespace() => j += 1,
+                Some(b'/') if self.s.get(j + 1) == Some(&b'*') => {
+                    let rest = self.s.get(j + 2..).unwrap_or(&[]);
+                    match rest.windows(2).position(|w| w == b"*/") {
+                        Some(p) => j += p + 4,
+                        None => return true,
+                    }
+                }
+                Some(_) => return false,
+            }
         }
+    }
+    fn count_param(&mut self) -> Result<(), Error> {
         if self.params >= self.max_params {
             return Err(Error::TooManyParams {
                 limit: self.max_params,
             });
         }
         self.params += 1;
+        Ok(())
+    }
+    fn param(&mut self, depth: usize) -> Result<Param, Error> {
+        if depth > MAX_DEPTH {
+            self.limit_hit = true;
+            return self.fail("parameters nested too deeply");
+        }
+        self.count_param()?;
         self.ws()?;
         let Some(c) = self.peek() else {
             return self.fail("unexpected end of file");
@@ -681,6 +769,94 @@ impl Lexer<'_> {
             return Ok(v);
         }
     }
+    fn instance(&mut self) -> Result<Vec<Record>, Error> {
+        let records = if self.eat(b'(')? {
+            let mut rs = Vec::new();
+            while !self.eat(b')')? {
+                if rs.len() > MAX_COMPLEX_PARTS {
+                    self.limit_hit = true;
+                    return self.fail("complex entity with too many parts");
+                }
+                rs.push(self.record()?);
+            }
+            rs
+        } else {
+            vec![self.record()?]
+        };
+        self.expect(b';')?;
+        Ok(records)
+    }
+
+    /// Check just the damaged instance. A permissive token (especially an enumeration)
+    /// may have consumed a terminator before the parser noticed the error. Never jump
+    /// over that terminator, another assignment or a section boundary.
+    fn resume_after(&mut self, start: usize) -> bool {
+        let failed_at = self.i;
+        self.i = start;
+        let mut depth = 0_usize;
+        let mut closed = false;
+        loop {
+            if self.ws().is_err() {
+                return false;
+            }
+            match self.peek() {
+                None | Some(b'=' | b'<' | b'>') => return false,
+                Some(b';') => return closed && self.i >= failed_at && self.next_instance(),
+                _ if closed => return false,
+                Some(b'(') => {
+                    // One extra pair encloses the parts of a complex instance.
+                    if depth > MAX_DEPTH {
+                        return false;
+                    }
+                    depth += 1;
+                    self.i += 1;
+                }
+                Some(b')') => {
+                    let Some(rest) = depth.checked_sub(1) else {
+                        return false;
+                    };
+                    depth = rest;
+                    closed = depth == 0;
+                    self.i += 1;
+                }
+                Some(quote @ (b'\'' | b'"')) => {
+                    self.i += 1;
+                    loop {
+                        let Some(c) = self.peek() else { return false };
+                        self.i += 1;
+                        if c == quote {
+                            if quote == b'\'' && self.peek() == Some(quote) {
+                                self.i += 1;
+                            } else if quote == b'\'' && !self.string_may_end_at(self.i) {
+                                // A stray apostrophe or a broken delimiter is ambiguous.
+                                return false;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => self.i += 1,
+            }
+        }
+    }
+
+    fn next_instance(&mut self) -> bool {
+        self.i += 1;
+        let after = self.i;
+        if self.ws().is_err() {
+            return false;
+        }
+        // The normal DATA loop checks the full #digits= prefix and ENDSEC;.
+        // Never search beyond another token, even on a line that looks broken.
+        // A comment may stand before the instance on its line, so any line end in between counts.
+        self.peek() != Some(b'#')
+            || self
+                .s
+                .get(after..self.i)
+                .is_some_and(|gap| gap.contains(&b'\n'))
+    }
+
     fn record(&mut self) -> Result<Record, Error> {
         if self.records >= self.max_records {
             return Err(Error::TooManyRecords {
@@ -690,63 +866,32 @@ impl Lexer<'_> {
         self.records += 1;
         let name = long_name(self.keyword()?);
         self.expect(b'(')?;
-        Ok(Record {
-            name,
-            params: self.list_rest(1)?,
-        })
+        let params = if name == "FILL_AREA_STYLE" && self.eat(b',')? {
+            // KOMPAS-3D can leave the name blank before the fill styles aggregate.
+            self.count_param()?;
+            self.ws()?;
+            if self.peek() != Some(b'(') {
+                return self.fail("expected fill styles list");
+            }
+            let styles = self.param(1)?;
+            self.expect(b')')?;
+            vec![Param::Str(String::new()), styles]
+        } else {
+            self.list_rest(1)?
+        };
+        Ok(Record { name, params })
     }
 }
 
-/// Part 21 short entity names (the short-name form ISO 10303-21 allows, which some AP203 writers
-/// use, STEP Tools' among them) of the entities a B-rep, its representation, product and units
-/// are read from, with their long names. Every pair is as ISO's short-names file gives it
-/// (<http://standards.iso.org/iso/10303/tech/short_names/short-names.txt>), checked entry by entry.
-/// `step-import`'s table (#2582) mapped `CMCRSG` to `COMPOSITE_CURVE`; it is
+/// An entity name as its long form where it is a short name of ISO's short-names file
+/// ([`SHORT_NAMES`]). `step-import`'s table (#2582) mapped `CMCRSG` to `COMPOSITE_CURVE`; it is
 /// `COMPOSITE_CURVE_SEGMENT`, and `COMPOSITE_CURVE` is `CMPCRV`.
-const SHORT_NAMES: [(&str, &str); 36] = [
-    ("A2PL3D", "AXIS2_PLACEMENT_3D"),
-    ("ADVFC", "ADVANCED_FACE"),
-    ("BSCWK", "B_SPLINE_CURVE_WITH_KNOTS"),
-    ("BSSWK", "B_SPLINE_SURFACE_WITH_KNOTS"),
-    ("CLSSHL", "CLOSED_SHELL"),
-    ("CMCRSG", "COMPOSITE_CURVE_SEGMENT"),
-    ("CMPCRV", "COMPOSITE_CURVE"),
-    ("CNBSUN", "CONVERSION_BASED_UNIT"),
-    ("CRTPNT", "CARTESIAN_POINT"),
-    ("DMNEXP", "DIMENSIONAL_EXPONENTS"),
-    ("DRCTN", "DIRECTION"),
-    ("EDGCRV", "EDGE_CURVE"),
-    ("EDGLP", "EDGE_LOOP"),
-    ("FBSR", "FACETED_BREP_SHAPE_REPRESENTATION"),
-    ("FCBND", "FACE_BOUND"),
-    ("FCOTBN", "FACE_OUTER_BOUND"),
-    ("FCSRF", "FACE_SURFACE"),
-    ("FCTBR", "FACETED_BREP"),
-    ("GMRPCN", "GEOMETRIC_REPRESENTATION_CONTEXT"),
-    ("GMTST", "GEOMETRIC_SET"),
-    ("LMWU", "LENGTH_MEASURE_WITH_UNIT"),
-    ("LNGUNT", "LENGTH_UNIT"),
-    ("MNSLBR", "MANIFOLD_SOLID_BREP"),
-    ("NMDUNT", "NAMED_UNIT"),
-    ("ORNEDG", "ORIENTED_EDGE"),
-    ("PAMWU", "PLANE_ANGLE_MEASURE_WITH_UNIT"),
-    ("PLYLP", "POLY_LOOP"),
-    ("PRDCT", "PRODUCT"),
-    ("PRDDFN", "PRODUCT_DEFINITION"),
-    ("PRDFSH", "PRODUCT_DEFINITION_SHAPE"),
-    ("SHDFRP", "SHAPE_DEFINITION_REPRESENTATION"),
-    ("SHPRPR", "SHAPE_REPRESENTATION"),
-    ("SHRPRL", "SHAPE_REPRESENTATION_RELATIONSHIP"),
-    ("TRMCRV", "TRIMMED_CURVE"),
-    ("UMWU", "UNCERTAINTY_MEASURE_WITH_UNIT"),
-    ("VRTPNT", "VERTEX_POINT"),
-];
-
-/// An entity name as its long form where it is one of [`SHORT_NAMES`].
 fn long_name(name: String) -> String {
-    match SHORT_NAMES.iter().find(|(short, _)| *short == name) {
-        Some((_, long)) => (*long).to_string(),
-        None => name,
+    match SHORT_NAMES.binary_search_by(|(short, _)| (*short).cmp(name.as_str())) {
+        Ok(i) => SHORT_NAMES
+            .get(i)
+            .map_or(name, |(_, long)| (*long).to_string()),
+        Err(_) => name,
     }
 }
 
@@ -866,6 +1011,20 @@ pub fn parse_with(text: &str, watch: Option<&dyn Progress>) -> Result<Exchange, 
     parse_limited(text, watch, LIMITS)
 }
 
+/// [`parse_with`] for compact numeric aggregates, such as IFC coordinate and index lists.
+/// Allows one parameter per two text bytes instead of four, without raising [`MAX_PARAMS`],
+/// the other absolute limits or the nesting limit. The memory estimate is doubled.
+pub fn parse_compact_with(text: &str, watch: Option<&dyn Progress>) -> Result<Exchange, Error> {
+    parse_limited(
+        text,
+        watch,
+        Limits {
+            bytes_per_param: 2,
+            ..LIMITS
+        },
+    )
+}
+
 /// [`parse_with`] reading a text of up to `max_bytes` (never less than [`MAX_BYTES`]); the
 /// entity, record and parameter limits grow in proportion. For a caller whose user raised the
 /// largest file to open (#13329).
@@ -894,11 +1053,56 @@ pub fn parse_with_budget(
     parse_limited(text, watch, limits)
 }
 
+/// A DATA instance left out of the exchange.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    /// One-based line where the parser found the error.
+    pub line: usize,
+    /// The instance number after the hash sign.
+    pub record: u64,
+    /// Parser diagnostic, limited to its first 160 characters.
+    pub reason: String,
+}
+
+/// Omissions in source order. References to omitted ids remain unresolved.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// The first 100 omissions at most.
+    pub unreadable: Vec<Unreadable>,
+    /// All omitted instances, including those beyond the list.
+    pub unreadable_total: usize,
+}
+
+/// Like [`parse_with_budget`], but allow damaged, balanced, semicolon-terminated DATA instances
+/// before a fresh instance on another line or the section end. Refuse ambiguous ids,
+/// missing closing sections, or losses above 1% of instances or 1,000 instances.
+/// The caller must check the report before using the possibly incomplete exchange.
+pub fn parse_recovering(
+    text: &str,
+    watch: Option<&dyn Progress>,
+    max_bytes: usize,
+    memory: usize,
+) -> Result<(Exchange, Recovery), Error> {
+    read_exchange(
+        text,
+        watch,
+        Limits {
+            memory,
+            ..Limits::for_bytes(max_bytes)
+        },
+        true,
+    )
+}
+
 /// Whether reading a STEP text of `len` bytes fits in `memory` bytes: [`Error::NeedsMemory`],
 /// naming [`PEAK_PER_BYTE`] times `len`, when it doesn't. A caller can ask this before it reads
 /// the file, to warn that it may need more memory than there is.
 pub fn check_memory(len: usize, memory: usize) -> Result<(), Error> {
-    let needed = len.saturating_mul(PEAK_PER_BYTE);
+    check_memory_at(len, memory, PEAK_PER_BYTE)
+}
+
+fn check_memory_at(len: usize, memory: usize, peak_per_byte: usize) -> Result<(), Error> {
+    let needed = len.saturating_mul(peak_per_byte);
     if needed > memory {
         return Err(Error::NeedsMemory {
             needed,
@@ -914,14 +1118,28 @@ fn parse_limited(
     watch: Option<&dyn Progress>,
     limits: Limits,
 ) -> Result<Exchange, Error> {
-    if text.len() > limits.bytes {
+    read_exchange(text, watch, limits, false).map(|(exchange, _)| exchange)
+}
+
+fn read_exchange(
+    text: &str,
+    watch: Option<&dyn Progress>,
+    limits: Limits,
+    recover: bool,
+) -> Result<(Exchange, Recovery), Error> {
+    let mut skipped = BTreeSet::new();
+    let mut unreadable = Vec::new();
+    // Before the byte order mark is stripped, so a marked file still counts those bytes.
+    let source_bytes = text.len();
+    if source_bytes > limits.bytes {
         return Err(Error::TooLarge {
-            bytes: text.len(),
+            bytes: source_bytes,
             limit: limits.bytes,
         });
     }
-    check_memory(text.len(), limits.memory)?;
-    let limits = limits.for_text(text.len());
+    let peak_per_byte = PEAK_PER_BYTE * (BYTES_PER_PARAM / limits.bytes_per_param);
+    check_memory_at(source_bytes, limits.memory, peak_per_byte)?;
+    let limits = limits.for_text(source_bytes);
     // Some writers start the file with a UTF-8 byte order mark.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lx = Lexer {
@@ -932,13 +1150,17 @@ fn parse_limited(
         records: 0,
         max_records: limits.records,
         counted: Cell::new((0, 0)),
+        limit_hit: false,
     };
     let magic = lx.keyword()?;
     if magic != "ISO-10303-21" {
         return Err(Error::NotStep);
     }
     lx.expect(b';')?;
-    let mut ex = Exchange::default();
+    let mut ex = Exchange {
+        source_bytes,
+        ..Exchange::default()
+    };
     loop {
         lx.ws()?;
         if lx.peek().is_none() {
@@ -1074,20 +1296,35 @@ fn parse_limited(
                         None => return lx.fail("bad entity id"),
                     };
                     lx.expect(b'=')?;
-                    let records = if lx.eat(b'(')? {
-                        let mut rs = Vec::new();
-                        while !lx.eat(b')')? {
-                            if rs.len() > MAX_COMPLEX_PARTS {
-                                return lx.fail("complex entity with too many parts");
+                    let instances = ex.entities.len() + ex.duplicates.len() + skipped.len();
+                    let start = lx.i;
+                    // One hit in a skipped header record says nothing about this instance.
+                    lx.limit_hit = false;
+                    let records = match lx.instance() {
+                        Ok(records) => Some(records),
+                        Err(Error::Syntax { line, message }) if recover && !lx.limit_hit => {
+                            if skipped.len() >= 1_000
+                                || ex.entities.contains_key(&id)
+                                || !skipped.insert(id)
+                                || !lx.resume_after(start)
+                            {
+                                return Err(Error::Syntax { line, message });
                             }
-                            rs.push(lx.record()?);
+                            if unreadable.len() < 100 {
+                                // A malformed number can itself be megabytes long.
+                                let reason = message.chars().take(160).collect();
+                                unreadable.push(Unreadable {
+                                    line,
+                                    record: id,
+                                    reason,
+                                });
+                            }
+                            None
                         }
-                        rs
-                    } else {
-                        vec![lx.record()?]
+                        Err(error) => return Err(error),
                     };
-                    lx.expect(b';')?;
-                    if ex.entities.len() % 4096 == 0
+                    // A duplicate's records were read too, so it counts as an instance.
+                    if instances.is_multiple_of(4096)
                         && let Some(w) = watch
                     {
                         if w.cancelled() {
@@ -1095,11 +1332,14 @@ fn parse_limited(
                         }
                         w.progress("reading", lx.i, lx.s.len());
                     }
-                    // A duplicate's records were read too, so it counts as an instance.
-                    if ex.entities.len() + ex.duplicates.len() >= limits.entities {
+                    if instances >= limits.entities {
                         return Err(Error::TooManyEntities {
                             limit: limits.entities,
                         });
+                    }
+                    let Some(records) = records else { continue };
+                    if skipped.contains(&id) {
+                        return lx.fail("a skipped entity id is defined again");
                     }
                     // A duplicate id is invalid; some writers emit them for geometry nobody
                     // reads. Keep the first definition and report it.
@@ -1113,17 +1353,21 @@ fn parse_limited(
             }
             "END-ISO-10303-21" => {
                 lx.expect(b';')?;
-                return Ok(ex);
-            }
-            // ANCHOR / REFERENCE / SIGNATURE sections (Part 21 edition 3): skip to the first
-            // `ENDSEC;` in the raw text (the limit in the module documentation).
-            "ANCHOR" | "REFERENCE" | "SIGNATURE" => {
-                let rest = lx.s.get(lx.i..).unwrap_or(&[]);
-                match rest.windows(7).position(|w| w == b"ENDSEC;") {
-                    Some(p) => lx.i += p + 7,
-                    None => return lx.fail("unterminated section"),
+                let unreadable_total = skipped.len();
+                let instances = ex.entities.len() + ex.duplicates.len() + unreadable_total;
+                if unreadable_total > instances / 100 {
+                    return lx.fail("more than one percent of DATA instances are unreadable");
                 }
+                return Ok((
+                    ex,
+                    Recovery {
+                        unreadable,
+                        unreadable_total,
+                    },
+                ));
             }
+            // Optional Part 21 edition 3 metadata is skipped, not resolved.
+            "ANCHOR" | "REFERENCE" | "SIGNATURE" => lx.skip_section()?,
             _ => return lx.fail(&format!("unexpected `{kw}`")),
         }
     }
@@ -1132,6 +1376,7 @@ fn parse_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     #[test]
     fn common_face_names_use_decoded_labels_and_ignore_oriented_wrappers() {
@@ -1189,6 +1434,7 @@ ENDSEC;END-ISO-10303-21;",
     fn parses_simple_and_complex() {
         let t = "ISO-10303-21;\nHEADER;FILE_DESCRIPTION((''),'2;1');\nFILE_NAME('a','',(''),(''),'','sys','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n#1=CARTESIAN_POINT('p',(0.,1.5E1,-2));\n/* c */ #2=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#3=X('it''s','\\X2\\00E9\\X0\\',$,#1,LENGTH_MEASURE(1.E-3),\"0F\");\nENDSEC;\nEND-ISO-10303-21;\n";
         let ex = parse(t).unwrap();
+        assert_eq!(ex.source_bytes, t.len());
         assert_eq!(ex.schemas, vec!["AUTOMOTIVE_DESIGN"]);
         assert_eq!(ex.originating_system, "sys");
         let p = ex.get(1).unwrap();
@@ -1214,6 +1460,243 @@ ENDSEC;END-ISO-10303-21;",
     /// A DATA section holding `data`, with no header.
     fn data(data: &str) -> String {
         format!("ISO-10303-21;DATA;{data}ENDSEC;END-ISO-10303-21;")
+    }
+
+    fn recovering(text: &str) -> Result<(Exchange, Recovery), Error> {
+        parse_recovering(text, None, MAX_BYTES, usize::MAX)
+    }
+
+    fn padded_data(first: &str, count: usize) -> String {
+        let mut rows = first.to_owned();
+        for id in 2..=count {
+            write!(rows, "\n#{id}=POINT_REFERENCE(#1);").unwrap();
+        }
+        data(&rows)
+    }
+
+    #[test]
+    fn recovery_leaves_references_unresolved_and_reports_the_error_line() {
+        let text = padded_data(
+            "\n#1=(A(1) B(\n1.E+,'it''s ;\n#700=A();',\";\n#701=A();\"/* ;\n#702=A(); */));",
+            100,
+        );
+        let line = 3;
+        let message = String::from("bad number `1.E+`");
+        assert_eq!(
+            parse(&text).unwrap_err(),
+            Error::Syntax {
+                line,
+                message: message.clone()
+            }
+        );
+        let (ex, report) = recovering(&text).unwrap();
+        assert_eq!(report.unreadable_total, 1);
+        assert_eq!(
+            report.unreadable,
+            [Unreadable {
+                line,
+                record: 1,
+                reason: message
+            }]
+        );
+        assert_eq!(ex.entities.len(), 99);
+        assert!(ex.get(1).is_none());
+        assert_eq!(ex.get(2).unwrap().params(), &[Param::Ref(1)]);
+        assert!(ex.get(100).is_some());
+        assert!(ex.get(700).is_none());
+        assert!(ex.get(701).is_none());
+        assert!(ex.get(702).is_none());
+    }
+
+    #[test]
+    fn recovery_keeps_intact_instances_and_does_not_guess_at_boundaries() {
+        let text = padded_data("#1=A('one;\n#777=A();');#1=B();", 100);
+        let strict = parse(&text).unwrap();
+        let (ex, report) = recovering(&text).unwrap();
+        assert_eq!(ex.entities, strict.entities);
+        assert_eq!(ex.duplicates, strict.duplicates);
+        assert_eq!(report, Recovery::default());
+        let last = text.replace("ENDSEC;", "\n#101=A(+);\nENDSEC;");
+        let (remaining, report) = recovering(&last).unwrap();
+        assert_eq!(remaining.entities, strict.entities);
+        assert_eq!(report.unreadable_total, 1);
+        for first in [
+            "#1=A(+,'open;\n#77=A();",
+            "#1=A(+,/* open;\n#77=A();",
+            "#1=A(+,\"open;\n#77=A();",
+            "#1=A(+) \n#77=A();",
+            "#1=A(+);#77=A();",
+            "#1=A(+;\n#777=A();",
+            "#1=A(+)\nENDSEC;\n#777=A();",
+            "#1=A(+);\n#1=B();",
+            "#1=A();\n#1=B(+);",
+            "#1=A(+);\n#1=B(+);",
+            "#1=A(+);\n#no=B();",
+            "#1=A(+);\nENDSEC;\n",
+        ] {
+            assert!(recovering(&padded_data(first, 100)).is_err(), "{first}");
+        }
+        let text = padded_data("#1=A(+);", 100);
+        assert!(recovering(text.trim_end_matches("END-ISO-10303-21;")).is_err());
+    }
+
+    /// The next instance starts on another line whether a comment stands before it there, on the
+    /// damaged instance's line, or runs over the line end.
+    #[test]
+    fn recovery_resumes_after_a_comment_before_the_next_instance() {
+        for first in [
+            "#1=A(+);\n/* note */ #2=B();",
+            "#1=A(+); /* note */\n#2=B();",
+            "#1=A(+); /* a\nnote */ #2=B();",
+        ] {
+            let mut rows = first.to_owned();
+            for id in 3..=100 {
+                write!(rows, "\n#{id}=POINT_REFERENCE(#1);").unwrap();
+            }
+            let (ex, report) = recovering(&data(&rows)).unwrap();
+            assert_eq!(report.unreadable_total, 1, "{first}");
+            assert_eq!(ex.entities.len(), 99, "{first}");
+            assert_eq!(ex.get(2).unwrap().name(), "B", "{first}");
+        }
+        let same_line = padded_data("#1=A(+); /* note */ #777=B();", 100);
+        assert!(recovering(&same_line).is_err());
+    }
+
+    /// A header record nested too deeply is skipped. The limit it hit doesn't stop the recovery of
+    /// a damaged instance after it, while an instance that hits the limit itself still does.
+    #[test]
+    fn a_limit_hit_in_the_header_does_not_stop_recovery_in_data() {
+        let nested = format!("{}1{}", "(".repeat(MAX_DEPTH), ")".repeat(MAX_DEPTH));
+        let file = |first: &str| {
+            let rows = padded_data(first, 100);
+            let rows = rows.strip_prefix("ISO-10303-21;").unwrap();
+            format!("ISO-10303-21;\nHEADER;\nBAD({nested});\nENDSEC;\n{rows}")
+        };
+        let (ex, report) = recovering(&file("#1=A(+);")).unwrap();
+        assert_eq!(report.unreadable_total, 1);
+        assert_eq!(ex.entities.len(), 99);
+        assert!(recovering(&file(&format!("#1=A({nested});"))).is_err());
+    }
+
+    #[test]
+    fn recovery_caps_the_list_and_counts_every_damaged_instance() {
+        assert!(recovering(&padded_data("#1=A(+);", 99)).is_err());
+        let mut rows = String::new();
+        for id in 1..=101 {
+            write!(rows, "\n#{id}=POINT_REFERENCE(+);").unwrap();
+        }
+        let mut excess = rows.clone();
+        for id in 102..=1_001 {
+            write!(excess, "\n#{id}=POINT_REFERENCE(+);").unwrap();
+        }
+        excess.push_str(&"\n#0=POINT_REFERENCE(#1);".repeat(99_099));
+        assert!(recovering(&data(&excess)).is_err());
+
+        for id in 102..=10_100 {
+            write!(rows, "\n#{id}=POINT_REFERENCE(#1);").unwrap();
+        }
+        let (ex, report) = recovering(&data(&rows)).unwrap();
+        assert_eq!(ex.entities.len(), 9999);
+        assert_eq!(report.unreadable_total, 101);
+        assert_eq!(report.unreadable.len(), 100);
+        assert_eq!(report.unreadable.last().unwrap().record, 100);
+    }
+
+    #[test]
+    fn recovery_cannot_bypass_resource_limits() {
+        let text = padded_data("#1=A(+);", 100);
+        for limits in [
+            Limits {
+                entities: 99,
+                ..LIMITS
+            },
+            Limits {
+                records: 99,
+                ..LIMITS
+            },
+            Limits {
+                params: 99,
+                ..LIMITS
+            },
+            Limits {
+                memory: 1,
+                ..LIMITS
+            },
+            Limits {
+                bytes: text.len() - 1,
+                ..LIMITS
+            },
+        ] {
+            assert!(read_exchange(&text, None, limits, true).is_err());
+        }
+        let watch = DuplicateProgress {
+            reports: Cell::new(1),
+            cancel_after_first_report: true,
+        };
+        assert_eq!(
+            parse_recovering(&text, Some(&watch), MAX_BYTES, usize::MAX).unwrap_err(),
+            Error::Cancelled
+        );
+        let deep = format!("#1=A({}1{});", "(".repeat(MAX_DEPTH), ")".repeat(MAX_DEPTH));
+        let complex = format!("#1=({});", "A()".repeat(MAX_COMPLEX_PARTS + 2));
+        for first in [deep, complex] {
+            let text = padded_data(&first, 100);
+            assert_eq!(recovering(&text).unwrap_err(), parse(&text).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn omitted_fill_area_style_name_preserves_the_fill_styles() {
+        let text = data("#1=FILL_AREA_STYLE(/* unnamed */, (#2,#3));");
+        let explicit = parse(&data("#1=FILL_AREA_STYLE('',(#2,#3));")).unwrap();
+        let expected = explicit.get(1).unwrap().params();
+        assert_eq!(parse(&text).unwrap().get(1).unwrap().params(), expected);
+        assert_eq!(
+            parse_limited(
+                &text,
+                None,
+                Limits {
+                    params: 3,
+                    ..LIMITS
+                }
+            )
+            .unwrap_err(),
+            Error::TooManyParams { limit: 3 }
+        );
+        for invalid in [
+            "#1=CARTESIAN_POINT(,(0.,0.,0.));",
+            "#1=FILL_AREA_STYLE(,);",
+            "#1=FILL_AREA_STYLE(,#2);",
+            "#1=FILL_AREA_STYLE(,(,#2));",
+        ] {
+            assert!(parse(&data(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn optional_sections_ignore_embedded_endsec() {
+        let text = concat!(
+            "ISO-10303-21;",
+            "ANCHOR;<name>=('it''s ENDSEC; inside a string');",
+            "/* ENDSEC; in a comment */ ENDSEC /* gap */ ;",
+            "REFERENCE;#2=<https://example.invalid/ENDSEC;resource>;endsec ;",
+            "DATA;#1=A();ENDSEC;END-ISO-10303-21;",
+        );
+        let ex = parse(text).unwrap();
+        assert_eq!(ex.entities.len(), 1);
+        assert_eq!(ex.get(1).unwrap().name(), "A");
+    }
+
+    #[test]
+    fn optional_section_requires_a_real_terminator() {
+        for text in [
+            "ISO-10303-21;ANCHOR;<name>='ENDSEC;';",
+            "ISO-10303-21;REFERENCE;#1=<ENDSEC;>;",
+            "ISO-10303-21;ANCHOR;/* ENDSEC; */",
+            "ISO-10303-21;ANCHOR;NOT_ENDSEC;",
+        ] {
+            assert!(matches!(parse(text), Err(Error::Syntax { .. })), "{text}");
+        }
     }
 
     /// #11650: the header is metadata, so a malformed record in it must not stop the import.
@@ -1290,6 +1773,99 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         assert_eq!(name(5).as_deref(), Some("FACE_BOUND"));
         // A name outside the table is kept as written.
         assert_eq!(name(3).as_deref(), Some("SOME_SHRT"));
+    }
+
+    /// The table is ISO's short-names file in short-name order, each short and each long name
+    /// once, which the binary search in [`long_name`] needs.
+    #[test]
+    fn the_short_names_are_sorted_and_each_name_is_once() {
+        assert!(
+            SHORT_NAMES.windows(2).all(|w| w[0].0 < w[1].0),
+            "sorted by short name, no repeats"
+        );
+        let longs: BTreeSet<_> = SHORT_NAMES.iter().map(|(_, long)| *long).collect();
+        assert_eq!(
+            longs.len(),
+            SHORT_NAMES.len(),
+            "a long name given two short names"
+        );
+        for (short, long) in SHORT_NAMES {
+            assert_eq!(long_name(short.to_string()), long);
+        }
+    }
+
+    /// #36579's names: the representation, the units of a complex instance and a cylinder's
+    /// surface, written short, read as their long names.
+    #[test]
+    fn the_short_names_of_an_nx_ap203_file_read_as_their_long_names() {
+        let ex = parse(&data(
+            "#1=ABSR('',(#2),#3);#2=CYLSRF('',#4,5.);#3=(GMRPCN(3)GUAC((#5))RPRCNT('',''));\
+             #5=(LNGUNT()NMDUNT(*)SUNT(.MILLI.,.METRE.));",
+        ))
+        .unwrap();
+        let name = |id: u64| ex.get(id).map(|e| e.name().to_string());
+        assert_eq!(
+            name(1).as_deref(),
+            Some("ADVANCED_BREP_SHAPE_REPRESENTATION")
+        );
+        assert_eq!(name(2).as_deref(), Some("CYLINDRICAL_SURFACE"));
+        let parts = |id: u64| {
+            let e = ex.get(id).unwrap();
+            [
+                "GEOMETRIC_REPRESENTATION_CONTEXT",
+                "GLOBAL_UNIT_ASSIGNED_CONTEXT",
+                "REPRESENTATION_CONTEXT",
+                "LENGTH_UNIT",
+                "NAMED_UNIT",
+                "SI_UNIT",
+            ]
+            .into_iter()
+            .filter(|n| e.has(n))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parts(3),
+            [
+                "GEOMETRIC_REPRESENTATION_CONTEXT",
+                "GLOBAL_UNIT_ASSIGNED_CONTEXT",
+                "REPRESENTATION_CONTEXT"
+            ]
+        );
+        assert_eq!(parts(5), ["LENGTH_UNIT", "NAMED_UNIT", "SI_UNIT"]);
+    }
+
+    #[test]
+    fn an_apostrophe_the_writer_did_not_double_stays_in_the_text() {
+        // Some writers put names like `Brut d'usinage` in strings without doubling the quote
+        // (#21177). A lone quote that is not followed by `,` or `)` is part of the text.
+        let ex = parse(
+            "ISO-10303-21;HEADER;
+FILE_NAME('Brut d'usinage.STEP','',(''),(''),'','','');
+ENDSEC;DATA;
+#1=PRODUCT('Brut d'usinage','l' atelier','',(#3));
+#2=A('d''usinage','it''s' , 'x' /* c */ ,'q''');
+#3=B('a'b'c' );
+#4=DOCUMENT_FILE('D\\X2\\00e9\\X0\\faut_Brut d'usinage_.STEP','',$);
+ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        let s = |id: u64, k: usize| ex.get(id).and_then(|e| e.params()[k].as_str());
+        assert_eq!(ex.header.file_name, "Brut d'usinage.STEP");
+        assert_eq!(s(1, 0), Some("Brut d'usinage"));
+        assert_eq!(
+            s(1, 1),
+            Some("l' atelier"),
+            "a blank after the quote is still text"
+        );
+        assert_eq!(s(1, 2), Some(""));
+        // Doubled quotes, blanks and comments before the comma read as before.
+        assert_eq!(s(2, 0), Some("d'usinage"));
+        assert_eq!(s(2, 1), Some("it's"));
+        assert_eq!(s(2, 2), Some("x"));
+        assert_eq!(s(2, 3), Some("q'"));
+        assert_eq!(s(3, 0), Some("a'b'c"));
+        assert_eq!(s(4, 0), Some("Défaut_Brut d'usinage_.STEP"));
+        assert_eq!(ex.get(4).map(|e| e.params().len()), Some(3));
     }
 
     #[test]
@@ -1401,6 +1977,46 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
     }
 
     #[test]
+    fn compact_numeric_lists_keep_absolute_and_memory_limits() {
+        let mut text = data(&format!(
+            "#1=IFCCARTESIANPOINTLIST3D(({}(0,0,0)));",
+            "(0,0,0),".repeat(2047)
+        ));
+        text.insert(0, '\u{feff}');
+        assert!(matches!(parse(&text), Err(Error::TooManyParams { .. })));
+        let parsed = parse_compact_with(&text, None).unwrap();
+        assert_eq!(
+            parsed.source_bytes,
+            text.len(),
+            "includes the byte order mark"
+        );
+        let params = parsed.entities.get(&1).unwrap().params();
+        assert!(matches!(params.first(), Some(Param::List(points)) if points.len() == 2048));
+        let limits = Limits {
+            bytes_per_param: 2,
+            params: 2048,
+            ..LIMITS
+        };
+        assert_eq!(
+            parse_limited(&text, None, limits).unwrap_err(),
+            Error::TooManyParams { limit: 2048 }
+        );
+        let needed = text.len() * PEAK_PER_BYTE * 2;
+        let limits = Limits {
+            bytes_per_param: 2,
+            memory: needed - 1,
+            ..LIMITS
+        };
+        assert_eq!(
+            parse_limited(&text, None, limits).unwrap_err(),
+            Error::NeedsMemory {
+                needed,
+                available: needed - 1
+            }
+        );
+    }
+
+    #[test]
     fn records_are_counted_against_the_limit() {
         // Empty parts of complex instances hold no parameter but each is a record.
         let t = data("#1=(A()B()C());");
@@ -1464,6 +2080,7 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
                 entities: min(4 * MAX_BYTES / BYTES_PER_RECORD, MAX_COUNT),
                 records: min(4 * MAX_BYTES / BYTES_PER_RECORD, MAX_COUNT),
                 params: min(4 * MAX_BYTES / BYTES_PER_PARAM, MAX_COUNT),
+                bytes_per_param: BYTES_PER_PARAM,
                 memory: usize::MAX,
             }
         );
@@ -1544,6 +2161,7 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
                 entities: old(20_000_000),
                 records: old(20_000_000),
                 params: old(20_000_000),
+                bytes_per_param: BYTES_PER_PARAM,
                 memory: usize::MAX,
             },
         );
@@ -1567,6 +2185,45 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         }
     }
 
+    struct DuplicateProgress {
+        reports: Cell<usize>,
+        cancel_after_first_report: bool,
+    }
+
+    impl Progress for DuplicateProgress {
+        fn cancelled(&self) -> bool {
+            self.cancel_after_first_report && self.reports.get() > 0
+        }
+
+        fn progress(&self, stage: &'static str, done: usize, total: usize) {
+            assert_eq!(stage, "reading");
+            assert!(done <= total);
+            self.reports.set(self.reports.get() + 1);
+        }
+    }
+
+    #[test]
+    fn repeated_instances_still_report_progress_and_allow_cancellation() {
+        let text = data(&"#1=A('repeated instance with enough bytes');".repeat(9000));
+        let watch = DuplicateProgress {
+            reports: Cell::new(0),
+            cancel_after_first_report: false,
+        };
+        let ex = parse_with(&text, Some(&watch)).unwrap();
+        assert_eq!(ex.entities.len(), 1);
+        assert_eq!(ex.duplicates.len(), 8999);
+        assert_eq!(watch.reports.get(), 3);
+        let watch = DuplicateProgress {
+            reports: Cell::new(0),
+            cancel_after_first_report: true,
+        };
+        assert!(matches!(
+            parse_with(&text, Some(&watch)),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(watch.reports.get(), 1);
+    }
+
     #[test]
     fn duplicate_instances_count_against_the_entity_limit() {
         let limits = Limits {
@@ -1577,6 +2234,25 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         assert_eq!(
             parse_limited(&data("#1=A();#1=A();#1=A();"), None, limits).unwrap_err(),
             Error::TooManyEntities { limit: 2 }
+        );
+    }
+
+    #[test]
+    fn duplicate_instances_do_not_suppress_cancellation() {
+        struct Watch(Cell<bool>);
+        impl Progress for Watch {
+            fn cancelled(&self) -> bool {
+                self.0.get()
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {
+                self.0.set(true);
+            }
+        }
+        let text = data(&"#1=IFCCARTESIANPOINT((0.,0.,0.));\n".repeat(4097));
+        let watch = Watch(Cell::new(false));
+        assert_eq!(
+            parse_with(&text, Some(&watch)).unwrap_err(),
+            Error::Cancelled
         );
     }
 }

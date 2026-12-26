@@ -1,0 +1,95 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.rectangle.rounded",
+      "params": {
+        "p0": [
+          "$V",
+          0
+        ],
+        "p1": [
+          "1.5 in",
+          "1 in"
+        ],
+        "radius": "0.1 in"
+      }
+    },
+    "field": ".p0<CornerPoint>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.rectangle.rounded",
+      "params": {
+        "p0": [
+          0,
+          0
+        ],
+        "p1": [
+          "1 in",
+          "1 in"
+        ],
+        "radius": "$V"
+      }
+    },
+    "field": ".radius",
+    "read": {
+      "path": "curves.0.start_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.125,
+        "text": 0.125,
+        "unit": 3.175
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.125
+  }
+]

@@ -31,16 +31,15 @@ use serde_json::{Map, Value, json};
 use super::check::whole;
 use super::config::NameList;
 use super::joints::JointOriginArg;
-use super::motion::require;
 use super::types::{AngleExpr, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, feature_common};
-use crate::cmd::{MAX_SKETCH_ID, SidePoint, SketchFrameId, axes_mask, sketch_frame_id, sketch_key};
+use crate::cmd::{MAX_SKETCH_ID, SNAP_KINDS, SidePoint, SketchFrameId, axes_mask, sketch_frame_id, sketch_key};
 use crate::params::{self, MAX_STRING_LIST};
 
 /// The handler's message for `bodies` left out, `null` or empty.
 const BODIES_MESSAGE: &str = "`bodies` must list the bodies to move";
 
 /// The kinds of snap point `from` and `to` take.
-const SNAPS: [&str; 4] = ["vertex", "edge_mid", "face_center", "circle_center"];
+const SNAPS: [&str; 4] = SNAP_KINDS;
 
 /// The `bodies` schema: one name, or a list of 1 to 10 000.
 fn bodies_schema(_: &mut SchemaGenerator) -> Schema {
@@ -137,12 +136,15 @@ impl JsonSchema for AxesSchema {
     }
 }
 
-/// `bodies` is required, and so is one key for each side.
+/// `bodies` or `body_features` is required, and so is one key for each side.
 fn align_schema(schema: &mut Schema) {
-    require(schema, "bodies");
     // Each side needs one of its four keys; the handler says which, in its own words.
-    let side = |keys: [&str; 4]| json!({"anyOf": keys.iter().map(|k| json!({"required": [k]})).collect::<Vec<_>>()});
-    let sides = [side(["from", "from_face", "from_plane", "from_frame"]), side(["to", "to_face", "to_plane", "to_frame"])];
+    let side = |keys: &[&str]| json!({"anyOf": keys.iter().map(|k| json!({"required": [k]})).collect::<Vec<_>>()});
+    let sides = [
+        side(&["bodies", "body_features"]),
+        side(&["from", "from_face", "from_plane", "from_frame"]),
+        side(&["to", "to_face", "to_plane", "to_frame"]),
+    ];
     match schema.get_mut("allOf") {
         Some(Value::Array(all)) => all.extend(sides),
         _ => {
@@ -155,11 +157,16 @@ fn align_schema(schema: &mut Schema) {
 /// the timeline (one undo step). Each side is one of: a point (`from`, `to`), a planar face
 /// picked by a point on it (`from_face`, `to_face`), a plane (`from_plane`, `to_plane`) or a frame
 /// (`from_frame`, `to_frame`); give one key for each side. A plane or a frame is worked out again
-/// whenever the design changes, so the bodies follow it. Faces, planes and frames also turn the
-/// bodies so that they meet (the first side's face against the second's, or with `flip` side by
-/// side); a point onto a plane moves along the plane's normal. `axes` keeps the move to some
-/// world axes and only goes with two points. Align makes no body, so `body_name` and `body_names`
-/// do nothing here (as for Remove), and `participants` changes nothing in the result.
+/// whenever the design changes, so the bodies follow it. What a side picks decides the way it
+/// faces: a face or a face centre snap its outward normal, a circle centre snap the circle's axis
+/// out of its body, a plane its normal and a frame its z; a vertex, an edge midpoint, the origin
+/// and a bare point face no way. Two sides that face a way turn the bodies so that they meet (the
+/// first against the second, or with `flip` the same way); with one, the bodies keep their turn
+/// and `flip` turns them half round about an axis square to that side's way; with neither, `flip`
+/// is refused. A point onto a plane moves along the plane's normal; against a plane or a frame it
+/// does not turn, unless `flip` turns it over. `axes` keeps the move to some world axes and only
+/// goes with two sides that face no way. Align makes no body, so `body_name` and `body_names` do
+/// nothing here (as for Remove), and `participants` changes nothing in the result.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = align_schema)]
 pub struct AlignParams {
@@ -168,6 +175,9 @@ pub struct AlignParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "bodies_schema")]
     pub bodies: Option<NameList>,
+    /// Upstream features whose live created bodies are aligned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_features: Option<super::types::FeatureRefList<true>>,
     /// Where the move starts, on the bodies. Not read when `from_face` is a point; not with
     /// `from_plane` or `from_frame` (the handler refuses both).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,12 +219,23 @@ pub struct AlignParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FrameSchema")]
     pub to_frame: Option<Value>,
-    /// With faces, planes or frames: true turns the bodies so that the two normals point the same
-    /// way, instead of facing each other. Default: false.
+    /// True turns the bodies over: two sides that face a way point the same way instead of
+    /// facing each other; with one, the bodies turn half round about an axis square to its way.
+    /// Refused when neither side faces a way (two points). Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// True lines up two round sides (circle_center snaps or frames) on the target's
+    /// axis only: the bodies turn and move across the axis onto it, keeping their place along it.
+    /// Default: false (the picked rims meet).
+    #[serde(default)]
+    pub coaxial: Option<bool>,
+    /// Match both frames. Enable source-local X/Y/Z translations, then X/Y/Z turns.
+    /// Omit to keep the shortest normal-only alignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[bool; 6]")]
+    pub match_axes: Option<[bool; 6]>,
     /// Which world axes the offset moves along, with a point on each side: [x, y, z] booleans,
-    /// at least one true. Default: all three. Refused with a face, plane or frame.
+    /// at least one true. Default: all three. Refused with a side that faces a way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "AxesSchema")]
     pub axes: Option<[bool; 3]>,
@@ -303,7 +324,14 @@ impl<'de> Deserialize<'de> for AlignParams {
         let fail = D::Error::custom;
         // In the handler's order: the bodies, the planes, the frames, the two sides' points, the
         // angle and the axes; then `add_feature`'s keys.
-        let bodies = bodies(&m).map_err(fail)?;
+        let body_features = match m.get("body_features") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(super::types::FeatureRefList::<true>::deserialize(v).map_err(|e| fail(whole(format!("`body_features` {e}"))))?),
+        };
+        let bodies = match (m.get("bodies"), &body_features) {
+            (None, Some(_)) => None,
+            _ => Some(bodies(&m).map_err(fail)?),
+        };
         let (from_plane, to_plane) = (plane(&m, "from_plane").map_err(fail)?, plane(&m, "to_plane").map_err(fail)?);
         let (from_frame, to_frame) = (frame(&m, "from").map_err(fail)?, frame(&m, "to").map_err(fail)?);
         let (from, from_face) = side(&m, "from", from_plane.is_some() || from_frame.is_some()).map_err(fail)?;
@@ -312,6 +340,7 @@ impl<'de> Deserialize<'de> for AlignParams {
             None | Some(Value::Null) => None,
             Some(v) => Some(AngleExpr::deserialize(v).map_err(|e| fail(whole(format!("`angle` {e}"))))?),
         };
+        let match_axes = m.get("match_axes").map(<[bool; 6]>::deserialize).transpose().map_err(|e| fail(whole(format!("match_axes {e}"))))?;
         let axes = match m.get("axes") {
             None | Some(Value::Null) => None,
             Some(v) => Some(axes_mask(v).map_err(|why| fail(whole(why)))?),
@@ -320,6 +349,11 @@ impl<'de> Deserialize<'de> for AlignParams {
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(fail(whole("`flip` must be true or false"))),
+        };
+        let coaxial = match m.get("coaxial") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(fail(whole("`coaxial` must be true or false"))),
         };
         // `add_feature` reads `body_names` and `participants` as `string_list` does, whose messages
         // are `NameList`'s, not `FeatureCommon`'s; they are read here, and the rest go to it.
@@ -335,10 +369,23 @@ impl<'de> Deserialize<'de> for AlignParams {
         let mut common = feature_common::<_, FeatureCommon>(Value::Object(m)).map_err(|e| fail(e.to_string()))?;
         let (body_names, participants) = (lists.pop().filter(|l| !l.0.is_empty()), lists.pop().filter(|l| !l.0.is_empty()));
         (common.body_names, common.participants) = (body_names, participants);
-        Ok(AlignParams { bodies: Some(bodies), from, from_face, from_plane, from_frame, to, to_face, to_plane, to_frame, flip, axes, angle, common })
+        Ok(AlignParams {
+            bodies,
+            body_features,
+            from,
+            from_face,
+            from_plane,
+            from_frame,
+            to,
+            to_face,
+            to_plane,
+            to_frame,
+            flip,
+            coaxial,
+            axes,
+            match_axes,
+            angle,
+            common,
+        })
     }
 }
-
-#[cfg(test)]
-#[path = "align_tests.rs"]
-mod tests;

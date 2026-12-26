@@ -5,10 +5,18 @@
 //! resort the host chooses, the CPU rasterizer). Every picture names the renderer that drew it.
 //! Without a renderer, a picture is an error and a save simply has no thumbnail.
 
+mod body_labels;
+
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use solidcraft_viewport::{Camera, Rgb, Scene};
+
+pub use self::body_labels::BodyLabels;
+use self::body_labels::BodyRef;
+use crate::{Session, view};
 
 /// A picture: straight RGBA, rows top to bottom, and the renderer that drew it (`gpu`,
 /// `gpu-software` or `cpu`).
@@ -35,7 +43,21 @@ pub fn warning(renderer: &str) -> Option<&'static str> {
 /// or says why it could not.
 pub type Renderer = dyn Fn(&Scene, &Camera, u32, u32) -> Result<Picture, String> + Send + Sync;
 
+/// A rigid motion for one GPU motion-table slot (`slot`, row-major 3×4 affine matrix).
+pub type SlotMotion = (u32, [[f32; 4]; 3]);
+
+/// An active multi-frame render sequence reusing uploaded GPU scene buffers across frames.
+pub trait Sequence: Send {
+    /// Renders one frame at camera `cam` applying per-slot rigid `motions` and returns a straight-RGBA picture.
+    fn render(&mut self, cam: &Camera, motions: &[SlotMotion]) -> Result<Picture, String>;
+}
+
+/// Starts a multi-frame [`Sequence`] for `scene` at `width` × `height`, or returns `Ok(None)` when
+/// only single-frame rendering (such as the CPU rasterizer) is available.
+pub type SequenceRenderer = dyn Fn(&Scene, u32, u32) -> Result<Option<Box<dyn Sequence>>, String> + Send + Sync;
+
 static RENDERER: RwLock<Option<Arc<Renderer>>> = RwLock::new(None);
+static SEQUENCE_RENDERER: RwLock<Option<Arc<SequenceRenderer>>> = RwLock::new(None);
 
 /// Make `renderer` draw this process's headless pictures (replacing any installed before).
 pub fn install(renderer: Arc<Renderer>) {
@@ -43,6 +65,25 @@ pub fn install(renderer: Arc<Renderer>) {
         *r = Some(renderer);
     }
     coming(false);
+}
+
+/// Install a multi-frame GPU sequence renderer alongside the single-frame [`Renderer`].
+pub fn install_sequence(renderer: Arc<SequenceRenderer>) {
+    if let Ok(mut r) = SEQUENCE_RENDERER.write() {
+        *r = Some(renderer);
+    }
+}
+
+/// Remove any installed sequence renderer (used when falling back to the CPU rasterizer).
+pub fn clear_sequence() {
+    if let Ok(mut r) = SEQUENCE_RENDERER.write() {
+        *r = None;
+    }
+}
+
+/// The installed sequence renderer, if any.
+pub fn installed_sequence() -> Option<Arc<SequenceRenderer>> {
+    SEQUENCE_RENDERER.read().ok().and_then(|r| r.clone())
 }
 
 /// Whether a renderer is being set up, and the waiters for it ([`wait_for_renderer`]).
@@ -154,12 +195,84 @@ pub fn png(scene: &Scene, cam: &Camera, width: u32, height: u32) -> Result<Png, 
     png_with(installed().as_deref(), scene, cam, width, height)
 }
 
+/// Draw a model scene and identify the shown bodies in its image. The scene must come from
+/// the model scene helpers in [`view`] for this session and camera.
+pub fn png_with_body_labels(
+    session: &Session,
+    scene: &mut Scene,
+    cam: &Camera,
+    width: u32,
+    height: u32,
+    transparent: bool,
+) -> Result<(Png, BodyLabels), String> {
+    let world = session.world_state().map_err(|e| e.to_string())?;
+    let bodies = snapshot_body_refs(session, &world)?;
+    // The scene draws the welds' beads after the bodies. A bead is no body: it covers what is
+    // behind it and gets no label.
+    let drawn = session.drawn_world_state().map_err(|e| e.to_string())?;
+    if view::visible_body_meshes(session, &drawn).count() != scene.meshes.len() {
+        return Err("the scene meshes do not match the design's shown bodies".into());
+    }
+    let mut visibility = solidcraft_viewport::mesh_visibility(scene, cam, width as usize, height as usize)?;
+    visibility.truncate(bodies.len());
+    let renderer = installed();
+    let Picture { mut rgba, renderer } = if transparent {
+        rgba_transparent_with(renderer.as_deref(), scene, cam, width, height)?
+    } else {
+        rgba_with(renderer.as_deref(), scene, cam, width, height)?
+    };
+    let labels = body_labels::overlay(&mut rgba, width, height, bodies, &visibility)?;
+    let bytes = solidcraft_viewport::png(width as usize, height as usize, rgba).ok_or_else(|| "PNG encoding failed".to_string())?;
+    Ok((Png { bytes, renderer }, labels))
+}
+
+fn snapshot_body_refs(session: &Session, world: &solidcraft_doc::ModelState) -> Result<Vec<BodyRef>, String> {
+    // The document walks the same placements in world body order. A move or pose changes
+    // their transforms, while each body's path and the occurrence at its end stay the same.
+    let paths = solidcraft_doc::world_body_paths(&session.doc, &session.model.state());
+    if paths.len() != world.bodies.len() {
+        return Err("the placement paths do not match the design's world bodies".into());
+    }
+    let names: HashMap<_, _> = session.doc.occurrences.iter().map(|occurrence| (occurrence.id, occurrence.name.as_str())).collect();
+    view::visible_body_meshes(session, world)
+        .map(|(index, body)| {
+            let path = &paths[index];
+            let name = path.last().map(|id| names.get(id).ok_or("the body's placement has no occurrence name")).transpose()?;
+            Ok(BodyRef { body: body.name.clone(), occurrence: name.map(|_| path.clone()), occurrence_name: name.map(|name| (*name).to_owned()) })
+        })
+        .collect()
+}
+
+impl BodyLabels {
+    /// Add the body-label metadata to a model render's JSON reply.
+    pub fn write_to(&self, reply: &mut Value) {
+        if let Some(fields) = reply.as_object_mut() {
+            fields.insert("labels".into(), json!("bodies"));
+            fields.insert("labelled".into(), json!(self.labelled));
+            fields.insert("unlabelled".into(), json!(self.unlabelled));
+            fields.insert("hidden".into(), json!(self.hidden));
+        }
+    }
+}
+
 /// [`rgba`] with `renderer` instead of the installed one.
 pub fn rgba_with(renderer: Option<&Renderer>, scene: &Scene, cam: &Camera, width: u32, height: u32) -> Result<Picture, String> {
     let renderer = renderer.ok_or("no renderer is installed to draw pictures in this process")?;
     let drawing = GATE.enter()?;
     let picture = renderer(scene, cam, width, height)?;
     drop(drawing);
+    validate_picture(picture, width, height)
+}
+
+/// Render one frame of an active [`Sequence`] with gate tracking and size validation.
+pub fn render_sequence_frame(seq: &mut dyn Sequence, cam: &Camera, motions: &[SlotMotion], width: u32, height: u32) -> Result<Picture, String> {
+    let drawing = GATE.enter()?;
+    let picture = seq.render(cam, motions)?;
+    drop(drawing);
+    validate_picture(picture, width, height)
+}
+
+fn validate_picture(picture: Picture, width: u32, height: u32) -> Result<Picture, String> {
     if picture.rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
         return Err(format!("the renderer returned {} bytes for {width} × {height} pixels", picture.rgba.len()));
     }
@@ -180,11 +293,16 @@ pub fn png_with(renderer: Option<&Renderer>, scene: &Scene, cam: &Camera, width:
 /// pixel's alpha recovered from the difference ([`solidcraft_viewport::unblend`]). Straight RGBA:
 /// alpha 0 where nothing is drawn, 255 on an opaque body, in between on anti-aliased edges,
 /// see-through bodies and faded lines. Any renderer, at the cost of two drawings.
-/// `scene.background` is put back as it was, also on an error.
+/// `scene.background`, its middle colour and `scene.transparent` are put back as they were, also on
+/// an error.
 pub fn rgba_transparent_with(renderer: Option<&Renderer>, scene: &mut Scene, cam: &Camera, width: u32, height: u32) -> Result<Picture, String> {
-    let keep = scene.background;
+    // A middle colour is painted over the plain backdrop, so it goes too.
+    let keep = (scene.background, scene.background_middle.take(), scene.transparent);
+    // A scene left marked transparent is drawn with no backdrop at all, so both drawings would be
+    // over black and unblend to an opaque black background.
+    scene.transparent = false;
     let drawn = over_black_and_white(renderer, scene, cam, width, height);
-    scene.background = keep;
+    (scene.background, scene.background_middle, scene.transparent) = keep;
     let (over_black, mut over_white) = drawn?;
     solidcraft_viewport::unblend(&mut over_white.rgba, &over_black.rgba);
     Ok(over_white)
@@ -226,6 +344,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snapshot_names_a_nested_body_beyond_ten_thousand_placements() {
+        use solidcraft_doc::{Component, IDENTITY, Occurrence};
+
+        let mut session = Session::default();
+        session.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "body_name": "Root"})).unwrap();
+        let outer = session.execute("component.create", &json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+        let inner = session.execute("component.create", &json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+        session.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "body_name": "Pin", "operation": "new"})).unwrap();
+        let doc = session.doc_mut();
+        let empty = 100_000;
+        doc.components.push(Component { id: empty, name: "Empty".into(), ..Component::default() });
+        doc.occurrences.splice(
+            ..0,
+            (1_000..11_000).map(|id| Occurrence {
+                id,
+                component: empty,
+                parent: 0,
+                name: format!("Empty {id}"),
+                transform: IDENTITY,
+                base_transform: None,
+                grounded: false,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            }),
+        );
+
+        let placement = session.occurrence_placement(&[outer, inner]).unwrap();
+        let world = session.world_state().unwrap();
+        let refs = snapshot_body_refs(&session, &world).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0], BodyRef { body: "Root".into(), occurrence: None, occurrence_name: None });
+        assert_eq!(
+            refs[1],
+            BodyRef { body: placement.bodies[0].world.clone(), occurrence: Some(vec![outer, inner]), occurrence_name: Some(placement.name) },
+        );
+    }
+
+    #[test]
     fn without_a_renderer_a_picture_is_an_error_not_a_crash() {
         let e = png_with(None, &Scene::default(), &Camera::default(), 16, 16).err().unwrap();
         assert!(e.contains("no renderer"), "{e}");
@@ -240,6 +396,37 @@ mod tests {
         assert!(png.bytes.starts_with(b"\x89PNG"));
         assert_eq!(png.renderer, "cpu");
         assert_eq!((warning("cpu"), warning("gpu"), warning("gpu-software")), (Some(CPU_WARNING), None, None));
+    }
+
+    /// A weld's bead is drawn after the bodies and is no body: a labelled picture of a welded
+    /// design labels the two plates and nothing else.
+    #[test]
+    fn a_labelled_picture_of_a_welded_design_labels_the_bodies_and_not_the_bead() {
+        let mut session = Session::default();
+        for (name, corner, size) in [("Plate", [-50, -30, -8], [100, 60, 8]), ("Stem", [-50, -4, 0], [100, 8, 40])] {
+            let [length, width, height] = size;
+            let params = json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name, "operation": "new"});
+            session.execute("solid.box", &params).unwrap();
+        }
+        let world = session.world_state().unwrap();
+        let face = |name: &str, normal: [f64; 3], at: [f64; 3]| {
+            let body = &world.body(name).unwrap().body;
+            let level = |f| body.face_square_level(f, normal.into(), at.into()).unwrap();
+            let index = (0..body.face_count()).find(|&f| level(f).is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+            json!({"face": at, "body": name, "index": index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        session.execute("weld.create", &json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": line}})).unwrap();
+
+        let cam = Camera::default();
+        let mut scene = view::scene(&session, &cam).unwrap();
+        assert_eq!(scene.meshes.len(), 3, "the two plates and the bead are drawn");
+        install_test_renderer();
+        let (_, labels) = png_with_body_labels(&session, &mut scene, &cam, 320, 200, false).unwrap();
+        let mut named: Vec<&str> = labels.labelled.iter().map(|l| l.body.body.as_str()).collect();
+        named.sort_unstable();
+        assert_eq!(named, ["Plate", "Stem"]);
+        assert_eq!((labels.unlabelled, labels.hidden), (Vec::new(), Vec::new()));
     }
 
     /// The desktop app shows its start page while its renderer is still being set up: a picture
@@ -290,21 +477,28 @@ mod tests {
     #[test]
     fn a_transparent_picture_is_clear_around_an_opaque_model_and_puts_the_background_back() {
         let stand_in: &Renderer = &|scene, _, w, h| {
-            let Some((Rgb(r, g, b), _)) = scene.background else { return Err("no backdrop".into()) };
+            if scene.background_middle.is_some() {
+                return Err("the middle colour is still set".into());
+            }
+            // A transparent scene has no backdrop to the real renderers.
+            let backdrop = scene.background.filter(|_| !scene.transparent);
+            let Some((Rgb(r, g, b), _)) = backdrop else { return Err("no backdrop".into()) };
             let mut rgba = [r, g, b, 255].repeat((w * h) as usize);
             let half = |model: u8, backdrop: u8| ((u16::from(model) + u16::from(backdrop)) / 2) as u8;
             rgba[..8].copy_from_slice(&[200, 30, 30, 255, half(200, r), half(30, g), half(30, b), 255]);
             Ok(Picture { rgba, renderer: "gpu" })
         };
         let gradient = Some((Rgb(10, 20, 30), Rgb(40, 50, 60)));
-        let mut scene = Scene { background: gradient, ..Default::default() };
+        let middle = Some(Rgb(70, 80, 90));
+        let mut scene = Scene { background: gradient, background_middle: middle, transparent: true, ..Default::default() };
         let picture = rgba_transparent_with(Some(stand_in), &mut scene, &Camera::default(), 4, 2).unwrap();
         assert_eq!(picture.renderer, "gpu");
         assert_eq!(picture.rgba[..4], [200, 30, 30, 255], "the model: opaque, its own colour");
         assert_eq!(picture.rgba[4..8], [199, 30, 30, 128], "the edge: half opaque, the model's colour");
         assert!(picture.rgba[8..].chunks(4).all(|p| p == [0, 0, 0, 0]), "nothing drawn: clear");
-        assert_eq!(scene.background, gradient);
+        assert_eq!((scene.background, scene.background_middle), (gradient, middle));
+        assert!(scene.transparent);
         assert!(rgba_transparent_with(None, &mut scene, &Camera::default(), 4, 2).is_err());
-        assert_eq!(scene.background, gradient, "put back after an error too");
+        assert_eq!((scene.background, scene.background_middle), (gradient, middle), "put back after an error too");
     }
 }

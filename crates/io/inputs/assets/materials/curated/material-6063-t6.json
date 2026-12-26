@@ -1,0 +1,162 @@
+{
+  "id": "material-6063-t6",
+  "look": "appearance-aluminum-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "6063-T6",
+    "family": "metal",
+    "description": "Hydro Innovation & Technology, Finspång, Sweden. Note 2: the properties are EN 755-2:2016 minimums for extruded profiles, unless marked otherwise. Note 3: where a cross section has several thicknesses, the lowest specified value holds for the whole section. Note 5 on the physical table: typical values at room temperature, 20 °C, from MNC Handbok nr 12 (version 2, SIS, 1989). Hardness: \"Brinell hardness values for information only\". The card keeps the first printed thickness band and the A elongation.\nNo allowed page gave a Poisson's ratio for this alloy, so the modulus is a tensile modulus.\nThe T6 rows print \"T6a\": note a, \"Properties may be obtained by press quenching\".",
+    "designations": [
+      "EN AW-6063",
+      "AlMg0.7Si"
+    ],
+    "sources": [
+      {
+        "id": "NEW-9",
+        "title": "Hydro, \"Technical datasheet - Extruded products, Alloy EN AW-6063 [AlMg0.7Si]\", Hydro 6063_Rev.4-03/2023",
+        "kind": "public_reference",
+        "license": "Facts cited from Hydro's public page; the page is not copied or redistributed.",
+        "reference": "https://hydro.com/globalassets/08-about-hydro/hydro-worldwide/austria/nenzing/alloy-data-sheets/hydro-en-aw-6063.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 170000000
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "extruded profile, note 2; Rp0.2; T6a; t ≤ 10"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 215000000
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "extruded profile, note 2; T6a; t ≤ 10"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.08
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "A; extruded profile; T6a; t ≤ 10"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 75
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"HBW c TYPICAL VALUE\"; \"for information only\"; T6a; t ≤ 10 and 10 < t ≤ 25; extruded profile"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 69000000000
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "printed label not quoted in the values file (its quote cell reads \"E 69 GPa\"); note 5, room temperature 20°C"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2700
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "note 5, room temperature 20°C"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 901
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "note 5, room temperature 20°C"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000235,
+            0.0000235,
+            0.0000235
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "note 5, room temperature 20°C"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            201,
+            201,
+            201
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-9",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "conductivity cell \"T6 | 201\"; note 5, room temperature 20°C"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::bom::{self, Bom, Group, Mass, Request, Tree, Unknown, View};
 
 use crate::Session;
@@ -71,6 +72,222 @@ fn flat_counts_parts_through_subassemblies_and_top_counts_children() {
     let hinge = run(&mut s, "assembly.bom", json!({"component": "Hinge"}));
     assert_eq!(summary(&hinge), [("PN-040".into(), "Pin".into(), 1)]);
     assert_eq!(s.undo.len(), undo, "the bill of materials only reads");
+}
+
+/// A plate, and a bolt of two bodies (a head and a shank) placed once: the seed placement that body
+/// patterns and mirrors in the assembly repeat. The bolt's occurrence and component.
+fn bolted() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 3, "corner": [0, 0, -20]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let made = run(&mut s, "component.create", json!({"name": "Bolt"}));
+    let (bolt, component) = (made["occurrence"].as_u64().unwrap(), made["component"].as_u64().unwrap());
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 4, "base": [10, 10, 0], "operation": "new", "body_name": "Head"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 12, "base": [10, 10, -12], "operation": "new", "body_name": "Shank"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Bolt", "part_number": "BOLT-M4"}));
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "part_number": "PL-100"}));
+    (s, bolt, component)
+}
+
+/// The bolts and plates a list counts.
+fn bolts_and_plates(bolts: u64) -> [(String, String, u64); 2] {
+    [("BOLT-M4".into(), "Bolt".into(), bolts), ("PL-100".into(), "Plate".into(), 1)]
+}
+
+/// The bodies the bolt owns: its own two and the copies that joined it.
+fn bolt_bodies(s: &Session, component: u64) -> usize {
+    let state = s.model.state();
+    s.doc.model_body_components(&state).into_iter().filter(|c| *c == component).count()
+}
+
+/// Copies a body pattern in the assembly makes of a placed part's bodies, through its placement, are
+/// more of that part (one seed bolt and its copies as bodies): every view counts them, and the
+/// bolt's row still weighs one bolt.
+#[test]
+fn a_body_pattern_of_a_placed_part_counts_each_copy_as_a_part() {
+    let (mut s, bolt, component) = bolted();
+    let before = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(summary(&before), bolts_and_plates(1), "{before}");
+    let one_bolt = grams(&before["rows"][0]).unwrap();
+    let total = |r: &Value| r["total_mass_g"].as_f64().unwrap();
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20}),
+    );
+    assert_eq!(bolt_bodies(&s, component), 8, "the copies joined the bolt, placed once");
+    for levels in ["flat", "top", "all"] {
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels, "mass": true}));
+        assert_eq!(summary(&r), bolts_and_plates(4), "{levels}: {r}");
+        assert_eq!(r["total_occurrences"], 5, "{levels}: {r}");
+        assert_eq!(grams(&r["rows"][0]), Some(one_bolt), "{levels}: one bolt weighs one bolt: {r}");
+        let more = total(&r) - total(&before);
+        assert!((more - 3.0 * one_bolt).abs() <= 1e-6 * total(&r), "{levels}: the assembly weighs three bolts more: {r}");
+    }
+}
+
+/// A mirror of a placed part's bodies through its placement is one more of the part, and a pattern of
+/// the part's bodies and of that mirror image counts each copy of a copy for the body first copied.
+#[test]
+fn a_body_mirror_of_a_placed_part_counts_its_image_as_a_part() {
+    let (mut s, bolt, component) = bolted();
+    let mirror =
+        run(&mut s, "solid.mirror", json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "plane": "YZ"}))["feature"].as_u64().unwrap();
+    assert_eq!(bolt_bodies(&s, component), 4, "the images joined the bolt, placed once");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(summary(&r), bolts_and_plates(2), "{r}");
+    assert_eq!(r["total_occurrences"], 3, "{r}");
+
+    let images: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mirror).map(|b| b.name.clone()).collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+    let bodies: Vec<&str> = ["Head", "Shank"].into_iter().chain(images.iter().map(String::as_str)).collect();
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": bodies, "placements": [[bolt], [bolt], [bolt], [bolt]], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}),
+    );
+    assert_eq!(bolt_bodies(&s, component), 8);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(summary(&r), bolts_and_plates(4), "{r}");
+}
+
+/// A plate, and a bracket of one body placed once: an L of two legs, and with `handed` a third leg
+/// sideways, so that no plane mirrors it onto itself (a left-hand bracket). The bracket's occurrence.
+fn bracketed(handed: bool) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 3, "corner": [0, 0, -20]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 6, "height": 6, "corner": [10, 10, 0], "body_name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 15, "corner": [10, 10, 0], "operation": "join", "targets": ["Bracket"]}));
+    if handed {
+        run(&mut s, "solid.box", json!({"length": 6, "width": 25, "height": 6, "corner": [10, 10, 0], "operation": "join", "targets": ["Bracket"]}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Bracket", "part_number": "BR-40"}));
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "part_number": "PL-100"}));
+    (s, bracket)
+}
+
+/// A mirror image of a handed part is its other hand, another part (a left and a right bracket): the
+/// bracket counts once, its image staying one of its bodies as before. A bracket that is its own
+/// mirror image (a plain L, symmetric about its mid-width) counts its image as one more. Either way
+/// the assembly weighs both.
+#[test]
+fn a_body_mirror_of_a_handed_part_is_not_counted_as_the_part() {
+    let brackets = |n: u64| -> [(String, String, u64); 2] { [("BR-40".into(), "Bracket".into(), n), ("PL-100".into(), "Plate".into(), 1)] };
+    let total = |r: &Value| r["total_mass_g"].as_f64().unwrap();
+    for (handed, count) in [(true, 1), (false, 2)] {
+        let (mut s, bracket) = bracketed(handed);
+        let before = run(&mut s, "assembly.bom", json!({"mass": true}));
+        assert_eq!(summary(&before), brackets(1), "handed {handed}: {before}");
+        let one = grams(&before["rows"][0]).unwrap();
+        run(&mut s, "solid.mirror", json!({"bodies": ["Bracket"], "placements": [[bracket]], "plane": "YZ"}));
+        for levels in ["flat", "top", "all"] {
+            let r = run(&mut s, "assembly.bom", json!({"levels": levels, "mass": true}));
+            assert_eq!(summary(&r), brackets(count), "handed {handed}, {levels}: {r}");
+            assert_eq!(r["total_occurrences"], count + 1, "handed {handed}, {levels}: {r}");
+            let row = grams(&r["rows"][0]).unwrap();
+            let expected_row = if handed { 2.0 * one } else { one };
+            assert!((row - expected_row).abs() <= 1e-6 * expected_row, "handed {handed}, {levels}: row {row}, expected {expected_row}: {r}");
+            let more = total(&r) - total(&before);
+            assert!((more - one).abs() <= 1e-6 * total(&r), "handed {handed}, {levels}: the assembly weighs one bracket more: {r}");
+        }
+    }
+}
+
+/// Copies a part's own features make of its bodies are part of its design (a part of several bodies),
+/// not more of it: the bill of materials counts the part as placed, as with no copy at all.
+#[test]
+fn a_parts_own_body_pattern_leaves_its_count() {
+    let (mut s, _, component) = bolted();
+    run(&mut s, "component.activate", json!({"component": "Bolt"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Head", "Shank"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert_eq!(bolt_bodies(&s, component), 6);
+    for levels in ["flat", "top", "all"] {
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels}));
+        assert_eq!(summary(&r), bolts_and_plates(1), "{levels}: {r}");
+        assert_eq!(r["total_occurrences"], 2, "{levels}: {r}");
+    }
+}
+
+/// A mirrored copy given a different material from its seed is not physically the same part: the
+/// copies stay as bodies so the bill of materials and `total_mass_g` report every body's real mass.
+#[test]
+fn a_mirrored_copy_with_another_material_keeps_its_own_mass() {
+    let (mut s, bolt, component) = bolted();
+    let total = |r: &Value| r["total_mass_g"].as_f64().unwrap();
+    let real_mass = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| b.volume().unwrap() * s.doc.density(&b.name) / 1000.0).sum() };
+    let bolt_real_mass = |s: &Session| -> f64 {
+        let state = s.model.state();
+        state
+            .bodies
+            .iter()
+            .zip(s.doc.model_body_components(&state))
+            .filter(|(_, owner)| *owner == component)
+            .map(|(b, _)| b.volume().unwrap() * s.doc.density(&b.name) / 1000.0)
+            .sum()
+    };
+    let mirror =
+        run(&mut s, "solid.mirror", json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "plane": "YZ"}))["feature"].as_u64().unwrap();
+    let images: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mirror).map(|b| b.name.clone()).collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+
+    let same = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(summary(&same), bolts_and_plates(2), "{same}");
+    let two_same_mass = total(&same);
+
+    // Give one mirror image another material: the copies are no longer identical to the seed.
+    run(&mut s, "material.assign", json!({"bodies": [images[0].as_str()], "material": "Aluminum"}));
+    let expected_total = real_mass(&s);
+    let expected_bolt = bolt_real_mass(&s);
+    assert!((expected_total - two_same_mass).abs() > 1e-3, "aluminum must change the real mass");
+    for levels in ["flat", "top", "all"] {
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels, "mass": true}));
+        assert_eq!(summary(&r), bolts_and_plates(1), "{levels}: {r}");
+        assert_eq!(r["total_occurrences"], 2, "{levels}: {r}");
+        assert!((total(&r) - expected_total).abs() <= 1e-6 * expected_total, "{levels}: expected {expected_total}, got {r}");
+        let row_mass = r["rows"][0]["mass_g"].as_f64().unwrap();
+        assert!((row_mass - expected_bolt).abs() <= 1e-6 * expected_bolt, "{levels}: expected bolt {expected_bolt}, got {r}");
+        let material = r["rows"][0]["material"].as_str().unwrap();
+        assert!(material.contains("Aluminum") && material.contains("Default"), "{levels}: {r}");
+    }
+
+    // Matching the seed's material to the mirror images makes them identical parts again.
+    run(&mut s, "material.assign", json!({"bodies": ["Head", "Shank", images[0].as_str(), images[1].as_str()], "material": "Aluminum"}));
+    let matched_total = real_mass(&s);
+    let matched = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(summary(&matched), bolts_and_plates(2), "{matched}");
+    assert_eq!(matched["total_occurrences"], 3, "{matched}");
+    assert!((total(&matched) - matched_total).abs() <= 1e-6 * matched_total, "expected {matched_total}, got {matched}");
+}
+
+/// A mirrored copy given its own body appearance is no longer identical to its seed and stays as a
+/// body; clearing the override or giving the same appearance to seed and copy counts them again.
+#[test]
+fn a_mirrored_copy_with_another_appearance_stays_as_bodies() {
+    let (mut s, bolt, _) = bolted();
+    let mirror =
+        run(&mut s, "solid.mirror", json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "plane": "YZ"}))["feature"].as_u64().unwrap();
+    let images: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mirror).map(|b| b.name.clone()).collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), bolts_and_plates(2));
+
+    run(&mut s, "appearance.assign", json!({"bodies": [images[0].as_str()], "color": "#cc3300"}));
+    let overridden = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(summary(&overridden), bolts_and_plates(1), "{overridden}");
+    assert_eq!(overridden["total_occurrences"], 2, "{overridden}");
+
+    run(&mut s, "appearance.assign", json!({"bodies": [images[0].as_str()]}));
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), bolts_and_plates(2));
+
+    // Painting the seed propagates to its mirror image, so both still match.
+    run(&mut s, "appearance.assign", json!({"bodies": ["Head"], "color": "#2255aa"}));
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), bolts_and_plates(2));
 }
 
 #[test]
@@ -177,6 +394,50 @@ fn inserted_design_carries_its_part_properties_into_the_bom() {
         assert_eq!(bom["rows"][0]["part_number"], "PL-6624");
         assert_eq!(bom["rows"][0]["description"], "Assembly-specific description");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn insert_design_copies_root_properties() {
+    let dir = scratch("insert-design-properties");
+    let source = dir.join("plate.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "component.create", json!({"name": "Plate"}));
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 3}));
+    run(&mut part, "component.metadata.set", json!({"component": "Plate", "properties": {"drawing_number": "R-77", "supplier": "ACME"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": source, "name": "Plate"}));
+    let component = inserted["component"].as_u64().unwrap();
+    let props = run(&mut s, "component.metadata", json!({"component": component}));
+    assert_eq!(props["properties"], json!({"drawing_number": "R-77", "supplier": "ACME"}), "{props}");
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(bom["rows"][0]["properties"]["drawing_number"], "R-77", "{bom}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_links_copies_root_properties() {
+    let dir = scratch("update-links-properties");
+    let source = dir.join("plate.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "component.create", json!({"name": "Plate"}));
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 3}));
+    run(&mut part, "component.metadata.set", json!({"component": "Plate", "properties": {"drawing_number": "R-77"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": source, "name": "Plate"}));
+    let component = inserted["component"].as_u64().unwrap();
+    assert_eq!(run(&mut s, "component.metadata", json!({"component": component}))["properties"]["drawing_number"], "R-77");
+
+    run(&mut part, "component.metadata.set", json!({"component": "Plate", "properties": {"drawing_number": "R-78", "supplier": "ACME"}}));
+    run(&mut part, "file.save", json!({"path": source}));
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["Plate"]), "{updated}");
+    let props = run(&mut s, "component.metadata", json!({"component": component}));
+    assert_eq!(props["properties"], json!({"drawing_number": "R-77", "supplier": "ACME"}), "{props}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -301,6 +562,156 @@ fn a_part_a_configuration_switches_off_leaves_the_bill_of_materials() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #32620: the linked design's active row switches the pin off in every placement of the link.
+/// A genuinely empty component is still a part, even though neither it nor the pin has a body.
+#[test]
+fn a_linked_assembly_counts_only_the_parts_its_configuration_leaves_on() {
+    let dir = scratch("linked-suppression");
+    let (unit, parent) = (dir.join("unit.sc"), dir.join("parent.sc"));
+    let mut source = assembly();
+    run(&mut source, "component.create", json!({"name": "Empty", "activate": false}));
+    run(&mut source, "component.metadata.set", json!({"component": "Empty", "part_number": "EM-1"}));
+    let pin = source.doc.find_component("Pin").unwrap();
+    let cylinder = source.doc.features.iter().find(|f| f.component == pin).map(|f| f.name.clone()).unwrap();
+    run(&mut source, "config.configure", json!({"features": [cylinder]}));
+    run(&mut source, "config.row", json!({"name": "No pins", "values": {format!("suppress:{cylinder}"): true}}));
+    run(&mut source, "config.activate", json!({"row": "No pins"}));
+    run(&mut source, "file.save", json!({"path": unit}));
+
+    let counts = |s: &mut Session, levels: &str, show: bool| {
+        let bom = run(s, "assembly.bom", json!({"levels": levels, "show_suppressed_parts": show}));
+        summary(&bom).into_iter().map(|(part, _, count)| (part, count)).collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert!(!counts(&mut source, "all", false).contains_key("PN-040"));
+    let mut host = Session::default();
+    let link = run(&mut host, "component.insert_design", json!({"path": unit, "structure": true}));
+    for x in [200, 400, 600] {
+        run(&mut host, "occurrence.copy", json!({"component": link["component"], "translate": [x, 0, 0]}));
+    }
+    let all = counts(&mut host, "all", false);
+    assert!(!all.contains_key("PN-040"), "{all:?}");
+    assert!(all.contains_key("EM-1"));
+    assert!(counts(&mut host, "all", true).contains_key("PN-040"));
+    // Four units, with three plates, two hinges holding one pin each and one empty part per unit.
+    let flat = counts(&mut host, "flat", false);
+    assert_eq!((flat["PL-100"], flat["EM-1"]), (12, 4));
+    assert!(!flat.contains_key("PN-040"));
+    assert_eq!(counts(&mut host, "flat", true)["PN-040"], 8);
+
+    // Reopening, and linking the parent one level deeper, both preserve the choice.
+    run(&mut host, "file.save", json!({"path": parent}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": parent}));
+    assert_eq!(counts(&mut back, "flat", false), flat);
+    let mut outer = Session::default();
+    run(&mut outer, "component.insert_design", json!({"path": parent, "structure": true}));
+    assert_eq!(counts(&mut outer, "flat", false), flat);
+    assert_eq!(counts(&mut outer, "flat", true)["PN-040"], 8);
+
+    run(&mut source, "config.activate", json!({"row": "Default"}));
+    run(&mut source, "file.save", json!({}));
+    run(&mut back, "component.update_links", json!({}));
+    assert_eq!(counts(&mut back, "flat", false)["PN-040"], 8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #33720: suppressing a linked subassembly takes it and every part in it out of each list and the
+/// weight, by hand or by a configuration row; a part this design put into it still counts.
+#[test]
+fn a_suppressed_linked_subassembly_leaves_the_bill_of_materials_with_its_parts() {
+    let dir = scratch("suppressed-link");
+    let (unit, part, parent) = (dir.join("unit.sc"), dir.join("part.sc"), dir.join("parent.sc"));
+    run(&mut assembly(), "file.save", json!({"path": unit}));
+    let mut single = Session::default();
+    run(&mut single, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut single, "file.save", json!({"path": part}));
+
+    let mut host = Session::default();
+    let sub = run(&mut host, "component.insert_design", json!({"path": unit, "structure": true, "name": "SUB"}));
+    run(&mut host, "component.insert_design", json!({"path": part, "name": "PB", "translate": [300, 0, 0]}));
+    let list = |s: &mut Session, levels: &str, show: bool| summary(&run(s, "assembly.bom", json!({"levels": levels, "show_suppressed_parts": show})));
+    let every = ["top", "flat", "all"];
+    let before = every.map(|levels| list(&mut host, levels, false));
+    let pb = vec![(String::new(), "PB".to_string(), 1)];
+    assert_eq!(before[0], [pb[0].clone(), (String::new(), "SUB".into(), 1)]);
+    assert_eq!(before[1], [("PL-100".into(), "Plate".into(), 3), ("PN-040".into(), "Pin".into(), 2), pb[0].clone()]);
+
+    run(&mut host, "timeline.suppress", json!({"features": ["SUB"], "suppressed": true}));
+    assert_eq!(every.map(|levels| list(&mut host, levels, false)), [pb.clone(), pb.clone(), pb.clone()]);
+    assert_eq!(every.map(|levels| list(&mut host, levels, true)), before, "shown as placed");
+    let weighed = run(&mut host, "assembly.bom", json!({"levels": "top", "mass": true}));
+    assert_eq!(weighed["rows"][0]["mass_g"], weighed["total_mass_g"], "{weighed}");
+
+    // Saved and opened again, and switched back on.
+    run(&mut host, "file.save", json!({"path": parent}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": parent}));
+    assert_eq!(list(&mut back, "flat", false), pb);
+    run(&mut back, "timeline.suppress", json!({"features": ["SUB"], "suppressed": false}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), before);
+
+    // A configuration row that suppresses both inserts leaves nothing.
+    run(&mut back, "config.configure", json!({"features": ["SUB", "PB"]}));
+    run(&mut back, "config.row", json!({"name": "Bare", "values": {"suppress:SUB": true, "suppress:PB": true}}));
+    run(&mut back, "config.activate", json!({"row": "Bare"}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), [vec![], vec![], vec![]]);
+    run(&mut back, "config.activate", json!({"row": "Default"}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), before);
+
+    // A part of this design's own inside the suppressed subassembly is still there.
+    run(&mut host, "component.create", json!({"name": "Extra", "parent": sub["component"]}));
+    run(&mut host, "solid.box", json!({"length": 5, "width": 5, "height": 5, "component": "Extra"}));
+    let extra = (String::new(), "Extra".to_string(), 1);
+    assert_eq!(list(&mut host, "flat", false), [extra.clone(), pb[0].clone()]);
+    assert_eq!(list(&mut host, "top", false), [pb[0].clone(), (String::new(), "SUB".into(), 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #32620: a parent saved before links recorded suppressions has the placements but cannot
+/// tell which parts the source switched off until Update Links reads it, even with no file change.
+#[test]
+fn an_old_link_warns_about_missing_suppressions_until_update_links_reads_the_same_source() {
+    let dir = scratch("old-linked-suppression");
+    let (unit, parent) = (dir.join("unit.sc"), dir.join("parent.json"));
+    let mut source = assembly();
+    let pin = source.doc.find_component("Pin").unwrap();
+    let cylinder = source.doc.features.iter().find(|f| f.component == pin).unwrap().id;
+    run(&mut source, "timeline.suppress", json!({"feature": cylinder, "suppressed": true}));
+    run(&mut source, "file.save", json!({"path": unit}));
+
+    let mut host = Session::default();
+    let top = run(&mut host, "component.insert_design", json!({"path": unit, "structure": true}))["component"].as_u64().unwrap();
+    let mut design = serde_json::to_value(&*host.doc).unwrap();
+    let tree = &mut design["links"][top.to_string()]["tree"];
+    assert!(tree.as_object_mut().unwrap().remove("suppressing").is_some());
+    std::fs::write(&parent, serde_json::to_vec(&design).unwrap()).unwrap();
+
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": parent}));
+    let before = run(&mut back, "assembly.bom", json!({"levels": "all"}));
+    assert!(summary(&before).iter().any(|(number, _, count)| number == "PN-040" && *count == 2), "{before}");
+    let note = before["warnings"][0].as_str().unwrap_or_default();
+    assert!(note.contains("unit") && note.contains("not recorded") && note.contains("Update Links"), "{before}");
+    let updated = run(&mut back, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["unit"]), "{updated}");
+    let after = run(&mut back, "assembly.bom", json!({"levels": "all"}));
+    assert!(after.get("warnings").is_none(), "{after}");
+    assert!(!summary(&after).iter().any(|(number, _, _)| number == "PN-040"), "{after}");
+
+    // A recorded empty set is different from no record, including after saving and reopening.
+    run(&mut source, "timeline.suppress", json!({"feature": cylinder, "suppressed": false}));
+    run(&mut source, "file.save", json!({}));
+    run(&mut back, "component.update_links", json!({}));
+    run(&mut back, "file.save_as", json!({"path": parent, "format": "json"}));
+    let mut current = Session::default();
+    run(&mut current, "doc.open", json!({"path": parent}));
+    let known = run(&mut current, "assembly.bom", json!({}));
+    assert!(known.get("warnings").is_none(), "{known}");
+    assert!(summary(&known).iter().any(|(number, _, count)| number == "PN-040" && *count == 2), "{known}");
+    assert_eq!(run(&mut current, "component.update_links", json!({}))["unchanged"], json!(["unit"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn standard_parts_carry_a_part_number_that_follows_a_resize() {
     let mut s = Session::default();
@@ -327,6 +738,34 @@ fn standard_parts_carry_a_part_number_that_follows_a_resize() {
     run(&mut s, "parts.resize", json!({"component": comp, "size": "M8", "length": 25}));
     let m = run(&mut s, "component.metadata", json!({"component": comp}));
     assert_eq!((m["part_number"].as_str(), m["description"].as_str()), (Some("ISO 4762 M8x25"), Some("Cap screw, A2")));
+}
+
+/// A pan head screw is listed by its standard and size, a shielded miniature bearing by its
+/// designation, as the other standard parts are.
+#[test]
+fn pan_head_screws_and_shielded_bearings_have_their_own_rows() {
+    let mut s = Session::default();
+    run(&mut s, "parts.insert", json!({"family": "pan_head_screw", "size": "M2", "length": 6}));
+    run(&mut s, "parts.insert", json!({"family": "pan_head_screw", "size": "M2", "length": 6, "point": [20, 0, 0]}));
+    run(&mut s, "parts.insert", json!({"family": "bearing", "size": "683ZZ", "point": [40, 0, 0]}));
+    run(&mut s, "parts.insert", json!({"family": "bearing", "size": "683", "point": [60, 0, 0]}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let rows: Vec<(String, String, u64)> = r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["part_number"].as_str().unwrap().into(), r["description"].as_str().unwrap().into(), r["count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("683".into(), "Deep groove ball bearing (envelope) 683".into(), 1),
+            ("683ZZ".into(), "Deep groove ball bearing (envelope) 683ZZ".into(), 1),
+            ("ISO 7045 M2x6".into(), "Pan head screw, cross recess M2x6".into(), 2)
+        ]
+    );
+    let screws = r["rows"].as_array().unwrap().iter().find(|r| r["count"] == 2).cloned().unwrap();
+    assert_eq!(screws["definition"], "Pan Head M2x6");
 }
 
 #[test]
@@ -491,8 +930,8 @@ fn changing_part_properties_does_not_evaluate_the_model_again() {
     let first = run(&mut s, "assembly.bom", json!({}))["rows"][1]["components"][0].clone();
     run(&mut s, "parts.resize", json!({"component": first, "size": "M8"}));
     run(&mut s, "parts.resize", json!({"component": first, "size": "M6"}));
-    // Anything else still evaluates.
-    run(&mut s, "occurrence.copy", json!({"component": 1, "translate": [0, 40, 0]}));
+    // A geometry edit still evaluates.
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [0, 60, 0], "body_name": "Extra"}));
     assert!(s.evaluations > 0);
 }
 
@@ -1428,6 +1867,28 @@ fn the_bill_of_materials_and_the_physical_properties_weigh_one_measurement() {
     assert_eq!(body.volume().map(f64::to_bits), body.clone().volume().map(f64::to_bits), "a clone shares the measurement");
 }
 
+/// A perforated sheet's holes are not in its body: the bill of materials takes them off what it
+/// weighs, as the physical properties and Measure take them off.
+#[test]
+fn a_perforated_sheet_weighs_without_its_holes() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Panel 0.8", "thickness": "0.8", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Panel"}));
+    run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Panel"], "material": "Steel"}));
+    // A 20 x 10 x 0.8 blank with two holes of diameter 2 through it.
+    let grams = (160.0 - 2.0 * std::f64::consts::PI * 0.8) * s.doc.density("Panel") / 1000.0;
+    let properties = run(&mut s, "component.properties", json!({"component": "root"}))["total"]["mass_g"].as_f64().unwrap();
+    let bom = run(&mut s, "assembly.bom", json!({"mass": true}));
+    let (row, total) = (bom["rows"][0]["mass_g"].as_f64().unwrap(), bom["total_mass_g"].as_f64().unwrap());
+    for (what, weighed) in [("component.properties", properties), ("the row", row), ("the total", total)] {
+        assert!((weighed - grams).abs() < 1e-9 * grams, "{what}: {weighed} g, not {grams} g: {bom}");
+    }
+}
+
 /// One pin modelled two ways, as a cylinder and as a revolved rectangle: one part with one mass.
 /// The kernel measures a body on its exact surfaces (`smlib::measure`), and both pins have the same
 /// cylinder and planes, so they measure exactly alike. A pin 0.1% wider is another part.
@@ -1532,7 +1993,13 @@ fn a_row_names_the_material_its_mass_is_worked_out_with() {
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Walnut", Some(0.65))));
     s.doc_mut().materials.insert("Spacer".into(), "Unobtainium".into());
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Default", Some(1.29))), "a material the design doesn't have");
-    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial { name: "Broken".into(), density: -3.0, appearance: None, physical_card: None });
+    s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
+        name: "Broken".into(),
+        origin: None,
+        density: -3.0,
+        appearance: None,
+        physical_card: None,
+    });
     s.doc_mut().materials.insert("Spacer".into(), "Broken".into());
     assert_eq!(row(&mut s, "Spacer"), Some(weight("Spacer", "Default", Some(1.29))), "a design material with an unusable density");
     // The bracket's plate stored as "steel" beside its cube in "Steel": one material, and both
@@ -1573,6 +2040,65 @@ fn a_body_that_measures_inside_out_has_no_mass() {
     let row = r["rows"].as_array().unwrap().iter().find(|r| r["part_number"] == "FL-1").cloned().unwrap();
     assert_eq!((row["components"].as_array().map(Vec::len), &row["mass_g"]), (Some(2), &Value::Null), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open mesh encloses nothing: its facets add up to a figure that changes with where it lies
+/// (here 667, -2,667 and 4,000 mm³), so it has no mass anywhere, as Measure and the mass
+/// properties say. The closed one beside it still weighs its 1,000 mm³.
+#[test]
+fn an_open_mesh_has_no_mass_wherever_it_lies() {
+    let dir = scratch("open-mesh");
+    // A 10 mm cube from (o, o, o), its facets wound outward; the last two are its top.
+    let cube = |name: &str, o: f64, facets: usize| {
+        let c = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.], [0., 0., 10.], [10., 0., 10.], [10., 10., 10.], [0., 10., 10.]];
+        let t: [[usize; 3]; 12] =
+            [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7], [4, 5, 6], [4, 6, 7]];
+        let body: String = t
+            .iter()
+            .take(facets)
+            .map(|t| {
+                let v: String = t.iter().map(|&i| format!("vertex {} {} {}\n", c[i][0] + o, c[i][1] + o, c[i][2] + o)).collect();
+                format!("facet normal 0 0 0\nouter loop\n{v}endloop\nendfacet\n")
+            })
+            .collect();
+        let path = dir.join(format!("{name}.stl"));
+        std::fs::write(&path, format!("solid cube\n{body}endsolid cube\n")).unwrap();
+        path
+    };
+    for o in [0.0, 100.0, -100.0] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_mesh", json!({"path": cube("Open", o, 10)}));
+        run(&mut s, "file.insert_mesh", json!({"path": cube("Closed", o, 12)}));
+        let r = run(&mut s, "assembly.bom", json!({"mass": true}));
+        assert_eq!(weights(&r), [weight("Closed", "Default", Some(1.29)), weight("Open", "Default", None)], "at {o}: {r}");
+        assert_eq!(r["total_mass_g"], Value::Null, "at {o}: {r}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["total"]["open_bodies_skipped"], 1, "at {o}: {m}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A full turn of Surface Revolve is a closed surface body, no solid until it is stitched: it
+/// adds no mass, as Measure and the mass properties say. Stitched, it weighs its 21,991 mm³.
+#[test]
+fn a_closed_surface_body_weighs_nothing_until_stitched() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "Ring", "axis": "y", "body_name": "Skin"}));
+    assert!(s.model.state().body("Skin").is_some_and(|b| b.is_closed_sheet()));
+    let total = |s: &mut Session| run(s, "assembly.bom", json!({"mass": true}))["total_mass_g"].as_f64().unwrap();
+    // The block alone: 1,000 mm³ at 1.29 g/cm³.
+    let surface = total(&mut s);
+    assert!((surface - 1.29).abs() < 1e-6, "{surface}");
+    let p = run(&mut s, "component.properties", json!({}));
+    assert!((p["total"]["mass_g"].as_f64().unwrap() - surface).abs() < 1e-6, "{p}");
+    run(&mut s, "surface.stitch", json!({"bodies": ["Skin"]}));
+    let stitched = total(&mut s);
+    // And the ring: pi (40² - 30²) 10 mm³.
+    assert!((stitched - 29.658581).abs() < 1e-3, "{stitched}");
 }
 
 /// The bill of materials `request` lists for the design `s` holds, as typed rows.
@@ -2284,6 +2810,48 @@ fn hostile_quantities_are_refused_without_a_change() {
     assert_eq!(s.undo.len(), undo);
 }
 
+/// Each row of a reply as `assembly.bom` gives it: item, definition, and its numbering flags.
+fn items(r: &Value) -> Vec<(String, String, String)> {
+    let named = |row: &Value| row["definition"].as_str().unwrap().to_string();
+    numbers(r).into_iter().zip(r["rows"].as_array().unwrap()).map(|((item, _, flags), row)| (item, named(row), flags)).collect()
+}
+
+fn item_row(item: &str, definition: &str) -> (String, String, String) {
+    (item.into(), definition.into(), String::new())
+}
+
+/// Parts and a virtual component added to a numbered view, with no row removed, number it 1 to n with no gap (#3874).
+#[test]
+fn rows_added_to_a_numbered_view_with_none_removed_leave_no_gap() {
+    for (levels, first) in [("top", ["Plate", "Hinge"]), ("flat", ["Plate", "Pin"])] {
+        let mut s = assembly();
+        run(&mut s, "assembly.bom.renumber", json!({"levels": levels}));
+        // Partway through, as @sshwarts did: a part, then a virtual component, then another part.
+        part(&mut s, "Bracket", "BR-001", "");
+        run(&mut s, "component.create", json!({"name": "Grease", "virtual": true}));
+        part(&mut s, "Clip", "CL-001", "");
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels}));
+        let want = [item_row("1", first[0]), item_row("2", first[1]), item_row("3", "Bracket"), item_row("4", "Grease"), item_row("5", "Clip")];
+        assert_eq!(items(&r), want, "{levels}: {r}");
+    }
+}
+
+/// A row removed from a numbered view leaves a gap a later row doesn't fill (1, 2, 4, 5), by design, until a renumber closes it.
+#[test]
+fn a_removed_row_leaves_a_gap_until_a_renumber() {
+    let mut s = assembly();
+    part(&mut s, "Bracket", "BR-001", "");
+    part(&mut s, "Clip", "CL-001", "");
+    let r = run(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("3", "Plate"), item_row("4", "Hinge")]);
+    run(&mut s, "component.delete", json!({"component": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Grease", "virtual": true}));
+    let r = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("4", "Hinge"), item_row("5", "Grease")], "{r}");
+    let r = run(&mut s, "assembly.bom.renumber", json!({"levels": "top", "order": "item"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("3", "Hinge"), item_row("4", "Grease")], "the same order");
+}
+
 /// With `mass`, the CSV ends in a `mass_g` column carrying each row's mass as JSON gives it, an
 /// empty field where JSON has null; without it the columns are unchanged.
 #[test]
@@ -2349,4 +2917,188 @@ fn csv_writes_each_mass_as_the_json_file_writes_it() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #26038: a part number built from an expression follows the parameters it reads, in the change's
+/// own undo step; a bad one is refused, and a part number typed as text ends it.
+#[test]
+fn a_part_number_follows_the_count_it_is_built_from() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "code", "expression": "STRIP", "unit": "text"}));
+    run(&mut s, "component.create", json!({"name": "Strip"}));
+    let set = run(&mut s, "component.metadata.set", json!({"component": "Strip", "part_number_expression": "code + '-' + number(k, 0)"}));
+    assert_eq!(set["metadata"]["part_number"], "STRIP-4", "{set}");
+    run(&mut s, "document.metadata.set", json!({"key": "part_number_expression", "value": "'KIT-' + number(k * 2, 0)"}));
+    let part_number = |s: &mut Session| run(s, "component.metadata", json!({"component": "Strip"}))["part_number"].clone();
+    let design_number = |s: &mut Session| run(s, "document.metadata", json!({}))["properties"]["part_number"].clone();
+    assert_eq!((part_number(&mut s), design_number(&mut s)), (json!("STRIP-4"), json!("KIT-8")));
+
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "12"}));
+    assert_eq!((part_number(&mut s), design_number(&mut s)), (json!("STRIP-12"), json!("KIT-24")));
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    assert!(bom.to_string().contains("STRIP-12"), "{bom}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((part_number(&mut s), design_number(&mut s)), (json!("STRIP-4"), json!("KIT-8")), "one undo step");
+
+    let refused = s.execute("component.metadata.set", &json!({"component": "Strip", "part_number_expression": "'A' + nope"}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("nope")));
+    let typed = run(&mut s, "component.metadata.set", json!({"component": "Strip", "part_number": "MANUAL-1"}));
+    assert!(typed["metadata"].get("part_number_expression").is_none(), "{typed}");
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "5"}));
+    assert_eq!(part_number(&mut s), json!("MANUAL-1"));
+}
+
+/// The W23 assembly sheet's test assembly (#11773), from its command script: a base plate placed
+/// once, a screw placed four times on it, and a holder placed twice, each holding one block and two
+/// of the screws. Returns the session and the two holders.
+fn assembly_sheet() -> (Session, [u64; 2]) {
+    let (session, named) = crate::tests::w23_assembly_sheet();
+    (session, [named["first_holder"], named["second_holder"]])
+}
+
+/// The assembly sheet's parts list against the hand counts: parts only, the first level, all levels
+/// and one holder's own list. Reading them changes nothing.
+#[test]
+fn the_assembly_sheets_parts_list_matches_the_hand_counts() {
+    let (mut s, _) = assembly_sheet();
+    let undo = s.undo.len();
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(typed(&flat), [row("BL-200", "normal", 2), row("BP-100", "normal", 1), row("SC-M6", "normal", 8)], "4 + 2 x 2 screws: {flat}");
+    assert_eq!((flat["total_occurrences"].as_u64(), flat["numbered"].as_bool()), (Some(11), Some(false)));
+    let top = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    assert_eq!(typed(&top), [row("BP-100", "normal", 1), row("HL-300", "normal", 2), row("SC-M6", "normal", 4)], "{top}");
+    assert_eq!(top["total_occurrences"], 7, "1 + 2 + 4");
+    let all = run(&mut s, "assembly.bom", json!({"levels": "all"}));
+    assert_eq!(
+        deep(&all),
+        [
+            deep_row("1", "BP-100", "normal", 1, 1),
+            deep_row("2", "HL-300", "normal", 2, 2),
+            deep_row("2.1", "BL-200", "normal", 1, 2),
+            deep_row("2.2", "SC-M6", "normal", 2, 4),
+            deep_row("3", "SC-M6", "normal", 4, 4),
+        ],
+        "{all}"
+    );
+    assert_eq!(all["total_occurrences"], 13, "1 + 2 + 2 + 4 + 4");
+    let holder = run(&mut s, "assembly.bom", json!({"component": "Holder"}));
+    assert_eq!(typed(&holder), [row("BL-200", "normal", 1), row("SC-M6", "normal", 2)], "{holder}");
+    assert_eq!(s.undo.len(), undo, "a parts list only reads");
+}
+
+/// The assembly sheet's item numbers: renumbered from 10 in tens in one undo step; a new part takes
+/// 31 and keeps it through undo and redo; the second holder deleted keeps every number and leaves 1
+/// block and 6 screws; the first level is numbered on its own; all of it is the same after save and
+/// open, in both formats.
+#[test]
+fn the_assembly_sheets_item_numbers_hold_through_edits_undo_and_reopening() {
+    let dir = scratch("assembly-sheet");
+    let (mut s, holders) = assembly_sheet();
+    let undo = s.undo.len();
+    let numbered = run(&mut s, "assembly.bom.renumber", json!({"start": 10, "step": 10}));
+    let three = [numbered_row("10", "BL-200", ""), numbered_row("20", "BP-100", ""), numbered_row("30", "SC-M6", "")];
+    assert_eq!((numbered["numbered"].as_bool(), numbers(&numbered)), (Some(true), three.to_vec()), "{numbered}");
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+
+    // A new part takes the highest number + 1. Undone, it goes with its number; redone, both come back.
+    run(&mut s, "component.create", json!({"name": "Washer", "activate": false}));
+    run(&mut s, "component.metadata.set", json!({"component": "Washer", "part_number": "WS-010", "description": "Washer M6"}));
+    let four =
+        [numbered_row("10", "BL-200", ""), numbered_row("20", "BP-100", ""), numbered_row("30", "SC-M6", ""), numbered_row("31", "WS-010", "")];
+    assert_eq!(numbers(&run(&mut s, "assembly.bom", json!({}))), four);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(numbers(&run(&mut s, "assembly.bom", json!({}))), three);
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(numbers(&run(&mut s, "assembly.bom", json!({}))), four, "the washer is 31 again");
+
+    // The second holder deleted: 1 block and 6 screws, every number kept. Undone: 2 and 8 again.
+    run(&mut s, "selection.delete", json!({"occurrences": [holders[1]]}));
+    let fewer = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(
+        typed(&fewer),
+        [row("BL-200", "normal", 1), row("BP-100", "normal", 1), row("SC-M6", "normal", 6), row("WS-010", "normal", 1)],
+        "{fewer}"
+    );
+    assert_eq!(numbers(&fewer), four, "a model edit keeps the numbers");
+    run(&mut s, "edit.undo", json!({}));
+    let back = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(typed(&back)[2], row("SC-M6", "normal", 8), "{back}");
+    assert_eq!(numbers(&back), four);
+
+    // The first level numbered on its own, 1 to 4; parts only keeps its numbers.
+    let top = run(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    assert_eq!(
+        numbers(&top),
+        [numbered_row("1", "BP-100", ""), numbered_row("2", "HL-300", ""), numbered_row("3", "SC-M6", ""), numbered_row("4", "WS-010", "")],
+        "{top}"
+    );
+    assert_eq!(numbers(&run(&mut s, "assembly.bom", json!({}))), four, "each view keeps its own numbers");
+    assert_eq!(s.doc.assembly.item_numbers.len(), 2);
+
+    // Saved and opened again, in both formats: the same rows, counts and numbers in every view.
+    for (file, format) in [("assembly.json", "json"), ("assembly.solidcraft", "container")] {
+        let path = dir.join(file);
+        run(&mut s, "file.save_as", json!({"path": path, "format": format}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        for view in [json!({}), json!({"levels": "top"}), json!({"levels": "all"})] {
+            let (was, is) = (run(&mut s, "assembly.bom", view.clone()), run(&mut opened, "assembly.bom", view.clone()));
+            assert_eq!((numbers(&is), deep(&is)), (numbers(&was), deep(&was)), "{format} {view}");
+        }
+        assert_eq!(opened.doc.assembly.item_numbers, s.doc.assembly.item_numbers, "{format}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The assembly sheet with the screw bought: every count stays as counted by hand, and the screw's
+/// rows say purchased. Undone, the rows are normal again.
+#[test]
+fn a_purchased_screw_keeps_the_assembly_sheets_counts() {
+    let (mut s, _) = assembly_sheet();
+    set_type(&mut s, "Screw", "purchased");
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(typed(&flat), [row("BL-200", "normal", 2), row("BP-100", "normal", 1), row("SC-M6", "purchased", 8)], "{flat}");
+    let top = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    assert_eq!(typed(&top), [row("BP-100", "normal", 1), row("HL-300", "normal", 2), row("SC-M6", "purchased", 4)], "{top}");
+    let all = run(&mut s, "assembly.bom", json!({"levels": "all"}));
+    assert_eq!(
+        deep(&all),
+        [
+            deep_row("1", "BP-100", "normal", 1, 1),
+            deep_row("2", "HL-300", "normal", 2, 2),
+            deep_row("2.1", "BL-200", "normal", 1, 2),
+            deep_row("2.2", "SC-M6", "purchased", 2, 4),
+            deep_row("3", "SC-M6", "purchased", 4, 4),
+        ],
+        "{all}"
+    );
+    let holder = run(&mut s, "assembly.bom", json!({"component": "Holder"}));
+    assert_eq!(typed(&holder), [row("BL-200", "normal", 1), row("SC-M6", "purchased", 2)], "{holder}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(typed(&run(&mut s, "assembly.bom", json!({})))[2], row("SC-M6", "normal", 8));
+}
+
+/// The assembly sheet with the holder a phantom: it has no row of its own, and what it holds counts
+/// where it is placed, so the first level lists 2 blocks, 1 plate and 8 screws (4 + 2 x 2). Parts
+/// only doesn't change. Undone, the holder is a row again.
+#[test]
+fn a_phantom_holder_puts_what_it_holds_on_the_assembly_sheets_first_level() {
+    let (mut s, _) = assembly_sheet();
+    set_type(&mut s, "Holder", "phantom");
+    let top = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    assert_eq!(typed(&top), [row("BL-200", "normal", 2), row("BP-100", "normal", 1), row("SC-M6", "normal", 8)], "{top}");
+    assert_eq!(top["total_occurrences"], 11, "2 + 1 + 8");
+    let flat = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(typed(&flat), [row("BL-200", "normal", 2), row("BP-100", "normal", 1), row("SC-M6", "normal", 8)], "{flat}");
+    let all = run(&mut s, "assembly.bom", json!({"levels": "all"}));
+    assert_eq!(
+        deep(&all),
+        [deep_row("1", "BL-200", "normal", 2, 2), deep_row("2", "BP-100", "normal", 1, 1), deep_row("3", "SC-M6", "normal", 8, 8)],
+        "{all}"
+    );
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(typed(&run(&mut s, "assembly.bom", json!({"levels": "top"})))[1], row("HL-300", "normal", 2));
 }

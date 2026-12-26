@@ -15,7 +15,6 @@
 //!
 //! Display only: commands, picking of what is drawn and exports read the session's world as ever.
 
-use crate::ui_kit::{Container, Surface};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -57,18 +56,35 @@ pub(crate) struct Meshing {
 }
 
 /// What a viewport draws bodies from, which the meshing makes ahead: display plans (`plans`),
-/// shared vertices (`shared`, a GPU viewport) and instances' shared edges (`edges`).
+/// shared vertices (`shared`, a GPU viewport), instances' shared edges (`edges`) and the display
+/// quality (`quality`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Caps {
     plans: bool,
     shared: bool,
     edges: bool,
+    quality: solidcraft_engine::doc::display_quality::DisplayQuality,
 }
 
 impl Caps {
     fn of(app: &SolveApp) -> Caps {
         let gpu = app.viewport.gpu;
-        Caps { plans: gpu.is_some_and(|g| g.tess), shared: gpu.is_some(), edges: gpu.is_some_and(|g| g.edges) }
+        Caps {
+            plans: gpu.is_some_and(|g| g.tess),
+            shared: gpu.is_some(),
+            edges: gpu.is_some_and(|g| g.edges),
+            quality: crate::prefs::drawn_quality(app),
+        }
+    }
+}
+
+/// Whether `b` already has the display geometry the viewport draws at quality `q`.
+fn body_ready(b: &ModelBody, q: solidcraft_engine::doc::display_quality::DisplayQuality) -> bool {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    if q == DisplayQuality::Normal {
+        b.mesh_in_place_made()
+    } else {
+        b.plan_mesh_in_place_made(q) && (b.plan_mesh_in_place_at(q).is_some() || b.mesh_in_place_made())
     }
 }
 
@@ -76,49 +92,75 @@ impl Meshing {
     /// `plans`: the bodies are drawn from their display plans; `shared`: large meshes and parts
     /// placed more than once are drawn from shared vertices (a GPU viewport), made here too, with
     /// the parts' shared edges when the renderer draws instances' edges (`edges`).
-    fn start(world: Arc<ModelState>, caps: Caps) -> Meshing {
-        let Caps { plans, shared, edges } = caps;
+    fn start(world: Arc<ModelState>, caps: Caps, browser: bool) -> Meshing {
+        Self::start_inner(world, caps, browser, false)
+    }
+
+    fn start_inner(world: Arc<ModelState>, caps: Caps, browser: bool, seed_ready: bool) -> Meshing {
+        let quality = caps.quality;
         let n = world.bodies.len();
-        let ready = Arc::new(Mutex::new(Vec::with_capacity(n)));
-        let (done, stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let mut already = Vec::new();
         // The first placement of each part first: the others only move its mesh.
         let mut seen = std::collections::HashSet::new();
         let (mut first, mut rest) = (Vec::new(), Vec::new());
         for (i, b) in world.bodies.iter().enumerate() {
-            if seen.insert(b.definition_name().to_string()) { first.push(i) } else { rest.push(i) }
+            if seed_ready && body_ready(b, quality) {
+                already.push(i);
+            } else if seen.insert(b.definition_name().to_string()) {
+                first.push(i);
+            } else {
+                rest.push(i);
+            }
         }
         first.extend(rest);
+        let shown = (!already.is_empty()).then(|| {
+            let st = world.with_bodies(already.iter().filter_map(|&i| world.bodies.get(i).cloned()).collect());
+            (already.len(), Arc::new(st))
+        });
+        let seeded = already.len();
+        let mut ready_vec = Vec::with_capacity(n);
+        ready_vec.extend(already);
+        let ready = Arc::new(Mutex::new(ready_vec));
+        let (done, stop) = (Arc::new(AtomicUsize::new(seeded)), Arc::new(AtomicBool::new(false)));
         let repeated = repeated_parts(&world);
         let parts = crate::viewport::WarmedParts::default();
-        let job = (world.clone(), ready.clone(), done.clone(), stop.clone(), repeated, parts.clone());
-        let spawned = threads()
-            && std::thread::Builder::new()
-                .name("open-meshing".into())
-                .spawn(move || {
-                    let (world, ready, done, stop, repeated, parts) = job;
-                    solidcraft_engine::kernel::for_each_on_threads(&first, 16, |&i| {
-                        if stop.load(Ordering::Relaxed) {
+        let todo = first.clone();
+        let spawned = !browser && threads() && {
+            let worker_ready = ready.clone();
+            let worker_done = done.clone();
+            let worker_stop = stop.clone();
+            let worker_parts = parts.clone();
+            let spawn = if todo.len() <= 64 {
+                let bodies: Vec<(usize, ModelBody)> = todo.iter().filter_map(|&i| world.bodies.get(i).cloned().map(|b| (i, b))).collect();
+                std::thread::Builder::new().name("open-meshing".into()).spawn(move || {
+                    solidcraft_engine::kernel::for_each_on_threads(&bodies, 16, |(i, b)| {
+                        if worker_stop.load(Ordering::Acquire) {
                             return;
                         }
-                        if let Some(b) = world.bodies.get(i) {
-                            let q = solidcraft_engine::doc::display_quality::current();
-                            warm(b, plans, shared, &repeated, q);
-                            if shared && b.placed_definition().is_some_and(|id| repeated.contains(&id)) {
-                                warm_part(b, &parts, edges, q);
-                            }
-                        }
-                        if let Ok(mut r) = ready.lock() {
-                            r.push(i);
-                        }
-                        done.fetch_add(1, Ordering::Release);
+                        warm_index(*i, b, caps, &repeated, &worker_parts, &worker_ready, &worker_done);
                     });
                 })
-                .is_ok();
-        if !spawned {
+            } else {
+                let weak_world = Arc::downgrade(&world);
+                std::thread::Builder::new().name("open-meshing".into()).spawn(move || {
+                    solidcraft_engine::kernel::for_each_on_threads(&todo, 16, |&i| {
+                        if worker_stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let Some(b) = weak_world.upgrade().and_then(|w| w.bodies.get(i).cloned()) else {
+                            return;
+                        };
+                        warm_index(i, &b, caps, &repeated, &worker_parts, &worker_ready, &worker_done);
+                    });
+                })
+            };
+            spawn.is_ok()
+        };
+        if !spawned && !browser {
             // No thread (the web build): the viewport meshes as it draws, as before. Every body
             // is listed ready too, or the picture stays empty with "Loading parts n/n" (#10198).
             if let Ok(mut r) = ready.lock() {
-                r.extend(0..n);
+                r.extend(first);
             }
             done.store(n, Ordering::Release);
         }
@@ -128,7 +170,7 @@ impl Meshing {
             done,
             stop,
             complete: false,
-            shown: None,
+            shown,
             shown_at: f64::NEG_INFINITY,
             framed: None,
             remember: None,
@@ -139,6 +181,28 @@ impl Meshing {
         }
     }
 
+    // The staged browser session fills the same reference cells. Only expose
+    // completed placements, including copies of the same part. Keep the old
+    // prefix stable for incremental scene builds.
+    fn follow_browser(&mut self) {
+        let Ok(mut ready) = self.ready.lock() else { return };
+        if self.shown.is_none() {
+            ready.clear();
+        }
+        let mut seen = vec![false; self.world.bodies.len()];
+        for &i in ready.iter() {
+            if let Some(flag) = seen.get_mut(i) {
+                *flag = true;
+            }
+        }
+        for (i, (body, seen)) in self.world.bodies.iter().zip(seen).enumerate() {
+            if !seen && body.reference_ready() {
+                ready.push(i);
+            }
+        }
+        self.done.store(ready.len(), Ordering::Release);
+    }
+
     fn finished(&self) -> bool {
         self.done.load(Ordering::Acquire) >= self.world.bodies.len()
     }
@@ -146,19 +210,87 @@ impl Meshing {
 
 impl Drop for Meshing {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
     }
+}
+
+fn warm_index(
+    i: usize,
+    b: &ModelBody,
+    caps: Caps,
+    repeated: &std::collections::HashSet<usize>,
+    parts: &crate::viewport::WarmedParts,
+    ready: &Mutex<Vec<usize>>,
+    done: &AtomicUsize,
+) {
+    warm(b, caps.plans, caps.shared, repeated, caps.quality);
+    if caps.shared && b.placed_definition().is_some_and(|id| repeated.contains(&id)) {
+        warm_part(b, parts, caps.edges, caps.quality);
+    }
+    if let Ok(mut r) = ready.lock() {
+        r.push(i);
+    }
+    done.fetch_add(1, Ordering::Release);
 }
 
 /// Start meshing the session's world off the UI thread (an opened design), framing the view from
 /// the bodies' outlines; `remember`: then draw the Home picture of that file.
 pub(crate) fn start(app: &mut SolveApp, remember: Option<String>) {
     app.open_meshing_next = false;
-    let mut meshing = Meshing::start(crate::open_meshing::session_world(&app.session), Caps::of(app));
+    let browser = crate::file_load::browser_preview(app);
+    let mut meshing = Meshing::start(session_world(&app.session), Caps::of(app), browser);
+    if browser {
+        meshing.follow_browser();
+    }
     meshing.remember = remember;
     app.open_meshing = Some(meshing);
     app.fit_view();
     if let Some(m) = app.open_meshing.as_mut() {
+        m.framed = Some(app.cam);
+    }
+}
+
+/// Resume background meshing for the active session's world when it still has cold bodies (such as
+/// returning to a tab whose initial meshing was interrupted or accepting a link reload), keeping
+/// already-ready bodies visible and leaving the camera untouched. When `same_design` is true (a
+/// reload), any in-flight `framed` and Home `remember` request carry over so the Home picture and
+/// finish reframe are not lost; switching tabs (`same_design == false`) drops the other tab's.
+pub(crate) fn resume_if_cold(app: &mut SolveApp, same_design: bool) {
+    if app.open_meshing_next || crate::file_load::browser_preview(app) {
+        return;
+    }
+    let world = session_world(&app.session);
+    let caps = Caps::of(app);
+    if app.open_meshing.as_ref().is_some_and(|m| Arc::ptr_eq(&world, &m.world) && m.caps == caps) {
+        return;
+    }
+    let carried = same_design.then(|| app.open_meshing.as_ref().filter(|m| !m.complete).map(|m| (m.framed, m.remember.clone()))).flatten();
+    if world.bodies.is_empty() || world.bodies.iter().all(|b| body_ready(b, caps.quality)) {
+        if app.open_meshing.as_ref().is_some_and(|m| !Arc::ptr_eq(&world, &m.world)) {
+            if let Some((framed, remember)) = carried {
+                if framed == Some(app.cam) {
+                    app.fit_view();
+                }
+                if let Some(key) = remember {
+                    crate::home::remember_source(&mut app.home, &app.session, &key);
+                }
+            }
+            app.open_meshing = None;
+        }
+        return;
+    }
+    let mut next = Meshing::start_inner(world, caps, false, true);
+    if let Some((framed, remember)) = carried {
+        (next.framed, next.remember) = (framed, remember);
+    }
+    app.open_meshing = Some(next);
+}
+
+/// Record that `app.cam` was framed from outlines while meshing is active (for example, a tab
+/// opened in the background and shown for the first time), so finishing background meshing refits
+/// to the meshes unless the camera moves in between.
+pub(crate) fn frame_on_finish(app: &mut SolveApp) {
+    if let Some(m) = app.open_meshing.as_mut().filter(|m| !m.complete) {
         m.framed = Some(app.cam);
     }
 }
@@ -173,6 +305,14 @@ pub(crate) fn note_framed(app: &mut SolveApp) {
     }
 }
 
+/// The camera was set for the design being meshed (its remembered view): the open no longer
+/// frames the meshes when they are ready.
+pub(crate) fn keep_camera(app: &mut SolveApp) {
+    if let Some(m) = app.open_meshing.as_mut() {
+        m.framed = None;
+    }
+}
+
 /// How far the meshing is: bodies done, and of how many.
 pub(crate) fn progress(app: &SolveApp) -> Option<(usize, usize)> {
     app.open_meshing.as_ref().filter(|m| !m.complete).map(|m| (m.done.load(Ordering::Acquire).min(m.world.bodies.len()), m.world.bodies.len()))
@@ -180,29 +320,22 @@ pub(crate) fn progress(app: &SolveApp) -> Option<(usize, usize)> {
 
 /// A small "Loading parts n/N" note at the foot of the viewport while bodies are being meshed:
 /// a part not drawn yet can't be picked yet either, and this says why.
-pub(crate) fn show(app: &SolveApp, ctx: &egui::Context) {
-    // The operations panel shows it instead.
-    if app.preferences.operations_panel {
+pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    if progress(app).is_none() {
+        app.notice_frame.dismissed_meshing = None;
         return;
     }
-    let (Some((done, total)), Some(view)) = (progress(app), app.viewport.rect) else { return };
-    let t = solidcraft_theme::Tokens::get();
-    let at = egui::pos2(view.left() + 12.0, view.bottom() - 12.0);
-    Container::new(ctx, Surface::Toast)
-        .area(egui::Id::unique("open_meshing"))
-        .order(egui::Order::Foreground)
-        .pivot(egui::Align2::LEFT_BOTTOM)
-        .fixed_pos(at)
-        .interactable(false)
-        .show(ctx, |ui| {
-            let frame = Container::popup_frame(ui.style()).fill(t.panel);
-            Container::show_backing(ui, frame, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new(format!("Loading parts {done}/{total}")).color(t.text));
-                });
-            });
-        });
+    if app.preferences.operations_panel || crate::file_load::browser_preview(app) {
+        return;
+    }
+    let Some(view) = app.viewport.rect else { return };
+    app.record_viewport_module(ctx, "notices");
+    if let Some(module) = app.ui_runtime.placement(app, "notices", None)
+        && let crate::ui_intent::NodeKind::Feed { entries } = &module.root.kind
+        && let Some(node) = entries.iter().find(|n| crate::ui_kit::present::notices::source(&n.id) == "meshing")
+    {
+        crate::ui_kit::present::notices::loading_parts(ctx, view, node);
+    }
 }
 
 /// Whether bodies are still being meshed after an open.
@@ -218,22 +351,36 @@ pub(crate) fn framing(app: &SolveApp) -> bool {
 /// Per frame: follow the session's world, show more as it is meshed, and frame the finished
 /// picture.
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(m) = app.open_meshing.as_ref() else { return };
-    let world = crate::open_meshing::session_world(&app.session);
-    let caps = Caps::of(app);
-    let changed = !Arc::ptr_eq(&world, &m.world);
-    if changed && m.complete {
-        // The design changed after its open: the viewport draws it as ever.
-        app.open_meshing = None;
+    let browser = crate::file_load::browser_preview(app);
+    if !browser && app.open_meshing.is_none() {
         return;
     }
-    if changed || (m.caps != caps && !m.complete) {
-        // The design changed (an edit, an undo), or the viewport did (its GPU pipelines ready
-        // after the open started): mesh the new world for it; what is made is kept.
-        let (framed, remember) = (m.framed, m.remember.clone());
-        let mut next = Meshing::start(world.clone(), caps);
-        (next.framed, next.remember) = (framed, remember);
-        app.open_meshing = Some(next);
+    let world = session_world(&app.session);
+    let caps = Caps::of(app);
+    if browser {
+        // On returning to a preview the other tab may have finished or dropped
+        // its mesher. Follow only the worker's ready cells, without reframing.
+        if app.open_meshing.as_ref().is_none_or(|m| !Arc::ptr_eq(&world, &m.world) || m.caps != caps) {
+            app.open_meshing = Some(Meshing::start(world.clone(), caps, true));
+        }
+        if let Some(m) = app.open_meshing.as_mut() {
+            m.follow_browser();
+        }
+    } else if let Some(m) = app.open_meshing.as_ref() {
+        let changed = !Arc::ptr_eq(&world, &m.world);
+        if changed && m.complete {
+            // The design changed after its open: the viewport draws it as ever.
+            app.open_meshing = None;
+            return;
+        }
+        if changed || (m.caps != caps && !m.complete) {
+            // The design changed (an edit, an undo), or the viewport did (its GPU pipelines ready
+            // after the open started): mesh the new world for it; what is made is kept.
+            let (framed, remember) = (m.framed, m.remember.clone());
+            let mut next = Meshing::start(world.clone(), caps, false);
+            (next.framed, next.remember) = (framed, remember);
+            app.open_meshing = Some(next);
+        }
     }
     let Some(m) = app.open_meshing.as_ref().filter(|m| !m.complete) else { return };
     if m.finished() && m.shown.as_ref().is_some_and(|(n, _)| *n >= m.world.bodies.len()) {
@@ -279,6 +426,13 @@ pub(crate) fn session_world(s: &solidcraft_engine::Session) -> Arc<ModelState> {
     s.world_state().unwrap_or_default()
 }
 
+/// [`session_world`] with the welds' beads after its bodies, display only
+/// ([`solidcraft_engine::Session::drawn_world_state`]), as [`shown_world`] adds them in tests.
+#[cfg(test)]
+pub(crate) fn drawn_world(s: &solidcraft_engine::Session) -> Arc<ModelState> {
+    s.drawn_world_state().unwrap_or_default()
+}
+
 /// Why the session's model cannot be placed, if it cannot.
 pub(crate) fn placement_error(s: &solidcraft_engine::Session) -> Option<String> {
     s.world_state().err().map(|e| e.to_string())
@@ -294,24 +448,39 @@ pub(crate) fn still_world(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::d
 
 /// The world the viewport draws: while an opened design is being meshed, the bodies meshed so
 /// far (the picture grows a few times a second), then all of them, in the order they came, until
-/// the design changes; otherwise the session's ([`session_world`]).
+/// the design changes; otherwise the session's ([`session_world`]) with the welds' beads.
 pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     // A joint drag drawn by moving its bodies shows the world it began on, they moved on the GPU.
     if let Some(w) = crate::viewport::joint_motions::world(app) {
         return w;
     }
-    let world = session_world(&app.session);
-    let Some(m) = app.open_meshing.as_ref() else { return world };
-    if !Arc::ptr_eq(&world, &m.world) {
-        return world;
+    if let Some(w) = crate::dialogs_motion::preview_world(app) {
+        return w;
     }
-    m.shown.as_ref().map(|(_, st)| st.clone()).unwrap_or_else(|| Arc::new(ModelState::default()))
+    let world = session_world(&app.session);
+    // beads that have to be built again (the model changed under them) are built off the window
+    // thread and drawn when they are ready; tests build them in place
+    app.session.set_standard_bead_colour(app.preferences.weld_bead_colour);
+    let beads = |w: Arc<ModelState>| if cfg!(test) { app.session.with_weld_beads(w) } else { app.session.with_weld_beads_soon(w) };
+    let welded = |w: Arc<ModelState>| crate::dialogs_weld::with_preview(app, beads(w));
+    let Some(m) = app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&world, &m.world)) else {
+        // A tab can switch before tick restores its filter.
+        return if crate::file_load::browser_preview(app) { Arc::new(ModelState::default()) } else { welded(world) };
+    };
+    // A weld changes no body, so an opened design keeps its picture: its beads are added to it
+    // once every body is shown.
+    match &m.shown {
+        Some((_, st)) if m.complete => welded(st.clone()),
+        Some((_, st)) => st.clone(),
+        None => Arc::new(ModelState::default()),
+    }
 }
 
 /// Remake the picture so far, at most every [`REFRESH`] seconds and no sooner than
 /// [`REFRESH_SHARE`] times the last scene build (the bodies shown before keep their place, so the
 /// viewport builds only the new ones).
 pub(crate) fn refresh(app: &mut SolveApp, now: f64) {
+    let browser = crate::file_load::browser_preview(app);
     let build_s = app.viewport.build_ms / 1000.0;
     let Some(m) = app.open_meshing.as_mut().filter(|m| !m.complete) else { return };
     let order: Vec<usize> = match m.ready.lock() {
@@ -320,6 +489,11 @@ pub(crate) fn refresh(app: &mut SolveApp, now: f64) {
     };
     let done = order.len();
     let all = done >= m.world.bodies.len();
+    // A browser worker can return many small packets between expensive
+    // scene uploads. Show the first parts promptly, then group updates.
+    if browser && !all && m.shown.as_ref().is_some_and(|(n, _)| *n > 0 && done.saturating_sub(*n) < m.world.bodies.len() / 4) {
+        return;
+    }
     let wait = REFRESH.max(build_s * REFRESH_SHARE);
     if m.shown.as_ref().is_some_and(|(n, _)| *n == done) || (now - m.shown_at < wait && !all) {
         return;
@@ -372,6 +546,10 @@ pub(crate) fn warm(
     q: solidcraft_engine::doc::display_quality::DisplayQuality,
 ) {
     use solidcraft_engine::doc::display_quality::DisplayQuality;
+    // The plan before the mesh: at Normal quality the mesh takes it, and the body is planned once.
+    if plans || q != DisplayQuality::Normal {
+        b.warm_plan_in_place(q);
+    }
     let (mesh, _) = b.mesh_in_place();
     // A part placed more than once has its shared vertices made with its part ([`warm_part`]).
     if shared && b.placed_definition().is_none_or(|id| !repeated.contains(&id)) {
@@ -409,7 +587,7 @@ fn threads() -> bool {
     if NO_THREADS.with(std::cell::Cell::get) {
         return false;
     }
-    true
+    !cfg!(target_arch = "wasm32")
 }
 
 #[cfg(test)]

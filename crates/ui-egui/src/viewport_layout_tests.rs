@@ -1,6 +1,7 @@
 use super::*;
 use crate::scenario::Harness;
 use crate::viewport::NavMode;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_viewport::StandardView;
 
@@ -63,7 +64,7 @@ fn assert_navigator_shared_zoom(app: &crate::SolveApp, camera: Camera) {
         for pitch in [-1.0, 1.0] {
             directions.push(Camera {
                 yaw: yaw * std::f64::consts::FRAC_PI_4,
-                pitch: pitch * (1.0_f64 / 3.0_f64.sqrt()).asin(),
+                pitch: pitch * (1.0_f64 / 3.0_f64.sqrt()).det_asin(),
                 roll: 0.17,
                 ..camera
             });
@@ -123,6 +124,113 @@ fn navigator_layout_fixture(measured: bool, render: bool) -> Harness {
     assert!(h.app.universal_panel_host_enabled());
     assert_eq!(h.app.universal_panel_frame().is_some(), measured);
     h
+}
+
+#[test]
+fn a_floating_dialog_over_the_corner_covers_the_view_controls_instead_of_moving_them() {
+    // A dialog such as Parameters dragged over the axis view sits on top of it (#24928).
+    let mut h = navigator_layout_fixture(true, false);
+    let ctx = h.ctx.clone();
+    h.app.viewport.host_windows = Some(Vec::new());
+    crate::viewport::refresh_layout(&mut h.app, &ctx);
+    let clear = h.app.viewport.layout.clone().unwrap();
+    assert!(clear.axis_view.is_positive(), "the axis view is shown");
+    let view = h.app.viewport.rect.unwrap();
+    let dialog = Rect::from_min_max(pos2(view.right() - 320.0, view.top()), pos2(view.right(), view.top() + 360.0));
+    assert!(dialog.intersects(clear.axis_view), "the dialog covers the corner");
+    h.app.viewport.host_windows = Some(vec![dialog]);
+    crate::viewport::refresh_layout(&mut h.app, &ctx);
+    let covered = h.app.viewport.layout.clone().unwrap();
+    assert_eq!(covered.axis_view, clear.axis_view, "the axis view keeps its place under the dialog");
+    assert_eq!(covered.navigation, clear.navigation, "the navigation bar keeps its place");
+    assert_eq!(covered.confirm, clear.confirm);
+    let usable = covered.usable.unwrap();
+    assert!(usable.obstacles.contains(&crate::panel_runtime::logical_rect(dialog)), "fitting still avoids the dialog");
+    assert!(!covered.drawable.intersect(dialog).is_positive(), "the room for the model is beside the dialog: {:?}", covered.drawable);
+}
+
+/// The axis view, the open dialog and the top of the room below the ribbon, after a few frames.
+fn axis_view_and_dialog(h: &mut Harness) -> (Rect, Rect, f32) {
+    h.frames(6);
+    let dialog = h.app.viewport.dialog_rect.expect("the dialog is drawn");
+    let axis = h.app.viewport.layout.as_ref().unwrap().axis_view;
+    assert!(axis.is_positive(), "the axis view is shown");
+    (axis, dialog, crate::shell::tool_drag_rect(&h.app, h.app.viewport.rect.unwrap()).top())
+}
+
+#[test]
+fn edit_frame_member_keeps_the_axis_view_to_its_left_and_takes_the_full_height() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (c, p) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Frame"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [600, 400]})),
+        ("sketch.finish", json!({})),
+        ("frame.member", json!({"sketch": "Frame", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}})),
+    ] {
+        let r = h.call("engine.execute", json!({"command": c, "params": p}));
+        assert_eq!(r["ok"], true, "{c}: {r}");
+    }
+    let member = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(member);
+    h.frames_after_preview(10);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(_))), "Edit Frame Member is open");
+    let (axis, dialog, top) = axis_view_and_dialog(&mut h);
+    assert_top_left_of(axis, dialog);
+    assert!((dialog.top() - top).abs() <= 1.0, "the dialog starts at the top of the room below the ribbon, {top}: {dialog:?}");
+}
+
+/// The axis view sits at the top of the view, right against the left of `beside`.
+pub(crate) fn assert_top_left_of(axis: Rect, beside: Rect) {
+    let gap = solidcraft_theme::Tokens::get().space_4;
+    assert!((axis.right() - (beside.left() - gap)).abs() <= 1.0, "the axis view is right against the left of {beside:?}: {axis:?}");
+    assert!(axis.top() <= beside.top() + gap + 1.0, "the axis view is at the top, not below: {axis:?} {beside:?}");
+}
+
+/// Beside a dialog that takes the view's full height, the axis view goes to the top of the view
+/// right against the dialog's left, also where the free spot nearest the corner is below a short
+/// dialog or right of one standing away from the edge; with no room left of it, it stays put.
+#[test]
+fn the_axis_view_goes_top_left_of_a_full_height_dialog_whatever_its_shape() {
+    use crate::panel_runtime::{logical_rect, resolve_usable_region};
+    let viewport = Rect::from_min_max(pos2(0.0, 34.0), pos2(1600.0, 1000.0));
+    let placed = |dialog: Rect| {
+        let usable = resolve_usable_region(logical_rect(viewport), &[logical_rect(dialog)]).unwrap();
+        let general = Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, Rect::NOTHING, true);
+        let general_axis = general.axis_view;
+        (general_axis, general.axis_left_of(Some(dialog)).axis_view)
+    };
+    let short = Rect::from_min_max(pos2(1300.0, 34.0), pos2(1600.0, 200.0));
+    let off_the_edge = Rect::from_min_max(pos2(1000.0, 34.0), pos2(1300.0, 900.0));
+    for dialog in [short, off_the_edge] {
+        let (general, axis) = placed(dialog);
+        assert!(general.top() >= dialog.bottom() || general.left() >= dialog.right(), "the nearest free spot is below or right: {general:?}");
+        assert_top_left_of(axis, dialog);
+    }
+    // Something already on the wanted spot (a tall window left of a short dialog): the axis view
+    // goes on along the top to the left of it, never below the dialog or right of it.
+    let usable = resolve_usable_region(logical_rect(viewport), &[logical_rect(short), logical_rect(off_the_edge)]).unwrap();
+    let axis = Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, Rect::NOTHING, true)
+        .axis_left_of(Some(short))
+        .axis_view;
+    assert_top_left_of(axis, off_the_edge);
+    let too_wide = Rect::from_min_max(pos2(60.0, 34.0), pos2(1600.0, 200.0));
+    let (general, axis) = placed(too_wide);
+    assert!(axis.is_positive());
+    assert_eq!(axis, general, "with no room left of the dialog the axis view keeps its general place");
+}
+
+#[test]
+fn other_dialogs_stay_below_the_axis_view_in_the_corner() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.frames(4);
+    let corner = h.app.viewport.layout.as_ref().unwrap().axis_view;
+    h.app.start("solid.extrude");
+    assert!(h.app.dialog.is_some(), "Extrude is open");
+    let (axis, dialog, _) = axis_view_and_dialog(&mut h);
+    assert_eq!(axis, corner, "the axis view keeps the corner");
+    assert!(dialog.top() >= axis.bottom() - 1.0, "the dialog starts below the axis view: {axis:?} {dialog:?}");
 }
 
 #[test]
@@ -282,7 +390,7 @@ fn render_focus_compass_keeps_clear_of_an_exit_chip_on_either_side() {
         let chip = Rect::from_min_size(pos2(x, content.top()), vec2(142.0, 40.0));
         use crate::panel_runtime::{logical_rect, resolve_usable_region};
         let usable = resolve_usable_region(logical_rect(content), &[logical_rect(chip)]).unwrap();
-        let layout = Layout::host(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, navigation);
+        let layout = Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, navigation, true);
         assert!(layout.axis_view.is_positive() && layout.navigation.is_positive());
         assert!(!layout.axis_view.intersect(chip).is_positive());
         assert!(content.contains_rect(layout.axis_view));
@@ -336,7 +444,8 @@ fn measured_palette_fit_exposes_endpoints_and_layout_changes_preserve_manual_vie
         h.app.run("sketch.line", json!({"points":[[0,0],[20,0]]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.settle();
-        for (scale, width, height) in [(1.0, 1400.0, 900.0), (2.0, 700.0, 475.0), (2.0, 700.0, 385.0), (1.0, 900.0, 720.0)] {
+        // At 2× the window is 550 points wide: room for Sketch Options once the Browser gives way.
+        for (scale, width, height) in [(1.0, 1400.0, 900.0), (2.0, 1100.0, 475.0), (2.0, 1100.0, 385.0), (1.0, 900.0, 720.0)] {
             h.call("ui.prefs", json!({"ui_scale":scale}));
             h.call("ui.resize", json!({"width":width,"height":height}));
             h.settle();
@@ -402,7 +511,7 @@ fn host_fit_uses_the_actual_contour_and_model_extent_with_the_full_projection() 
     assert!(usable.free.iter().any(|piece| egui_rect(*piece).contains(pos2(100.0, 700.0))), "the short-panel gap is part of the retained contour");
     for style in [crate::prefs::NavigatorStyle::Axes] {
         let navigation = bar_rect(viewport);
-        let layout = Layout::host(viewport, &usable, style, egui::Vec2::ZERO, navigation);
+        let layout = Layout::host_with_axis(viewport, &usable, style, egui::Vec2::ZERO, navigation, true);
         assert_eq!(layout.viewport, viewport);
         assert!(layout.navigation.is_positive() && layout.axis_view.is_positive());
         for control in [layout.navigation, layout.axis_view] {
@@ -489,7 +598,7 @@ fn host_fit_keeps_narrow_parts_centred_across_window_sizes() {
                     solidcraft_theme::Tokens::get().space_4,
                 )
                 .unwrap();
-            let layout = Layout::host(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, egui_rect(navigation));
+            let layout = Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, egui_rect(navigation), true);
             assert!(layout.navigation.is_positive() && layout.axis_view.is_positive());
             for view in [StandardView::Front, StandardView::Iso] {
                 for fov in [0.0, 0.6] {
@@ -563,7 +672,8 @@ fn host_fit_keeps_thin_and_degenerate_model_footprints_padded_at_both_scales() {
                     Rect::from_min_size(pos2(500.0, 340.0), vec2(220.0, 160.0)),
                 ];
                 let usable = resolve_usable_region(logical_rect(viewport), &obstacles.map(logical_rect)).unwrap();
-                let layout = Layout::host(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, bar_rect(viewport));
+                let layout =
+                    Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, bar_rect(viewport), true);
                 let all_obstacles = obstacles
                     .iter()
                     .copied()
@@ -615,7 +725,7 @@ fn explicit_host_centring_preserves_zoom_and_only_falls_back_to_the_selected_foc
     let viewport = Rect::from_min_max(pos2(0.0, crate::toolbar::APP_BAR_HEIGHT), pos2(1000.0, 700.0));
     let obstacles = [Rect::from_min_size(pos2(0.0, viewport.top()), vec2(260.0, 220.0)), Rect::from_min_size(pos2(450.0, 300.0), vec2(180.0, 160.0))];
     let usable = resolve_usable_region(logical_rect(viewport), &obstacles.map(logical_rect)).unwrap();
-    let layout = Layout::host(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, bar_rect(viewport));
+    let layout = Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, bar_rect(viewport), true);
     let safe = layout.usable.as_ref().unwrap();
     let bounds = Aabb3 { min: Vec3::new(0.0, 0.0, 10.0), max: Vec3::new(40.0, 30.0, 10.0) };
     for fov in [0.0, 0.6] {
@@ -647,6 +757,41 @@ fn explicit_host_centring_preserves_zoom_and_only_falls_back_to_the_selected_foc
                 }
                 assert!(safe.contains_rect(logical_rect(footprint)), "when the current zoom fits, the complete selected footprint lands safely");
             }
+        }
+    }
+}
+
+/// A short arc about the focus, 100 away: both are in view where the zoom has room for them, and
+/// closer up, where it hasn't, the arc is.
+#[test]
+fn explicit_host_centring_keeps_the_focus_of_an_arc_in_view_where_both_fit() {
+    use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+    let viewport = Rect::from_min_max(pos2(0.0, crate::toolbar::APP_BAR_HEIGHT), pos2(1000.0, 700.0));
+    let obstacles = [Rect::from_min_size(pos2(0.0, viewport.top()), vec2(260.0, 220.0)), Rect::from_min_size(pos2(450.0, 300.0), vec2(180.0, 160.0))];
+    let usable = resolve_usable_region(logical_rect(viewport), &obstacles.map(logical_rect)).unwrap();
+    let layout = Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, bar_rect(viewport), true);
+    let safe = layout.usable.as_ref().unwrap();
+    let focus = Vec3::new(0.0, 0.0, 10.0);
+    let arc = Aabb3 { min: Vec3::new(99.0, -5.0, 10.0), max: Vec3::new(100.0, 5.0, 10.0) };
+    for fov in [0.0, 0.6] {
+        // The view is over 300 high at the first distance, and less than 75 wide at the second.
+        for (distance, both) in [(500.0, true), (60.0, false)] {
+            let mut camera = Camera::default();
+            camera.set_view(StandardView::Top);
+            (camera.target, camera.distance, camera.fov) = (focus, distance, fov);
+            let centred = centre_host_camera(camera, Some(&arc), &layout, &usable, fov).unwrap();
+            assert_eq!(centred.distance.to_bits(), camera.distance.to_bits());
+            let project = |point| {
+                let (x, y, _) = centred.to_screen(point, f64::from(viewport.width()), f64::from(viewport.height()), 2000.0).unwrap();
+                pos2(viewport.left() + x as f32, viewport.top() + y as f32)
+            };
+            let mut footprint = Rect::NOTHING;
+            for point in [arc.min, arc.max] {
+                footprint.extend_with(project(point));
+            }
+            assert!(safe.contains_rect(logical_rect(footprint)), "{fov} {distance}: {footprint:?}");
+            let shown = safe.free.iter().any(|piece| egui_rect(*piece).contains(project(focus)));
+            assert_eq!(shown, both, "{fov} {distance}");
         }
     }
 }
@@ -787,7 +932,8 @@ fn fit_home_animation_and_manual_takeover_use_one_layout_solution() {
 fn measured_navigator_targets_home_and_drag_work_beside_the_palette_at_hidpi() {
     for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
         for style in [crate::prefs::NavigatorStyle::Axes] {
-            for (scale, width, height) in [(1.0, 900.0, 720.0), (2.0, 700.0, 475.0), (2.0, 700.0, 385.0)] {
+            // At 2× the window is 550 points wide: room for Sketch Options once the Browser gives way.
+            for (scale, width, height) in [(1.0, 900.0, 720.0), (2.0, 1100.0, 475.0), (2.0, 1100.0, 385.0)] {
                 let mut h = Harness::new();
                 h.call("ui.set", json!({"layout":mode}));
                 h.call("ui.prefs", json!({"navigator_style":style}));
@@ -828,6 +974,11 @@ fn measured_navigator_targets_home_and_drag_work_beside_the_palette_at_hidpi() {
                 assert!(h.app.cam.back().dist(-Vec3::Z) < 1e-5);
                 h.call("ui.view", json!({"view":"front"}));
                 h.app.viewport.nav = Some(crate::viewport::NavMode::Pan);
+                // The circle is edge-on from the front. After the fit the target sits a little off its
+                // plane, and in the 2x window at 475 high the circle's line falls under the view's
+                // centre, so the turn would take that target as lost and move it to the circle's near
+                // edge (`found_target`). Put it on the plane, where it is not lost, to test the drag alone.
+                h.app.cam.target = Vec3::ZERO;
                 let before = h.app.cam;
                 let c = h.app.viewport.layout.as_ref().unwrap().axis_view.center();
                 h.call("ui.drag", json!({"x0":c.x,"y0":c.y,"x1":c.x+24.0,"y1":c.y+8.0,"steps":8}));
@@ -977,7 +1128,12 @@ fn screen_up_policy_leaves_other_view_animations_unchanged() {
         let fallback = SolveApp::screen_up_turn(CameraAnim::new(from, to, 0.0));
         assert!(!fallback.is_screen_up_turn(), "different or invalid screen-up directions keep the ordinary path");
         if to.is_valid() {
-            assert_eq!(fallback.sample(fallback.duration * 0.4).0, Camera::interpolate(&from, &to, ease_in_out(0.4)));
+            // Compared with the same animation left alone, sampled at the same moment: both take
+            // the same arithmetic, so they match exactly. Against `Camera::interpolate` at the
+            // fraction itself, the time round trip can change the last digits (#23130).
+            let reference = CameraAnim::new(from, to, 0.0);
+            let now = reference.duration * 0.4;
+            assert_eq!(fallback.sample(now), reference.sample(now), "the fallback is the ordinary animation");
         }
     }
 }
@@ -1247,9 +1403,163 @@ fn escape_ends_navigation_before_cancelling_a_dialog() {
     assert!(h.app.dialog.is_none(), "Escape without navigation still cancels the dialog");
 }
 
+/// #22918: moving the view from empty space keeps an open Extrude as it was, and its preview
+/// stays shown while the view moves. This holds for every drag a mouse preset binds and for
+/// Ctrl+left orbit, which every preset has, though Ctrl is also the key that hides the preview
+/// to pick what it covers. OpenSCAD's left drag orbits here as it does with no window open.
+#[test]
+fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
+    use crate::prefs::{NAV_PRESETS, NavButton};
+    use egui::{Event, Modifiers, PointerButton};
+    let mut failed = Vec::new();
+    for preset in NAV_PRESETS {
+        let mut drags: Vec<(PointerButton, Modifiers)> = preset
+            .bindings
+            .iter()
+            .filter_map(|b| {
+                let button = match b.button {
+                    NavButton::Left => PointerButton::Primary,
+                    NavButton::Middle => PointerButton::Middle,
+                    NavButton::Right => PointerButton::Secondary,
+                    _ => return None,
+                };
+                let ctrl = b.keys.ctrl;
+                Some((button, Modifiers { shift: b.keys.shift, alt: b.keys.alt, ctrl, command: ctrl, mac_cmd: false }))
+            })
+            .collect();
+        drags.push((PointerButton::Primary, Modifiers { ctrl: true, command: true, ..Modifiers::NONE }));
+        for (button, modifiers) in drags {
+            let case = format!("{}: {button:?} drag with {modifiers:?}", preset.id);
+            let (mut h, from) = extrude_open_with_preview(preset.id, &case);
+            let picked = h.app.dialog.as_ref().map(|d| d.items());
+            let before = h.app.cam;
+            let shown = |h: &Harness| h.app.preview.active && !h.app.preview.rolled_back;
+            h.app.synthetic.extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button, pressed: true, modifiers }]);
+            h.app.synthetic.extend((1..=6).map(|k| Event::PointerMoved(from + egui::vec2(6.0, 4.0) * k as f32)));
+            h.frames_after_preview(8);
+            let shown_while_moving = shown(&h);
+            let to = from + egui::vec2(36.0, 24.0);
+            h.app.synthetic.push(Event::PointerButton { pos: to, button, pressed: false, modifiers });
+            h.frames_after_preview(4);
+            // Ctrl still held with the button let go hides the preview to pick what it covers, as before.
+            let held_after = shown(&h);
+            h.app.synthetic.extend([Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(to)]);
+            h.frames_after_preview(4);
+            for (ok, what) in [
+                (shown_while_moving, "the preview hides while the view moves"),
+                (h.app.cam != before, "the drag does not move the view"),
+                (h.app.dialog.as_ref().map(|d| d.items()) == picked, "Extrude loses its profile"),
+                (held_after != modifiers.ctrl, "Ctrl held after the drag does not hide the preview for picking"),
+                (shown(&h), "the preview is gone after the drag"),
+            ] {
+                if !ok {
+                    failed.push(format!("{case}: {what}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// #22586: the section and path pickers must leave camera navigation available while
+/// their inputs are incomplete, so hidden profiles and paths can be brought into view.
+#[test]
+fn loft_and_sweep_pickers_keep_orbit_pan_and_zoom_available() {
+    use egui::{Event, Modifiers, PointerButton};
+    for command in ["solid.loft", "solid.sweep"] {
+        for (preset, button, modifiers) in [
+            ("openscad", PointerButton::Primary, Modifiers::NONE),
+            ("fusion", PointerButton::Middle, Modifiers::NONE),
+            ("fusion", PointerButton::Middle, Modifiers::SHIFT),
+        ] {
+            let mut h = Harness::new();
+            h.app.preferences.nav = preset.into();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let sketch = h.app.session.model.state().sketches[0].feature;
+            h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+            h.app.start(command);
+            h.frames_after_preview(5);
+            let picked = h.app.dialog.as_ref().expect(command).items();
+            assert!(!picked.is_empty(), "{command}: the initial profile is selected");
+            let rect = h.app.viewport.layout.as_ref().unwrap().drawable;
+            let from = rect.center() + egui::vec2(-rect.width() * 0.3, rect.height() * 0.25);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            assert!(crate::viewport::pick(&h.app, &proj, from).is_empty());
+            assert!(!crate::shell::covered(&h.app, from));
+            let before = h.app.cam;
+            h.app.synthetic.extend([
+                Event::ModifiersChanged(modifiers),
+                Event::PointerMoved(from),
+                Event::PointerButton { pos: from, button, pressed: true, modifiers },
+            ]);
+            h.app.synthetic.extend((1..=6).map(|k| Event::PointerMoved(from + egui::vec2(6.0, 4.0) * k as f32)));
+            h.frames_after_preview(8);
+            let to = from + egui::vec2(36.0, 24.0);
+            h.app.synthetic.push(Event::PointerButton { pos: to, button, pressed: false, modifiers });
+            h.frames_after_preview(4);
+            assert!(h.app.cam != before, "{command}: {preset} {modifiers:?} moves the view");
+            let before_zoom = h.app.cam;
+            h.app.synthetic.extend([
+                Event::ModifiersChanged(Modifiers::NONE),
+                Event::PointerMoved(to),
+                Event::MouseWheel {
+                    source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 3.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ]);
+            h.frames_after_preview(4);
+            assert!(h.app.cam != before_zoom, "{command}: the wheel zooms");
+            assert_eq!(h.app.dialog.as_ref().expect(command).items(), picked, "navigation keeps the profile picks");
+        }
+    }
+}
+
+/// A harness with the navigation preset `nav` and Extrude open on a 10 x 10 mm rectangle, its
+/// preview shown, and a point of empty space in the view.
+fn extrude_open_with_preview(nav: &str, case: &str) -> (Harness, egui::Pos2) {
+    let mut h = Harness::new();
+    h.app.preferences.nav = nav.into();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0, 0],"p1":[10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.model.state().sketches[0].feature;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    h.frames_after_preview(5);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.items().is_empty()), "{case}: Extrude opens with the profile");
+    assert!(h.app.preview.active && !h.app.preview.rolled_back, "{case}: the preview shows");
+    let rect = h.app.viewport.layout.as_ref().unwrap().drawable;
+    let empty = rect.center() + egui::vec2(-rect.width() * 0.3, rect.height() * 0.25);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(crate::viewport::pick(&h.app, &proj, empty).is_empty() && !crate::shell::covered(&h.app, empty), "{case}: empty space");
+    (h, empty)
+}
+
+/// #22918: the key that hides the preview to pick what it covers still hides it while no button
+/// is down, also where that key moves the view without a button (Touchpad: Alt orbits).
+#[test]
+fn the_preview_reselect_key_without_a_button_still_hides_the_preview() {
+    use egui::{Event, Modifiers};
+    let (mut h, p) = extrude_open_with_preview(crate::prefs::TOUCHPAD_NAV, "touchpad");
+    h.app.preferences.preview_reselect_modifier = crate::tool_modifiers::PreviewModifier::Alt;
+    h.app.synthetic.extend([Event::ModifiersChanged(Modifiers::ALT), Event::PointerMoved(p), Event::PointerMoved(p + egui::vec2(4.0, 0.0))]);
+    h.frames_after_preview(4);
+    assert!(h.app.preview.rolled_back, "Alt held with no button hides the preview for picking");
+    h.app.synthetic.extend([Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(p)]);
+    h.frames_after_preview(4);
+    assert!(h.app.preview.active && !h.app.preview.rolled_back, "letting Alt go shows the preview again");
+}
+
 #[test]
 fn escape_ends_navigation_before_sketch_tools_and_does_not_count_as_a_finish_press() {
     let mut h = Harness::new();
+    // Double Esc finishes a sketch only with its preference on (off by default).
+    h.app.preferences.escape_twice_finishes_sketch = true;
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.line", json!({"points":[[0,0],[10,0]]})).unwrap();
     h.app.start("sketch.line");
@@ -1363,4 +1673,155 @@ fn gizmo_orbit_keeps_tracking_after_the_cursor_hits_the_window_edge() {
     h.frames(4);
     assert!(h.app.viewport.axis_drag.is_none());
     assert!(h.app.viewport.axis_warp.is_none());
+}
+
+/// #28233: `Layout::with_content_at` and `Layout::host_at` place the navigator in each corner
+/// without overlapping the navigation bar, confirm pair, or panels, and stay inside the viewport
+/// even on tiny screens.
+#[test]
+fn navigator_position_places_in_each_corner_without_overlap() {
+    use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+    use crate::prefs::{NavigatorPosition, NavigatorStyle};
+
+    let vp = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let nav_bottom = bar_rect(vp);
+    let nav_top = Rect::from_min_size(pos2(vp.center().x - nav_bottom.width() * 0.5, vp.top() + 8.0), nav_bottom.size());
+    let confirm = vec2(92.0, 48.0);
+    let left_panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 720.0));
+    let bottom_panel = Rect::from_min_size(pos2(240.0, 660.0), vec2(1040.0, 60.0));
+    let usable = resolve_usable_region(logical_rect(vp), &[logical_rect(left_panel), logical_rect(bottom_panel)]).unwrap();
+
+    for style in NavigatorStyle::ALL {
+        let mut content_centers = Vec::new();
+        let mut host_centers = Vec::new();
+        for pos in NavigatorPosition::ALL {
+            for nav in [nav_bottom, nav_top] {
+                let c_layout = Layout::with_content_at(vp, vp, &[], 1.0, style, pos, confirm, nav);
+                assert!(c_layout.axis_view.is_positive(), "{style:?} {pos:?}");
+                assert!(vp.contains_rect(c_layout.axis_view), "{style:?} {pos:?}");
+                assert!(!c_layout.axis_view.intersect(nav).is_positive(), "{style:?} {pos:?}");
+                assert!(!c_layout.axis_view.intersect(c_layout.confirm).is_positive(), "{style:?} {pos:?}");
+                if pos.is_left() {
+                    assert!(c_layout.axis_view.center().x < vp.center().x, "{style:?} {pos:?}");
+                } else {
+                    assert!(c_layout.axis_view.center().x > vp.center().x, "{style:?} {pos:?}");
+                }
+                if pos.is_top() {
+                    assert!(c_layout.axis_view.center().y < vp.center().y, "{style:?} {pos:?}");
+                } else {
+                    assert!(c_layout.axis_view.center().y > vp.center().y, "{style:?} {pos:?}");
+                }
+
+                let h_layout = Layout::host_at(vp, &usable, style, pos, confirm, nav);
+                assert!(h_layout.axis_view.is_positive(), "host {style:?} {pos:?}");
+                assert!(vp.contains_rect(h_layout.axis_view), "host {style:?} {pos:?}");
+                assert!(!h_layout.axis_view.intersect(left_panel).is_positive(), "host clears left panel {pos:?}");
+                assert!(!h_layout.axis_view.intersect(bottom_panel).is_positive(), "host clears bottom panel {pos:?}");
+                assert!(!h_layout.axis_view.intersect(h_layout.navigation).is_positive(), "host clears nav {pos:?}");
+                assert!(!h_layout.axis_view.intersect(h_layout.confirm).is_positive(), "host clears confirm {pos:?}");
+                assert!(usable.contains_rect(logical_rect(h_layout.axis_view)), "host usable contains axis {pos:?}");
+                assert!(egui_rect(usable.domain).contains_rect(h_layout.axis_view));
+            }
+            content_centers.push(Layout::with_content_at(vp, vp, &[], 1.0, style, pos, egui::Vec2::ZERO, nav_bottom).axis_view.center());
+            host_centers.push(Layout::host_at(vp, &usable, style, pos, egui::Vec2::ZERO, nav_bottom).axis_view.center());
+        }
+        // All four corners produce distinct positions.
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_ne!(content_centers[i], content_centers[j], "{style:?}: corners {i} and {j} must differ");
+                assert_ne!(host_centers[i], host_centers[j], "host {style:?}: corners {i} and {j} must differ");
+            }
+        }
+    }
+
+    // Tiny viewports never overlap navigation or confirm in any corner.
+    for pos in NavigatorPosition::ALL {
+        for (width, height) in [(160.0, 140.0), (240.0, 180.0), (320.0, 200.0)] {
+            let tiny = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, height));
+            let nav = bar_rect(tiny);
+            let placed = Layout::with_content_at(tiny, tiny, &[], 1.0, NavigatorStyle::Axes, pos, confirm, nav);
+            if placed.axis_view.is_positive() {
+                assert!(tiny.contains_rect(placed.axis_view), "{pos:?} {width}x{height}");
+                assert!(!placed.axis_view.intersect(nav).is_positive(), "{pos:?} {width}x{height}");
+                assert!(!placed.axis_view.intersect(placed.confirm).is_positive(), "{pos:?} {width}x{height}");
+            }
+        }
+    }
+}
+
+/// #28233: Switching `navigator_position` moves both the signed-axes and custom View Navigator to
+/// each corner in the running app without overlapping panels, navigation bar, view angles readout,
+/// or viewport status pills, and clicking an axis tip still turns the view.
+#[test]
+fn navigator_position_moves_both_axes_and_custom_navigator_and_keeps_overlays_clear() {
+    use crate::prefs::{NavigatorPosition, NavigatorStyle};
+
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.call("ui.set", json!({"layout": mode}));
+        h.call("ui.prefs", json!({"look_at_anim": false, "show_view_angles": true}));
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.settle();
+        let body_name = h.app.session.world_state().unwrap().bodies[0].name.clone();
+        // Prepare a custom navigator body so Custom style renders the custom body gizmo too.
+        h.app.run("view.navigator", json!({"body": body_name, "arrows": true, "home": true})).unwrap();
+        h.settle();
+
+        for style in [NavigatorStyle::Axes, NavigatorStyle::Custom] {
+            let style_id = match style {
+                NavigatorStyle::Axes => "axes",
+                NavigatorStyle::Custom => "custom",
+            };
+            h.call("ui.prefs", json!({"navigator_style": style_id}));
+            h.settle();
+
+            let mut centers = Vec::new();
+            for (pos, id) in [
+                (NavigatorPosition::TopLeft, "top_left"),
+                (NavigatorPosition::TopRight, "top_right"),
+                (NavigatorPosition::BottomLeft, "bottom_left"),
+                (NavigatorPosition::BottomRight, "bottom_right"),
+            ] {
+                h.call("ui.prefs", json!({"navigator_position": id}));
+                h.settle();
+
+                let vp = h.app.viewport.rect.expect("viewport rect");
+                let layout = h.app.viewport.layout.as_ref().expect("viewport layout");
+                let outer = crate::scenario::rect_of("axis_view:outer").expect("navigator outer rect");
+                assert!(vp.contains_rect(outer), "{mode:?} {style:?} {pos:?}: {outer:?} inside {vp:?}");
+                assert!(!outer.intersect(layout.navigation).is_positive(), "{mode:?} {style:?} {pos:?}: clears nav bar");
+                let usable = crate::shell::host_usable(&h.app).unwrap();
+                assert!(usable.contains_rect(crate::panel_runtime::logical_rect(outer)), "{mode:?} {style:?} {pos:?}: clears panels");
+
+                let readout = crate::scenario::rect_of("view_angles:readout").expect("view angles readout visible in every corner");
+                assert!(vp.contains_rect(readout), "{mode:?} {style:?} {pos:?}: readout inside viewport");
+                assert!(!readout.intersect(outer).is_positive(), "{mode:?} {style:?} {pos:?}: readout clears navigator");
+                if pos.is_top() {
+                    assert!(readout.top() >= outer.bottom(), "{mode:?} {style:?} {pos:?}: readout below top navigator");
+                } else {
+                    assert!(readout.bottom() <= outer.top(), "{mode:?} {style:?} {pos:?}: readout above bottom navigator");
+                }
+
+                if style == NavigatorStyle::Axes {
+                    // Clicking an axis tip in the moved corner still turns the view.
+                    h.call("ui.view", json!({"view": "home"}));
+                    h.settle();
+                    let before = h.app.cam.back();
+                    let tip = crate::scenario::handle_at("axis_view:z").expect("Z tip in moved corner");
+                    h.step(&json!({"click": [tip.x, tip.y]})).unwrap();
+                    h.settle();
+                    assert!(h.app.cam.back().dist(before) > 0.1, "{mode:?} {pos:?}: clicking Z tip turns view");
+                }
+
+                centers.push(outer.center());
+            }
+            // TopLeft is left of TopRight, BottomLeft is left of BottomRight,
+            // Top* are above Bottom*.
+            assert!(centers[0].x < centers[1].x, "{mode:?} {style:?}: top_left left of top_right");
+            assert!(centers[2].x < centers[3].x, "{mode:?} {style:?}: bottom_left left of bottom_right");
+            assert!(centers[0].y < centers[2].y, "{mode:?} {style:?}: top_left above bottom_left");
+            assert!(centers[1].y < centers[3].y, "{mode:?} {style:?}: top_right above bottom_right");
+        }
+    }
 }

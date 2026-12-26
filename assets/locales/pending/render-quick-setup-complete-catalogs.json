@@ -1,0 +1,199 @@
+{
+  "ar": {
+    "render.quick_environment_dark": "استوديو مظلم",
+    "render.quick_environment_help": "اختر بيئة لمراجعة إضاءتها وأرضيتها. لن يتغير تأطير اللقطة.",
+    "render.quick_environment_overcast": "سماء غائمة",
+    "render.quick_environment_studio": "استوديو",
+    "render.quick_environment_workbench": "منضدة عمل",
+    "render.quick_quality_final": "نهائي",
+    "render.quick_quality_help": "اختر إعدادًا مسبقًا لأخذ العينات. لن يتغير حجم الإخراج أو المشهد.",
+    "render.quick_quality_quick": "سريع",
+    "render.quick_quality_standard": "قياسي",
+    "render.quick_resolution": "الدقة",
+    "render.quick_setup": "إعداد سريع"
+  },
+  "bg": {
+    "render.quick_resolution": "Резолюция"
+  },
+  "bs": {
+    "render.quick_resolution": "Rezolucija"
+  },
+  "ca": {
+    "render.quick_resolution": "Resolució"
+  },
+  "cs": {
+    "render.quick_resolution": "Rozlišení"
+  },
+  "da": {
+    "render.quick_resolution": "Opløsning"
+  },
+  "de": {
+    "render.quick_environment_dark": "Dunkles Studio",
+    "render.quick_environment_help": "Wählen Sie eine Umgebung, um Beleuchtung und Boden zu prüfen. Der Bildausschnitt bleibt unverändert.",
+    "render.quick_environment_overcast": "Bedeckt",
+    "render.quick_environment_studio": "Studio",
+    "render.quick_environment_workbench": "Werkbank",
+    "render.quick_quality_final": "Final",
+    "render.quick_quality_help": "Wählen Sie eine Voreinstellung für die Abtastung. Ausgabegröße und Szene bleiben unverändert.",
+    "render.quick_quality_quick": "Schnell",
+    "render.quick_quality_standard": "Standard",
+    "render.quick_resolution": "Auflösung",
+    "render.quick_setup": "Schnelleinrichtung"
+  },
+  "en": {
+    "render.quick_environment_dark": "Dark Studio",
+    "render.quick_environment_help": "Pick an environment to review its lighting and ground. Your framing stays as it is.",
+    "render.quick_environment_overcast": "Overcast",
+    "render.quick_environment_studio": "Studio",
+    "render.quick_environment_workbench": "Workbench",
+    "render.quick_quality_final": "Final",
+    "render.quick_quality_help": "Choose a sampling preset. Output size and scene stay the same.",
+    "render.quick_quality_quick": "Quick",
+    "render.quick_quality_standard": "Standard",
+    "render.quick_resolution": "Resolution",
+    "render.quick_setup": "Quick Setup"
+  },
+  "en-GB": {
+    "render.quick_resolution": "Resolution"
+  },
+  "es": {
+    "render.quick_resolution": "Resolución"
+  },
+  "eu": {
+    "render.quick_resolution": "Bereizmena"
+  },
+  "fi": {
+    "render.quick_resolution": "Resoluutio"
+  },
+  "fr": {
+    "render.quick_resolution": "Résolution"
+  },
+  "gl": {
+    "render.quick_resolution": "Resolución"
+  },
+  "he": {
+    "render.quick_environment_dark": "אולפן חשוך",
+    "render.quick_environment_help": "בחרו סביבה כדי לבדוק את התאורה והמשטח שלה. המסגור לא ישתנה.",
+    "render.quick_environment_overcast": "עננות",
+    "render.quick_environment_studio": "אולפן",
+    "render.quick_environment_workbench": "שולחן עבודה",
+    "render.quick_quality_final": "סופי",
+    "render.quick_quality_help": "בחרו הגדרת דגימה מוכנה. גודל הפלט והסצנה לא ישתנו.",
+    "render.quick_quality_quick": "מהיר",
+    "render.quick_quality_standard": "רגיל",
+    "render.quick_resolution": "רזולוציה",
+    "render.quick_setup": "הגדרה מהירה"
+  },
+  "hr": {
+    "render.quick_resolution": "Razlučivost"
+  },
+  "hu": {
+    "render.quick_resolution": "Felbontás"
+  },
+  "id": {
+    "render.quick_resolution": "Resolusi"
+  },
+  "it": {
+    "render.quick_resolution": "Risoluzione"
+  },
+  "ja": {
+    "render.quick_environment_dark": "暗いスタジオ",
+    "render.quick_environment_help": "環境を選んで照明と床を確認します。構図は変わりません。",
+    "render.quick_environment_overcast": "曇天",
+    "render.quick_environment_studio": "スタジオ",
+    "render.quick_environment_workbench": "作業台",
+    "render.quick_quality_final": "最終",
+    "render.quick_quality_help": "サンプリングのプリセットを選択します。出力サイズやシーンは変わりません。",
+    "render.quick_quality_quick": "高速",
+    "render.quick_quality_standard": "標準",
+    "render.quick_resolution": "解像度",
+    "render.quick_setup": "クイック設定"
+  },
+  "ka": {
+    "render.quick_resolution": "გარჩევადობა"
+  },
+  "ko": {
+    "render.quick_environment_dark": "어두운 스튜디오",
+    "render.quick_environment_help": "조명과 바닥을 확인할 환경을 선택하세요. 샷의 구도는 그대로 유지됩니다.",
+    "render.quick_environment_overcast": "흐린 하늘",
+    "render.quick_environment_studio": "스튜디오",
+    "render.quick_environment_workbench": "작업대",
+    "render.quick_quality_final": "최종",
+    "render.quick_quality_help": "샘플링 프리셋을 선택하세요. 출력 크기와 장면은 유지됩니다.",
+    "render.quick_quality_quick": "빠름",
+    "render.quick_quality_standard": "표준",
+    "render.quick_resolution": "해상도",
+    "render.quick_setup": "빠른 설정"
+  },
+  "lo": {
+    "render.quick_resolution": "ຄວາມລະອຽດ"
+  },
+  "lv": {
+    "render.quick_resolution": "Izšķirtspēja"
+  },
+  "ms": {
+    "render.quick_resolution": "Resolusi"
+  },
+  "nb": {
+    "render.quick_resolution": "Oppløsning"
+  },
+  "nl": {
+    "render.quick_resolution": "Resolutie"
+  },
+  "pl": {
+    "render.quick_resolution": "Rozdzielczość"
+  },
+  "pt-BR": {
+    "render.quick_resolution": "Resolução"
+  },
+  "pt-PT": {
+    "render.quick_resolution": "Resolução"
+  },
+  "ro": {
+    "render.quick_resolution": "Rezoluție"
+  },
+  "ru": {
+    "render.quick_resolution": "Разрешение"
+  },
+  "sr": {
+    "render.quick_resolution": "Резолуција"
+  },
+  "sv": {
+    "render.quick_resolution": "Upplösning"
+  },
+  "tr": {
+    "render.quick_resolution": "Çözünürlük"
+  },
+  "uk": {
+    "render.quick_resolution": "Роздільна здатність"
+  },
+  "vi": {
+    "render.quick_environment_dark": "Studio tối",
+    "render.quick_environment_help": "Chọn môi trường để xem ánh sáng và nền. Bố cục khung hình không đổi.",
+    "render.quick_environment_overcast": "Trời nhiều mây",
+    "render.quick_environment_studio": "Studio",
+    "render.quick_environment_workbench": "Bàn làm việc",
+    "render.quick_quality_final": "Hoàn thiện",
+    "render.quick_quality_help": "Chọn thiết lập lấy mẫu có sẵn. Kích thước đầu ra và cảnh không đổi.",
+    "render.quick_quality_quick": "Nhanh",
+    "render.quick_quality_standard": "Tiêu chuẩn",
+    "render.quick_resolution": "Độ phân giải",
+    "render.quick_setup": "Thiết lập nhanh"
+  },
+  "zh": {
+    "render.quick_environment_dark": "暗调摄影棚",
+    "render.quick_environment_help": "选择环境以查看其照明和地面。构图保持不变。",
+    "render.quick_environment_overcast": "阴天",
+    "render.quick_environment_studio": "摄影棚",
+    "render.quick_environment_workbench": "工作台",
+    "render.quick_quality_final": "最终",
+    "render.quick_quality_help": "选择采样预设。输出尺寸和场景保持不变。",
+    "render.quick_quality_quick": "快速",
+    "render.quick_quality_standard": "标准",
+    "render.quick_resolution": "分辨率",
+    "render.quick_setup": "快速设置"
+  },
+  "zh-TW": {
+    "render.quick_resolution": "解析度"
+  }
+}

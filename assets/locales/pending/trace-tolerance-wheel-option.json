@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "browser.trace_tolerance_wheel_option": "ضبط التفاوت باستخدام Alt/Option وعجلة الفأرة"
+  },
+  "de": {
+    "browser.trace_tolerance_wheel_option": "Toleranz mit Alt/Option und Mausrad einstellen"
+  },
+  "en": {
+    "browser.trace_tolerance_wheel_option": "Adjust tolerance with Alt/Option + wheel"
+  },
+  "fr": {
+    "browser.trace_tolerance_wheel_option": "Ajuster la tolérance avec Alt/Option + molette"
+  },
+  "he": {
+    "browser.trace_tolerance_wheel_option": "כוונון הסבילות באמצעות Alt/Option וגלגלת העכבר"
+  },
+  "ja": {
+    "browser.trace_tolerance_wheel_option": "Alt/Option＋ホイールで許容値を調整"
+  },
+  "ko": {
+    "browser.trace_tolerance_wheel_option": "Alt/Option + 휠로 허용 오차 조정"
+  },
+  "vi": {
+    "browser.trace_tolerance_wheel_option": "Điều chỉnh dung sai bằng Alt/Option + con lăn"
+  },
+  "zh": {
+    "browser.trace_tolerance_wheel_option": "使用 Alt/Option + 滚轮调整容差"
+  }
+}

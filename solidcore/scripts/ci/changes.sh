@@ -9,9 +9,9 @@
 # Usage: changes.sh <event> [base sha]
 set -euo pipefail
 event=${1:?event}; base=${2:-}
-# Paths no cargo build/test, goldens run or packaging reads. Not plan/units/ (the goldens crate reads
-# unit statuses), not crates/** READMEs (cargo package reads them), not scripts/ or harness/.
-DOCS_ONLY='^(plan/findings/.*|plan/upstream-issues/.*|plan/[^/]*\.md|site/.*|docs/.*|assets/.*|[^/]*\.md)$'
+# Paths no cargo build/test, goldens run or packaging reads. Not crates/** READMEs (cargo package
+# reads them), not scripts/.
+DOCS_ONLY='^(docs/.*|assets/.*|[^/]*\.md)$'
 code=true
 if [ "$event" = pull_request ] || [ "$event" = merge_group ] || [ "$event" = push ]; then
   if [ -n "$base" ] && { git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --depth=1 origin "$base"; }; then

@@ -1,0 +1,42 @@
+{
+  "scope": "source reconstruction contact classification and independent Float64 transport reference; not a new image executor path",
+  "precision_results": {
+    "f64": {
+      "interpenetrating_pairs_with_transverse_witness": 2,
+      "positive_area_contact_with_opposed_support_halfspaces": 1,
+      "strictly_transverse_triangle_pairs": 106,
+      "positive_area_coplanar_triangle_pairs": 174,
+      "coplanar_boundary_only_triangle_pairs": 0,
+      "other_boundary_or_unresolved_triangle_pairs": 233
+    },
+    "f32": {
+      "interpenetrating_pairs_with_transverse_witness": 2,
+      "positive_area_contact_with_opposed_support_halfspaces": 1,
+      "strictly_transverse_triangle_pairs": 106,
+      "positive_area_coplanar_triangle_pairs": 174,
+      "coplanar_boundary_only_triangle_pairs": 0,
+      "other_boundary_or_unresolved_triangle_pairs": 233
+    }
+  },
+  "exact_same_archived_sample_bytes_verified": true,
+  "original_body_pairs_tested": 3,
+  "pair_order_and_precision_runs": 12,
+  "unit_tests_passed": 6,
+  "integer_grid_cases_generated": 4096,
+  "unchanged_existing_synthetic_witness_passed": true,
+  "analytic_tinted_transmittance_at_2mm_reference": {
+    "opaque_contact_reference": [
+      0.6065306597126334,
+      0.36787944117144233,
+      0.1353352832366127
+    ],
+    "bonded_contact_reference": [
+      0.6065306597126334,
+      0.36787944117144233,
+      0.1353352832366127
+    ]
+  },
+  "actual_original_contacts_now_allowed": false,
+  "original_geometry_changed": false,
+  "rendered_full_opus": false
+}

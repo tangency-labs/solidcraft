@@ -53,6 +53,7 @@ pub enum AtEdge {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// The edge its arrow points at. `path` is a field of this object, not of the call: the ids of
     /// the occurrences its body is placed through, from the top (at least one), which is the part
@@ -87,12 +88,13 @@ pub struct EditParams {
     pub set: BalloonSet,
 }
 
-/// What `drawing.balloon.edit` changes, each only when given. What a balloon points at isn't one
-/// of them: to number another part, add a new one.
+/// What `drawing.balloon.edit` changes, each only when given. The part a balloon numbers stays: to
+/// number another part, add a new one.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct BalloonSet {
+    /// The balloon's centre on paper, in millimetres from the view's centre, as add takes it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "[f64; 2]")]
     pub at: Option<[f64; 2]>,
@@ -100,6 +102,15 @@ pub struct BalloonSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<TableIdParam>")]
     pub parts_list: Option<Option<TableIdParam>>,
+    /// Where its arrow ends along its edge (0 to 1), or `null` for the edge's middle.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>")]
+    pub along: Option<Option<f64>>,
+    /// Manual arrow tip position on paper, in millimetres from its view's centre, or `null` to
+    /// return the arrow tip to its edge.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<[f64; 2]>")]
+    pub tip: Option<Option<[f64; 2]>>,
 }
 
 /// What `drawing.balloon.repair` takes: the balloon, and the edge it points at now (`{edge: …}`), on
@@ -175,7 +186,3 @@ pub struct BalloonResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "drawing_balloon_tests.rs"]
-mod tests;

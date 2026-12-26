@@ -1,0 +1,99 @@
+{
+  "id": "material-pp-h",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PP-H",
+    "family": "polymer",
+    "description": "Ensinger's grade TECAFINE PP natural (colour \"white\").\nEnsinger GmbH stock-shape product page, live, no version or date. Tables \"Mechanical properties | Value | Unit | Parameter | Norm\", \"Thermal properties ...\", \"Other properties ...\". No basis word, no temperature line and no dry or conditioned statement on the page, so every value is typical with \"basis not stated on the page\". The density appears only in the \"FACTS\" block, with no method. Where the page prints the expansion over several ranges, the card keeps 23-60 °C.",
+    "designations": [
+      "polypropylene homopolymer",
+      "TECAFINE PP natural homopolymer (PPH)"
+    ],
+    "sources": [
+      {
+        "id": "S19",
+        "title": "Ensinger GmbH, \"TECAFINE PP natural\" stock-shape product page",
+        "kind": "public_reference",
+        "license": "Facts cited from Ensinger GmbH's public page; the page is not copied or redistributed.",
+        "reference": "https://www.ensingerplastics.com/en-gb/shapes/polypropylene-tecafine-pp-natural"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 900
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; FACTS block"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 1400000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; DIN EN ISO 527-1; no test speed printed",
+          "method": "DIN EN ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 32000000
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; tensile strength at yield; DIN EN ISO 527-1",
+          "method": "DIN EN ISO 527-1"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 70
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; DIN EN ISO 868",
+          "method": "DIN EN ISO 868"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.00016,
+            0.00016,
+            0.00016
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S19",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; no range printed"
+        }
+      }
+    ]
+  }
+}

@@ -4,6 +4,7 @@ use solidcore::geom::context::NotifyCallback;
 use solidcore::geom::object::{NotifyOperation, ObjectRef};
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_primitives::create_box;
+use solidcore::query::contact::penetration;
 use solidcore::topology::brep::{p1, p2, p3};
 use solidcore::topology::proto_topology::p1::api_transform::{api_translate, TransformObject};
 use solidcore::{Brep, EntityRef, Kernel};
@@ -66,6 +67,26 @@ impl NotifyCallback for Recorder {
         }
         Ok(())
     }
+}
+
+#[test]
+fn penetration_keeps_private_copy_edits_out_of_the_callers_notifications() {
+    let mut k = Kernel::default();
+    // Both x ranges are positive and within a factor of two, so the query recenters them.
+    let a = create_box(&mut k, Point3::new(100.0, 0.0, 0.0), 2.0, 2.0, 2.0).unwrap();
+    let b = create_box(&mut k, Point3::new(105.0, 0.0, 0.0), 2.0, 2.0, 2.0).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    k.context
+        .set_user_notify_callback(Some(Box::new(Recorder(Arc::clone(&seen)))));
+    let tol = 0.001;
+    let (lower, upper) = penetration(&mut k, &a, &b, tol).unwrap();
+    assert!(lower == 0.0 && upper <= tol, "[{lower}, {upper}]");
+    let edits = seen.lock().unwrap();
+    assert!(
+        edits.is_empty(),
+        "{} unexpected PreEdit events",
+        edits.len()
+    );
 }
 
 #[test]

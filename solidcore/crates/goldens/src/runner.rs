@@ -13,7 +13,7 @@ use crate::HarnessError;
 /// The runner of one unit. Implement it on `pub struct Runner;` in
 /// `src/units/<unit_id_with_underscores>.rs`.
 pub trait UnitDiff {
-    /// Unit id as in `plan/units/<id>.toml` (e.g. `nlib.knots`).
+    /// Unit id (e.g. `nlib.knots`): its golden is `expected/<id>.jsonl`.
     fn id(&self) -> &'static str;
 
     /// Runs solidcore on the case's inputs. Return `Ok(Output::err(..))` when the
@@ -58,6 +58,9 @@ pub struct RunOptions {
     /// `--dump-smb`: write the bodies each case measures under this directory
     /// ([`crate::dump`]).
     pub dump_smb: Option<std::path::PathBuf>,
+    /// `--soundness`: measure every body the runners record ([`crate::soundness`]); the
+    /// caller reads what was found with `crate::soundness::take` in its callback.
+    pub soundness: bool,
 }
 
 fn fnv1a64(s: &str) -> u64 {
@@ -125,6 +128,9 @@ pub fn each_rust_output(
         } else {
             false
         };
+        if opts.soundness {
+            crate::soundness::start();
+        }
         let out = guarded(|| unit.run_rust(case));
         if started {
             crate::dump::stop();

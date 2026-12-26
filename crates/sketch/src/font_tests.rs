@@ -2,10 +2,11 @@
 //! known by hand; the repository's second font (BIZ UDPGothic, `assets/fonts/biz-udp-gothic`) stands for
 //! a real one.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 use crate::fonts::find_family_in;
 use crate::tests::v;
@@ -13,13 +14,13 @@ use crate::*;
 
 /// One glyph of the test font: its character, advance width and contours (font units, y up; an outer
 /// contour runs clockwise, a counter counter-clockwise, as in TrueType).
-struct Glyph {
-    ch: char,
-    advance: u16,
-    contours: Vec<Vec<(i16, i16)>>,
+pub(crate) struct Glyph {
+    pub(crate) ch: char,
+    pub(crate) advance: u16,
+    pub(crate) contours: Vec<Vec<(i16, i16)>>,
 }
 
-fn block(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
+pub(crate) fn block(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
     vec![(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
 }
 
@@ -29,7 +30,7 @@ fn hole(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
 
 /// A TrueType font of 1000 units per em with these glyphs (and an empty `.notdef`), named `family`. It has
 /// no OS/2 table, so it has no capital height of its own.
-fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
+pub(crate) fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
     build_font_with(family, glyphs, [800, -200, 0], &[])
 }
 
@@ -232,8 +233,16 @@ fn text_in_a_font_closes_into_profiles_with_counters() {
     let folder = Folder::new("profiles");
     let (at, height) = (v(10.0, 20.0), 7.0);
     let font = folder.font();
-    let source =
-        LinkSource::Text { text: "O".into(), at, height, angle: 0.0, font: Some(font.clone()), style: Default::default(), exprs: Default::default() };
+    let source = LinkSource::Text {
+        text: "O".into(),
+        at,
+        height,
+        angle: 0.0,
+        font: Some(font.clone()),
+        color: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
     let mut sk = Sketch::new();
     sk.add_link(LinkKind::Text, source, &text_geometry_in(Some(&font), "O", at, height, 0.0).unwrap()).unwrap();
     // The block with the counter in it is 8 x 7 mm minus 4 x 3 mm; the counter is a region of its own.
@@ -275,6 +284,38 @@ fn registry_files_are_searchable_and_listed_without_their_parent_folder() {
     assert_eq!(full.bytes(), tiny_font().as_slice());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_font_registered_with_fontconfig_is_found_by_family() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const FONT_FILE: &str = "SOLIDCRAFT_TEST_FONTCONFIG_FILE";
+    if let Some(file) = std::env::var_os(FONT_FILE) {
+        assert!(!crate::font_dirs().contains(&PathBuf::from(&file)), "drawing font search keys must stay compact");
+        let font = font_data(Some("Tiny Block")).unwrap();
+        assert_eq!(font.path(), Some(std::path::Path::new(&file)));
+        assert!(crate::installed_families().iter().any(|family| family == "Tiny Block"));
+        return;
+    }
+
+    // Give only the child process a Fontconfig listing. The font lives outside all search folders.
+    let folder = Folder::new("fontconfig\nregistered");
+    let list = folder.0.join("fc-list");
+    std::fs::write(&list, "#!/bin/sh\nprintf '%s\"' \"$SOLIDCRAFT_TEST_FONTCONFIG_FILE\"\n").unwrap();
+    std::fs::set_permissions(list, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "font_tests::a_font_registered_with_fontconfig_is_found_by_family", "--nocapture"])
+        .env("PATH", &folder.0)
+        .env(FONT_FILE, folder.font())
+        .env_remove("SOLIDCRAFT_FONT_DIRS")
+        .env_remove("CRAFT_FONTS_DIR")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+}
+
 #[test]
 fn a_warm_family_cache_still_resolves_full_names() {
     let folder = Folder::new("warm-full-name");
@@ -285,6 +326,29 @@ fn a_warm_family_cache_still_resolves_full_names() {
         let full = find_family_in(dirs, "Tiny Block Regular").unwrap().expect("full name after family cache warmup");
         assert_eq!(full.bytes(), tiny_font().as_slice());
     }
+}
+
+/// A font file read before it was a whole font (a copy still being written) is read again once it
+/// is written, by its path and by its name; so is a font replaced by another one at the same path.
+#[test]
+fn a_font_file_written_again_is_read_again() {
+    let folder = Folder::new("written-again");
+    let dirs = std::slice::from_ref(&folder.0);
+    let file = folder.0.join("late.ttf");
+    let path = file.to_string_lossy().into_owned();
+    std::fs::write(&file, "half of a font").unwrap();
+    assert!(font_data(Some(&path)).err().unwrap().to_string().contains("is not a TrueType/OpenType font"));
+    assert!(find_family_in(dirs, "Late Block").unwrap().is_none());
+    let bar = || Glyph { ch: 'I', advance: 200, contours: vec![block(0, 0, 100, 700)] };
+    let late = build_font("Late Block", &[bar()]);
+    std::fs::write(&file, &late).unwrap();
+    assert_eq!(font_data(Some(&path)).unwrap().bytes(), late.as_slice());
+    assert_eq!(find_family_in(dirs, "Late Block").unwrap().expect("the font written since").bytes(), late.as_slice());
+    let other = build_font("Other Block", &[bar(), Glyph { ch: 'H', advance: 700, contours: vec![block(0, 0, 600, 700)] }]);
+    std::fs::write(&file, &other).unwrap();
+    assert_eq!(font_data(Some(&path)).unwrap().bytes(), other.as_slice());
+    assert_eq!(find_family_in(dirs, "Other Block").unwrap().expect("the font that replaced it").bytes(), other.as_slice());
+    assert!(find_family_in(dirs, "Late Block").unwrap().is_none());
 }
 
 #[test]
@@ -317,7 +381,7 @@ fn a_font_name_is_a_path_when_it_has_a_separator_or_a_font_extension() {
 fn a_text_that_the_font_makes_too_large_is_refused() {
     // A glyph of 300 corner points, 20 000 lines at most in a link: 66 of them are 19 800 lines, 67 are 20 100.
     let ring: Vec<(i16, i16)> =
-        (0..300).map(|i| ((500.0 * (f64::from(i) * 0.0209).cos()) as i16, (500.0 * (f64::from(i) * 0.0209).sin()) as i16)).collect();
+        (0..300).map(|i| ((500.0 * (f64::from(i) * 0.0209).det_cos()) as i16, (500.0 * (f64::from(i) * 0.0209).det_sin()) as i16)).collect();
     let font = build_font("Many", &[Glyph { ch: 'H', advance: 100, contours: vec![ring] }]);
     let folder = Folder::new("large");
     let path = folder.0.join("many.ttf").to_string_lossy().into_owned();
@@ -443,6 +507,7 @@ fn a_font_is_kept_in_the_design_and_old_designs_read_without_one() {
         height: 5.0,
         angle: 0.0,
         font: font.map(str::to_string),
+        color: None,
         style: Default::default(),
         exprs: Default::default(),
     };
@@ -500,6 +565,52 @@ fn installed_families_are_listed_by_name_once_without_the_built_in_one() {
         assert!(find_family_in(std::slice::from_ref(&folder.0), family).unwrap().is_some(), "{family}");
     }
     assert!(crate::families_in(&[folder.0.join("missing")]).is_empty());
+}
+
+#[test]
+fn installed_family_faces_prefers_regular_upright_over_bold_and_italic() {
+    let folder = Folder::new("family-face-rank");
+    let set_mac_style = |bytes: &mut [u8], style: u16| {
+        let head_rec = bytes[12..].as_chunks::<16>().0.iter().find(|r| r.starts_with(b"head")).unwrap();
+        let off = u32::from_be_bytes(head_rec[8..12].try_into().unwrap()) as usize;
+        bytes[off + 44..off + 46].copy_from_slice(&style.to_be_bytes());
+    };
+    let glyphs = [Glyph { ch: 'A', advance: 500, contours: vec![block(0, 0, 400, 700)] }];
+    let mut bold = build_font("Alpha Sans", &glyphs);
+    set_mac_style(&mut bold, 1);
+    let mut italic = build_font("Alpha Sans", &glyphs);
+    set_mac_style(&mut italic, 2);
+    let regular = build_font("Alpha Sans", &glyphs);
+    // Space sorts before `.` in ASCII, so `Alpha Sans Bold.ttf` is visited before `Alpha Sans.ttf`.
+    let bold_path = folder.0.join("Alpha Sans Bold.ttf");
+    let italic_path = folder.0.join("Alpha Sans Italic.ttf");
+    let regular_path = folder.0.join("Alpha Sans.ttf");
+    std::fs::write(&bold_path, bold).unwrap();
+    std::fs::write(&italic_path, italic).unwrap();
+    std::fs::write(&regular_path, regular).unwrap();
+    let entries = crate::family_faces_in(std::slice::from_ref(&folder.0));
+    let alpha = entries.iter().find(|f| f.name == "Alpha Sans").expect("Alpha Sans should be listed");
+    assert_eq!(alpha.path, regular_path, "regular upright face must beat earlier-sorting bold/italic files");
+    assert_eq!(alpha.index, 0);
+}
+
+#[test]
+fn preview_font_bytes_and_suitability_reject_missing_glyphs_and_oversized_files() {
+    let folder = Folder::new("preview-checks");
+    let glyphs = [
+        Glyph { ch: 'A', advance: 500, contours: vec![block(0, 0, 400, 700)] },
+        Glyph { ch: 'b', advance: 500, contours: vec![block(0, 0, 350, 500)] },
+    ];
+    let bytes = build_font("Ab", &glyphs);
+    assert!(crate::face_suitable_for_preview(&bytes, 0, "Ab"));
+    assert!(!crate::face_suitable_for_preview(&bytes, 0, "AbZ"), "missing glyph must fall back");
+    assert!(!crate::face_suitable_for_preview(b"not a font", 0, "Ab"));
+
+    let path = folder.0.join("ab.ttf");
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(crate::preview_font_bytes(&path, 0, "Ab", 1 << 20).is_some());
+    assert!(crate::preview_font_bytes(&path, 0, "AbZ", 1 << 20).is_none(), "stage-1 cmap precheck rejects missing glyph");
+    assert!(crate::preview_font_bytes(&path, 0, "Ab", 16).is_none(), "oversized file rejected before read");
 }
 
 /// The left and right ends of a text's outline, from every point its curves give (the same points move with the text,
@@ -565,4 +676,459 @@ fn arabic_letters_join_in_an_arabic_font() {
     assert!(joined > 0.0 && joined < isolated, "joined {joined} isolated {isolated}");
     // Its first letter, an alef, never joins to the one after it: it stands at the line's right end.
     check_right_to_left(Some("Noto Naskh Arabic"), word);
+}
+
+#[test]
+fn hindi_and_indic_conjuncts_shape_with_harfrust() {
+    let families = ["Nirmala UI", "Mangal", "Noto Sans Devanagari", "Kohinoor Devanagari", "Lohit Devanagari"];
+    let Some((family, font)) = families.iter().find_map(|name| font_data(Some(name)).ok().map(|f| (*name, f))) else {
+        return;
+    };
+    let m = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+    let face = ttf_parser::Face::parse(font.bytes(), font.index).unwrap();
+    let k = m.scale(10.0).unwrap();
+
+    // Hindi greeting: conjuncts (स्त) and matras/marks shape into fewer glyphs than codepoints.
+    let greeting = "नमस्ते दुनिया";
+    let shaped = m.laid_out(greeting, k);
+    let unshaped_ids: Vec<_> = greeting.chars().filter_map(|c| face.glyph_index(c)).collect();
+    let shaped_ids: Vec<_> = shaped.glyphs.iter().map(|g| g.id).collect();
+    assert!(
+        shaped_ids.len() < greeting.chars().count(),
+        "{family}: expected conjunct/mark shaping for {greeting}, got {} glyphs vs {} chars",
+        shaped_ids.len(),
+        greeting.chars().count()
+    );
+    assert_ne!(shaped_ids, unshaped_ids, "{family}: shaped glyphs must differ from codepoint-by-codepoint glyphs");
+    assert!(!text_geometry_in(Some(family), greeting, Vec2::ZERO, 10.0, 0.0).unwrap().is_empty());
+
+    // Conjuncts and pre-base matra reordering: क्षि, क्रि, त्र.
+    for sample in ["क्षि", "क्रि", "त्र"] {
+        let laid = m.laid_out(sample, k);
+        let raw: Vec<_> = sample.chars().filter_map(|c| face.glyph_index(c)).collect();
+        let got: Vec<_> = laid.glyphs.iter().map(|g| g.id).collect();
+        assert!(
+            got.len() < sample.chars().count(),
+            "{family}: expected ligature/conjunct shaping for {sample}, got {} glyphs vs {} chars",
+            got.len(),
+            sample.chars().count()
+        );
+        assert_ne!(got, raw, "{family}: {sample} must not be laid out codepoint-by-codepoint");
+    }
+
+    // Mixed Latin + Devanagari must still shape the Devanagari piece with its own script.
+    let mixed = m.laid_out("abc क्षि", k);
+    let pure_dev = m.laid_out("क्षि", k);
+    assert_eq!(
+        mixed.glyphs.len(),
+        "abc ".chars().count() + pure_dev.glyphs.len(),
+        "{family}: mixed-script Latin prefix must not disable Devanagari shaping"
+    );
+}
+
+#[test]
+fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
+    let dev_font = build_font("Fallback Devanagari", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] }]);
+    let folder = Folder::new("indic-fallback");
+    std::fs::write(folder.0.join("dev.ttf"), dev_font).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+
+    let a_only = text_geometry("A", Vec2::ZERO, 10.0, 0.0).unwrap();
+    let mixed = crate::text::text_geometry_styled_in(dirs, None, "A\u{0915}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
+    assert_eq!(&mixed[..a_only.len()], a_only.as_slice(), "Latin prefix keeps built-in Liberation Sans outlines");
+    let question = text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap();
+    assert_ne!(mixed, question, "Indic character must use fallback font instead of '?'");
+
+    let mut sk = Sketch::new();
+    let source = LinkSource::Text {
+        text: "A\u{0915}B".into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: None,
+        color: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
+    sk.add_link(LinkKind::Text, source, &mixed).unwrap();
+    assert!(find_profiles(&sk).len() >= 3, "Latin and Indic outlines must close into extrudable profiles");
+
+    assert_eq!(crate::text::sketch_text_font_note_in(dirs, None, "AB", false, false), None);
+    assert_eq!(
+        crate::text::sketch_text_font_note_in(dirs, None, "A\u{0915}B", false, false),
+        Some(SketchTextFontNote { fallback_families: vec!["Fallback Devanagari".into()], missing_scripts: Vec::new() })
+    );
+    assert_eq!(
+        crate::text::sketch_text_font_note_in(&[], None, "A\u{0915}B", false, false),
+        Some(SketchTextFontNote { fallback_families: Vec::new(), missing_scripts: vec!["Devanagari"] })
+    );
+
+    // Primary has base letter U+0915 but lacks combining virama U+094D; fallback has both.
+    let base_only = build_font("Base Only Dev", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(0, 0, 500, 700)] }]);
+    let base_path = folder.0.join("base-only.ttf");
+    std::fs::write(&base_path, base_only).unwrap();
+    let seq_font = build_font(
+        "Seq Fallback Dev",
+        &[
+            Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] },
+            Glyph { ch: '\u{094D}', advance: 200, contours: vec![block(0, -100, 150, 0)] },
+        ],
+    );
+    let seq_dir = Folder::new("indic-seq-fallback");
+    std::fs::write(seq_dir.0.join("seq.ttf"), seq_font).unwrap();
+    let base_data = font_data(Some(&base_path.to_string_lossy())).unwrap();
+    let (seq_geom, unresolved, used_fallback) = crate::text::lay_text_in(
+        std::slice::from_ref(&seq_dir.0),
+        &base_data,
+        false,
+        "\u{0915}\u{094D}",
+        Vec2::ZERO,
+        10.0,
+        0.0,
+        &TextStyle::default(),
+        None,
+    )
+    .unwrap();
+    assert!(!unresolved, "combining sequence moved to fallback that covers both base and mark");
+    assert!(used_fallback, "combining sequence used the fallback face");
+    assert_eq!(seq_geom.len(), 8, "both base and mark outlined from fallback");
+
+    // A saved text whose run uses a system fallback face reports a SavedFontNote so static text
+    // keeps its saved outlines when reopened on another machine with a different fallback font.
+    let (_saved_geom, saved_note) =
+        crate::text::saved_text_geometry_in(dirs, None, "A\u{0915}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
+    assert!(saved_note.is_some(), "fallback run must return a SavedFontNote so saved outlines stay pinned");
+}
+
+#[test]
+fn hindi_sketch_text_in_default_font_shapes_when_indic_font_is_installed() {
+    let families = ["Nirmala UI", "Mangal", "Noto Sans Devanagari", "Kohinoor Devanagari", "Lohit Devanagari"];
+    if !families.iter().any(|name| font_data(Some(name)).is_ok()) {
+        return;
+    }
+    let note = sketch_text_font_note(None, "Part नमस्ते", false, false).expect("built-in font lacks Devanagari");
+    assert!(!note.fallback_families.is_empty(), "{note:?}");
+    assert!(note.missing_scripts.is_empty(), "{note:?}");
+
+    let geom = text_geometry("Part नमस्ते", Vec2::ZERO, 10.0, 0.0).unwrap();
+    assert!(!geom.is_empty());
+    assert_ne!(geom, text_geometry("Part ??????", Vec2::ZERO, 10.0, 0.0).unwrap());
+
+    let mut sk = Sketch::new();
+    let source = LinkSource::Text {
+        text: "Part नमस्ते".into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: None,
+        color: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
+    sk.add_link(LinkKind::Text, source, &geom).unwrap();
+    assert!(!find_profiles(&sk).is_empty(), "mixed Latin + Hindi text must produce closed profiles");
+}
+
+#[test]
+fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
+    let folder = Folder::new("missing-glyph-diagnostics");
+    let custom_font = folder.font();
+    let sk = Sketch::new();
+    let make_src = |text: &str, font: Option<&str>, bold: bool| LinkSource::Text {
+        text: text.into(),
+        at: Vec2::ZERO,
+        height: 7.0,
+        angle: 0.0,
+        font: font.map(str::to_string),
+        color: None,
+        style: TextStyle { bold, ..TextStyle::default() },
+        exprs: Default::default(),
+    };
+
+    // Custom font: supported glyphs report none, unsupported glyphs are deduplicated in order.
+    let (_, clean_missing) = sk.text_source_geometry_with_missing(&make_src("HIO", Some(&custom_font), false)).unwrap();
+    assert!(clean_missing.is_empty());
+    let (_, custom_missing) = sk.text_source_geometry_with_missing(&make_src("HxO\u{2161}x", Some(&custom_font), false)).unwrap();
+    assert_eq!(custom_missing, ['x', '\u{2161}']);
+
+    // Bold saved text falling back to the requested font's regular face has used_builtin == false.
+    let reg_fallback = sk.saved_text_source_geometry_with_missing(&make_src("Hx", Some(&custom_font), true)).unwrap();
+    assert!(!reg_fallback.used_builtin);
+    assert!(reg_fallback.note.is_some());
+    assert_eq!(reg_fallback.missing, ['x']);
+
+    // Unknown saved font falling back to built-in Liberation Sans has used_builtin == true.
+    let builtin_fallback = sk.saved_text_source_geometry_with_missing(&make_src("A\u{2161}H", Some("NoSuchFamily 98765"), false)).unwrap();
+    assert!(builtin_fallback.used_builtin);
+    assert!(builtin_fallback.note.is_some());
+    assert_eq!(builtin_fallback.missing, ['\u{2161}']);
+
+    // Complex-script fallback resolved vs unresolved.
+    let dev_font = build_font("Fallback Devanagari", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] }]);
+    std::fs::write(folder.0.join("dev.ttf"), dev_font).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+    let builtin = font_data(None).unwrap();
+
+    let (_, unresolved, used_fallback, resolved_missing) =
+        crate::text::lay_text_with_missing_in(dirs, &builtin, false, "A\u{0915}\u{2161}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None)
+            .unwrap();
+    assert!(!unresolved);
+    assert!(used_fallback);
+    assert_eq!(resolved_missing, ['\u{2161}']);
+
+    let (_, unresolved, used_fallback, mixed_missing) =
+        crate::text::lay_text_with_missing_in(dirs, &builtin, false, "A\u{0915}\u{0995}\u{2161}", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None)
+            .unwrap();
+    assert!(unresolved);
+    assert!(used_fallback);
+    assert_eq!(mixed_missing, ['\u{0995}', '\u{2161}']);
+
+    let (_, unresolved, used_fallback, no_fallback_missing) =
+        crate::text::lay_text_with_missing_in(&[], &builtin, false, "A\u{0915}\u{2161}\u{0915}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None)
+            .unwrap();
+    assert!(unresolved);
+    assert!(!used_fallback);
+    assert_eq!(no_fallback_missing, ['\u{0915}', '\u{2161}']);
+
+    // Combining mark sequence moved to fallback that covers both base and mark reports no missing chars.
+    let base_only = build_font("Base Only Dev", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(0, 0, 500, 700)] }]);
+    let base_path = folder.0.join("base-only.ttf");
+    std::fs::write(&base_path, base_only).unwrap();
+    let seq_font = build_font(
+        "Seq Fallback Dev",
+        &[
+            Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] },
+            Glyph { ch: '\u{094D}', advance: 200, contours: vec![block(0, -100, 150, 0)] },
+        ],
+    );
+    let seq_dir = Folder::new("indic-seq-missing");
+    std::fs::write(seq_dir.0.join("seq.ttf"), seq_font).unwrap();
+    let base_data = font_data(Some(&base_path.to_string_lossy())).unwrap();
+    let (_, seq_unresolved, seq_used_fallback, seq_missing) = crate::text::lay_text_with_missing_in(
+        std::slice::from_ref(&seq_dir.0),
+        &base_data,
+        false,
+        "\u{0915}\u{094D}",
+        Vec2::ZERO,
+        10.0,
+        0.0,
+        &TextStyle::default(),
+        None,
+    )
+    .unwrap();
+    assert!(!seq_unresolved);
+    assert!(seq_used_fallback);
+    assert!(seq_missing.is_empty());
+}
+
+#[test]
+fn shaping_controls_hidden_by_harfrust_are_not_reported_as_missing_while_plain_layout_still_warns() {
+    let folder = Folder::new("shaping-controls");
+    let sk = Sketch::new();
+    let make_src = |text: &str, font: Option<&str>| LinkSource::Text {
+        text: text.into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: font.map(str::to_string),
+        color: None,
+        style: TextStyle::default(),
+        exprs: Default::default(),
+    };
+
+    for (name, glyphs) in [
+        ("arabic-no-space.ttf", vec![Glyph { ch: '\u{0628}', advance: 700, contours: vec![block(0, 0, 600, 700)] }]),
+        (
+            "arabic-with-space.ttf",
+            vec![Glyph { ch: ' ', advance: 250, contours: vec![] }, Glyph { ch: '\u{0628}', advance: 700, contours: vec![block(0, 0, 600, 700)] }],
+        ),
+    ] {
+        let path = folder.0.join(name);
+        std::fs::write(&path, build_font(name, &glyphs)).unwrap();
+        let font = path.to_string_lossy().into_owned();
+
+        // Bidi/default-ignorable controls hidden by HarfRust produce no placeholder and must not be reported.
+        let (_, hidden_missing) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{202b}\u{0628}\u{202c}", Some(&font))).unwrap();
+        assert!(hidden_missing.is_empty(), "{name}: {hidden_missing:?}");
+        let (_, isolate_missing) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{2066}\u{0628}\u{2069}", Some(&font))).unwrap();
+        assert!(isolate_missing.is_empty(), "{name}: {isolate_missing:?}");
+
+        // Real unmapped glyph next to hidden bidi controls reports only the unmapped glyph.
+        let (_, real_missing) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{202b}\u{2161}\u{202c}", Some(&font))).unwrap();
+        assert_eq!(real_missing, ['\u{2161}'], "{name}: {real_missing:?}");
+
+        // Multiple missing glyphs in an RTL line preserve logical first-appearance order.
+        let (_, rtl_order) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{2161}\u{0628}\u{2162}", Some(&font))).unwrap();
+        assert_eq!(rtl_order, ['\u{2161}', '\u{2162}'], "{name}: {rtl_order:?}");
+    }
+
+    // Plain layout (unshaped) substitutes '?' for unmapped default-ignorable controls, so it still warns:
+    // - U+2066 (LRI) is unmapped in Liberation Sans and stays on the unshaped plain layout path.
+    let (plain_geom, plain_missing) = sk.text_source_geometry_with_missing(&make_src("A\u{2066}B", None)).unwrap();
+    assert_eq!(plain_geom, text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap());
+    assert_eq!(plain_missing, ['\u{2066}']);
+    // - U+202C (PDF) in a plain font that lacks it also substitutes '?' on the unshaped path.
+    let latin_path = folder.0.join("latin-plain.ttf");
+    std::fs::write(
+        &latin_path,
+        build_font(
+            "Latin Plain",
+            &[
+                Glyph { ch: 'A', advance: 700, contours: vec![block(0, 0, 600, 700)] },
+                Glyph { ch: 'B', advance: 700, contours: vec![block(0, 0, 600, 700)] },
+                Glyph { ch: '?', advance: 500, contours: vec![block(0, 0, 400, 700)] },
+            ],
+        ),
+    )
+    .unwrap();
+    let latin_font = latin_path.to_string_lossy().into_owned();
+    let (latin_geom, latin_missing) = sk.text_source_geometry_with_missing(&make_src("A\u{202c}B", Some(&latin_font))).unwrap();
+    assert_eq!(latin_geom, text_geometry_in(Some(&latin_font), "A?B", Vec2::ZERO, 10.0, 0.0).unwrap());
+    assert_eq!(latin_missing, ['\u{202c}']);
+}
+
+/// A folder stamp is trusted only once the folder has stayed as it is for a while (see `SETTLED`).
+fn settle() {
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
+/// #33319: every text of a drawing looks its font up, and each lookup walked every font folder
+/// again. A lookup made before, with the folders as they were, walks none: for a font that is
+/// installed and for one that is not.
+#[test]
+fn a_repeated_font_lookup_does_not_walk_the_font_folders_again() {
+    let folder = Folder::new("lookup-cache");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    let first = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font");
+    assert!(crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().is_none());
+    let walks = crate::fonts::dir_walks();
+    for _ in 0..3 {
+        let again = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font again");
+        assert_eq!(again.0.bytes(), first.0.bytes());
+        assert_eq!((again.0.index, again.1, again.2), (first.0.index, first.1, first.2));
+        assert!(crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().is_none());
+    }
+    assert_eq!(crate::fonts::dir_walks(), walks, "a repeated lookup walked the font folders again");
+}
+
+/// A kept lookup is dropped when a font is added to a folder it walked (also a nested one), and when
+/// the font it chose goes.
+#[test]
+fn a_kept_font_lookup_follows_the_font_folders() {
+    let folder = Folder::new("lookup-follows");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_some());
+    assert!(crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().is_none());
+    // A font added in the nested folder is found by a name that found nothing before.
+    let walks = crate::fonts::dir_walks();
+    let zed = Glyph { ch: 'I', advance: 200, contours: vec![block(0, 0, 100, 700)] };
+    let zed_file = folder.0.join("nested").join("zed.ttf");
+    std::fs::write(&zed_file, build_font("Zed Block", &[zed])).unwrap();
+    let found = crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().expect("the font added");
+    assert!(crate::fonts::dir_walks() > walks, "the added font was not looked for");
+    assert_eq!(found.0.path(), Some(zed_file.as_path()));
+    // The font a name was found in goes: the name is searched again and found nowhere.
+    settle();
+    assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_some());
+    let walks = crate::fonts::dir_walks();
+    std::fs::remove_file(folder.0.join("nested").join("tiny.ttf")).unwrap();
+    assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_none());
+    assert!(crate::fonts::dir_walks() > walks, "the removed font was still answered from the kept lookup");
+}
+
+/// The outlines of a text set in an installed font are the same whether its lookup was cached.
+#[test]
+fn text_outlines_are_the_same_with_a_cached_font_lookup() {
+    let folder = Folder::new("outline-cache");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    let lay = || {
+        let (font, _, _) = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font");
+        let style = TextStyle::default();
+        crate::text::lay_text_with_missing_in(dirs, &font, false, "HIO\nOH", Vec2::new(1.0, 2.0), 7.0, 0.0, &style, None).unwrap().0
+    };
+    let walks = crate::fonts::dir_walks();
+    let first = lay();
+    assert_eq!(crate::fonts::dir_walks(), walks + 1, "the first lookup walks once");
+    assert!(!first.is_empty());
+    for _ in 0..3 {
+        assert_eq!(lay(), first);
+    }
+    assert_eq!(crate::fonts::dir_walks(), walks + 1, "the later ones walk none");
+}
+
+/// Timing, to read by eye on a computer with the fonts (not a check): `cargo test -p solidcraft-sketch --lib
+/// -- --ignored --nocapture timing_of_system_font_texts`. Sets a short text 500 times in each of the named
+/// fonts through the public layout and prints the first call and the rest; and looks each font up alone,
+/// to tell the lookup from the layout.
+#[test]
+#[ignore = "timing on a computer with Arial installed; prints only"]
+fn timing_of_system_font_texts() {
+    crate::fonts::set_recheck_ms(100);
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    for name in ["Arial", "ISOCPEUR", "No Such Font"] {
+        let mut times = Vec::new();
+        let mut ok = false;
+        for _ in 0..500 {
+            let started = std::time::Instant::now();
+            ok = text_geometry_in(Some(name), "DRAWN BY 12.5", Vec2::ZERO, 3.5, 0.0).is_ok();
+            times.push(started.elapsed());
+        }
+        let rest: std::time::Duration = times[1..].iter().sum();
+        let started = std::time::Instant::now();
+        for _ in 0..500 {
+            let _ = crate::fonts::font_data_styled(Some(name), false, false);
+        }
+        eprintln!(
+            "TIMING {name}: found={ok} first call {:.1} ms, calls 2-500 {:.1} ms in all ({:.3} ms each); lookup alone {:.3} ms each",
+            ms(times[0]),
+            ms(rest),
+            ms(rest) / 499.0,
+            ms(started.elapsed()) / 500.0
+        );
+    }
+}
+
+/// A change made while a slow walk goes on is seen by the next lookup: the walk's stamps are those
+/// from before it listed each folder, not from after it ended.
+#[test]
+fn a_font_installed_during_a_slow_walk_is_found_by_the_next_lookup() {
+    let folder = Folder::new("lookup-slow-walk");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    let zed_file = folder.0.join("zed.ttf");
+    let zed = Glyph { ch: 'I', advance: 200, contours: vec![block(0, 0, 100, 700)] };
+    let file = zed_file.clone();
+    // The folders are listed, then the font is installed and the walk takes longer than `SETTLED`.
+    crate::fonts::on_walk(move || {
+        std::fs::write(&file, build_font("Zed Block", &[zed])).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    });
+    let first = crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap();
+    assert!(first.is_none(), "the walk had listed the folder before the font came");
+    let again = crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().expect("the font installed during the walk");
+    assert_eq!(again.0.path(), Some(zed_file.as_path()));
+}
+
+/// A kept answer is used for a while without asking the disk again; with no such window the change is seen.
+#[test]
+fn a_kept_font_lookup_is_trusted_inside_its_recheck_window() {
+    let folder = Folder::new("lookup-window");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    crate::fonts::set_recheck_ms(60_000);
+    let first = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font");
+    // The first lookup compared nothing yet, so a second one inside the window is the kept one.
+    let again = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font again");
+    assert_eq!(again.0.bytes(), first.0.bytes());
+    let walks = crate::fonts::dir_walks();
+    std::fs::remove_file(folder.0.join("nested").join("tiny.ttf")).unwrap();
+    let inside = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap();
+    assert!(inside.is_some(), "inside the window the kept answer is used");
+    assert_eq!(crate::fonts::dir_walks(), walks, "inside the window nothing is walked");
+    crate::fonts::set_recheck_ms(0);
+    assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_none(), "outside it the change is seen");
+    assert!(crate::fonts::dir_walks() > walks);
 }

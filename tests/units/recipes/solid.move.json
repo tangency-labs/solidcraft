@@ -1,0 +1,1027 @@
+[
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "about": {
+          "body": "A",
+          "edge": [
+            25.4,
+            "$V",
+            25.4
+          ]
+        },
+        "angle": "10 deg",
+        "axis": [
+          0,
+          1,
+          0
+        ],
+        "bodies": [
+          "A"
+        ]
+      }
+    },
+    "field": ".about<GeoRef>.edge",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 29.424781,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `axis` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "about": {
+          "body": "A",
+          "face": [
+            12.7,
+            0,
+            "$V"
+          ]
+        },
+        "angle": "10 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ]
+      }
+    },
+    "field": ".about<GeoRef>.face",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `axis` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "A",
+          "height": "1 in",
+          "radius": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        },
+        "angle": "90 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ]
+      }
+    },
+    "field": ".about<GeoRef>.plane<Plane>.origin",
+    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": {
+              "x": "$V",
+              "y": 0,
+              "z": 0
+            }
+          }
+        },
+        "angle": "90 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ]
+      }
+    },
+    "field": ".about<GeoRef>.plane<Plane>.origin<PointExpr3>.x",
+    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": {
+              "x": 0,
+              "y": "$V",
+              "z": 0
+            }
+          }
+        },
+        "angle": "90 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ]
+      }
+    },
+    "field": ".about<GeoRef>.plane<Plane>.origin<PointExpr3>.y",
+    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": {
+              "x": 0,
+              "y": 0,
+              "z": "$V"
+            }
+          }
+        },
+        "angle": "90 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ]
+      }
+    },
+    "field": ".about<GeoRef>.plane<Plane>.origin<PointExpr3>.z",
+    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "about": {
+          "plane": {
+            "normal": [
+              1,
+              0,
+              0
+            ],
+            "origin": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        },
+        "angle": "90 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ]
+      }
+    },
+    "field": ".about<GeoRef>.plane<Plane>.origin<PointExpr3>[]",
+    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "about": {
+          "point": [
+            25.4,
+            "$V",
+            25.4
+          ]
+        },
+        "angle": "10 deg",
+        "axis": [
+          0,
+          1,
+          0
+        ],
+        "bodies": [
+          "A"
+        ]
+      }
+    },
+    "field": ".about<GeoRef>.point",
+    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "about": {
+          "vertex": [
+            25.4,
+            "$V",
+            25.4
+          ]
+        },
+        "angle": "10 deg",
+        "axis": [
+          0,
+          1,
+          0
+        ],
+        "bodies": [
+          "A"
+        ]
+      }
+    },
+    "field": ".about<GeoRef>.vertex",
+    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "angle": "90 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ],
+        "origin": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".origin",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -25.15,
+        "text": -25.15,
+        "unit": -19.05
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "angle": "90 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ],
+        "origin": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        }
+      }
+    },
+    "field": ".origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -25.15,
+        "text": -25.15,
+        "unit": -19.05
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "angle": "90 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ],
+        "origin": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        }
+      }
+    },
+    "field": ".origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "angle": "90 deg",
+        "axis": [
+          1,
+          0,
+          0
+        ],
+        "bodies": [
+          "A"
+        ],
+        "origin": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        }
+      }
+    },
+    "field": ".origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "angle": "90 deg",
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "bodies": [
+          "A"
+        ],
+        "origin": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".origin<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -25.15,
+        "text": -25.15,
+        "unit": -19.05
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "translate": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".translate",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "translate": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        }
+      }
+    },
+    "field": ".translate<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "translate": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        }
+      }
+    },
+    "field": ".translate<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "translate": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        }
+      }
+    },
+    "field": ".translate<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.move",
+      "params": {
+        "bodies": [
+          "A"
+        ],
+        "translate": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".translate<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

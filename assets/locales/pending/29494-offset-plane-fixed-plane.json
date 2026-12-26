@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.offset_plane_use_fixed_plane_explained": "Use fixed plane offsets the new plane from this face's plane as it is now. It won't follow later changes to the face."
+  },
+  "ar": {
+    "ui.offset_plane_use_fixed_plane_explained": "يُزيح «استخدام مستوى ثابت» المستوى الجديد عن المستوى الحالي لهذا الوجه. ولن يتبع التعديلات اللاحقة على الوجه."
+  },
+  "de": {
+    "ui.offset_plane_use_fixed_plane_explained": "„Feste Ebene verwenden“ versetzt die neue Ebene von der aktuellen Ebene dieser Fläche. Sie folgt späteren Änderungen der Fläche nicht."
+  },
+  "es": {
+    "ui.offset_plane_use_fixed_plane_explained": "Usar plano fijo desplaza el nuevo plano desde el plano actual de esta cara. No seguirá los cambios posteriores de la cara."
+  },
+  "fr": {
+    "ui.offset_plane_use_fixed_plane_explained": "L’option Utiliser un plan fixe décale le nouveau plan à partir du plan actuel de cette face. Il ne suivra pas les modifications ultérieures de la face."
+  },
+  "he": {
+    "ui.offset_plane_use_fixed_plane_explained": "„שימוש במישור קבוע” מסיט את המישור החדש מהמישור הנוכחי של המשטח. הוא לא יעקוב אחר שינויים מאוחרים במשטח."
+  },
+  "ja": {
+    "ui.offset_plane_use_fixed_plane_explained": "「固定平面を使用」は、この面の現在の平面から新しい平面をオフセットします。後からの面の変更には追従しません。"
+  },
+  "ko": {
+    "ui.offset_plane_use_fixed_plane_explained": "\"고정 평면 사용\"은 이 면의 현재 평면에서 새 평면을 오프셋합니다. 이후 면 변경을 따라가지 않습니다."
+  },
+  "vi": {
+    "ui.offset_plane_use_fixed_plane_explained": "\"Sử dụng mặt phẳng cố định\" dời mặt phẳng mới từ mặt phẳng hiện tại của mặt này. Mặt phẳng mới sẽ không theo các thay đổi sau này của mặt."
+  },
+  "zh": {
+    "ui.offset_plane_use_fixed_plane_explained": "“使用固定平面”会从此面的当前平面偏移出新平面，不会跟随该面之后的更改。"
+  }
+}

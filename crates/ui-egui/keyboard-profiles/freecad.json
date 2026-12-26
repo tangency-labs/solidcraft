@@ -1,0 +1,14 @@
+{
+  "label": "FreeCAD",
+  "provenance": "Written for SolidCraft. The keys are FreeCAD's defaults in its public source (src/Gui/PreferencePackTemplates/Shortcuts.cfg) and on its wiki: the number keys switch standard views and Space toggles visibility.",
+  "keys": {
+    "ui.toggle_visibility": "Space",
+    "view.back": "4",
+    "view.bottom": "5",
+    "view.front": "1",
+    "view.isometric": "0",
+    "view.left": "6",
+    "view.right": "3",
+    "view.top": "2"
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "ar": {
+    "ui.drawing_view_to_sheet.here": "هذا المسقط على هذه الورقة.",
+    "ui.drawing_view_to_sheet.select_view": "حدِّد مسقطًا على الورقة أولًا.",
+    "ui.drawing_view_to_sheet.moved": "نُقل إلى {sheet}.",
+    "ui.drawing_view_to_sheet.copied": "نُسخ إلى {sheet}.",
+    "ui.drawing_view_to_sheet.outside": "مساقط خارج منطقة الرسم في {sheet}: {count}."
+  },
+  "de": {
+    "ui.drawing_view_to_sheet.here": "Die Ansicht ist auf diesem Blatt.",
+    "ui.drawing_view_to_sheet.select_view": "Wählen Sie zuerst eine Ansicht auf dem Blatt.",
+    "ui.drawing_view_to_sheet.moved": "Nach {sheet} verschoben.",
+    "ui.drawing_view_to_sheet.copied": "Nach {sheet} kopiert.",
+    "ui.drawing_view_to_sheet.outside": "Ansichten außerhalb des Zeichenbereichs von {sheet}: {count}."
+  },
+  "en": {
+    "ui.drawing_view_to_sheet.here": "The view is on this sheet.",
+    "ui.drawing_view_to_sheet.select_view": "Select a view on the sheet first.",
+    "ui.drawing_view_to_sheet.moved": "Moved to {sheet}.",
+    "ui.drawing_view_to_sheet.copied": "Copied to {sheet}.",
+    "ui.drawing_view_to_sheet.outside": "Views outside the drawing area of {sheet}: {count}."
+  },
+  "he": {
+    "ui.drawing_view_to_sheet.here": "המבט נמצא בגיליון הזה.",
+    "ui.drawing_view_to_sheet.select_view": "יש לבחור קודם מבט בגיליון.",
+    "ui.drawing_view_to_sheet.moved": "הועבר אל {sheet}.",
+    "ui.drawing_view_to_sheet.copied": "הועתק אל {sheet}.",
+    "ui.drawing_view_to_sheet.outside": "מבטים מחוץ לאזור השרטוט של {sheet}: {count}."
+  },
+  "ja": {
+    "ui.drawing_view_to_sheet.here": "このビューはこのシートにあります。",
+    "ui.drawing_view_to_sheet.select_view": "先にシート上のビューを選択してください。",
+    "ui.drawing_view_to_sheet.moved": "{sheet} に移動しました。",
+    "ui.drawing_view_to_sheet.copied": "{sheet} にコピーしました。",
+    "ui.drawing_view_to_sheet.outside": "{sheet} の図面領域外のビュー: {count}。"
+  },
+  "ko": {
+    "ui.drawing_view_to_sheet.here": "이 뷰는 이 시트에 있습니다.",
+    "ui.drawing_view_to_sheet.select_view": "먼저 시트에서 뷰를 선택하세요.",
+    "ui.drawing_view_to_sheet.moved": "{sheet}(으)로 이동했습니다.",
+    "ui.drawing_view_to_sheet.copied": "{sheet}(으)로 복사했습니다.",
+    "ui.drawing_view_to_sheet.outside": "{sheet}의 도면 영역 밖에 있는 뷰: {count}."
+  },
+  "vi": {
+    "ui.drawing_view_to_sheet.here": "Hình chiếu đang ở tờ này.",
+    "ui.drawing_view_to_sheet.select_view": "Hãy chọn một hình chiếu trên tờ trước.",
+    "ui.drawing_view_to_sheet.moved": "Đã chuyển sang {sheet}.",
+    "ui.drawing_view_to_sheet.copied": "Đã sao chép sang {sheet}.",
+    "ui.drawing_view_to_sheet.outside": "Hình chiếu nằm ngoài vùng vẽ của {sheet}: {count}."
+  },
+  "zh": {
+    "ui.drawing_view_to_sheet.here": "该视图已在此图纸上。",
+    "ui.drawing_view_to_sheet.select_view": "请先在图纸上选择一个视图。",
+    "ui.drawing_view_to_sheet.moved": "已移动到 {sheet}。",
+    "ui.drawing_view_to_sheet.copied": "已复制到 {sheet}。",
+    "ui.drawing_view_to_sheet.outside": "{sheet} 绘图区域外的视图：{count}。"
+  }
+}

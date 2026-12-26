@@ -1,11 +1,13 @@
 //! Equation curves (#8352): a fit point spline from formulas over the design's parameters.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{CurveKind, VariableUnit};
 
-use crate::Session;
+use crate::{Session, Vec3};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
@@ -63,7 +65,7 @@ fn a_wave_from_a_formula_extrudes_and_follows_its_parameter() {
     no_trouble(&s);
     near(volume(&mut s), 100.0 * 10.0 * 10.0, 1e-4);
     let before = curve_points(&s, &id);
-    assert!(before.iter().all(|p| (p.y - (10.0 + 5.0 * (2.0 * std::f64::consts::PI * p.x / 100.0).sin())).abs() < 1e-9), "{before:?}");
+    assert!(before.iter().all(|p| (p.y - (10.0 + 5.0 * (2.0 * std::f64::consts::PI * p.x / 100.0).det_sin())).abs() < 1e-9), "{before:?}");
     // The curve follows the parameter: the strip is twice as tall.
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "20 mm"}));
     no_trouble(&s);
@@ -104,6 +106,39 @@ fn the_variable_hides_a_parameter_of_its_name_and_a_rename_leaves_it_alone() {
 }
 
 #[test]
+fn a_range_end_reads_a_parameter_named_as_the_variable_and_a_rename_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "2"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "t * t", "start": 0, "end": "t"}));
+    let id = r["curve"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let users = run(&mut s, "parameters.users", json!({"name": "t"})).to_string();
+    assert!(users.contains("Curve End") && !users.contains("Curve X") && !users.contains("Curve Y"), "{users}");
+    run(&mut s, "parameters.rename", json!({"name": "t", "new_name": "span"}));
+    let f = s.doc.find_feature("S").unwrap().id;
+    let eq = s.doc.sketch(f).unwrap().equation_of(&id).unwrap().clone();
+    assert_eq!((eq.x.as_deref(), eq.y.as_str(), eq.start.as_str(), eq.end.as_str()), (Some("t"), "t * t", "0", "span"));
+    no_trouble(&s);
+    run(&mut s, "parameters.change", json!({"name": "span", "expression": "3"}));
+    no_trouble(&s);
+    let end = *curve_points(&s, &id).last().unwrap();
+    assert!((end - Vec2::new(3.0, 9.0)).len() < 1e-9, "{end:?}");
+}
+
+#[test]
+fn a_parameter_only_the_variable_is_named_after_can_be_deleted() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "x", "expression": "1000 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.equation_curve", json!({"explicit": true, "y": "x * x", "start": 0, "end": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.delete", json!({"name": "x"}));
+    assert!(s.doc.param("x").is_none());
+    no_trouble(&s);
+}
+
+#[test]
 fn a_full_turn_closes_smoothly_and_extrudes_as_a_disc() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -127,7 +162,7 @@ fn a_full_turn_closes_smoothly_and_extrudes_as_a_disc() {
 fn a_profile_under_a_curve_revolves() {
     // y = 5 + 2 sin(x / 5) over x from 0 to 30, revolved about the x axis:
     // V = pi * integral of (5 + 2 sin(x/5))^2 = pi * (25 * 30 + 20 * 5 (1 - cos 6) + 4 (15 - 5/4 sin 12)).
-    let want = std::f64::consts::PI * (750.0 + 100.0 * (1.0 - 6f64.cos()) + 4.0 * (15.0 - 1.25 * 12f64.sin()));
+    let want = std::f64::consts::PI * (750.0 + 100.0 * (1.0 - 6f64.det_cos()) + 4.0 * (15.0 - 1.25 * 12f64.det_sin()));
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let r = run(&mut s, "sketch.equation_curve", json!({"explicit": true, "y": "5 + 2 * sin((x / 5) rad)", "start": 0, "end": 30}));
@@ -248,8 +283,14 @@ fn a_curve_its_parameters_break_is_an_error_not_a_crash() {
     run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "sqrt(k / 1 mm - t)", "start": 0, "end": 0.5}));
     run(&mut s, "sketch.finish", json!({}));
     no_trouble(&s);
-    // Now the square root goes negative inside the range: the sketch reports it.
-    run(&mut s, "parameters.change", json!({"name": "k", "expression": "0.25 mm"}));
+    // The square root goes negative inside the range: typed as a parameter, the value is refused
+    // (#23248); a configuration row still opens on it, and the sketch reports it.
+    let e = s.execute("parameters.change", &json!({"name": "k", "expression": "0.25 mm"})).unwrap_err().to_string();
+    assert!(e.contains("equation curve") && e.contains("the values were not changed"), "{e}");
+    no_trouble(&s);
+    run(&mut s, "config.configure", json!({"params": ["k"]}));
+    run(&mut s, "config.row", json!({"name": "Low", "values": {"param:k": "0.25 mm"}}));
+    run(&mut s, "config.activate", json!({"row": "Low"}));
     let r = s.model.results.iter().find(|r| r.name == "S").unwrap();
     assert!(r.error.as_deref().is_some_and(|e| e.contains("equation curve")), "{:?}", r.error);
     run(&mut s, "parameters.change", json!({"name": "k", "expression": "1 mm"}));
@@ -422,6 +463,411 @@ fn a_design_saved_without_the_flag_reopens_the_same() {
     assert_eq!(curve_points(&r, &id), want);
 }
 
+/// The fit points of the 3D curve `id` in the evaluated sketch `S`.
+fn wire_points(s: &Session, id: &str) -> Vec<Vec3> {
+    let sk = solved(s);
+    sk.wires.iter().find(|w| w.id == id).unwrap_or_else(|| panic!("no 3D curve {id}")).fit.clone()
+}
+
+/// A 3D equation curve (#12662): x = t, y = 0, z = h + t^2 / 10 over t from 0 to 10, in a 3D
+/// sketch `S`, through the parameter `h`.
+fn lift(s: &mut Session) -> String {
+    run(s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    let r = run(s, "sketch.equation_curve", json!({"x": "t", "y": "0", "z": "h + t * t / 10", "start": 0, "end": 10}));
+    assert_eq!(r["closed"], false, "{r}");
+    assert!(r["deviation"].as_f64().unwrap() <= 0.01, "{r}");
+    let id = r["curve"].as_str().unwrap().to_string();
+    run(s, "sketch.finish", json!({}));
+    no_trouble(s);
+    id
+}
+
+#[test]
+fn a_3d_curve_from_a_formula_is_a_wire_that_follows_its_parameter() {
+    let mut s = Session::default();
+    let id = lift(&mut s);
+    let f = s.doc.find_feature("S").unwrap().id;
+    let sk = s.doc.sketch(f).unwrap();
+    assert!(sk.wire_index(&id).is_some() && sk.curve_index(&id).is_none(), "a drawn 3D curve: {id}");
+    let eq = sk.equation_of(&id).unwrap().clone();
+    assert_eq!((eq.x.as_deref(), eq.y.as_str(), eq.z.as_deref()), (Some("t"), "0", Some("h + t * t / 10")));
+    let before = wire_points(&s, &id);
+    assert!(before.len() >= 9, "{}", before.len());
+    assert!(
+        before.iter().all(|p| p.y.abs() < 1e-9 && (p.z - (5.0 + p.x * p.x / 10.0)).abs() < 1e-9 && (-1e-9..=10.0 + 1e-9).contains(&p.x)),
+        "{before:?}"
+    );
+    // The curve follows the parameter: it rises as one, keeping every point.
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "15 mm"}));
+    no_trouble(&s);
+    let after = wire_points(&s, &id);
+    assert_eq!(before.len(), after.len());
+    assert!(before.iter().zip(&after).all(|(a, b)| (b.z - a.z - 10.0).abs() < 1e-9 && (a.x - b.x).abs() < 1e-9), "{after:?}");
+    // The parameter knows the curve uses it, and a rename reaches z(t).
+    let users = run(&mut s, "parameters.users", json!({"name": "h"}));
+    assert!(users.to_string().contains("Curve Z"), "{users}");
+    run(&mut s, "parameters.rename", json!({"name": "h", "new_name": "height"}));
+    assert_eq!(s.doc.sketch(f).unwrap().equation_of(&id).unwrap().z.as_deref(), Some("height + t * t / 10"));
+    no_trouble(&s);
+    // The design saves the formula, and a reopened design follows it.
+    assert!(s.doc.to_json().contains("\"z\": \"height + t * t / 10\""));
+    let r = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    no_trouble(&r);
+    let reopened = wire_points(&r, &id);
+    assert!(reopened.iter().all(|p| (p.z - (15.0 + p.x * p.x / 10.0)).abs() < 1e-9), "{reopened:?}");
+}
+
+/// A helix of radius `r`, two turns, in a 3D sketch `S`.
+fn helix(s: &mut Session, r: &str) -> String {
+    run(s, "parameters.add", json!({"name": "r", "expression": r}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    let made = run(s, "sketch.equation_curve", json!({"x": "r * cos(360 * t)", "y": "r * sin(360 * t)", "z": "4 * t", "start": 0, "end": 2}));
+    run(s, "sketch.finish", json!({}));
+    made["curve"].as_str().unwrap().to_string()
+}
+
+/// A radius changed by its parameter so far that the curve's points no longer keep it within
+/// its tolerance: the curve is fitted again, to the curve a new design of that radius has
+/// (#29376).
+#[test]
+fn a_3d_curve_its_parameter_takes_out_of_tolerance_is_the_curve_a_new_design_has() {
+    let mut changed = Session::default();
+    let id = helix(&mut changed, "10 mm");
+    let small = wire_points(&changed, &id).len();
+    run(&mut changed, "parameters.change", json!({"name": "r", "expression": "200 mm"}));
+    no_trouble(&changed);
+    let mut fresh = Session::default();
+    let new_id = helix(&mut fresh, "200 mm");
+    let (got, want) = (wire_points(&changed, &id), wire_points(&fresh, &new_id));
+    assert!(want.len() > small, "{} {small}", want.len());
+    assert_eq!(got.len(), want.len());
+    assert!(got.iter().zip(&want).all(|(a, b)| a.dist(*b) < 1e-9), "{got:?}");
+}
+
+/// A change its points still follow within the tolerance keeps them, so a fit point named by
+/// its index stays the same point.
+#[test]
+fn a_3d_curve_its_points_still_follow_keeps_them() {
+    let mut s = Session::default();
+    let id = helix(&mut s, "10 mm");
+    let before = wire_points(&s, &id);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "5 mm"}));
+    no_trouble(&s);
+    let after = wire_points(&s, &id);
+    assert_eq!(before.len(), after.len());
+    // Each point keeps its turn and height, at half the radius.
+    assert!(
+        before.iter().zip(&after).all(|(a, b)| (b.x - a.x / 2.0).abs() < 1e-9 && (b.y - a.y / 2.0).abs() < 1e-9 && (b.z - a.z).abs() < 1e-9),
+        "{after:?}"
+    );
+}
+
+/// A 3D constraint names a fit point by its index, so a curve one names keeps its points even
+/// out of its tolerance.
+#[test]
+fn a_3d_curve_a_constraint_names_keeps_its_points() {
+    let mut s = Session::default();
+    let id = helix(&mut s, "10 mm");
+    let before = wire_points(&s, &id);
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    // A line from the curve's end (two turns up: (10, 0, 8)), held to it by a 3D constraint.
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[10, 0, 8], [0, 0, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{id}.end"), "b": format!("{line}.start")}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(solved(&s).wire_constraints.iter().any(|c| c.kind.wires().contains(&id.as_str())), "the line is held to the curve's end");
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "200 mm"}));
+    // The same points, by index, still on the formulas: x and y 20 times as far out, z as it was.
+    let after = wire_points(&s, &id);
+    assert_eq!(after.len(), before.len());
+    assert!(
+        before.iter().zip(&after).all(|(a, b)| (b.x - a.x * 20.0).abs() < 1e-6 && (b.y - a.y * 20.0).abs() < 1e-6 && (b.z - a.z).abs() < 1e-6),
+        "{after:?}"
+    );
+}
+
+/// A construction point on a 3D equation curve's fit point, named by its index (`curve:index`),
+/// stays at the same place along the curve when a parameter change takes the curve out of its
+/// tolerance (#29376): the curve keeps its points, so the index is still the same value of `t`.
+#[test]
+fn a_3d_curve_a_feature_names_a_fit_point_of_keeps_its_points() {
+    let mut s = Session::default();
+    let id = helix(&mut s, "10 mm");
+    let before = wire_points(&s, &id);
+    let index = before.len() / 2;
+    let point = run(&mut s, "construct.point.vertex", json!({"point": {"sketch": "S", "point": format!("{id}:{index}")}, "name": "Mid"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let at = |s: &Session| {
+        let st = s.model.state();
+        match st.construct.iter().find(|c| c.feature == point).map(|c| &c.geom) {
+            Some(solidcraft_doc::construct::ConstructGeom::Point(p)) => *p,
+            other => panic!("{other:?}"),
+        }
+    };
+    let was = at(&s);
+    assert!((was.x - before[index].x).abs() < 1e-9 && (was.z - before[index].z).abs() < 1e-9, "{was:?}");
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "200 mm"}));
+    no_trouble(&s);
+    let after = wire_points(&s, &id);
+    assert_eq!(after.len(), before.len(), "a refit would put index {index} at another t");
+    // The same t: x and y 20 times as far out, z (4 * t) as it was.
+    let now = at(&s);
+    assert!((now.x - was.x * 20.0).abs() < 1e-6 && (now.y - was.y * 20.0).abs() < 1e-6 && (now.z - was.z).abs() < 1e-9, "{was:?} -> {now:?}");
+}
+
+/// A design saved by a build that kept a 3D equation curve's count after a parameter change
+/// (0.69.0) holds the coarse curve, outside its tolerance, under the sketch number before this
+/// one (#29376). Opening it keeps results only up to that sketch, solves it again and gets the
+/// curve a new design has. Saved under this build's number, the stored sketch is kept as it is.
+#[test]
+fn a_design_saved_with_a_3d_curve_kept_out_of_tolerance_is_fitted_again_on_open() {
+    let mut s = Session::default();
+    // A feature before the sketch, whose saved result the open keeps.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let id = helix(&mut s, "10 mm");
+    let small = wire_points(&s, &id);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "200 mm"}));
+    let fitted = wire_points(&s, &id);
+    assert!(fitted.len() > small.len());
+    let sketch = s.doc.find_feature("S").unwrap().id;
+    let saved = s.model.saved(&s.doc).expect("the model saves");
+    let sketch_now = solidcraft_kernel::result_versions::version(solidcraft_kernel::result_versions::Family::Sketch);
+    // What the older build stored: the 10 mm curve's count, placed again at 200 mm.
+    let coarse: Vec<Vec3> = small.iter().map(|p| Vec3::new(p.x * 20.0, p.y * 20.0, p.z)).collect();
+    let stale = |number| {
+        let mut model = solidcraft_doc::SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        let features = model.records["features"].as_array_mut().unwrap();
+        let at = features.iter().position(|f| f["id"] == json!(sketch)).expect("the helix sketch");
+        assert_eq!(features[at]["results"]["sketch"], json!(sketch_now));
+        features[at]["results"]["sketch"] = json!(number);
+        for record in model.records["sketches"].as_array_mut().unwrap() {
+            if record["feature"] != json!(sketch) {
+                continue;
+            }
+            let mut held: solidcraft_sketch::Sketch = serde_json::from_value(record["sketch"].clone()).unwrap();
+            let wi = held.wire_index(&id).unwrap();
+            held.refit_equation_wire(wi, &coarse).unwrap();
+            record["sketch"] = serde_json::to_value(&held).unwrap();
+        }
+        (model, at)
+    };
+    let doc = (*s.doc).clone();
+    let (older, at) = stale(sketch_now - 1);
+    let kept = older.up_to_first_changed(&doc).expect("kept up to the helix sketch");
+    assert!(kept.records["features"][at].get("state").is_none(), "the older sketch number is solved again");
+    assert!(kept.records["features"][at - 1].get("state").is_some(), "the block before the sketch stays as saved");
+    let opened = Session::opened(doc.clone(), Some(&kept));
+    assert!(opened.model.last_recomputed >= 1, "the older sketch number solves the sketch again");
+    let now = wire_points(&opened, &id);
+    assert_eq!(now.len(), fitted.len(), "the curve a new design has");
+    assert!(now.iter().zip(&fitted).all(|(a, b)| a.dist(*b) < 1e-9));
+    // This build's own number keeps the stored sketch, coarse curve and all.
+    let (current, _) = stale(sketch_now);
+    let kept_now = current.up_to_first_changed(&doc).expect("this build's number keeps every feature");
+    assert!(kept_now.records["features"][at].get("state").is_some(), "this build's number keeps the sketch");
+    let kept = Session::opened(doc, Some(&kept_now));
+    assert_eq!(kept.model.last_recomputed, 0, "this build's number keeps the stored sketch");
+    assert_eq!(wire_points(&kept, &id).len(), small.len());
+}
+
+/// `equation-curve-sweep-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a circle of
+/// radius 1 mm swept along [`helix`] made at 10 mm, then `r` changed to 200 mm, so the coil
+/// follows the 10 mm curve's 123 points (#29376). Opened now, the rebuild says the coil came out
+/// differently and keeps it as saved; Undo shows it rebuilt, the coil a new design at 200 mm has.
+#[test]
+fn a_sweep_along_a_3d_curve_saved_by_0_69_0_out_of_tolerance_says_it_came_out_differently() {
+    let mut new = Session::default();
+    let id = helix(&mut new, "200 mm");
+    run(&mut new, "sketch.create", json!({"plane": "XZ", "name": "Prof"}));
+    run(&mut new, "sketch.circle.center", json!({"center": ["r", "0"], "radius": 1}));
+    run(&mut new, "sketch.finish", json!({}));
+    run(&mut new, "solid.sweep", json!({"sketch": "Prof", "path_sketch": "S", "path": [id], "operation": "new", "body_name": "Coil"}));
+    no_trouble(&new);
+    let want = volume(&mut new);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/equation-curve-sweep-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    near(saved, 7_885.167_336, 1e-6);
+    assert!(want - saved > 5.0, "the saved coil is not the new one: {saved}, new {want}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Coil came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    near(volume(&mut opened), saved, 1e-9);
+    run(&mut opened, "edit.undo", json!({}));
+    no_trouble(&opened);
+    assert_eq!(wire_points(&opened, &id).len(), wire_points(&new, &id).len());
+    near(volume(&mut opened), want, 1e-9);
+}
+
+/// A circle swept up a 3D curve from a formula: the path is a line straight up, so the sweep is a
+/// tube 30 long.
+#[test]
+fn a_3d_equation_curve_sweeps_a_circle_into_a_tube() {
+    let mut s = Session::default();
+    let path = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "0", "y": "0", "z": "30 * t", "start": 0, "end": 1}));
+    let wire = r["curve"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let prof = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Prof"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": prof, "path_sketch": path, "path": [wire], "operation": "new"}));
+    no_trouble(&s);
+    near(volume(&mut s), std::f64::consts::PI * 4.0 * 30.0, 2e-3);
+    // The path follows its formulas: twice the height, twice the tube.
+    run(&mut s, "sketch.edit", json!({"sketch": path, "restore_marker": false}));
+    run(&mut s, "sketch.equation_curve.edit", json!({"curve": wire, "z": "60 * t"}));
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    near(volume(&mut s), std::f64::consts::PI * 4.0 * 60.0, 2e-3);
+}
+
+#[test]
+fn a_curve_with_z_needs_the_3d_sketch_option() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let before = s.doc.to_json();
+    let why = s.execute("sketch.equation_curve", &json!({"x": "t", "y": "t", "z": "t", "start": 0, "end": 1})).unwrap_err().to_string();
+    assert!(why.contains("3D Sketch"), "{why}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn giving_z_makes_a_3d_curve_and_the_explicit_form_turns_it_back() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "10 * cos(360 * t)", "y": "10 * sin(360 * t)", "start": 0, "end": 1}));
+    assert_eq!(r["closed"], true, "{r}");
+    let plane = r["curve"].as_str().unwrap().to_string();
+    // Giving z makes a 3D curve: a new id, and the plane curve and its points go.
+    let r = run(
+        &mut s,
+        "sketch.equation_curve.edit",
+        json!({"curve": plane, "x": "10 * cos(360 * t)", "y": "10 * sin(360 * t)", "z": "5", "start": 0, "end": 1}),
+    );
+    let wire = r["curve"].as_str().unwrap().to_string();
+    assert_ne!(wire, plane, "{r}");
+    assert_eq!(r["closed"], true, "{r}");
+    let f = s.doc.find_feature("S").unwrap().id;
+    let sk = s.doc.sketch(f).unwrap();
+    assert!(sk.wire_index(&wire).is_some() && sk.curve_index(&plane).is_none(), "{sk:?}");
+    assert_eq!(sk.points.len(), 1, "the origin alone is left");
+    assert_eq!(sk.equations.len(), 1, "one curve, one equation");
+    assert!(wire_points(&s, &wire).iter().all(|p| (Vec2::new(p.x, p.y).len() - 10.0).abs() < 1e-9));
+    // The explicit form is a plane curve again: another new curve, the 3D one gone.
+    let r = run(&mut s, "sketch.equation_curve.edit", json!({"curve": wire, "explicit": true, "y": "x / 2", "start": 0, "end": 10}));
+    let back = r["curve"].as_str().unwrap().to_string();
+    assert_ne!(back, wire, "{r}");
+    let sk = s.doc.sketch(f).unwrap();
+    assert!(sk.curve_index(&back).is_some() && sk.wire_index(&wire).is_none(), "{sk:?}");
+    assert!(sk.equation_of(&back).unwrap().z.is_none());
+    assert_eq!(sk.equations.len(), 1);
+}
+
+/// The window's empty z(t) row on an edit sends `z: null`: the formula goes and the curve is a
+/// plane curve again (#12662), while leaving `z` out still keeps it.
+#[test]
+fn clearing_z_in_the_window_makes_the_curve_a_plane_one_again() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "10 * cos(360 * t)", "y": "10 * sin(360 * t)", "z": "5", "start": 0, "end": 1}));
+    let wire = r["curve"].as_str().unwrap().to_string();
+    let f = s.doc.find_feature("S").unwrap().id;
+    // Leaving z out keeps it: the same curve, still a 3D one.
+    let r = run(&mut s, "sketch.equation_curve.edit", json!({"curve": wire, "end": 1}));
+    assert_eq!(r["curve"].as_str(), Some(wire.as_str()), "{r}");
+    assert!(s.doc.sketch(f).unwrap().wire_index(&wire).is_some());
+    // An empty z row removes it: a new plane curve, and the 3D one is gone.
+    let r = run(&mut s, "sketch.equation_curve.edit", json!({"curve": wire, "z": null}));
+    let back = r["curve"].as_str().unwrap().to_string();
+    assert_ne!(back, wire, "{r}");
+    let sk = s.doc.sketch(f).unwrap();
+    assert!(sk.curve_index(&back).is_some() && sk.wire_index(&wire).is_none(), "{sk:?}");
+    assert!(sk.equation_of(&back).unwrap().z.is_none());
+    assert_eq!(sk.equations.len(), 1, "one curve, one equation");
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+}
+
+#[test]
+fn deleting_a_3d_curve_forgets_its_formulas() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "sin(t)", "z": "t", "start": 0, "end": 6}));
+    let id = r["curve"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.delete", json!({"entities": [id]}));
+    let f = s.doc.find_feature("S").unwrap().id;
+    let sk = s.doc.sketch(f).unwrap();
+    assert!(sk.equations.is_empty() && sk.wires.is_empty() && sk.curves.is_empty(), "{sk:?}");
+}
+
+#[test]
+fn bad_3d_formulas_are_refused_and_change_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let before = s.doc.to_json();
+    for p in [
+        json!({"x": "t", "y": "t", "z": "sqrt(t)", "start": -1, "end": 1}),
+        json!({"x": "t", "y": "t", "z": "1 / t", "start": -1, "end": 1}),
+        json!({"x": "t", "y": "t", "z": "t", "start": 1, "end": 1}),
+        json!({"x": "t", "y": "t", "z": "t", "start": 0, "end": "1e12"}),
+        json!({"x": "t", "y": "t", "z": "nope", "start": 0, "end": 1}),
+        json!({"x": "t", "y": "t", "z": "1e300 * t", "start": 0, "end": 1}),
+        json!({"explicit": true, "y": "x", "z": "x", "start": 0, "end": 1}),
+        json!({"y": "t", "z": "t", "start": 0, "end": 1}),
+        json!({"x": "5", "y": "5", "z": "5", "start": 0, "end": 1}),
+    ] {
+        assert!(s.execute("sketch.equation_curve", &p).is_err(), "{p} should be refused");
+        assert_eq!(s.doc.to_json(), before, "{p} changed the design");
+    }
+    // An empty z row on a new curve is a plane curve, not a refusal (#12662).
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "0", "z": "", "start": 0, "end": 1}));
+    let plane = r["curve"].as_str().unwrap().to_string();
+    let f = s.doc.find_feature("S").unwrap().id;
+    let sk = s.doc.sketch(f).unwrap();
+    assert!(sk.curve_index(&plane).is_some() && sk.wire_index(&plane).is_none(), "a plane curve: {sk:?}");
+    assert!(sk.equation_of(&plane).unwrap().z.is_none());
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "t", "z": "t", "start": 0, "end": 1, "tolerance": 0.02}));
+    let id = r["curve"].as_str().unwrap().to_string();
+    let ok = s.doc.to_json();
+    for p in [json!({"curve": id, "z": "sqrt(t - 2)"}), json!({"curve": id, "z": "t", "start": 5, "end": 5})] {
+        assert!(s.execute("sketch.equation_curve.edit", &p).is_err(), "{p} should be refused");
+        assert_eq!(s.doc.to_json(), ok, "{p} changed the design");
+    }
+}
+
+#[test]
+fn a_3d_curve_its_parameters_break_is_an_error_not_a_crash() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "1 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "0", "z": "sqrt(k / 1 mm - t)", "start": 0, "end": 0.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    // The square root goes negative inside the range: typed as a parameter, the value is refused
+    // (#23248); a configuration row still opens on it, and the sketch reports it.
+    let e = s.execute("parameters.change", &json!({"name": "k", "expression": "0.25 mm"})).unwrap_err().to_string();
+    assert!(e.contains("equation curve") && e.contains("the values were not changed"), "{e}");
+    no_trouble(&s);
+    run(&mut s, "config.configure", json!({"params": ["k"]}));
+    run(&mut s, "config.row", json!({"name": "Low", "values": {"param:k": "0.25 mm"}}));
+    run(&mut s, "config.activate", json!({"row": "Low"}));
+    let r = s.model.results.iter().find(|r| r.name == "S").unwrap();
+    assert!(r.error.as_deref().is_some_and(|e| e.contains("equation curve")), "{:?}", r.error);
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "1 mm"}));
+    no_trouble(&s);
+}
+
 /// Exercise the design reader and a cold timeline rebuild, not just the saved spline points.
 /// Before the change `sin(90)` is sin(90 radians), the same geometry as `sin(90 rad)` today.
 #[test]
@@ -482,6 +928,118 @@ fn new_and_migrated_equation_curves_keep_their_own_angle_convention() {
     assert!(records[1].get("curve").is_none(), "an old reader must not interpret this as its flat record");
     let reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     no_trouble(&reopened);
-    assert!(curve_points(&reopened, legacy).iter().all(|p| (p.y - (1.0 + 90.0_f64.sin())).abs() < 1e-12));
+    assert!(curve_points(&reopened, legacy).iter().all(|p| (p.y - (1.0 + 90.0_f64.det_sin())).abs() < 1e-12));
     assert!(curve_points(&reopened, new).iter().all(|p| (p.y - 1.0).abs() < 1e-12));
+}
+
+/// Replaying a radian script creates different geometry under the degrees default.
+#[test]
+fn involute_tooth_profiles_follow_the_explicit_angle_unit() {
+    for radians in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let arg = if radians { "t rad" } else { "t" };
+        let x = format!("(18.793852 * (cos({arg}) + t * sin({arg}))) * 0.995637267 + (18.793852 * (sin({arg}) - t * cos({arg}))) * 0.09330827");
+        let y = format!("-(18.793852 * (cos({arg}) + t * sin({arg}))) * 0.09330827 + (18.793852 * (sin({arg}) - t * cos({arg}))) * 0.995637267");
+        let mut ids = Vec::new();
+        for y in [y.clone(), format!("-({y})")] {
+            let r = run(&mut s, "sketch.equation_curve", json!({"x": x, "y": y, "start": 0, "end": 0.648518158}));
+            ids.push(r["curve"].as_str().unwrap().to_string());
+        }
+        run(&mut s, "sketch.line", json!({"points": [format!("{}.end", ids[0]), format!("{}.end", ids[1])]}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"points": [format!("{}.start", ids[1]), [16.925834, 1.586241], [16.925834, -1.586241], format!("{}.start", ids[0])]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        let count = if radians { 1 } else { 3 };
+        assert_eq!(solidcraft_sketch::find_profiles(&solved(&s)).len(), count);
+        run(&mut s, "solid.extrude", json!({"distance": 10}));
+        no_trouble(&s);
+        assert_eq!(s.model.state().bodies.len(), count);
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        assert!(measured["bodies"].as_array().unwrap().iter().all(|b| b["closed"] == true));
+        if radians {
+            // Green's theorem: both flanks contribute 2 (a²+b²) r² T³/3;
+            // add the four closing line cross products and halve. A = 15.4265456912.
+            // L = 15.5719583341 mm. The default 0.01 mm fit allowance gives
+            // depth * (L * epsilon + pi * epsilon²) < 1.561 mm³.
+            let got = volume(&mut s);
+            assert!((got - 154.2654569115712).abs() < 1.561, "{got}");
+        }
+    }
+}
+
+/// An inch design's curves read its plain numbers as inches. Copied into a millimetre design they
+/// keep their size, as sizes typed without a unit do.
+#[test]
+fn curves_copied_from_an_inch_design_keep_their_size() {
+    let mut source = Session::default();
+    run(&mut source, "document.units", json!({"units": "in"}));
+    run(&mut source, "parameters.add", json!({"name": "h", "expression": "1 in"}));
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    // Each form, with plain numbers, a length added to one, and each way a range takes a unit.
+    let curves = [
+        json!({"x": "t", "y": "h + 2", "start": 0, "end": 3}),
+        json!({"explicit": true, "y": "x / 2 + 1", "start": 0, "end": 3}),
+        json!({"explicit": true, "y": "h + x", "start": "1 in", "end": "h + 2"}),
+        json!({"x": "t / 4", "y": "t", "start": "0 mm", "end": "h + 2"}),
+        json!({"x": "t", "y": "t * t / h", "start": 2, "end": "h", "variable_unit": "range"}),
+    ];
+    let ids: Vec<String> =
+        curves.iter().map(|c| run(&mut source, "sketch.equation_curve", c.clone())["curve"].as_str().unwrap().to_string()).collect();
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "timeline.copy", json!({"features": ["S"]}));
+    let mut target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    let pasted = run(&mut target, "timeline.paste", json!({"from_design": true}))["pasted"][0]["id"].as_u64().unwrap();
+    let pasted_into_target = pasted;
+    no_trouble(&target);
+    let state = target.model.state();
+    let got = &state.sketch(pasted).unwrap().sketch;
+    let was = solved(&source);
+    let positions = |sk: &solidcraft_sketch::Sketch, i: usize| {
+        let c = &sk.curves[sk.curves.iter().position(|c| c.id == sk.equations[i].curve).unwrap()];
+        c.kind.point_ids().iter().map(|p| sk.points[*p].pos).collect::<Vec<_>>()
+    };
+    assert_eq!(got.equations.len(), ids.len());
+    for (i, curve) in curves.iter().enumerate() {
+        let (a, b) = (positions(&was, i), positions(got, i));
+        assert!(a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| (*p - *q).len() < 1e-9), "{}: {a:?} {b:?}", curve);
+    }
+    // A part copied with its sketch keeps them too.
+    let mut part = Session::default();
+    run(&mut part, "document.units", json!({"units": "in"}));
+    let made = run(&mut part, "component.create", json!({"name": "Knob"}));
+    run(&mut part, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let id = run(&mut part, "sketch.equation_curve", json!({"x": "t", "y": "2", "start": 0, "end": 3}))["curve"].as_str().unwrap().to_string();
+    run(&mut part, "sketch.finish", json!({}));
+    let occurrence = part.doc.occurrence_of(made["component"].as_u64().unwrap()).unwrap().id;
+    let mut into = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&part, Vec::new(), vec![vec![occurrence]]).unwrap())),
+        ..Session::default()
+    };
+    run(&mut into, "component.paste_from_design", json!({}));
+    let state = into.model.state();
+    let brought = &state.sketches.iter().find(|k| k.sketch.equation_of(&id).is_some()).unwrap().sketch;
+    assert_eq!(brought.equations[0].units.as_deref(), Some("in"));
+    let c = &brought.curves[brought.curves.iter().position(|c| c.id == id).unwrap()];
+    let end = brought.points[*c.kind.point_ids().last().unwrap()].pos;
+    assert!((end - Vec2::new(76.2, 50.8)).len() < 1e-9, "{end:?}");
+    // Pasted into a second inch design, the formulas come as they were typed.
+    let mut inches = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    run(&mut inches, "document.units", json!({"units": "in"}));
+    let pasted = run(&mut inches, "timeline.paste", json!({"from_design": true}))["pasted"][0]["id"].as_u64().unwrap();
+    assert_eq!(inches.model.state().sketch(pasted).unwrap().sketch.equations[0].units, None);
+    // The mark is saved, an edit keeps it, and a number typed then is still read as inches.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap());
+    no_trouble(&reopened);
+    let name = reopened.doc.feature(pasted_into_target).unwrap().name.clone();
+    run(&mut reopened, "sketch.edit", json!({"sketch": name}));
+    run(&mut reopened, "sketch.equation_curve.edit", json!({"curve": ids[0], "y": "h + 3"}));
+    let edited = &reopened.doc.sketch(pasted_into_target).unwrap();
+    assert_eq!(edited.equations[0].units.as_deref(), Some("in"));
+    let c = &edited.curves[edited.curves.iter().position(|c| c.id == ids[0]).unwrap()];
+    let end = edited.points[*c.kind.point_ids().last().unwrap()].pos;
+    assert!((end - Vec2::new(76.2, 101.6)).len() < 1e-9, "{end:?}");
 }

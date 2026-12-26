@@ -13,9 +13,18 @@ use crate::ui_kit::BackingTooltipExt as _;
 
 /// The commands that have help text. Each one needs a `help.<id>` message in the catalogs.
 pub const DOCUMENTED: &[&str] = &[
+    "annotation.cancel",
+    "annotation.datum.add",
+    "annotation.finish",
+    "annotation.frame.add",
+    "annotation.plane.add",
     "appearance.assign",
+    "assemble.begin",
+    "assemble.cancel",
+    "assemble.finish",
     "assembly.bom",
     "assembly.constraint.create",
+    "assembly.drag_scope",
     "canvas.decal",
     "canvas.edit",
     "canvas.insert",
@@ -68,9 +77,13 @@ pub const DOCUMENTED: &[&str] = &[
     "document.inspect",
     "document.units",
     "drawing.export",
+    "drawing.parts_list.renumber",
     "drawing.print",
+    "drawing.revision",
+    "drawing.revision_table",
     "drawing.sketch.create",
     "drawing.table.edit",
+    "drawing.view.break",
     "drawing.view.detail",
     "edit.checkpoint",
     "edit.restore_checkpoint",
@@ -80,18 +93,41 @@ pub const DOCUMENTED: &[&str] = &[
     "file.insert_mesh",
     "file.insert_step",
     "file.save_mesh",
+    "file.send_to_app",
     "file.send_to_slicer",
+    "form.blend.export",
+    "form.blend.import",
+    "form.edit_face",
+    "form.extrude",
+    "form.pipe",
+    "form.prototype.close",
+    "form.prototype.commit",
+    "form.prototype.create",
+    "form.prototype.insert_edge",
+    "form.prototype.insert_points",
+    "form.prototype.make_symmetric",
+    "form.prototype.unweld",
+    "form.prototype.validate",
+    "form.prototype.weld",
+    "form.refined_weld",
+    "form.repair",
+    "form.surface",
     "frame.end_cap",
+    "frame.end_plate",
     "frame.gusset",
     "frame.member",
     "frame.plate",
     "frame.rotate_member",
     "frame.trim",
+    "gear.edit",
+    "gear.insert",
+    "generator.insert",
     "inspect.accessibility",
     "inspect.center_of_mass",
     "inspect.colored_components",
     "inspect.compare",
     "inspect.continuity",
+    "inspect.control_net",
     "inspect.curvature_comb",
     "inspect.curvature_map",
     "inspect.draft",
@@ -100,7 +136,11 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.isocurve",
     "inspect.measure",
     "inspect.minimum_radius",
+    "inspect.overhang",
     "inspect.section",
+    "inspect.socket_reach",
+    "inspect.surface_types",
+    "inspect.thickness",
     "inspect.zebra",
     "joint.as_built",
     "joint.cam",
@@ -127,8 +167,11 @@ pub const DOCUMENTED: &[&str] = &[
     "material.properties.validate",
     "mesh.convert",
     "mesh.reduce",
+    "mesh.section_stack",
     "motion.study",
     "motion.trace",
+    "note.add",
+    "occurrence.align",
     "occurrence.ground",
     "occurrence.move",
     "panel.activate",
@@ -163,6 +206,7 @@ pub const DOCUMENTED: &[&str] = &[
     "plastic.snap_fit",
     "pointcloud.insert",
     "pulley.insert",
+    "scan.align",
     "shaft_spline.insert",
     "sheet.convert",
     "sheet.corner_join",
@@ -173,6 +217,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sheet.fold",
     "sheet.hardware",
     "sheet.hem",
+    "sheet.jog",
     "sheet.manage_rules",
     "sheet.path_flange",
     "sheet.perforate",
@@ -187,7 +232,9 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.auto_constrain",
     "sketch.auto_constrain_from_datum",
     "sketch.blend_curve",
+    "sketch.blend_curve3d",
     "sketch.break",
+    "sketch.brush_3d",
     "sketch.cancel",
     "sketch.centerline",
     "sketch.chamfer.distance_angle",
@@ -211,6 +258,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.constraint.midpoint",
     "sketch.constraint.parallel",
     "sketch.constraint.perpendicular",
+    "sketch.constraint.pierce",
     "sketch.constraint.polygon",
     "sketch.constraint.symmetry",
     "sketch.constraint.tangent",
@@ -240,6 +288,12 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.finish",
     "sketch.finish_auto_constrain",
     "sketch.fit_curves_to_section",
+    "sketch.group.close",
+    "sketch.group.make",
+    "sketch.group.open",
+    "sketch.group.properties",
+    "sketch.group.ungroup",
+    "sketch.helix",
     "sketch.include_3d",
     "sketch.infinite",
     "sketch.insert_airfoil",
@@ -273,6 +327,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.rectangle.three_point",
     "sketch.rectangle.two_point",
     "sketch.scale",
+    "sketch.scale_ink",
     "sketch.slot.arc_center",
     "sketch.slot.arc_three_point",
     "sketch.slot.center_point",
@@ -307,10 +362,12 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.fillet",
     "solid.finger_joint",
     "solid.hole",
+    "solid.living_hinge",
     "solid.loft",
     "solid.mirror",
     "solid.move",
     "solid.offset_face",
+    "solid.parting_draft",
     "solid.pattern.circular",
     "solid.pattern.path",
     "solid.pattern.rectangular",
@@ -326,19 +383,27 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.split_body",
     "solid.split_face",
     "solid.sweep",
+    "solid.tab_slot",
     "solid.thread",
     "solid.torus",
+    "solid.transform_face",
+    "solid.vertex_chamfer",
     "solid.web",
+    "solid.wedge",
     "surface.blend",
     "surface.boundary",
+    "surface.chamfer",
     "surface.extend",
     "surface.extrude",
     "surface.fair",
+    "surface.fillet",
     "surface.loft",
     "surface.match",
     "surface.midsurface",
     "surface.midsurface_analyze",
+    "surface.morph",
     "surface.offset",
+    "surface.offset_curve",
     "surface.patch",
     "surface.reverse_normal",
     "surface.revolve",
@@ -347,6 +412,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.sweep",
     "surface.thicken",
     "surface.trim",
+    "surface.tspline",
     "surface.unstitch",
     "surface.untrim",
     "timeline.compute_all",
@@ -364,10 +430,13 @@ pub const DOCUMENTED: &[&str] = &[
     "view.navigate",
     "view.navigation_bar",
     "view.parts_library",
+    "view.quick_measure",
     "view.rename",
+    "view.review",
     "view.ribbon_tabs_only",
     "view.save",
     "view.spin",
+    "view.timeline",
     "view.tool",
     "view.visual_style",
     "weld.create",
@@ -377,12 +446,15 @@ pub const DOCUMENTED: &[&str] = &[
 /// `assets/icons/ui/design/svg/help`, drawn by [`icon_svg`] in the palette of the current theme. A
 /// documented command without an entry shows its text only. Nothing is saved in a design.
 const ILLUSTRATIONS: &[(&str, &str)] = &[
-    ("solid.combine", include_str!("../../../assets/icons/ui/design/svg/help/help_combine.svg")),
-    ("solid.loft", include_str!("../../../assets/icons/ui/design/svg/help/help_loft.svg")),
-    ("solid.mirror", include_str!("../../../assets/icons/ui/design/svg/help/help_mirror.svg")),
-    ("solid.pattern.circular", include_str!("../../../assets/icons/ui/design/svg/help/help_pattern_circular.svg")),
-    ("solid.pattern.rectangular", include_str!("../../../assets/icons/ui/design/svg/help/help_pattern_rectangular.svg")),
-    ("solid.sweep", include_str!("../../../assets/icons/ui/design/svg/help/help_sweep.svg")),
+    ("solid.combine", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_combine.svg"))),
+    ("solid.loft", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_loft.svg"))),
+    ("solid.mirror", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_mirror.svg"))),
+    ("solid.pattern.circular", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_pattern_circular.svg"))),
+    (
+        "solid.pattern.rectangular",
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_pattern_rectangular.svg")),
+    ),
+    ("solid.sweep", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_sweep.svg"))),
 ];
 
 /// The picture is shown 240 x 180 points: the band y 8 to 56 (4:3) of the 64 x 64 grid.
@@ -401,7 +473,7 @@ pub fn help(command: &str) -> Option<String> {
         return None;
     }
     let key = format!("help.{command}");
-    let text = solidcraft_ui_text::tr(&key);
+    let text = solidcraft_ui_text::tr_by_id(&key);
     (text != key).then(|| text.to_owned())
 }
 
@@ -436,7 +508,7 @@ pub fn illustration(ui: &mut egui::Ui, command: &str) {
     if let Some(texture) = picture(ui.ctx(), command) {
         let ppp = ui.ctx().pixels_per_point().max(0.5);
         ui.add_space(4.0);
-        ui.image(egui::load::SizedTexture::new(texture.id(), texture.size_vec2() / ppp));
+        ui.image(egui::load::SizedTexture::new(texture.id(), texture.resolution_vec2() / ppp));
     }
 }
 
@@ -484,7 +556,7 @@ mod tests {
     /// Every command the ribbon offers people, gathered the way the toolbar lays out its panels. A
     /// planned command only says "not supported yet"; it gets its help when it is built.
     fn toolbar_commands() -> BTreeSet<&'static str> {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let mut ids = BTreeSet::new();
         for section in crate::workspace::SECTIONS {
             if let Some((commands, _)) = crate::workspace::layout(section.tab, section.panel, &specs) {
@@ -515,7 +587,7 @@ mod tests {
     #[test]
     fn every_documented_id_is_a_real_command() {
         for id in DOCUMENTED {
-            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is not a command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is not a command");
         }
         assert!(DOCUMENTED.is_sorted());
     }
@@ -527,7 +599,7 @@ mod tests {
         assert_eq!(english, wanted);
         for key in &english {
             let id = key.trim_start_matches("help.");
-            assert!(solidcraft_engine::find_command(id).is_some(), "{key} names no command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{key} names no command");
         }
     }
 
@@ -561,7 +633,7 @@ mod tests {
                 assert!(rows(16..112), "{id}: empty picture");
                 assert!(!rows(0..16) && !rows(112..128), "{id}: the artwork leaves the 4:3 band");
                 let image = band(source, look, 240).unwrap_or_else(|| panic!("{id}: no band"));
-                assert_eq!(image.size, [240, 180]);
+                assert_eq!(image.resolution(), [240, 180]);
             }
         }
     }
@@ -569,7 +641,7 @@ mod tests {
     #[test]
     fn a_picture_follows_the_workspace_accent_and_keeps_its_shape() {
         crate::test_support::host_data();
-        let alpha = |image: &egui::ColorImage| image.pixels.iter().map(|c| c.a()).collect::<Vec<_>>();
+        let alpha = |image: &egui::ColorImage| image.pixels().iter().map(|c| c.a()).collect::<Vec<_>>();
         for (id, source) in ILLUSTRATIONS {
             for dark in [false, true] {
                 let look = |accent| Look { dark, accent, vision: solidcraft_theme::ColorVision::Off, palette: None };
@@ -577,7 +649,7 @@ mod tests {
                 for name in ["surface", "form", "mesh", "sketch"] {
                     let accent = icon_svg::accent_index(name).unwrap_or_else(|| panic!("accent {name}"));
                     let image = band(source, look(Some(accent)), 240).unwrap_or_else(|| panic!("{id}: no band"));
-                    assert_ne!(image.pixels, blue.pixels, "{id}: the {name} accent changes the colours");
+                    assert_ne!(image.pixels(), blue.pixels(), "{id}: the {name} accent changes the colours");
                     assert_eq!(alpha(&image), alpha(&blue), "{id}: the {name} accent keeps the shape");
                 }
             }
@@ -599,7 +671,7 @@ mod tests {
     #[test]
     fn a_picture_is_drawn_for_an_illustrated_command_only() {
         let ctx = crate::fonts::test_context();
-        assert!(picture(&ctx, "solid.sweep").is_some_and(|t| t.size() == [240, 180]));
+        assert!(picture(&ctx, "solid.sweep").is_some_and(|t| t.resolution() == [240, 180]));
         assert!(picture(&ctx, "solid.extrude").is_none());
     }
 

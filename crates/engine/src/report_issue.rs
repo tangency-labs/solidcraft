@@ -4,8 +4,9 @@
 //! draft in the person's browser, where they review and file it. The app answers with the report's
 //! status, which `diagnostics.report_issue_status` reads.
 //!
-//! The person's design and crash dumps are theirs to share: an agent's request for them shows the
-//! report dialog with those boxes for the person to tick, and never sends them on its own.
+//! The person's design and crash dumps are theirs to share: an agent never sends them on its own.
+//! The design goes when the person left the report dialog's model box ticked (their saved choice);
+//! otherwise a request for it, or for the crash dump, shows the report dialog for them to tick.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

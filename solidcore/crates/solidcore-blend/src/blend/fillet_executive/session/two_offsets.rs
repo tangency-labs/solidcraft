@@ -1,0 +1,3201 @@
+//! Per-edge two-offset preparation using the session's existing solver lifecycle.
+//!
+//! Upstream: `source/SMLib/src/SmFilletExecutive.cpp`,
+//! `source/SMLib/src/SmFilletStandardSolver.cpp`.
+//!
+//! | Rust | Upstream |
+//! |------|----------|
+//! | [`FilletSession::prepare_per_edge_two_offsets`] | `SetFilletParameters` setup with `SmConstantRadiusFS::pdOptSecondRadius` |
+//! | [`FilletSession::prepare_chamfers`] | not upstream (#2486): chamfers by their sizes, kept in their definitions |
+//! | [`FilletSession::prepare_chamfers_along`] | not upstream: the same, each first size along a face the caller names |
+//!
+//! Deviations: explicit generator descriptors replace cross-section type codes.
+//! List sizes and live edges are checked before changing session state. A knife edge's
+//! chamfer of distances has no wedge for its definition: it is the linear section on the
+//! offsets whose feet are those distances along the faces' curves from the edge
+//! ([`crate::blend::chamfer_section::knife`]); or, for designs saved before, the linear
+//! section on the ball of radius the distance (#2793,
+//! `FilletSession::set_chamfers_as_before`). No recursion.
+
+use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
+use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
+use crate::blend::chamfer_section;
+use crate::blend::chamfer_side::{
+    narrowest_wedge_station, widest_wedge_at_points, widest_wedge_bound, widest_wedge_station,
+    MAX_WEDGE_PIECES,
+};
+use crate::blend::fillet_executive::p2::FilletParametersAccess;
+use crate::blend::fillet_geom::p1::{FilStatus, FilletErrorType};
+use crate::blend::fillet_solver::p5::is_knife_edge;
+use crate::geom::tol::zone_tol3d;
+use crate::geom::vector3d::{Point3, Vec3};
+use crate::intersect::point_class::{PointClassType, PointClassification};
+use crate::math::det;
+use crate::query::api_queries::edge_bounding_box;
+use crate::query::edge::calculate_tight_bounding_box;
+use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+use crate::query::tangent_edge::{tangent_all_along, Tangency};
+use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize, StationSize};
+use crate::surface::surface::SurfaceKind;
+use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::edgeuse::p3::{self as eu3, evaluate_binormal, BinormalOptions};
+use crate::topology::{edge, EdgeId, EdgeuseId};
+use crate::{EntityRef, Kernel, Result, SolidError};
+
+/// The operation path of [`FilletSession::prepare_per_edge_two_offsets`]'s errors.
+const OP: &str = "blend::fillet_executive::session::prepare_per_edge_two_offsets";
+
+/// The operation path of [`FilletSession::prepare_chamfers_along`]'s errors (and so of
+/// [`FilletSession::prepare_chamfers`]'s).
+const OP_ALONG: &str = "blend::fillet_executive::session::prepare_chamfers_along";
+
+/// A reviewed defect of the preparation at `op`: a list entry, edge use or definition it
+/// checked or built itself before reading it, `why` saying why it is there. Status `SM_ERR_INVALID_INPUT`, as
+/// the phrase cause it replaces had.
+fn defect(op: &'static str, why: &'static str) -> SolidError {
+    crate::error::Failure::new(op, crate::error::blend::BlendFailure::Defect { why })
+        .with_status(crate::error::SM_ERR_INVALID_INPUT)
+        .into_error()
+}
+
+/// The caller's chamfer size for edge `id` is not one it can take.
+fn size_invalid(id: EdgeId) -> SolidError {
+    SolidError::blend_at(
+        OP_ALONG,
+        crate::error::blend::BlendFailure::ChamferSizeInvalid,
+        EntityRef::Edge(id),
+    )
+}
+
+/// The caller's lists for `edges` edges: none empty where a value is needed (`lengths`
+/// each with whether it may be empty), else one value or one per edge.
+fn check_lists(op: &'static str, edges: usize, lengths: &[(usize, bool)]) -> Result<()> {
+    if edges == 0 {
+        return Err(SolidError::blend(
+            op,
+            crate::error::blend::BlendFailure::NoEdgesGiven,
+        ));
+    }
+    for &(given, may_be_empty) in lengths {
+        if !(given == edges || given == 1 || (may_be_empty && given == 0)) {
+            return Err(SolidError::blend(
+                op,
+                crate::error::blend::BlendFailure::PerEdgeListLength { edges, given },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Why a list entry is there: the caller's lists are checked one value or one per edge
+/// ([`check_lists`]) before any is read, and the run-on edges added take one each.
+const LISTS_CHECKED: &str = "the lists are checked one value or one per edge before any entry is read, and each run-on edge added takes one";
+
+/// Why an edge's per-edge entry is there: the preparation pushes one per edge in order.
+const ONE_PER_EDGE: &str =
+    "the preparation pushes one wedge, measure and chain entry per edge, in the edges' order";
+
+/// Why an edge's radial edge use is there: [`FilletSession::blendable_edgeuse`] has just
+/// returned its blend edge use, which it refuses for an edge without two faces (a lamina).
+const RADIAL_OF_BLENDABLE: &str =
+    "the edge's blend edge use was just found, which needs the edge to lie between two faces";
+
+/// The support a chamfer's first size is along: one of its edge's two faces, as the
+/// caller named it, or support 1 or 2 of the edge's blend edge use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Along {
+    Support { second: bool },
+    Face(crate::topology::FaceId),
+}
+
+/// The tangency of a solver these prepare, radians: 10 degrees.
+const TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
+
+/// How many of a chain's edge tolerances the smallest setback keeps at its widest station: a
+/// bound that is open, as a refusal's fit size is (`docs/generic-blend.md`, §3.5).
+const FOLD_MARGIN: f64 = 1000.0;
+
+fn value<T: Copy>(op: &'static str, values: &[T], index: usize) -> Result<T> {
+    values
+        .get(if values.len() == 1 { 0 } else { index })
+        .copied()
+        .ok_or_else(|| defect(op, LISTS_CHECKED))
+}
+
+/// The refusal of `size` on edge `id` at `wedge`, which [`ChamferDefinition::new`] refused:
+/// [`BlendRefusal::ChamferAngleTooLarge`] for a good angle past a good wedge's room, else
+/// native invalid input.
+fn refused_size(id: EdgeId, size: ChamferSize, wedge: f64) -> SolidError {
+    match size {
+        ChamferSize::DistanceAngle { angle, .. }
+            if wedge > 0.0
+                && wedge < crate::math::PI
+                && angle > 0.0
+                && angle.is_finite()
+                && angle + wedge >= crate::math::PI =>
+        {
+            BlendRefusal::ChamferAngleTooLarge {
+                edge: id,
+                angle,
+                largest: crate::math::PI - wedge,
+            }
+            .error(OP_ALONG, crate::error::SM_ERR_INVALID_INPUT)
+        }
+        _ => size_invalid(id),
+    }
+}
+
+/// One edge's chamfer for [`FilletSession::prepare_chamfers_along`]: on straight sections, and
+/// where its faces bend in an exact section ([`exact_section`]) on their curves, or beside a cone
+/// on its section at the edge's middle ([`beside_a_cone`]), with those offsets in the order first
+/// size, second ([`crate::blend::chamfer_section`]); and, where it is solved at every station,
+/// the chamfer that holds its size there.
+#[derive(Clone, Copy)]
+struct Prepared {
+    straight: ChamferDefinition,
+    curved: Option<(ChamferDefinition, [f64; 2])>,
+    held: Option<ChamferDefinition>,
+}
+
+/// How far each face of edges uses `u0`, `u1` bends towards the other face in the section square
+/// to the edge at parameter `t` (1/length, [`crate::blend::chamfer_section`]): its normal
+/// curvature along the direction into the face, signed towards the other face. `None` where a
+/// face has no curvature there (a pole), which leaves the section straight.
+fn section_bends(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    u0: EdgeuseId,
+    u1: EdgeuseId,
+    t: f64,
+) -> Result<Option<[f64; 2]>> {
+    let o = BinormalOptions::default();
+    let e0 = evaluate_binormal(k, b, u0, t, false, &o)?;
+    let e1 = evaluate_binormal(k, b, u1, t, false, &o)?;
+    let mut bends = [0.0; 2];
+    for (slot, (e, other, u)) in bends.iter_mut().zip([(&e0, &e1, u0), (&e1, &e0, u1)]) {
+        let face = eu1::face(b, u)?.ok_or_else(|| {
+            SolidError::invalid_input(
+                "blend::fillet_executive::session::section_bends",
+                "an edge use bounds no face",
+            )
+        })?;
+        let Some(p) = crate::query::continuity::principal_curvatures(k, b, face, e.point)? else {
+            return Ok(None);
+        };
+        let along = e.binormal.unitize()?;
+        // towards the other face: the part of its direction square to this one
+        let toward = (other.binormal - along * other.binormal.dot(along)).unitize()?;
+        let (c1, c2) = (along.dot(p.d1), along.dot(p.d2));
+        // a sphere bends alike every way, by its mean curvature: its two principal ones are apart
+        // by the root of a difference that is nothing but rounding, 1e-8 of them, other at each
+        // edge of a rim, which the offsets magnify past what its edges may differ by
+        let convex = match symmetry(b, u)? {
+            Some(Symmetry::Sphere { .. }) => p.mean,
+            _ => p.k1 * c1 * c1 + p.k2 * c2 * c2,
+        };
+        *slot = -convex * p.normal.dot(toward);
+    }
+    Ok(Some(bends))
+}
+
+/// How far each face of the knife edge with edge uses `u0`, `u1` bends towards the other in the
+/// section square to the edge at parameter `t`, as [`section_bends`] for an edge with a wedge.
+/// At a knife edge the faces leave the edge along one direction and share a normal line, so
+/// the other face lies along that line, on the side the faces part to: the side the other face
+/// bends to more. `None` where a face has no curvature there (a pole), or the faces bend alike
+/// there (they do not part to second order). With them, each face's unit direction towards the
+/// other, along that line.
+fn knife_bends(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    u0: EdgeuseId,
+    u1: EdgeuseId,
+    t: f64,
+) -> Result<Option<([f64; 2], [Vec3; 2])>> {
+    let o = BinormalOptions::default();
+    let mut normal = None;
+    // each face's curvature in the section towards the first face's normal
+    let mut towards = [0.0; 2];
+    for (slot, u) in towards.iter_mut().zip([u0, u1]) {
+        let e = evaluate_binormal(k, b, u, t, false, &o)?;
+        let face = eu1::face(b, u)?.ok_or_else(|| {
+            SolidError::invalid_input(
+                "blend::fillet_executive::session::knife_bends",
+                "an edge use bounds no face",
+            )
+        })?;
+        let Some(p) = crate::query::continuity::principal_curvatures(k, b, face, e.point)? else {
+            return Ok(None);
+        };
+        let n = *normal.get_or_insert(p.normal);
+        let along = e.binormal.unitize()?;
+        let (c1, c2) = (along.dot(p.d1), along.dot(p.d2));
+        let convex = match symmetry(b, u)? {
+            Some(Symmetry::Sphere { .. }) => p.mean,
+            _ => p.k1 * c1 * c1 + p.k2 * c2 * c2,
+        };
+        *slot = -convex * p.normal.dot(n);
+    }
+    let [k0, k1] = towards;
+    // the second face rises off the first by (k1 - k0) s^2 / 2 along `n`: the side it lies on
+    let parting = k1 - k0;
+    if !(parting.is_finite() && parting.abs() > chamfer_section::STRAIGHT) {
+        return Ok(None);
+    }
+    let side = parting.signum();
+    let Some(n) = normal else {
+        return Ok(None);
+    };
+    let n = n.unitize()?;
+    Ok(Some(([side * k0, -side * k1], [n * side, n * -side])))
+}
+
+/// The face of edge use `own` where it holds the point the arc length `along` from the edge on
+/// the circle it bends in by `bend` ([`section_bends`]), in the section square to the edge at
+/// parameter `t`: `None` where the face ends before that point. `other` is the edge use of the
+/// other face.
+fn face_reaches(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    [own, other]: [EdgeuseId; 2],
+    t: f64,
+    bend: f64,
+    along: f64,
+) -> Result<Option<crate::topology::FaceId>> {
+    let o = BinormalOptions::default();
+    let into = evaluate_binormal(k, b, own, t, false, &o)?
+        .binormal
+        .unitize()?;
+    let across = evaluate_binormal(k, b, other, t, false, &o)?.binormal;
+    let toward = (across - into * across.dot(into)).unitize()?;
+    face_holds(k, b, own, t, toward, bend, along)
+}
+
+/// [`face_reaches`] with the unit direction `toward` the other face given: at a knife edge the
+/// faces leave the edge along one direction, and it is along their normal ([`knife_bends`]).
+fn face_holds(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    own: EdgeuseId,
+    t: f64,
+    toward: Vec3,
+    bend: f64,
+    along: f64,
+) -> Result<Option<crate::topology::FaceId>> {
+    let Some(face) = eu1::face(b, own)? else {
+        return Ok(None);
+    };
+    let e = evaluate_binormal(k, b, own, t, false, &BinormalOptions::default())?;
+    let into = e.binormal.unitize()?;
+    let [x, y] = chamfer_section::point_along(bend, along);
+    let point = e.point + into * x + toward * y;
+    let zone = zone_tol3d(k, b.face(face)?.tolerance);
+    let mut class = PointClassification::new(zone);
+    point_3d_classify(
+        k,
+        b,
+        face,
+        point,
+        zone,
+        true,
+        &mut class,
+        Point3dClassifyOptions::default(),
+    )?;
+    Ok(matches!(
+        class.point_class(),
+        PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+    )
+    .then_some(face))
+}
+
+/// Whether the section across edge `id`, between the faces of its edge uses `u0`, `u1`, is
+/// exactly a circle or a line on each face and the same all along it ([`exact_section`], from
+/// the faces' kinds, at the edge's middle over its span).
+fn section_is_exact(
+    k: &Kernel,
+    target: &mut crate::Brep,
+    id: EdgeId,
+    u0: EdgeuseId,
+    u1: EdgeuseId,
+) -> Result<bool> {
+    let (Some(a), Some(b)) = (symmetry(target, u0)?, symmetry(target, u1)?) else {
+        return Ok(false);
+    };
+    let interval = target.edge(id)?.interval;
+    let tol = target.tolerance();
+    let o = BinormalOptions::default();
+    let mut point =
+        |t: f64| -> Result<Point3> { Ok(evaluate_binormal(k, target, u0, t, false, &o)?.point) };
+    let (start, at, end) = (
+        point(interval.evaluate(0.0))?,
+        point(interval.evaluate(0.5))?,
+        point(interval.evaluate(1.0))?,
+    );
+    // the edge's span: a closed edge's ends meet, so its middle too
+    let span = (end - start)
+        .length()
+        .max((at - start).length())
+        .max((end - at).length());
+    Ok(exact_section([a, b], at, span, tol))
+}
+
+/// The offsets, in the order of the edge uses `u0`, `u1`, of the chamfer of distances `distances`
+/// (in that order too) on edge `id` between a flat and a cone, on the cone's own section square to
+/// the edge at its middle ([`chamfer_section::beside_a_cone`]). That section changes along the
+/// edge, so the distances are as asked at the middle and drift towards the ends. `None` for faces
+/// of other kinds, a cylinder among them ([`exact_section`] has its circle), where the wedge at the
+/// middle is not `wedge`, the one the chamfer is measured at (a closed edge's narrowest), and where
+/// the section has no such chamfer.
+fn beside_a_cone(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    [u0, u1]: [EdgeuseId; 2],
+    distances: [f64; 2],
+    wedge: f64,
+) -> Result<Option<[f64; 2]>> {
+    let mut on = [None; 2];
+    for (slot, u) in on.iter_mut().zip([u0, u1]) {
+        let Some(face) = eu1::face(b, u)? else {
+            return Ok(None);
+        };
+        *slot = crate::topology::face::p2::surface(b, face)?
+            .and_then(AnalyticSupport::of)
+            .map(|a| a.implicit());
+    }
+    let (
+        cone_first,
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        },
+    ) = (match on {
+        [Some(Implicit::Plane { .. }), Some(cone)] => (false, cone),
+        [Some(cone), Some(Implicit::Plane { .. })] => (true, cone),
+        _ => return Ok(None),
+    })
+    else {
+        return Ok(None);
+    };
+    if tan_angle == 0.0 {
+        return Ok(None);
+    }
+    let cone = chamfer_section::ConeAbout {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    };
+    // the flat's first
+    let order = |[x, y]: [f64; 2]| if cone_first { [y, x] } else { [x, y] };
+    let (flat, wall) = if cone_first { (u1, u0) } else { (u0, u1) };
+    let middle = b.edge(id)?.interval.evaluate(0.5);
+    if (wedge_at(k, b, u0, u1, middle)? - wedge).abs() > 1e-5 {
+        return Ok(None);
+    }
+    let o = BinormalOptions::default();
+    let on_flat = evaluate_binormal(k, b, flat, middle, false, &o)?;
+    let into_cone = evaluate_binormal(k, b, wall, middle, false, &o)?
+        .binormal
+        .unitize()?;
+    let made = chamfer_section::beside_a_cone(
+        on_flat.point,
+        on_flat.binormal.unitize()?,
+        into_cone,
+        &cone,
+        order(distances),
+    );
+    Ok(made.map(order))
+}
+
+/// A face's surface by the motions that carry it onto itself, which decide whether its section
+/// across an edge is exactly a circle or a line ([`exact_section`]).
+#[derive(Clone, Copy, Debug)]
+enum Symmetry {
+    /// A plane, of unit normal `normal`: turned about any line along its normal, slid along any
+    /// line in it.
+    Plane { normal: Vec3 },
+    /// A sphere: turned about any line through its centre.
+    Sphere { centre: Point3 },
+    /// A cylinder, a cone or a torus: turned about the line through `origin` along the unit
+    /// `axis`; a cylinder is also slid along it.
+    Axis {
+        origin: Point3,
+        axis: Vec3,
+        cylinder: bool,
+    },
+}
+
+/// The symmetry of the face of edge use `u`, by its surface's kind: `None` for a face of no
+/// plane, cylinder, cone, sphere or torus kind (a spline, a general surface of revolution).
+fn symmetry(b: &crate::Brep, u: EdgeuseId) -> Result<Option<Symmetry>> {
+    let Some(face) = eu1::face(b, u)? else {
+        return Ok(None);
+    };
+    let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+        return Ok(None);
+    };
+    Ok(AnalyticSupport::of(surface).map(|a| match a.implicit() {
+        Implicit::Plane { normal, .. } => Symmetry::Plane { normal },
+        Implicit::Sphere { centre, .. } => Symmetry::Sphere { centre },
+        Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        } => Symmetry::Axis {
+            origin,
+            axis,
+            cylinder: tan_angle == 0.0,
+        },
+        Implicit::Torus { centre, axis, .. } => Symmetry::Axis {
+            origin: centre,
+            axis,
+            cylinder: false,
+        },
+    }))
+}
+
+/// How far `p` is from the line through `origin` along the unit `axis`.
+fn off_line(p: Point3, origin: Point3, axis: Vec3) -> f64 {
+    let v = p - origin;
+    (v - axis * v.dot(axis)).length()
+}
+
+/// Whether the section across an edge between faces of symmetries `faces` is exactly a circle
+/// or a line on each face, the same all along the edge: where one motion carries both faces onto
+/// themselves and runs along the edge.
+///
+/// - A turn about one axis: each face is a plane square to it, a sphere centred on it, or a
+///   cylinder, cone or torus about it. The edge is then a circle about the axis, the plane
+///   square to it at any point holds the axis, and each face's section there is its meridian: a
+///   line, or a sphere's or a torus's circle.
+/// - A slide along one line: each face is a plane along it or a cylinder whose axis is along it.
+///   The edge is then a line along it, and each face's section square to it is a line or the
+///   cylinder's circle.
+///
+/// Any other pair (a cylinder cut by a slanted plane, a cylinder on an ellipse, a sphere off a
+/// cylinder's axis) has a section that is no circle or one that varies along the edge.
+///
+/// Within `tol`, decided at the edge's point `at` from the first face's axis: the other face's
+/// axis, normal or centre is within `tol` of it at `at`'s foot on it and as far along it as
+/// `at` is from it (where a tilt moves the edge's circle most), and for a slide over `span`,
+/// the most the edge's ends and middle are apart.
+fn exact_section(faces: [Symmetry; 2], at: Point3, span: f64, tol: f64) -> bool {
+    let axis_of = |f: &Symmetry| match *f {
+        Symmetry::Axis { origin, axis, .. } => Some((origin, axis)),
+        _ => None,
+    };
+    let Some((origin, axis)) = faces.iter().find_map(axis_of) else {
+        // planes and spheres: two planes, a plane and a sphere (about the line through its
+        // centre along the plane's normal) and two spheres (about the line through both
+        // centres) share a turn
+        return true;
+    };
+    let foot = origin + axis * (at - origin).dot(axis);
+    let reach = (at - foot).length();
+    let turns = reach > tol
+        && faces.iter().all(|f| match *f {
+            Symmetry::Plane { normal } => normal.cross(axis).length() * reach <= tol,
+            Symmetry::Sphere { centre } => off_line(centre, origin, axis) <= tol,
+            Symmetry::Axis {
+                origin: o, axis: a, ..
+            } => [foot, foot + axis * reach]
+                .iter()
+                .all(|&p| off_line(p, o, a) <= tol),
+        });
+    let slides = || {
+        span > tol
+            && faces.iter().all(|f| match *f {
+                Symmetry::Plane { normal } => normal.dot(axis).abs() * span <= tol,
+                Symmetry::Sphere { .. } => false,
+                Symmetry::Axis {
+                    axis: a, cylinder, ..
+                } => cylinder && a.cross(axis).length() * span <= tol,
+            })
+    };
+    turns || slides()
+}
+
+/// Whether a tangent chain whose edges' offsets on curves are `members` (in the sizes' frame,
+/// `None` for an edge that keeps its straight section) takes them: one decision for the whole
+/// chain, the same from each of its edges. Every edge has them and they agree: each offset's
+/// spread over the chain is at most `tol`.
+fn chain_takes_curved(members: impl IntoIterator<Item = Option<[f64; 2]>>, tol: f64) -> bool {
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    for member in members {
+        let Some(r) = member else {
+            return false;
+        };
+        for ((lo, hi), x) in low.iter_mut().zip(high.iter_mut()).zip(r) {
+            *lo = lo.min(x);
+            *hi = hi.max(x);
+        }
+    }
+    low.iter().zip(high).all(|(lo, hi)| hi - lo <= tol)
+}
+
+/// Whether edge use `u` bounds a face on a plane.
+fn on_plane(b: &crate::Brep, u: EdgeuseId) -> Result<bool> {
+    let Some(face) = eu1::face(b, u)? else {
+        return Ok(false);
+    };
+    Ok(crate::topology::face::p2::surface(b, face)?
+        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
+}
+
+/// The wedge edge `index`'s chamfer is measured at. `wedges` are the edges' wedges (at their
+/// middles, or where narrowest on a closed chain with no planar edge of its size),
+/// `between_planes` which edges lie between two planes, `alike` which edges are one chamfer
+/// with it (its tangent chain's, of its size).
+///
+/// An edge between planes keeps its own wedge: it holds there all along, so the sizes do. On
+/// any other edge the wedge is the chain's edges' between planes, so its offsets are theirs;
+/// where those differ no one pair of offsets holds the sizes on them all, and the edge keeps
+/// its own and reports the conflicting planar wedges. Without a planar reference it is the
+/// narrowest of the chain, whose offsets are the smallest, so
+/// the setbacks are nowhere much past the sizes asked; unequal sizes can fold at it
+/// ([`unfolded_wedge`]).
+fn chain_wedge(
+    wedges: &[f64],
+    between_planes: &[bool],
+    index: usize,
+    alike: impl Fn(usize) -> Result<bool>,
+) -> Result<(f64, bool)> {
+    let own = wedges
+        .get(index)
+        .copied()
+        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+    if between_planes.get(index).copied().unwrap_or(false) {
+        return Ok((own, false));
+    }
+    let mut anchor: Option<f64> = None;
+    let mut narrowest = own;
+    for (other, (&w, &planes)) in wedges.iter().zip(between_planes).enumerate() {
+        if !alike(other)? {
+            continue;
+        }
+        if w < narrowest {
+            narrowest = w;
+        }
+        if planes {
+            // the rounding of an angle measured from two unit vectors
+            let room = 64.0 * f64::EPSILON / det::sin(w);
+            match anchor {
+                Some(a) if (a - w).abs() > room => return Ok((own, true)),
+                Some(_) => {}
+                None => anchor = Some(w),
+            }
+        }
+    }
+    Ok((anchor.unwrap_or(narrowest), false))
+}
+
+/// Whether every planar edge in the same chamfer chain produces offsets within `tol` of the
+/// first planar edge's offsets. Tiny sketch or boolean plane-normal noise can exceed
+/// [`chain_wedge`]'s machine-epsilon check while shifting the chamfer offsets by orders of
+/// magnitude less than the body's modeling tolerance; keeping the constant-offset anchor
+/// avoids dropping exact analytic blend surfaces for station-wise procedural surfaces.
+fn planar_anchor_within_tolerance(
+    wedges: &[f64],
+    between_planes: &[bool],
+    size: ChamferSize,
+    tol: f64,
+    alike: impl Fn(usize) -> Result<bool>,
+) -> Result<Option<f64>> {
+    let mut anchor: Option<(f64, [f64; 2])> = None;
+    for (other, (&w, &planes)) in wedges.iter().zip(between_planes).enumerate() {
+        if !planes || !alike(other)? {
+            continue;
+        }
+        let Ok(def) = ChamferDefinition::new(size, w) else {
+            return Ok(None);
+        };
+        let Ok(offsets) = def.offsets() else {
+            return Ok(None);
+        };
+        match anchor {
+            None => anchor = Some((w, offsets)),
+            Some((_, [a0, a1])) => {
+                let [o0, o1] = offsets;
+                if (a0 - o0).abs() > tol || (a1 - o1).abs() > tol {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(anchor.map(|(w, _)| w))
+}
+
+/// Whether the measured wedges of an unanchored chamfer chain require equal-setback offsets
+/// that differ by more than `tol`. When they agree within `tol` (including tiny fitting noise
+/// on constant-wedge curved rims), the chain keeps a single constant offset; when they differ
+/// (such as a sphere-cut rim crossing from a flat face onto rounds, #30528), solving the
+/// setback at every station avoids shrinking the wider-wedge edges to the narrowest edge's
+/// offset.
+fn unanchored_chain_offsets_vary(
+    wedges: &[f64],
+    on_chain: &[usize],
+    size: ChamferSize,
+    tol: f64,
+) -> Result<bool> {
+    let mut r_min = f64::INFINITY;
+    let mut r_max = f64::NEG_INFINITY;
+    for &other in on_chain {
+        let w = wedges
+            .get(other)
+            .copied()
+            .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+        if let Ok([r, _]) = ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+            r_min = r_min.min(r);
+            r_max = r_max.max(r);
+        }
+    }
+    Ok(r_min.is_finite() && r_max.is_finite() && r_max - r_min > tol)
+}
+
+/// Whether the walls of the closed rim made of `edges` at `on_chain` meet in creases: every
+/// edge that leaves one of the rim's vertices between two faces is proved to part them by more
+/// than the kernel's parallel angle somewhere along it ([`tangent_all_along`], the whole edge,
+/// not the vertex: a ruled loft's walls touch at the rim and part above it), and there is such
+/// an edge. A rim with one smooth join of two faces is not creased, nor is one the proof leaves
+/// undecided or cannot read. A seam of one face joins nothing and is passed over.
+///
+/// # Errors
+///
+/// Those of the topology reads and of building a pcurve; a cancellation.
+fn walls_meet_in_creases(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+) -> Result<bool> {
+    let rim: Vec<EdgeId> = on_chain
+        .iter()
+        .filter_map(|&i| edges.get(i).copied())
+        .collect();
+    let parallel = k.tolerances.ang_tol_deg * (crate::math::PI / 180.0);
+    let mut creased = false;
+    for &id in &rim {
+        let (start, end) = edge::start_end_vertices(b, id)?;
+        for v in [start, end].into_iter().flatten() {
+            for side in crate::topology::vertex::edges(b, v, None)? {
+                if rim.contains(&side) || edge::faces(b, side, None)?.len() < 2 {
+                    continue;
+                }
+                for eu in edge::edgeuses(b, side, None, None)? {
+                    if eu1::face(b, eu)?.is_some() && eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                        eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+                    }
+                }
+                match tangent_all_along(k, b, side, parallel) {
+                    Ok(Some(Tangency::NotTangent)) => creased = true,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(_) | Err(_) => return Ok(false),
+                }
+            }
+        }
+    }
+    Ok(creased)
+}
+
+/// A rim on one offset is noted where its setback falls under this part of the size asked.
+const NARROW_RIM: f64 = 0.9;
+
+/// How closely [`note_narrow_rim`] bounds a rim's least width, as a part of it.
+const NARROW_RIM_GAP: f64 = 1e-3;
+
+/// Note, for [`super::take_narrow_rim_chamfer`], how narrow the chamfer of `size` on the closed
+/// rim of `edges` at `on_chain` comes out with the one pair of offsets measured at `wedge`, the
+/// rim's narrowest. A setback of fixed offsets falls as the wedge opens, so the setbacks at an
+/// upper bound of each edge's wedge all along it ([`widest_wedge_bound`]) are the least any
+/// station has, on faces straight across the edge. The bound is asked to about
+/// [`NARROW_RIM_GAP`] of the width: one offset's width goes as `cot(w / 2)`, which a change `x`
+/// of `cos w` moves by `x / sin(w)^2` of itself.
+///
+/// Where no such bound is found (a trim curve that is no B-spline, a face with no net, the
+/// enclosure's pieces run out), the widest wedge is read at points along the edge instead
+/// ([`widest_wedge_at_points`]): the note is a warning, not a proof, and a narrow chamfer must
+/// not go without it for want of one. The width is then the least at those points.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn note_narrow_rim(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+    size: ChamferSize,
+    wedge: f64,
+) -> Result<()> {
+    // sizes the wedge does not take are refused by the preparation itself, further on
+    let Ok(measured) = ChamferDefinition::new(size, wedge) else {
+        return Ok(());
+    };
+    let Ok(offsets) = measured.offsets() else {
+        return Ok(());
+    };
+    let sine = det::sin(wedge);
+    let gap = NARROW_RIM_GAP * sine * sine;
+    for &other in on_chain {
+        let id = edges
+            .get(other)
+            .copied()
+            .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+        let open = match widest_wedge_bound(k, b, id, gap) {
+            Ok(bound) if bound.pieces <= MAX_WEDGE_PIECES && bound.wedge < crate::math::PI => {
+                bound.wedge
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => match widest_wedge_at_points(k, b, id) {
+                Ok(read) => read,
+                Err(e) if e.is_cancelled() => return Err(e),
+                // no point of the edge has a wedge to read, its middle, measured before this,
+                // included: nothing to say of it
+                Err(_) => continue,
+            },
+        };
+        // where the faces open flat the offsets leave no setback
+        let least = ChamferDefinition::of_offsets(offsets, open).map_or([0.0; 2], |c| c.setbacks());
+        for (width, asked) in least.into_iter().zip(measured.setbacks()) {
+            if width < NARROW_RIM * asked {
+                super::note_narrow_rim_chamfer(width, asked);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The wedge a chamfer of setbacks `setbacks` is measured at, on a chain measured at `narrowest`
+/// whose faces open to `widest`: `narrowest`, or the least wedge past it at which no station
+/// folds. Measured at `a`, the setback along a face at wedge `w` is `(d_1 - d_2 cos a + (d_2 -
+/// d_1 cos a) cos w) / (sin a sin w)` ([`ChamferDefinition::of_offsets`]), which falls as `w`
+/// grows; `sin a <= 1`, so it is at least `margin` where the numerator is at least `margin sin
+/// w`, a bound on `cos a` for each of the two faces. The numerator's form never folds equal
+/// setbacks. The bound stops at `widest`, where the setbacks are as asked.
+fn unfolded_wedge(narrowest: f64, setbacks: [f64; 2], widest: f64, margin: f64) -> f64 {
+    let [d1, d2] = setbacks;
+    let (sin_w, cos_w) = det::sin_cos(widest);
+    let mut most = 1.0_f64;
+    for (a, b) in [(d1, d2), (d2, d1)] {
+        let across = b + a * cos_w;
+        if across > 0.0 {
+            most = most.min((a + b * cos_w - margin * sin_w) / across);
+        }
+    }
+    // clamp: constant bounds, the lower below the upper (cannot panic)
+    let least = det::acos(most.clamp(-1.0, 1.0));
+    narrowest.max(least.min(widest))
+}
+
+/// Whether the offsets `size` asks for at the wedge `own` are within `tol` of those it asks for
+/// at `wedge`, as [`planar_anchor_within_tolerance`] compares planar edges'. A size with no
+/// offsets at either wedge does not agree.
+///
+/// One pair of offsets `[r1, r2]` serves both edges then. The setbacks are linear in them
+/// ([`ChamferDefinition::of_offsets`]): `[(r2 + r1 c) / s, (r1 + r2 c) / s]` with `c`, `s` the
+/// cosine and sine of the edge's own wedge. So an edge of wedge `own` keeps each setback the
+/// size asks for there within `tol (1 + |c|) / s`.
+fn offsets_agree(size: ChamferSize, own: f64, wedge: f64, tol: f64) -> bool {
+    let offsets = |w: f64| ChamferDefinition::new(size, w).and_then(|c| c.offsets());
+    match (offsets(own), offsets(wedge)) {
+        (Ok(a), Ok(b)) => a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol),
+        _ => false,
+    }
+}
+
+/// Whether each of the chain's edges `on_chain` has the wedge `wedge` all along it: the section
+/// across it is the same circle or line on each face at every station ([`section_is_exact`]), and
+/// the offsets `size` asks for at its wedge are those at `wedge` within half the body's
+/// tolerance ([`offsets_agree`]). Two arcs of one rim between the same surfaces can measure
+/// wedges further apart than the rounding of an angle between two unit vectors. No station of
+/// such a chain is wider than the one the sizes are measured at. A wider bound from the faces' control nets ([`widest_wedge_bound`]) is only
+/// slack, and moving the wedge towards it lengthens a short setback: a cone's rim chamfered 1
+/// at 0.1 degrees came out at 0.24.
+fn one_wedge_all_along(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+    wedges: &[f64],
+    wedge: f64,
+    size: ChamferSize,
+) -> Result<bool> {
+    let tol = 0.5 * b.tolerance();
+    for &other in on_chain {
+        let (Some(&id), Some(&w)) = (edges.get(other), wedges.get(other)) else {
+            return Err(defect(OP_ALONG, ONE_PER_EDGE));
+        };
+        if !offsets_agree(size, w, wedge, tol) {
+            return Ok(false);
+        }
+        let u0 = edge::blend_edgeuse(k, b, id)?
+            .ok_or_else(|| defect(OP_ALONG, "the edge's blend edge use was found above"))?;
+        let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+        if !section_is_exact(k, b, id, u0, u1)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The wedge between the faces of edge `id` where it is narrowest along the edge
+/// ([`narrowest_wedge_station`]), to within about one edge tolerance of a chamfer of `size`'s
+/// offsets: the search's gap on the normals' cosine is the edge's tolerance over twice the
+/// size's reach; that gap is given with the wedge. `None` where the faces cannot be enclosed (a
+/// trim curve that is no B-spline, a face with no net, a normal whose side cannot be told) or
+/// the station's binormals cannot be evaluated (an end at a pole): the edge keeps its middle's.
+fn narrowest_wedge(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    size: ChamferSize,
+) -> Result<Option<(f64, f64)>> {
+    let reach = size.right_wedge_reach();
+    let gap = edge::tolerance(b, id)? / (2.0 * reach);
+    if !(gap.is_finite() && gap > 0.0) {
+        return Ok(None);
+    }
+    let t = match narrowest_wedge_station(k, b, id, gap) {
+        Ok(t) => t,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let u0 = edge::blend_edgeuse(k, b, id)?
+        .ok_or_else(|| defect(OP_ALONG, "the edge's blend edge use was found above"))?;
+    let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+    match wedge_at(k, b, u0, u1, t) {
+        Ok(w) => Ok(Some((w, gap))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The wedge between the faces of edge `id` where it is widest along the edge
+/// ([`widest_wedge_station`]), as [`narrowest_wedge`] gives the narrowest; `None` where that
+/// gives none.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn widest_wedge(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    size: ChamferSize,
+) -> Result<Option<f64>> {
+    let gap = edge::tolerance(b, id)? / (2.0 * size.right_wedge_reach());
+    if !(gap.is_finite() && gap > 0.0) {
+        return Ok(None);
+    }
+    let measured = widest_wedge_station(k, b, id, gap).and_then(|t| {
+        let u0 = edge::blend_edgeuse(k, b, id)?
+            .ok_or_else(|| defect(OP_ALONG, "the edge's blend edge use was found above"))?;
+        let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+        wedge_at(k, b, u0, u1, t)
+    });
+    match measured {
+        Ok(w) => Ok(Some(w)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The wedges of edge `id` a chamfer of `size` is checked at for varying along it: its middle
+/// (`middle`, measured already), its two ends and its narrowest ([`narrowest_wedge`]); only the
+/// middle for an edge whose section is the same all along it ([`exact_section`]: its wedge is
+/// constant).
+/// A wedge that cannot be read there is left out.
+///
+/// # Errors
+///
+/// Those of the topology reads and the narrowest wedge's search; a cancellation.
+fn wedge_samples(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    size: ChamferSize,
+    middle: Option<f64>,
+) -> Result<Vec<f64>> {
+    let mut out: Vec<f64> = middle.into_iter().collect();
+    let Some(u0) = edge::blend_edgeuse(k, b, id)? else {
+        return Ok(out);
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(out);
+    };
+    // a section that is exactly a circle or a line on each face and the same all along the
+    // edge (`exact_section`, from the faces' kinds) has one wedge all along it
+    if let (Some(fa), Some(fb)) = (symmetry(b, u0)?, symmetry(b, u1)?) {
+        let interval = b.edge(id)?.interval;
+        let o = BinormalOptions::default();
+        let mut point =
+            |t: f64| -> Result<Point3> { Ok(evaluate_binormal(k, b, u0, t, false, &o)?.point) };
+        let (start, at, end) = (
+            point(interval.evaluate(0.0))?,
+            point(interval.evaluate(0.5))?,
+            point(interval.evaluate(1.0))?,
+        );
+        let span = (end - start)
+            .length()
+            .max((at - start).length())
+            .max((end - at).length());
+        if exact_section([fa, fb], at, span, b.tolerance()) {
+            return Ok(out);
+        }
+    }
+    let interval = b.edge(id)?.interval;
+    for t in [interval.evaluate(0.0), interval.evaluate(1.0)] {
+        match wedge_at(k, b, u0, u1, t) {
+            Ok(w) => out.push(w),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if let Some((w, _)) = narrowest_wedge(k, b, id, size)? {
+        out.push(w);
+    }
+    Ok(out)
+}
+
+/// The edges (indices into `edges`) not between planes that hold their size with one offset of
+/// their own, where an edge between planes on their chain, of their size, asks for another: the
+/// offsets at the edge's wedge are the same all along it to within half the body's tolerance
+/// ([`wedge_samples`] and [`widest_wedge_bound`]), and differ by more from those at the planar
+/// edge's. `flags` are which edges lie between planes and which are knife edges. An edge whose
+/// widest wedge cannot be bounded is left out: it takes the chain's offset, as before.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn steady_beside_planes<C: PartialEq>(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    sizes: &[ChamferSize],
+    chains: &[C],
+    flags: [&[bool]; 2],
+    wedges: &[f64],
+) -> Result<Vec<usize>> {
+    let [planes, knife] = flags;
+    let tol = 0.5 * b.tolerance();
+    let offsets = |size: ChamferSize, w: f64| {
+        ChamferDefinition::new(size, w)
+            .and_then(|c| c.offsets())
+            .ok()
+    };
+    let apart =
+        |[a0, a1]: [f64; 2], [b0, b1]: [f64; 2]| (a0 - b0).abs() > tol || (a1 - b1).abs() > tol;
+    let mut out = Vec::new();
+    for (index, (&id, &own)) in edges.iter().zip(wedges).enumerate() {
+        let is = |list: &[bool], i: usize| list.get(i).copied().unwrap_or(false);
+        if is(planes, index) || is(knife, index) {
+            continue;
+        }
+        let size = value(OP_ALONG, sizes, index)?;
+        let Some(here) = offsets(size, own) else {
+            continue;
+        };
+        let mut other_offset = false;
+        for (other, &w) in wedges.iter().enumerate() {
+            other_offset |= is(planes, other)
+                && chains.get(other) == chains.get(index)
+                && value(OP_ALONG, sizes, other)? == size
+                && offsets(size, w).is_some_and(|there| apart(here, there));
+        }
+        if !other_offset {
+            continue;
+        }
+        let mut along = wedge_samples(k, b, id, size, Some(own))?;
+        let gap = edge::tolerance(b, id)? / (2.0 * size.right_wedge_reach());
+        match widest_wedge_bound(k, b, id, gap) {
+            Ok(widest) => along.push(widest.wedge),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
+        }
+        if along
+            .iter()
+            .all(|&w| offsets(size, w).is_some_and(|there| !apart(here, there)))
+        {
+            out.push(index);
+        }
+    }
+    Ok(out)
+}
+
+/// How far from its edge a chamfer of `size` is taken to reach at the wedge `wedge`: its
+/// larger setback; `None` for a size that states no setbacks there (a knife edge's angle or
+/// chord).
+fn chamfer_reach(size: ChamferSize, wedge: f64) -> Option<f64> {
+    let [a, b] = match size {
+        ChamferSize::Distances(d) => d,
+        _ => ChamferDefinition::new(size, wedge).ok()?.setbacks(),
+    };
+    Some(a.max(b)).filter(|r| r.is_finite())
+}
+
+/// Whether a band of the chain `on_chain` (indices into `edges`) can meet the band of another
+/// of `edges` on a face both lie on: an edge not on the chain shares a face with the chain's,
+/// and lies near enough to one of its edges. Two edges are apart where their boxes are
+/// further from each other than twice the sum of their reaches ([`chamfer_reach`]; twice, as
+/// a band on one offset reaches further where its faces' wedge is sharper than the measured
+/// one): the rims of two pins along a bar share the bar's face and no band of one comes near
+/// the other's (#37481). An edge with no stated reach is near.
+///
+/// # Errors
+///
+/// Those of the topology reads and the edges' boxes.
+fn shares_a_face_with_another(
+    k: &Kernel,
+    b: &crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+    sizes: &[ChamferSize],
+    wedges: &[f64],
+) -> Result<bool> {
+    let reach = |i: usize| -> Result<Option<f64>> {
+        let size = value(OP_ALONG, sizes, i)?;
+        Ok(wedges.get(i).and_then(|&w| chamfer_reach(size, w)))
+    };
+    for (i, &id) in edges.iter().enumerate() {
+        if on_chain.contains(&i) {
+            continue;
+        }
+        let faces = edge::faces(b, id, None)?;
+        for &own in on_chain {
+            let Some(&own_id) = edges.get(own) else {
+                continue;
+            };
+            if !edge::faces(b, own_id, None)?
+                .iter()
+                .any(|f| faces.contains(f))
+            {
+                continue;
+            }
+            let (Some(r), Some(own_r)) = (reach(i)?, reach(own)?) else {
+                return Ok(true);
+            };
+            let margin = 2.0 * (r + own_r);
+            let other_box = edge_bounding_box(k, b, id, false)?;
+            if edge_bounding_box(k, b, own_id, false)?.are_disjoint(&other_box, margin) {
+                continue;
+            }
+            // the box of a spline's control points can reach well past the edge: the edges'
+            // own boxes decide, and an edge without one is near
+            let (Some(own_box), Some(other_box)) = (
+                calculate_tight_bounding_box(k, b, own_id)?,
+                calculate_tight_bounding_box(k, b, id)?,
+            ) else {
+                return Ok(true);
+            };
+            if !own_box.are_disjoint(&other_box, margin) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether both faces of edge `id` are of a kind a chamfer held station by station is built
+/// between (`LinearCrossSectionFsg::definition_surface`'s supports: planes, B-splines,
+/// revolved and extruded surfaces, cones, spheres and tori). A face with no surface is not.
+///
+/// # Errors
+///
+/// Those of the topology reads.
+fn station_supports(b: &crate::Brep, id: EdgeId) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+    for face in edge::faces(b, id, None)? {
+        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+            return Ok(false);
+        };
+        if !matches!(
+            surface.kind(),
+            SurfaceKind::Plane(_)
+                | SurfaceKind::BSpline(_)
+                | SurfaceKind::SurfOfRevolution(_)
+                | SurfaceKind::SurfOfExtrusion(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The unit direction of the lines a straight-ruled face of edge use `u` consists of: a
+/// cylinder's axis, an extrusion's direction. `None` for a face of another kind.
+fn ruling(b: &crate::Brep, u: EdgeuseId) -> Result<Option<Vec3>> {
+    if let Some(Symmetry::Axis {
+        axis,
+        cylinder: true,
+        ..
+    }) = symmetry(b, u)?
+    {
+        return Ok(Some(axis));
+    }
+    let Some(face) = eu1::face(b, u)? else {
+        return Ok(None);
+    };
+    match crate::topology::face::p2::surface(b, face)?.map(crate::surface::surface::Surface::kind) {
+        Some(SurfaceKind::SurfOfExtrusion(e)) => Ok(e.extrusion_vector().unitize().ok()),
+        _ => Ok(None),
+    }
+}
+
+/// The stations [`held_strip_folds`] compares along an edge.
+const FOLD_STATIONS: u32 = 64;
+
+/// Whether a chamfer of `distance` and `angle` held along edge `id`, between a plane and a
+/// straight-ruled face, folds over itself: over some stretch longer than `tol` one of its edges
+/// runs back along the chamfered edge while the other runs on, as
+/// [`crate::blend::fillet_standard_solver::touch_circle::rails_fold`] finds it on the traced
+/// rails. Between those faces both edges are known without a trace: a ruled face has one normal
+/// along a line of it, so the section whose foot is on that line holds the direction of the
+/// chamfered edge where the line meets it as its normal. `uses` are the edge uses of the face the
+/// distance is along and of the other. False for faces of other kinds, and where a station cannot
+/// be read.
+///
+/// # Errors
+///
+/// Those of the topology reads; a cancellation.
+fn held_strip_folds(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    uses: [EdgeuseId; 2],
+    (distance, angle): (f64, f64),
+    tol: f64,
+) -> Result<bool> {
+    let [own, other] = uses;
+    let (wall, flat, on_wall) = if on_plane(b, own)? {
+        (other, own, false)
+    } else if on_plane(b, other)? {
+        (own, other, true)
+    } else {
+        return Ok(false);
+    };
+    let Some(line) = ruling(b, wall)? else {
+        return Ok(false);
+    };
+    let interval = b.edge(id)?.interval;
+    let o = BinormalOptions::default();
+    // the chamfered edge's point and the strip's two edges at a station
+    let mut last: Option<[Point3; 3]> = None;
+    let mut back = 0.0_f64;
+    for i in 0..=FOLD_STATIONS {
+        k.check_cancelled(OP_ALONG)?;
+        let t = interval.evaluate(f64::from(i) / f64::from(FOLD_STATIONS));
+        let (at_flat, at_wall) = match (
+            evaluate_binormal(k, b, flat, t, false, &o),
+            evaluate_binormal(k, b, wall, t, false, &o),
+        ) {
+            (Ok(f), Ok(w)) => (f, w),
+            (Err(e), _) | (_, Err(e)) if e.is_cancelled() => return Err(e),
+            _ => return Ok(false),
+        };
+        let (into_flat, into_wall) = (at_flat.binormal.unitize()?, at_wall.binormal.unitize()?);
+        // clamp: constant bounds, the lower below the upper (cannot panic)
+        let wedge = det::acos(into_flat.dot(into_wall).clamp(-1.0, 1.0));
+        let far = distance * det::sin(angle) / det::sin(wedge + angle);
+        let up = line.dot(into_wall);
+        if !(angle + wedge < crate::math::PI && far.is_finite() && up.abs() > 1e-6) {
+            return Ok(false);
+        }
+        let (on_flat, along_wall) = if on_wall {
+            (far, distance)
+        } else {
+            (distance, far)
+        };
+        let point = at_flat.point;
+        let wall_foot = point + line * (along_wall / up);
+        let flat_foot = wall_foot - into_wall * along_wall + into_flat * on_flat;
+        let here = [point, flat_foot, wall_foot];
+        if let Some([p, f, w]) = last {
+            let step = point - p;
+            let length = step.length();
+            if length > 0.0 {
+                let run = |to: Point3, from: Point3| (to - from).dot(step) / length;
+                let (u, v) = (run(flat_foot, f), run(wall_foot, w));
+                if u * v < 0.0 {
+                    back += u.abs().min(v.abs());
+                    if back > tol {
+                        return Ok(true);
+                    }
+                } else {
+                    back = 0.0;
+                }
+            }
+        }
+        last = Some(here);
+    }
+    Ok(false)
+}
+
+/// The wedge between the faces of edge uses `u0`, `u1` at parameter `t` of their edge.
+pub(super) fn wedge_at(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    u0: EdgeuseId,
+    u1: EdgeuseId,
+    t: f64,
+) -> Result<f64> {
+    let o = BinormalOptions::default();
+    let b0 = evaluate_binormal(k, b, u0, t, false, &o)?
+        .binormal
+        .unitize()?;
+    let b1 = evaluate_binormal(k, b, u1, t, false, &o)?
+        .binormal
+        .unitize()?;
+    // clamp: constant bounds, the lower below the upper (cannot panic)
+    Ok(det::acos(b0.dot(b1).clamp(-1.0, 1.0)))
+}
+
+impl FilletSession<'_> {
+    /// Prepare constant-radius solvers with independent offsets for their first
+    /// and second support surfaces. Use [`FilletSurfaceGenerator::Linear`] for
+    /// two-distance chamfers. Each list has either one entry for all edges or one
+    /// entry per edge. The offsets follow [`Self::blend_edgeuse`]'s surface order.
+    ///
+    /// Resets the same execution switches and preparation bookkeeping as
+    /// `SetFilletParameters` (including disabling global merge), and splits the filleted
+    /// edges' vertices by fans as it does. Solvers use four times the edge tolerance for
+    /// approximation, 20 degrees for angle and 10 degrees for tangency. A shared
+    /// generator is retained before loading; per-edge generators are retained
+    /// after loading each solver. Initialization is set only when all loads
+    /// succeed. Set execution switches after preparation, as for the existing
+    /// per-edge preparation helpers.
+    ///
+    /// # Errors
+    /// [`BlendFailure::NoEdgesGiven`](crate::error::blend::BlendFailure::NoEdgesGiven),
+    /// [`BlendFailure::PerEdgeListLength`](crate::error::blend::BlendFailure::PerEdgeListLength)
+    /// for a list neither one entry nor one per edge,
+    /// [`BlendFailure::EdgeNotInTarget`](crate::error::blend::BlendFailure::EdgeNotInTarget)
+    /// for a dead edge, and those of [`Self::blendable_edgeuse`] for an edge without a blend
+    /// edge use. Constructor and loader errors propagate, leaving
+    /// prior successful loads in the session, as in `SetFilletParameters`.
+    pub fn prepare_per_edge_two_offsets(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        first: &[f64],
+        second: &[f64],
+        generators: &[FilletSurfaceGenerator],
+    ) -> Result<()> {
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[])
+    }
+
+    fn prepare_two_offsets(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        first: &[f64],
+        second: &[f64],
+        generators: &[FilletSurfaceGenerator],
+        chamfers: &[Option<ChamferDefinition>],
+        on_curves: &[bool],
+    ) -> Result<()> {
+        check_lists(
+            OP,
+            edges.len(),
+            &[
+                (first.len(), false),
+                (second.len(), false),
+                (generators.len(), false),
+                (chamfers.len(), true),
+            ],
+        )?;
+        let live_edges = crate::topology::brep::edges(self.target(), None)?;
+        if let Some(index) = edges.iter().position(|id| !live_edges.contains(id)) {
+            return Err(SolidError::blend(
+                OP,
+                crate::error::blend::BlendFailure::EdgeNotInTarget { index },
+            ));
+        }
+
+        self.executive.initialized = false;
+        self.executive.reset_parameter_state();
+        let objects: Vec<_> = edges
+            .iter()
+            .map(|&id| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(id)))
+            .collect();
+        let points = self.objects.parameters_split_blended_vertex_fans(
+            k,
+            FilletObject::Body(FilletBody::Target),
+            &objects,
+        )?;
+        self.executive.fan_split_points.extend(points);
+
+        let shared = if generators.len() == 1 {
+            Some(self.add_surface_generator(value(OP, generators, 0)?)?)
+        } else {
+            None
+        };
+        for (index, &id) in edges.iter().enumerate() {
+            let edgeuse = self.blendable_edgeuse(k, id)?;
+            let approx_tol =
+                4.0 * edge::tolerance(self.target(), id)? * self.executive.tolerance_factor;
+            let chamfer = if chamfers.is_empty() {
+                None
+            } else {
+                value(OP, chamfers, index)?
+            };
+            let r1 = value(OP, first, index)?;
+            let station = chamfer
+                .zip(chamfer.and_then(ChamferDefinition::station_size))
+                .map(|(c, size)| size.scale(-det::cos(c.wedge)));
+            let angle = 20.0 * (crate::math::PI / 180.0);
+            let solver = if let Some(scale) = &station {
+                // The constant-distance solver seeds a radius of chord / sqrt(2).
+                // Use the radius from this edge's reference wedge as the seed.
+                let seed = match (chamfer.and_then(ChamferDefinition::station_size), scale) {
+                    (Some(StationSize::Angle(_)), Ok(scale)) => scale.radius,
+                    _ => r1,
+                };
+                self.new_constant_distance_solver(
+                    k,
+                    edgeuse,
+                    seed * std::f64::consts::SQRT_2,
+                    approx_tol,
+                    angle,
+                    TANGENCY,
+                )?
+            } else {
+                self.new_constant_radius_solver_with_second(
+                    k,
+                    edgeuse,
+                    r1,
+                    value(OP, second, index)?,
+                    approx_tol,
+                    angle,
+                    TANGENCY,
+                )?
+            };
+            if let Some(definition) = chamfer {
+                let keeps_own_offset = self.objects.own_offset_chamfers.contains(&id);
+                let retained = self.objects.solver_mut(solver)?;
+                if let super::SolverObject::ConstantRadius(cr) = retained {
+                    // The surfaces already carry the signed offsets from the edge sector.
+                    // The tracer takes lengths and the normal directions towards their centre.
+                    for (r, side) in cr.fillet_radii.iter_mut().zip(&mut cr.solver.orientations) {
+                        if *r < 0.0 {
+                            *r = -*r;
+                            *side = -*side;
+                        }
+                    }
+                }
+                retained.base_mut().chamfer = Some(definition);
+                if let (Some(StationSize::Angle(_)), Some(Ok(scale))) =
+                    (definition.station_size(), &station)
+                {
+                    retained.base_mut().station_weights = scale.weights;
+                }
+                retained.base_mut().chamfer_keeps_own_offset = keeps_own_offset;
+                retained.base_mut().chamfer_on_curves =
+                    on_curves.get(index).copied().unwrap_or(false);
+                self.prepare_closed_chamfer_supports(k, id, solver)?;
+            }
+            self.load_solver(k, solver)?;
+            let generator = match shared {
+                Some(generator) => generator,
+                None => self.add_surface_generator(value(OP, generators, index)?)?,
+            };
+            self.set_solver_generator(solver, generator)?;
+            if value(OP, generators, index)? == FilletSurfaceGenerator::Conic {
+                self.check_conic_room(k, id, solver, r1.abs())?;
+            }
+            // (T-7073) a chamfer held at every station is checked before its trace: its band
+            // holds its setback right up to a face's boundary, where a trace with one offset
+            // would have failed, so the room on its faces is measured by the setback it holds
+            if chamfer.and_then(ChamferDefinition::station_size).is_some()
+                && self.objects.open_held_chamfers.contains(&id)
+            {
+                self.check_station_room(k, id, solver)?;
+            }
+        }
+        self.executive.initialized = true;
+        Ok(())
+    }
+
+    /// The refusal of a chamfer of `edge` that `face` beside it is in the way of.
+    fn larger_than_face(&mut self, edge: EdgeId, face: crate::topology::FaceId) -> SolidError {
+        use crate::blend::fillet_executive::NoRoomReason;
+        use crate::error::blend::BlendFailure;
+
+        let object = |e| FilletObject::Topology(FilletBody::Target, e);
+        let error = &mut self.executive.error;
+        error.note_edge_error(
+            Some(object(EntityRef::Edge(edge))),
+            FilStatus::Failure,
+            FilletErrorType::NoRoom,
+            Some("Fillet Error: the chamfer's line would run through a face beside its edge"),
+        );
+        error.no_room = Some(NoRoomReason::RailLeavesFace);
+        error.side_face = Some(object(EntityRef::Face(face)));
+        SolidError::blend_at(
+            OP_ALONG,
+            BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
+            EntityRef::Edge(edge),
+        )
+    }
+
+    /// The offsets, in the order of the edge uses `uses`, of knife edge `id`'s chamfer of
+    /// `distances` (the first along `uses[1]`'s face where `on_second`, else `uses[0]`'s):
+    /// [`chamfer_section::knife`] on the faces' curves at the edge's middle. Refused where the
+    /// faces do not part there to second order (no section to measure the size on), and
+    /// where a foot is not on its face (a distance longer than the face's curve is across, or
+    /// one past the face's end) or the feet cross: there is no chamfer of that size, and no
+    /// other size is built in its place.
+    fn knife_offsets(
+        &mut self,
+        k: &Kernel,
+        id: EdgeId,
+        [u0, u1]: [EdgeuseId; 2],
+        distances: [f64; 2],
+        on_second: bool,
+    ) -> Result<[f64; 2]> {
+        let target: &mut crate::Brep = &mut *self.objects.target;
+        let middle = target.edge(id)?.interval.evaluate(0.5);
+        let Some((bends, toward)) = knife_bends(k, target, u0, u1, middle)? else {
+            return Err(size_invalid(id));
+        };
+        let d = if on_second {
+            [distances[1], distances[0]]
+        } else {
+            distances
+        };
+        // where the section is exactly a circle or a line on each face, the feet are points of
+        // the faces themselves, and one past its face's end is no foot of that face; elsewhere
+        // the faces' circles at the edge stand for them, and only their reach is checked
+        let target: &mut crate::Brep = &mut *self.objects.target;
+        let exact = section_is_exact(k, target, id, u0, u1)?;
+        for (own, on) in [(u0, 0), (u1, 1)] {
+            let (bend, along) = (value(OP_ALONG, &bends, on)?, value(OP_ALONG, &d, on)?);
+            let towards = value(OP_ALONG, &toward, on)?;
+            let target: &mut crate::Brep = &mut *self.objects.target;
+            let reaches = match chamfer_section::arc_at(bend, along) {
+                Some(s) if exact => face_holds(k, target, own, middle, towards, bend, s)?.is_some(),
+                Some(_) => true,
+                None => false,
+            };
+            if !reaches {
+                let face =
+                    eu1::face(target, own)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+                return Err(self.larger_than_face(id, face));
+            }
+        }
+        match chamfer_section::knife(bends, d)? {
+            chamfer_section::Section::Fits(r) => Ok(r),
+            chamfer_section::Section::NoChamfer(_) => Err(size_invalid(id)),
+        }
+    }
+
+    /// A conic's rails must stay on their own faces. Use the two-offset fit
+    /// witness on the far boundaries before the blend can remove one of them.
+    fn check_conic_room(
+        &mut self,
+        k: &Kernel,
+        edge: EdgeId,
+        solver: crate::blend::fillet_geom::p1::FilletSolverId,
+        offset: f64,
+    ) -> Result<()> {
+        use crate::blend::fillet_executive::{FitKind, NoRoomReason};
+        use crate::error::blend::BlendFailure;
+
+        let current = self
+            .objects
+            .solvers
+            .get_mut(solver.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| defect(OP, "the conic solver was just loaded"))?;
+        let Some(fit) =
+            super::fit_size::largest_size_on_its_faces(k, self.objects.target, current, None)?
+        else {
+            return Ok(());
+        };
+        let asked = match fit.kind {
+            FitKind::Scale => 1.0,
+            FitKind::Radius => offset,
+            FitKind::Chord => return Ok(()),
+        };
+        if fit.size < asked {
+            return Err(SolidError::blend_at(
+                OP,
+                BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
+                fit.face.map_or(EntityRef::Edge(edge), EntityRef::Face),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Not upstream (T-7073): a chamfer held at every station must keep its band on its faces:
+    /// the largest factor of its setbacks that does ([`super::fit_size::largest_size_on_its_faces`],
+    /// sized by the setback its ball holds at a boundary point) below 1 refuses it, naming that
+    /// face; the fit is reported as that factor.
+    fn check_station_room(
+        &mut self,
+        k: &Kernel,
+        edge: EdgeId,
+        solver: crate::blend::fillet_geom::p1::FilletSolverId,
+    ) -> Result<()> {
+        use crate::blend::fillet_executive::{FitKind, NoRoomReason};
+        use crate::error::blend::BlendFailure;
+
+        let current = self
+            .objects
+            .solvers
+            .get_mut(solver.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| defect(OP, "the chamfer's solver was just loaded"))?;
+        if let Some(fit) =
+            super::fit_size::largest_size_on_its_faces(k, self.objects.target, current, None)?
+        {
+            if fit.kind == FitKind::Scale && fit.size < 1.0 {
+                let at = fit.face.map_or(EntityRef::Edge(edge), EntityRef::Face);
+                let reason = Some(NoRoomReason::RailLeavesFace);
+                self.executive.error.code = FilletErrorType::NoRoom as i32;
+                self.executive.error.no_room = reason;
+                // the factor of its setbacks that keeps the band on its faces, an open bound
+                // (at it the band reaches the boundary), less the fit margin (a thousand of the
+                // edge's tolerances) in the factor's units, the margin over its setback
+                let setback = current
+                    .base()
+                    .station_setbacks()
+                    .map_or(0.0, |[a, b]| a.max(b));
+                let size =
+                    fit.size - 1000.0 * edge::tolerance(self.objects.target, edge)? / setback;
+                if setback.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+                    || size.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+                {
+                    return Err(SolidError::blend_at(
+                        OP,
+                        BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
+                        at,
+                    ));
+                }
+                let fit = crate::blend::fillet_executive::FitSize {
+                    size,
+                    edge: Some(edge),
+                    kind: FitKind::Scale,
+                };
+                self.executive.note_fit_radius(
+                    size,
+                    Some(FilletObject::Topology(
+                        FilletBody::Target,
+                        EntityRef::Edge(edge),
+                    )),
+                    fit.kind,
+                );
+                return Err(SolidError::FilletRefused {
+                    operation: OP,
+                    code: crate::error::SM_ERR,
+                    entity: Some(at),
+                    reason,
+                    fit,
+                });
+            }
+        }
+        self.check_station_end_peaks(k, edge, solver)
+    }
+
+    /// Not upstream (T-7073): at an end of a chamfer held at every station, a side edge of one
+    /// of its faces F that leaves the end and comes back onto its other face G (a sloped boss's
+    /// top cut by a slot: the top's edge along the slot joins the rim's two ends) bounds its
+    /// band on F: the band's rail reaches that edge only where a ball touching F on it and G
+    /// holds a setback over the one asked. Where none along the edge does (the edge's peak, its
+    /// greatest such setback, is no more than the one asked), the rail misses the edge and the
+    /// chamfer cannot end on it: refused, as a round there is (`blend_corner::end`'s
+    /// `max_ball_over_side_edge`), naming F. Equal setbacks only.
+    fn check_station_end_peaks(
+        &mut self,
+        k: &Kernel,
+        edge: EdgeId,
+        solver: crate::blend::fillet_geom::p1::FilletSolverId,
+    ) -> Result<()> {
+        use crate::blend::fillet_executive::NoRoomReason;
+        use crate::error::blend::BlendFailure;
+        const SAMPLES: u32 = 48;
+
+        // (#36895) each whole, past the splits of its faces' surfaces
+        let sides = super::fit_size::whole_side_edges(k, self.objects.target, edge)?;
+        let target = &*self.objects.target;
+        let fs = self
+            .objects
+            .solvers
+            .get(solver.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| defect(OP, "the chamfer's solver was just loaded"))?
+            .base();
+        let Some([d, d2]) = fs.station_setbacks() else {
+            return Ok(());
+        };
+        if d != d2 {
+            return Ok(());
+        }
+        let (start, end) = edge::start_end_vertices(target, edge)?;
+        if start.is_none() || start == end {
+            return Ok(());
+        }
+        let mut faces = [None, None];
+        for (rail, slot) in faces.iter_mut().enumerate() {
+            if let Some(eu) = fs.edgeuse(rail)? {
+                *slot = eu1::face(target, eu)?;
+            }
+        }
+        let [Some(f0), Some(f1)] = faces else {
+            return Ok(());
+        };
+        for (f_index, (face, other)) in [(f0, f1), (f1, f0)].into_iter().enumerate() {
+            for (pieces, far) in &sides {
+                let bounds = |&side: &EdgeId| -> Result<bool> {
+                    Ok(edge::faces(target, side, None)?.contains(&face))
+                };
+                let Some(first) = pieces.first() else {
+                    continue;
+                };
+                if !bounds(first)? {
+                    continue;
+                }
+                // its far end lies back on G
+                let at = crate::topology::vertex::point(target, *far)?;
+                let gap =
+                    crate::blend::fillet_cliff_overflow::distance_to_surface(k, target, other, at)?;
+                if gap > 10.0 * target.tolerance() {
+                    continue;
+                }
+                let mut peak = 0.0_f64;
+                for &side in pieces {
+                    let Some(curve) = edge::evaluation_curve(target, side)? else {
+                        continue;
+                    };
+                    let ivl = target.edge(side)?.interval;
+                    for i in 1..SAMPLES {
+                        k.check_cancelled(OP)?;
+                        let q = curve
+                            .evaluate_point(k, ivl.evaluate(f64::from(i) / f64::from(SAMPLES)))?;
+                        match crate::blend::blend_corner::end::ball_touching_on(
+                            k, target, fs, f_index, other, q, None,
+                        ) {
+                            Ok((false, _, held)) if held.is_finite() => peak = peak.max(held),
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            Ok(_) | Err(_) => {}
+                        }
+                    }
+                }
+                if peak > 0.0 && peak <= d {
+                    // the largest setback whose rail still lands on the edge: the peak, an
+                    // open bound (at it the rail touches the edge), less the fit margin (a
+                    // thousand of the edge's tolerances), in the setback's own units: a
+                    // station-held chamfer's radius fit is its setback
+                    // (`FilletSession::chamfer_fit`)
+                    let size = peak - 1000.0 * edge::tolerance(target, edge)?;
+                    let at = EntityRef::Face(face);
+                    let reason = Some(NoRoomReason::RailLeavesFace);
+                    self.executive.error.code = FilletErrorType::NoRoom as i32;
+                    self.executive.error.no_room = reason;
+                    if size.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                        return Err(SolidError::blend_at(
+                            OP,
+                            BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
+                            at,
+                        ));
+                    }
+                    let fit = crate::blend::fillet_executive::FitSize {
+                        size,
+                        edge: Some(edge),
+                        kind: crate::blend::fillet_executive::FitKind::Radius,
+                    };
+                    self.executive.note_fit_radius(
+                        size,
+                        Some(FilletObject::Topology(
+                            FilletBody::Target,
+                            EntityRef::Edge(edge),
+                        )),
+                        fit.kind,
+                    );
+                    return Err(SolidError::FilletRefused {
+                        operation: OP,
+                        code: crate::error::SM_ERR,
+                        entity: Some(at),
+                        reason,
+                        fit,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The rails of a closed edge return to the same vertex. An interpolation of a
+    /// smooth offset wall can give different normals on the two sides of its seam.
+    /// Recover its defining surface from the target face: the solver's evaluation
+    /// copy deliberately leaves construction definitions behind.
+    fn prepare_closed_chamfer_supports(
+        &mut self,
+        k: &Kernel,
+        edge: EdgeId,
+        solver_id: crate::blend::fillet_geom::p1::FilletSolverId,
+    ) -> Result<()> {
+        use crate::blend::fillet_custom_solver::SurfaceId;
+        use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+
+        let (start, end) = edge::start_end_vertices(self.target(), edge)?;
+        if start.is_none() || start != end {
+            return Ok(());
+        }
+        let tolerance = self.target().tolerance();
+        let solver = self
+            .objects
+            .solvers
+            .get_mut(solver_id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| defect(OP, "the solver was just constructed"))?
+            .base_mut();
+        let mut replacements = [None, None];
+        for (slot, replacement) in solver.surfaces.iter().zip(&mut replacements) {
+            let Some(slot) = slot else { continue };
+            let SurfaceId::Face(face) = slot.surface.base_id else {
+                continue;
+            };
+            let Some(original) = self.objects.target.face(face)?.surface.as_ref() else {
+                continue;
+            };
+            let Some(definition) = original.offset_definition() else {
+                continue;
+            };
+            let offset = &slot.surface.surface;
+            let Some(mut support) = definition.closed_chamfer_support(
+                k,
+                original,
+                offset.offset_distance(),
+                tolerance,
+            )?
+            else {
+                continue;
+            };
+            support.restore_owner_state(original);
+            let mut rebuilt = OffsetSurface::new(
+                k,
+                offset.offset_distance(),
+                support,
+                offset.owns_surface(),
+                SS_UNKNOWN,
+            )?;
+            rebuilt.set_allow_extension(offset.allow_extension());
+            *replacement = Some(rebuilt);
+        }
+        if replacements.iter().any(Option::is_some) {
+            for (slot, rebuilt) in solver.surfaces.iter_mut().zip(replacements) {
+                if let (Some(slot), Some(rebuilt)) = (slot, rebuilt) {
+                    slot.surface.surface = rebuilt;
+                }
+            }
+            // The selected edge's clearance admits its old trim. Fit the new
+            // rails and section at the accuracy required of the result body.
+            solver.approx_tol_3d = solver.approx_tol_3d.min(tolerance);
+            solver.finish_construction(k, &mut self.objects.pseudo)?;
+        }
+        Ok(())
+    }
+
+    /// Chamfers `edges` by their sizes (`sizes`: one for all edges or one per edge): two
+    /// distances, a distance and an angle, or a chord. Each edge's sizes are converted to
+    /// its two offsets at the wedge between its faces (the angle between the directions
+    /// into them, [`ChamferDefinition::offsets`]); the edges of one size on a tangent chain
+    /// ([`chains_among`]) are one chamfer, measured at the wedge of its edges between planes
+    /// (at their middles), else at the narrowest of its edges' wedges: on a closed chain
+    /// where each is narrowest along its edge ([`narrowest_wedge`], not where its vertices
+    /// put its middle, #25530), on an open one at their middles; moved up to where no station
+    /// folds ([`unfolded_wedge`]), so their rails meet where they run on into each
+    /// other. If the planar wedges require different offsets, a symmetric chamfer on
+    /// the intervening curved faces keeps its setback at every station. The linear
+    /// section joins its rails and the solver keeps the sizes: the
+    /// chamfer's surface is its definition, the
+    /// chord of order 0, and keeps them too. A distance is along the edge's blend edge
+    /// use's face (support 1) or its radial mate's (support 2); an angle is to support 1.
+    /// With fixed offsets on a curved face, the sizes hold where the wedge was
+    /// measured ([`crate::surface::procedural_blend::chamfer`]). Not upstream (solidcore's, #2486).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::prepare_per_edge_two_offsets`], at
+    /// `blend::fillet_executive::session::prepare_chamfers_along`;
+    /// [`BlendFailure::ChamferSizeInvalid`](crate::error::blend::BlendFailure::ChamferSizeInvalid)
+    /// at the edge for faces that do not make a wedge there (tangent, or folded back other
+    /// than a knife edge chamfered by distances, whose feet are those distances along the
+    /// faces' curves from the edge), sizes or setbacks that are not finite and positive, or
+    /// normal offsets that overflow;
+    /// [`BlendFailure::NoRoom`](crate::error::blend::BlendFailure::NoRoom) at the edge for a
+    /// knife edge's distance with no foot on its face;
+    /// [`BlendRefusal::ChamferAngleTooLarge`] for an angle past the wedge's room;
+    /// [`BlendFailure::SizeBelowResolution`](crate::error::blend::BlendFailure::SizeBelowResolution)
+    /// at the edge for a setback (a distance, or one computed from an angle or a chord at
+    /// the wedge) below eight times the body's tolerance, along either face.
+    pub fn prepare_chamfers(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        sizes: &[ChamferSize],
+    ) -> Result<()> {
+        self.prepare_chamfers_along(k, edges, sizes, &[])
+            .map(|_| ())
+    }
+
+    /// `edges`, `sizes` and the support each edge's first size is along, with the edges the
+    /// chamfers run on into across seams' vertices (`super::runs_on_across_seams`): each
+    /// takes its picked edge's size along the same face, so a chamfer never ends at a seam
+    /// (#2864). Where `along` is empty a picked edge's size is along its support 1, and a
+    /// run-on edge's along its support 1 or, where its blend edge use lies on the picked
+    /// edge's other face, its support 2.
+    fn chamfers_run_on(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        sizes: &[ChamferSize],
+        along: &[crate::topology::FaceId],
+    ) -> Result<(Vec<EdgeId>, Vec<ChamferSize>, Vec<Along>)> {
+        let run_ons = super::runs_on_across_seams(
+            k,
+            self.objects.target,
+            edges,
+            crate::math::rad_to_deg(TANGENCY),
+        )?;
+        let (mut edges, mut sizes) = (edges.to_vec(), sizes.to_vec());
+        let mut supports: Vec<Along> = if along.is_empty() {
+            vec![Along::Support { second: false }; edges.len()]
+        } else {
+            along.iter().map(|&face| Along::Face(face)).collect()
+        };
+        for run_on in run_ons {
+            edges.push(run_on.edge);
+            if sizes.len() != 1 {
+                sizes.push(value(OP_ALONG, &sizes, run_on.source)?);
+            }
+            supports.push(match value(OP_ALONG, &supports, run_on.source)? {
+                Along::Face(face) => Along::Face(face),
+                Along::Support { second } => Along::Support {
+                    second: second != run_on.flipped,
+                },
+            });
+        }
+        Ok((edges, sizes, supports))
+    }
+
+    /// [`Self::prepare_chamfers`], with each edge's first size along the face `along` names
+    /// (empty: support 1 for every edge; else one face per edge, either face of its edge),
+    /// and the offsets each edge's solver was given, `[support 1, support 2]` per edge (those
+    /// of `edges` in order, then those of the edges they run on into across seams' vertices,
+    /// `chamfers_run_on`). A
+    /// size along support 2 is kept as it was asked when it is two distances (swapped onto
+    /// the supports); a distance and an angle to support 2 is kept as its two setbacks at the
+    /// wedge, as no size names an angle to support 2. Not upstream (solidcore's).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::prepare_chamfers`];
+    /// [`BlendFailure::PerEdgeListLength`](crate::error::blend::BlendFailure::PerEdgeListLength)
+    /// for `along` neither empty nor one face per edge, and
+    /// [`BlendFailure::ChamferFaceNotOfEdge`](crate::error::blend::BlendFailure::ChamferFaceNotOfEdge)
+    /// at the edge for a face that is neither of its edge's.
+    pub fn prepare_chamfers_along(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        sizes: &[ChamferSize],
+        along: &[crate::topology::FaceId],
+    ) -> Result<Vec<[f64; 2]>> {
+        self.prepare_sized_offsets(k, edges, sizes, along, FilletSurfaceGenerator::Linear)
+    }
+
+    /// Prepare a tangent conic on the rails of two face setbacks.
+    ///
+    /// # Errors
+    /// As for [`Self::prepare_chamfers_along`], or an edge whose offsets cross a support.
+    pub fn prepare_conics_along(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        sizes: &[ChamferSize],
+        along: &[crate::topology::FaceId],
+    ) -> Result<()> {
+        self.prepare_sized_offsets(k, edges, sizes, along, FilletSurfaceGenerator::Conic)
+            .map(|_| ())
+    }
+
+    fn prepare_sized_offsets(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        sizes: &[ChamferSize],
+        along: &[crate::topology::FaceId],
+        generator: FilletSurfaceGenerator,
+    ) -> Result<Vec<[f64; 2]>> {
+        let conic = generator == FilletSurfaceGenerator::Conic;
+        check_lists(OP_ALONG, edges.len(), &[(sizes.len(), false)])?;
+        if !(along.is_empty() || along.len() == edges.len()) {
+            return Err(SolidError::blend(
+                OP_ALONG,
+                crate::error::blend::BlendFailure::PerEdgeListLength {
+                    edges: edges.len(),
+                    given: along.len(),
+                },
+            ));
+        }
+        let (edges, sizes, along) = if conic {
+            let supports = if along.is_empty() {
+                vec![Along::Support { second: false }; edges.len()]
+            } else {
+                along.iter().copied().map(Along::Face).collect()
+            };
+            (edges.to_vec(), sizes.to_vec(), supports)
+        } else {
+            self.chamfers_run_on(k, edges, sizes, along)?
+        };
+        let (edges, sizes, along) = (edges.as_slice(), sizes.as_slice(), along.as_slice());
+        let mut wedges = Vec::new();
+        let mut between_planes = Vec::new();
+        let mut knife = Vec::new();
+        let knife_tol = k.tolerances.ang_tol_deg * (crate::math::PI / 180.0);
+        for &id in edges {
+            let u0 = self.blendable_edgeuse(k, id)?;
+            let target: &mut crate::Brep = &mut *self.objects.target;
+            let u1 =
+                eu1::radial(target, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            // a knife edge has no wedge: none to measure, and none its chain could take
+            let is_knife = is_knife_edge(k, target, id, knife_tol)?;
+            knife.push(is_knife);
+            if is_knife {
+                wedges.push(0.0);
+                between_planes.push(false);
+                continue;
+            }
+            let t = target
+                .edge(id)
+                .map_err(|_| {
+                    defect(
+                        OP_ALONG,
+                        "the edge's blend edge use was just found, so the edge is live",
+                    )
+                })?
+                .interval
+                .evaluate(0.5);
+            wedges.push(wedge_at(k, target, u0, u1, t)?);
+            between_planes.push(on_plane(target, u0)? && on_plane(target, u1)?);
+        }
+        let target: &mut crate::Brep = &mut *self.objects.target;
+        let chains = chains_among(k, target, edges, TANGENCY)?;
+        // an edge of a closed chain with no planar edge of its size is measured where its
+        // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
+        // chain keeps its middles, as before (its narrowest is a separate change)
+        let mut closed_unanchored = vec![false; edges.len()];
+        for index in 0..edges.len() {
+            let size = value(OP_ALONG, sizes, index)?;
+            let mut anchored = false;
+            let mut ends: Vec<Option<crate::topology::VertexId>> = Vec::new();
+            for other in 0..edges.len() {
+                if chains.get(index) != chains.get(other)
+                    || knife.get(other).copied().unwrap_or(false)
+                    || value(OP_ALONG, sizes, other)? != size
+                {
+                    continue;
+                }
+                anchored |= between_planes.get(other).copied().unwrap_or(false);
+                let id = edges
+                    .get(other)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                let (start, end) = edge::start_end_vertices(target, id)?;
+                ends.extend([start, end]);
+            }
+            // closed: every end of the chain's edges is another's (or the same edge's) start
+            let closed = ends
+                .iter()
+                .all(|v| v.is_some() && ends.iter().filter(|w| *w == v).count() == 2);
+            if anchored || !closed || knife.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(slot) = closed_unanchored.get_mut(index) {
+                *slot = true;
+            }
+            let (Some(&id), Some(middle)) = (edges.get(index), wedges.get(index).copied()) else {
+                return Err(defect(OP_ALONG, ONE_PER_EDGE));
+            };
+            if let Some((narrowest, gap)) = narrowest_wedge(k, target, id, size)? {
+                // the search's gap or the rounding of an angle from two unit vectors: an edge
+                // whose wedge is constant to within either keeps its middle's
+                let room = gap.max(64.0 * f64::EPSILON) / det::sin(middle);
+                if narrowest < middle - room {
+                    if let Some(slot) = wedges.get_mut(index) {
+                        *slot = narrowest;
+                    }
+                }
+            }
+        }
+        // An edge beside a curved face whose wedge is one angle all along it (a straight edge
+        // where a spline face is flat) holds its size with one offset, as an edge between planes
+        // does. Where the chain's edges between planes ask for another offset, taking theirs
+        // makes it another size (#36730): it keeps its own, and the chain's other edges are held
+        // station by station, as between two edges between planes that differ.
+        if !conic && !super::open_chains_one_offset() {
+            let steady = steady_beside_planes(
+                k,
+                target,
+                edges,
+                sizes,
+                &chains,
+                [&between_planes, &knife],
+                &wedges,
+            )?;
+            if !steady.is_empty() {
+                super::note_open_chain_stationwise();
+            }
+            for index in steady {
+                if let Some(slot) = between_planes.get_mut(index) {
+                    *slot = true;
+                }
+                if let Some(&id) = edges.get(index) {
+                    self.objects.own_offset_chamfers.push(id);
+                }
+            }
+        }
+        // each edge's wedge: its chain's, past where unequal sizes fold (`unfolded_wedge`)
+        let mut measured = Vec::new();
+        // (T-7073) the edges of open chains held station by station here, which main keeps on
+        // one offset: only their chamfers take the held room checks (`check_station_room`);
+        // a closed chain held station by station is main's and keeps main's checks
+        let mut open_held: Vec<EdgeId> = Vec::new();
+        let mut widest: Vec<Option<f64>> = vec![None; edges.len()];
+        for index in 0..edges.len() {
+            if knife.get(index).copied().unwrap_or(false) {
+                measured.push((0.0, false));
+                continue;
+            }
+            let size = value(OP_ALONG, sizes, index)?;
+            let alike = |other: usize| -> Result<bool> {
+                Ok(chains.get(index) == chains.get(other)
+                    && !knife.get(other).copied().unwrap_or(false)
+                    && value(OP_ALONG, sizes, other)? == size)
+            };
+            let (mut wedge, mut conflicting_planes) =
+                chain_wedge(&wedges, &between_planes, index, alike)?;
+            if conflicting_planes {
+                if let Some(anchor) = planar_anchor_within_tolerance(
+                    &wedges,
+                    &between_planes,
+                    size,
+                    0.5 * target.tolerance(),
+                    alike,
+                )? {
+                    wedge = anchor;
+                    conflicting_planes = false;
+                }
+            }
+            let mut on_chain = Vec::new();
+            let mut uniform = true;
+            for other in 0..edges.len() {
+                if alike(other)? {
+                    on_chain.push(other);
+                } else if chains.get(index) == chains.get(other) {
+                    // A differently sized chamfer or a knife edge still has a fixed
+                    // offset at a Join. Keep the existing compatibility check there.
+                    uniform = false;
+                }
+            }
+            let planes = |i: &usize| between_planes.get(*i).copied().unwrap_or(false);
+            let setbacks = ChamferDefinition::new(size, wedge).map(|c| c.setbacks());
+            if let (false, Ok([d1, d2])) = (on_chain.iter().any(planes), setbacks) {
+                // a chain of one wedge all along has no station to fold at
+                if d1 != d2
+                    && !one_wedge_all_along(k, target, edges, &on_chain, &wedges, wedge, size)?
+                {
+                    let mut tolerance = 0.0_f64;
+                    for &other in &on_chain {
+                        let id = edges.get(other).copied().ok_or_else(|| {
+                            defect(OP_ALONG, "the chain's members are indices of the edges")
+                        })?;
+                        tolerance = tolerance.max(edge::tolerance(target, id)?);
+                    }
+                    // the bound's gap moves the fold test's numerator by at most `|d_2 - d_1
+                    // cos a| <= d_1 + d_2` times it: by one tolerance at most, a thousandth of
+                    // the margin
+                    let gap = tolerance / (d1 + d2);
+                    let mut opens = wedge;
+                    for &other in &on_chain {
+                        let id = edges.get(other).copied().ok_or_else(|| {
+                            defect(OP_ALONG, "the chain's members are indices of the edges")
+                        })?;
+                        let w = match widest.get(other).copied().flatten() {
+                            Some(w) => w,
+                            None => widest_wedge_bound(k, target, id, gap)?.wedge,
+                        };
+                        if let Some(slot) = widest.get_mut(other) {
+                            *slot = Some(w);
+                        }
+                        opens = opens.max(w);
+                    }
+                    let margin = FOLD_MARGIN * tolerance;
+                    wedge = unfolded_wedge(wedge, [d1, d2], opens, margin);
+                }
+            }
+            // Different planar wedges cannot share an offset while retaining the requested
+            // setback. Between these anchors — or on a closed unanchored uniform
+            // equal-distance chamfer chain whose edges' wedges require different offsets
+            // beyond tolerance (for example, a rim crossing from a flat face onto rounds,
+            // #30528) — solve the offset at each station so every edge keeps its setback
+            // and meets its neighbours at their common wedge.
+            // two distances, equal or not (T-7073): each held at every station where the
+            // wedge varies
+            let equal_chamfer = uniform
+                && match size {
+                    ChamferSize::Distances([a, b]) if a == b => true,
+                    // two setbacks that differ at a wedge sharper than `acos(smaller/larger)`
+                    // put one offset at or below 0 (#31223): the chain keeps its one offset
+                    ChamferSize::Distances(_) => on_chain.iter().all(|&other| {
+                        wedges.get(other).copied().is_some_and(|w| {
+                            matches!(
+                                ChamferDefinition::new(size, w).and_then(|c| c.offsets()),
+                                Ok([r1, r2]) if r1 > 0.0 && r2 > 0.0
+                            )
+                        })
+                    }),
+                    // a distance and an angle, between planes whose wedges ask for different
+                    // offsets: both held at every station of the edges between them (#37076),
+                    // where the angle fits every edge. The offset on the distance's face may be
+                    // 0 or negative (`HeldAngle`: an angle at or below a wall's lean)
+                    ChamferSize::DistanceAngle { .. } => {
+                        !conic
+                            && conflicting_planes
+                            && !super::open_chains_one_offset()
+                            && on_chain.iter().all(|&other| {
+                                wedges.get(other).copied().is_some_and(|w| {
+                                    matches!(
+                                        ChamferDefinition::new(size, w).and_then(|c| c.offsets()),
+                                        Ok([_, r2]) if r2 > 0.0
+                                    )
+                                })
+                            })
+                    }
+                    ChamferSize::Chord(_) => false,
+                };
+            let mut varying_chain = conflicting_planes;
+            if !conic
+                && equal_chamfer
+                && !varying_chain
+                && closed_unanchored.get(index).copied().unwrap_or(false)
+                && unanchored_chain_offsets_vary(
+                    &wedges,
+                    &on_chain,
+                    size,
+                    0.5 * target.tolerance(),
+                )?
+            {
+                // Where the walls meet in creases it is counted as the chains below are, so a
+                // blend that fails with it held is tried once more on one offset, the narrowest
+                // wedge's, as before #30528: at the foot of a loft from a circle to a polygon
+                // the held bands do not close up there, whatever the size, and the one
+                // offset's do (#38005). A smooth rim stays held: one offset would build it
+                // narrower than asked, where it is refused with the size that fits.
+                let creased = walls_meet_in_creases(k, target, edges, &on_chain)?;
+                if creased {
+                    super::note_open_chain_stationwise();
+                }
+                if !(creased && super::open_chains_one_offset()) {
+                    varying_chain = true;
+                    wedge = wedges
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                }
+            }
+            // An open chain or a single edge (or a chain anchored by a planar edge) keeps one
+            // offset for all of it, measured at one wedge: where the wedge varies along its
+            // curved edges, that offset holds the size asked only where the wedge is the measured
+            // one, and the setback changes with it elsewhere (T-7073: 0.55 to 4.2 for 3). Where
+            // the offsets the size asks for at the chain's edges' narrowest, middle and end
+            // wedges differ by more than half the tolerance, it is solved at every station too,
+            // as a closed chain is, so the setback holds everywhere; a chain whose wedge is
+            // constant keeps its one offset, as before. So is a closed chain whose edges'
+            // measured wedges agree though the wedge varies along an edge (a slanted rim of one
+            // closed edge, or of two mirror-image arcs, #36151): its widest wedge is compared
+            // too, as its ends and middle can all lie where it is narrowest.
+            let closed = closed_unanchored.get(index).copied().unwrap_or(false);
+            if !conic && equal_chamfer && !varying_chain && !super::open_chains_one_offset() {
+                let tol = 0.5 * target.tolerance();
+                let mut low = f64::INFINITY;
+                let mut high = f64::NEG_INFINITY;
+                // a wedge the size has no positive offsets at: the faces tangent (the chain runs
+                // out into a tangent end, where no setback can be held: its offsets grow
+                // without bound there), or, for two setbacks that differ, a wedge so sharp that
+                // the offsets' meeting point lies on a face (#31223: no ball touches both feet).
+                // The chain keeps its one offset there, as before.
+                let mut runs_out = false;
+                // COMPROMISE (T-7073): a chain that shares a face with another blend of the call
+                // near enough for their bands to meet keeps its one offset, as before. The check
+                // that bands sharing a face stay apart (`BandsClearOtherRails`) does not yet see
+                // a band held station by station reach into another's
+                // (fillets/18823-…-s1p9-top4p98-d0p4: the chain's band, 0.4 off its straight
+                // edge, reaches 0.010 into the window chamfer's, and it built)
+                if shares_a_face_with_another(k, target, edges, &on_chain, sizes, &wedges)? {
+                    runs_out = true;
+                }
+                // COMPROMISE (T-7073): a chain of more than one edge keeps its one offset, as
+                // before. Where its pieces join, a piece's run-on past its own edge lies beside
+                // the next edge but still holds its setback against its own faces, so the band
+                // there is not the size asked (#34345): 18823's slot wall chained into a round
+                // and a groove removed 0.2502 held so, where its setbacks held from the real
+                // edge remove about 0.32 to 0.36 (the case's derivation) and main's one offset
+                // 0.4438. A single open edge is held, and so is a closed chain, as one whose
+                // edges' measured wedges differ is above. So is one edge in pieces, split where
+                // its curve is (a slanted rim at its highest point, #37799) or where a surface
+                // beside it is (a cylinder's seam ends on it, #36895): each piece's run-on lies
+                // on the next one's own surfaces, and holds its setback there.
+                if on_chain.len() > 1 && !closed {
+                    let mut whole = Vec::new();
+                    if let Some(&id) = on_chain.first().and_then(|&i| edges.get(i)) {
+                        whole = super::fit_size::whole_edge(k, target, id)?.0;
+                    }
+                    runs_out = runs_out
+                        || !on_chain
+                            .iter()
+                            .all(|&i| edges.get(i).is_some_and(|id| whole.contains(id)));
+                }
+                for &other in &on_chain {
+                    if runs_out {
+                        break;
+                    }
+                    if planes(&other) {
+                        // a planar edge's wedge is its middle's all along it
+                        if let Some(w) = wedges.get(other).copied() {
+                            match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+                                Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
+                                    low = low.min(r);
+                                    high = high.max(r);
+                                }
+                                _ => runs_out = true,
+                            }
+                        }
+                        continue;
+                    }
+                    let id = edges.get(other).copied().ok_or_else(|| {
+                        defect(OP_ALONG, "the chain's members are indices of the edges")
+                    })?;
+                    // the station-by-station chamfer's surface is built only between faces the
+                    // section's definition takes (`definition_surface`: planes, B-splines,
+                    // revolved, extruded, cones, spheres and tori); on any other (a round's
+                    // face) the chain keeps its one offset, as before
+                    if !station_supports(target, id)? {
+                        runs_out = true;
+                        break;
+                    }
+                    let mut samples =
+                        wedge_samples(k, target, id, size, wedges.get(other).copied())?;
+                    if closed && samples.len() > 1 {
+                        samples.extend(widest_wedge(k, target, id, size)?);
+                    }
+                    for w in samples {
+                        match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+                            Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
+                                low = low.min(r);
+                                high = high.max(r);
+                            }
+                            _ => runs_out = true,
+                        }
+                    }
+                }
+                if !runs_out && low.is_finite() && high.is_finite() && high - low > tol {
+                    super::note_open_chain_stationwise();
+                    // a closed chain has no ends and keeps main's room checks
+                    for &other in on_chain.iter().filter(|_| !closed) {
+                        if let Some(&e) = edges.get(other) {
+                            open_held.push(e);
+                        }
+                    }
+                    varying_chain = true;
+                    wedge = wedges
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                }
+            }
+            // A closed rim the retry keeps on one offset, whichever of the two ways above would
+            // have held it (its edges' wedges differ, or agree and vary along each, as on a loft
+            // to a regular polygon over the circle's centre): how narrow that comes out, once
+            // for the rim.
+            if closed
+                && !conic
+                && equal_chamfer
+                && !varying_chain
+                && super::open_chains_one_offset()
+                && on_chain.first() == Some(&index)
+            {
+                note_narrow_rim(k, target, edges, &on_chain, size, wedge)?;
+            }
+            let stationwise = varying_chain && equal_chamfer && !planes(&index);
+            if stationwise && matches!(size, ChamferSize::DistanceAngle { .. }) {
+                // refused, it is built as before
+                super::note_open_chain_stationwise();
+                // the angle fits the edge at its middle, but its wedge can be wider elsewhere on
+                // a round: past the other face at any station, no chamfer of the angle exists,
+                // which the trace takes a minute and more to find
+                let id = edges
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+                if let Some(w) = widest_wedge(k, target, id, size)? {
+                    if ChamferDefinition::new(size, w).is_err() {
+                        return Err(refused_size(id, size, w));
+                    }
+                    // an angle a hair under that room has a section longer than the body is
+                    // across, whose two feet cannot both lie on it
+                    if let ChamferSize::DistanceAngle { distance, angle } = size {
+                        let options = crate::query::brep::BoundingBoxOptions::default();
+                        let across =
+                            crate::query::brep::calculate_bounding_box(k, &mut *target, options)?
+                                .size()
+                                .length();
+                        let chord = distance * det::sin(w) / det::sin(w + angle);
+                        if across > distance && chord > across {
+                            return Err(BlendRefusal::ChamferAngleTooLarge {
+                                edge: id,
+                                angle,
+                                largest: crate::math::PI
+                                    - w
+                                    - det::asin(distance * det::sin(w) / across),
+                            }
+                            .error(OP_ALONG, crate::error::SM_ERR_INVALID_INPUT));
+                        }
+                    }
+                }
+            }
+            measured.push((wedge, stationwise));
+        }
+        self.objects.open_held_chamfers.extend(open_held);
+        // each edge's chamfers (`None` for a knife)
+        let mut built: Vec<Option<Prepared>> = Vec::new();
+        let mut knife_sizes: Vec<Option<[f64; 2]>> = Vec::new();
+        let mut knives = Vec::new();
+        for (index, &id) in edges.iter().enumerate() {
+            let u0 = self.blendable_edgeuse(k, id)?;
+            let target: &crate::Brep = &*self.objects.target;
+            let u1 =
+                eu1::radial(target, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            // the support the first size is along: 1 unless `along` names support 2
+            let on_second = match value(OP_ALONG, along, index)? {
+                Along::Support { second } => second,
+                Along::Face(face) => {
+                    let face_of = |u| -> Result<Option<crate::topology::FaceId>> {
+                        Ok(match eu1::faceuse(target, u)? {
+                            Some(fu) => target.faceuse(fu)?.face,
+                            None => None,
+                        })
+                    };
+                    if face_of(u0)? == Some(face) {
+                        false
+                    } else if face_of(u1)? == Some(face) {
+                        true
+                    } else {
+                        return Err(SolidError::blend_at(
+                            OP_ALONG,
+                            crate::error::blend::BlendFailure::ChamferFaceNotOfEdge,
+                            EntityRef::Edge(id),
+                        ));
+                    }
+                }
+            };
+            let size = value(OP_ALONG, sizes, index)?;
+            // a knife edge has no wedge: its distances are straight lines from the edge to
+            // their feet on the faces' curves, as on any other edge, and the chamfer is the
+            // linear section on the offsets that stand off both faces at those feet
+            // (`chamfer_section::knife`); an angle or a chord has no wedge to be read at. By
+            // the ball (`set_chamfers_as_before`), equal distances are the chord between
+            // the contacts of the ball of that radius, the linear section on those offsets.
+            if knife.get(index).copied().unwrap_or(false) {
+                let ChamferSize::Distances([d1, d2]) = size else {
+                    return Err(size_invalid(id));
+                };
+                // by the ball (designs saved before the distances were measured along the
+                // faces): equal distances only, the offsets the distance
+                let by_ball = self.objects.measure == super::ChamferMeasure::AsBefore;
+                if conic
+                    || !([d1, d2].iter().all(|d| d.is_finite() && *d > 0.0))
+                    || (by_ball && d1 != d2)
+                {
+                    return Err(size_invalid(id));
+                }
+                setback_below_resolution(OP_ALONG, id, [d1, d2], self.objects.target.tolerance())?;
+                let r = if by_ball {
+                    knives.push(id);
+                    [d1, d2]
+                } else {
+                    self.knife_offsets(k, id, [u0, u1], [d1, d2], on_second)?
+                };
+                built.push(None);
+                knife_sizes.push(Some(r));
+                continue;
+            }
+            let (wedge, stationwise) = measured
+                .get(index)
+                .copied()
+                .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+            let asked =
+                ChamferDefinition::new(size, wedge).map_err(|_| refused_size(id, size, wedge))?;
+            // a size whose setbacks at this wedge are not both positive and finite (an angle
+            // so small its second setback underflows to 0, a setback that overflows) is not
+            // one the edge can take, whichever face it is along: refused before the swap, so
+            // both supports name it alike and the swapped size below always checks
+            let [a, b] = asked.setbacks();
+            if !(a.is_finite() && a > 0.0 && b.is_finite() && b > 0.0) {
+                return Err(size_invalid(id));
+            }
+            // (#37076) a held angle's strip that folds is refused once traced
+            // (`LinearCrossSectionFsg::definition_surface`); the trace of one can take minutes
+            if let (true, ChamferSize::DistanceAngle { distance, angle }) = (stationwise, size) {
+                let target: &mut crate::Brep = &mut *self.objects.target;
+                // twice the tolerance the rails are traced and compared to
+                let tol = 8.0 * edge::tolerance(target, id)? * self.executive.tolerance_factor;
+                let uses = if on_second { [u1, u0] } else { [u0, u1] };
+                if held_strip_folds(k, target, id, uses, (distance, angle), tol)? {
+                    return Err(SolidError::blend_at(
+                        OP_ALONG,
+                        crate::error::blend::BlendFailure::NoRoom(
+                            crate::blend::fillet_executive::NoRoomReason::OffsetFolds,
+                        ),
+                        EntityRef::Edge(id),
+                    ));
+                }
+            }
+            // a setback is how far a rail lies from the edge along its face, whether it was
+            // given as a distance or computed from an angle or a chord: one below the
+            // smallest size a fillet builds (an angle so small its second setback is far
+            // below the body's tolerance) puts the rail on the edge within tolerance, a
+            // sliver, refused as such a distance is; before the swap, so either face the
+            // first size is along names it alike
+            setback_below_resolution(
+                OP_ALONG,
+                id,
+                asked.setbacks(),
+                self.objects.target.tolerance(),
+            )?;
+            let chamfer = if on_second {
+                let size = match asked.size {
+                    ChamferSize::Distances(_) | ChamferSize::DistanceAngle { .. } => {
+                        ChamferSize::Distances([b, a])
+                    }
+                    // a chord's setbacks are equal: the same along either face
+                    chord @ ChamferSize::Chord(_) => chord,
+                };
+                ChamferDefinition::new(size, wedge)
+                    .map_err(|_| {
+                        defect(
+                            OP_ALONG,
+                            "the setbacks were checked positive and finite just above, and the wedge was accepted",
+                        )
+                    })?
+            } else {
+                asked
+            };
+            let curved = {
+                let own = wedges.get(index).copied().unwrap_or(f64::NAN);
+                let target: &mut crate::Brep = &mut *self.objects.target;
+                let middle = target.edge(id)?.interval.evaluate(0.5);
+                // A face that bends in the section: the sizes are measured along its curve, not
+                // on the straight section the planar offsets read, where that section is exactly
+                // a circle or a line on each face and the same all along the edge
+                // (`exact_section`, from the faces' kinds), and the edge is measured at its own
+                // wedge. Elsewhere (a face of another kind, a section that is no circle or that
+                // varies along the edge, an edge measured at its chain's wedge) the sizes are
+                // read on the straight section at the measured wedge, as before.
+                let own_wedge = (own - wedge).abs() <= 1e-5;
+                let exact = own_wedge && section_is_exact(k, target, id, u0, u1)?;
+                // Beside a cone, along a flat that is not square to its axis, the section is no
+                // circle and changes along the edge (#38176). Two distances kept as one pair of
+                // offsets are measured on the cone's own section at the edge's middle, where
+                // the wedge was. (A chamfer held at every station has its distances held there
+                // already, and a two-distance round's conic is built only on an exact section.)
+                let on_cone = match size {
+                    ChamferSize::Distances(_) if own_wedge && !exact && !stationwise && !conic => {
+                        beside_a_cone(k, target, id, [u0, u1], chamfer.setbacks(), wedge)?.and_then(
+                            |r| {
+                                let along_first = if on_second { [r[1], r[0]] } else { r };
+                                // offsets that no chamfer at this wedge holds: the straight section's
+                                let c = ChamferDefinition::of_offsets(r, wedge).ok()?;
+                                Some((c, along_first))
+                            },
+                        )
+                    }
+                    _ => None,
+                };
+                let bends = if exact {
+                    section_bends(k, target, u0, u1, middle)?
+                } else {
+                    None
+                };
+                match bends {
+                    Some(bends) if bends.iter().any(|x| x.abs() > chamfer_section::STRAIGHT) => {
+                        let bends = if on_second {
+                            [bends[1], bends[0]]
+                        } else {
+                            bends
+                        };
+                        // No chamfer of these sizes on the exact section (the angle's line
+                        // misses the other face, the distances fold on the faces' curves, the
+                        // chord does not fit, the offsets' setbacks on the straight section
+                        // fold at this wedge), so the size is measured on the straight section:
+                        // the exact section refuses a chamfer the straight section builds only
+                        // where a face is in the way of the one asked
+                        // (`chamfer_section::blocked_by`) and the one built would land on that
+                        // face all the same, at another size than the one asked.
+                        match chamfer_section::offsets(wedge, bends, size)? {
+                            chamfer_section::Section::Fits(along_first) => {
+                                let r = if on_second {
+                                    [along_first[1], along_first[0]]
+                                } else {
+                                    along_first
+                                };
+                                let c = ChamferDefinition::of_offsets(r, wedge).map_err(|_| {
+                                    defect(
+                                        OP_ALONG,
+                                        "the section's offsets were checked to give positive setbacks at this wedge",
+                                    )
+                                })?;
+                                Some((c, along_first))
+                            }
+                            chamfer_section::Section::NoChamfer(_) if conic => {
+                                // a two-distance round's conic stands on the same section: with
+                                // no chamfer of these sizes there, the straight section's would
+                                // be another round, built without a word (3 on a bored ball and
+                                // 0.1 down its bore came out 3% off, its conic out of the ball).
+                                // Refused.
+                                return Err(size_invalid(id));
+                            }
+                            chamfer_section::Section::NoChamfer(_) => {
+                                let landing = chamfer_section::blocked_by(wedge, bends, size)
+                                    .zip(asked.offsets().ok())
+                                    .and_then(|(on, r)| {
+                                        let foot =
+                                            chamfer_section::foot_of_offsets(wedge, bends, r, on)?;
+                                        Some((on, foot))
+                                    });
+                                if let Some((on, along)) = landing {
+                                    let uses = if (on == 1) == on_second {
+                                        [u0, u1]
+                                    } else {
+                                        [u1, u0]
+                                    };
+                                    let bend = value(OP_ALONG, &bends, on)?;
+                                    let target: &mut crate::Brep = &mut *self.objects.target;
+                                    if let Some(face) =
+                                        face_reaches(k, target, uses, middle, bend, along)?
+                                    {
+                                        return Err(self.larger_than_face(id, face));
+                                    }
+                                }
+                                None
+                            }
+                        }
+                    }
+                    _ => on_cone,
+                }
+            };
+            built.push(Some(Prepared {
+                straight: chamfer,
+                curved,
+                held: match size {
+                    _ if !stationwise => None,
+                    // measured from the support the distance is along, 1 or 2
+                    ChamferSize::DistanceAngle { .. } => {
+                        Some(asked.angle_at_every_station(on_second)?)
+                    }
+                    _ => Some(chamfer.at_every_station()?),
+                },
+            }));
+            knife_sizes.push(None);
+        }
+        // The offsets on curves are taken only by a whole tangent chain, one decision for the
+        // chain (`chain_takes_curved`): by every edge on it when each of them has them and they
+        // agree (a circle, or one split at a seam), compared in the sizes' frame, the first
+        // size's face first, as `alike` compares the sizes for the chain's wedge: an edge's own
+        // face order can differ along a chain (a cut face first on one edge and second on the
+        // next), and offsets in that order would never agree there. An edge on a chain whose
+        // other edges keep straight sections, or other offsets, would meet them at a smooth join
+        // with offsets they do not have, and the chamfer would find no room there: then the
+        // whole chain keeps its straight sections. They agree within half the body's tolerance,
+        // as `planar_anchor_within_tolerance` takes planar offsets to.
+        let chain_tol = 0.5 * self.objects.target.tolerance();
+        let curved_offsets = |i: usize| -> Option<[f64; 2]> {
+            built
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|p| p.curved)
+                .map(|(_, r)| r)
+        };
+        let mut chamfers = Vec::new();
+        let mut on_curves = Vec::new();
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        for (index, &id) in edges.iter().enumerate() {
+            let entry = built
+                .get(index)
+                .copied()
+                .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+            let Some(Prepared {
+                straight,
+                curved,
+                held,
+            }) = entry
+            else {
+                let [r1, r2] = knife_sizes
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| defect(OP_ALONG, "a knife edge's offsets were kept"))?;
+                first.push(r1);
+                second.push(r2);
+                chamfers.push(None);
+                on_curves.push(false);
+                continue;
+            };
+            let whole_chain = chain_takes_curved(
+                (0..edges.len())
+                    .filter(|&other| chains.get(other) == chains.get(index))
+                    .map(curved_offsets),
+                chain_tol,
+            );
+            let (chamfer, on_curve) = match curved {
+                Some((c, _)) if whole_chain && held.is_none() => (c, true),
+                _ => (straight, false),
+            };
+            on_curves.push(on_curve);
+            let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
+            // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
+            // offsets' meeting point past one face; the conic takes it (`tangent_conic`
+            // turns that face's normal back inside the wedge). A zero one puts it on a rail,
+            // where it gives the section no normal.
+            if conic && !(r1.abs() > 0.0 && r2.abs() > 0.0) {
+                return Err(SolidError::Unsupported {
+                    operation: "two-distance fillet",
+                    reason: "these setbacks put the offset intersection on a face",
+                });
+            }
+            first.push(r1);
+            second.push(r2);
+            chamfers.push(Some(held.unwrap_or(chamfer)));
+        }
+        let offsets: Vec<[f64; 2]> = first.iter().zip(&second).map(|(&a, &b)| [a, b]).collect();
+        self.prepare_two_offsets(
+            k,
+            edges,
+            &first,
+            &second,
+            &[generator],
+            &chamfers,
+            &on_curves,
+        )?;
+        self.objects.knife_chamfers.extend(knives);
+        Ok(offsets)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The preparations' refusals of their values are typed, with the status of the bare
+    /// `SM_ERR_INVALID_INPUT` they replaced (#13790).
+    #[test]
+    fn refused_values_are_typed_invalid_values() {
+        use crate::error::blend::BlendFailure;
+        let mut k = Kernel::default();
+        let mut body = crate::topology::brep::p3::new_brep(
+            &mut k,
+            crate::geom::tol::USE_DEFAULT,
+            crate::geom::tol::USE_DEFAULT,
+        )
+        .unwrap();
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        let dead = EdgeId::from_index(7);
+        let cases = [
+            (
+                session.prepare_per_edge_two_offsets(&k, &[], &[1.0], &[1.0], &[]),
+                BlendFailure::NoEdgesGiven,
+            ),
+            (
+                session.prepare_per_edge_two_offsets(
+                    &k,
+                    &[dead],
+                    &[1.0],
+                    &[1.0],
+                    &[FilletSurfaceGenerator::Linear],
+                ),
+                BlendFailure::EdgeNotInTarget { index: 0 },
+            ),
+            (
+                session
+                    .prepare_chamfers_along(&k, &[], &[ChamferSize::Distances([1.0; 2])], &[])
+                    .map(|_| ()),
+                BlendFailure::NoEdgesGiven,
+            ),
+            (
+                session.prepare_per_edge_two_offsets(
+                    &k,
+                    &[dead, dead, dead],
+                    &[1.0],
+                    &[1.0, 2.0],
+                    &[FilletSurfaceGenerator::Linear],
+                ),
+                BlendFailure::PerEdgeListLength { edges: 3, given: 2 },
+            ),
+        ];
+        for (result, cause) in cases {
+            let e = result.unwrap_err();
+            assert_eq!(e.blend_failure(), Some(&cause), "{e:?}");
+            assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput, "{e:?}");
+            assert_eq!(
+                e.upstream_status(),
+                Some(crate::error::SM_ERR_INVALID_INPUT)
+            );
+        }
+    }
+
+    /// A chamfer size an edge cannot take, and a face for the first size that is not one of
+    /// the edge's, are the caller's input: named causes at the edge, status
+    /// `SM_ERR_INVALID_INPUT` (#19824).
+    #[test]
+    fn a_bad_chamfer_size_or_face_is_named_at_its_edge() {
+        use crate::error::blend::BlendFailure;
+        let mut k = Kernel::default();
+        let mut body = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        let e = crate::topology::brep::p1::edges(&body, None).unwrap()[0];
+        let of_edge = edge::faces(&body, e, None).unwrap();
+        let other = crate::topology::brep::p1::faces(&body, None)
+            .unwrap()
+            .into_iter()
+            .find(|f| !of_edge.contains(f))
+            .unwrap();
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        let cases = [
+            (
+                session.prepare_chamfers(&k, &[e], &[ChamferSize::Distances([-1.0, 0.1])]),
+                BlendFailure::ChamferSizeInvalid,
+            ),
+            (
+                session
+                    .prepare_chamfers_along(&k, &[e], &[ChamferSize::Distances([0.1; 2])], &[other])
+                    .map(|_| ()),
+                BlendFailure::ChamferFaceNotOfEdge,
+            ),
+        ];
+        for (result, cause) in cases {
+            let e_err = result.unwrap_err();
+            assert_eq!(e_err.blend_failure(), Some(&cause), "{e_err:?}");
+            assert_eq!(
+                e_err.kind(),
+                crate::error::ErrorKind::InvalidInput,
+                "{e_err:?}"
+            );
+            assert_eq!(e_err.entity(), Some(EntityRef::Edge(e)), "{e_err:?}");
+            assert_eq!(e_err.operation(), OP_ALONG, "{e_err:?}");
+            assert_eq!(
+                e_err.upstream_status(),
+                Some(crate::error::SM_ERR_INVALID_INPUT)
+            );
+        }
+    }
+
+    /// A distance and an angle so small that the second setback underflows to 0 is a size
+    /// the edge cannot take along either of its faces: the same named cause at the edge
+    /// whichever face the first size is along, never a defect on the swap to support 2
+    /// (review of #20927).
+    #[test]
+    fn a_size_whose_setback_underflows_is_refused_alike_along_either_face() {
+        use crate::error::blend::BlendFailure;
+        let size = ChamferSize::DistanceAngle {
+            distance: 0.001,
+            angle: 5e-324,
+        };
+        let mut k = Kernel::default();
+        let mut body = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        let e = crate::topology::brep::p1::edges(&body, None).unwrap()[0];
+        let of_edge = edge::faces(&body, e, None).unwrap();
+        assert_eq!(of_edge.len(), 2);
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        for face in of_edge {
+            let err = session
+                .prepare_chamfers_along(&k, &[e], &[size], &[face])
+                .unwrap_err();
+            assert_eq!(
+                err.blend_failure(),
+                Some(&BlendFailure::ChamferSizeInvalid),
+                "along {face:?}: {err:?}"
+            );
+            assert_eq!(err.kind(), crate::error::ErrorKind::InvalidInput, "{err:?}");
+            assert_eq!(err.entity(), Some(EntityRef::Edge(e)), "{err:?}");
+            assert_eq!(err.operation(), OP_ALONG, "{err:?}");
+            assert_eq!(
+                err.upstream_status(),
+                Some(crate::error::SM_ERR_INVALID_INPUT)
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_is_measured_on_its_edges_between_planes_else_at_its_narrowest() {
+        let all = |_: usize| Ok(true);
+        // none between planes: the narrowest, whichever edge asks
+        let w = [1.0, 1.5, 1.2];
+        for i in 0..3 {
+            assert_eq!(chain_wedge(&w, &[false; 3], i, all).unwrap(), (1.0, false));
+        }
+        // one between planes: its wedge on the others, narrower or wider than their own
+        let planes = [false, false, true];
+        assert_eq!(chain_wedge(&w, &planes, 0, all).unwrap(), (1.2, false));
+        assert_eq!(chain_wedge(&w, &planes, 1, all).unwrap(), (1.2, false));
+        assert_eq!(chain_wedge(&w, &planes, 2, all).unwrap(), (1.2, false));
+        // two between planes of different wedges: no one pair, each keeps its own
+        let planes = [false, true, true];
+        assert_eq!(chain_wedge(&w, &planes, 0, all).unwrap(), (1.0, true));
+        assert_eq!(chain_wedge(&w, &planes, 1, all).unwrap(), (1.5, false));
+        assert_eq!(chain_wedge(&w, &planes, 2, all).unwrap(), (1.2, false));
+        // an edge of another chain or size does not count
+        let alone = |other: usize| Ok(other != 0);
+        assert_eq!(
+            chain_wedge(&w, &[false; 3], 1, alone).unwrap(),
+            (1.2, false)
+        );
+    }
+
+    /// The setback along a face at wedge `w` of a chamfer measured at `a`.
+    fn setback(a: f64, [d1, d2]: [f64; 2], w: f64) -> f64 {
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances([d1, d2]), a).unwrap();
+        let [r1, r2] = chamfer.offsets().unwrap();
+        (r2 + r1 * det::cos(w)) / det::sin(w)
+    }
+
+    #[test]
+    fn equal_sizes_take_the_narrowest_and_unequal_ones_stop_short_of_the_fold() {
+        let tilt = det::atan(0.5_f64);
+        let widest = 0.5 * crate::math::PI + tilt;
+        // equal sizes do not fold: the narrowest, whatever the wedges
+        assert_eq!(unfolded_wedge(1.0, [1.528; 2], widest, 0.01), 1.0);
+        // the rim's 1 and 2 opening to 116.57 degrees: cos a = (1 + 2 cos w - m sin w)
+        // / (2 + cos w), and the setback at the widest station is above the margin, not far
+        let (s, c) = det::sin_cos(widest);
+        let m = 0.01;
+        let a = unfolded_wedge(1.37, [1.0, 2.0], widest, m);
+        assert!((det::cos(a) - (1.0 + 2.0 * c - m * s) / (2.0 + c)).abs() < 1e-15);
+        let least = setback(a, [1.0, 2.0], widest);
+        assert!(least >= m && least < 1.01 * m, "{least}");
+        // measured at the narrowest the same chamfer folds
+        assert!(setback(1.37, [1.0, 2.0], widest) < 0.0);
+        // already past the bound: the narrowest stands
+        assert_eq!(unfolded_wedge(1.6, [1.0, 2.0], widest, m), 1.6);
+    }
+
+    /// The unit box with its corner at (1, 1) cut off from (1, 0.5) to (0.5, 1), from z = 0
+    /// to 1, and its edge that is either the box's square edge on x = 1, y = 0 (a wedge of 90
+    /// degrees) or the cut's obtuse edge on x = 1, y = 0.5 (135 degrees).
+    fn cut_box(k: &mut Kernel, obtuse: bool) -> (crate::Brep, EdgeId) {
+        use crate::curve::curve::Curve;
+        let pts = [(0.0, 0.0), (1.0, 0.0), (1.0, 0.5), (0.5, 1.0), (0.0, 1.0)];
+        let curves: Vec<Curve> = (0..pts.len())
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                Curve::from(
+                    crate::primitive::api_curves::create_line_segment(
+                        Vec3::new(a.0, a.1, 0.0),
+                        Vec3::new(b.0, b.1, 0.0),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let body =
+            crate::sweep::api_brep::create_taper_extrude(k, &refs, 1.0, 0.0, 3, false).unwrap();
+        let at = Point3::new(1.0, if obtuse { 0.5 } else { 0.0 }, 0.5);
+        let e = body
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                crate::query::api_queries::edge_closest_point(k, &body, e, at)
+                    .unwrap()
+                    .closest
+                    .distance
+                    < 1e-9
+            })
+            .unwrap();
+        (body, e)
+    }
+
+    /// #21004: a distance and an angle so small that the second setback, `distance sin(angle)
+    /// / sin(wedge + angle)`, is far below the body's tolerance (0.001 and 1e-300: about
+    /// 1.4e-303 on the obtuse 135-degree edge, 1e-303 on the square one) is refused as a
+    /// distance that small is, `SizeBelowResolution` at the edge, alike along either face;
+    /// the same distance at an angle of 22.5 degrees (setback 0.001 on the obtuse edge,
+    /// 0.0004 on the square one) still prepares.
+    #[test]
+    fn a_setback_an_angle_gives_below_resolution_is_refused_alike_along_either_face() {
+        use crate::error::blend::BlendFailure;
+        let sliver = ChamferSize::DistanceAngle {
+            distance: 0.001,
+            angle: 1e-300,
+        };
+        let good = ChamferSize::DistanceAngle {
+            distance: 0.001,
+            angle: crate::math::PI / 8.0,
+        };
+        for obtuse in [true, false] {
+            let mut k = Kernel::default();
+            let (mut body, e) = cut_box(&mut k, obtuse);
+            let tolerance = body.tolerance();
+            let of_edge = edge::faces(&body, e, None).unwrap();
+            assert_eq!(of_edge.len(), 2);
+            for face in of_edge {
+                let err = FilletSession::new(&mut k, &mut body)
+                    .unwrap()
+                    .prepare_chamfers_along(&k, &[e], &[sliver], &[face])
+                    .unwrap_err();
+                let Some(&BlendFailure::SizeBelowResolution { size, tolerance: t }) =
+                    err.blend_failure()
+                else {
+                    panic!("obtuse {obtuse}, along {face:?}: {err:?}");
+                };
+                // the second setback, not the distance asked: positive, finite, a sliver
+                assert!(size > 0.0 && size < 1e-302, "{size}");
+                assert_eq!(t, tolerance);
+                assert_eq!(err.kind(), crate::error::ErrorKind::InvalidInput, "{err:?}");
+                assert_eq!(err.entity(), Some(EntityRef::Edge(e)), "{err:?}");
+                assert_eq!(
+                    err.operation(),
+                    "blend::fillet_executive::session::prepare_chamfers_along"
+                );
+                assert_eq!(
+                    err.upstream_status(),
+                    Some(crate::error::SM_ERR_INVALID_INPUT)
+                );
+                FilletSession::new(&mut k, &mut body)
+                    .unwrap()
+                    .prepare_chamfers_along(&k, &[e], &[good], &[face])
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn planar_wedge_noise_within_tolerance_keeps_the_constant_offset_anchor() {
+        let all = |_: usize| Ok(true);
+        let right = 0.5 * crate::math::PI;
+        let size = ChamferSize::Distances([0.2, 0.2]);
+        let planes = [false, true, true];
+
+        // 2.5e-11 rad plane-normal noise exceeds chain_wedge's machine-epsilon check,
+        // but shifts the chamfer offsets by ~5e-12, far below half a 1e-5 body tolerance.
+        let noisy = [right, right, right + 2.5e-11];
+        assert_eq!(chain_wedge(&noisy, &planes, 0, all).unwrap(), (right, true));
+        assert_eq!(
+            planar_anchor_within_tolerance(&noisy, &planes, size, 0.5e-5, all).unwrap(),
+            Some(right)
+        );
+
+        // A genuine angled cut shifts offsets well past tolerance and stays station-wise.
+        let slanted = [right, right, right + 0.075];
+        assert_eq!(
+            chain_wedge(&slanted, &planes, 0, all).unwrap(),
+            (right, true)
+        );
+        assert_eq!(
+            planar_anchor_within_tolerance(&slanted, &planes, size, 0.5e-5, all).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn unanchored_chain_wedge_variation_triggers_stationwise_past_tolerance() {
+        let right = 0.5 * crate::math::PI;
+        let size = ChamferSize::Distances([0.2, 0.2]);
+        let tol = 0.5e-5;
+
+        // Constant wedge (or tiny fitting noise well below tolerance) stays constant-offset.
+        let uniform = [right, right + 1e-8, right];
+        assert!(!unanchored_chain_offsets_vary(&uniform, &[0, 1, 2], size, tol).unwrap());
+
+        // Rim crossing from a flat top (90 deg) onto cylindrical rounds (~31.8 deg) varies
+        // far past tolerance and triggers station-wise equal-setback solving (#30528).
+        let rim = [right, right, 31.79_f64.to_radians()];
+        assert!(unanchored_chain_offsets_vary(&rim, &[0, 1, 2], size, tol).unwrap());
+    }
+
+    /// A chain's offsets on curves are one decision for all its edges: offsets of 1, 1 + 2^-16
+    /// and 1 + 2 * 2^-16 spread 2^-15 = 3.1e-5, past a 2e-5 tolerance, so no edge takes them,
+    /// though the middle one is within the tolerance of each of the others (and was taken from
+    /// there before); the first two spread 2^-16 = 1.5e-5, so both take them, whichever comes
+    /// first. An edge with none keeps the whole chain straight.
+    #[test]
+    fn a_chain_s_offsets_on_curves_are_one_decision_for_all_its_edges() {
+        // 2^-16, exactly
+        let step = 1.0 / 65536.0;
+        let r = |x: f64| Some([x, x + 1.0]);
+        let three = [r(1.0), r(1.0 + step), r(1.0 + 2.0 * step)];
+        for turn in 0..3 {
+            let mut order = three;
+            order.rotate_left(turn);
+            assert!(!chain_takes_curved(order, 2e-5), "{order:?}");
+        }
+        assert!(chain_takes_curved([r(1.0), r(1.0 + step)], 2e-5));
+        assert!(chain_takes_curved([r(1.0 + step), r(1.0)], 2e-5));
+        assert!(!chain_takes_curved([r(1.0), None], 2e-5));
+    }
+
+    /// The section is exact where both faces turn about one axis or slide along one line, from
+    /// their kinds: a cylinder r 2 about z with a plane square to it, a cone, a torus or a
+    /// sphere about the same axis, or a plane along it at a line edge; not a slanted plane
+    /// (an ellipse), a sphere off the axis, a cone at a line edge, or an axis tilted by 1e-3.
+    #[test]
+    fn the_section_is_exact_where_both_faces_share_a_turn_or_a_slide() {
+        let tol = 1e-6;
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let origin = Vec3::new(0.0, 0.0, 0.0);
+        let cylinder = Symmetry::Axis {
+            origin,
+            axis: z,
+            cylinder: true,
+        };
+        let about_z = |origin: Point3, cylinder: bool| Symmetry::Axis {
+            origin,
+            axis: z,
+            cylinder,
+        };
+        let plane = |x: f64, y: f64, z: f64| Symmetry::Plane {
+            normal: Vec3::new(x, y, z).unitize().unwrap(),
+        };
+        // a circle edge r 2 at z 5
+        let rim = Vec3::new(2.0, 0.0, 5.0);
+        let span = 4.0;
+        assert!(exact_section(
+            [cylinder, plane(0.0, 0.0, 1.0)],
+            rim,
+            span,
+            tol
+        ));
+        assert!(exact_section(
+            [
+                about_z(Vec3::new(0.0, 0.0, -3.0), false),
+                plane(0.0, 0.0, -1.0)
+            ],
+            rim,
+            span,
+            tol
+        ));
+        assert!(exact_section(
+            [
+                cylinder,
+                Symmetry::Sphere {
+                    centre: Vec3::new(0.0, 0.0, 7.0)
+                }
+            ],
+            rim,
+            span,
+            tol
+        ));
+        assert!(exact_section(
+            [
+                Symmetry::Sphere {
+                    centre: Vec3::new(1.0, 1.0, 1.0)
+                },
+                plane(1.0, 2.0, 3.0)
+            ],
+            rim,
+            span,
+            tol
+        ));
+        assert!(!exact_section(
+            [cylinder, plane(0.0, 0.6, 0.8)],
+            rim,
+            span,
+            tol
+        ));
+        assert!(!exact_section(
+            [
+                cylinder,
+                Symmetry::Sphere {
+                    centre: Vec3::new(0.1, 0.0, 7.0)
+                }
+            ],
+            rim,
+            span,
+            tol
+        ));
+        let tilted = Symmetry::Axis {
+            origin,
+            axis: Vec3::new(1e-3, 0.0, 1.0).unitize().unwrap(),
+            cylinder: true,
+        };
+        assert!(!exact_section([cylinder, tilted], rim, span, tol));
+        // a line edge along z at x 2, 10 long, on a plane along z (a flat on a shaft)
+        let line = Vec3::new(2.0, 0.0, 5.0);
+        assert!(exact_section(
+            [cylinder, plane(1.0, 0.0, 0.0)],
+            line,
+            10.0,
+            tol
+        ));
+        assert!(exact_section(
+            [plane(0.0, 1.0, 0.0), cylinder],
+            line,
+            10.0,
+            tol
+        ));
+        assert!(!exact_section(
+            [about_z(origin, false), plane(1.0, 0.0, 0.0)],
+            line,
+            10.0,
+            tol
+        ));
+        assert!(!exact_section(
+            [cylinder, plane(1.0, 0.0, 1e-3)],
+            line,
+            10.0,
+            tol
+        ));
+    }
+
+    /// A cylinder of radius 1 under a cone falling 0.625 out per 1 up: the wedge at the rim is
+    /// `w` with `tan(pi - w) = 0.625`. Setbacks 0.25 and 0.00125 have the offsets
+    /// `[(d2 - d1 cos w) / sin w, (d1 - d2 cos w) / sin w]`, about `[0.402, 0.474]`, which
+    /// move by less than 1 per radian of `w`. So a wedge 1e-12 off (two arcs of one rim
+    /// measured apart) keeps them within 5e-7, and the wedge of a cone falling 0.375 per 1
+    /// up, 0.2 rad away, does not.
+    #[test]
+    fn a_rim_s_arcs_share_offsets_only_where_their_wedges_give_the_same() {
+        let size = ChamferSize::Distances([0.25, 0.00125]);
+        let w = crate::math::PI - det::atan(0.625);
+        assert!(offsets_agree(size, w + 1e-12, w, 0.5e-6));
+        let other = crate::math::PI - det::atan(0.375);
+        assert!(!offsets_agree(size, other, w, 0.5e-6));
+        assert!(!offsets_agree(size, w, other, 0.5e-6));
+    }
+}

@@ -1,0 +1,293 @@
+[
+  {
+    "call": {
+      "command": "sketch.conic",
+      "params": {
+        "apex": [
+          "$V",
+          0
+        ],
+        "end": [
+          "2 in",
+          0
+        ],
+        "start": [
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".apex<SnapPoint>",
+    "read": {
+      "path": "points.3.at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.conic",
+      "params": {
+        "apex": {
+          "at": [
+            "$V",
+            0
+          ]
+        },
+        "end": [
+          "2 in",
+          0
+        ],
+        "start": [
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".apex<SnapPoint>.at",
+    "read": {
+      "path": "points.3.at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.conic): invalid parameters for `sketch.conic`: a point must be [x, y], a point id like \"l1.end\", or {at, ref}"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.conic",
+      "params": {
+        "apex": {
+          "on_edge": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "end": [
+          "2 in",
+          0
+        ],
+        "start": [
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".apex<SnapPoint>.on_edge",
+    "note": "a pick on a box edge; sketch point reading does not scale with the pick",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 5.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.conic): invalid parameters for `sketch.conic`: a point must be [x, y], a point id like \"l1.end\", or {at, ref}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.conic",
+      "params": {
+        "apex": {
+          "vertex": [
+            101.6,
+            "$V",
+            0
+          ]
+        },
+        "end": [
+          "2 in",
+          0
+        ],
+        "start": [
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".apex<SnapPoint>.vertex",
+    "note": "a pick of a box vertex (nearest to the point); reading does not scale",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 4.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.conic): invalid parameters for `sketch.conic`: a point must be [x, y], a point id like \"l1.end\", or {at, ref}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.conic",
+      "params": {
+        "apex": [
+          0,
+          "$V"
+        ],
+        "end": [
+          "2 in",
+          0
+        ],
+        "start": [
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".apex<SnapPoint>[]",
+    "read": {
+      "path": "points.3.at.1",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

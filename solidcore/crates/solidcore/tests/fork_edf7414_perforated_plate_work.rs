@@ -40,6 +40,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_area, brep_volume_default};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
@@ -239,7 +240,7 @@ fn a_plate_classifies_its_points_the_same_with_its_holes_left_out() {
             let (x, y) = (PITCH * f64::from(i), PITCH * f64::from(j));
             points.push(Point3::new(x, y, 0.0));
             for a in 0..12 {
-                let (s, c) = (f64::from(a) * PI / 6.0 + 0.1).sin_cos();
+                let (s, c) = det::sin_cos(f64::from(a) * PI / 6.0 + 0.1);
                 for d in [0.0, 0.1, -0.1, 1.0, -1.0, 10.0, -10.0] {
                     let r = RADIUS + d * tol;
                     points.push(Point3::new(x + r * c, y + r * s, 0.0));
@@ -696,4 +697,272 @@ fn a_strip_across_a_woven_grid_intersects_only_the_faces_it_comes_near() {
             u.3
         );
     }
+}
+
+// ---- a gear: a ring of teeth joined onto a blank in one union --------------------------
+
+/// The work a gear's union takes: a blank cylinder of radius `z - 2.5` (module 2), 10
+/// thick, and `z` teeth, each a quadrilateral from 1 inside the blank's rim to the tip
+/// circle `z + 2` extruded through the blank's thickness, all joined in one
+/// [`union_all_breps`] (the joined circular pattern of #12063). Checks the union's exact
+/// volume and returns the inner loops it classified
+/// ([`solidcore::kernel::WorkCounters::loops_classified`]).
+///
+/// Each tooth's root lies on the blank's caps as an inner loop until the cut that joins
+/// it to the rim takes a small piece off the cap; the rest of the cap, with every other
+/// tooth's loop, is the new face. The new face's box holds every loop, so WR-527's box
+/// test skipped none: each cut classified every loop left on the cap and moved it, 228,
+/// 936 and 4152 loops for 12, 24 and 48 teeth, about z²·1.8. The kept piece's box holds
+/// none of them, so they move unclassified.
+fn gear_union_loops_classified(z: u32) -> u64 {
+    use solidcore::boolean::api_brep::union_all_breps;
+    use solidcore::eval::Frame;
+    use solidcore::math::Point2;
+    use solidcore::prism::extrude::extrude_region;
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+
+    let mut k = Kernel::new(&solidcore::kernel::KernelOptions::default());
+    k.fixes = UpstreamFixes::all();
+    let (thickness, zf) = (10.0, f64::from(z));
+    let (rf, ra) = (zf - 2.5, zf + 2.0);
+    let r0 = rf - 1.0;
+    let (wr, wt) = (0.30 * 2.0 * PI / zf, 0.12 * 2.0 * PI / zf);
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let polygon = |points: &[Point2]| Loop2 {
+        segs: (0..points.len())
+            .map(|i| Seg2::Line {
+                a: points[i],
+                b: points[(i + 1) % points.len()],
+            })
+            .collect(),
+    };
+    let blank = Loop2 {
+        segs: vec![Seg2::Arc {
+            center: Point2::new(0.0, 0.0),
+            radius: rf,
+            start: 0.0,
+            sweep: 2.0 * PI,
+        }],
+    };
+    let mut bodies = vec![extrude_region(
+        &mut k,
+        &frame,
+        &Region2 {
+            outer: blank,
+            holes: vec![],
+        },
+        0.0,
+        thickness,
+    )
+    .unwrap()];
+    for j in 0..z {
+        let at = 2.0 * PI * f64::from(j) / zf;
+        let polar = |r: f64, a: f64| Point2::new(r * det::cos(at + a), r * det::sin(at + a));
+        let tooth = polygon(&[polar(r0, -wr), polar(ra, -wt), polar(ra, wt), polar(r0, wr)]);
+        bodies.push(
+            extrude_region(
+                &mut k,
+                &frame,
+                &Region2 {
+                    outer: tooth,
+                    holes: vec![],
+                },
+                0.0,
+                thickness,
+            )
+            .unwrap(),
+        );
+    }
+    let t0 = Instant::now();
+    k.work_counters.reset();
+    let mut gear = union_all_breps(&mut k, bodies).unwrap().unwrap();
+    let seconds = t0.elapsed().as_secs_f64();
+    let loops = k.work_counters.loops_classified();
+    // a tooth's section outside the blank: the quadrilateral less its part in the disk,
+    // the polygon from the root corners to where the flanks cross the rim, and the
+    // circular segment over the rim between those crossings
+    let flank_crossing = |a0: f64, a1: f64| {
+        let (p, q) = (
+            (r0 * det::cos(a0), r0 * det::sin(a0)),
+            (ra * det::cos(a1), ra * det::sin(a1)),
+        );
+        let d = (q.0 - p.0, q.1 - p.1);
+        let (aa, bb, cc) = (
+            d.0 * d.0 + d.1 * d.1,
+            2.0 * (p.0 * d.0 + p.1 * d.1),
+            p.0 * p.0 + p.1 * p.1 - rf * rf,
+        );
+        let t = (-bb + (bb * bb - 4.0 * aa * cc).sqrt()) / (2.0 * aa);
+        (p.0 + t * d.0, p.1 + t * d.1)
+    };
+    let shoelace = |pts: &[(f64, f64)]| {
+        0.5 * (0..pts.len())
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                a.0 * b.1 - a.1 * b.0
+            })
+            .sum::<f64>()
+    };
+    let (c0, c1) = (flank_crossing(-wr, -wt), flank_crossing(wr, wt));
+    let quad = shoelace(&[
+        (r0 * det::cos(-wr), r0 * det::sin(-wr)),
+        (ra * det::cos(-wt), ra * det::sin(-wt)),
+        (ra * det::cos(wt), ra * det::sin(wt)),
+        (r0 * det::cos(wr), r0 * det::sin(wr)),
+    ]);
+    let inside_polygon = shoelace(&[
+        (r0 * det::cos(-wr), r0 * det::sin(-wr)),
+        c0,
+        c1,
+        (r0 * det::cos(wr), r0 * det::sin(wr)),
+    ]);
+    let theta = det::atan2(c1.1, c1.0) - det::atan2(c0.1, c0.0);
+    let segment = 0.5 * rf * rf * (theta - det::sin(theta));
+    let exact = thickness * (PI * rf * rf + zf * (quad - inside_polygon - segment));
+    let volume = brep_volume_default(&k, &mut gear, 1e-9).unwrap();
+    println!("gear with {z} teeth: {seconds:.3} s, {loops} inner loops classified");
+    assert!(
+        (volume - exact).abs() <= 1e-7 * exact,
+        "volume {volume}, exact {exact}"
+    );
+    loops
+}
+
+#[test]
+fn a_gear_union_classifies_no_tooth_root_loop() {
+    assert_eq!([12, 24, 48].map(gear_union_loops_classified), [0, 0, 0]);
+}
+
+/// Not the fork's: the UV trims built while [`woven_grid`] and [`diagonal_wavy_strip`] unite
+/// ([`solidcore::kernel::WorkCounters::uv_trim_builds`]), after checking the union is the one
+/// [`grid_and_strip_union`] pins.
+fn grid_and_strip_trim_builds(n: u32) -> u64 {
+    let mut k = Kernel::default();
+    let w = 1.0;
+    let grid = woven_grid(&mut k, n, w);
+    let strip = diagonal_wavy_strip(&mut k, n, w);
+    k.work_counters.reset();
+    let u = boolean_union(&mut k, grid, strip).unwrap();
+    let built = k.work_counters.uv_trim_builds();
+    let topology = [
+        p1::faces(&u, None).unwrap().len(),
+        p1::edges(&u, None).unwrap().len(),
+        p1::vertices(&u, None).unwrap().len(),
+    ];
+    println!("{n} x {n} grid and a diagonal strip: {built} UV trims built, faces, edges, vertices {topology:?}");
+    assert_eq!(
+        topology,
+        if n == 4 {
+            [91, 289, 191]
+        } else {
+            [271, 945, 627]
+        }
+    );
+    built
+}
+
+/// Not the fork's: the union's cleanup merges the pieces of each grid wall the strip split
+/// back into one face, one piece at a time, each merge asking whether the face's plane covers
+/// the next piece. Each cover drops points of the piece on the plane; when the drop tested each
+/// against the trims of the face, which the merge before had deleted, every cover built the
+/// whole merged face's UV trims again, growing with the square of the pieces. The cover now
+/// works out a plane's foot directly, so the counts stay at 321 and 1155 for 4 x 4 and 8 x 8
+/// strips: the trims the intersections and the merges themselves make.
+#[test]
+fn a_strip_across_a_woven_grid_merges_its_walls_back_without_rebuilding_their_trims() {
+    let counts = [4, 8].map(grid_and_strip_trim_builds);
+    assert_eq!(counts, [321, 1155]);
+}
+
+// ---- a spline wall with many holes ------------------------------------------------------
+
+/// The work of cutting `n` x `rows` square holes, 2 wide on a 6 and a 4 pitch, through a
+/// slab's spline wall in one boolean (#36481). The slab is 60 long, its wall the cubic
+/// `y = 10 + 18 t - 54 t^2 + 36 t^3`, `x = 60 t`; the cutters start at y = 5 inside it. Checks
+/// the exact volume and returns the inner loops classified.
+///
+/// Each hole imprinted in the wall was classified against every hole there before it, for a
+/// spline surface had no box test: n rows (n rows - 1) / 2 loops at the least.
+fn spline_wall_loops_classified(n: u32, rows: u32) -> u64 {
+    use solidcore::boolean::api_brep::combine_disjoint_breps;
+    use solidcore::eval::Frame;
+    use solidcore::math::Point2;
+    use solidcore::prism::extrude::extrude_region;
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+
+    let mut k = Kernel::default();
+    let height = 4.0 * f64::from(rows);
+    let (p, q, r, s) = (
+        Point2::new(0.0, 0.0),
+        Point2::new(60.0, 0.0),
+        Point2::new(60.0, 10.0),
+        Point2::new(0.0, 10.0),
+    );
+    let outer = Loop2 {
+        segs: vec![
+            Seg2::Line { a: p, b: q },
+            Seg2::Line { a: q, b: r },
+            Seg2::Cubic {
+                p0: r,
+                p1: Point2::new(40.0, 4.0),
+                p2: Point2::new(20.0, 16.0),
+                p3: s,
+            },
+            Seg2::Line { a: s, b: p },
+        ],
+    };
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let region = Region2 {
+        outer,
+        holes: vec![],
+    };
+    let slab = extrude_region(&mut k, &frame, &region, 0.0, height).unwrap();
+    // the integral of the wall's y over x from 0
+    let area = |x: f64| {
+        let t = x / 60.0;
+        60.0 * t * (10.0 + t * (9.0 + t * (-18.0 + t * 9.0)))
+    };
+    let mut exact = area(60.0) * height;
+    let mut cutters = Vec::new();
+    for i in 0..n {
+        let x = 2.0 + 6.0 * f64::from(i);
+        for j in 0..rows {
+            let at = Vec3::new(x, 5.0, 1.0 + 4.0 * f64::from(j));
+            cutters.push(create_box(&mut k, at, 2.0, 15.0, 2.0).unwrap());
+            exact -= 2.0 * (area(x + 2.0) - area(x) - 2.0 * 5.0);
+        }
+    }
+    let cutters = combine_disjoint_breps(&mut k, cutters).unwrap();
+    k.work_counters.reset();
+    let mut cut = boolean_3d(&mut k, slab, cutters, BooleanOperation::Difference)
+        .unwrap()
+        .result;
+    let loops = k.work_counters.loops_classified();
+    let volume = brep_volume_default(&k, &mut cut, 1e-9).unwrap();
+    assert!(
+        (volume - exact).abs() <= 1e-7 * exact,
+        "volume {volume}, exact {exact}"
+    );
+    assert_eq!(
+        cut.face_list().len(),
+        6 + 5 * (n * rows) as usize,
+        "each hole has four sides and a floor"
+    );
+    loops
+}
+
+#[test]
+fn holes_through_a_spline_wall_classify_no_loop() {
+    assert_eq!(
+        [(4, 1), (8, 2)].map(|(n, rows)| spline_wall_loops_classified(n, rows)),
+        [0, 0]
+    );
 }

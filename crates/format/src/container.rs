@@ -5,7 +5,7 @@
 //! and the number of entries; a part is read no further than its declared size (a decompression
 //! bomb stops there). What a part holds, and how a payload is encoded, is the app's.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ pub enum Compression {
 /// limit the app lets the user raise takes effect at once.
 #[derive(Clone, Copy)]
 pub struct Limits {
-    /// The most entries a container holds.
+    /// The most entries a container holds: at most 65,534, what a ZIP without ZIP64 can say.
     pub max_entries: usize,
     /// The most bytes all parts may expand to, and all payloads may resolve to.
     pub max_expanded: fn() -> usize,
@@ -163,13 +163,12 @@ impl Writer {
         if bytes.len() > (self.limits.part_limit)(name) {
             return Err(invalid("part too large"));
         }
-        if !self.names.insert(name.to_owned()) {
+        if self.names.contains(name) {
             return Ok(());
         }
-        self.expanded = self.expanded.checked_add(bytes.len()).ok_or_else(|| invalid("expanded size overflow"))?;
-        if self.expanded > (self.limits.max_expanded)() || self.names.len() > self.limits.max_entries {
-            return Err(invalid("package too large"));
-        }
+        let expanded = self.expanded_with(bytes.len())?;
+        self.names.insert(name.to_owned());
+        self.expanded = expanded;
         if let Some((include, parts)) = &mut self.tracked
             && include(name)
         {
@@ -193,6 +192,46 @@ impl Writer {
             self.zip.write_all(piece).map_err(invalid)?;
         }
         Ok(())
+    }
+
+    /// [`Writer::part`] for a part the caller compressed: `deflated` holds, one after another, the
+    /// raw Deflate stream of `bytes`. The entry is the one [`Writer::part`] writes but for how the
+    /// stream was cut into blocks. For parts of less than `u32::MAX` bytes (a plain entry's sizes).
+    pub fn deflated_part(&mut self, name: &str, bytes: &[u8], deflated: &[Vec<u8>]) -> Result<(), FormatError> {
+        if bytes.len() > (self.limits.part_limit)(name) {
+            return Err(invalid("part too large"));
+        }
+        if self.names.contains(name) {
+            return Ok(());
+        }
+        let expanded = self.expanded_with(bytes.len())?;
+        // Before each step of the copy, as for a part compressed here: a save the user cancelled ends.
+        let cancelled = self.limits.cancelled;
+        let go_on = || if cancelled.is_some_and(|cancelled| cancelled()) { Err(FormatError::Cancelled) } else { Ok(()) };
+        let entry = single_entry(name, bytes, deflated, go_on)?;
+        go_on()?;
+        let mut entry = zip::ZipArchive::new(Cursor::new(entry)).map_err(invalid)?;
+        self.zip.raw_copy_file(entry.by_index_raw(0).map_err(invalid)?).map_err(invalid)?;
+        self.names.insert(name.to_owned());
+        self.expanded = expanded;
+        if let Some((include, parts)) = &mut self.tracked
+            && include(name)
+        {
+            parts.push(PartDigest { name: name.to_owned(), len: bytes.len() as u64, digest: sha256(bytes) });
+        }
+        Ok(())
+    }
+
+    /// Check the budget for a new part without changing the writer on refusal.
+    fn expanded_with(&self, size: usize) -> Result<usize, FormatError> {
+        let expanded = self.expanded.checked_add(size).ok_or_else(|| invalid("expanded size overflow"))?;
+        if expanded > (self.limits.max_expanded)() {
+            return Err(invalid("package too large"));
+        }
+        if self.names.len() >= self.limits.max_entries {
+            return Err(invalid(format!("too many parts for one file, which holds at most {}", self.limits.max_entries)));
+        }
+        Ok(expanded)
     }
 
     /// Would `entries` more optional parts of `extra` bytes, stored uncompressed, still keep the
@@ -248,19 +287,21 @@ impl Writer {
         compressed: bool,
         reuse: Option<&mut Reader<R>>,
     ) -> Result<Value, FormatError> {
-        self.resolved = self
+        let resolved = self
             .resolved
             .checked_add(bytes.len())
             .filter(|&n| n <= (self.limits.max_expanded)())
             .ok_or_else(|| invalid("resolved payloads too large"))?;
         let digest = sha256(bytes);
         let name = format!("blobs/{}.{extension}", hex(&digest));
-        if let Some(reader) = reuse
-            && self.copy_part(reader, &name, bytes, compressed, digest)?
-        {
-            return Ok(Value::String(name));
+        let copied = match reuse {
+            Some(reader) => self.copy_part(reader, &name, bytes, compressed, digest)?,
+            None => false,
+        };
+        if !copied {
+            self.part_with_digest(&name, bytes, compressed, Some(digest))?;
         }
-        self.part_with_digest(&name, bytes, compressed, Some(digest))?;
+        self.resolved = resolved;
         Ok(Value::String(name))
     }
 
@@ -284,7 +325,7 @@ impl Writer {
         let method = if compressed { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
         let crc = crc32fast::hash(bytes);
         {
-            let Ok(mut file) = reader.zip.by_name(name) else { return Ok(false) };
+            let Ok(mut file) = reader.part_named(name) else { return Ok(false) };
             if file.encrypted() || file.compression() != method || file.size() != bytes.len() as u64 || file.crc32() != crc {
                 return Ok(false);
             }
@@ -292,11 +333,8 @@ impl Writer {
                 return Ok(false);
             }
         }
-        let Ok(file) = reader.zip.by_name(name) else { return Ok(false) };
-        self.expanded = self.expanded.checked_add(bytes.len()).ok_or_else(|| invalid("expanded size overflow"))?;
-        if self.expanded > (self.limits.max_expanded)() || self.names.len() >= self.limits.max_entries {
-            return Err(invalid("package too large"));
-        }
+        let Ok(file) = reader.part_named(name) else { return Ok(false) };
+        self.expanded = self.expanded_with(bytes.len())?;
         if let Some((include, parts)) = &mut self.tracked
             && include(name)
         {
@@ -306,6 +344,61 @@ impl Writer {
         self.zip.raw_copy_file(file).map_err(invalid)?;
         Ok(true)
     }
+}
+
+/// A ZIP package of one Deflate entry whose stream is `deflated` ([`Writer::deflated_part`]): the
+/// ZIP writer takes compressed bytes only from another package. The layout is APPNOTE.TXT's: the
+/// entry's header and data, its directory record, the end record. It ends with the error of
+/// `go_on`, asked before each piece.
+fn single_entry(name: &str, bytes: &[u8], deflated: &[Vec<u8>], go_on: impl Fn() -> Result<(), FormatError>) -> Result<Vec<u8>, FormatError> {
+    let size = |n: usize| u32::try_from(n).ok().filter(|&n| n < u32::MAX).ok_or_else(|| invalid("part too large for a plain entry"));
+    let compressed = deflated.iter().fold(0usize, |n, piece| n.saturating_add(piece.len()));
+    let name_length = u16::try_from(name.len()).map_err(invalid)?;
+    let mut crc = crc32fast::Hasher::new();
+    for piece in bytes.chunks(4 << 20) {
+        go_on()?;
+        crc.update(piece);
+    }
+    // What both records say of the entry: version 2.0, UTF-8 name, Deflate, 1980-01-01 (what the
+    // writer dates every part), the CRC-32 and the sizes, the name's length and no extra field.
+    let mut facts = Vec::with_capacity(26);
+    for field in [20u16, 1 << 11, 8, 0, 1 << 5 | 1] {
+        facts.extend_from_slice(&field.to_le_bytes());
+    }
+    for field in [crc.finalize(), size(compressed)?, size(bytes.len())?] {
+        facts.extend_from_slice(&field.to_le_bytes());
+    }
+    for field in [name_length, 0] {
+        facts.extend_from_slice(&field.to_le_bytes());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(compressed.saturating_add(2 * name.len()).saturating_add(98)).map_err(|_| invalid("could not reserve required part"))?;
+    out.extend_from_slice(b"PK\x03\x04");
+    out.extend_from_slice(&facts);
+    out.extend_from_slice(name.as_bytes());
+    for piece in deflated {
+        go_on()?;
+        out.extend_from_slice(piece);
+    }
+    let directory = size(out.len())?;
+    out.extend_from_slice(b"PK\x01\x02");
+    // Made on Unix, so the attributes are a mode: the one the writer gives every part.
+    out.extend_from_slice(&(3u16 << 8 | 20).to_le_bytes());
+    out.extend_from_slice(&facts);
+    // No comment, disk 0, no internal attributes; a plain file, rw-r--r--; its header at the start.
+    out.extend_from_slice(&[0; 6]);
+    out.extend_from_slice(&(0o100_644u32 << 16).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    let directory_length = size(out.len())?.saturating_sub(directory);
+    out.extend_from_slice(b"PK\x05\x06");
+    for field in [0u16, 0, 1, 1] {
+        out.extend_from_slice(&field.to_le_bytes());
+    }
+    out.extend_from_slice(&directory_length.to_le_bytes());
+    out.extend_from_slice(&directory.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
 }
 
 /// Whether `part` reads back as exactly `bytes`, to its end, which is where its CRC-32 is checked:
@@ -333,6 +426,9 @@ fn holds(part: &mut impl Read, bytes: &[u8], cancelled: Option<fn() -> bool>) ->
 /// unique and plain names, every part's declared size), not the parts.
 pub struct Reader<R: Read + Seek> {
     zip: zip::ZipArchive<R>,
+    /// Each part's place in the container, by its name. zip's own lookup goes through every name
+    /// in the container for one it lacks, or that is not stored as UTF-8.
+    places: HashMap<String, usize>,
     blobs: BTreeMap<String, Vec<u8>>,
     /// The bytes of payloads resolved so far, repeats counted: bounded by the expanded budget.
     pub hydrated: usize,
@@ -387,26 +483,27 @@ impl<R: Read + Seek> Reader<R> {
         {
             return Err(invalid("duplicate entries or unsupported ZIP directory"));
         }
-        let mut names = BTreeSet::new();
+        let mut places = HashMap::with_capacity(zip.len());
         let mut total = 0u64;
         let mut exceeds_expanded_open_limit = false;
         for i in 0..zip.len() {
             let part = zip.by_index_raw(i).map_err(invalid)?;
             let name = part.name().map_err(invalid)?.into_owned();
-            if name.is_empty()
-                || name.contains('\\')
-                || name.split('/').any(|c| c.is_empty() || c == "." || c == "..")
-                || !names.insert(name.to_owned())
+            if name.is_empty() || name.contains('\\') || name.split('/').any(|c| c.is_empty() || c == "." || c == "..") || places.contains_key(&name)
             {
                 return Err(invalid("duplicate or invalid archive entry"));
             }
             total = total.checked_add(part.size()).ok_or_else(|| invalid("expanded size overflow"))?;
-            if limits.exceeds_expanded(&name, part.size(), total) {
-                return Err(invalid("expanded package too large"));
+            if part.size() > (limits.part_limit)(&name) as u64 {
+                return Err(FormatError::TooLarge { size: part.size(), limit: (limits.part_limit)(&name) as u64 });
             }
             exceeds_expanded_open_limit |= open_limits.is_some_and(|open| open.exceeds_expanded(&name, part.size(), total));
+            places.insert(name, i);
         }
-        Ok(Self { zip, blobs: BTreeMap::new(), hydrated: 0, document: None, exceeds_expanded_open_limit, limits })
+        if total > (limits.max_expanded)() as u64 {
+            return Err(FormatError::TooLarge { size: total, limit: (limits.max_expanded)() as u64 });
+        }
+        Ok(Self { zip, places, blobs: BTreeMap::new(), hydrated: 0, document: None, exceeds_expanded_open_limit, limits })
     }
 
     /// The file's own part, `document.json`, read once and kept: provisional caches and the
@@ -421,7 +518,12 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Whether the container has a part of this name.
     pub fn has_part(&self, name: &str) -> bool {
-        self.zip.index_for_name(name).is_some()
+        self.places.contains_key(name)
+    }
+
+    fn part_named(&mut self, name: &str) -> zip::result::ZipResult<zip::read::ZipFile<'_, R>> {
+        let place = *self.places.get(name).ok_or(zip::result::ZipError::FileNotFound)?;
+        self.zip.by_index(place)
     }
 
     /// The names of every part, in the container's order.
@@ -429,17 +531,20 @@ impl<R: Read + Seek> Reader<R> {
         self.zip.file_names().filter_map(|name| name.ok().map(|name| name.into_owned())).collect()
     }
 
-    /// The names of every part with each one's place in the container, in the container's order.
-    /// A name that does not decode is left out. Reading a part by its place
-    /// ([`Self::limited_part_at`]) skips the name lookup, which for a name stored without the
-    /// UTF-8 flag decodes every name in the container.
+    /// The names of every part with each one's place in the container ([`Self::limited_part_at`]),
+    /// in the container's order. A name that does not decode is left out.
     pub fn indexed_part_names(&self) -> Vec<(String, usize)> {
         self.zip.file_names().enumerate().filter_map(|(index, name)| name.ok().map(|name| (name.into_owned(), index))).collect()
     }
 
+    /// The length the directory declares for a part, before reading or decompressing it.
+    pub fn part_length(&mut self, name: &str) -> Result<u64, FormatError> {
+        self.part_named(name).map(|part| part.size()).map_err(|e| invalid(format!("required part `{name}`: {e}")))
+    }
+
     /// The part of this name, at most `limit` bytes.
     pub fn limited_part(&mut self, name: &str, limit: usize) -> Result<Vec<u8>, FormatError> {
-        let part = self.zip.by_name(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
+        let part = self.part_named(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
         read_limited(part, limit)
     }
 
@@ -449,16 +554,49 @@ impl<R: Read + Seek> Reader<R> {
         read_limited(part, limit)
     }
 
+    /// Read a part through a callback that consumes its stream to EOF. The
+    /// callback receives the part's declared uncompressed length.
+    pub fn read_part_with<T, E>(&mut self, name: &str, limit: usize, read: impl FnOnce(&mut dyn Read, usize) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<FormatError>,
+    {
+        let part = self.part_named(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
+        let expected = part.size();
+        if expected > limit as u64 {
+            return Err(invalid("part too large").into());
+        }
+        // A compressed part may expand beyond its declared size (a decompression bomb): stop
+        // one byte past it instead of at the limit.
+        let mut source = part.take(expected + 1);
+        let value = read(&mut source, expected as usize)?;
+        if source.limit() != 1 || source.read(&mut [0]).map_err(invalid)? != 0 {
+            return Err(invalid("part too large or length mismatch").into());
+        }
+        Ok(value)
+    }
+
     /// The blob `value`'s `field` names, of this extension, within its part limit.
     pub fn blob(&mut self, value: &Value, field: &str, extension: &str) -> Result<&[u8], FormatError> {
         let limit = (self.limits.part_limit)(&format!("blob.{extension}"));
         self.limited_blob(value, field, extension, limit)
     }
 
+    /// The blob named `name`, of this extension, within its part limit.
+    pub fn blob_named(&mut self, name: &str, extension: &str) -> Result<&[u8], FormatError> {
+        let limit = (self.limits.part_limit)(&format!("blob.{extension}"));
+        self.limited_blob_named(name, extension, limit)
+    }
+
     /// [`Reader::blob`] within `limit` bytes. Its hash is checked when it is first read, and every
     /// reference counts against the resolved budget.
     pub fn limited_blob(&mut self, value: &Value, field: &str, extension: &str, limit: usize) -> Result<&[u8], FormatError> {
         let name = value.get(field).and_then(Value::as_str).ok_or_else(|| invalid(format!("missing `{field}` reference")))?;
+        self.limited_blob_named(name, extension, limit)
+    }
+
+    /// [`Reader::blob_named`] within `limit` bytes. Its hash is checked when it is first read, and
+    /// every reference counts against the resolved budget.
+    pub fn limited_blob_named(&mut self, name: &str, extension: &str, limit: usize) -> Result<&[u8], FormatError> {
         let hash = name
             .strip_prefix("blobs/")
             .and_then(|n| n.strip_suffix(&format!(".{extension}")))

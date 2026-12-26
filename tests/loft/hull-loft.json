@@ -1,0 +1,719 @@
+{
+ "about": {
+  "design": "yacht-hull-10m",
+  "note": "A 10 m hull half lofted through three spline sections along two rails (#17014): the reporter's design, the sketches, planes and the surface loft as saved."
+ },
+ "commands": [
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "id": 18,
+     "least_face_piece_order": true,
+     "name": "Sketch1",
+     "plane": {
+      "base": {
+       "name": "XZ",
+       "type": "origin"
+      },
+      "type": "flipped"
+     },
+     "sketch": {
+      "constraints": [],
+      "counters": {
+       "k": 1,
+       "l": 1,
+       "p": 2,
+       "s": 1
+      },
+      "curves": [
+       {
+        "construction": false,
+        "degree": 3,
+        "id": "s1",
+        "pts": [
+         2,
+         3,
+         1
+        ],
+        "type": "spline"
+       }
+      ],
+      "points": [
+       {
+        "fixed": true,
+        "id": "origin",
+        "pos": [
+         0.0,
+         0.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "l1.end",
+        "pos": [
+         10000.0,
+         0.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p1",
+        "pos": [
+         0.0,
+         -160.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p2",
+        "pos": [
+         4880.0,
+         -600.0
+        ]
+       }
+      ]
+     },
+     "suppressed": false,
+     "type": "sketch"
+    }
+   }
+  },
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "id": 19,
+     "least_face_piece_order": true,
+     "name": "Plane1",
+     "plane": {
+      "base": {
+       "name": "YZ",
+       "type": "origin"
+      },
+      "point": {
+       "point": "l1.end",
+       "sketch": 18,
+       "type": "sketch_point"
+      },
+      "type": "through_point"
+     },
+     "suppressed": false,
+     "type": "construction_plane"
+    }
+   }
+  },
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "id": 20,
+     "least_face_piece_order": true,
+     "name": "Plane2",
+     "param_names": [
+      "d1"
+     ],
+     "plane": {
+      "base": {
+       "name": "XY",
+       "type": "origin"
+      },
+      "distance": "1200",
+      "type": "offset"
+     },
+     "suppressed": false,
+     "type": "construction_plane"
+    }
+   }
+  },
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "id": 21,
+     "least_face_piece_order": true,
+     "name": "Sketch2",
+     "plane": {
+      "feature": 20,
+      "type": "construction"
+     },
+     "sketch": {
+      "constraints": [],
+      "counters": {
+       "p": 3,
+       "s": 1
+      },
+      "curves": [
+       {
+        "construction": false,
+        "degree": 3,
+        "id": "s1",
+        "pts": [
+         1,
+         2,
+         3
+        ],
+        "type": "spline"
+       }
+      ],
+      "points": [
+       {
+        "fixed": true,
+        "id": "origin",
+        "pos": [
+         0.0,
+         0.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p1",
+        "pos": [
+         0.0,
+         73.46852648625567
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p2",
+        "pos": [
+         5000.0,
+         1650.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p3",
+        "pos": [
+         10000.0,
+         1500.0
+        ]
+       }
+      ]
+     },
+     "suppressed": false,
+     "type": "sketch"
+    }
+   }
+  },
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "id": 22,
+     "least_face_piece_order": true,
+     "name": "Sketch3",
+     "plane": {
+      "feature": 19,
+      "type": "construction"
+     },
+     "sketch": {
+      "constraints": [
+       {
+        "id": "k1",
+        "p": 2,
+        "q": 3,
+        "type": "coincident"
+       },
+       {
+        "id": "k2",
+        "l": 1,
+        "type": "horizontal"
+       },
+       {
+        "a": 1,
+        "b": 0,
+        "id": "k3",
+        "type": "tangent"
+       }
+      ],
+      "counters": {
+       "j": 3,
+       "k": 3,
+       "l": 4,
+       "p": 7,
+       "s": 1
+      },
+      "curves": [
+       {
+        "construction": false,
+        "degree": 3,
+        "id": "s1",
+        "pts": [
+         0,
+         1,
+         2
+        ],
+        "type": "spline"
+       },
+       {
+        "a": 0,
+        "b": 4,
+        "construction": true,
+        "id": "l4",
+        "type": "line"
+       }
+      ],
+      "links": [
+       {
+        "id": "j3",
+        "kind": "project",
+        "source": {
+         "point": "p3",
+         "sketch": 21,
+         "type": "sketch_point"
+        }
+       }
+      ],
+      "points": [
+       {
+        "fixed": true,
+        "id": "origin",
+        "pos": [
+         0.0,
+         0.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p3",
+        "pos": [
+         1403.0067277448377,
+         341.9896159153306
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p4",
+        "pos": [
+         1500.0,
+         1200.0
+        ]
+       },
+       {
+        "fixed": true,
+        "id": "p7",
+        "link": "j3",
+        "pos": [
+         1500.0,
+         1200.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "l4.end",
+        "pos": [
+         -160.0,
+         1.9594348786357652e-14
+        ]
+       }
+      ]
+     },
+     "suppressed": false,
+     "type": "sketch"
+    }
+   }
+  },
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "id": 23,
+     "least_face_piece_order": true,
+     "name": "Sketch4",
+     "plane": {
+      "name": "YZ",
+      "type": "origin"
+     },
+     "sketch": {
+      "constraints": [
+       {
+        "id": "k1",
+        "l": 0,
+        "type": "horizontal"
+       },
+       {
+        "id": "k5",
+        "p": 3,
+        "q": 4,
+        "type": "coincident"
+       },
+       {
+        "a": 0,
+        "b": 1,
+        "id": "k6",
+        "type": "tangent"
+       }
+      ],
+      "counters": {
+       "h": 7,
+       "j": 3,
+       "k": 6,
+       "l": 1,
+       "p": 10,
+       "s": 3
+      },
+      "curves": [
+       {
+        "a": 1,
+        "b": 2,
+        "construction": true,
+        "id": "l1",
+        "type": "line"
+       },
+       {
+        "construction": false,
+        "control": true,
+        "degree": 5,
+        "id": "s3",
+        "pts": [
+         4,
+         5,
+         6,
+         1
+        ],
+        "type": "spline"
+       },
+       {
+        "a": 4,
+        "b": 5,
+        "construction": true,
+        "id": "h5",
+        "spline_control_polygon_of": "s3",
+        "type": "line"
+       },
+       {
+        "a": 5,
+        "b": 6,
+        "construction": true,
+        "id": "h6",
+        "spline_control_polygon_of": "s3",
+        "type": "line"
+       },
+       {
+        "a": 6,
+        "b": 1,
+        "construction": true,
+        "id": "h7",
+        "spline_control_polygon_of": "s3",
+        "type": "line"
+       }
+      ],
+      "links": [
+       {
+        "id": "j1",
+        "kind": "project",
+        "source": {
+         "point": "p1",
+         "sketch": 18,
+         "type": "sketch_point"
+        }
+       },
+       {
+        "id": "j3",
+        "kind": "project",
+        "source": {
+         "point": "p1",
+         "sketch": 21,
+         "type": "sketch_point"
+        }
+       }
+      ],
+      "points": [
+       {
+        "fixed": true,
+        "id": "origin",
+        "pos": [
+         0.0,
+         0.0
+        ]
+       },
+       {
+        "fixed": true,
+        "id": "p1",
+        "link": "j1",
+        "pos": [
+         0.0,
+         -160.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "l1.end",
+        "pos": [
+         -100.0,
+         -160.0
+        ]
+       },
+       {
+        "fixed": true,
+        "id": "p7",
+        "link": "j3",
+        "pos": [
+         73.46852648625567,
+         1200.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p8",
+        "pos": [
+         73.46852648625567,
+         1200.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p9",
+        "pos": [
+         55.963416745851866,
+         -59.9165686106924
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p10",
+        "pos": [
+         49.436456481958885,
+         -160.0
+        ]
+       }
+      ]
+     },
+     "suppressed": false,
+     "type": "sketch"
+    }
+   }
+  },
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "id": 36,
+     "least_face_piece_order": true,
+     "name": "Plane4",
+     "param_names": [
+      "d2"
+     ],
+     "plane": {
+      "base": {
+       "name": "YZ",
+       "type": "origin"
+      },
+      "distance": "5000 mm",
+      "type": "offset"
+     },
+     "suppressed": false,
+     "type": "construction_plane"
+    }
+   }
+  },
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "id": 37,
+     "least_face_piece_order": true,
+     "name": "Sketch6",
+     "plane": {
+      "feature": 36,
+      "type": "construction"
+     },
+     "sketch": {
+      "constraints": [
+       {
+        "id": "k1",
+        "l": 0,
+        "type": "vertical"
+       },
+       {
+        "id": "k2",
+        "l": 1,
+        "type": "horizontal"
+       },
+       {
+        "a": 2,
+        "b": 1,
+        "id": "k3",
+        "type": "tangent"
+       },
+       {
+        "a": 2,
+        "b": 0,
+        "id": "k4",
+        "type": "tangent"
+       }
+      ],
+      "counters": {
+       "j": 2,
+       "k": 4,
+       "l": 2,
+       "p": 4,
+       "s": 1
+      },
+      "curves": [
+       {
+        "a": 2,
+        "b": 3,
+        "construction": true,
+        "id": "l1",
+        "type": "line"
+       },
+       {
+        "a": 1,
+        "b": 4,
+        "construction": true,
+        "id": "l2",
+        "type": "line"
+       },
+       {
+        "construction": false,
+        "degree": 3,
+        "id": "s1",
+        "pts": [
+         1,
+         5,
+         6,
+         2
+        ],
+        "type": "spline"
+       }
+      ],
+      "links": [
+       {
+        "id": "j1",
+        "kind": "intersect",
+        "source": {
+         "curve": "s1",
+         "sketch": 18,
+         "type": "sketch_curve"
+        }
+       },
+       {
+        "id": "j2",
+        "kind": "intersect",
+        "source": {
+         "curve": "s1",
+         "sketch": 21,
+         "type": "sketch_curve"
+        }
+       }
+      ],
+      "points": [
+       {
+        "fixed": true,
+        "id": "origin",
+        "pos": [
+         0.0,
+         0.0
+        ]
+       },
+       {
+        "fixed": true,
+        "id": "p1",
+        "link": "j1",
+        "pos": [
+         0.0,
+         -524.378317598476
+        ]
+       },
+       {
+        "fixed": true,
+        "id": "p2",
+        "link": "j2",
+        "pos": [
+         1187.1799350211795,
+         1200.0
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "l1.end",
+        "pos": [
+         1187.179935021172,
+         1699.9020411677532
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "l2.end",
+        "pos": [
+         -579.8400308243517,
+         -524.3783175984621
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p3",
+        "pos": [
+         638.6560651833474,
+         -421.88139234818084
+        ]
+       },
+       {
+        "fixed": false,
+        "id": "p4",
+        "pos": [
+         926.5359184238416,
+         -145.54937416764426
+        ]
+       }
+      ]
+     },
+     "suppressed": false,
+     "type": "sketch"
+    }
+   }
+  },
+  {
+   "command": "timeline.add",
+   "params": {
+    "feature": {
+     "body_names": [
+      "Body1"
+     ],
+     "faced": true,
+     "id": 46,
+     "name": "SurfaceLoft1",
+     "rails": [
+      {
+       "curves": [
+        "s1"
+       ],
+       "sketch": 21
+      },
+      {
+       "curves": [
+        "s1"
+       ],
+       "sketch": 18
+      }
+     ],
+     "sections": [
+      {
+       "curves": [
+        "s3"
+       ],
+       "sketch": 23
+      },
+      {
+       "curves": [
+        "s1"
+       ],
+       "sketch": 37
+      },
+      {
+       "curves": [
+        "s1"
+       ],
+       "sketch": 22
+      }
+     ],
+     "stays_surface": true,
+     "suppressed": false,
+     "type": "surface_loft"
+    }
+   }
+  }
+ ]
+}

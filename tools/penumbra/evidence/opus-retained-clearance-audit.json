@@ -1,0 +1,28 @@
+{
+  "scope": "original authoring archive reconstructed at saved shot origin, not a SolidCraft workspace image job",
+  "bodies": 511,
+  "triangles": 729874,
+  "shells": 30,
+  "placed_shells_certified": 29,
+  "placed_shells_refused_self_contact": 1,
+  "broad_phase_pairs": 136,
+  "clearance_pair_total": 131,
+  "clearance_optical_opaque": 129,
+  "clearance_optical_optical": 2,
+  "confirmed_exact_contact_optical_opaque": 3,
+  "uncertified_shell_pair_refusals": 2,
+  "other_clearance_refusals": 0,
+  "contact_query_steps_total_attempted_pairs": 5996117,
+  "runtime_contact_query_budget_comparison": 8000000,
+  "runtime_contact_query_budget_executed_end_to_end": false,
+  "largest_minimum_pair_clearance_mm": 0.002118603,
+  "shells_outside_existing_256mm_coordinate_envelope": 18,
+  "placed_audit_max_triangle_count": 100000,
+  "module_unit_tests_passed": 16,
+  "native_control_exports_unchanged": {
+    "radeon": 26,
+    "software": 26
+  },
+  "original_source_files_unchanged": true,
+  "full_opus_rendered": false
+}

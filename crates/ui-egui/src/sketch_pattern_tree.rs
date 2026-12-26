@@ -74,6 +74,7 @@ fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, patte
         }
     } else if clicked {
         let items = if app.session.active_sketch == Some(sketch) { pattern.copies } else { vec![Sel::Feature { id: sketch }] };
+        crate::browser::let_go_of_picks(app);
         let _ = app.run("select.set", json!({"items":items}));
     }
 }
@@ -81,17 +82,21 @@ fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, patte
 /// The patterns under their sketch in the Browser. `dim`: the sketch is hidden (or a placement
 /// above it), so its patterns fade with it.
 pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64, depth: usize, occurrence: Option<(u64, &[u64])>, dim: bool) {
-    for pattern in patterns(app, sketch) {
-        let key = format!("pattern:{sketch}:{}", pattern.id);
+    let patterns = patterns(app, sketch);
+    let key = |pattern: &Pattern| format!("pattern:{sketch}:{}:{}", crate::sketch_group_tree::placement_key(occurrence), pattern.id);
+    let range: Vec<(String, Vec<Sel>)> = patterns.iter().map(|p| (key(p), p.copies.clone())).collect();
+    for pattern in patterns {
+        let key = key(&pattern);
         let response = node_row(
             rows,
-            Spec { key: &key, ..Default::default() },
+            Spec { key: &key, item: true, class: crate::browser::class::SKETCH_PATTERN, ..Default::default() },
             Row { depth, icon: pattern.icon, label: &pattern.label, name: true, selected: pattern.selected, dim, ..Default::default() },
         );
         if let Some(rect) = response.rect {
             crate::scenario::publish_handle(&format!("browser:sketch-pattern:{sketch}:{}", pattern.id), rect.center());
         }
-        act(app, sketch, occurrence, pattern, response.double, response.clicked);
+        let ranged = response.clicked && !response.double && crate::sketch_group_tree::select_range(app, sketch, response.how.as_ref(), &range);
+        act(app, sketch, occurrence, pattern, response.double, response.clicked && !ranged);
     }
 }
 
@@ -177,6 +182,50 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         h.frames(3);
         assert!(crate::scenario::handle_at(&handle).is_some());
+    }
+
+    /// #39672: deleting one copy says that the pattern was released, with Undo beside it.
+    #[test]
+    fn deleting_a_copy_says_that_the_pattern_was_released() {
+        let (mut h, sketch, rectangular, _) = harness(false);
+        h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
+        let pattern = h.app.session.doc.sketch(sketch).unwrap().patterns.iter().find(|p| p.id == rectangular).unwrap().clone();
+        let copy = pattern.instances.iter().flat_map(|i| &i.curves).find(|c| *c != "source").unwrap().clone();
+        crate::delete::request(&mut h.app, json!({"items":[{"type":"sketch_curve","id":copy}]}));
+        h.settle();
+        let (said, _, error) = h.app.status.clone().expect("a status message");
+        assert!(said.contains("pattern was released") && !error && h.app.status_undo, "{said}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.sketch(sketch).unwrap().patterns.contains(&pattern), "Undo brings the pattern back");
+
+        // A check of what a delete would do changes nothing, so it says nothing of the kind.
+        let items = json!([{"type":"sketch_curve","id":copy}, {"type":"axis","name":"X"}]);
+        let steps = h.app.session.undo.len();
+        let dry = h.app.run("selection.delete", json!({"items":items,"dry_run":true})).unwrap();
+        assert!(dry.get("released_patterns").is_none(), "{dry}");
+        assert_eq!(h.app.session.undo.len(), steps);
+        let said = h.app.status.as_ref().is_some_and(|(said, ..)| said.contains("released"));
+        assert!(!h.app.status_undo && !said, "{:?}", h.app.status);
+
+        // With something that can't be deleted, both are said, and Undo stays on offer.
+        crate::delete::request(&mut h.app, json!({"items":items}));
+        h.settle();
+        let (said, _, error) = h.app.status.clone().expect("a status message");
+        assert!(said.contains("pattern was released") && said.contains("deleted; ") && !error && h.app.status_undo, "{said}");
+    }
+
+    /// #39672: a pattern with fewer copies says how many constraints and dimensions went with them.
+    #[test]
+    fn fewer_copies_say_what_went_with_them() {
+        let (mut h, sketch, rectangular, _) = harness(false);
+        h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
+        let pattern = h.app.session.doc.sketch(sketch).unwrap().patterns.iter().find(|p| p.id == rectangular).unwrap().clone();
+        let copy = pattern.instances.iter().max_by_key(|i| i.index).unwrap().curves[0].clone();
+        h.app.run("sketch.line", json!({"points":[[0,30],[5,40]],"ids":["tied"]})).unwrap();
+        h.app.run("sketch.constraint.parallel", json!({"a":"tied","b":copy})).unwrap();
+        h.app.run("sketch.pattern.rectangular", json!({"pattern":rectangular,"count":2})).unwrap();
+        let (said, _, error) = h.app.status.clone().expect("a status message");
+        assert!(said.contains("Copies of the sketch pattern were removed") && said.ends_with('1') && !error && h.app.status_undo, "{said}");
     }
 
     #[test]

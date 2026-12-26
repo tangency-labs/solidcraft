@@ -59,14 +59,14 @@ pub(super) fn snapshot_with_lens(app: &SolveApp, lens: Option<solidcraft_engine:
 fn snapshot_with_lens_override(app: &SolveApp, lens: Option<Option<solidcraft_engine::render::job::ThinLens>>) -> Result<RenderSetup, String> {
     cpu::validate_progressive_image(app)?;
     if has_unportable_bindings(app) {
-        return Err(app.tr("render.setup_runtime_unsupported").to_string());
+        return Err(tr!(app, "render.setup_runtime_unsupported").to_string());
     }
     let mut setup = draft(app)?;
     if let Some(lens) = lens {
         match &mut setup.job {
             Some(RenderJob::CpuRaytrace { options, .. }) => options.lens = lens,
             Some(RenderJob::GpuPath { options, .. }) => options.lens = lens,
-            _ => return Err(app.tr("render.shot_lens_raytrace_reason").into()),
+            _ => return Err(tr!(app, "render.shot_lens_raytrace_reason").into()),
         }
     }
     validate_snapshot(app, setup)
@@ -77,7 +77,7 @@ fn snapshot_with_lens_override(app: &SolveApp, lens: Option<Option<solidcraft_en
 pub(super) fn image_snapshot(app: &SolveApp) -> Result<RenderSetup, String> {
     cpu::validate_progressive_image(app)?;
     if has_runtime_bindings(app) {
-        return Err(app.tr("render.setup_runtime_unsupported").into());
+        return Err(tr!(app, "render.setup_runtime_unsupported").into());
     }
     let mut setup = draft(app)?;
     materials::overlay_saved(app, &mut setup)?;
@@ -87,7 +87,7 @@ pub(super) fn image_snapshot(app: &SolveApp) -> Result<RenderSetup, String> {
 fn validate_snapshot(app: &SolveApp, setup: RenderSetup) -> Result<RenderSetup, String> {
     // Preserve unsupported legacy intent visibly instead of erasing it while upgrading a setup.
     if setup.environment_rotation != 0.0 || setup.environment_intensity != 1.0 {
-        return Err(app.tr("render.setup_legacy_environment").to_string());
+        return Err(tr!(app, "render.setup_legacy_environment").to_string());
     }
     setup.validate().map_err(|error| error.to_string())?;
     if hdr::active(app).is_some_and(|target| hdr::input(app, target).embedded()) {
@@ -146,7 +146,7 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
                     },
                     hdr: if view.cpu.environment == cpu::Environment::Hdr {
                         Some(CpuHdrEnvironment {
-                            resource: view.cpu.hdr.resource().ok_or_else(|| app.tr("render.hdr_inspect_required").to_string())?,
+                            resource: view.cpu.hdr.resource().ok_or_else(|| tr!(app, "render.hdr_inspect_required").to_string())?,
                             rotation_rad: view.cpu.rotation_rad,
                             intensity: view.cpu.intensity,
                             samples: view.cpu.samples,
@@ -201,7 +201,7 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
                     },
                     hdr: if studio.environment == studio::Environment::Hdr {
                         Some(GpuHdrEnvironment {
-                            resource: studio.hdr.resource().ok_or_else(|| app.tr("render.hdr_inspect_required").to_string())?,
+                            resource: studio.hdr.resource().ok_or_else(|| tr!(app, "render.hdr_inspect_required").to_string())?,
                             rotation_rad: studio.rotation_rad,
                             intensity: studio.intensity,
                             assume_linear_srgb: studio.assume_linear_srgb,
@@ -462,7 +462,40 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
     view.draft = setup;
 }
 
-/// Compare the complete authoring source, excluding saved Render settings and drawings.
+/// Creating or undoing a user parameter group allocates from `Document.next_id` without changing
+/// model geometry or materials. Because undo keeps the engine's issued-ID floor, recreating a
+/// group can skip undone IDs in `start..later.next_id`; require the highest allocated ID to belong
+/// to a newly allocated parameter group (possibly deleted before refresh) and every newly added group in the span to be absent in
+/// `earlier`, while still rejecting unrelated `next_id` advances.
+fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current: &solidcraft_engine::doc::Document) -> bool {
+    let (earlier, later) = match source.next_id.cmp(&current.next_id) {
+        std::cmp::Ordering::Equal => return true,
+        std::cmp::Ordering::Less => (source, current),
+        std::cmp::Ordering::Greater => (current, source),
+    };
+    let Ok(start) = earlier.next_item_id() else {
+        return false;
+    };
+    let Some(last_id) = later.next_id.checked_sub(1) else {
+        return false;
+    };
+    if last_id < start {
+        return false;
+    }
+    let added_last = later.user_parameter_groups.allocated_group_id(last_id) && !earlier.user_parameter_groups.allocated_group_id(last_id);
+    if !added_last {
+        return false;
+    }
+    later
+        .user_parameter_groups
+        .groups()
+        .iter()
+        .filter(|g| g.id >= start)
+        .all(|g| g.id < later.next_id && earlier.user_parameter_groups.group(g.id).is_err())
+}
+
+/// Compare the complete authoring source, excluding saved Render settings, drawings, review
+/// pictures, modelling-only identification colours and user parameter groups.
 /// Stable body labels alone do not prove that geometry or its material is unchanged.
 pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solidcraft_engine::doc::Document>) -> bool {
     if app.session.model.is_stale() {
@@ -472,11 +505,37 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         return false;
     };
     // Exhaustive by design: adding a Document field must update this comparison.
-    // Match ergonomics bind references, including vectors and point-cloud data.
+    // Match ergonomics bind references, including vectors and point-cloud data. The names of
+    // deleted features only label error messages.
     macro_rules! compare_authoring_fields {
         ($($field:ident),* $(,)?) => {{
-            let solidcraft_engine::doc::Document { render: _, drawings: _, $($field),* } = source.as_ref();
-            true $(&& $field == &app.session.doc.$field)*
+            let solidcraft_engine::doc::Document {
+                render: _,
+                drawings: _,
+                markup_images: _,
+                identification: _,
+                view_frame: _,
+                load_warnings: _,
+                faces_renumbered: _,
+                pieces_named_before: _,
+                pieces_never_asked: _,
+                joins_saved_as_one: _,
+                weld_touches: _,
+                body_name_log: _,
+                container_generator: _,
+                kernel: _,
+                deleted_feature_names: _,
+                // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
+                kept_faces: _,
+                user_parameter_groups: _,
+                // Design notes record changes; they draw nothing.
+                design_notes: _,
+                weld_symbol_look: _,
+                next_id,
+                $($field),*
+            } = source.as_ref();
+            (*next_id == app.session.doc.next_id || group_only_next_id_change(source.as_ref(), app.session.doc.as_ref()))
+                $(&& $field == &app.session.doc.$field)*
         }};
     }
     compare_authoring_fields!(
@@ -485,20 +544,23 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         format_pending,
         name,
         units,
+        certify_geometry,
         metadata,
         params,
         text_params,
         features,
         marker,
-        next_id,
         reserved_body_names,
+        first_box_picks,
         components,
         next_component_color_index,
         occurrences,
         assembly,
+        cable_routes,
         sheet,
         plastic,
         parts,
+        gears,
         links,
         linked_bodies_left_out,
         configs,
@@ -507,9 +569,13 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         point_clouds,
         param_comments,
         materials,
+        file_materials,
         print_faces,
+        plugin_screens,
         collision_shapes,
         edgeless_bodies,
+        triangle_edge_bodies,
+        massless_bodies,
         user_materials,
         appearances,
         body_components,
@@ -518,13 +584,22 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         timeline_groups,
         browser_order,
         named_views,
+        named_selections,
         home_view,
         saved_sections,
         plane_extents,
         notes,
+        annotations,
         welds,
+        weld_standard,
+        weld_bodies,
+        weld_execution_class,
+        bend_notes,
         visibility,
+        hidden_sketch_copies,
+        weld_sequence,
         plugin_data,
+        plugin_data_omissions,
     )
 }
 
@@ -735,18 +810,18 @@ fn save_with_camera(app: &mut SolveApp, save_camera: bool) -> Result<(), String>
         let mut params = serde_json::json!({"name":name,"path":path,"expected_sha256":digest});
         match &mut setup.job {
             Some(RenderJob::CpuRaytrace { options, .. }) => {
-                let environment = options.hdr.take().ok_or_else(|| app.tr("render.hdr_inspect_required").to_string())?;
+                let environment = options.hdr.take().ok_or_else(|| tr!(app, "render.hdr_inspect_required").to_string())?;
                 params["rotation_rad"] = serde_json::json!(environment.rotation_rad);
                 params["intensity"] = serde_json::json!(environment.intensity);
                 params["samples"] = serde_json::json!(environment.samples);
             }
             Some(RenderJob::GpuPath { options, .. }) => {
-                let environment = options.hdr.take().ok_or_else(|| app.tr("render.hdr_inspect_required").to_string())?;
+                let environment = options.hdr.take().ok_or_else(|| tr!(app, "render.hdr_inspect_required").to_string())?;
                 params["rotation_rad"] = serde_json::json!(environment.rotation_rad);
                 params["intensity"] = serde_json::json!(environment.intensity);
                 params["assume_linear_srgb"] = serde_json::json!(environment.assume_linear_srgb);
             }
-            _ => return Err(app.tr("render.hdr_inspect_required").to_string()),
+            _ => return Err(tr!(app, "render.hdr_inspect_required").to_string()),
         }
         params["set"] = setup_patch(setup, save_camera)?;
         // The expected digest rejects an externally changed file before any resource/setup edit.
@@ -754,7 +829,7 @@ fn save_with_camera(app: &mut SolveApp, save_camera: bool) -> Result<(), String>
     } else {
         app.run("render.settings.set", serde_json::json!({"name":name,"set":setup_patch(setup, save_camera)?}))?;
     }
-    let setup = app.session.doc.render.setups.get(&name).cloned().ok_or_else(|| app.tr("render.setup_save_missing").to_string())?;
+    let setup = app.session.doc.render.setups.get(&name).cloned().ok_or_else(|| tr!(app, "render.setup_save_missing").to_string())?;
     if let Some((target, _, resource)) = capture {
         match target {
             hdr::Target::Cpu => app.render_workspace.view.cpu.hdr = hdr::Input::EmbeddedResource { resource },

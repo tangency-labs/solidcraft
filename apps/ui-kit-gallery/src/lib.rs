@@ -5,6 +5,9 @@
 //! (docs.solidcraft.io/kit/).
 //!
 //! The gallery is SolidCraft's own reference for contributors; it is not a library for other programs.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 mod pages;
 mod theme_panel;
@@ -19,7 +22,7 @@ pub use theme_panel::ThemeEditor;
 /// The kit's English messages, for the components that read their text through
 /// `solidcraft_ui_text` (button names, empty states, tooltips).
 static ENGLISH: solidcraft_ui_text::Catalog =
-    solidcraft_ui_text::Catalog::new("en", "English", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/locales/en.json")));
+    solidcraft_ui_text::Catalog::new("en", "English", include_str!(concat!(env!("OUT_DIR"), "/gallery-en.json")));
 
 /// Install what the kit draws with, once per process before the first frame: SolidCraft's look
 /// (icon set, glyphs, built-in themes) and the English messages.
@@ -31,6 +34,7 @@ pub fn install_tables() {
 
 /// The editable values the examples draw, kept between frames so every example is live.
 pub struct Demo {
+    described: pages::described::Example,
     pub text: String,
     pub empty: String,
     pub long: String,
@@ -64,6 +68,7 @@ pub struct Demo {
 impl Default for Demo {
     fn default() -> Self {
         Self {
+            described: Default::default(),
             text: "Bracket".into(),
             empty: String::new(),
             long: "A note that runs over more than one line,\nas a description does.".into(),
@@ -194,7 +199,12 @@ impl Gallery {
                 ui.add_space(t.space_6);
                 ui_kit::section_heading(ui, group.title());
                 for i in shown {
-                    let row = ui_kit::Row { compact: true, label: PAGES[i].title, selected: self.page == i, ..Default::default() };
+                    let row = ui_kit::Row {
+                        compact: true,
+                        label: solidcraft_ui_text::tr_by_id(PAGES[i].title),
+                        selected: self.page == i,
+                        ..Default::default()
+                    };
                     if ui_kit::tree_row(ui, egui::Id::unique(("gallery_page", PAGES[i].id)), &row).clicked {
                         self.page = i;
                         self.demo.last.clear();
@@ -216,7 +226,7 @@ pub fn show_page(ui: &mut Ui, page: &Page, demo: &mut Demo) {
     let t = Tokens::get();
     ui.set_max_width(ui.available_width().min(860.0));
     ui.label(egui::RichText::new(page.group.title()).size(t.font_small).color(t.text_dim));
-    ui.label(egui::RichText::new(page.title).size(t.font_page_heading).strong().color(t.text));
+    ui.label(egui::RichText::new(solidcraft_ui_text::tr_by_id(page.title)).size(t.font_page_heading).strong().color(t.text));
     ui.add_space(t.space_4);
     ui.label(egui::RichText::new(prose(page.what)).size(t.font_body).color(t.text));
     ui.add_space(t.space_12);
@@ -271,7 +281,7 @@ fn rules(ui: &mut Ui, title: &str, items: &[&str], mark: egui::Color32) {
 
 /// Page prose as shown: code names lose their Markdown backticks.
 fn prose(text: &str) -> String {
-    text.replace('`', "")
+    solidcraft_ui_text::tr_by_id(text).replace('`', "")
 }
 
 /// A labelled state of an example: "Default", "Disabled", "Error", "Empty".
@@ -289,7 +299,7 @@ pub fn disabled(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// The page named in the address (`#checkbox`) in the browser; none on the desktop.
+/// The page named by the browser fragment or by the desktop `--page <id>` argument.
 fn page_from_location() -> Option<usize> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -298,7 +308,12 @@ fn page_from_location() -> Option<usize> {
         PAGES.iter().position(|p| p.id == id)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    None
+    {
+        let mut args = std::env::args_os().skip(1);
+        args.find(|arg| arg == "--page")?;
+        let id = args.next()?;
+        PAGES.iter().position(|page| Some(page.id) == id.to_str())
+    }
 }
 
 /// Name the page in the address, so a link opens it.

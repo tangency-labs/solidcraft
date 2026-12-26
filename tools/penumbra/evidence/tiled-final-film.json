@@ -1,0 +1,51 @@
+{
+  "scope": "Procedural one-triangle native final-film fixture, not authored Opus or shipping Workspace.",
+  "Radeon": {
+    "pixels_checked": 4263,
+    "fractional_coverage_pixels": 142,
+    "monolithic_1x_equals_tiled": true,
+    "monolithic_sampled_grid_equals_tiled": true
+  },
+  "software_Vulkan": {
+    "pixels_checked": 4263,
+    "fractional_coverage_pixels": 142,
+    "monolithic_1x_equals_tiled": true,
+    "monolithic_sampled_grid_equals_tiled": true
+  },
+  "4k": {
+    "output": [
+      3840,
+      2160
+    ],
+    "sampled_grid": [
+      7680,
+      4320
+    ],
+    "pixels_checked": 8294400,
+    "clear": 6691930,
+    "full": 1598400,
+    "fractional_coverage": 4070,
+    "bytes": 132745587,
+    "sha256": "ec85dd1ce001eb90714fcf3e9e3d11a0e4e1c02f50c5e790e6c92cb56c0a2b57",
+    "tiles": 255,
+    "native_render_and_export_s": 0.613
+  },
+  "8k": {
+    "output": [
+      7680,
+      4320
+    ],
+    "sampled_grid": [
+      15360,
+      8640
+    ],
+    "pixels_checked": 33177600,
+    "clear": 26771681,
+    "full": 6397751,
+    "fractional_coverage": 8168,
+    "bytes": 530911347,
+    "sha256": "dbce34f8f253ee0d6c324bc0ffa33212bb9c8a9b84d638c89a6e76f0ffa42710",
+    "tiles": 1020,
+    "native_render_and_export_s": 2.278
+  }
+}

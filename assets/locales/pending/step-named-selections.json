@@ -1,0 +1,42 @@
+{
+  "en": {
+    "file_menu.step_options": "STEP options…",
+    "step_export.named_selections": "Export named selections as STEP face names",
+    "step_export.named_selections_help": "Uses face-only selections and writes all placed bodies in a flat STEP file with SolidCraft’s writer. Each face can have only one name."
+  },
+  "de": {
+    "file_menu.step_options": "STEP-Optionen…",
+    "step_export.named_selections": "Benannte Auswahlen als STEP-Flächennamen exportieren",
+    "step_export.named_selections_help": "SolidCraft verwendet reine Flächenauswahlen und schreibt alle platzierten Körper in eine flache STEP-Datei. Jede Fläche kann nur einen Namen haben."
+  },
+  "ar": {
+    "file_menu.step_options": "خيارات STEP…",
+    "step_export.named_selections": "تصدير التحديدات المسماة كأسماء أوجه STEP",
+    "step_export.named_selections_help": "يستخدم التحديدات التي تضم أوجهًا فقط، ويكتب جميع الأجسام الموضوعة في ملف STEP مسطح بأداة الكتابة الخاصة بـ SolidCraft. لا يمكن أن يكون للوجه إلا اسم واحد."
+  },
+  "he": {
+    "file_menu.step_options": "אפשרויות STEP…",
+    "step_export.named_selections": "ייצוא בחירות בעלות שם כשמות פאות ב־STEP",
+    "step_export.named_selections_help": "SolidCraft משתמש בבחירות של פאות בלבד וכותב את כל הגופים במיקומם לקובץ STEP שטוח. לכל פאה יכול להיות שם אחד בלבד."
+  },
+  "ja": {
+    "file_menu.step_options": "STEP オプション…",
+    "step_export.named_selections": "名前付き選択を STEP の面名としてエクスポート",
+    "step_export.named_selections_help": "面のみの選択を使用し、配置されたすべてのボディを SolidCraft で階層のない STEP ファイルに書き出します。各面の名前は 1 つだけです。"
+  },
+  "vi": {
+    "file_menu.step_options": "Tùy chọn STEP…",
+    "step_export.named_selections": "Xuất các vùng chọn đã đặt tên làm tên mặt STEP",
+    "step_export.named_selections_help": "SolidCraft dùng các vùng chọn chỉ chứa mặt và ghi tất cả các khối đã đặt vào một tệp STEP không phân cấp. Mỗi mặt chỉ có thể có một tên."
+  },
+  "zh": {
+    "file_menu.step_options": "STEP 选项…",
+    "step_export.named_selections": "将命名选择导出为 STEP 面名称",
+    "step_export.named_selections_help": "SolidCraft 使用仅含面的选择，将所有已放置的实体写入无层级的 STEP 文件。每个面只能有一个名称。"
+  },
+  "ko": {
+    "file_menu.step_options": "STEP 옵션…",
+    "step_export.named_selections": "명명된 선택을 STEP 면 이름으로 내보내기",
+    "step_export.named_selections_help": "SolidCraft에서 면만 포함된 선택을 사용하여 배치된 모든 바디를 계층 구조가 없는 STEP 파일에 씁니다. 각 면에는 이름을 하나만 지정할 수 있습니다."
+  }
+}

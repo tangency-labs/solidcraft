@@ -2,6 +2,7 @@
 //! own board outline in `tests/fixtures/pcb/`; expected values are worked out by hand.
 
 use super::*;
+use cad_geom::det::DetMath;
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -257,12 +258,100 @@ fn unreadable_files_are_refused_with_a_reason() {
     // Coordinates past a kilometre or with absurd digit counts.
     assert!(refusal("%FSLAX66Y66*%%MOIN*%G01*X0Y0D02*X999999999999D01*M02*").contains("kilometre"));
     assert!(refusal("%FSLAX46Y46*%%MOMM*%X99999999999999999999999Y1D02*M02*").contains("digits"));
-    // More than 6 decimals, X and Y in different formats, incremental mode by G91.
+    // More than 6 decimals, X and Y in different formats. (Incremental mode by G91 is read:
+    // `g91_switches_to_incremental_coordinates_and_g90_back`.)
     assert!(refusal("%FSLAX17Y17*%%MOMM*%X1Y1D02*M02*").contains("at most 6 decimals"));
     assert!(refusal("%FSLAX46Y36*%").contains("different numbers of digits"));
-    assert!(refusal("%FSLAX46Y46*%G91*").contains("G91"));
     let big = " ".repeat(MAX_DRAWING_BYTES + 1);
     assert!(refusal(&big).contains("too large"));
+}
+
+#[test]
+fn g91_switches_to_incremental_coordinates_and_g90_back() {
+    let o = read("%FSLAX46Y46*%%MOMM*%G01*X1000000Y0D02*G91*X1000000Y0D01*X0Y1000000D01*G90*X0Y0D01*M02*");
+    assert_eq!(o.geom, vec![Geom2::Line(p(1.0, 0.0), p(2.0, 0.0)), Geom2::Line(p(2.0, 0.0), p(2.0, 1.0)), Geom2::Line(p(2.0, 1.0), p(0.0, 0.0))]);
+    assert!(has_warning(&o, "G91"), "{:?}", o.warnings);
+    // G91 written in the same block as the draw it applies to, and an arc by its offsets.
+    let o = read("%FSLAX46Y46*%%MOMM*%G75*X1000000Y0D02*G91G03X-2000000Y0I-1000000J0D01*M02*");
+    assert_eq!(o.geom, vec![Geom2::Arc { c: p(0.0, 0.0), a: p(1.0, 0.0), b: p(-1.0, 0.0) }]);
+    // A circle by its offsets alone straight after G91 → G90 ends where it starts (X = 12 mm,
+    // reached incrementally), not at the last raw X (2 mm).
+    let o = read("%FSLAX46Y46*%%MOMM*%G75*G01*X10000000Y0D02*G91*X2000000Y0D01*G90*G03I-1000000J0D01*M02*");
+    assert_eq!(o.geom, vec![Geom2::Line(p(10.0, 0.0), p(12.0, 0.0)), Geom2::Circle(p(11.0, 0.0), 1.0)]);
+    // A block of offsets alone that is skipped (D04 selects nothing) leaves the next operation's
+    // own X as it is: from (1, 0) the line goes to (2, 1).
+    let o = read("%FSLAX46Y46*%%MOMM*%G01*X1000000Y0D02*I1000000D04*X2000000Y1000000D01*M02*");
+    assert_eq!(o.geom, vec![Geom2::Line(p(1.0, 0.0), p(2.0, 1.0))]);
+}
+
+#[test]
+fn step_and_repeat_places_its_block_at_every_position() {
+    // A 1 mm line, three across 10 mm apart and two up 5 mm apart.
+    let o = read("%FSLAX46Y46*%%MOMM*%G01*%SRX3Y2I10J5*%X0Y0D02*X1000000Y0D01*%SR*%M02*");
+    let mut starts: Vec<(f64, f64)> = o
+        .geom
+        .iter()
+        .map(|g| {
+            if let Geom2::Line(a, b) = g {
+                assert!((b.x - a.x - 1.0).abs() < 1e-12);
+                (a.x, a.y)
+            } else {
+                panic!("{g:?}")
+            }
+        })
+        .collect();
+    starts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(starts, vec![(0.0, 0.0), (0.0, 5.0), (10.0, 0.0), (10.0, 5.0), (20.0, 0.0), (20.0, 5.0)]);
+    assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+    // Distances in inches; what comes after the block's end is drawn once; a block left open at
+    // the end is placed anyway, with a warning.
+    let o = read("%FSLAX24Y24*%%MOIN*%G01*%SRX2Y1I1J0*%X0Y0D02*X10000Y0D01*%SR*%X0Y10000D02*X10000Y10000D01*M02*");
+    assert_eq!(o.geom.len(), 3, "{:?}", o.geom);
+    assert!(o.geom.contains(&Geom2::Line(p(25.4, 0.0), p(50.8, 0.0))), "{:?}", o.geom);
+    let o = read("%FSLAX46Y46*%%MOMM*%G01*%SRX2Y1I3J0*%X0Y0D02*X1000000Y0D01*M02*");
+    assert_eq!(o.geom.len(), 2);
+    assert!(has_warning(&o, "step and repeat"), "{:?}", o.warnings);
+    // An image layer: two pads 5 mm apart cover twice one pad.
+    let l = layer("%ADD10C,1*%D10*%SRX2Y1I5J0*%X0Y0D03*%SR*%");
+    assert_eq!(l.loops.len(), 2, "{:?}", l.loops);
+    let total: f64 = l.loops.iter().map(|x| loop_area(x).abs()).sum();
+    assert!((total - 2.0 * std::f64::consts::PI * 0.25).abs() < 1e-9, "{total}");
+    // A grid too big for the reader is refused, not filled.
+    assert!(refusal("%FSLAX46Y46*%%MOMM*%G01*%SRX99999Y99999I1J1*%X0Y0D02*X1000000Y0D01*%SR*%M02*").contains("step and repeat"));
+    assert!(refusal("%FSLAX46Y46*%%MOMM*%G01*%SRX9Y1I999999J1*%X0Y0D02*X1000000Y0D01*%SR*%M02*").contains("kilometre"));
+    // The limit holds for the whole layer, not per block. A region of 1001 segments repeated so
+    // often that it makes three quarters of the limit is within it alone; a second such block
+    // passes the limit and is refused before its copies are made (read without the area build).
+    let mut region = String::from("%ADD10C,1*%D10*G01*G36*X0Y0D02*");
+    for k in 1..=1000 {
+        region.push_str(&format!("X{}Y{}D01*", k * 1000, (k % 2) * 1000));
+    }
+    region.push_str("X0Y0D01*G37*");
+    let block = format!("%SRX{}Y1I10J0*%{region}%SR*%", MAX_ENTITIES * 3 / 4 / 1001);
+    assert!(super::read(&format!("{LAYER_HEAD}{block}M02*"), true).is_ok());
+    match super::read(&format!("{LAYER_HEAD}{block}{block}M02*"), true) {
+        Ok(r) => panic!("expected a refusal, got {} objects", r.items.len()),
+        Err(e) => assert!(e.to_string().contains("step and repeat"), "{e}"),
+    }
+    // A region drawn once is one object, as on main, so a layer with no `%SR%` is never refused
+    // for the segments of its regions; a block's copies still count every segment. A region of
+    // 6/10 of the limit drawn once and one of 1/4 repeated twice are one object plus half the
+    // limit: within it, like the large region and the block alone, or the large region with 1/5
+    // repeated twice.
+    let region = |n: usize| {
+        let mut r = String::from("G36*X0Y0D02*");
+        for k in 1..n {
+            r.push_str(&format!("X{}Y{}D01*", k * 1000, (k % 2) * 1000));
+        }
+        r.push_str("X0Y0D01*G37*");
+        r
+    };
+    let (big, half, less) = (region(MAX_ENTITIES * 6 / 10), region(MAX_ENTITIES / 4), region(MAX_ENTITIES / 5));
+    let head = format!("{LAYER_HEAD}%ADD10C,1*%D10*G01*");
+    assert!(super::read(&format!("{head}{big}M02*"), true).is_ok());
+    assert!(super::read(&format!("{head}%SRX2Y1I10J0*%{half}%SR*%M02*"), true).is_ok());
+    assert!(super::read(&format!("{head}{big}%SRX2Y1I10J0*%{less}%SR*%M02*"), true).is_ok());
+    assert!(super::read(&format!("{head}{big}%SRX2Y1I10J0*%{half}%SR*%M02*"), true).is_ok());
 }
 
 #[test]
@@ -524,9 +613,9 @@ fn loop_area(l: &[Geom2]) -> f64 {
         let (a, b, bulge_area) = match *g {
             Geom2::Line(a, b) => (a, b, 0.0),
             Geom2::Arc { c, a, b } => {
-                let r = (a.x - c.x).hypot(a.y - c.y);
-                let sweep = ((b.y - c.y).atan2(b.x - c.x) - (a.y - c.y).atan2(a.x - c.x)).rem_euclid(std::f64::consts::TAU);
-                (a, b, r * r / 2.0 * (sweep - sweep.sin()))
+                let r = (a.x - c.x).det_hypot(a.y - c.y);
+                let sweep = ((b.y - c.y).det_atan2(b.x - c.x) - (a.y - c.y).det_atan2(a.x - c.x)).rem_euclid(std::f64::consts::TAU);
+                (a, b, r * r / 2.0 * (sweep - sweep.det_sin()))
             }
             _ => continue,
         };
@@ -570,6 +659,49 @@ fn clear_polarity_cuts_a_hole() {
     assert!((covered(&l) - (100.0 - std::f64::consts::PI)).abs() < 1e-9, "{}", covered(&l));
 }
 
+/// A 10 by 10 copper square.
+const SQUARE: &str = "G36*X0Y0D02*G01*X10000000Y0D01*Y10000000D01*X0D01*Y0D01*G37*";
+
+/// Checks the area inside each contour of the layer `body` draws, largest first.
+fn assert_loop_areas(body: &str, want: &[f64]) {
+    let l = layer(body);
+    let mut areas: Vec<f64> = l.loops.iter().map(|x| loop_area(x).abs()).collect();
+    areas.sort_by(|a, b| b.total_cmp(a));
+    assert_eq!(areas.len(), want.len(), "{body}: {areas:?}");
+    for (a, w) in areas.iter().zip(want) {
+        assert!((a - w).abs() < 1e-9, "{body}: {areas:?} vs {want:?}");
+    }
+    assert!(l.warnings.is_empty(), "{body}: {:?}", l.warnings);
+}
+
+#[test]
+fn a_clear_shape_with_a_hole_leaves_the_copper_in_its_hole() {
+    let pi = std::f64::consts::PI;
+    // The square, the clear shape's edge of radius 2, and the island of radius 1 in its hole.
+    let island = [100.0, 4.0 * pi, pi];
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,4X2*%D10*X5000000Y5000000D03*"), &island);
+    // The same ring drawn as a full circle of radius 1.5 with a round aperture of 1.
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,1*%D10*G75*X6500000Y5000000D02*G03*X6500000Y5000000I-1500000J0D01*"), &island);
+    // Without a hole, nothing stays.
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,4*%D10*X5000000Y5000000D03*"), &island[..2]);
+}
+
+#[test]
+fn the_copper_in_a_clear_shapes_hole_is_what_was_there() {
+    let pi = std::f64::consts::PI;
+    // The copper already has a hole of radius 0.5 there: the island keeps it.
+    assert_loop_areas(
+        &format!("{SQUARE}%LPC*%%ADD10C,4X2*%%ADD11C,1*%D11*X5000000Y5000000D03*D10*X5000000Y5000000D03*"),
+        &[100.0, 4.0 * pi, pi, 0.25 * pi],
+    );
+    // Centred on the square's edge: half of the ring is over copper, and half of its hole.
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,4X2*%D10*X0Y5000000D03*"), &[100.0 - 2.0 * pi, 0.5 * pi]);
+    // A pad of its own that lies wholly in the hole stays as it is.
+    assert_loop_areas("%ADD10C,4X2*%%ADD11C,1*%D11*X5000000Y5000000D03*%LPC*%D10*X5000000Y5000000D03*", &[0.25 * pi]);
+    // No copper under the hole: nothing comes back.
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,4X2*%%ADD11C,3*%D11*X5000000Y5000000D03*D10*X5000000Y5000000D03*"), &[100.0, 4.0 * pi]);
+}
+
 #[test]
 fn a_region_reaching_its_hole_by_a_cut_in_line_has_a_hole() {
     // Outer square, in to the inner square along y = 3, round it the other way, and back out.
@@ -592,7 +724,7 @@ fn an_aperture_macro_with_expressions_and_an_erasing_primitive() {
 fn a_circle_drawn_with_a_round_aperture_is_a_ring() {
     let l = layer("%ADD10C,0.2*%D10*X2000000Y0D02*G03*X2000000Y0I-2000000J0D01*");
     assert_eq!(l.loops.len(), 2, "{:?}", l.loops);
-    let want = std::f64::consts::PI * (2.1f64.powi(2) - 1.9f64.powi(2));
+    let want = std::f64::consts::PI * (2.1f64.det_powi(2) - 1.9f64.det_powi(2));
     assert!((covered(&l) - want).abs() < 1e-9, "{} vs {want}", covered(&l));
 }
 
@@ -614,10 +746,25 @@ fn polygon_macro(n: usize) -> String {
     let mut m = format!("%AMPOLY*4,1,{n}");
     for k in 0..=n {
         let t = std::f64::consts::TAU * (k % n) as f64 / n as f64;
-        m.push_str(&format!(",{:.6},{:.6}", t.cos(), t.sin()));
+        m.push_str(&format!(",{:.6},{:.6}", t.det_cos(), t.det_sin()));
     }
     m.push_str(",0*%");
     m
+}
+
+#[test]
+fn a_macro_outline_that_gives_fewer_points_than_it_claims_is_skipped() {
+    // A triangle claiming 10,000 points: building the 9,997 it leaves out took half a second per
+    // definition for 4,000 such primitives, whatever the file's size.
+    let l = layer("%AMT*4,1,10000,0,0,1,0,1,1,0*%%ADD10T*%D10*X0Y0D03*");
+    assert!(l.loops.is_empty(), "{:?}", l.loops);
+    assert!(l.warnings.iter().any(|w| w.contains("outline needs 10001 points and lists 3")), "{:?}", l.warnings);
+    // The same triangle listing all its points, with and without its rotation, is drawn.
+    for outline in ["4,1,3,0,0,1,0,1,1,0,0,0", "4,1,3,0,0,1,0,1,1,0,0"] {
+        let l = layer(&format!("%AMT*{outline}*%%ADD10T*%D10*X0Y0D03*"));
+        assert_eq!(l.loops.len(), 1, "{outline}: {:?}", l.warnings);
+        assert!((covered(&l) - 0.5).abs() < 1e-9, "{outline}: {}", covered(&l));
+    }
 }
 
 #[test]
@@ -648,4 +795,92 @@ fn aperture_shapes_that_keep_too_many_corners_together_are_refused() {
     assert_eq!(l.loops.len(), 1, "{:?}", l.warnings);
     let e = layer_refusal(&format!("{mac}{}D10*X0Y0D03*", defs(fit + 1)));
     assert!(e.contains(&format!("more than {MAX_APERTURE_VERTICES} corners")), "{e}");
+}
+
+#[test]
+fn gerber_x2_drill_reads_hits_slots_arcs_plating_and_warns_on_unsupported() {
+    let text = "\
+%TF.FileFunction,Plated,1,2,PTH,Drill*%
+%FSLAX46Y46*%
+%MOMM*%
+%TA.AperFunction,Plated,PTH,ViaDrill*%
+%ADD10C,0.3*%
+%TA.AperFunction,Plated,PTH,ComponentDrill*%
+%ADD11C,1.0*%
+%TD.AperFunction*%
+%ADD12C,2.0*%
+%TA.AperFunction,NonPlated,NPTH,MechanicalDrill*%
+%ADD13R,1.0X2.0*%
+D10*
+X5000000Y5000000D03*
+D11*
+X10000000Y5000000D03*
+G01*
+X12000000Y5000000D02*
+X15000000Y5000000D01*
+X16000000Y5000000D02*
+X16000000Y5000000D01*
+G75*
+X18000000Y8000000D02*
+G02X20000000Y6000000I0J-2000000D01*
+D12*
+X4000000Y8000000D03*
+D13*
+X6000000Y8000000D03*
+G36*
+G01*
+X0Y0D02*
+X1000000Y0D01*
+G37*
+%LPC*%
+X1000000Y1000000D03*
+M02*
+";
+    let d = read_gerber_drills(text).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        d.hits,
+        vec![
+            DrillHit { at: p(5.0, 5.0), diameter: 0.3, plated: Some(true), via: Some(true) },
+            DrillHit { at: p(10.0, 5.0), diameter: 1.0, plated: Some(true), via: Some(false) },
+            DrillHit { at: p(16.0, 5.0), diameter: 1.0, plated: Some(true), via: Some(false) },
+            DrillHit { at: p(4.0, 8.0), diameter: 2.0, plated: Some(true), via: None },
+        ]
+    );
+    assert_eq!(d.slots, vec![DrillSlot { a: p(12.0, 5.0), b: p(15.0, 5.0), diameter: 1.0, plated: Some(true) }]);
+    // Clockwise arc from (18, 8) to (20, 6) about (18, 6) is stored counter-clockwise from (20, 6) to (18, 8).
+    assert_eq!(d.arcs, vec![DrillArc { c: p(18.0, 6.0), a: p(20.0, 6.0), b: p(18.0, 8.0), diameter: 1.0, plated: Some(true) }]);
+    assert!(d.warnings.iter().any(|w| w.contains("non-round aperture D13")), "{:?}", d.warnings);
+    assert!(d.warnings.iter().any(|w| w.contains("Regions")), "{:?}", d.warnings);
+    assert!(d.warnings.iter().any(|w| w.contains("Clear polarity")), "{:?}", d.warnings);
+    assert!(d.hits.iter().all(|h| h.at != p(1.0, 1.0)), "clear-polarity flash must be skipped: {:?}", d.hits);
+}
+
+#[test]
+fn gerber_x2_drill_supports_inches_and_step_and_repeat() {
+    let text = "\
+%TF.FileFunction,NonPlated,1,2,NPTH,Drill*%
+%FSLAX24Y24*%
+%MOIN*%
+%ADD10C,0.1000*%
+D10*
+%SRX2Y1I0.5J0*%
+X1000Y2000D03*
+%SR*%
+M02*
+";
+    let d = read_gerber_drills(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+    assert_eq!(d.hits.len(), 2);
+    assert!((d.hits[0].at.x - 2.54).abs() < 1e-9 && (d.hits[0].at.y - 5.08).abs() < 1e-9);
+    assert!((d.hits[1].at.x - 15.24).abs() < 1e-9 && (d.hits[1].at.y - 5.08).abs() < 1e-9);
+    assert!((d.hits[0].diameter - 2.54).abs() < 1e-9);
+    assert_eq!(d.hits[0].plated, Some(false));
+    assert_eq!(d.hits[1].plated, Some(false));
+}
+
+#[test]
+fn every_pattern_of_the_vendored_parser_compiles() {
+    // vendor/gerber_parser builds its patterns on first use, where lazy-regex checked them when
+    // the crate compiled; a pattern that does not build fails here instead of in a parse.
+    assert!(gerber_parser::every_pattern_compiles());
 }

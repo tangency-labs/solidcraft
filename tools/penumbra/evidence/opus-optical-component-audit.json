@@ -1,0 +1,27 @@
+{
+  "pairs": 134,
+  "noncontact_certificates_consumed": 129,
+  "surface_contact_or_uncertain_pairs_skipped": 3,
+  "unqualified_optical_shell_pairs_skipped": 2,
+  "outside_both": 129,
+  "embedded_both": 0,
+  "mixed_both": 0,
+  "unresolved_or_disagreement": 0,
+  "component_checks_out_in_unresolved": {
+    "f64": [
+      607,
+      0,
+      0
+    ],
+    "f32": [
+      607,
+      0,
+      0
+    ]
+  },
+  "placed_shell_precisions_certified": 52,
+  "placed_shell_precisions_refused": 2,
+  "units_passed": 14,
+  "same_precision_inputs_are_bound_by_sha256": true,
+  "runtime_admission_changed": false
+}

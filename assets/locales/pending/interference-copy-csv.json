@@ -1,0 +1,38 @@
+{
+  "en": {
+    "dialog.interference_copy_csv": "Copy as CSV",
+    "dialog.interference_csv_copied": "Interference results copied as CSV"
+  },
+  "ar": {
+    "dialog.interference_copy_csv": "نسخ بصيغة CSV",
+    "dialog.interference_csv_copied": "تم نسخ نتائج التداخل بصيغة CSV"
+  },
+  "de": {
+    "dialog.interference_copy_csv": "Als CSV kopieren",
+    "dialog.interference_csv_copied": "Kollisionsergebnisse als CSV kopiert"
+  },
+  "es": {
+    "dialog.interference_copy_csv": "Copiar como CSV",
+    "dialog.interference_csv_copied": "Resultados de interferencia copiados como CSV"
+  },
+  "fr": {
+    "dialog.interference_copy_csv": "Copier en CSV",
+    "dialog.interference_csv_copied": "Résultats d’interférence copiés en CSV"
+  },
+  "he": {
+    "dialog.interference_copy_csv": "העתקה כ-CSV",
+    "dialog.interference_csv_copied": "תוצאות ההתנגשות הועתקו כ-CSV"
+  },
+  "ja": {
+    "dialog.interference_copy_csv": "CSV としてコピー",
+    "dialog.interference_csv_copied": "干渉の結果を CSV としてコピーしました"
+  },
+  "vi": {
+    "dialog.interference_copy_csv": "Sao chép dạng CSV",
+    "dialog.interference_csv_copied": "Đã sao chép kết quả giao thoa dạng CSV"
+  },
+  "zh": {
+    "dialog.interference_copy_csv": "复制为 CSV",
+    "dialog.interference_csv_copied": "已将干涉结果复制为 CSV"
+  }
+}

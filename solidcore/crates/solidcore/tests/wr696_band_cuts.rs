@@ -28,6 +28,7 @@ use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::math::Vec3;
 use solidcore::primitive::api_curves as curves;
@@ -69,8 +70,22 @@ struct Refusal {
 /// `xsect`: 1 a round, 0 a chamfer (a linear section); `r` the ball's radius (a chamfer's
 /// setback on this square edge).
 fn blend(k: &mut Kernel, b: &mut Brep, at: Point3, r: f64, xsect: u32) -> Result<(), Refusal> {
+    blend_keeping(k, b, at, r, xsect, true)
+}
+
+/// [`blend`], its lone round keeping the far edges of faces it is bigger than as `keep_edges`
+/// says (off: rolling past, how fillets saved before #30466 build).
+fn blend_keeping(
+    k: &mut Kernel,
+    b: &mut Brep,
+    at: Point3,
+    r: f64,
+    xsect: u32,
+    keep_edges: bool,
+) -> Result<(), Refusal> {
     let e = pick(k, b, at);
     let mut session = FilletSession::new(k, b).unwrap();
+    session.set_keep_edges(keep_edges);
     session
         .prepare_constant_radius_edges(k, &[e], r, xsect, 2, 0.0)
         .unwrap();
@@ -95,35 +110,33 @@ fn bridged_block(k: &mut Kernel) -> Brep {
     boolean_difference(k, block, slot).unwrap()
 }
 
-/// Rounded r9 the round takes all of the bridge: refused naming where
-/// `d(9) = r - sqrt(2 r - 1) = 4`, `r = 5 + 2 sqrt 2`; the fit is that less a thousand
-/// edge tolerances of 1e-5. The fork's build: "a radius below 7.828427 keeps it whole",
-/// fit 7.8184271464117412 (2.2e-8 over the closed form's).
+/// Rounded r9, past the 4 deep top: the round keeps the top's back edge
+/// ([`round_keeping_the_back_edge`]), so it no longer takes all of the bridge (built on the
+/// top continued past its back edge, it did, and was refused naming 7.828427). One piece,
+/// the closed form to 1e-9.
 #[test]
-fn a_round_through_a_bridge_is_refused_naming_the_radius_that_keeps_it_whole() {
-    let mut k = kernel();
-    // the round on the continued wall, trimmed at its crease
-    let mut b = bridged_block(&mut k);
-    let refusal = blend(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 9.0, 1).expect_err("refused");
-    eprintln!("{} fit {:?}", refusal.comment, refusal.fit);
-    assert_eq!(refusal.reason, Some(NoRoomReason::CutsThePart));
-    assert_eq!(
-        refusal.comment,
-        "Fillet Error: the round would take all of the part between its rails along the edge and cut it into pieces: a radius below 7.828427 keeps it whole"
-    );
-    let (fit, kind, on_edge) = refusal.fit.expect("a fit");
-    assert_eq!(kind, FitKind::Radius);
-    assert!(on_edge);
-    let closed = 5.0 + 2.0 * 2.0_f64.sqrt() - 0.01;
-    // the bound is judged at 32 sections and found by 40 bisections: within 1e-8 of it
+fn a_round_past_the_top_keeps_the_bridge_s_back_edge() {
+    let v = built_volume(9.0, 1);
+    let closed = round_keeping_the_back_edge(9.0);
     assert!(
-        (fit - closed).abs() <= 1e-8 * closed,
-        "{fit} vs closed form {closed}"
+        (v - closed).abs() <= 1e-9 * closed,
+        "{v} vs closed form {closed}"
     );
-    assert!(
-        (fit - 7.8184271464117412).abs() <= 1e-12 * fit,
-        "{fit} vs fork"
-    );
+}
+
+/// The bridged block's top front edge rounded `r`, keeping the top's back edge (#30466,
+/// `docs/generic-blend.md` §3.4): in the section (y, z) the ball is tangent to the front
+/// y = 0 and passes through the back top edge (4, 10), its centre (r, 10 - xc) with
+/// xc = sqrt(r² - (r - 4)²). It takes `y < r - sqrt(r² - (z - 10 + xc)²)` over the
+/// 16 of full section (`r xc - ∫₀^xc sqrt(r² - u²) du`) and the same between z = 9 and 10
+/// over the 4 of bridge, so the bridge always keeps its back edge.
+fn round_keeping_the_back_edge(r: f64) -> f64 {
+    let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r)) / 2.0;
+    let xc = (r * r - (r - 4.0) * (r - 4.0)).sqrt();
+    let u0 = xc - 1.0;
+    let full = r * xc - q(xc);
+    let bridge = r * (xc - u0) - (q(xc) - q(u0));
+    656.0 - 16.0 * full - 4.0 * bridge
 }
 
 /// Chamfered 6 the plane takes all of the bridge: refused naming the setback 5 at which it
@@ -166,7 +179,6 @@ fn volume(k: &Kernel, b: &mut Brep) -> f64 {
 /// manifold solid in one piece (the outside and one solid region), its volume.
 fn built_volume(r: f64, xsect: u32) -> f64 {
     let mut k = kernel();
-    // the round on the continued wall, trimmed at its crease
     let mut b = bridged_block(&mut k);
     if let Err(refusal) = blend(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), r, xsect) {
         panic!("r {r} refused: {}", refusal.comment);
@@ -179,24 +191,17 @@ fn built_volume(r: f64, xsect: u32) -> f64 {
     volume(&k, &mut b)
 }
 
-/// Rounded r6, wider than the 4 deep top: its contact line on the top lies past the back
-/// and the one on the front, at z = 4, crosses the slot's opening; the bridge keeps a strip.
-/// The round takes `y < d(z) = 6 - sqrt(36 - (z - 4)^2)`, at most the depth 4 (reached at
-/// `z = 4 + sqrt 32`): with `G(t) = 6 t - (t/2) sqrt(36 - t^2) - 18 asin(t/6)` the full
-/// section loses `G(sqrt 32) + 4 (6 - sqrt 32)` and the bridge's that less `G(5)` (its
-/// z < 9 is the slot), over 16 and 4 of the length (fork c1905d0,
-/// `scenario_round_past_the_rim_over_an_opening`, to 1e-7).
+/// Rounded r6, wider than the 4 deep top: it keeps the top's back edge
+/// ([`round_keeping_the_back_edge`]); its contact line on the front, at z = 10 - sqrt 32,
+/// crosses the slot's opening, and the bridge keeps its back. (Built on the top continued
+/// past its back edge, it took `y < 6 - sqrt(36 - (z - 4)^2)` instead, 521.914080948960.)
 #[test]
 fn a_round_past_the_rim_over_the_opening_keeps_the_bridge() {
-    let g = |t: f64| 6.0 * t - 0.5 * t * (36.0 - t * t).sqrt() - 18.0 * (t / 6.0).asin();
-    let q = 32.0_f64.sqrt();
-    let full = g(q) + 4.0 * (6.0 - q);
-    let bridge = full - g(5.0);
-    let closed = 656.0 - (16.0 * full + 4.0 * bridge);
+    let closed = round_keeping_the_back_edge(6.0);
     let v = built_volume(6.0, 1);
     eprintln!("round r6: {v:.12} vs {closed:.12}");
     assert!(
-        (v - closed).abs() <= 1e-7 * closed,
+        (v - closed).abs() <= 1e-9 * closed,
         "{v} vs closed form {closed}"
     );
 }
@@ -250,7 +255,7 @@ fn a_round_on_a_sheet_has_no_part_to_cut() {
 /// `(1 - pi/4) 0.5^2` with `c = 0.5 (10 - 3 pi) / (12 - 3 pi)`, or `0.5^2 / 2` with
 /// `c = 0.5 / 3`.
 ///
-/// A round that does cut its part still intersects it (the bridge of the tests above).
+/// A chamfer that does cut its part still intersects it (the bridge of the tests above).
 #[test]
 fn rims_that_cannot_cut_or_break_through_run_no_intersection() {
     use std::f64::consts::PI;
@@ -287,7 +292,313 @@ fn rims_that_cannot_cut_or_break_through_run_no_intersection() {
     let mut k = kernel();
     let mut b = bridged_block(&mut k);
     k.work_counters.reset();
-    assert!(blend(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 9.0, 1).is_err());
+    assert!(blend(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 6.0, 0).is_err());
     assert!(k.work_counters.band_edge_solves() > 0);
     assert!(k.work_counters.band_face_solves() > 0);
+}
+
+/// Tangency tests of rims chamfered 0.5 on a 40 x 40 x 10 plate with `n` x `n` holes of
+/// radius 2 at pitch `40 / n`, and the chamfered volume against Pappus's (as above).
+fn holed_plate_rim_tangency_tests(n: u32) -> u64 {
+    chamfered_holed_plate(n, 40.0)
+        .work_counters
+        .tangent_rollover_tests()
+}
+
+/// The kernel, with its work counts of the chamfer alone, after rims of a `side` x `side` x 10
+/// plate with `n` x `n` holes of radius 2 at pitch `side / n` are chamfered 0.5 in one call,
+/// the chamfered volume checked against Pappus's (as above).
+/// #6478: before each face it shrinks and each solver face it builds, a blend gives the objects
+/// of its fillet body their notification records, and visits only the objects added since the
+/// last time (`seed_records_since`), not every object of the body. The rims of plates of 4 x 4
+/// and 8 x 8 holes at an 8 mm pitch are chamfered (volume checked in `chamfered_holed_plate`),
+/// and the records visited grow with the holes: 5,995 and 23,947, under 400 per hole. With the
+/// full seed before each edit they were 16,916 and 201,308 (16,916 > 6,400 fails at the first
+/// plate), growing with the square of the holes.
+#[test]
+fn blend_edits_seed_the_records_of_new_objects_only() {
+    for n in [4, 8] {
+        let visits = chamfered_holed_plate(n, 8.0 * f64::from(n))
+            .work_counters
+            .fillet_record_visits();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: {visits} records visited");
+        assert!(visits > 0, "{n} x {n}: no record was seeded");
+        assert!(
+            visits <= 400 * holes,
+            "{n} x {n}: {visits} records visited, over 400 for each of the {holes} holes"
+        );
+    }
+}
+
+/// #6478: a blend's roll-over pass lists each face's edges once and keeps its smooth ones, so a
+/// round beside the plate's top face reads only those (none, for rims at right angles), not all
+/// the face's edges for every round. The rims of plates of 4 x 4 and 8 x 8 holes at an 8 mm
+/// pitch are chamfered (volume checked in `chamfered_holed_plate`): 68 and 260 edges listed,
+/// under 5 per hole, with the same tangency tests as before (52 and 196). Listing the face for
+/// each round, as before, lists 736 and 9,088 (736 > 80 fails at the first plate), growing with
+/// the square of the holes.
+#[test]
+fn rounds_beside_a_face_of_many_holes_list_its_edges_once() {
+    for n in [4, 8] {
+        let k = chamfered_holed_plate(n, 8.0 * f64::from(n));
+        let listed = k.work_counters.rollover_edge_visits();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: {listed} edges listed");
+        assert!(listed > 0, "{n} x {n}: no face was listed");
+        assert!(
+            listed <= 5 * holes,
+            "{n} x {n}: {listed} edges listed, over 5 for each of the {holes} holes"
+        );
+    }
+}
+
+fn chamfered_holed_plate(n: u32, side: f64) -> Kernel {
+    use std::f64::consts::PI;
+    let pitch = side / f64::from(n);
+    let mut k = kernel();
+    let mut b = create_box(&mut k, Point3::ZERO, side, side, 10.0).unwrap();
+    let mut rims = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (pitch * (f64::from(i) + 0.5), pitch * (f64::from(j) + 0.5));
+            let hole = create_cylinder(&mut k, Point3::new(x, y, -1.0), 2.0, 12.0).unwrap();
+            b = boolean_difference(&mut k, b, hole).unwrap();
+            rims.push(Point3::new(x + 2.0, y, 10.0));
+        }
+    }
+    let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+    k.work_counters.reset();
+    let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &edges, 0.5, 0, 2, 0.0)
+        .unwrap();
+    let done = session.do_fillet(&mut k);
+    assert!(done.is_ok(), "{done:?}: {}", session.error_info().comment);
+    drop(session);
+    let holes = f64::from(n * n);
+    let want =
+        side * side * 10.0 - holes * (PI * 4.0 * 10.0 + 0.125 * 2.0 * PI * (2.0 + 0.5 / 3.0));
+    let v = volume(&k, &mut b);
+    assert!((v - want).abs() <= 1e-7 * want, "{n} x {n}: {v} vs {want}");
+    k
+}
+
+/// #6478: each round's rollover check asks every edge of the faces beside its rails whether
+/// those faces meet tangentially there, and the plate's top lies beside every rim. Each edge
+/// is now asked once for all the rounds of a pass, so four times the rims make about four
+/// times the tests; asked again by each round, they made sixteen times (a 408-hole plate's
+/// chamfer asked the same 1632 rim edges for each of its 408 rounds).
+#[test]
+fn rims_on_one_face_ask_each_edge_its_tangency_once() {
+    let (four, sixteen) = (
+        holed_plate_rim_tangency_tests(2),
+        holed_plate_rim_tangency_tests(4),
+    );
+    eprintln!("tangency tests: 2 x 2 holes {four}, 4 x 4 holes {sixteen}");
+    assert!(four > 0);
+    assert!(sixteen <= 6 * four, "{four} -> {sixteen}");
+}
+
+/// #6478: after the chamfer deletes a face beside a hole, a walk over the shell answers
+/// whether the face's vertices are still joined. The hole's wall is joined to the plate's
+/// top only through the plate's bottom, so a walk from the top alone crossed most of the
+/// top face's hole loops first, on every delete: at a fixed pitch, 4 x 4 holes walked 608
+/// faces and 8 x 8 walked 8,576 (quadratic). Walked from both sides until they meet, each
+/// delete walks a few faces near it, 8 per hole on both plates (128 and 512).
+#[test]
+fn face_deletes_beside_many_holes_walk_a_few_faces_each() {
+    for n in [4, 8] {
+        let walked = chamfered_holed_plate(n, 8.0 * f64::from(n))
+            .work_counters
+            .shell_traversal_faces();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: shell walks visited {walked} faces");
+        assert!(walked > 0, "{n} x {n}: the deletes walked nothing");
+        assert!(
+            walked <= 8 * holes,
+            "{n} x {n}: {walked} faces walked, over 8 for each of the {holes} holes"
+        );
+    }
+}
+
+/// #6478 (a review finding on `0c3b21cbb6`): the meeting walk of each face delete reads each
+/// asked vertex once, to count it against its walk's set, and then reads one count per turn to
+/// know whether all are joined to its start: 64 and 256 reads on plates of 4 x 4 and 8 x 8
+/// holes, 4 per hole. Rescanning the asked vertices on every turn (until the first not yet
+/// joined) read 768 on the first plate, and fails here (768 > 64).
+#[test]
+fn face_deletes_read_their_asked_vertices_once() {
+    for n in [4, 8] {
+        let k = chamfered_holed_plate(n, 8.0 * f64::from(n));
+        let reads = k.work_counters.meeting_target_reads();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: meeting walks read {reads} asked vertices");
+        assert!(reads > 0, "{n} x {n}: no meeting walk ran");
+        assert!(
+            reads <= 4 * holes,
+            "{n} x {n}: {reads} asked-vertex reads, over 4 for each of the {holes} holes"
+        );
+    }
+}
+
+/// #38247: rounding every rim edge of a plate of square holes keeps each count below in step with
+/// the edges, not with their square. A `8 n` x `8 n` x 10 plate with `n` x `n` square holes 4 wide through
+/// it, all `4 n^2` edges of their top rims rounded 1 in one call, their corners mitred, for
+/// `n = 4` and `n = 8`. Each count is held to a number for each edge on both plates:
+///
+/// - the stations at which the creases beside the rounds are measured, before anything is built
+///   (each edge of the top face is measured once, and a right angle told by its first station);
+/// - the copies of the body made to ask whether an edge is concave (one for the blend);
+/// - the sections' middles classified against the part (one ray an edge, not one a section);
+/// - the notification records visited, the loops walked and the faces the shell walks visit.
+///
+/// The volume is the closed form: at `x` from a wall the round of radius `r` takes the depth
+/// `h(x) = r - sqrt(r^2 - (r - x)^2)` along the square `4 + 2 x` wide, in all
+/// `16 r^2 (1 - pi/4) + 8 r^3 (5/6 - pi/4)` a hole.
+#[test]
+fn rounds_of_many_rim_edges_take_work_in_step_with_the_edges() {
+    for n in [4, 8] {
+        let (k, refused) = rounded_square_holed_plate(n, 1.0);
+        assert!(refused.is_none(), "{n} x {n}: refused");
+        let work = &k.work_counters;
+        let edges = u64::from(4 * n * n);
+        assert_eq!(work.rollover_body_copies(), 1, "{n} x {n}: body copies");
+        for (what, count, most) in [
+            ("crease stations", work.crease_turn_stations(), 6),
+            ("middles classified", work.band_middles_classified(), 1),
+            ("records visited", work.fillet_record_visits(), 430),
+            ("loops walked", work.loop_walks(), 15),
+            ("shell faces walked", work.shell_traversal_faces(), 8),
+        ] {
+            eprintln!("{n} x {n} holes, {edges} edges: {what} {count}");
+            assert!(count > 0, "{n} x {n}: {what}: none");
+            assert!(
+                count <= most * edges,
+                "{n} x {n}: {what}: {count}, over {most} for each of the {edges} edges"
+            );
+        }
+    }
+}
+
+/// #38247: rounded 2.5, the rounds of two holes 4 apart overlap: refused naming the size at which
+/// they meet, 2, less the fit margin. The meeting is searched for only between bands near enough
+/// to meet, a few for each edge, not between every two edges of the face (`(4 n^2)^2` pairs).
+#[test]
+fn rounds_that_overlap_are_sized_from_the_bands_beside_each() {
+    for n in [4, 8] {
+        let (k, refused) = rounded_square_holed_plate(n, 2.5);
+        let (size, kind, _) = refused.and_then(|r| r.fit).expect("a fit size");
+        assert_eq!(kind, FitKind::Radius);
+        let searched = k.work_counters.band_meet_searches();
+        let edges = u64::from(4 * n * n);
+        eprintln!("{n} x {n} holes, {edges} edges: fit {size}, {searched} pairs searched");
+        assert!((size - 2.0).abs() <= 0.02, "{n} x {n}: fit {size}");
+        assert!(searched > 0, "{n} x {n}: no pair was searched");
+        assert!(
+            searched <= 25 * edges,
+            "{n} x {n}: {searched} pairs searched, over 25 for each of the {edges} edges"
+        );
+    }
+}
+
+/// The kernel, with its work counts of the blend alone, after the rims of the plate of
+/// [`rounds_of_many_rim_edges_take_work_in_step_with_the_edges`] are rounded `r`: the volume
+/// checked, or the refusal.
+fn rounded_square_holed_plate(n: u32, r: f64) -> (Kernel, Option<Refusal>) {
+    use solidcore::blend::blend_corner::TurnChoice;
+    use solidcore::blend::contact_crossings::split_at_contact_crossings;
+    use std::f64::consts::PI;
+    let side = 8.0 * f64::from(n);
+    let mut k = kernel();
+    let mut b = create_box(&mut k, Point3::ZERO, side, side, 10.0).unwrap();
+    let mut rims = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (8.0 * f64::from(i) + 4.0, 8.0 * f64::from(j) + 4.0);
+            let hole = create_box(&mut k, Point3::new(x - 2.0, y - 2.0, -1.0), 4.0, 4.0, 12.0);
+            b = boolean_difference(&mut k, b, hole.unwrap()).unwrap();
+            for (dx, dy) in [(2.0, 0.0), (0.0, 2.0), (-2.0, 0.0), (0.0, -2.0)] {
+                rims.push(Point3::new(x + dx, y + dy, 10.0));
+            }
+        }
+    }
+    let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+    k.work_counters.reset();
+    let split = split_at_contact_crossings(&mut k, &mut b, &edges, &vec![r; edges.len()]);
+    assert!(split.unwrap().is_none(), "no round here leaves its faces");
+    let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+    session.set_turns(TurnChoice::Mitre);
+    session
+        .prepare_constant_radius_edges(&mut k, &edges, r, 1, 2, 0.0)
+        .unwrap();
+    if session.do_fillet(&mut k).is_err() {
+        let info = session.error_info();
+        let refusal = Refusal {
+            comment: info.comment.clone(),
+            reason: info.no_room_reason(),
+            fit: session
+                .fit_size()
+                .map(|f| (f.size, f.kind, f.edge.is_some())),
+        };
+        drop(session);
+        return (k, Some(refusal));
+    }
+    drop(session);
+    let holes = f64::from(n * n);
+    let rim = 16.0 * r * r * (1.0 - PI / 4.0) + 8.0 * r * r * r * (5.0 / 6.0 - PI / 4.0);
+    let want = side * side * 10.0 - holes * (160.0 + rim);
+    let v = volume(&k, &mut b);
+    assert!((v - want).abs() <= 1e-7 * want, "{n} x {n}: {v} vs {want}");
+    (k, None)
+}
+
+/// Rolling past (how fillets saved before #30466 build), the bridged block rounded r9 takes all
+/// of the bridge: refused naming where `d(r) = r - sqrt(2 r - 1) = 4`, `r = 5 + 2 sqrt 2`, the
+/// fit that less a thousand edge tolerances of 1e-5 (the fork's 7.8184271464117412).
+#[test]
+fn rolling_past_a_round_through_a_bridge_is_refused_naming_the_radius_that_keeps_it_whole() {
+    let mut k = kernel();
+    let mut b = bridged_block(&mut k);
+    let refusal = blend_keeping(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 9.0, 1, false)
+        .expect_err("refused");
+    assert_eq!(refusal.reason, Some(NoRoomReason::CutsThePart));
+    let (fit, kind, on_edge) = refusal.fit.expect("a fit");
+    assert_eq!(kind, FitKind::Radius);
+    assert!(on_edge);
+    let closed = 5.0 + 2.0 * 2.0_f64.sqrt() - 0.01;
+    assert!(
+        (fit - closed).abs() <= 1e-8 * closed,
+        "{fit} vs closed form {closed}"
+    );
+    assert!(
+        (fit - 7.8184271464117412).abs() <= 1e-12 * fit,
+        "{fit} vs fork"
+    );
+}
+
+/// Rolling past, rounded r6: the round takes `y < d(z) = 6 - sqrt(36 - (z - 4)^2)`, at most the
+/// depth 4: with `G(t) = 6 t - (t/2) sqrt(36 - t^2) - 18 asin(t/6)` the full section loses
+/// `G(sqrt 32) + 4 (6 - sqrt 32)` and the bridge's that less `G(5)`, over 16 and 4 (fork c1905d0,
+/// to 1e-7).
+#[test]
+fn rolling_past_a_round_past_the_rim_over_the_opening_keeps_a_strip_of_the_bridge() {
+    let g = |t: f64| 6.0 * t - 0.5 * t * (36.0 - t * t).sqrt() - 18.0 * det::asin(t / 6.0);
+    let q = 32.0_f64.sqrt();
+    let full = g(q) + 4.0 * (6.0 - q);
+    let bridge = full - g(5.0);
+    let closed = 656.0 - (16.0 * full + 4.0 * bridge);
+    let mut k = kernel();
+    let mut b = bridged_block(&mut k);
+    if let Err(refusal) = blend_keeping(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 6.0, 1, false)
+    {
+        panic!("refused: {}", refusal.comment);
+    }
+    assert!(is_manifold_solid(&b).unwrap());
+    assert_eq!(regions(&b, None).unwrap().len(), 2, "not one piece");
+    let v = volume(&k, &mut b);
+    assert!(
+        (v - closed).abs() <= 1e-7 * closed,
+        "{v} vs closed form {closed}"
+    );
 }

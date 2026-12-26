@@ -4,16 +4,21 @@
 //! sets. With nothing set, components draw with the built-in dark tokens. It holds no data files and knows no theme
 //! file format: a host's theme system resolves its own palettes and hands them over ([`set_custom`],
 //! [`scoped_panel_tokens`], [`set_published`]).
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 use std::cell::Cell;
 
+mod accent;
 mod palettes;
 
+pub use accent::{AccentRecipe, Reach, describe as describe_accent, keep_off_error, max_chroma, oklch, solve as solve_accent, to_oklch};
 pub use palettes::icon_strokes;
 
 use egui::{Color32, Stroke};
 use serde::{Deserialize, Serialize};
-use solidcraft_color::AnalysisColors;
+use solidcraft_color::{AnalysisColors, KernelKindColors};
 
 /// Expanded Wide hosts compose controls and content in one total row below
 /// this logical height. Independent of pixel density and user UI scaling.
@@ -40,14 +45,14 @@ thread_local! {
     /// The application bar's logo in the theme's accent instead of its own logo colours
     /// (Preferences › Interface › Logo), per thread like the rest.
     static LOGO_ACCENT: Cell<bool> = const { Cell::new(false) };
-    /// The Preferences accent over the theme's own ([`set_accent`]), per thread; `None`: the theme's.
-    static ACCENT: Cell<Option<Color32>> = const { Cell::new(None) };
     /// The 3D view's own dark or light when Preferences give it one ([`ViewportTheme`], #4146),
     /// per thread like the rest. `None`: the view is as dark as the window.
     static VIEWPORT_DARK: Cell<Option<bool>> = const { Cell::new(None) };
     /// The 3D view's background when Preferences give it one (#7688, #9230), per thread like the
     /// rest. `None`: the theme's gradient.
     static VIEWPORT_BACKGROUND: Cell<Option<ViewBackground>> = const { Cell::new(None) };
+    /// The 3D view is in its classic look ([`set_classic_view`]).
+    static CLASSIC_VIEW: Cell<bool> = const { Cell::new(false) };
     /// The last published frame, guarded by every palette input so another app/context cannot
     /// reuse it after changing the thread's theme. Resolution/fade state lives in that context.
     static PUBLISHED: Cell<Option<PublishedTab>> = const { Cell::new(None) };
@@ -60,9 +65,9 @@ pub struct Environment {
     pub vision: ColorVision,
     pub custom_generation: u64,
     pub logo: bool,
-    pub accent: Option<Color32>,
     pub viewport: Option<bool>,
     pub background: Option<ViewBackground>,
+    pub classic: bool,
 }
 
 impl Environment {
@@ -73,15 +78,14 @@ impl Environment {
             vision: vision(),
             custom_generation: CUSTOM_GENERATION.get(),
             logo: LOGO_ACCENT.get(),
-            accent: ACCENT.get(),
             viewport: VIEWPORT_DARK.get(),
             background: viewport_background(),
+            classic: CLASSIC_VIEW.get(),
         }
     }
 
     /// A window palette with this state's logo accent and colour vision mode on top.
     pub fn window(self, tokens: Tokens) -> Tokens {
-        let tokens = self.accent.map_or(tokens, |a| tokens.with_accent(a, self.dark));
         let tokens = if self.logo { tokens.with_accent_logo() } else { tokens };
         tokens.with_vision(self.dark, self.vision)
     }
@@ -404,16 +408,6 @@ pub fn set_logo_accent(on: bool) -> bool {
     LOGO_ACCENT.with(|c| c.replace(on) != on)
 }
 
-/// Use `accent` (opaque) over the active theme's accent, or the theme's (`None`); returns whether that changed anything.
-pub fn set_accent(accent: Option<Color32>) -> bool {
-    ACCENT.with(|c| c.replace(accent) != accent)
-}
-
-/// The accent [`set_accent`] last set on this thread.
-pub fn accent() -> Option<Color32> {
-    ACCENT.get()
-}
-
 /// `#rrggbb` as an opaque accent; anything else (an empty preference: the theme's) is `None`.
 pub fn parse_accent(s: &str) -> Option<Color32> {
     let hex = s.trim().strip_prefix('#').filter(|h| h.len() == 6)?;
@@ -644,6 +638,18 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// `fill` moved toward black by `amount` (0 to 1), as a deepened fill's hover and press shades.
+pub fn darkened(fill: Color32, amount: f32) -> Color32 {
+    fill.lerp_to_gamma(Color32::BLACK, amount.clamp(0.0, 1.0))
+}
+
+/// `fill` deepened in steps of 0.02 toward black, at most 0.3, until `ink` reads on it at 4.5:1;
+/// a pair that already reads keeps its fill. `None` when it would take more: the fill would no
+/// longer look like the theme's accent, so the caller chooses the ink again instead.
+pub fn deepened_for(ink: Color32, fill: Color32) -> Option<Color32> {
+    (0..=15_u8).map(|step| darkened(fill, f32::from(step) * 0.02)).find(|deeper| contrast_ratio(ink, *deeper) >= 4.5)
+}
+
 /// Composite a translucent foreground over an opaque background in sRGB for contrast checks.
 pub fn composite(fill: Color32, background: Color32) -> Color32 {
     let rgb = fill.to_srgba_unmultiplied();
@@ -666,6 +672,35 @@ pub fn panel_fallback_tokens(mut authored: Tokens) -> Tokens {
     authored
 }
 
+/// `ink` while it reads at 4.5:1 on every one of `fills`, taken as opaque; a translucent ink also
+/// stays as authored. Otherwise the first colour that does read on the way from `ink` to
+/// `primary`, so it keeps the theme's hue, or to white or black (trying both) when `primary` is
+/// not readable either. A pair that can't be made to read keeps `ink`.
+pub fn readable_ink(ink: Color32, primary: Color32, fills: &[Color32]) -> Color32 {
+    let passes = |ink: Color32| fills.iter().all(|fill| contrast_ratio(ink, fill.to_opaque()) >= 4.5);
+    let Some(first) = fills.first() else {
+        return ink;
+    };
+    if ink.a() != 255 || passes(ink) {
+        return ink;
+    }
+    // The nearer pole first; fills of different lightness may need the other one.
+    let (pole, other) = if panel_luminance(first.to_opaque()) < 0.18 { (Color32::WHITE, Color32::BLACK) } else { (Color32::BLACK, Color32::WHITE) };
+    let primary = if primary.a() == 255 && passes(primary) { primary } else { pole };
+    // Walk toward the primary ink, then toward each pole, in small steps,
+    // and keep the first colour that reads on every fill.
+    for target in [primary, pole, other] {
+        for step in 1..=64_u16 {
+            let mix = |a: u8, b: u8| ((u16::from(a) * (64 - step) + u16::from(b) * step + 32) / 64) as u8;
+            let candidate = Color32::from_rgb(mix(ink.r(), target.r()), mix(ink.g(), target.g()), mix(ink.b(), target.b()));
+            if passes(candidate) {
+                return candidate;
+            }
+        }
+    }
+    ink
+}
+
 /// Keep a theme's panel colours and lift only the canonical panel inks that miss
 /// 4.5:1 on any of the given opaque `fills`. A failing ink moves toward the
 /// theme's own primary text first, so it keeps the theme's hue, and toward
@@ -673,31 +708,8 @@ pub fn panel_fallback_tokens(mut authored: Tokens) -> Tokens {
 /// that already pass, and translucent inks, stay as authored; a pair that
 /// still fails is left for [`panel_fallback_tokens`].
 pub fn panel_readable_inks(mut tokens: Tokens, fills: &[Color32]) -> Tokens {
-    let fills: Vec<Color32> = fills.iter().map(|fill| fill.to_opaque()).collect();
-    let Some(first) = fills.first().copied() else {
-        return tokens;
-    };
-    let passes = |ink: Color32| fills.iter().all(|fill| contrast_ratio(ink, *fill) >= 4.5);
-    // The nearer pole first; fills of different lightness may need the other one.
-    let (pole, other) = if panel_luminance(first) < 0.18 { (Color32::WHITE, Color32::BLACK) } else { (Color32::BLACK, Color32::WHITE) };
-    let primary = if tokens.text.a() == 255 && passes(tokens.text) { tokens.text } else { pole };
-    let lift = |ink: Color32| -> Color32 {
-        if ink.a() != 255 || passes(ink) {
-            return ink;
-        }
-        // Walk toward the primary ink, then toward each pole, in small steps,
-        // and keep the first colour that reads on every fill.
-        for target in [primary, pole, other] {
-            for step in 1..=64_u16 {
-                let mix = |a: u8, b: u8| ((u16::from(a) * (64 - step) + u16::from(b) * step + 32) / 64) as u8;
-                let candidate = Color32::from_rgb(mix(ink.r(), target.r()), mix(ink.g(), target.g()), mix(ink.b(), target.b()));
-                if passes(candidate) {
-                    return candidate;
-                }
-            }
-        }
-        ink
-    };
+    let primary = tokens.text;
+    let lift = |ink: Color32| readable_ink(ink, primary, fills);
     tokens.text = lift(tokens.text);
     tokens.text_dim = lift(tokens.text_dim);
     tokens.form_ink = lift(tokens.form_ink);
@@ -835,6 +847,16 @@ impl TabAccent {
         }
     }
 
+    /// A tab's solid pill: its fill and label colour. The pill keeps the theme's on-accent ink
+    /// when a slightly deeper fill lets it read (white on Dark's green rather than black on it);
+    /// a fill too bright for that, such as a yellow, keeps its colour and takes [`Self::on_fill`].
+    pub fn pill(self, t: &Tokens) -> (Color32, Color32) {
+        match deepened_for(t.on_accent, self.color) {
+            Some(fill) => (fill, t.on_accent),
+            None => (self.color, self.on_fill(t)),
+        }
+    }
+
     pub fn current(ctx: &egui::Context) -> Self {
         ctx.data(|d| d.get_temp::<Self>(egui::Id::unique("sc_tab_accent"))).unwrap_or_else(|| Self::for_ramp(&Tokens::get(), AccentRamp::Main))
     }
@@ -941,7 +963,7 @@ pub enum PaperLine {
     Dimension,
     /// Dimension text.
     DimensionText,
-    /// Note text and leaders.
+    /// Note text, in the dimension text's colour (a note's leader takes the dimension lines').
     Note,
 }
 
@@ -1037,6 +1059,13 @@ pub fn set_vision(mode: ColorVision) {
 pub fn srgb(c: [f32; 3]) -> Color32 {
     let byte = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
     Color32::from_rgb(byte(c[0]), byte(c[1]), byte(c[2]))
+}
+
+/// The Surface Types view's colour for the kind of face at `index` in the kernel's `FaceKind::ALL`
+/// order, for drawing in the UI; `None` where the face keeps the body's colour (a plane).
+#[must_use]
+pub fn kernel_kind(colors: &KernelKindColors, index: usize) -> Option<Color32> {
+    colors.of(index).map(|[r, g, b]| Color32::from_rgb(r, g, b))
 }
 
 /// Colours for native viewport markers and the agent pointer. Command artwork uses the SVG palette.
@@ -1187,6 +1216,8 @@ pub struct Tokens {
     pub sketch_mode_tint: f32,
     /// Footer navigation icon size.
     pub sketch_footer_icon_size: f32,
+    /// A T-spline cage point's weight ring radius at weight 1, on screen: weight 8 doubles it.
+    pub weight_ring_radius: f32,
     /// Extra section heading letter spacing as a fraction of font size.
     pub font_section_tracking: f32,
     pub app_bar: Color32,
@@ -1239,6 +1270,10 @@ pub struct Tokens {
     // ---- viewport selection feedback ----
     /// Selected face (shaded fill).
     pub sel_face: Color32,
+    /// A face picked to be kept as drawn (Parting Draft's Keep undrafted, #12626): apart from
+    /// the selection blue and from a preview's new (blue) and removed (red) surface, which it
+    /// is shown with.
+    pub sel_face_kept: Color32,
     /// Selected edge core and its lighter rim.
     pub sel_edge: Color32,
     pub sel_edge_rim: Color32,
@@ -1248,6 +1283,9 @@ pub struct Tokens {
     /// A hovered edge in Fillet and Chamfer, whose edge input also takes faces (Preferences ›
     /// Graphics): a colour none of the model's edges have, so the edge a click takes stands out.
     pub hover_edge_lit: Color32,
+    /// The outline of the feature that made the face under the pointer, with nothing running
+    /// (Preferences › Graphics, #10912).
+    pub hover_feature_edge: Color32,
     /// How much lighter a hovered face is (grey levels).
     pub hover_face_lift: u8,
     /// Selected profile fill and outline.
@@ -1256,6 +1294,8 @@ pub struct Tokens {
     /// Hovered profile: faint tint and a bright outline.
     pub hover_profile: Color32,
     pub hover_profile_edge: Color32,
+    /// A weld bead under the pointer, picked or being moved: a see-through yellow drawn over it.
+    pub weld_lit: Color32,
     /// Selected vertex dot.
     pub sel_vertex: Color32,
     // ---- origin ----
@@ -1269,6 +1309,11 @@ pub struct Tokens {
     pub axis_x: Color32,
     pub axis_y: Color32,
     pub axis_z: Color32,
+    /// The principal axes of inertia the Properties window draws from the centre of mass, in the
+    /// order it lists them: colours of their own, so they never read as X, Y and Z (#24488).
+    pub principal_axis_1: Color32,
+    pub principal_axis_2: Color32,
+    pub principal_axis_3: Color32,
     /// Construction planes.
     pub construction_plane: Color32,
     /// Construction axes and points.
@@ -1365,6 +1410,8 @@ pub struct Tokens {
     pub dialog_label: Color32,
     pub selected_ink: Color32,
     pub selected_bg: Color32,
+    /// Translucent nested content card, lifted from the dialog body.
+    pub card_fill: Color32,
     /// Ground under every Preferences figure.
     pub figure_ground: Color32,
     /// Outlines and reference lines of Preferences figures.
@@ -1431,6 +1478,10 @@ pub struct Tokens {
     pub sketch_lost: Color32,
     pub sketch_construction: Color32,
     pub sketch_centerline: Color32,
+    /// The curves of a sketch group and its axis while the group is not fully constrained.
+    pub sketch_group: Color32,
+    /// The member face an Endplate Connector's Mating Surface bolts to, in the Edit Plate window.
+    pub end_plate_mating: Color32,
     /// Sheet metal flat pattern: bend up, bend down.
     pub bend_up: Color32,
     pub bend_down: Color32,
@@ -1449,7 +1500,7 @@ pub struct Tokens {
     /// does. Each colour stays apart from the others and from the ink for normal vision and for
     /// every colour vision mode, so no mode changes them, and reads on its paper (WCAG: 3:1 for a
     /// line, 4.5:1 for text). The line types still carry the meaning: a colour is extra help (D26
-    /// of #13159).
+    /// of #13159). The values are [`solidcraft_color::SheetLines`], which the paper writers read too.
     pub paper_lines: [Color32; 5],
     pub paper_dark_lines: [Color32; 5],
     /// Interference: the clash fill, before its shading.
@@ -1463,6 +1514,9 @@ pub struct Tokens {
     /// and reddish purple stay apart in every colour vision mode, so no mode changes them.
     pub continuity: [Color32; 4],
     pub analysis: AnalysisColors,
+    /// The Surface Types view (`inspect.surface_types`): each kind of face by the surface label the
+    /// kernel stores it on, in the component colours' palette.
+    pub kernel_kinds: KernelKindColors,
     pub icons: IconColors,
     /// The SolidCraft mark on the application bar: light, mid and dark faces (the gaps between
     /// them show the bar).
@@ -1470,10 +1524,32 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    /// Neutral light over glass, shared by table cards in built-in and custom themes.
-    /// Keep this translucent so the window beneath the card remains visible.
-    pub fn table_fill(&self) -> Color32 {
-        Color32::from_white_alpha(if is_dark() { 14 } else { 153 })
+    /// The ink for error text and symbols on `form_error_fill`: `form_error` where it reads there
+    /// at 4.5:1, else that red moved toward the form's ink until it does (#30991).
+    pub fn error_ink(&self) -> Color32 {
+        self.error_ink_over(self.dialog_body)
+    }
+
+    /// Ink for the tinted error box over the surface that backs it.
+    pub fn error_ink_over(&self, background: Color32) -> Color32 {
+        readable_ink(self.form_error, self.form_ink, &[composite(self.form_error_fill, background.to_opaque())])
+    }
+
+    /// Error reports sit directly on the dialog body, without the tinted box.
+    pub fn error_report_ink(&self) -> Color32 {
+        self.error_report_ink_over(self.dialog_body)
+    }
+
+    /// [`Self::error_report_ink`] for error text painted straight on `background` instead.
+    pub fn error_report_ink_over(&self, background: Color32) -> Color32 {
+        readable_ink(self.form_error, self.form_ink, &[background])
+    }
+
+    /// Default for theme files that omit card_fill; built-in palettes retain their glass overlays.
+    pub fn derived_card_fill(&self) -> Color32 {
+        let [r, g, b, _] = self.form_ink.to_srgba_unmultiplied();
+        let lift = (f32::from(r) + f32::from(g) + f32::from(b)) / 7650.0;
+        self.dialog_body.lerp_to_gamma(self.form_ink, lift).gamma_multiply(0.6)
     }
 
     /// An expanded outline follows its fill, including a theme's deliberately square corners.
@@ -1489,6 +1565,11 @@ impl Tokens {
     /// The X, Y and Z axis colours, in that order.
     pub const fn axes(&self) -> [Color32; 3] {
         [self.axis_x, self.axis_y, self.axis_z]
+    }
+
+    /// The principal axis colours, first to third.
+    pub const fn principal_axes(&self) -> [Color32; 3] {
+        [self.principal_axis_1, self.principal_axis_2, self.principal_axis_3]
     }
 
     /// The tokens of the current theme and colour vision mode, the colours drawn in the 3D view
@@ -1655,16 +1736,19 @@ impl Tokens {
     pub fn with_viewport(self, view: Tokens) -> Tokens {
         Tokens {
             sel_face: view.sel_face,
+            sel_face_kept: view.sel_face_kept,
             sel_edge: view.sel_edge,
             sel_edge_rim: view.sel_edge_rim,
             hover_edge: view.hover_edge,
             hover_edge_halo: view.hover_edge_halo,
             hover_edge_lit: view.hover_edge_lit,
+            hover_feature_edge: view.hover_feature_edge,
             hover_face_lift: view.hover_face_lift,
             sel_profile: view.sel_profile,
             sel_profile_edge: view.sel_profile_edge,
             hover_profile: view.hover_profile,
             hover_profile_edge: view.hover_profile_edge,
+            weld_lit: view.weld_lit,
             sel_vertex: view.sel_vertex,
             origin_plane: view.origin_plane,
             origin_plane_edge: view.origin_plane_edge,
@@ -1673,6 +1757,9 @@ impl Tokens {
             axis_x: view.axis_x,
             axis_y: view.axis_y,
             axis_z: view.axis_z,
+            principal_axis_1: view.principal_axis_1,
+            principal_axis_2: view.principal_axis_2,
+            principal_axis_3: view.principal_axis_3,
             construction_plane: view.construction_plane,
             construction_geom: view.construction_geom,
             body: view.body,
@@ -1716,6 +1803,7 @@ impl Tokens {
             sketch_lost: view.sketch_lost,
             sketch_construction: view.sketch_construction,
             sketch_centerline: view.sketch_centerline,
+            sketch_group: view.sketch_group,
             bend_up: view.bend_up,
             bend_down: view.bend_down,
             interference: view.interference,
@@ -1723,6 +1811,7 @@ impl Tokens {
             comb_teeth: view.comb_teeth,
             continuity: view.continuity,
             analysis: view.analysis,
+            kernel_kinds: view.kernel_kinds,
             ..self
         }
     }
@@ -1732,48 +1821,110 @@ impl Tokens {
     /// the built-in Dark view. `None`: the view is drawn with the window's own tokens.
     pub fn viewport_own(mode: ColorVision) -> Option<Tokens> {
         VIEWPORT_DARK.get().map(|dark| {
-            let t = if dark { Tokens::dark() } else { Tokens::light() };
+            let t = if dark { Tokens::dark() } else { Tokens::light() }.with_classic_view(dark);
             let t = if LOGO_ACCENT.get() { t.with_accent_logo() } else { t };
             t.with_vision(dark, mode)
         })
+    }
+
+    /// The body and sketch colours the dark theme had before the clean studio look, where the view is
+    /// in its classic look ([`set_classic_view`]). A theme file's own colours stay.
+    fn with_classic_view(mut self, dark: bool) -> Tokens {
+        if dark && CLASSIC_VIEW.get() {
+            let now = Tokens::dark();
+            let sketch = Color32::from_rgb(92, 150, 255);
+            for (colour, own, classic) in [
+                (&mut self.body, now.body, Color32::from_rgb(152, 156, 162)),
+                (&mut self.sketch, now.sketch, sketch),
+                (&mut self.sketch_point_free, now.sketch_point_free, sketch),
+            ] {
+                if *colour == own {
+                    *colour = classic;
+                }
+            }
+        }
+        self
     }
 
     /// The tokens of a theme and colour vision mode: a theme file's palette when one is on for
     /// that base ([`set_custom`]), else the built-in one; the colour vision mode on top.
     pub fn themed(dark: bool, mode: ColorVision) -> Tokens {
         let custom = CUSTOM.get().filter(|c| c.dark == dark).map(|c| c.tokens);
-        let t = custom.unwrap_or(if dark { Tokens::dark() } else { Tokens::light() });
-        let t = ACCENT.get().map_or(t, |a| t.with_accent(a, dark));
+        let t = custom.unwrap_or(if dark { Tokens::dark() } else { Tokens::light() }).with_classic_view(dark);
         let t = if LOGO_ACCENT.get() { t.with_accent_logo() } else { t };
         t.with_vision(dark, mode)
     }
 
     /// These tokens with `accent` in place of the theme's; the tabs' own accents (Sketch, Surface, …) stay the theme's.
+    /// The icons' base ramp for an accent: lighter, the accent, darker.
+    pub fn accent_ramp(accent: Color32) -> [Color32; 3] {
+        let accent = accent.to_opaque();
+        [accent.lerp_to_gamma(Color32::WHITE, 0.15), accent, accent.lerp_to_gamma(Color32::BLACK, 0.25)]
+    }
+
     pub fn with_accent(self, accent: Color32, dark: bool) -> Tokens {
+        self.with_accent_recipe(accent, dark, &AccentRecipe::default())
+    }
+
+    /// [`Tokens::with_accent`] derived by a theme's `recipe`, driving only the families in its `reach`.
+    pub fn with_accent_recipe(self, accent: Color32, dark: bool, recipe: &AccentRecipe) -> Tokens {
+        let original = self;
         let mut t = self;
         let accent = accent.to_opaque();
         // The panel behind a translucent theme's tint is the theme's own colour, unmultiplied.
         let panel = t.panel.to_opaque();
+        let soft = recipe.soft.unwrap_or(if dark { 0.3 } else { 0.18 }).clamp(0.05, 0.5);
         t.accent = accent;
-        t.accent_soft = panel.lerp_to_gamma(accent, if dark { 0.3 } else { 0.18 });
+        t.accent_soft = panel.lerp_to_gamma(accent, soft);
         t.selected_bg = t.accent_soft;
         // Ink on the soft tint: the accent lifted (dark) or deepened (light) until it reads.
         let (toward, mut k) = if dark { (Color32::WHITE, 0.35) } else { (Color32::BLACK, 0.35) };
         t.selected_ink = accent.lerp_to_gamma(toward, k);
-        while contrast_ratio(t.selected_ink, t.accent_soft) < 4.5 && k < 1.0 {
+        while contrast_ratio(t.selected_ink, t.accent_soft) < recipe.text_floor.max(4.5) && k < 1.0 {
             k += 0.1;
             t.selected_ink = accent.lerp_to_gamma(toward, k.min(1.0));
         }
-        t.on_accent = if contrast_ratio(Color32::BLACK, accent) >= contrast_ratio(Color32::WHITE, accent) { Color32::BLACK } else { Color32::WHITE };
+        t.on_accent = match recipe.dark_on_accent {
+            Some(true) => Color32::BLACK,
+            Some(false) => Color32::WHITE,
+            None if contrast_ratio(Color32::BLACK, accent) >= contrast_ratio(Color32::WHITE, accent) => Color32::BLACK,
+            None => Color32::WHITE,
+        };
+        if recipe.dark_on_accent.is_some() && contrast_ratio(t.on_accent, accent) < 4.5 {
+            t.on_accent =
+                if contrast_ratio(Color32::BLACK, accent) >= contrast_ratio(Color32::WHITE, accent) { Color32::BLACK } else { Color32::WHITE };
+        }
         t.chip = accent;
         t.form_primary = accent;
         t.form_primary_fill = accent;
         t.sel_face = accent;
         t.sel_edge = accent;
+        // The viewport's own manipulation colours follow the accent.
+        t.manipulator = accent;
+        t.joint_manipulator = accent;
+        t.preview_add = accent;
         // The File view's rail and primary action follow the new accent, as they follow a theme's.
         file_view_from_theme(&mut t, dark, |k| {
             !matches!(k, "file_rail" | "file_rail_hover" | "file_rail_ink" | "file_primary" | "file_primary_ink" | "file_primary_border")
         });
+        // A family a theme leaves out of the accent's reach keeps its own colours.
+        let reach = recipe.reach;
+        if !reach.has(Reach::CONTROLS) {
+            (t.accent, t.accent_soft, t.selected_bg, t.selected_ink, t.on_accent) =
+                (original.accent, original.accent_soft, original.selected_bg, original.selected_ink, original.on_accent);
+            (t.chip, t.form_primary, t.form_primary_fill) = (original.chip, original.form_primary, original.form_primary_fill);
+        }
+        if !reach.has(Reach::SELECTION) {
+            (t.sel_face, t.sel_edge) = (original.sel_face, original.sel_edge);
+        }
+        if !reach.has(Reach::VIEWPORT) {
+            (t.manipulator, t.joint_manipulator, t.preview_add) = (original.manipulator, original.joint_manipulator, original.preview_add);
+        }
+        if !reach.has(Reach::FILE) {
+            (t.file_rail, t.file_rail_hover, t.file_rail_ink) = (original.file_rail, original.file_rail_hover, original.file_rail_ink);
+            (t.file_primary, t.file_primary_ink, t.file_primary_border) =
+                (original.file_primary, original.file_primary_ink, original.file_primary_border);
+        }
         t
     }
 
@@ -1835,6 +1986,11 @@ pub fn set_viewport_background(background: Option<ViewBackground>) {
     VIEWPORT_BACKGROUND.set(background);
 }
 
+/// Give the 3D view the dark theme's body and sketch colours of its classic look.
+pub fn set_classic_view(classic: bool) {
+    CLASSIC_VIEW.set(classic);
+}
+
 fn visuals(dark: bool) -> egui::Visuals {
     let t = Tokens::themed(dark, vision());
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
@@ -1878,6 +2034,12 @@ pub fn apply(ctx: &egui::Context) {
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(t.space_6, t.space_4);
         s.spacing.button_padding = egui::vec2(t.space_6, t.space_3);
+        // Tooltips show after a short wait and while the pointer is still moving (#7679): the
+        // egui defaults (still pointer only, half a second) made the first tooltip feel broken
+        // and kept it from appearing while the mouse travelled across a toolbar. The grace
+        // time between tooltips stays, so the following ones still appear without a wait.
+        s.interaction.show_tooltips_only_when_still = false;
+        s.interaction.tooltip_delay = 0.3;
     });
     // The new visuals are painted on the next pass: without a repaint request the widgets
     // keep the previous theme's colours until some other event schedules a pass (#5802).
@@ -1899,6 +2061,23 @@ pub fn panel_motion_ease(progress: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_classic_view_has_the_dark_themes_earlier_colours_only() {
+        use super::{ColorVision, Tokens, set_classic_view};
+        let (dark, light) = (Tokens::themed(true, ColorVision::Off), Tokens::themed(false, ColorVision::Off));
+        set_classic_view(true);
+        let classic = Tokens::themed(true, ColorVision::Off);
+        assert_eq!(classic.body, egui::Color32::from_rgb(152, 156, 162));
+        assert_eq!([classic.sketch, classic.sketch_point_free], [egui::Color32::from_rgb(92, 150, 255); 2]);
+        let back = Tokens { body: dark.body, sketch: dark.sketch, sketch_point_free: dark.sketch_point_free, ..classic };
+        assert_eq!(back, dark, "nothing else differs");
+        assert_eq!(Tokens::themed(false, ColorVision::Off), light, "the light theme never changed");
+        let own = Tokens { body: egui::Color32::RED, ..Tokens::dark() }.with_classic_view(true);
+        assert_eq!(own.body, egui::Color32::RED, "a theme's own colour stays");
+        set_classic_view(false);
+        assert_eq!(Tokens::themed(true, ColorVision::Off), dark);
+    }
 
     /// A surface's isoparms show on its faces less than its edges do, and stay visible against the
     /// view's background (seen at the sheet's silhouette), on both bases.
@@ -1936,6 +2115,22 @@ mod tests {
             }
         }
         assert_eq!(PaperLine::ALL.map(PaperLine::index), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn translucent_error_fill_keeps_readable_red_on_a_dark_editor_popup() {
+        let mut t = Tokens::light();
+        t.dialog_body = Color32::WHITE;
+        t.control_fill = Color32::BLACK;
+        t.form_ink = Color32::BLACK;
+        t.form_error = Color32::from_rgb(255, 128, 128);
+        t.form_error_fill = Color32::from_black_alpha(64);
+
+        let popup = composite(t.form_error_fill, t.control_fill);
+        assert!(contrast_ratio(t.error_ink(), composite(t.form_error_fill, t.dialog_body)) >= 4.5);
+        let ink = t.error_ink_over(t.control_fill);
+        assert_eq!(ink, t.form_error);
+        assert!(contrast_ratio(ink, popup) >= 4.5);
     }
 
     #[test]
@@ -2195,6 +2390,39 @@ mod tests {
     }
 
     #[test]
+    fn a_fill_deepens_only_as_far_as_its_ink_needs() {
+        let dark = super::Tokens::dark();
+        let deeper = super::deepened_for(dark.on_accent, dark.accent).expect("Dark's accent deepens for its white ink");
+        assert_ne!(deeper, dark.accent);
+        assert!(super::contrast_ratio(dark.on_accent, deeper) >= 4.5);
+        assert!(super::contrast_ratio(dark.on_accent, super::darkened(dark.accent, 0.3)) >= super::contrast_ratio(dark.on_accent, deeper));
+        let light = super::Tokens::light();
+        assert_eq!(super::deepened_for(light.on_accent, light.form_primary_fill), Some(light.form_primary_fill), "a readable pair keeps its fill");
+        let pale = egui::Color32::from_rgb(250, 250, 250);
+        assert_eq!(super::deepened_for(egui::Color32::WHITE, pale), None, "a pale fill is not darkened out of its look");
+    }
+
+    #[test]
+    fn tab_pills_keep_white_ink_except_on_yellow() {
+        let dark = super::Tokens::dark();
+        let sketch = super::TabAccent::for_ramp(&dark, super::AccentRamp::Sketch);
+        assert_eq!(sketch.pill(&dark), (egui::Color32::from_rgb(0x11, 0x87, 0x42), dark.on_accent), "Dark's green deepens slightly for white");
+        for (is_dark, t) in [(false, super::Tokens::light()), (true, dark)] {
+            for tab in super::AccentRamp::ALL {
+                let accent = super::TabAccent::for_ramp(&t, tab);
+                let (fill, ink) = accent.pill(&t);
+                let ratio = super::contrast_ratio(ink, fill);
+                assert!(ratio >= 4.5, "{tab:?} dark={is_dark}: pill text is {ratio:.2}:1");
+                if tab == super::AccentRamp::Mesh {
+                    assert_eq!((fill, ink), (accent.color, accent.on_fill(&t)), "dark={is_dark}: the yellow pill keeps its colour and dark ink");
+                } else {
+                    assert_eq!(ink, t.on_accent, "{tab:?} dark={is_dark}: the pill keeps the on-accent ink");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tab_accents_hold_wcag_small_text_contrast_in_both_themes() {
         for (dark, t) in [(false, super::Tokens::light()), (true, super::Tokens::dark())] {
             for tab in super::AccentRamp::ALL {
@@ -2293,6 +2521,7 @@ mod tests {
                 );
                 assert_eq!((t.joint_manipulator, t.joint_axis), (v.joint_manipulator, v.joint_axis));
                 assert_eq!(t.analysis, v.analysis);
+                assert_eq!(t.kernel_kinds, v.kernel_kinds);
                 // The window's: panels, text, accents, dialogs, and the chips over the view with
                 // their borders and icons.
                 assert_eq!(
@@ -2333,5 +2562,28 @@ mod tests {
         }
         assert_eq!(Tokens::get(), Tokens::dark());
         assert_eq!(TabAccent::current(&egui::Context::default()), TabAccent::for_ramp(&Tokens::dark(), super::AccentRamp::Main));
+    }
+
+    /// Tooltips show while the pointer is still moving and after a short wait (#7679): the egui
+    /// defaults (still pointer only, half a second) kept the first tooltip from appearing while
+    /// the mouse travelled across a toolbar. The grace time between tooltips stays, so the next
+    /// one after a shown tooltip is instant.
+    #[test]
+    fn tooltips_show_while_moving_and_after_a_short_wait() {
+        for dark in [false, true] {
+            set_dark(dark);
+            let ctx = egui::Context::default();
+            let interaction = |ctx: &egui::Context| {
+                let i = &ctx.global_style().interaction;
+                (i.show_tooltips_only_when_still, i.tooltip_delay, i.tooltip_grace_time)
+            };
+            let (_before_still, before_delay, before_grace) = interaction(&ctx);
+            apply(&ctx);
+            let (still, delay, grace) = interaction(&ctx);
+            assert!(!still, "{dark}: a moving pointer still gets its tooltip");
+            assert!(delay < before_delay, "{dark}: quicker than the egui default");
+            assert_eq!(grace, before_grace, "{dark}: the next tooltip stays instant");
+        }
+        set_dark(true);
     }
 }
