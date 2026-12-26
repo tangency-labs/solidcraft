@@ -1322,16 +1322,18 @@ fn apart(qa: &[Vec2], qb: &[Vec2], margin: f64) -> bool {
 }
 
 /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline
-/// through every one of them, joined with no change of curvature.
+/// through every one of them, joined with no change of curvature. Points that end where they start
+/// (the edge of a round hole in a roll is one closed edge) make a closed curve, running on through
+/// that point as through any other, or with a corner there where they have one. Points all in one
+/// place make none.
 pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
     let (Some(&a), Some(&b)) = (points.first(), points.last()) else {
         return Vec::new();
     };
-    let Some(d) = (b - a).normalized() else {
-        return Vec::new();
-    };
-    if points.iter().all(|p| (*p - a).cross(d).abs() <= RIP_TOL) {
-        return vec![Seg2::Line { a, b }];
+    match (b - a).normalized() {
+        Some(d) if points.iter().all(|p| (*p - a).cross(d).abs() <= RIP_TOL) => return vec![Seg2::Line { a, b }],
+        None if points.iter().all(|p| p.dist(a) <= RIP_TOL) => return Vec::new(),
+        _ => {}
     }
     let n = points.len();
     // Its way at its ends to second order: (-3 p0 + 4 p1 - p2) / 2, and the same from the end.
@@ -1341,7 +1343,16 @@ pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
         (Some(p1), Some(p2), Some(q1), Some(q2)) if n > 2 => ((*p1 * 4.0 - a * 3.0 - *p2) * 0.5, (b * 3.0 - *q1 * 4.0 + *q2) * 0.5),
         _ => (b - a, b - a),
     };
-    let rates = clamped_rates(points, 1.0, start, end);
+    // A smooth closed run (the two ways, read a twentieth of a turn apart, differ by a degree at
+    // most) takes the rates of the middle one of three rounds, which the ends no longer reach.
+    let closed = (b - a).normalized().is_none() && start.normalized().zip(end.normalized()).is_some_and(|(s, e)| s.dot(e) > 0.999);
+    let rates = if closed {
+        let round = points.get(1..).unwrap_or_default();
+        let rounds: Vec<Vec2> = points.iter().chain(round).chain(round).copied().collect();
+        clamped_rates(&rounds, 1.0, start, end).into_iter().skip(n - 1).take(n).collect()
+    } else {
+        clamped_rates(points, 1.0, start, end)
+    };
     points
         .windows(2)
         .zip(rates.windows(2))

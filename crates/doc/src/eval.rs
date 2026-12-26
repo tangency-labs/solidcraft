@@ -5547,6 +5547,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // hole-count start-face ranking (#35292) rebuild once, with the features after them.
         "recognize-start-face-outer-area-35292".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } | FeatureKind::SheetRecognize { .. }) {
+        // Saved sheets that lost a round hole in a curved wall (#40578) rebuild once.
+        "roll-closed-edge-40578".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Patch { .. } | FeatureKind::Repair { .. } | FeatureKind::Form { .. }) {
         // Saved fills (Patch, Repair's patched holes, Form Surface) predating the fill solved
         // about a point of its own (#30233) rebuild once.

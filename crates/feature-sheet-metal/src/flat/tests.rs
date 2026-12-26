@@ -1108,6 +1108,31 @@ fn two_points_the_line_test_misses_make_one_straight_cubic() {
     assert_eq!(super::curve_through(&[a, b]), vec![Seg2::Cubic { p0: a, p1: a + third, p2: b - third, p3: b }]);
 }
 
+/// Points that end where they start make a closed curve (#40578), where they made none: 65 points
+/// round a circle of radius 3, the last the first again, enclose its 9π. Between points h = 2π/64
+/// apart a cubic strays 3 h⁴/384 = 7e-7 from the circle: well within 1e-6 of the area. It turns no
+/// corner where the points close. One there stays: a
+/// quarter disc's outline from its corner leaves it along x and comes back along y. Points all in
+/// one place are no curve.
+#[test]
+fn points_that_close_make_a_closed_curve() {
+    let at = |a: f64, r: f64| Vec2::new(a.det_cos(), a.det_sin()) * r;
+    let mut round: Vec<Vec2> = (0..64).map(|k| at(2.0 * PI * k as f64 / 64.0, 3.0)).collect();
+    round.push(round[0]);
+    let segs = super::curve_through(&round);
+    assert!(segs.len() == 64 && segs[0].start() == segs[63].end(), "{} segments", segs.len());
+    assert!(segs[0].start_tangent().dot(segs[63].end_tangent()) > 1.0 - 1e-12);
+    let area = Loop2 { segs }.signed_area();
+    assert!((area - 9.0 * PI).abs() < 1e-6 * 9.0 * PI, "{area}");
+    let mut quarter: Vec<Vec2> = (0..8).map(|k| Vec2::new(k as f64, 0.0)).collect();
+    quarter.extend((0..=8).map(|k| at(FRAC_PI_2 * k as f64 / 8.0, 8.0)));
+    quarter.extend((0..8).rev().map(|k| Vec2::new(0.0, k as f64)));
+    let segs = super::curve_through(&quarter);
+    let ways = segs.first().zip(segs.last()).map(|(a, b)| (a.start_tangent(), b.end_tangent()));
+    assert!(ways.is_some_and(|(a, b)| a.x > 0.0 && a.y.abs() < 1e-12 && b.y < 0.0 && b.x.abs() < 1e-12), "{ways:?}");
+    assert!(super::curve_through(&[Vec2::X; 5]).is_empty());
+}
+
 /// The sheet's rule is bounded as the rule's own check bounds it: a thickness of more than 0, and
 /// a K-factor from 0 to 1. Past that a bend's zone, as wide as angle x (R + K x T), is no number
 /// wide (a NaN thickness or K: the bracket's would be π/2 x (2 + NaN)), its neutral surface lies
