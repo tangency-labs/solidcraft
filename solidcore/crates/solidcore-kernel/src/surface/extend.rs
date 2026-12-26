@@ -903,7 +903,7 @@ fn solve(
     // the first ask: the parameter range times d over the source's length across it
     let range = source.range()?;
     let mut ask = match first {
-        Some(e) => e.clamp(least, range.max(least)),
+        Some(e) => e.min(range).max(least),
         None => match &made(range)? {
             Some(s) => {
                 let l = across(&s.0)?.map_or(0.0, |b| b.enclosure.mid());
