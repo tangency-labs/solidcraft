@@ -9,8 +9,12 @@ use solidcraft_engine::CommandSpec;
 
 /// Matches `find_commands` gives when the call names no `limit`.
 pub(crate) const DEFAULT_LIMIT: usize = 5;
+/// Matches `find_commands` gives when `detail: true` and the call names no `limit`.
+pub(crate) const DEFAULT_DETAIL_LIMIT: usize = 3;
 /// Most matches one `find_commands` call gives.
 pub(crate) const MAX_LIMIT: usize = 25;
+/// Field names accepted by `find_commands {fields}`.
+const ALLOWED_FIELDS: &[&str] = &["id", "label", "planned", "input", "types", "doc"];
 /// How much of a command's parameter notes a match carries unless `detail` asks for all of it.
 const DOC_CHARS: usize = 400;
 /// Longest query read; the rest is ignored.
@@ -65,8 +69,35 @@ fn score(spec: &CommandSpec, query: &str, q: &[String]) -> f64 {
     s.max(0.0)
 }
 
-/// `find_commands {query, limit?, detail?}`: the best matches in `specs`, each
-/// `{id, label, planned?, input?, types?, doc?}`, and how many commands matched at all.
+fn parse_fields(a: &Map<String, Value>) -> Result<Option<Vec<&'static str>>, String> {
+    let Some(v) = a.get("fields") else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(items) = v.as_array() else {
+        return Err(format!("`fields` must be a non-empty list of field names ({})", ALLOWED_FIELDS.join(", ")));
+    };
+    if items.is_empty() {
+        return Err(format!("`fields` must name at least one field ({})", ALLOWED_FIELDS.join(", ")));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.as_str() else {
+            return Err(format!("`fields` entries must be strings ({})", ALLOWED_FIELDS.join(", ")));
+        };
+        let Some(&known) = ALLOWED_FIELDS.iter().find(|&&f| f == name) else {
+            return Err(format!("unknown field `{name}`; allowed fields are {}", ALLOWED_FIELDS.join(", ")));
+        };
+        if !out.contains(&known) {
+            out.push(known);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// `find_commands {query, limit?, detail?, fields?}`: the best matches in `specs`, each
+/// `{id, label, planned?, input?, types?, doc?}` (or only the requested `fields`), and how many
+/// commands matched at all.
 pub(crate) fn find_commands(specs: &[&CommandSpec], a: &Map<String, Value>) -> Result<Value, String> {
     let query: String = a
         .get("query")
@@ -79,14 +110,26 @@ pub(crate) fn find_commands(specs: &[&CommandSpec], a: &Map<String, Value>) -> R
     if q.is_empty() {
         return Err("`query` needs at least one word, e.g. \"fillet\" or \"sketch circle\"".into());
     }
-    let limit = a.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, |n| (n as usize).clamp(1, MAX_LIMIT));
     let detail = a.get("detail").and_then(Value::as_bool).unwrap_or(false);
+    let default_limit = if detail { DEFAULT_DETAIL_LIMIT } else { DEFAULT_LIMIT };
+    let limit = a.get("limit").and_then(Value::as_u64).map_or(default_limit, |n| (n as usize).clamp(1, MAX_LIMIT));
+    let fields = parse_fields(a)?;
     let mut ranked: Vec<(f64, &CommandSpec)> = specs.iter().map(|s| (score(s, &query, &q), *s)).filter(|(s, _)| *s > 0.0).collect();
     // Best first; among equals the shorter id (the plainer command), then the id itself, so the
     // same query always lists the same commands in the same order.
     ranked.sort_by(|(sa, a), (sb, b)| sb.total_cmp(sa).then(a.id.len().cmp(&b.id.len())).then(a.id.cmp(b.id)));
     let total = ranked.len();
-    let matches: Vec<Value> = ranked.iter().take(limit).map(|(_, spec)| entry(spec, detail)).collect();
+    let matches: Vec<Value> = ranked
+        .iter()
+        .take(limit)
+        .map(|(_, spec)| {
+            let mut m = entry(spec, detail);
+            if let (Some(wanted), Some(obj)) = (&fields, m.as_object_mut()) {
+                obj.retain(|k, _| wanted.contains(&k.as_str()));
+            }
+            m
+        })
+        .collect();
     let mut reply = json!({"matches": matches, "total": total});
     if q.iter().any(|w| PICTURE_WORDS.contains(&w.as_str())) {
         reply["screenshot"] = json!(PICTURE_HINT);
@@ -357,5 +400,34 @@ mod tests {
         assert!(why.starts_with("invalid parameters for `solid.box`:") && why.contains("lenght"), "{why}");
         assert!(refusal("solid.box", &json!({"length": 10, "width": 20, "height": 30})).is_none());
         assert!(refusal("no.such_command", &json!({})).is_none(), "the command itself says it is unknown");
+    }
+
+    #[test]
+    fn detail_defaults_limit_and_fields_filter_matches() {
+        // detail: true defaults limit to DEFAULT_DETAIL_LIMIT (3), while detail: false keeps 5.
+        let detailed = find(json!({"query": "sketch", "detail": true}));
+        assert_eq!(detailed["matches"].as_array().map(Vec::len), Some(DEFAULT_DETAIL_LIMIT), "{detailed}");
+        assert!(detailed["total"].as_u64().unwrap() > 5, "{detailed}");
+        // Explicit limit overrides the detail default.
+        let explicit = find(json!({"query": "sketch", "detail": true, "limit": 5}));
+        assert_eq!(explicit["matches"].as_array().map(Vec::len), Some(5));
+        // Default (detail omitted) stays at DEFAULT_LIMIT (5).
+        let plain = find(json!({"query": "sketch"}));
+        assert_eq!(plain["matches"].as_array().map(Vec::len), Some(DEFAULT_LIMIT));
+
+        // fields filters each match down to only requested keys.
+        let slim = find(json!({"query": "solid.extrude", "fields": ["id", "input"]}));
+        for m in slim["matches"].as_array().unwrap() {
+            let keys: Vec<&str> = m.as_object().unwrap().keys().map(String::as_str).collect();
+            assert!(keys.iter().all(|k| *k == "id" || *k == "input"), "unexpected keys: {keys:?}");
+            assert!(m.get("id").is_some(), "{m}");
+        }
+        // fields: null behaves as omitted.
+        assert_eq!(find(json!({"query": "solid.box", "limit": 1, "fields": null})), find(json!({"query": "solid.box", "limit": 1})));
+        // Invalid fields values are refused.
+        for bad in [json!([]), json!([123]), json!(["bogus"]), json!("id")] {
+            let args = json!({"query": "extrude", "fields": bad});
+            assert!(find_commands(&specs(), args.as_object().unwrap()).is_err(), "expected error for {args}");
+        }
     }
 }
