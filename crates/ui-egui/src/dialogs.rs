@@ -9424,6 +9424,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
     if applied && apply_again {
         d.preselection = None;
         d.other_hole_placement = None;
+        if matches!(d.kind, Kind::Move { .. }) {
+            crate::dialogs_move::clear_directions(&mut d);
+        }
         if let Kind::Weld(state) = &mut d.kind {
             crate::dialogs_weld::applied_again(app, state);
         }
@@ -13361,7 +13364,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("inspect.section", p)
         }
-        Kind::Move { .. } => return crate::dialogs_move::commands(app, d),
+        Kind::Move { .. } => return crate::dialogs_move::commands_for(app, d, preview),
         Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } => {
             let folder = crate::hole_folder::active(d);
             let position_start = d.extra.get("from_position").and_then(Value::as_bool);
