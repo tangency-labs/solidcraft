@@ -7,6 +7,8 @@ use std::sync::Arc;
 use cad_mesh::Mesh;
 use cad_values::Vec3;
 
+pub use cad_geom::edge_sides::EdgeSides;
+
 use crate::SceneAnalysis;
 use crate::hatch::{HATCH_COLOURS, Hatch};
 use crate::surface::OpaqueSurface;
@@ -112,6 +114,9 @@ pub struct SceneLine {
     pub on_top: bool,
     /// Motion-table slot (`0` when unmoved; `1..` for GPU rigid transforms in a sequence).
     pub motion_slot: u32,
+    /// An edge of a closed body drawn opaque, 1.2 pixels wide: the faces beside it, which tell
+    /// where the body hides it. `None` for any other line and where they can't tell.
+    pub sides: Option<EdgeSides>,
 }
 
 #[derive(Default)]

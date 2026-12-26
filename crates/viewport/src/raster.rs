@@ -812,6 +812,7 @@ mod tests {
                 width: 1.4,
                 on_top: false,
                 motion_slot: 0,
+                sides: None,
             }],
             radius: 40.0,
             ..Default::default()
@@ -831,6 +832,7 @@ mod tests {
             width: 1.4,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         };
         let mut cam = Camera { distance: 50.0, ..Default::default() };
         cam.set_view(StandardView::Front);
@@ -936,6 +938,7 @@ mod tests {
             width: 1.4,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         };
         let cam = Camera { distance: 50.0, fov: 0.0, ..Default::default() };
         // The blue of the line over the white background, at full strength and at half.
@@ -970,6 +973,7 @@ mod tests {
                     width: 1.2,
                     on_top: false,
                     motion_slot: 0,
+                    sides: None,
                 };
                 let (mut scene, cam) = close_view(sheet(tilt, 12.0), vec![edge], 1200.0, fov);
                 assert_eq!(red_pixels(&scene, &cam), 0, "fov {fov}, tilt {tilt}: the edge behind the sheet shows through it");
@@ -987,7 +991,8 @@ mod tests {
     fn edges_on_a_steep_face_draw_whole() {
         let tilt = 70f64.to_radians();
         let on = |x: f64, z: f64| Vec3::new(x, z * tilt.tan(), z);
-        let line = |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false, motion_slot: 0 };
+        let line =
+            |points: Vec<Vec3>| SceneLine { points, color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top: false, motion_slot: 0, sides: None };
         for fov in [0.0, 0.6] {
             for radius in [30.0, 1200.0] {
                 let lines = vec![

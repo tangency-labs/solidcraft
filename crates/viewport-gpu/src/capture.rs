@@ -942,6 +942,15 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         let slot = slot_of(l.motion_slot);
         let rgba = [l.color.0, l.color.1, l.color.2, alpha(l.alpha)];
         let col = if slot != crate::view::UNMOVED_SLOT { Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot) } else { sc.color(rgba) };
+        // An edge of a solid body: left out where the body hides it.
+        if let Some(sides) = &l.sides {
+            Arc::make_mut(&mut sc.palette).set_solid(col, true);
+            let word = crate::view::sided_width(sides, true);
+            for w in l.points.windows(2) {
+                sc.lifted_line_word(w[0].to_f32(), w[1].to_f32(), col, word);
+            }
+            continue;
+        }
         for w in l.points.windows(2) {
             sc.line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32, l.on_top);
         }

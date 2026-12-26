@@ -1532,6 +1532,7 @@ fn build_scene(
                             width,
                             on_top: false,
                             motion_slot: 0,
+                            sides: None,
                         });
                     }
                 }
@@ -1542,7 +1543,15 @@ fn build_scene(
     let axis = cam.half_height() * 0.25;
     for ((name, d), col) in [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().zip(p.axes) {
         if guides.axes && !s.visibility.hidden_origin.iter().any(|h| h == name) {
-            sc.lines.push(SceneLine { points: vec![Vec3::ZERO, d * axis], color: col, alpha: 1.0, width: 1.6, on_top: false, motion_slot: 0 });
+            sc.lines.push(SceneLine {
+                points: vec![Vec3::ZERO, d * axis],
+                color: col,
+                alpha: 1.0,
+                width: 1.6,
+                on_top: false,
+                motion_slot: 0,
+                sides: None,
+            });
         }
     }
     let selected_occurrences: Vec<String> = s
@@ -1678,14 +1687,25 @@ fn build_scene(
             && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
             for (a, b) in markings.segments(body, &mesh) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot, sides: None });
             }
         }
+        // Drawn solid, the body hides the edges behind it, which the pictures leave out.
+        let solid = body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH && (selected || all_faces_opaque != Some(false));
+        let sides = if solid { cad_geom::edge_sides::edge_sides(&mesh) } else { Vec::new() };
         for (i, e) in mesh.edges.iter().enumerate() {
             if !mesh.shaded_edge_visible(i) {
                 continue;
             }
-            sc.lines.push(SceneLine { points: e.clone(), color: p.edge, alpha: shown, width: 1.2, on_top: false, motion_slot });
+            sc.lines.push(SceneLine {
+                points: e.clone(),
+                color: p.edge,
+                alpha: shown,
+                width: 1.2,
+                on_top: false,
+                motion_slot,
+                sides: sides.get(i).copied().flatten(),
+            });
         }
         // The outline of the body where each section plane cuts what the section keeps, and
         // where two planes' cuts meet.
@@ -1694,7 +1714,7 @@ fn build_scene(
             let cut = section_segments(&mesh, c.origin, c.normal);
             let creases = if section.len() > 1 { section_creases(&cut, &section, i, section_nudge(&mesh)) } else { Vec::new() };
             for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &section, i)).chain(creases) {
-                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false, motion_slot: 0 });
+                sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false, motion_slot: 0, sides: None });
                 segments.push((a, b));
             }
         }
@@ -1715,7 +1735,15 @@ fn build_scene(
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
     for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
         tracked_ok = false;
-        sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
+        sc.lines.push(SceneLine {
+            points: line.points.clone(),
+            color: p.isocurve,
+            alpha: 1.0,
+            width: 1.4,
+            on_top: false,
+            motion_slot: 0,
+            sides: None,
+        });
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);
@@ -1728,7 +1756,15 @@ fn build_scene(
         let own = s.doc.sketch_color(ss.feature);
         let text_colors = sketch_text_colors(&s.doc, ss.feature, &ss.sketch);
         for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, &mut sampler, p) {
-            sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
+            sc.lines.push(SceneLine {
+                points: pts,
+                color: col,
+                alpha: 1.0,
+                width: if cons { 1.0 } else { 1.6 },
+                on_top: active,
+                motion_slot: 0,
+                sides: None,
+            });
         }
         for wire in &ss.sketch.wires {
             if let Some(diameter) = wire.ink_diameter {
@@ -1740,12 +1776,13 @@ fn build_scene(
                     width: (diameter * 8.0).clamp(0.5, 1024.0),
                     on_top: false,
                     motion_slot: 0,
+                    sides: None,
                 });
             }
         }
     }
     for (_, points) in s.shown_routes() {
-        sc.lines.push(SceneLine { points, color: p.sketch_centerline, alpha: 1.0, width: 1.6, on_top: true, motion_slot: 0 });
+        sc.lines.push(SceneLine { points, color: p.sketch_centerline, alpha: 1.0, width: 1.6, on_top: true, motion_slot: 0, sides: None });
     }
     if let Some(out) = tracked_out {
         *out = tracked_ok.then_some(tracked);
@@ -2640,6 +2677,7 @@ mod tests {
                 width: 3.0,
                 on_top: false,
                 motion_slot: 0,
+                sides: None,
             });
             let img = solidcraft_viewport::render(&sc, &cam, 300, 220);
             let px = || img.rgba.chunks(4);

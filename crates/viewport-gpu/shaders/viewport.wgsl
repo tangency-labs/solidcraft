@@ -107,9 +107,10 @@ fn palette_entry(i: u32) -> vec2<u32> {
 /// a slot from `U.depth.w` up to `U.screen.z` has a motion to read, so a frame that moves
 /// nothing, and every body outside that range, reads nothing more than it did.
 fn motion_of(e: vec2<u32>) -> u32 {
-    let m = f32(e.y >> 8u);
+    let s = (e.y >> 8u) & 0xffffu;
+    let m = f32(s);
     if (m >= u.screen.z || m < u.depth.w) { return 0u; }
-    return e.y >> 8u;
+    return s;
 }
 
 /// A placement's motion: the slot `s` its own word names, else the one its entry `e` names
@@ -1485,10 +1486,49 @@ fn vs_line_lit(@builtin(vertex_index) vi: u32, @location(0) local_a: vec3<f32>, 
     return line_vertex(vi % 6u, local_a, local_b, style >> 8u, w, motion_at(c));
 }
 
+/// How far a face turns away from the eye before it hides an edge (`edge_sides::TURNED_AWAY`).
+const TURNED_AWAY: f32 = 0.1;
+
+/// Whether a width word is a model edge's with the faces beside it (`sided_width`).
+fn is_sided(wbits: u32) -> bool {
+    return (wbits & 0xe0000000u) == 0x60000000u;
+}
+
+/// Whether the body hides its edge from `a` to `b`, with normals `na` and `nb` beside it (zero:
+/// not known): at an inner corner when one of them turns away from the eye, else when both do. Only
+/// where the edge's colour `c` says its body is drawn solid (`Palette::set_solid`), and with no
+/// section, which opens it. A face's normal turns away least at one of the ends, so they tell for
+/// the whole edge.
+fn edge_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: u32) -> bool {
+    if (sectioned() || (palette_entry(c).y & 0x80000000u) == 0u) { return false; }
+    var ta = normalize(u.back.xyz);
+    var tb = ta;
+    if (u.eye.w > 0.5) {
+        ta = normalize(u.eye.xyz - a);
+        tb = normalize(u.eye.xyz - b);
+    }
+    let first = max(dot(na, ta), dot(na, tb)) < -TURNED_AWAY;
+    let second = max(dot(nb, ta), dot(nb, tb)) < -TURNED_AWAY;
+    return select(first && second, first || second, inner);
+}
+
+/// A line's corner that draws nothing.
+fn no_line() -> LOut {
+    var o: LOut;
+    o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    o.c = vec4<f32>(0.0);
+    o.wp = vec3<f32>(0.0);
+    return o;
+}
+
 /// A line from `local_a` to `local_b` in palette entry `c`, moved by motion `m` (0: none).
 fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u32, m: u32) -> LOut {
     let a = placed_by(m, local_a);
     let b = placed_by(m, local_b);
+    let sided = is_sided(wbits);
+    if (sided && edge_behind((wbits & 0x01000000u) != 0u, turned_by(m, octahedral(wbits & 4095u)), turned_by(m, octahedral((wbits >> 12u) & 4095u)), a, b, c)) {
+        return no_line();
+    }
     var pa = a;
     var pb = b;
     var ca = u.vp * vec4<f32>(a, 1.0);
@@ -1530,8 +1570,9 @@ fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u
     let lifted = (wbits & 0x80000000u) != 0u;
     var wa = bitcast<f32>(wbits);
     if (lifted) { wa = f32((wbits >> 24u) & 127u) / 8.0; }
+    if (sided) { wa = select(MODEL_EDGE, 1.2, (wbits & 0x02000000u) != 0u); }
     // Shaded styles only (`screen.w`): a wireframe is nothing but its edges.
-    if (wbits == bitcast<u32>(MODEL_EDGE) && u.screen.w > 0.5 && in_studio()) { wa *= STUDIO_EDGE; }
+    if (wa == MODEL_EDGE && u.screen.w > 0.5 && in_studio()) { wa *= STUDIO_EDGE; }
     let wd = max(wa, 1.0);
     let off = nrm * s * wd * 0.5 + dir * (t * 2.0 - 1.0) * wd * 0.5;
     var z = base.z;

@@ -113,6 +113,9 @@ pub struct Palette {
     /// PBR materials by palette index ([`Material`]); entries past its end, or with no
     /// material, are not PBR. Only the product preview has any.
     materials: Vec<Material>,
+    /// Per entry, whether it draws the edges of a solid body ([`Palette::set_solid`]); entries past
+    /// its end do not.
+    solid: Vec<bool>,
 }
 
 /// An opaque PBR surface for the entry of the same index: its linear base colour, metallic
@@ -179,7 +182,15 @@ impl Material {
 impl Palette {
     /// A palette whose entries are all stable (the model scene's body/face slots).
     pub fn with_stable(entries: Vec<[u8; 4]>) -> Palette {
-        Palette { stable_len: entries.len(), entries, lookup: Default::default(), hatches: Vec::new(), motions: Vec::new(), materials: Vec::new() }
+        Palette {
+            stable_len: entries.len(),
+            entries,
+            lookup: Default::default(),
+            hatches: Vec::new(),
+            motions: Vec::new(),
+            materials: Vec::new(),
+            solid: Vec::new(),
+        }
     }
 
     /// This palette with each entry's motion slot by index (entries past `motions` have none).
@@ -359,12 +370,34 @@ impl Palette {
         self.hatches.get(i.0 as usize).and_then(|h| h.checked_sub(1)).map(solidcraft_viewport::hatch::Hatch)
     }
 
+    /// Say whether entry `i` draws the edges of a closed body whose faces are all drawn and opaque:
+    /// the shader then leaves out the edges the body itself hides ([`sided_width`]). Entry 0 stays
+    /// as it is: every body shares it once the palette is full, so it speaks for none of them.
+    pub fn set_solid(&mut self, i: PaletteIndex, solid: bool) {
+        let at = i.0 as usize;
+        if at == 0 || at >= self.entries.len() || (!solid && at >= self.solid.len()) {
+            return;
+        }
+        if self.solid.len() <= at {
+            self.solid.resize(at + 1, false);
+        }
+        if let Some(held) = self.solid.get_mut(at) {
+            *held = solid;
+        }
+    }
+
+    /// Whether entry `i` draws a solid body's edges ([`Palette::set_solid`]).
+    pub fn is_solid(&self, i: PaletteIndex) -> bool {
+        self.solid.get(i.0 as usize).copied().unwrap_or(false)
+    }
+
     /// Entry `i` as the shader's `Rg32Uint` texel: the rgba bytes packed little-endian, then
     /// 1 + its hatch (0: the cap's own) in the low byte with its motion slot above it.
     fn texel(&self, i: usize) -> [u32; 2] {
         let colour = self.entries.get(i).map_or(0, |[r, g, b, a]| u32::from_le_bytes([*r, *g, *b, *a]));
         let motion = self.motions.get(i).copied().unwrap_or(UNMOVED_SLOT);
-        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8)]
+        let solid = u32::from(self.solid.get(i).copied().unwrap_or(false)) << 31;
+        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8) | solid]
     }
 }
 
@@ -376,6 +409,15 @@ pub fn lifted_width(width: f32, normals: [[f32; 3]; 2]) -> u32 {
     let w = if width.is_finite() { (width * 8.0).round().clamp(1.0, 127.0) as u32 } else { 8 };
     let [a, b] = normals.map(octahedral6);
     0x8000_0000 | (w << 24) | (b << 12) | a
+}
+
+/// The width slot of a model edge that says which faces lie beside it (`sides`), so the shader
+/// can leave it out where its body hides it: bits 30 and 29 set and the top bit clear (as no plain
+/// width has them), bit 25 set for the thinner edges of a headless picture (1.2 px; else
+/// [`EDGE_WIDTH`]), bit 24 for an inner corner, then the two normals as in [`lifted_width`].
+pub fn sided_width(sides: &solidcraft_viewport::EdgeSides, thin: bool) -> u32 {
+    let [a, b] = sides.normals.map(|n| octahedral6(n.to_f32()));
+    0x6000_0000 | (u32::from(thin) << 25) | (u32::from(sides.inner) << 24) | (b << 12) | a
 }
 
 /// A unit normal in octahedral form, 6 bits a component (12 bits); a zero or non-finite
@@ -877,6 +919,9 @@ pub struct SharedEdges {
     pub levels: Vec<(Vec<u8>, f32)>,
 }
 
+/// A level's simplified edges, each with the index of its edge in the mesh ([`SharedEdges::sided`]).
+pub type EdgePolylines = Vec<(usize, Vec<[f32; 3]>)>;
+
 /// How far (pixels) a coarser level of a placement's edges may stray from its edges: as far as a
 /// body's edges in its block are simplified (`edge_detail::TOLERANCE_PX` in the UI).
 pub const EDGE_PX: f32 = 0.25;
@@ -891,18 +936,31 @@ impl SharedEdges {
     /// with the B-rep edge they are on, and `levels` coarser copies: `(tolerance, simplified
     /// polylines)` from a caller that knows how it simplifies.
     pub fn new(mesh: &cad_mesh::Mesh, shown: impl Fn(usize) -> bool, levels: Vec<(f32, Vec<Vec<[f32; 3]>>)>) -> SharedEdges {
+        let unknown = |polylines: Vec<Vec<[f32; 3]>>| polylines.into_iter().map(|p| (usize::MAX, p)).collect();
+        SharedEdges::sided(mesh, shown, levels.into_iter().map(|(t, polylines)| (t, unknown(polylines))).collect(), &[])
+    }
+
+    /// [`SharedEdges::new`] with the faces beside each edge (`sides`, by edge; none past its end),
+    /// so a solid body's hidden edges are left out. Each level's polylines name their edge.
+    pub fn sided(
+        mesh: &cad_mesh::Mesh,
+        shown: impl Fn(usize) -> bool,
+        levels: Vec<(f32, EdgePolylines)>,
+        sides: &[Option<solidcraft_viewport::EdgeSides>],
+    ) -> SharedEdges {
+        let word = |i: usize| sides.get(i).and_then(Option::as_ref).map_or(0, |s| sided_width(s, false));
         let mut full = Vec::new();
         for (i, polyline) in mesh.edges.iter().enumerate().filter(|(i, _)| shown(*i)) {
             for w in polyline.windows(2) {
-                push_edge_seg(&mut full, w[0].to_f32(), w[1].to_f32(), 0, u32::try_from(i).unwrap_or(u32::MAX));
+                push_edge_seg(&mut full, w[0].to_f32(), w[1].to_f32(), word(i), u32::try_from(i).unwrap_or(u32::MAX));
             }
         }
         let mut out = SharedEdges { levels: vec![(full, 0.0)] };
         for (tolerance, polylines) in levels {
             let mut records = Vec::new();
-            for polyline in &polylines {
+            for (i, polyline) in &polylines {
                 for w in polyline.windows(2) {
-                    push_edge_seg(&mut records, w[0], w[1], 0, u32::MAX);
+                    push_edge_seg(&mut records, w[0], w[1], word(*i), u32::MAX);
                 }
             }
             out.levels.push((records, tolerance));
@@ -1411,6 +1469,11 @@ impl BlockBuilder {
     /// A depth-tested line, or one only shown where the model hides it.
     pub fn line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: f32) {
         self.lines.extend_from_slice(&line_record(a, b, c, width.to_bits()));
+    }
+
+    /// A model edge with its width word already worked out ([`sided_width`]).
+    pub fn sided_line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, word: u32) {
+        self.lines.extend_from_slice(&line_record(a, b, c, word));
     }
 
     pub fn hidden_line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: f32) {
@@ -8312,6 +8375,11 @@ mod tests {
         assert!(p.set_hatch(PaletteIndex(1), solidcraft_viewport::hatch::Hatch(2)));
         assert_eq!(p.texel(1)[1], 3 | (9 << 8), "the hatch byte, the slot above it");
         assert_eq!(p.texel(0)[1], 0);
+        p.set_solid(PaletteIndex(1), true);
+        assert_eq!(p.texel(1)[1], 3 | (9 << 8) | (1 << 31), "a solid body's edges, above the slot");
+        p.set_solid(PaletteIndex(1), false);
+        p.set_solid(PaletteIndex(0), true);
+        assert!(!p.is_solid(PaletteIndex(0)), "the entry bodies share when the palette is full");
         let plain = p.intern([9, 9, 9, 255]);
         let moved = p.intern_moved([9, 9, 9, 255], 12);
         assert_ne!(plain, moved);
@@ -9072,6 +9140,80 @@ mod glass_tests {
         let shadow = renderer.pic.shadow.as_ref().expect("the ground shadow is drawn");
         assert!(!shadow.kept.first_is_shared(), "the quad has a buffer of its own on a fresh shadow");
         assert_eq!(shadow.kept.made, 2, "one buffer for the quad, one for the placements");
+    }
+
+    /// #25519: the eye looks down on an edge at an inner corner of a face that looks down, as where
+    /// a boss meets the underside of a plate. Its body hides it, so it is not drawn, from a block
+    /// and from a part's shared edges alike. It is where the edge's colour does not say the body is
+    /// drawn solid, where a section may open the body, and where the part is placed mirrored, its
+    /// face looking up. Skipped without a GPU, unless one is required.
+    #[test]
+    fn an_edge_its_solid_body_hides_is_not_drawn() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the edge check needs a GPU: {e}"),
+        };
+        let edges = edges::supported(&device);
+        let sides = solidcraft_viewport::EdgeSides { normals: [Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO], inner: true };
+        let (a, b) = (Vec3::new(-3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0));
+        let palette = |solid: bool| {
+            let mut p = Palette::with_stable(vec![[0, 0, 255, 255], [255, 0, 0, 255]]);
+            p.set_solid(PaletteIndex(1), solid);
+            p
+        };
+        let block = |solid: bool| {
+            let mut sc = GpuScene::with_palette(palette(solid));
+            let mut out = BlockBuilder::default();
+            out.sided_line(a.to_f32(), b.to_f32(), PaletteIndex(1), sided_width(&sides, false));
+            sc.blocks.push(SceneBlock { key: 1, bytes: out.freeze() });
+            sc
+        };
+        let mesh = cad_mesh::Mesh {
+            positions: vec![a, b, Vec3::Y],
+            normals: vec![Vec3::Z; 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            edges: vec![vec![a, b]],
+            edge_faces: vec![vec![0]],
+            ..Default::default()
+        };
+        let placed = |solid: bool, up: f32| {
+            let mut part = InstancedMesh {
+                key: 1,
+                tris: Arc::new(SharedTris::new(&mesh)),
+                instances: Vec::new(),
+                look: InstanceLook::Opaque,
+                levels: Vec::new(),
+                closed: true,
+                edges: Some(Arc::new(SharedEdges::sided(&mesh, |_| true, Vec::new(), &[Some(sides)]))),
+            };
+            let rows = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, up, 0.0]];
+            part.place_edged(rows, PaletteIndex(0), PaletteIndex(1), PaletteIndex(1));
+            let mut sc = GpuScene::with_palette(palette(solid));
+            sc.instanced.push(part);
+            sc
+        };
+        let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges };
+        let drawn = |scene: GpuScene, cut: bool| {
+            let mut r = Renderer::new(&device, target, None);
+            let mut frame = test_frame(scene, 1.0);
+            if cut {
+                frame.clip[0] = [0.0, 0.0, 1.0, 50.0];
+            }
+            render_frame(&mut r, &device, &queue, &frame, false).as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[1] < 200)
+        };
+        assert!(!drawn(block(true), false), "hidden by its body");
+        assert!(drawn(block(false), false), "a body not drawn solid");
+        assert!(drawn(block(true), true), "with a section");
+        if !edges {
+            eprintln!("skipping the shared edges: this device does not draw them");
+            return;
+        }
+        assert!(!drawn(placed(true, 1.0), false), "a placement's edge hidden by its body");
+        assert!(drawn(placed(false, 1.0), false), "a placement not drawn solid");
+        assert!(drawn(placed(true, 1.0), true), "a placement with a section");
+        assert!(drawn(placed(true, -1.0), false), "mirrored, its face looks up");
     }
 
     /// A flat colour comes out as the same bytes whether the window's surface is sRGB or not,

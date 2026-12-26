@@ -3349,7 +3349,11 @@ fn taken_shared_tris(mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>) -> Op
 /// keeps distances (turned, moved, mirrored) moves them where it stands, the same edges as
 /// simplifying its moved copy, so a part placed many times is simplified once per tolerance.
 #[derive(Clone, Default)]
-struct SimplifiedEdges(std::sync::Arc<std::sync::Mutex<SimplifiedMap>>);
+struct SimplifiedEdges(std::sync::Arc<std::sync::Mutex<SimplifiedMap>>, std::sync::Arc<std::sync::Mutex<SidesMap>>);
+
+/// The faces beside each edge of a mesh ([`cad_geom::edge_sides`]), kept as the simplified edges are.
+type SidesMap =
+    std::collections::HashMap<usize, (std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<Vec<Option<cad_geom::edge_sides::EdgeSides>>>)>;
 
 type SimplifiedMap = std::collections::HashMap<(usize, u64), (std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<Vec<Vec<Vec3>>>)>;
 
@@ -3371,11 +3375,34 @@ impl SimplifiedEdges {
         edges
     }
 
+    /// The faces beside `mesh`'s edges, worked out the first time.
+    fn sides(&self, mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>) -> std::sync::Arc<Vec<Option<cad_geom::edge_sides::EdgeSides>>> {
+        let key = std::sync::Arc::as_ptr(mesh) as usize;
+        if let Ok(map) = self.1.lock()
+            && let Some((_, sides)) = map.get(&key).filter(|(held, _)| std::sync::Arc::ptr_eq(held, mesh))
+        {
+            return sides.clone();
+        }
+        let sides = std::sync::Arc::new(cad_geom::edge_sides::edge_sides(mesh));
+        if let Ok(mut map) = self.1.lock() {
+            map.insert(key, (mesh.clone(), sides.clone()));
+        }
+        sides
+    }
+
     /// Let go of the edges of meshes nothing else holds any more (a part no longer shown).
     fn prune(&self) {
-        if let Ok(mut map) = self.0.lock() {
-            map.retain(|_, (mesh, _)| std::sync::Arc::strong_count(mesh) > 1);
+        let (Ok(mut map), Ok(mut sides)) = (self.0.lock(), self.1.lock()) else { return };
+        // A mesh is held here once for each tolerance and once for its sides.
+        let mut held: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for at in map.keys().map(|(at, _)| at).chain(sides.keys()) {
+            *held.entry(*at).or_default() += 1;
         }
+        let meshes = map.iter().map(|((at, _), (mesh, _))| (at, mesh)).chain(sides.iter().map(|(at, (mesh, _))| (at, mesh)));
+        let shown: std::collections::HashSet<usize> =
+            meshes.filter(|(at, mesh)| std::sync::Arc::strong_count(mesh) > held.get(at).copied().unwrap_or(0)).map(|(at, _)| *at).collect();
+        map.retain(|(at, _), _| shown.contains(at));
+        sides.retain(|at, _| shown.contains(at));
     }
 }
 
@@ -3619,12 +3646,24 @@ impl BodyDraw {
             .then(|| self.simplified.of(m, self.edge_tol));
         let bead_lines =
             (shaded && edges && self.shaded_bead && !self.edges_shared).then(|| solidcraft_engine::doc::weld_contact::shaded_bead_edges(m));
+        // The faces beside each edge of a closed body, so the edges it hides are left out where it is
+        // drawn solid (its edge colour's entry says so, [`crate::gpu::Palette::set_solid`]).
+        let sides =
+            (shaded && edges && !hidden_edges && !self.edges_shared && self.closed && !self.faded && self.place.as_ref().is_none_or(keeps_distances))
+                .then(|| self.simplified.sides(m));
         for (ei, e) in m.edges.iter().enumerate().filter(|_| edges && !self.edges_shared) {
             if !m.edge_visible(ei) || (shaded && !m.shaded_edge_visible(ei)) || bead_lines.as_ref().is_some_and(|visible| !visible[ei]) {
                 continue;
             }
+            let word = sides.as_ref().and_then(|s| s.get(ei).copied().flatten()).map(|s| match &self.place {
+                Some(m) => crate::gpu::sided_width(&s.turned(|n| solidcraft_engine::doc::apply_vector(m, n)), false),
+                None => crate::gpu::sided_width(&s, false),
+            });
             let mut emit = |a: [f32; 3], b: [f32; 3]| {
-                out.line(a, b, self.edge, 1.3);
+                match word {
+                    Some(word) => out.sided_line(a, b, self.edge, word),
+                    None => out.line(a, b, self.edge, 1.3),
+                }
                 if hidden_edges {
                     out.hidden_line(a, b, self.hidden_edge, 1.0);
                 }
@@ -4137,12 +4176,12 @@ fn shared_edges(cache: &SharedEdgesCache, mesh: &std::sync::Arc<solidcraft_engin
 
 /// `mesh`'s shown edges at one level: each simplified to `tolerance` (mm), and those whose whole
 /// extent is under it left out ([`make_shared_edges`]).
-fn level_polylines(mesh: &solidcraft_engine::geom::Mesh, shown: &impl Fn(usize) -> bool, tolerance: f64) -> Vec<Vec<[f32; 3]>> {
+fn level_polylines(mesh: &solidcraft_engine::geom::Mesh, shown: &impl Fn(usize) -> bool, tolerance: f64) -> crate::gpu::EdgePolylines {
     mesh.edges
         .iter()
         .enumerate()
         .filter(|(i, e)| shown(*i) && e.len() > 1 && !(edge_extent(e) < tolerance))
-        .map(|(_, e)| crate::edge_detail::simplify(e, tolerance).iter().map(|p| p.to_f32()).collect())
+        .map(|(i, e)| (i, crate::edge_detail::simplify(e, tolerance).iter().map(|p| p.to_f32()).collect()))
         .collect()
 }
 
@@ -4175,7 +4214,7 @@ fn make_shared_edges(mesh: &solidcraft_engine::geom::Mesh) -> std::sync::Arc<cra
             break;
         }
         let polylines = level_polylines(mesh, &shown, tolerance);
-        let segments = polylines.iter().map(|p: &Vec<[f32; 3]>| p.len().saturating_sub(1)).sum::<usize>();
+        let segments = polylines.iter().map(|(_, p)| p.len().saturating_sub(1)).sum::<usize>();
         // A level that saves little is not worth its own draw; but the finest is kept whenever
         // it straightens anything, or a part with a few wandering edges among many curved ones
         // would draw them raw when seen large.
@@ -4185,7 +4224,7 @@ fn make_shared_edges(mesh: &solidcraft_engine::geom::Mesh) -> std::sync::Arc<cra
         last = segments;
         levels.push((tolerance as f32, polylines));
     }
-    std::sync::Arc::new(crate::gpu::SharedEdges::new(mesh, shown, levels))
+    std::sync::Arc::new(crate::gpu::SharedEdges::sided(mesh, shown, levels, &cad_geom::edge_sides::edge_sides(mesh)))
 }
 
 /// The shared mesh `b`'s faces are drawn from and the move that places it ([`drawn_mesh`]
@@ -5071,6 +5110,16 @@ fn body_scene(
             }
         };
         let closed = b.is_closed();
+        // Drawn solid, the body hides the edges behind it: the shader leaves them out. Not while
+        // hidden edges are shown, which these are.
+        let solid = shaded
+            && !hidden_edges
+            && !wire
+            && closed
+            && !faded
+            && opacity * display >= 0.999
+            && face_classes.iter().all(|c| matches!(c, crate::gpu::TriClass::Opaque | crate::gpu::TriClass::Pbr));
+        std::sync::Arc::make_mut(&mut sc.palette).set_solid(slots.edge, solid);
         let class = plan_class(app, &face_classes);
         // A Thickness analysis colours the faces by a value at each position of the mesh it
         // measured: the body is drawn from that mesh's triangles, not from a plan or an instance,
@@ -26951,6 +27000,7 @@ mod tests {
                                 width: 1.2,
                                 on_top: false,
                                 motion_slot: 0,
+                                sides: None,
                             });
                         }
                     }

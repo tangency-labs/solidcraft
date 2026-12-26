@@ -286,6 +286,7 @@ fn pictures_show_the_section_and_its_cap() {
             width: 3.0,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         });
         let img = c.rgba(&sc, &cam, 300, 220).unwrap();
         let marker = pixels(&img).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
@@ -333,6 +334,7 @@ fn a_see_through_body_shows_its_section_cap_and_hatch() {
                 width: 3.0,
                 on_top: false,
                 motion_slot: 0,
+                sides: None,
             });
             let img = c.rgba(&sc, &cam, 300, 220).unwrap();
             let marker = pixels(&img).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
@@ -425,6 +427,7 @@ fn pictures_cut_with_two_planes() {
             width: 3.0,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         });
         let img = c.rgba(&sc, &cam, 300, 220).unwrap();
         let marker = pixels(&img).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
@@ -747,6 +750,7 @@ fn pictures_blend_a_line_that_is_not_opaque() {
             width: 1.4,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         });
         let img = c.rgba(&sc, &cam, 64, 64).unwrap();
         pixels(&img).map(|p| i32::from(p[0])).min().unwrap_or(255)
