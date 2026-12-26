@@ -90,12 +90,31 @@ pub(super) fn sort(what: &str, scale: bool, e: &InsertError) -> Refusal {
     refusal
 }
 
+thread_local! {
+    /// The refusal [`log_refused`] wrote last on this thread.
+    static LOGGED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Writes scx's refusal to the log in its own words, with its name and, where it has one, its plan
+/// row (APP-110: also a refusal without a row, or the log can't say what a message came from). A
+/// preview that asks for the same blend again is refused again: the same refusal is written once.
+/// A stop is no refusal.
+fn log_refused(what: &str, e: &InsertError) {
+    if e.kind() == ErrorKind::Cancelled {
+        return;
+    }
+    let row = e.row().map(|row| format!(", row {row}")).unwrap_or_default();
+    let line = format!("scx refused the {what} ({}{row}): {e}", e.name());
+    let repeated = LOGGED.try_with(|last| last.replace(line.clone()) == line).unwrap_or(false);
+    if !repeated {
+        log::info!("{line}");
+    }
+}
+
 /// [`sort`]'s refusal, before its words are kept.
 fn sorted(what: &str, scale: bool, e: &InsertError) -> Refusal {
     // scx's plan row stays in the log and the failure's code, never in the user's words.
-    if let Some(row) = e.row() {
-        log::info!("scx refused the {what} ({}, row {row}): {e}", e.name());
-    }
+    log_refused(what, e);
     let shown = without_row_codes(&e.to_string());
     let word = size_word(what);
     let fit = |fits: f64| (!scale).then_some(fits);
