@@ -182,7 +182,8 @@ impl MeshPictures {
     }
 
     /// A texture of `size` for a picture, keeping `old`'s id when there is one. None, with the cap
-    /// halved, when the device can't make it.
+    /// halved, when the device can't make it. It is sampled between its pixels, for a sheet that shows it
+    /// stretched while it zooms (#37713); shown pixel for pixel, that is its own pixels.
     fn texture(&self, size: [u32; 2], old: Option<MeshPicture>) -> Option<MeshPicture> {
         #[cfg(not(target_arch = "wasm32"))]
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -208,12 +209,12 @@ impl MeshPictures {
         let mut window = self.window.write();
         let id = match old {
             Some(mut old) => {
-                window.update_egui_texture_from_wgpu_texture(&self.device, &view, wgpu::FilterMode::Nearest, old.id);
+                window.update_egui_texture_from_wgpu_texture(&self.device, &view, wgpu::FilterMode::Linear, old.id);
                 // The id now names the new texture: the old picture must not free it.
                 old.window = Weak::new();
                 old.id
             }
-            None => window.register_native_texture(&self.device, &view, wgpu::FilterMode::Nearest),
+            None => window.register_native_texture(&self.device, &view, wgpu::FilterMode::Linear),
         };
         Some(MeshPicture { id, texture, view, size, asked: 0, drawn: Arc::new(AtomicU64::new(0)), window: Arc::downgrade(&self.window) })
     }

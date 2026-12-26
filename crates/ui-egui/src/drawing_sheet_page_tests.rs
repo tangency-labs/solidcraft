@@ -7392,7 +7392,8 @@ mod still_sheet_on_the_gpu {
         assert_eq!(shown(&h), (true, vec![]), "let go, it is in the picture again");
     }
 
-    /// A zoom, another colour, a larger canvas or another pixel density draws the picture again, once each.
+    /// A zoom, another colour, a larger canvas or another pixel density draws the picture again, once each: a
+    /// zoom when it rests ([`ZOOM_REST`]), the others on their first frame.
     #[test]
     fn a_zoom_a_colour_a_scale_or_a_resize_draws_the_picture_again() {
         let Some(window) = Window::new() else { return };
@@ -7408,11 +7409,168 @@ mod still_sheet_on_the_gpu {
             ("pixels a point", zoomed, red, 2.0, egui::vec2(800.0, 300.0)),
         ];
         for (n, (step, at, colours, ppp, screen)) in steps.into_iter().enumerate() {
-            for _ in 0..2 {
+            // A zoom's sharp picture comes once it has rested: a frame is a sixtieth of a second.
+            for _ in 0..if step == "zoom" { 8 } else { 2 } {
                 frame(&ctx, &window, screen, |painter| marks.paint_with(painter, &at, visible(), colours, ppp, &pictures, &[], Some(&maker)));
             }
-            assert_eq!(maker.asks(), n as u64 + 1, "{step}: drawn once more, on its first frame only");
+            assert_eq!(maker.asks(), n as u64 + 1, "{step}: drawn once more only");
         }
+    }
+
+    /// Two hundred steps of the wheel, in and out, draw the sheet's picture not once: each frame stretches the
+    /// last one (#37713). At rest it is drawn once, sharp, and looks as its meshes do. #32725 counted this for
+    /// a pan alone, and a zoom made a picture at every step.
+    #[test]
+    fn two_hundred_zoom_steps_draw_one_picture_and_that_at_rest() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen| {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], Some(&maker)))
+        };
+        let mut at = OnScreen { scale: 1.2, ..at() };
+        paint(&at);
+        assert_eq!(maker.asks(), 1, "the still sheet's picture");
+        for step in 0..200 {
+            at.scale *= if step % 2 == 0 { 1.1 } else { 1.0 / 1.09 };
+            let (shapes, _) = paint(&at);
+            assert!(one_gpu_picture(&shapes), "step {step}: one stretched picture: {:?}", mesh_textures(&shapes));
+        }
+        assert_eq!((maker.asks(), maker.textures_made()), (1, 1), "nothing drawn again in 200 steps");
+        let still = (0..10).fold(None, |_, _| Some(paint(&at))).unwrap();
+        assert_eq!(maker.asks(), 2, "drawn once at rest");
+        assert!(one_gpu_picture(&still.0));
+        let difference = largest_difference(&as_meshes(&ctx, &window, &at, &[]), &still.1);
+        assert!(difference <= 1, "sharp at rest: {difference}");
+        assert_eq!(marks.ink.lock().unwrap().as_ref().map(|ink| ink.key.scale), Some(at.scale.to_bits()), "made at the scale it rests at");
+    }
+
+    /// While it zooms the sheet's ink is where its lines are: every pixel a line fully covers has the stretched
+    /// picture's ink within a pixel of it, zoomed in and out, and with the picture of the whole sheet round a
+    /// sharper one.
+    #[test]
+    fn a_stretched_picture_lies_where_the_lines_do() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen| {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], Some(&maker)))
+        };
+        let rest = |at: &OnScreen| (0..10).fold(None, |_, _| Some(paint(at))).unwrap();
+        // At rest whole on screen, then at rest zoomed in, so both pictures are there.
+        rest(&OnScreen { scale: 1.2, ..at() });
+        rest(&OnScreen { scale: 6.0, ..at() });
+        let asked = maker.asks();
+        for scale in [7.5, 5.0, 4.0, 3.0, 2.0, 1.5] {
+            let at = OnScreen { scale, ..at() };
+            let (shapes, shown) = paint(&at);
+            assert!(mesh_textures(&shapes).iter().all(|id| matches!(id, egui::TextureId::User(_))), "at {scale}: pictures alone");
+            let lines = as_meshes(&ctx, &window, &at, &[]);
+            let (w, h) = (SCREEN.x as i32, SCREEN.y as i32);
+            let lit = |pixels: &[u8], x: i32, y: i32| if (0..w).contains(&x) && (0..h).contains(&y) { pixels[((y * w + x) * 4) as usize] } else { 0 };
+            let mut full = 0;
+            for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                if lit(&lines, x, y) == 255 {
+                    full += 1;
+                    let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))).map(|(dx, dy)| lit(&shown, x + dx, y + dy)).max().unwrap();
+                    assert!(near > 60, "at {scale}: no ink by the line at {x}, {y}: {near}");
+                }
+            }
+            assert!(full > 200, "at {scale}: {full} pixels of line");
+        }
+        assert_eq!(maker.asks(), asked, "and none of it drawn again");
+    }
+
+    /// Zoomed out past a sharp picture with no picture of the whole sheet to show, the ink is drawn again in
+    /// that frame rather than left out: as after an edit made zoomed in.
+    #[test]
+    fn a_zoom_out_with_no_whole_picture_draws_the_ink_again() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen| {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], Some(&maker)))
+        };
+        for _ in 0..3 {
+            paint(&OnScreen { scale: 6.0, ..at() });
+        }
+        assert_eq!(maker.asks(), 1);
+        let out = OnScreen { scale: 3.0, ..at() };
+        let (_, shown) = paint(&out);
+        assert_eq!(maker.asks(), 2, "drawn for the ink the picture doesn't hold");
+        assert!(largest_difference(&as_meshes(&ctx, &window, &out, &[]), &shown) <= 1, "and sharp");
+    }
+
+    /// A zoom that asks for finer curves makes the sheet's marks again, and still stretches the picture they
+    /// were shown in; an edit's marks don't: the old picture isn't what they draw.
+    #[test]
+    fn finer_curves_keep_the_picture_and_an_edit_does_not() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (ctx, pictures) = (egui::Context::default(), PictureTextures::default());
+        let scene = |width: f64| {
+            let ring = Loop2::polygon(&[Vec2::ZERO, Vec2::new(width, 0.0), Vec2::new(width, 20.0), Vec2::new(0.0, 20.0)]);
+            let items = vec![Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None }];
+            let groups = vec![Group { object: 1, kind: ObjectKind::View, items }];
+            std::sync::Arc::new(Scene { size_mm: Vec2::new(300.0, 40.0), groups, fonts: Vec::new(), clips: Vec::new() })
+        };
+        let paint = |marks: &Marks, at: &OnScreen| {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], Some(&maker))).0
+        };
+        let first = Marks::for_sheet(&scene(60.0), 1, 0.01, true, None);
+        paint(&first, &at());
+        let finer = Marks::for_sheet(&scene(60.0), 1, 0.005, true, Some(first));
+        assert!(one_gpu_picture(&paint(&finer, &OnScreen { scale: 4.4, ..at() })));
+        assert_eq!(maker.asks(), 1, "the zoom that asked for finer curves shows the last picture");
+        let edited = Marks::for_sheet(&scene(50.0), 2, 0.0025, true, Some(finer));
+        paint(&edited, &OnScreen { scale: 4.8, ..at() });
+        assert_eq!(maker.asks(), 2, "an edit's sheet is drawn");
+    }
+
+    /// The picture of the whole sheet from before another line width or another level of detail isn't shown in a
+    /// zoom out after it, and a canvas of another size, which gives a fitted sheet another scale, draws the
+    /// sheet at once: no stretched picture in either (#37713). A zoom on the new canvas is stretched as ever.
+    #[test]
+    fn no_picture_from_before_a_new_line_width_detail_or_canvas_is_stretched() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (ctx, pictures) = (egui::Context::default(), PictureTextures::default());
+        let paint = |marks: &Marks, scale: f64, screen: egui::Vec2| {
+            let at = OnScreen { scale, ..at() };
+            frame(&ctx, &window, screen, |painter| marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], Some(&maker)));
+            maker.asks()
+        };
+        let rest = |marks: &Marks, scale: f64| (0..10).fold(0, |_, _| paint(marks, scale, SCREEN));
+
+        // Whole on screen, then zoomed in: the whole sheet's picture is kept, and a zoom out shows it.
+        let marks = wide_sheet();
+        rest(&marks, 1.2);
+        let kept = rest(&marks, 6.0);
+        assert_eq!(paint(&marks, 3.0, SCREEN), kept, "the picture of the whole sheet");
+        rest(&marks, 6.0);
+        set_ideal_pen(Some(2.0));
+        let thin = rest(&marks, 6.0);
+        assert_eq!(paint(&marks, 3.0, SCREEN), thin + 1, "its lines have the old width");
+        set_ideal_pen(None);
+
+        let ring = Loop2::polygon(&[Vec2::ZERO, Vec2::new(300.0, 0.0), Vec2::new(300.0, 20.0), Vec2::new(0.0, 20.0)]);
+        let items = vec![Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None }];
+        let groups = vec![Group { object: 1, kind: ObjectKind::View, items }];
+        let scene = std::sync::Arc::new(Scene { size_mm: Vec2::new(300.0, 40.0), groups, fonts: Vec::new(), clips: Vec::new() });
+        for (detail, more) in [(true, 0), (false, 1)] {
+            let marks = Marks::for_sheet(&scene, 1, 0.01, true, None);
+            rest(&marks, 1.2);
+            rest(&marks, 6.0);
+            let marks = Marks::for_sheet(&scene, 1, 0.01, detail, Some(marks));
+            let there = rest(&marks, 6.0);
+            assert_eq!(paint(&marks, 3.0, SCREEN), there + more, "detail {detail}, after a sheet with all of it");
+        }
+
+        let marks = wide_sheet();
+        let first = rest(&marks, 1.2);
+        let wider = SCREEN + egui::vec2(20.0, 0.0);
+        assert_eq!(paint(&marks, 1.3, wider), first + 1, "a wider canvas draws the sheet that fits it");
+        assert_eq!(paint(&marks, 1.4, wider), first + 1, "a zoom there stretches that picture");
     }
 
     /// A sheet with a shaded view's picture is painted mark by mark, as before: no GPU picture.
