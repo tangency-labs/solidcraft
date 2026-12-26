@@ -4089,14 +4089,14 @@ fn find_point_normal(
 /// The first refusal of a search that goes on to try other faces, with what the call had
 /// noted for it ([`note`]): a refusal returned has its own note put back ([`note_back`]),
 /// a search that resolves or finds nothing the note from before it.
-struct Deferred {
+pub(crate) struct Deferred {
     before: Note,
     kept: Option<(Error, Note)>,
 }
 
 impl Deferred {
     /// A search starting now, nothing refused yet.
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self {
             before: note(),
             kept: None,
@@ -4104,20 +4104,20 @@ impl Deferred {
     }
 
     /// Keeps `e` unless an earlier refusal is kept already.
-    fn keep(&mut self, e: Error) {
+    pub(crate) fn keep(&mut self, e: Error) {
         if self.kept.is_none() {
             self.kept = Some((e, note()));
         }
     }
 
     /// The search resolved with `found`: what it refused on the way is forgotten.
-    fn resolved<T>(self, found: T) -> T {
+    pub(crate) fn resolved<T>(self, found: T) -> T {
         note_back(self.before);
         found
     }
 
     /// The search ended unresolved: the kept refusal, or `Ok(None)` when nothing refused.
-    fn finish<T>(self) -> Result<Option<T>> {
+    pub(crate) fn finish<T>(self) -> Result<Option<T>> {
         if let Some((e, n)) = self.kept {
             note_back(n);
             Err(e)

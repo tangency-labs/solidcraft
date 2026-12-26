@@ -2,10 +2,11 @@
 //! made before the interface existed, its refusal's words kept whole.
 
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::{curve, curve_fit, curve_knots, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
+use solidcore_ops::{curve, curve_fit, curve_knots, curves_apart, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
 use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{
-    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
+    ApartAsked, Crossing, CubicPiece, CurvePoint, CurveRayPoint, CurvesApart, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest,
+    PlaneSection,
 };
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
@@ -152,6 +153,10 @@ impl Curves for Solidcore {
 
     fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused> {
         curve_fit::curve_distance(a, b).map_err(refused)
+    }
+
+    fn curves_apart(&self, a: &[(Curve, [f64; 2])], b: &[(Curve, [f64; 2])], asked: ApartAsked) -> Result<CurvesApart, CurveRefused> {
+        crate::watch::under_stop(|| curves_apart::curves_apart(a, b, asked)).map_err(refused)
     }
 
     fn conic_ellipse_arc(&self, a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc> {

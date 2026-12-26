@@ -12,7 +12,10 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<CompareParams>(), &["a", "b", "color", "max_points", "max_regions", "measure_regions", "spacing", "tolerance"]);
+    assert_keys(
+        input_schema_for::<CompareParams>(),
+        &["a", "b", "clear", "color", "map", "max_points", "max_regions", "measure_regions", "spacing", "tolerance"],
+    );
 }
 
 /// The handler reads the numbers and the colours before it looks for the bodies, so each of
@@ -95,6 +98,88 @@ fn measure_regions_is_a_boolean() {
         assert!(r.get("param_warnings").is_none(), "{r}");
         let measured = r["regions"][0]["measured_by"].as_str();
         assert_eq!(measured, Some(if flag == false { "not measured" } else { "boolean" }), "{flag}: {r}");
+    }
+}
+
+/// `map` and `clear` (#40207): anything they cannot be is refused the same way by the handler and
+/// in strict mode, and the replies with the map, with the map alone and to `clear` match the
+/// output schema.
+#[test]
+fn map_and_clear_are_checked() {
+    let maps = [
+        json!("on"),
+        json!(1),
+        json!({"range": [0, 1]}),
+        json!({"range_mm": [1, 1]}),
+        json!({"range_mm": [0.1, -0.1]}),
+        json!({"range_mm": [0, 1, 2]}),
+        json!({"range_mm": "0.1"}),
+        json!({"within_mm": 0}),
+        json!({"within_mm": 1e300}),
+        json!({"only": 1}),
+    ];
+    for map in maps {
+        assert_strict_keeps_todays_errors(&[("inspect.compare", json!({"map": map}))]);
+    }
+    assert_strict_keeps_todays_errors(&[("inspect.compare", json!({"clear": "yes"}))]);
+    let schema = output_schema_for::<crate::schema::compare_map::CompareReply>();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "B"}));
+    for p in [
+        json!({"a": "A", "b": "B", "map": true, "spacing": 2}),
+        json!({"a": "A", "b": "B", "map": {"range_mm": [-1, 1], "within_mm": 5, "only": null}, "spacing": 2}),
+        json!({"a": "A", "b": "B", "map": {"only": true}, "spacing": 2}),
+        json!({"a": "A", "b": "B", "map": false}),
+        json!({"clear": true}),
+    ] {
+        let r = run(&mut s, "inspect.compare", p.clone());
+        let schema = schema.as_value();
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+        assert_eq!(r.get("map").is_some(), p["map"] != false, "{p}: {r}");
+    }
+}
+
+/// Two curves in place of the bodies (#40207): a form `a` cannot have is refused the same way by
+/// the handler and in strict mode, and the replies match the output schema.
+#[test]
+fn curves_are_checked() {
+    let forms = [
+        json!({}),
+        json!({"edge": [0, 0]}),
+        json!({"edge": [0, 0, 0], "body": 1}),
+        json!({"edge": [0, 0, 0], "at": 1}),
+        json!({"sketch": "S"}),
+        json!({"sketch": "S", "curve": 1}),
+        json!({"sketch": [], "curve": "c1"}),
+        json!([0, 0, 0]),
+    ];
+    for form in forms {
+        assert_strict_keeps_todays_errors(&[
+            ("inspect.compare", json!({"a": form.clone(), "b": "B"})),
+            ("inspect.compare", json!({"a": "A", "b": form})),
+        ]);
+    }
+    let schema = output_schema_for::<crate::schema::compare_map::CompareReply>();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "sketch.create3d", json!({"name": "S"}));
+    let curve = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 11], [40, 0, 11]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.find_feature("S").expect("the sketch").id;
+    let (edge, line) = (json!({"edge": [20.0, 0.0, 10.0], "body": "A"}), json!({"sketch": sketch, "curve": curve}));
+    for p in [
+        json!({"a": edge.clone(), "b": line.clone()}),
+        json!({"a": line.clone(), "b": edge.clone(), "map": true}),
+        json!({"a": edge, "b": line, "map": {"range_mm": [0, 1], "within_mm": 0.5}, "tolerance": 0.1, "spacing": 2}),
+    ] {
+        let r = run(&mut s, "inspect.compare", p.clone());
+        let schema = schema.as_value();
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert!(r.get("param_warnings").is_none() && r["curves"]["measured"].is_object(), "{p}: {r}");
+        // What the reply names is what the parameters take.
+        assert_eq!((&r["curves"]["a"], &r["curves"]["b"]), (&p["a"], &p["b"]), "{r}");
     }
 }
 

@@ -57,6 +57,7 @@ pub mod facet_side;
 pub mod facing;
 pub mod failure_limit;
 pub mod flat_loop;
+pub mod foot;
 pub mod forms;
 pub mod frame;
 pub mod hash;

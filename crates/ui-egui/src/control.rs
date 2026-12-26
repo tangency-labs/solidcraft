@@ -2507,9 +2507,9 @@ pub(crate) fn ui_render_beside_tab(slot: &mut crate::documents::DocSlot, bg: &Ba
 
 /// Whether `req`, a `ui.render` of `session`, can be drawn beside the window: its parameters and
 /// folders are read, and the design reads as here, every feature checked. The checks that have
-/// ended are settled now; while one still runs, or with a Thickness analysis shown (the window's
-/// thread shows only the values already measured, a worker would measure the rest), it is drawn
-/// here, as before.
+/// ended are settled now; while one still runs, or with a Thickness analysis or Compare Bodies'
+/// map shown (the window's thread shows only the values already measured, a worker would measure
+/// the rest), it is drawn here, as before.
 fn render_beside(session: &mut solidcraft_engine::Session, req: &ControlRequest) -> Option<(params::Render, Option<vfs::PathScope>)> {
     if req.method != "ui.render" {
         return None;
@@ -2517,8 +2517,9 @@ fn render_beside(session: &mut solidcraft_engine::Session, req: &ControlRequest)
     let q: params::Render = params::parse(&req.params).ok()?;
     let scope = request_scope_for_control(session, req).ok()?;
     session.settle_feature_checks(false);
-    let thickness = matches!(session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { .. }));
-    (!session.model.checking_features() && !thickness).then_some((q, scope))
+    use solidcraft_engine::SurfaceAnalysis as A;
+    let measured = matches!(session.analysis, Some(A::Thickness { .. } | A::Distance { .. }));
+    (!session.model.checking_features() && !measured).then_some((q, scope))
 }
 
 /// A copy of `session` to draw a picture of the view from ([`solidcraft_engine::Session::drawn_copy`]).
@@ -3108,7 +3109,10 @@ fn execute_background(
     let t0 = crate::now_ms();
     // A reading of an agent's batch already answered on a copy takes that answer.
     let result = match bg.read_answers.as_ref().and_then(|answers| answers.take(session, id, &params)) {
-        Some(reply) => Ok(reply),
+        Some(reply) => {
+            crate::control_job::shows_in_the_view(session, id, &params);
+            Ok(reply)
+        }
         None => session.execute(id, &params).map_err(|e| e.to_string()),
     };
     // The user's libraries and library picks, as the window's own commands keep them.

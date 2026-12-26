@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::schema::compare_curves::Compared;
 use crate::{Session, SurfaceAnalysis};
 
 /// Stable identity of an effect slot, retained when its analysis is replaced.
@@ -74,6 +75,25 @@ pub enum StatusSetting {
         #[serde(default)]
         edge_margin_mm: f64,
     },
+    /// Compare Bodies' map: one body, or one curve, coloured by its distance to another.
+    Distance {
+        /// The body or curve coloured.
+        body: Compared,
+        /// The one measured to.
+        to: Compared,
+        /// The distances the colours run between; `None` while they are fitted to a measurement
+        /// still under way.
+        range_mm: Option<[f64; 2]>,
+        /// Whether that range follows the largest distance measured.
+        fitted: bool,
+        /// The farthest that counts as opposite, if it has a limit.
+        within_mm: Option<f64>,
+        /// How far past a free edge of the other body, or an end of the other curve, a point still
+        /// counts as opposite it.
+        tolerance_mm: f64,
+        /// How far apart the points measured are.
+        spacing_mm: f64,
+    },
     Continuity {
         /// Number of persistent seam records currently shaded.
         edge_count: usize,
@@ -136,6 +156,15 @@ impl StatusItem {
 }
 
 impl Session {
+    /// The number of a choice of an analysis made now, in whichever view of whichever design: later
+    /// choices have higher ones. An agent's comparison takes one when it is asked and shows once
+    /// it has answered ([`Session::show_compared`]).
+    #[must_use]
+    pub fn next_analysis_choice() -> u64 {
+        static CHOICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        CHOICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether shading and Continuity share one slot (the default). This is session
     /// configuration, never design data; SDK clients may choose the legacy independent policy.
     pub fn single_surface_analysis(&self) -> bool {
@@ -194,6 +223,7 @@ impl Session {
     /// After a successful activation, or a clear (`None`), reconcile only chronology and the
     /// explicitly configured sharing policy. No duplicate effect settings are kept here.
     pub(crate) fn status_analysis_changed(&mut self, activated: Option<StatusId>) {
+        self.analysis_choice = Session::next_analysis_choice();
         if let Some(source) = activated
             && self.single_surface_analysis
         {
@@ -244,6 +274,7 @@ impl Session {
                 SurfaceAnalysis::Thickness { min, max, method, focus, edge_margin } => {
                     ("inspect.thickness", StatusSetting::Thickness { min_mm: min, max_mm: max, method, focus, edge_margin_mm: edge_margin }, true)
                 }
+                SurfaceAnalysis::Distance { range } => ("inspect.compare", self.distance_setting(range), true),
             })
             .or_else(|| {
                 (self.single_surface_analysis && !self.continuity.is_empty()).then_some((
@@ -291,6 +322,21 @@ impl Session {
             }
         }
         items
+    }
+
+    /// The setting of a Compare Bodies map in `range`: an edge at the point where it is now, one that
+    /// is gone where it was picked.
+    fn distance_setting(&self, range: Option<[f64; 2]>) -> StatusSetting {
+        let nothing = || Compared::Body(String::new());
+        let (body, to, [tolerance_mm, spacing_mm], within_mm) = match self.compare_map_asked() {
+            Some(crate::CompareMapAsked::Bodies(m)) => (Compared::Body(m.a.clone()), Compared::Body(m.b.clone()), [m.tolerance, m.spacing], m.within),
+            Some(crate::CompareMapAsked::Curves(m)) => {
+                let [a, b] = self.curves_compared().unwrap_or_else(|| [m.a.named(), m.b.named()]);
+                (a, b, [m.tolerance, m.spacing], m.within)
+            }
+            None => (nothing(), nothing(), [0.0; 2], None),
+        };
+        StatusSetting::Distance { body, to, range_mm: self.distance_range(), fitted: range.is_none(), within_mm, tolerance_mm, spacing_mm }
     }
 
     /// Most recently activated effect among the caller's currently presented slots.

@@ -159,6 +159,7 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
             Some(max) => format!("{} … {}", crate::prefs::show_mm(app, min_mm, 1), crate::prefs::show_mm(app, max, 1)),
             None => format!("≥ {}", crate::prefs::show_mm(app, min_mm, 1)),
         }),
+        StatusSetting::Distance { range_mm, .. } => Text::User(crate::distance_map::setting(app, range_mm)),
         StatusSetting::Continuity { edge_count } => formatted("ui.viewport_status_edges", "count", edge_count.to_string()),
         StatusSetting::Section { origin_mm, normal, .. } => Text::User(section_setting(app, origin_mm, normal)?),
         StatusSetting::Isolate { hidden } => formatted("ui.viewport_status_hidden", "count", hidden.to_string()),

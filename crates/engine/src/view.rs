@@ -52,10 +52,17 @@ pub(crate) struct OverhangPlate {
     level: Option<f64>,
 }
 
+/// How wide the curve Compare Bodies colours is drawn, in pixels: over an edge's own line, so that
+/// its colours read.
+pub const COMPARED_CURVE_PX: f64 = 4.0;
+
 impl Session {
     /// The requested surface shading with the current geometry it needs.
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
-        let mode = self.analysis?.mode();
+        let mode = match self.analysis? {
+            crate::SurfaceAnalysis::Distance { .. } => crate::SurfaceAnalysis::Distance { range: self.distance_range() }.mode(),
+            analysis => analysis.mode(),
+        };
         let AnalysisMode::Overhang { direction, angle, .. } = mode else { return Some(mode) };
         Some(AnalysisMode::Overhang { direction, angle, plate_level: self.overhang_plate_level(direction) })
     }
@@ -1050,8 +1057,7 @@ fn sketch_lines_in(
         }
     }
     // 3D curves are in world coordinates already.
-    let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && wire_visible(sk, w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
         let col = if w.fit.is_empty() {
             p.sketch_projected
@@ -1077,6 +1083,21 @@ fn sketch_lines_in(
 /// screen is never clickable, and geometry on screen always is.
 pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
     curve_visible_with(sk, i, || sk.cut_source_of(i))
+}
+
+/// Whether 3D curve `w` of a sketch is drawn: one projected into it follows Projected Geometries,
+/// and a hidden link is left out.
+fn wire_visible(sk: &Sketch, w: &solidcraft_sketch::Wire) -> bool {
+    (!w.fit.is_empty() || !sk.view.hide_projected) && !w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden)
+}
+
+/// [`sketch_curve_visible`] of the curve with the id `id`, or whether the 3D curve of that id is
+/// drawn; `false` for neither.
+pub(crate) fn sketch_item_visible(sk: &Sketch, id: &str) -> bool {
+    match sk.curves.iter().position(|c| c.id == id) {
+        Some(i) => sketch_curve_visible(sk, i),
+        None => sk.wires.iter().find(|w| w.id == id).is_some_and(|w| wire_visible(sk, w)),
+    }
 }
 
 /// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources are found
@@ -1444,12 +1465,14 @@ pub fn scene_with_motion_slots(
     Ok((scene, tracked))
 }
 
-/// The design's shown bodies in the order they become meshes in a model render.
+/// The design's shown bodies in the order they become meshes in a model render: without the one
+/// Compare Bodies' map measures to while it lies on the colours of the other
+/// ([`Session::under_distances`]).
 pub(crate) fn visible_body_meshes<'a>(
     s: &'a Session,
     state: &'a solidcraft_doc::ModelState,
 ) -> impl Iterator<Item = (usize, &'a solidcraft_doc::ModelBody)> {
-    state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
+    state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0 && !s.under_distances(&b.name))
 }
 
 fn build_scene(
@@ -1477,7 +1500,6 @@ fn build_scene(
         cap: Some(p.cap),
         plain_cap: !s.section_hatch,
         part_hatch: Some([p.cap, p.hatch[0], p.hatch[1]]),
-        analysis: s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis }),
         ..Default::default()
     };
     let b = bounds(s)?;
@@ -1570,6 +1592,7 @@ fn build_scene(
     let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
     for (body_idx, body) in visible_with_idx {
+        let distances = s.distances_on(&body.name);
         let motion_slot = if tracked_ok
             && let Some(path) = body_paths.as_ref().and_then(|bp| bp.get(body_idx))
             && !path.is_empty()
@@ -1604,8 +1627,9 @@ fn build_scene(
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         let color = if selected {
             p.body_selected
-        } else if s.surface_types {
-            // Surface Types: a plane keeps the stock grey, whatever look the body has.
+        } else if s.surface_types || distances.is_some() {
+            // Surface Types: a plane keeps the stock grey, whatever look the body has, and so
+            // does a part of a compared body with nothing opposite it.
             p.body
         } else if s.colored_components.is_some() {
             let [r, g, b] = s.doc.identification_tint(body).color;
@@ -1614,7 +1638,7 @@ fn build_scene(
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
         let mut all_faces_opaque: Option<bool> = None;
-        let face_colors = if selected {
+        let face_colors = if selected || distances.is_some() {
             Vec::new()
         } else if s.surface_types {
             // Surface Types: each face in its kind's colour, whatever look the design gives it.
@@ -1639,12 +1663,13 @@ fn build_scene(
             out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
-        // body is drawn solid but for its display opacity, so the selection colour reads.
-        let opacity = if selected { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
+        // body is drawn solid but for its display opacity, so the selection colour reads, and so
+        // is one in the colours of its distances.
+        let opacity = if selected || distances.is_some() { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.surface_types || s.colored_components.is_some() {
+        let finish = if selected || s.surface_types || distances.is_some() || s.colored_components.is_some() {
             None
         } else {
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
@@ -1655,9 +1680,10 @@ fn build_scene(
             .then(|| s.thickness_map(body))
             .flatten()
             .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
+        let compared = distances.as_ref().and_then(|m| Some((m.mesh.clone()?, Some(m.values.clone()))));
         let (drawn_mesh, values) = match thickness {
             Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
-            None => (Arc::clone(&mesh), None),
+            None => compared.unwrap_or_else(|| (Arc::clone(&mesh), None)),
         };
         sc.meshes.push(SceneMesh {
             mesh: drawn_mesh,
@@ -1702,6 +1728,9 @@ fn build_scene(
             cuts.push((at, solidcraft_viewport::hatch::seed(&body.name), segments));
         }
     }
+    // Once the bodies are in: a Compare Bodies map is measured with them, and its range is fitted to
+    // what was measured.
+    sc.analysis = s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis });
     // Parts are told apart on the first plane: a cut by another plane is seen along it there.
     if let Some(n) = section.first().map(|c| c.normal) {
         let parts: Vec<solidcraft_viewport::hatch::CutPart> =
@@ -1716,6 +1745,16 @@ fn build_scene(
     for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
         tracked_ok = false;
         sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
+    }
+    // Compare Bodies on two curves: the first in the colours of its distance to the second, over
+    // whatever lies in front of it.
+    for line in s.compared_curve(&p.analysis) {
+        tracked_ok = false;
+        let color = line.color.map_or(p.body, |c| {
+            let [r, g, b] = c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+            Rgb(r, g, b)
+        });
+        sc.lines.push(SceneLine { points: line.points, color, alpha: 1.0, width: COMPARED_CURVE_PX, on_top: true, motion_slot: 0 });
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);
