@@ -6939,6 +6939,7 @@ dependencies = [
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
+ "solidcraft-feature-pipe-route",
  "solidcraft-feature-plastic",
  "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
@@ -7116,6 +7117,18 @@ dependencies = [
  "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-pipe-route"
+version = "0.71.0"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "schemars",
+ "serde",
+ "serde_json",
+ "solidcraft-math",
 ]
 
 [[package]]

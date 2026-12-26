@@ -439,6 +439,7 @@ pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
 pub(crate) use render_ui::batch_request;
 mod render_ui;
+pub(crate) mod route;
 #[cfg(test)]
 mod save_refresh_tests;
 #[cfg(test)]
@@ -1048,6 +1049,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_joint_plate::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
+    v.extend(route::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
     v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());

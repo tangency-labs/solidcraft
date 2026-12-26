@@ -101,6 +101,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("parameters.list", "lists records"),
     ("plugin.list", "lists the plugins"),
     ("pointcloud.list", "lists records"),
+    ("pipe_route.list", "lists the routes' records and cut lengths, no geometry computed"),
     ("route.list", "lists records"),
     ("settings.profile.list", "lists the settings profiles"),
     ("storage.list", "lists a plugin's storage"),
