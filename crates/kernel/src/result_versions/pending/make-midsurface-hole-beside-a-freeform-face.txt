@@ -1,0 +1,1 @@
+make: Midsurface keeps a hole through a flat wall that stands beside a freeform face, where it was filled over (#38592)

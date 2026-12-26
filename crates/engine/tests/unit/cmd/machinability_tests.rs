@@ -349,8 +349,8 @@ fn narrow_gaps_cover_boss_channels_and_ignore_rib_separated_grooves() {
     // An untested blend surface only leaves the gap segments its enclosing box could reach
     // unknown (#24333). The R1 round on the cylinder's top edge lies in x 83..97, y 38..52,
     // z 19..20, and the 4 mm groove's segment runs along y at x = 60, z = 9, so the box rules
-    // the round out and the groove is a proven narrow_gap. A box a segment can reach still
-    // leaves it unknown: solidcore-kernel's
+    // the round out and the groove is a proven narrow_gap. A face a segment is not proved clear
+    // of still leaves it unknown: solidcore-kernel's
     // `an_unreadable_face_only_affects_rays_that_reach_its_parameter_net` covers that case.
     let mut s = crate::session();
     plate(&mut s, 120.0, 60.0, 12.0);
