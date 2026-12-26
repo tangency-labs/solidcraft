@@ -1005,6 +1005,7 @@ fn take() -> Kernel {
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = StationMemo::default();
     k.context.set_doing_boolean(false);
+    k.trying_size = false;
 }
 
 /// A call's kernel, fit to use again, back among the idle ones (dropped when [`most_idle`] wait
