@@ -98,7 +98,7 @@ const TOL_MM: f64 = 2.5;
 const STACK_GAP_MM: f64 = 0.6;
 /// Horizontal gap beside stacked deviations or suffixes.
 const TOL_HORIZ_GAP_MM: f64 = 0.7;
-/// Horizontal gap between an indicator prefix (like `Ø`) and stacked limits.
+/// Horizontal gap between an indicator prefix (like `⌀`) and stacked limits.
 const LIMIT_PREFIX_GAP_MM: f64 = 0.4;
 /// How close two points of a layout are when they are one point.
 const SAME_POINT_MM: f64 = 1e-6;
@@ -1105,7 +1105,7 @@ impl Turn {
     }
 
     /// A point or direction on the view's own axes, on paper.
-    fn on(self, p: Vec2) -> Vec2 {
+    pub fn on(self, p: Vec2) -> Vec2 {
         if self.sin == 0.0 && self.cos == 1.0 {
             return p;
         }
