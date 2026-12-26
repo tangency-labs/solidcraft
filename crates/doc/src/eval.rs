@@ -15,6 +15,7 @@ mod placement_reuse;
 #[path = "eval_plane_trim.rs"]
 mod plane_trim;
 
+use solidcraft_feature_mesh_fit::ops::mesh::ConvertedMesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -37767,34 +37768,29 @@ fn reconstruct_mesh(
 type MeshRef<'a> = (&'a [Vec3], &'a [[u32; 3]]);
 
 /// [`reconstruct_mesh`] for the Repair option: the mesh `repaired` made of `given`, converted, or
-/// `given` where the repaired one is refused for its open edges. Gives the mesh the solid is made
-/// of, which its faces are named after, and whether its parts may still run through each other.
+/// `given` where the repaired one is refused for its open edges. Gives which of the two the solid is
+/// made of, and whether its parts may still run through each other.
 #[cfg(feature = "mesh-convert")]
-fn reconstruct_repaired_mesh<'a>(
-    repaired: MeshRef<'a>,
-    given: MeshRef<'a>,
+fn reconstruct_repaired_mesh(
+    repaired: MeshRef<'_>,
+    given: MeshRef<'_>,
     tolerance: f64,
     overlaps: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
-) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, MeshRef<'a>, bool)> {
-    use solidcraft_feature_mesh_fit::ops::mesh::{ConvertedMesh, reconstruct_repaired_mesh};
-    let (result, converted) =
-        reconstruct_repaired_mesh(repaired, given, tolerance, overlaps).map_err(|error| DocError::Invalid(error.to_string()))?;
-    let source = match converted {
-        ConvertedMesh::Repaired => repaired,
-        ConvertedMesh::Given => given,
-    };
-    Ok((converted_body(result.body)?, result.kind, source, result.overlapping))
+) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, ConvertedMesh, bool)> {
+    let (result, converted) = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_repaired_mesh(repaired, given, tolerance, overlaps)
+        .map_err(|error| DocError::Invalid(error.to_string()))?;
+    Ok((converted_body(result.body)?, result.kind, converted, result.overlapping))
 }
 
 /// A build without `mesh-convert` (the kernel stub build) has no Standard method.
 #[cfg(not(feature = "mesh-convert"))]
-fn reconstruct_repaired_mesh<'a>(
-    repaired: MeshRef<'a>,
-    _: MeshRef<'a>,
+fn reconstruct_repaired_mesh(
+    repaired: MeshRef<'_>,
+    _: MeshRef<'_>,
     tolerance: f64,
     overlaps: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
-) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, MeshRef<'a>, bool)> {
-    reconstruct_mesh(repaired.0, repaired.1, tolerance, overlaps).map(|(body, kind, overlapping)| (body, kind, repaired, overlapping))
+) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, ConvertedMesh, bool)> {
+    reconstruct_mesh(repaired.0, repaired.1, tolerance, overlaps).map(|(body, kind, overlapping)| (body, kind, ConvertedMesh::Repaired, overlapping))
 }
 
 /// The body of the record Convert Mesh built: checked as the kernel checks a record it built,
@@ -37835,6 +37831,9 @@ pub const PARTS_MAY_OVERLAP: &str = "Parts of the mesh may still overlap and cou
 
 /// What Convert Mesh says of a design from before it united such parts, which keeps its body.
 pub const PARTS_KEPT_APART: &str = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh tries to unite the parts.";
+
+/// What Convert Mesh says when Repair mesh first was on and the solid is made of the mesh without it (#40802).
+const CONVERTED_WITHOUT_REPAIR: &str = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
 
 /// The warning of a fillet that could not keep the edges past its faces and rolled past them
 /// instead (#30466).
@@ -40866,13 +40865,26 @@ fn eval_feature_kind(
                     use solidcraft_feature_mesh_fit::ops::mesh::Overlaps;
                     let overlaps = if *parts_apart { Overlaps::Keep } else { Overlaps::Unite };
                     let (converted, kind, (positions, triangles), overlapping) = if *repair {
-                        reconstruct_repaired_mesh((positions, triangles), given, tolerance, overlaps)?
+                        let (converted, kind, made_of, overlapping) = reconstruct_repaired_mesh((positions, triangles), given, tolerance, overlaps)?;
+                        // The solid's faces are named after the mesh it is made of.
+                        let source = match made_of {
+                            ConvertedMesh::Repaired => (positions, triangles),
+                            ConvertedMesh::Given => {
+                                *warning = Some(CONVERTED_WITHOUT_REPAIR.into());
+                                given
+                            }
+                        };
+                        (converted, kind, source, overlapping)
                     } else {
                         let (converted, kind, overlapping) = reconstruct_mesh(positions, triangles, tolerance, overlaps).map_err(open_hint)?;
                         (converted, kind, given, overlapping)
                     };
                     if overlapping {
-                        *warning = Some(if *parts_apart { PARTS_KEPT_APART } else { PARTS_MAY_OVERLAP }.into());
+                        let overlap = if *parts_apart { PARTS_KEPT_APART } else { PARTS_MAY_OVERLAP };
+                        *warning = Some(match warning.take() {
+                            Some(other) => format!("{other} {overlap}"),
+                            None => overlap.into(),
+                        });
                     }
                     let converted = converted.with_color(source.body.color());
                     crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
