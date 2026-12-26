@@ -216,7 +216,18 @@ with no measurable change to its save (about 0.2 s, most of it not compression).
 nine gives 1.00 MB and 303 ms for the large design. Every release reads any Deflate level,
 so this is no format change (#19988).
 
-`cache/bodies.bin` holds every distinct body once, in
+The bodies after each feature repeat most of the bodies before it, often megabytes back,
+and Deflate finds a repeat at most 32 KB back. So the repeats are taken out first
+(`crates/io/src/design/repeats.rs`). `cache/bodies.bin` starts with the length of a list of
+copies (u64, little-endian). The list follows, and then the bytes that no copy gives. A copy
+is three numbers: how many of those bytes come before it, how many bytes it copies, and how
+far back they start. Each number is in seven-bit groups, the lowest first, with the high bit
+set on all but the last. `unpacked` in `cache/model.json` is the length of the bodies, and
+`payload` the SHA-256 of the entry as stored. The limits on a saved model count its bodies
+unpacked. This is `solidcraft-model-cache/11`. A cache of `/10`, whose bodies are not packed
+and which has no `unpacked`, is still read.
+
+Unpacked, `cache/bodies.bin` holds every distinct body once, in
 [SolidCraft's native B-rep encoding](native-brep.md), as contiguous slices. The
 encoding is exact: a decoded body is the body that was saved, number for number
 (procedural intersection curves, placed revolutions and planes are stored as the
@@ -233,7 +244,7 @@ Before #9170 one mesh body left the cache out for the whole model. As for a B-re
 mesh body is kept only when its slice reads back as the same vertices, bit for bit, the
 same triangles, colour and paint; the picture shown while opening draws its triangles.
 
-`cache/model.json` records `solidcraft-model-cache/10`, the producer revision
+`cache/model.json` records `solidcraft-model-cache/11`, the producer revision
 `solidcraft-truck-adapter/4`, the application version, the build (source commit,
 CPU architecture and OS), the evaluation source (below, with the CPU architecture
 and OS), the geometry kernel that computed it (`solidcore`; earlier builds could write `smlib`, a cache this build evaluates again), the SHA-256 of the exact `document.json` (whose blob references pin every

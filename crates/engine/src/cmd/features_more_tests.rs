@@ -708,7 +708,7 @@ fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
         let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
-        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-draft");
+        assert_eq!(manifest["format"], "solidcraft-model-cache/11+rib-draft");
         saved.records.as_object_mut().unwrap().remove("rib_draft_records");
         assert!(!saved.supports_rib_draft(&s.doc));
         assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
@@ -1224,7 +1224,7 @@ fn rib_and_web_make_separate_fitted_walls() {
         let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
-        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-new-body");
+        assert_eq!(manifest["format"], "solidcraft-model-cache/11+rib-new-body");
         saved.records.as_object_mut().unwrap().remove("rib_new_body_records");
         assert!(!saved.supports_rib_new_body(&s.doc));
         assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
@@ -1273,7 +1273,7 @@ fn drafted_and_separate_walls_are_saved_together() {
     let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
-    assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-draft+rib-new-body");
+    assert_eq!(manifest["format"], "solidcraft-model-cache/11+rib-draft+rib-new-body");
     assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_ok());
     for (record, draft, new_body) in [("rib_draft_records", false, true), ("rib_new_body_records", true, false)] {
         let mut older = s.model.saved(&s.doc).unwrap();

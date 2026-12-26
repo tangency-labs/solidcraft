@@ -12,6 +12,7 @@ mod drawing;
 mod import_cache;
 mod native_cache;
 mod provenance;
+mod repeats;
 mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
@@ -3881,6 +3882,7 @@ mod tests {
             write(&root, "crates/viewport/src/lib.rs", "pub fn camera() {}\n");
             write(&root, "crates/render/src/lib.rs", "pub fn look() {}\n");
             write(&root, "crates/io/src/design/native_cache.rs", "pub fn y() {}\n");
+            write(&root, "crates/io/src/design/repeats.rs", "pub fn z() {}\n");
             write(&root, ".cargo/config.toml", "[build]\n");
             write(&root, "solidcore/Cargo.toml", "[workspace]\n");
             write(&root, "solidcore/Cargo.lock", "version = 4\n");
@@ -4260,7 +4262,7 @@ mod tests {
         let tree: Value = serde_json::from_slice(manifest).unwrap();
         assert_eq!(serde_json::to_vec(&tree).unwrap(), *manifest);
         assert_eq!(tree["model"], model.records);
-        assert_eq!(tree.as_object().unwrap().len(), 12, "{:?}", tree.as_object().unwrap().keys().collect::<Vec<_>>());
+        assert_eq!(tree.as_object().unwrap().len(), 13, "{:?}", tree.as_object().unwrap().keys().collect::<Vec<_>>());
     }
 
     /// An import kept as B-rep records (a FreeCAD or Rhino file read through cadmpeg) is saved in
@@ -4405,15 +4407,18 @@ mod tests {
         // cache miss or another mesh, never a crash.
         let range = |i: usize| manifest["slices"][1][i].as_u64().unwrap() as usize;
         let (start, length) = (range(0), range(1));
-        let payload = entries["cache/bodies.bin"].clone();
+        let unpacked = manifest["unpacked"].as_u64().unwrap() as usize;
+        let payload = repeats::unpack(&entries["cache/bodies.bin"], unpacked).unwrap();
         assert_eq!(payload.len(), start + length, "the mesh slice is the last");
         let with = |payload: &[u8], length: usize| {
             let mut entries = entries.clone();
             let mut manifest = manifest.clone();
-            manifest["payload"] = json!(digest(payload));
+            let packed = repeats::pack(payload);
+            manifest["payload"] = json!(digest(&packed));
+            manifest["unpacked"] = json!(payload.len());
             manifest["slices"][1][1] = json!(length);
             entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
-            entries.insert("cache/bodies.bin".into(), payload.to_vec());
+            entries.insert("cache/bodies.bin".into(), packed);
             package(&entries)
         };
         assert!(read_design_geometry(&with(&payload, length)).is_some(), "signed again as it was, it reads");
@@ -4985,6 +4990,13 @@ mod tests {
         }
     }
 
+    /// How long the bodies of a cache are unpacked, or its payload where that is longer: what the
+    /// budgets count, as opening the design takes that much.
+    fn bodies_len(manifest: &[u8], payload: &[u8]) -> usize {
+        let unpacked = serde_json::from_slice::<Value>(manifest).unwrap()["unpacked"].as_u64().unwrap() as usize;
+        unpacked.max(payload.len())
+    }
+
     /// A model cache too big for the file keeps fewer states rather than none (#3220): the final
     /// state and as many of the slowest others as fit, then the final state only, and nothing
     /// only when not even that fits.
@@ -4994,7 +5006,7 @@ mod tests {
         let document = b"{}";
         let states = |space| {
             let (manifest, payload) = native_cache::encode_model(&model, document, space).ok()?;
-            assert!(manifest.len() + payload.len() <= space);
+            assert!(manifest.len() + bodies_len(&manifest, &payload) <= space);
             Some(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]))
         };
         // The cache of the states room for so many bodies picks, at its own size.
@@ -5002,7 +5014,7 @@ mod tests {
         let cache = |bodies: usize| {
             let (thin, _, _) = model.thinned(&pieces, bodies * BODY + BODY / 2).unwrap();
             let (manifest, payload) = native_cache::encode_model(&thin, document, usize::MAX).unwrap();
-            (manifest.len(), payload.len())
+            (manifest.len(), bodies_len(&manifest, &payload))
         };
         let encoded = |i: usize| solidcraft_kernel::encode_native_body(&model.bodies[i]).unwrap().len();
         // What a state's own bodies add: more than the records of the caches below, so the sizes
@@ -5030,7 +5042,7 @@ mod tests {
         let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
         let (two, _, _) = timeline_model().thinned(&pieces, 24 * BODY + BODY / 2).unwrap();
         let (manifest, payload) = native_cache::encode_model(&two, document, usize::MAX).unwrap();
-        let space = manifest.len() + payload.len();
+        let space = manifest.len() + bodies_len(&manifest, &payload);
         let mut model = timeline_model();
         for save in 0..4 {
             let (manifest, _) = native_cache::encode_model(&model, document, space).unwrap();
@@ -5082,7 +5094,10 @@ mod tests {
         let document = b"{}";
         let size = |m: &solidcraft_doc::SavedModel| {
             let (manifest, payload) = native_cache::encode_model(m, document, usize::MAX).unwrap();
-            (manifest.len() + payload.len(), serde_json::from_slice::<Value>(&manifest).unwrap()["slices"].as_array().unwrap().len())
+            (
+                manifest.len() + bodies_len(&manifest, &payload),
+                serde_json::from_slice::<Value>(&manifest).unwrap()["slices"].as_array().unwrap().len(),
+            )
         };
         let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
         let (last, _, _) = model.thinned(&pieces, 16 * BODY + BODY / 2).unwrap();
@@ -5105,7 +5120,7 @@ mod tests {
         let model = timeline_model();
         let doc_bytes = b"{}";
         let (full_manifest, full_payload) = native_cache::encode_model(&model, doc_bytes, usize::MAX).unwrap();
-        let raw = full_manifest.len() + full_payload.len();
+        let raw = full_manifest.len() + bodies_len(&full_manifest, &full_payload);
         let [manifest_entry, payload_entry] = native_cache::ENTRIES;
         let compressed =
             native_cache::deflated_len(&full_manifest, manifest_entry).unwrap() + native_cache::deflated_len(&full_payload, payload_entry).unwrap();
@@ -5114,7 +5129,7 @@ mod tests {
         let file_space = compressed + (raw - compressed) / 2;
         assert!(compressed < file_space && file_space < raw);
         let (kept_manifest, kept_payload) = native_cache::encode_model_with_budget(&model, doc_bytes, file_space, raw).unwrap();
-        assert_eq!(kept_manifest.len() + kept_payload.len(), raw, "all states fit once compressed");
+        assert_eq!(kept_manifest.len() + bodies_len(&kept_manifest, &kept_payload), raw, "all states fit once compressed");
         assert_eq!(kept_states(&serde_json::from_slice::<Value>(&kept_manifest).unwrap()["model"]), vec![true; 4]);
 
         // When even the compressed final state exceeds `file_space`, it is dropped with a clear refusal.
@@ -5127,7 +5142,7 @@ mod tests {
         let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
         let (last_only, _, _) = model.thinned(&pieces, 16 * BODY + BODY / 2).unwrap();
         let (one_manifest, one_payload) = native_cache::encode_model(&last_only, doc_bytes, usize::MAX).unwrap();
-        let one_raw = one_manifest.len() + one_payload.len();
+        let one_raw = one_manifest.len() + bodies_len(&one_manifest, &one_payload);
         take_last_cache_refusal();
         assert!(native_cache::encode_model_with_budget(&model, doc_bytes, raw, one_raw - 1).is_err());
         let refusal = take_last_cache_refusal().expect("unpacked-size refusal recorded");
@@ -5686,6 +5701,40 @@ mod tests {
         let per_read = (validated() - before) / reads;
         println!("KEPT_DESIGN_READ document_bytes={document} reads={reads} validated_per_read={per_read} best_ms={best:.1}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The bodies of a cache are packed since format /11 ([`repeats`]): a file of /10, whose bodies
+    /// are not, still opens from its cache, and a packed one whose length is wrong or past the limit
+    /// is a miss.
+    #[test]
+    fn a_model_cache_reads_with_its_bodies_packed_or_not() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let original = parts(&bytes);
+        let manifest: Value = serde_json::from_slice(&original["cache/model.json"]).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-model-cache/11");
+        let faces = |bytes: &[u8]| read_design_geometry(bytes).map(|state| state.bodies[0].body.face_count());
+        let expected = faces(&bytes);
+        assert!(expected.is_some());
+        let length = manifest["unpacked"].as_u64().unwrap() as usize;
+        let bodies = repeats::unpack(&original["cache/bodies.bin"], length).unwrap();
+        let mut before = manifest.clone();
+        before["format"] = json!("solidcraft-model-cache/10");
+        before["payload"] = json!(digest(&bodies));
+        before.as_object_mut().unwrap().remove("unpacked");
+        let mut entries = original.clone();
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&before).unwrap());
+        entries.insert("cache/bodies.bin".into(), bodies);
+        assert_eq!(faces(&package(&entries)), expected);
+        for wrong in [json!(length - 1), json!(length + 1), json!(max_design() + 1), json!(u64::MAX), json!(-1), json!("long")] {
+            let mut damaged = manifest.clone();
+            damaged["unpacked"] = wrong.clone();
+            let mut entries = original.clone();
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&damaged).unwrap());
+            let bytes = package(&entries);
+            assert!(read_design_geometry(&bytes).is_none(), "{wrong}");
+            assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+        }
     }
 
     #[test]
