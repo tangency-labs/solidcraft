@@ -1,0 +1,1 @@
+offset: a spline face whose ends run nearly along the walls beside it can be moved by a little, where it was refused, and the faces around such a move are extended by less, so their fitted edges can differ within tolerance (#40439)
