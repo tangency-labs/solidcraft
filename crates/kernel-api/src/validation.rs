@@ -102,16 +102,18 @@ pub trait BodyChecks: crate::Backend {
     /// The faces of `body` narrower than `limit` mm: where the largest circle found that fits on
     /// the face, measured straight through space, is smaller than that ([`NarrowFace::width`]). A
     /// face the kernel cannot measure is in [`Measured::failed`], never taken for a wide one.
+    /// Cancelled part way, the answer has the faces measured until then ([`Measured::stopped`]).
     ///
     /// # Errors
-    /// The record cannot be made, or the work was cancelled.
+    /// The record cannot be made.
     fn narrow_faces(&self, body: &Self::Form, limit: f64) -> Result<Measured<NarrowFace>, String>;
     /// The edges of `body` that lie further than `limit` mm from a face they bound, each with the
     /// largest distance found: sampled along the edge, each sample to the face's exact surface. An
     /// edge the kernel cannot measure is in [`Measured::failed`], never taken for a close one.
+    /// Cancelled part way, the answer has the edges measured until then ([`Measured::stopped`]).
     ///
     /// # Errors
-    /// The record cannot be made, or the work was cancelled.
+    /// The record cannot be made or brought into the kernel, or that was cancelled.
     fn loose_edges(&self, body: &Self::Form, limit: f64) -> Result<Measured<LooseEdge>, String>;
 }
 
@@ -122,11 +124,14 @@ pub struct Measured<T> {
     pub found: Vec<T>,
     /// Those that could not be measured: the index in the body's record, and why.
     pub failed: Vec<(usize, String)>,
+    /// The work was cancelled before the last of them: the one it was at and those after it are
+    /// neither in `found` nor in `failed`.
+    pub stopped: bool,
 }
 
 impl<T> Default for Measured<T> {
     fn default() -> Self {
-        Measured { found: Vec::new(), failed: Vec::new() }
+        Measured { found: Vec::new(), failed: Vec::new(), stopped: false }
     }
 }
 

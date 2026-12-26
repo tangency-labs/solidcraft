@@ -77,6 +77,9 @@ fn check_body(s: &mut Session, p: &Value) -> Result<Value> {
             skipped("a mesh body: only exact bodies are checked".into());
         } else if caller_cancelled() {
             skipped(CANCELLED.into());
+        } else if let Err(why) = b.body.require_brep("checking the body") {
+            // Another kernel holds it and cannot give it: there is nothing here to measure.
+            skipped(why.to_string());
         } else {
             bodies.push(checked(&s.model, b, limits, &mut skipped));
         }
@@ -134,21 +137,26 @@ fn verdict(bodies: &[CheckedBody], complete: bool) -> Option<Verdict> {
     }
 }
 
-/// Every check of one exact body, the quick ones first, so that a cancel keeps what they found.
-/// `skipped` takes the reason for each check that was not done.
+/// Every check of one exact body, the quick ones first. A cancel keeps what they found, and the
+/// faces and edges found until then. `skipped` takes the reason for each check that was not done.
 fn checked(model: &Model, b: &ModelBody, limits: Limits, skipped: &mut impl FnMut(String)) -> CheckedBody {
     let mut findings = Vec::new();
     let closed = edges(model, b, limits.tiny, &mut findings, skipped);
-    let rest: [Check; 5] = [narrow, loose, refused, unproved, crossing];
-    for check in rest {
+    // The first two answer for each face or edge on its own. Another stopped part way may have
+    // answered wrong.
+    let rest: [(Check, bool); 5] = [(narrow, true), (loose, true), (refused, false), (unproved, false), (crossing, false)];
+    for (check, one_by_one) in rest {
         if caller_cancelled() {
             break;
         }
-        // Kept apart: a check stopped part way may have answered wrong.
         let (mut found, mut reasons) = (Vec::new(), Vec::new());
         check(b, limits, &mut found, &mut reasons);
-        if !caller_cancelled() {
+        let whole = !caller_cancelled();
+        if whole || one_by_one {
             findings.append(&mut found);
+        }
+        // What could not be done after a cancel, could not because of it.
+        if whole {
             reasons.into_iter().for_each(&mut *skipped);
         }
     }
@@ -245,6 +253,9 @@ fn measured<T>(answer: std::result::Result<Measured<T>, String>, what: &str, par
             if let Some((index, why)) = answer.failed.first() {
                 let failed = answer.failed.len();
                 reasons.push(format!("{what} could not be measured for {failed} of its {total} {parts}, the first of them {index}: {why}"));
+            }
+            if answer.stopped {
+                reasons.push(CANCELLED.into());
             }
             answer.found
         }

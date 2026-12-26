@@ -6744,7 +6744,9 @@ impl Session {
         // A successful Save As Mesh already published the file. Keep its reply if Cancel came
         // in during that write.
         let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written {
+        // Check Body answers with what it found until then and says that it was cancelled.
+        let found_so_far = spec.id == "inspect.check_body" && r.is_ok();
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !found_so_far {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
