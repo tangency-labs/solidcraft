@@ -397,6 +397,9 @@ pub struct ViewportState {
     /// greys out with it.
     pub(crate) corner_ok: bool,
     pub gpu: Option<GpuTarget>,
+    /// The GPU rounds depth off (OpenGL and WebGL): the perspective near plane stays further out
+    /// ([`Camera::clip_bounds_rounded`]).
+    pub(crate) rounded_depth: bool,
     /// The view's pipelines could not be built (the thread compiling them at start failed): the
     /// view says so where the model would be, instead of staying empty (#1210).
     pub gpu_unavailable: bool,
@@ -692,6 +695,8 @@ pub struct ViewportState {
     pub quiet_motion: Option<QuietMotion>,
     /// Select Other: its list, a press being held, and click cycling.
     pub select_other: crate::select_other::State,
+    /// The element the drawing snap is held on (`]` and `[`).
+    pub(crate) snap_cycle: crate::snap_cycle::State,
     /// A sketch point or curve being dragged (its id, the undo history when the drag began: the
     /// whole drag is one undo step, and for a curve where it was last under the cursor).
     pub point_drag: Option<(String, crate::undo_merge::GestureStart, Option<Vec2>, Vec2, bool)>,
@@ -1132,12 +1137,9 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
     let cam = drawn_camera(app);
     let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
     let bounds = scene_bounds(app);
-    Proj {
-        cam,
-        vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)),
-        rect,
-        bounds: Some(bounds.union(&crate::forms_prototype::bounds(app))),
-    }
+    let seen = solidcraft_engine::render::view_bounds(&bounds);
+    let vp = if app.viewport.rounded_depth { cam.view_proj_bounds_rounded(aspect, &seen) } else { cam.view_proj_bounds(aspect, &seen) };
+    Proj { cam, vp, rect, bounds: Some(bounds.union(&crate::forms_prototype::bounds(app))) }
 }
 
 /// The far plane the picture's projection uses: the grid's fade ends before that plane cuts the
@@ -1492,8 +1494,7 @@ fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
     // The renderer keeps the picture of a closed design, whose addresses another may have.
     app.session.uid.hash(&mut h);
     doc.hash(&mut h);
-    app.session.colored_components.hash(&mut h);
-    app.session.surface_types.hash(&mut h);
+    Colouring::of(app).hash(&mut h);
     world.hash(&mut h);
     view.hash(&mut h);
     h.finish()
@@ -2906,23 +2907,33 @@ struct AppearanceCache {
     /// The document the face index below was built from, and how bodies were coloured over their
     /// looks.
     doc: Option<(usize, Colouring)>,
-    /// A hash of each body's face appearances, so a body's look is keyed without scanning them.
-    faces: std::collections::HashMap<String, u64>,
+    faces: FaceAppearanceHashes,
     /// Each body's appearance key, reused while the document and its geometry are unchanged.
     keys: std::collections::HashMap<String, u64>,
     bodies: std::collections::HashMap<String, (u64, std::sync::Arc<ResolvedAppearance>)>,
 }
 
-/// A hash per body of the face appearances that name it, in design order (a later assignment
-/// wins). Rebuilt when the document changes.
-fn face_appearance_hashes(doc: &solidcraft_engine::doc::Document) -> std::collections::HashMap<String, u64> {
-    use std::hash::Hasher as _;
-    let mut out: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+/// A feature may have faces on several bodies. Hash its colours once per document change,
+/// without walking each body's face history just to find out if its cached look still fits.
+#[derive(Default)]
+struct FaceAppearanceHashes {
+    by_body: std::collections::HashMap<String, u64>,
+    features: Option<u64>,
+}
+
+fn face_appearance_hashes(doc: &solidcraft_engine::doc::Document) -> FaceAppearanceHashes {
+    let mut out = FaceAppearanceHashes::default();
+    // Keep design order: a later face assignment wins.
     for f in &doc.appearances.faces {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        out.get(&f.body).hash(&mut h);
+        out.by_body.get(&f.body).hash(&mut h);
         serde_json::to_string(f).ok().hash(&mut h);
-        out.insert(f.body.clone(), h.finish());
+        out.by_body.insert(f.body.clone(), h.finish());
+    }
+    if !doc.identification.features.is_empty() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        doc.identification.features.hash(&mut h);
+        out.features = Some(h.finish());
     }
     out
 }
@@ -2960,15 +2971,18 @@ struct Colouring {
 }
 
 impl Colouring {
-    fn of(s: &solidcraft_engine::Session) -> Colouring {
-        Colouring { components: s.colored_components.is_some(), kernel: s.surface_types }
+    fn of(app: &SolveApp) -> Colouring {
+        // Render's hover pass shows the product finish even with Component Colors on in Design.
+        let kernel = app.session.surface_types;
+        let components = !kernel && app.session.colored_components.is_some() && !crate::render_workspace::active(app);
+        Colouring { components, kernel }
     }
 }
 
 fn body_appearance_key(
     doc: &solidcraft_engine::doc::Document,
     b: &solidcraft_engine::doc::ModelBody,
-    faces: &std::collections::HashMap<String, u64>,
+    faces: &FaceAppearanceHashes,
     colored: Colouring,
 ) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
@@ -2983,12 +2997,7 @@ fn body_appearance_key(
 /// What a body looks like, whatever its geometry: its definition's appearance and material,
 /// its component's, its faces' looks and the component colouring. Every placement of a part
 /// that looks the same has the same key (its geometry key differs with where it is placed).
-fn look_key(
-    doc: &solidcraft_engine::doc::Document,
-    b: &solidcraft_engine::doc::ModelBody,
-    faces: &std::collections::HashMap<String, u64>,
-    colored: Colouring,
-) -> u64 {
+fn look_key(doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody, faces: &FaceAppearanceHashes, colored: Colouring) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let name = b.definition_name();
@@ -2997,10 +3006,18 @@ fn look_key(
     let material = doc.resolved_body_material(name);
     material.hash(&mut h);
     hash_look(material.and_then(|m| doc.material_look(m)).as_ref(), &mut h);
-    faces.get(name).copied().unwrap_or(0).hash(&mut h);
+    faces.by_body.get(name).copied().unwrap_or(0).hash(&mut h);
     colored.hash(&mut h);
     if colored.components {
-        doc.component_identification_color(b.component).hash(&mut h);
+        let tint = doc.identification_tint(b);
+        tint.hash(&mut h);
+        if !tint.uniform
+            && let Some(features) = faces.features
+        {
+            // Pattern copies can share triangles but have different feature names.
+            name.hash(&mut h);
+            features.hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -3026,7 +3043,7 @@ fn cached_appearance(
     b: &solidcraft_engine::doc::ModelBody,
 ) -> std::sync::Arc<ResolvedAppearance> {
     let doc_id = std::sync::Arc::as_ptr(doc) as usize;
-    let colored = Colouring::of(&app.session);
+    let colored = Colouring::of(app);
     let display = app.display_opacity(&b.name);
     let identity = {
         let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
@@ -3054,8 +3071,8 @@ fn cached_appearance(
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
     #[cfg(test)]
     app.viewport.appearance_resolves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let s = &app.session;
-    if s.surface_types {
+    let colored = Colouring::of(app);
+    if colored.kernel {
         // Surface Types: every face in its kind's colour, drawn solid; a plane keeps the theme's
         // body grey, whatever look, material or component colour the design gives it.
         return ResolvedAppearance {
@@ -3067,12 +3084,28 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
             pbr: None,
         };
     }
+    let opacity = doc.model_body_opacity(b);
+    if colored.components {
+        let [red, green, blue] = doc.identification_tint(b).color;
+        return ResolvedAppearance {
+            component: Some(Color32::from_rgb(red, green, blue)),
+            body: None,
+            opacity,
+            display: app.display_opacity(&b.name),
+            face_looks: doc
+                .identification_faces(b)
+                .into_iter()
+                .map(|(f, color)| (f, solidcraft_engine::doc::appearance::Look::custom(color, opacity)))
+                .collect(),
+            pbr: None,
+        };
+    }
     ResolvedAppearance {
-        component: solidcraft_engine::view::component_color(s, b.component).map(|[r, g, b]| Color32::from_rgb(r, g, b)),
+        component: None,
         body: body_color(doc, b),
-        opacity: doc.model_body_opacity(b),
+        opacity,
         display: app.display_opacity(&b.name),
-        face_looks: if s.colored_components.is_none() { doc.face_colors(b).into_iter().collect() } else { Default::default() },
+        face_looks: doc.face_colors(b).into_iter().collect(),
         pbr: doc.model_body_look(b).and_then(|l| l.pbr),
     }
 }
@@ -4245,6 +4278,7 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
         || app.viewport.key != scene_key_with_lod(base_before, lod)
         || hidden_group_can_change
         || before.appearances.bodies.get(&change.old) != after.appearances.bodies.get(&change.new)
+        || before.identification_body(&change.old) != after.identification_body(&change.new)
         || before.resolved_body_material(&change.old) != after.resolved_body_material(&change.new)
         || before.appearances.faces.iter().chain(&after.appearances.faces).any(|face| face.body == change.old || face.body == change.new)
         || names.iter().any(|(old, new)| {
@@ -4814,7 +4848,7 @@ fn body_scene(
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let scene_doc = preview_doc.as_deref().unwrap_or(&s.doc);
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&s.doc)) as usize;
-    let colored = Colouring::of(s);
+    let colored = Colouring::of(app);
     let keyed: Vec<_> = {
         let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
         if appearance.doc != Some((doc, colored)) {
@@ -7835,6 +7869,21 @@ fn interaction_state(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::doc::M
     crate::open_meshing::shown_world(app)
 }
 
+/// The design leaves the view (another tab comes in): a drag held on it ends with it. Left running
+/// it would go on in the next design, with this design's picks and undo mark.
+pub(crate) fn leave_drags(app: &mut SolveApp) {
+    // A dimension arrow or plane handle has not changed the design yet: it is given up.
+    crate::feature_dims::cancel();
+    crate::plane_resize::cancel();
+    // A sketch drag has moved the sketch: it ends where it is, as when its release never comes.
+    if let Some((_, start, ..)) = app.viewport.point_drag.take() {
+        crate::drag_snap::reset_drag();
+        let _ = app.session.execute("sketch.drag_end", &json!({}));
+        start.fold(&mut app.session.undo);
+        crate::sketch_text_move::end_drag(app);
+    }
+}
+
 pub(crate) fn interaction_session(app: &SolveApp) -> Option<solidcraft_engine::Session> {
     if !(app.preview.active && !app.preview.rolled_back) {
         return None;
@@ -10535,11 +10584,11 @@ fn face_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, face: usize, 
 /// again for each face of a detailed imported part.
 fn mesh_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, col: [u8; 4], lit: bool, takes: impl Fn(u32) -> bool) {
     let col = sc.color(col);
-    mesh_faces(m, takes, |p, n| sc.tri(p, if lit { n } else { [0.0; 3] }, col));
+    mesh_faces(m, takes, |_, p, n| sc.tri(p, if lit { n } else { [0.0; 3] }, col));
 }
 
-/// Each vertex (position, normal) of the triangles of `m` whose face `takes` accepts.
-pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) -> bool, mut vertex: impl FnMut([f32; 3], [f32; 3])) {
+/// Each vertex (face index, position, normal) of the triangles of `m` whose face `takes` accepts.
+pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) -> bool, mut vertex: impl FnMut(usize, [f32; 3], [f32; 3])) {
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         if !takes(*f) {
             continue;
@@ -10547,7 +10596,7 @@ pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) 
         for k in t {
             let i = *k as usize;
             if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
-                vertex(p.to_f32(), n.to_f32());
+                vertex(*f as usize, p.to_f32(), n.to_f32());
             }
         }
     }
@@ -11434,7 +11483,8 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
-    let faces_opaque = app.ui.visual_style == 2 || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
+    // Identification colours use the body's opacity, even on a face with a transparent finish.
+    let faces_opaque = app.ui.visual_style == 2 || Colouring::of(app).components || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
     !body_faded(app, b, active_bodies)
         && !app.session.body_disabled(&b.name)
         && doc.model_body_opacity(b) * app.display_opacity(&b.name) >= 0.999
@@ -11458,7 +11508,10 @@ impl HighlightInstances {
         // A live preview stands in for the body; a body with face appearances of its own is built
         // on the CPU, never as an instance. A faded or see-through placement is lit like an opaque
         // one: the highlight colour is the placement's own here, not the model's.
-        if app.preview.effective_replaced().contains(&b.name) || app.session.surface_types || !app.session.doc.face_colors(b).is_empty() {
+        if app.preview.effective_replaced().contains(&b.name)
+            || app.session.surface_types
+            || !cached_appearance(app, &app.session.doc, b).face_looks.is_empty()
+        {
             return false;
         }
         let Some((mesh, m)) = shared_mesh(app, b) else { return false };
@@ -11647,7 +11700,7 @@ fn hovered_in_model(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, lit: 
         && !crate::render_workspace::active(app)
         && !app.preview.effective_replaced().contains(&b.name)
         && !app.session.surface_types
-        && app.session.doc.face_colors(b).is_empty()
+        && cached_appearance(app, &app.session.doc, b).face_looks.is_empty()
         && app.viewport.instanced_at.lock().is_ok_and(|m| m.contains_key(&b.name))
 }
 
@@ -12148,7 +12201,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         && let Some(body) = st.body(name)
     {
         let fill = sc.color(c4(t.hover_profile));
-        mesh_faces(&shown(body), |index| index as usize == face, |p, n| sc.xray_tri(p, n, fill));
+        mesh_faces(&shown(body), |index| index as usize == face, |_, p, n| sc.xray_tri(p, n, fill));
     }
     // A face a refused-faces list rings, tinted through the body too: a hole inside the part,
     // whose only edges are its end circles (seen edge-on from some views), still reads as one.
@@ -12156,7 +12209,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     for (body, face, _) in app.viewport.refused_ring.iter().filter(|(_, _, from_list)| listed && *from_list) {
         if let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) {
             let fill = sc.color(c4(t.error.gamma_multiply(0.35)));
-            mesh_faces(&shown(b), |index| index as usize == *face, |p, n| sc.xray_tri(p, n, fill));
+            mesh_faces(&shown(b), |index| index as usize == *face, |_, p, n| sc.xray_tri(p, n, fill));
         }
     }
     // Through-body triangles share the same always-visible pass as Select Other.
@@ -12180,9 +12233,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     Sel::Face { body, index, .. } if body == name => Some(*index),
                     _ => None,
                 });
-                mesh_faces(&mesh, |i| indices.contains(&(i as usize)) && row != Some(i as usize), |p, n| sc.xray_tri(p, n, fill));
+                mesh_faces(&mesh, |i| indices.contains(&(i as usize)) && row != Some(i as usize), |_, p, n| sc.xray_tri(p, n, fill));
                 if let Some(index) = row.filter(|i| indices.contains(i)) {
-                    mesh_faces(&mesh, |i| i as usize == index, |p, n| sc.xray_tri(p, n, hot));
+                    mesh_faces(&mesh, |i| i as usize == index, |_, p, n| sc.xray_tri(p, n, hot));
                 }
             }
         }
@@ -12738,12 +12791,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         }
         let m = if outlines { shown(b) } else { drawn(b) };
         let use_outlines = outlines && has_pickable_outline(&m);
-        let base = body_color(&s.doc, b).unwrap_or(t.body);
+        let marked = Colouring::of(app).components.then(|| cached_appearance(app, &s.doc, b));
+        let base = marked.as_ref().and_then(|a| a.component).or_else(|| body_color(&s.doc, b)).unwrap_or(t.body);
         let k = t.hover_face_lift;
+        let lift = |c: Color32| [c.r().saturating_add(k), c.g().saturating_add(k), c.b().saturating_add(k), 255];
         // A lit weld bead (W87) is drawn over in see-through yellow, copied: the GPU's own
         // highlight tints it in the hover colour, which reads as the bead's own weld blue.
         let bead = whole && (app.session.weld_of_body(&b.name).is_some() || dragged.contains(&b.name));
-        let hover_col = if bead { c4(t.weld_lit) } else { [base.r().saturating_add(k), base.g().saturating_add(k), base.b().saturating_add(k), 255] };
+        let hover_col = if bead { c4(t.weld_lit) } else { lift(base) };
         let selected_body = selected_whole.contains(b.name.as_str());
         if !selected_body && !use_outlines {
             // A whole body the model draws from a plan is lit by redrawing the plan's own
@@ -12758,8 +12813,20 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     let f = f as usize;
                     lit_faces.contains(&f) && selected_faces.is_none_or(|s| !s.contains(&f))
                 };
-                // (a lit bead's process texture is the model's picture over it: it shows on top)
-                mesh_tris(&mut feedback, &lit, hover_col, true, keeps);
+                if let Some(marked) = marked.filter(|a| !whole && !a.face_looks.is_empty()) {
+                    // A History row can light faces with different identification colours.
+                    let fallback = feedback.color(hover_col);
+                    let slots: std::collections::HashMap<_, _> = faces
+                        .iter()
+                        .filter_map(|&f| {
+                            let look = marked.face_looks.get(&f)?;
+                            Some((f, feedback.color(lift(look_color(look)))))
+                        })
+                        .collect();
+                    mesh_faces(&lit, keeps, |f, p, n| feedback.tri(p, n, slots.get(&f).copied().unwrap_or(fallback)));
+                } else {
+                    mesh_tris(&mut feedback, &lit, hover_col, true, keeps);
+                }
             }
         }
         // A whole body's edges: the model's own lines, drawn again (see `highlight_edges`).
@@ -12865,7 +12932,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         Some(slots) => {
                             for &f in patch.iter().filter(|f| !face_selected(**f)) {
                                 let slot = slots.face(f);
-                                mesh_faces(&lit, |t| t as usize == f, |p, n| feedback.hover_face_tri(p, n, slot));
+                                mesh_faces(&lit, |t| t as usize == f, |_, p, n| feedback.hover_face_tri(p, n, slot));
                             }
                         }
                         None => {
@@ -13144,16 +13211,19 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     let sid = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(sid)?;
-    for h in pick_for_tool(app, proj, pos) {
-        if let Hit::SketchPoint { sketch, id, at } = h
-            && sketch == sid
-        {
-            return Some((at, Some(id)));
+    let (o, d) = proj.ray(pos);
+    let on_plane = ss.plane.intersect_ray(o, d).map(|w| ss.plane.to_local(w));
+    // A snap held with `]` or `[` is taken whatever else is under the cursor.
+    if !on_plane.is_some_and(|lp| crate::snap_cycle::held(app, &ss.sketch, lp).is_some()) {
+        for h in pick_for_tool(app, proj, pos) {
+            if let Hit::SketchPoint { sketch, id, at } = h
+                && sketch == sid
+            {
+                return Some((at, Some(id)));
+            }
         }
     }
-    let (o, d) = proj.ray(pos);
-    let w = ss.plane.intersect_ray(o, d)?;
-    let lp = ss.plane.to_local(w);
+    let lp = on_plane?;
     if crate::drag_snap::suppressed() {
         return Some((lp, None));
     }
@@ -13507,6 +13577,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.preview.rolled_back = preview_should_roll_back(app, preview_held, platform, busy_dragging);
     }
     let proj = projection(app, rect);
+    crate::snap_cycle::update(app, &proj, app.viewport.mouse);
     let skip_picking = crate::pattern_skip::active(app);
     let skip_markers = crate::pattern_skip::project(app, &proj);
     if let Ok(mut cache) = app.viewport.display.lock() {

@@ -510,6 +510,7 @@ pub(crate) mod small_window;
 pub mod smart_extrude;
 #[cfg(test)]
 mod smart_extrude_ui_tests;
+mod snap_cycle;
 pub mod snap_wake;
 pub mod space_mouse;
 pub mod space_mouse_calibration;
@@ -551,6 +552,7 @@ pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
+mod touchpad_auto;
 pub mod tspline_edit;
 mod tspline_rim;
 use solidcraft_ui_intent as ui_intent;
@@ -1494,6 +1496,10 @@ pub struct SolveApp {
     pub(crate) synthetic_press: bool,
     /// The synthetic buttons held, one bit per `egui::PointerButton`.
     synthetic_buttons: u8,
+    /// The preset the user chose, while the Touchpad preset stands in for it (`touchpad_auto`).
+    pub(crate) touchpad_borrowed: Option<String>,
+    /// A bracketed touchpad swipe goes on (`touchpad_auto`).
+    touchpad_swiping: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     /// The app's control channel turned on and off from the settings ([`control_switch`]).
     pub control_switch: control_switch::ControlSwitch,
@@ -1909,6 +1915,8 @@ impl SolveApp {
             held_pen_line_press: None,
             synthetic_press: false,
             synthetic_buttons: 0,
+            touchpad_borrowed: None,
+            touchpad_swiping: false,
             control_rx: None,
             control_switch: Default::default(),
             agent_chat: Default::default(),
@@ -2113,6 +2121,8 @@ impl SolveApp {
         self.mesh_pictures = gpu::mesh_picture::MeshPictures::new(rs, egui_wgpu::RendererOptions::default());
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
+        // wgpu rewrites each depth as `2z - w` there.
+        self.viewport.rounded_depth = rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl;
         self.viewport.gpu_preparing = false;
         self.viewport.tess_ready = tess_ready;
         self.viewport.draw_stats = Some(stats);
@@ -2256,6 +2266,13 @@ impl SolveApp {
                 obj.insert(key, value);
             }
         }
+        // A Touchpad preset borrowed while the touchpad is in use is never saved (#22442),
+        // nor through the overlay's snapshot taken while it was borrowed.
+        if let Some(chosen) = touchpad_auto::saved_nav(self)
+            && let Some(prefs) = v.get_mut("preferences").and_then(Value::as_object_mut)
+        {
+            prefs.insert("nav".into(), json!(chosen));
+        }
         // A setting the organization's policy sets is saved with the person's own value.
         policy::keep_own(self, &mut v);
         v.to_string()
@@ -2365,6 +2382,7 @@ impl SolveApp {
             }
             self.ui.layout = p.layout;
             self.preferences = p;
+            self.touchpad_borrowed = None;
         }
         // 0.43 removed the cube navigator (#17003), and a cube saved before reads as the signed
         // axes. Said once: the next save keeps the axes, so the note doesn't come back (#19749).
@@ -2876,6 +2894,7 @@ impl SolveApp {
                 // A drawing inserted with curves kept as drawn that the curve check refuses says so,
                 // as other imports' warnings do (#16190).
                 "sketch.insert_svg" | "sketch.insert_dxf" => {
+                    timeline::keep_warnings(self, v);
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
                         use i18n::LocaleNames as _;
                         let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
@@ -2904,6 +2923,13 @@ impl SolveApp {
                         self.set_status(w.to_string(), false);
                     }
                 }
+                // What a paste left out (a body transfer) or left attached outside the copy: the
+                // features are pasted, so nothing else would say it.
+                "timeline.paste" => {
+                    for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(n.to_string(), false);
+                    }
+                }
                 "mesh.reduce" => {
                     if let (Some(original), Some(target), Some(achieved)) = (
                         v.get("original_triangles").and_then(Value::as_u64),
@@ -2920,8 +2946,30 @@ impl SolveApp {
                         );
                     }
                 }
+                // Sections left without a slab are drawn like the others: say so, and why.
+                "mesh.section_stack" => {
+                    let mut left = v
+                        .get("skipped")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s.get("reason").and_then(Value::as_str))
+                        .filter(|reason| *reason != solidcraft_engine::cmd::SECTION_STACK_END);
+                    if let Some(first) = left.next() {
+                        use i18n::LocaleNames as _;
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        let status = tr!(
+                            language,
+                            "ui.section_stack_not_extruded",
+                            count = &(1 + left.count()).to_string(),
+                            reason = &language.diagnostic(first)
+                        );
+                        self.set_localized_status(status, false);
+                    }
+                }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
+                "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),
@@ -4014,6 +4062,8 @@ impl SolveApp {
                 | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
+                | "sketch.snap.next"
+                | "sketch.snap.previous"
                 | "tab.view.open"
                 | "tab.view.reopen"
                 | "browser.expand_all"
@@ -5731,6 +5781,7 @@ impl SolveApp {
         let mut said = left_out.is_some();
         // The import's warnings, as the desktop's open says them (`file_load`), before the
         // notices that follow it there too.
+        timeline::keep_warnings(self, &r);
         if let Some(summary) = timeline::import_warning_status(self, &r) {
             said = true;
             self.set_status(summary, false);
@@ -5872,6 +5923,7 @@ impl SolveApp {
         let r = self.run(cmd, params)?;
         self.fit_view();
         stand_up::offer(self, path, &before, Some(&r));
+        timeline::keep_warnings(self, &r);
         let warning = timeline::import_warning_status(self, &r);
         let said = warning.is_some();
         if let Some(summary) = warning {
@@ -6495,6 +6547,10 @@ impl SolveApp {
         ui_kit::install_keyboard_focus(ctx);
         // A setting the organization's policy sets keeps its value, whatever changed it.
         policy::enforce(self);
+        let swiping = &mut self.touchpad_swiping;
+        let (device, held) =
+            ctx.input(|i| (touchpad_auto::device(&i.events, swiping, cfg!(target_arch = "wasm32")), touchpad_auto::held(&i.pointer)));
+        touchpad_auto::follow(self, device, held);
         // Shortcuts run here, before `ui` installs the language scope: a tool started by its
         // key must build its translated hint in the user's language, not in English.
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
@@ -6731,7 +6787,7 @@ impl SolveApp {
             }
             _ => {}
         }
-        pen_buttons::apply(self, raw);
+        pen_buttons::apply(self, ctx, raw);
         self.raw_input_hook_with_taps(ctx, raw, taps);
     }
 

@@ -255,7 +255,7 @@ pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32,
     let Some((_, mesh)) = known(&app.session, sel) else { return };
     let fill = sc.color(crate::viewport::c4(fill));
     let edge = sc.color(crate::viewport::c4(edge));
-    crate::viewport::mesh_faces(&mesh, |_| true, |p, _| sc.trans_tri(p, [0.0; 3], fill));
+    crate::viewport::mesh_faces(&mesh, |_| true, |_, p, _| sc.trans_tri(p, [0.0; 3], fill));
     for line in &mesh.edges {
         for pair in line.windows(2) {
             sc.line(pair[0].to_f32(), pair[1].to_f32(), edge, 2.0, false);

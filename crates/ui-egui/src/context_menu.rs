@@ -1236,6 +1236,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         if values { one(dimensions) } else { dimensions },
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
+    items.extend(feature.and_then(|f| feature_color_item(app, f, &rule)));
     if is_construction {
         items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [id], "show": !visible })));
     }
@@ -1541,6 +1542,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
                 if diameter { tr!(app, "ui.dimension_placement.switch_to_radius") } else { tr!(app, "ui.dimension_placement.switch_to_diameter") };
             v.insert(0, act("ui.togglePlacementDiameter", label, "dimension"));
             v.insert(1, Item::sep());
+            // The shape being drawn can be dropped here too, as Esc drops it (#38400).
+            if let Some(arc) = app.tool.as_ref().and_then(crate::sketch_dims::radial_shape_is_arc) {
+                let label = if arc { tr!(app, "ui.sketch_menu.cancel_arc") } else { tr!(app, "ui.sketch_menu.cancel_circle") };
+                v.insert(1, act("ui.cancelShape", label, "close").key("Esc"));
+            }
         }
         v.extend(sketch_entity_items(app));
         v.push(Item::sep());
@@ -1907,8 +1913,17 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     ];
     // A row of several selected bodies sets them all, as its Appearance does.
     let selected = sel_bodies(app);
-    let faded = if browser && bodies.iter().all(|b| selected.contains(b)) { selected } else { bodies.to_vec() };
-    crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(faded));
+    let targets = if browser && bodies.iter().all(|b| selected.contains(b)) { selected } else { bodies.to_vec() };
+    if let [name] = targets.as_slice()
+        && !crate::render_workspace::active(app)
+        && (browser || app.session.selection.len() == 1)
+        && let Some(body) = crate::open_meshing::session_world(&app.session).body(name)
+        && let Some(at) = v.iter().position(|i| i.id == "ui.appearance")
+    {
+        let tint = app.session.doc.identification_body(body.definition_name());
+        v.insert(at + 1, identification_color_item(app, json!({"body": name}), tint));
+    }
+    crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(targets));
     if browser {
         let at = v.len() - 1;
         v.insert(at + 1, zoom_item(bodies.iter().map(|name| Sel::Body { name: name.clone() }).collect(), true));
@@ -2075,6 +2090,58 @@ fn used_by_item(app: &SolveApp, sketch: u64) -> Item {
     }
     let none = item.children.is_empty().then(|| tr!(app, "browser.sketch_used_by_none").to_string());
     item.off_because(none)
+}
+
+/// The Browser and both History layouts offer the same choices for a feature that can make faces.
+pub(crate) fn feature_color_item(app: &SolveApp, feature: &solidcraft_engine::doc::Feature, rule: &crate::timeline::MenuRule) -> Option<Item> {
+    if !feature.kind.can_supply_bodies() || crate::render_workspace::active(app) {
+        return None;
+    }
+    let mut menu = rule.one(identification_color_item(app, json!({"feature": feature.id}), app.session.doc.identification_feature(feature.id)));
+    if !menu.enabled {
+        menu.children.iter_mut().for_each(|item| item.enabled = false);
+    }
+    Some(menu)
+}
+
+/// A short set of swatches for Component Colors. Keep a custom value or a previous theme's
+/// body color in the list too, so the selected color always has a check mark.
+fn identification_color_item(app: &SolveApp, target: Value, tint: Option<solidcraft_engine::doc::component_color::Tint>) -> Item {
+    use solidcraft_engine::doc::component_color::PALETTE;
+    let id = "appearance.identification_color";
+    let mut menu = cmd(app, id, tr!(app, "cmd.appearance.identification_color"));
+    let uniform = tint.is_some_and(|t| t.uniform);
+    let own = tint.map(|t| t.color);
+    menu.swatch = own;
+    menu.tip = Some(tr!(app, "ui.identification_color.hint").to_string());
+    let [r, g, b, _] = solidcraft_theme::Tokens::view().body.to_array();
+    // Stock gray, then red, green, blue, cyan, magenta, yellow and orange.
+    let mut colors = vec![[r, g, b], PALETTE[11], PALETTE[7], PALETTE[9], PALETTE[8], PALETTE[10], PALETTE[6], PALETTE[0]];
+    if let Some(color) = own.filter(|c| !colors.contains(c)) {
+        colors.push(color);
+    }
+    for color @ [r, g, b] in colors {
+        let mut params = target.clone();
+        params["color"] = json!(color);
+        if uniform {
+            params["uniform"] = json!(true);
+        }
+        let mut item = cmd(app, id, &format!("#{r:02X}{g:02X}{b:02X}")).key("").with(params).checked(own == Some(color));
+        item.swatch = Some(color);
+        item.radio = true;
+        menu.children.push(item);
+    }
+    menu.children.push(Item::sep());
+    if target.get("feature").is_none() {
+        let mut params = target.clone();
+        params["color"] = json!(own);
+        params["uniform"] = json!(!uniform);
+        let mut toggle = cmd(app, id, tr!(app, "ui.identification_color.uniform")).key("").with(params).checked(uniform).on(own.is_some());
+        toggle.tip = Some(tr!(app, "ui.identification_color.uniform_hint").to_string());
+        menu.children.push(toggle);
+    }
+    menu.children.push(cmd(app, id, tr!(app, "ui.sketch_clear_color")).key("").with(target).on(own.is_some()));
+    menu
 }
 
 /// Sketch Color ▸ (#18115): the components' identification palette, with the sketch's own
@@ -2283,6 +2350,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             item.enabled = app.session.active_occurrence_path.as_deref() != Some(path);
         }
         "ui.editInPlace" => item.params = Some(json!({"component": placement.component, "path": path})),
+        "appearance.identification_color" if selected_paths.len() > 1 => item.enabled = false,
         "ui.changeConfiguration" => item.enabled = !shared_child,
         "ui.zoomTo" => {
             item.params = Some(json!({ "items": [Sel::Occurrence { path: path.to_vec() }] }));
@@ -2597,6 +2665,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             .on(id != 0 || !bodies.is_empty()),
     );
     own.push(act("ui.material", "Physical Material", "material").with(json!({ "bodies": selected_names })).on(has_selected_bodies));
+    if !several && !crate::render_workspace::active(app) {
+        own.push(identification_color_item(app, json!({"component": id}), doc.identification_component(id)));
+    }
     if id != 0 {
         own.push(cmd(app, "component.cycle_color", "Cycle Component Color").with(json!({"component": id})));
         // The way back from a colour of its own, which the Browser marks the component with
@@ -6488,6 +6559,55 @@ mod tests {
         run_item(&mut h.app, &legacy, Pos2::ZERO);
         assert!(!h.app.session.occurrence_hidden(&[occ_a]));
         assert!(h.app.session.occurrence_hidden(&[occ_b]) && h.app.session.occurrence_hidden(&[occ_c]));
+    }
+
+    #[test]
+    fn identification_color_menus_keep_the_feature_color_when_a_body_or_design_uses_one_color() {
+        let mut h = three_root_boxes();
+        let id = h.app.session.doc.features[0].id;
+        let feature = Target::Feature { id };
+        let timeline = Target::Timeline { feature: id };
+        let body = Target::Body { name: "BoxA".into() };
+        let design = Target::Component { id: 0 };
+        let menu = |h: &Harness, target| entries(&h.app, target).into_iter().find(|i| i.id == "appearance.identification_color");
+        let red = solidcraft_engine::doc::component_color::PALETTE[11];
+        let colors = menu(&h, &timeline).unwrap();
+        assert!(!colors.children.iter().any(|i| i.checked.is_some() && !i.radio));
+        let swatch = colors.children.iter().find(|i| i.swatch == Some(red)).unwrap();
+        run_item(&mut h.app, swatch, Pos2::ZERO);
+        assert!(h.app.session.colored_components.is_some());
+        assert!(menu(&h, &feature).unwrap().children.iter().any(|i| i.swatch == Some(red) && i.checked == Some(true)));
+
+        for target in [&body, &design] {
+            let colors = menu(&h, target).unwrap();
+            let stock = colors.children.iter().find(|i| i.swatch.is_some() && i.swatch != Some(red)).unwrap();
+            run_item(&mut h.app, stock, Pos2::ZERO);
+            for uniform in [false, true] {
+                let colors = menu(&h, target).unwrap();
+                let toggle = colors.children.iter().find(|i| i.checked.is_some() && !i.radio).unwrap();
+                assert_eq!(toggle.checked, Some(uniform));
+                run_item(&mut h.app, toggle, Pos2::ZERO);
+                assert_eq!(h.app.session.doc.identification_feature(id).unwrap().color, red);
+            }
+            let colors = menu(&h, target).unwrap();
+            let clear = colors.children.iter().find(|i| i.label == "Clear Color").unwrap();
+            run_item(&mut h.app, clear, Pos2::ZERO);
+            assert!(menu(&h, target).unwrap().children.iter().all(|i| i.checked != Some(true)));
+        }
+
+        select_bodies(&mut h, &["BoxA", "BoxB"]);
+        assert!(menu(&h, &body).is_none());
+        let other = h.app.session.doc.features[1].id;
+        h.app.session.selection = vec![Sel::Feature { id }, Sel::Feature { id: other }];
+        for target in [&timeline, &feature] {
+            let colors = menu(&h, target).unwrap();
+            assert!(!colors.enabled && colors.children.iter().all(|i| !i.enabled));
+        }
+        h.app.session.selection.clear();
+        h.app.ui.tab = "RENDER".into();
+        for target in [&body, &design, &timeline, &feature] {
+            assert!(menu(&h, target).is_none());
+        }
     }
 
     #[test]
