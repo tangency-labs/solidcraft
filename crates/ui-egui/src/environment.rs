@@ -4,7 +4,8 @@
 //! An environment has two halves. The engine half is its row in the mode table
 //! (`solidcraft_engine::cmd::mode`): the commands that enter it, Finish and Cancel, what each
 //! other command does while it is open (works inside it, finishes it first, or waits), the design
-//! as it was entered, for Cancel, and the undo steps taken in it, which Finish folds into one.
+//! as it was entered, for Cancel, and the undo steps taken in it, which Finish folds into one (a
+//! sketch's stay apart).
 //! The UI half is [`ContextualEnvironment`] here: the contextual tab it opens in the header, the
 //! Finish and Cancel group pinned at that tab's right, the ribbon context it holds while open,
 //! and which document features it opens for editing.

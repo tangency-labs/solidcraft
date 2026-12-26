@@ -3753,7 +3753,7 @@ fn every_way_out_of_a_sketch_closes_its_open_group() {
     assert!(s.active_sketch.is_none() && s.doc.sketch(id).unwrap().groups.iter().all(|b| !b.is_open()));
 
     // A redo after Finish of a step undone while editing (with a later feature, so the edit rolls
-    // the timeline back and Finish folds its steps).
+    // the timeline back and Finish completes its steps).
     let mut s = new_sketch();
     let made = plate_group(&mut s, "fixed");
     let id = s.active_sketch.unwrap();
