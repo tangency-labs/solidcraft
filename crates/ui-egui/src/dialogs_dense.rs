@@ -1282,7 +1282,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
             // choice by hand, so Extrude's automatic operation stops changing it.
-            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation, true);
+            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
@@ -1671,6 +1671,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
             }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
+            // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
+            // finished hole.
+            if let Some(note) = app.preview.hole_past_body.as_deref() {
+                render(host, [Field::hint("hole_past_body", note)]);
+            }
         }
         _ => enter |= additional_rows(app, d, host),
     }
@@ -2772,19 +2777,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 host.request_repaint();
             }
         }
-        Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
+        Kind::Section { .. } => {
             if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
                 render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
             }
+            enter |= section::rows(app, d, host);
+            let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
             let mut keep = if *slice { 2 } else { usize::from(*flip) };
             let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
-            let mut fields = vec![
-                Field::expr("distance", "Distance", offset, ""),
-                Field::expr("section_rx", "X Angle", rx, ""),
-                Field::expr("section_ry", "Y Angle", ry, ""),
-                Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP),
-            ];
+            let mut fields = vec![Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP)];
             if *slice {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
@@ -2807,6 +2809,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
             saved_section_rows(app, d, host);
+            enter |= section::pivot_rows(app, d, host);
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             enter |=
