@@ -176,6 +176,9 @@ pub struct Built {
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
+    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
+    /// the Hole window shows it.
+    pub hole_past_body: Option<String>,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
     /// The smallest and largest radius a fillet used when it reduced one too large for its edges
@@ -379,6 +382,8 @@ pub struct PreviewState {
     align_pose: Option<solidcraft_engine::doc::Mat>,
     pub interaction: Option<JointInteraction>,
     retain_joint_pose: bool,
+    frame_picks: Option<Box<crate::dialogs_align::frames::Picks>>,
+    shown_frame_picks: Option<Box<crate::dialogs_align::frames::Picks>>,
     /// Key of the commands whose result (or error) is shown.
     shown_key: Option<u64>,
     running: Option<(u64, Receiver<WorkerResult>)>,
@@ -445,6 +450,8 @@ pub struct PreviewState {
     pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the previewed feature warns of while it builds (see [`Built::warning`]).
     pub warning: Option<String>,
+    /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
+    pub hole_past_body: Option<String>,
     /// A preview is being computed.
     pub busy: bool,
     /// Extent of the preview scene.
@@ -713,6 +720,8 @@ impl PreviewState {
         self.align_ease = None;
         self.align_pose = None;
         self.retain_joint_pose = false;
+        self.frame_picks = None;
+        self.shown_frame_picks = None;
         self.straight.clear();
         self.moving.clear();
         self.detach();
@@ -730,6 +739,7 @@ impl PreviewState {
         self.refused = None;
         self.plugin_view = None;
         self.warning = None;
+        self.hole_past_body = None;
         self.applied = None;
         self.stopped = None;
         self.placed = None;
@@ -817,6 +827,12 @@ impl PreviewState {
 
     fn apply(&mut self, key: u64, job: Job) {
         self.note_fit(self.stream_now, &job);
+        // An Align result is accepted only for its own command key. Its
+        // animation can still paint after the user picks a different frame.
+        // Those later paints must not associate the old pose with the new picks.
+        if job.is_ok() {
+            self.shown_frame_picks = self.frame_picks.clone();
+        }
         // An Align's result is eased to from where its bodies are shown (`step_align`).
         if let Ok(b) = &job
             && b.error.is_none()
@@ -842,6 +858,11 @@ impl PreviewState {
         (self.align_ease.is_some(), self.align_pose)
     }
 
+    fn keep_pose(&self) -> bool {
+        (self.retain_joint_pose && self.interaction.is_some())
+            || (self.active && self.frame_picks.is_some() && self.frame_picks == self.shown_frame_picks)
+    }
+
     fn show(&mut self, key: u64, job: Job) {
         self.shown_key = Some(key);
         self.dropped_refusal = None;
@@ -860,6 +881,7 @@ impl PreviewState {
                 self.error = b.error;
                 self.refused = b.refused;
                 self.warning = b.warning;
+                self.hole_past_body = b.hole_past_body;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
@@ -907,7 +929,7 @@ impl PreviewState {
             // them (a 1 mm extrusion still drawn at 0 mm), so nothing is drawn.
             Err(e) => {
                 self.evaluated = None;
-                if !self.retain_joint_pose || self.interaction.is_none() {
+                if !self.keep_pose() {
                     self.hide_scene();
                 }
                 self.plugin_view = None;
@@ -915,6 +937,7 @@ impl PreviewState {
                 self.error = Some(e);
                 self.refused = None;
                 self.warning = None;
+                self.hole_past_body = None;
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
@@ -983,6 +1006,7 @@ impl PreviewState {
             }
             self.refused = None;
             self.warning = None;
+            self.hole_past_body = None;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
@@ -1192,6 +1216,16 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
+            // the next computes. Its placement, axis, section shape, ends and operation are its
+            // setup.
+            "solid.coil" => &["diameter", "revolutions", "turns", "height", "pitch", "section_size", "start_angle"],
+            "solid.box" => &["length", "width", "height"],
+            "solid.cylinder" => &["radius", "diameter", "height"],
+            "solid.cone" => &["radius", "diameter", "top_radius", "top_diameter", "height"],
+            "solid.sphere" => &["radius", "diameter"],
+            "solid.torus" => &["major", "minor"],
+            "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
@@ -1273,6 +1307,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     crate::dialogs_assembly::update_alignment_order(app);
+    app.preview.frame_picks = crate::dialogs_align::frames::preview_picks(app);
     app.preview.retain_joint_pose = app.dialog.as_ref().is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d));
     // A Mirror's operation follows whether a copy meets the body it was made from: Join when one
     // overlaps or touches its body, New Body when none does. It is set once for each pick of
@@ -1307,7 +1342,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         // No dialog, or inputs still missing: nothing to preview, and a pick waiting for one is
         // not checked (`settle_pick` drops it).
         _ => {
-            if app.preview.retain_joint_pose && app.preview.interaction.is_some() {
+            if app.preview.keep_pose() {
                 app.preview.detach();
                 app.preview.running_stream_key = None;
                 app.preview.shown_key = None;
@@ -1540,6 +1575,17 @@ pub(crate) fn hole_review_state(app: &SolveApp, commands: &[(String, Value)]) ->
 fn insert_preview_bounds(app: &mut SolveApp) {
     let bounds = {
         let Some(crate::dialogs::Kind::InsertDrawing(p)) = app.dialog.as_ref().map(|d| &d.kind) else { return };
+        // A Keep Z drawing is its 3D lines and points, with their heights, where the window has them.
+        if p.three_d {
+            let mut b = Aabb3::EMPTY;
+            for pt in
+                app.preview.sketches.iter().flat_map(|s| s.wires.iter().filter_map(|i| s.sketch.sketch.wires.get(*i))).flat_map(|w| w.pts.iter())
+            {
+                b.add(crate::dialogs_insert_drawing::placed_3d(*pt, p));
+            }
+            app.preview.bounds = b;
+            return;
+        }
         let (Some((w, h)), Some(plane)) = (p.natural, app.preview.sketches.first().map(|s| s.sketch.plane)) else { return };
         // The preview holds the drawing as imported at the sketch's origin: its middle there for
         // "middle", its file coordinates for "file origin". Its box is the drawing's own box
@@ -1859,6 +1905,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    // Read from the result, as a timeline edit's reply carries no warning.
+    let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
+    b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -1927,6 +1976,17 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             "open_area_mm2": h.open_area, "band_width_mm": h.band_width,
         }));
     }
+    // A Parting Draft, new or edited, says which features made holes or inside rounds it left as
+    // drawn through their axis: they may need a core, and the dialog says so.
+    if b.report.is_none()
+        && let Some((_, r)) = cmds.iter().zip(&p.replies).find(|((c, q), _)| {
+            c == "solid.parting_draft" || c == "timeline.redefine" && q.get("command").and_then(Value::as_str) == Some("solid.parting_draft")
+        })
+        && let Some(id) = r.get("feature").and_then(Value::as_u64)
+        && let Some(cores) = result(id).and_then(|st| st.parting_draft_report(id)).map(|r| r.may_need_core.clone()).filter(|c| !c.is_empty())
+    {
+        b.report = Some(serde_json::json!({ "may_need_core": cores }));
+    }
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
     b.members = crate::dialogs_frame::member_bodies(&p);
@@ -1944,7 +2004,7 @@ fn plates(after: &ModelState, report: Option<&Value>) -> Vec<(String, Arc<Mesh>)
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge"];
+const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge", "surface.tspline.fill", "surface.tspline.replace"];
 
 /// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
 /// its feature command (the first) left out.
@@ -2157,6 +2217,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         error: None,
         refused: None,
         warning: None,
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2260,6 +2321,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         error: None,
         refused: None,
         warning: None,
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2780,6 +2842,7 @@ fn build_scene(
         error: None,
         refused: None,
         warning: None,
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -3154,7 +3217,8 @@ pub(crate) fn paint_sketch(
     // A 3D point (a corner a fillet keeps) is a dot, like a point on the plane; a curve is counted.
     let mut wires = 0;
     for wire in preview.wires.iter().filter_map(|index| sketch.sketch.wires.get(*index)) {
-        let line: Vec<egui::Pos2> = wire.pts.iter().filter_map(|p| proj.to_screen(*p)).collect();
+        let line: Vec<egui::Pos2> =
+            wire.pts.iter().filter_map(|p| proj.to_screen(place.map_or(*p, |place| crate::dialogs_insert_drawing::placed_3d(*p, place)))).collect();
         if let [point] = line.as_slice() {
             painter.circle_filled(*point, 3.0, stroke.color);
         } else {
@@ -3333,6 +3397,26 @@ mod tests {
     }
 
     #[test]
+    fn align_frame_match_does_not_relabel_an_old_animation_when_picks_change() {
+        use crate::dialogs_align::frames::preview_picks;
+        let mut h = crate::scenario::Harness::new();
+        h.app.start("solid.align");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("match_axes".into(), json!([true, true, true, true, true, true]));
+        d.awaiting_pick = false;
+        d.inputs[2].items = vec![solidcraft_engine::Sel::JointOrigin { name: "First".into() }];
+        let mut pv = PreviewState { frame_picks: preview_picks(&h.app), ..Default::default() };
+        pv.apply(1, Ok(pose()));
+        assert!(pv.keep_pose());
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![solidcraft_engine::Sel::JointOrigin { name: "Second".into() }];
+        pv.frame_picks = preview_picks(&h.app);
+        pv.show(1, Ok(pose()));
+        assert!(!pv.keep_pose());
+        pv.apply(2, Err("invalid alignment".into()));
+        assert!(!pv.active);
+    }
+
+    #[test]
     fn correcting_inputs_clears_old_errors_and_discards_late_old_jobs() {
         let mut pv = PreviewState {
             shown_key: Some(1),
@@ -3493,6 +3577,7 @@ mod tests {
             error: None,
             refused: None,
             warning: None,
+            hole_past_body: None,
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),

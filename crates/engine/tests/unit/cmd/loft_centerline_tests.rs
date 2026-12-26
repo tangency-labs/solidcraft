@@ -7,6 +7,7 @@
 
 use std::f64::consts::PI;
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, SweepRail};
 use solidcraft_geom::Vec3Geom;
@@ -75,6 +76,49 @@ fn circles_lofted_along_a_quarter_circle_make_a_quarter_torus() {
     }
     let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!((volume(&reopened, "Elbow") - built).abs() < 1e-9 * want);
+}
+
+/// A centerline drawn in a 3D sketch is followed as its curves are, not as the lines between
+/// their display points. A line is the same loft as the same line drawn in 2D. An arc through the
+/// middles of the sections is the quarter torus of the first test, `250 pi^2` (the chords between
+/// its display points are corners, which the loft refuses).
+#[test]
+fn a_loft_along_a_3d_line_or_arc_centerline_builds_as_along_the_same_curve_in_2d() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line2"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [0, 20]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, ["Start", "End"], "Flat", json!({"centerline": {"sketch": "Line2", "curves": ["l"]}})).unwrap();
+    run(&mut s, "sketch.create3d", json!({"name": "Line3"}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [0, 20, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, ["Start", "End"], "Flat3", json!({"centerline": {"sketch": "Line3", "curves": [line]}})).unwrap();
+    let (flat, flat3) = (volume(&s, "Flat"), volume(&s, "Flat3"));
+    assert!((flat3 - flat).abs() < 1e-9 * flat, "volume {flat3} vs {flat}");
+
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create3d", json!({"name": "Arc3"}));
+    let arc =
+        run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, h, 0], "end": [0, 20, 0]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, ["Start", "End"], "Elbow3", json!({"centerline": {"sketch": "Arc3", "curves": [arc]}})).unwrap();
+    let want = 250.0 * PI * PI;
+    let built = volume(&s, "Elbow3");
+    assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+}
+
+/// A spline of a 3D sketch as the centerline is refused as it was, for the corners between the
+/// lines of its display points. The loft takes lines and arcs only, and the exact spline reached
+/// it as a spline, which it refused with another message.
+#[test]
+fn a_loft_along_a_3d_spline_centerline_is_refused_for_its_corners_as_before() {
+    let mut s = setup();
+    let points: Vec<[f64; 3]> = (0..=8).map(|i| f64::from(i) * PI / 16.0).map(|a| [20.0 * a.det_cos(), 20.0 * a.det_sin(), 0.0]).collect();
+    run(&mut s, "sketch.create3d", json!({"name": "Spline3"}));
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let e = loft(&mut s, ["Start", "End"], "Elbow", json!({"centerline": {"sketch": "Spline3", "curves": [spline]}})).unwrap_err();
+    assert!(e.contains("a centerline with a corner"), "{e}");
 }
 
 /// A U bend: `Start` and `Far` are drawn on one plane, and the centerline is the half circle
@@ -246,6 +290,66 @@ fn circles_loft_along_a_spline_that_bends_both_ways() {
     assert!(check.ok(), "{check:?}");
 }
 
+/// The volume of the circle of radius `radius` lofted along the spline through `points`, valid, or
+/// why the loft is refused.
+fn along_a_spline(points: Value, radius: f64) -> Result<f64, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let curve = run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, t) in [("Start", 0.0), ("End", 1.0)] {
+        let plane = format!("{name}Plane");
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Path", "curve": curve}, "t": t, "name": plane}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    loft(&mut s, ["Start", "End"], "Snake", json!({"centerline": {"sketch": "Path", "curves": [curve]}}))?;
+    let check = solidcraft_kernel::validity(&s.world_state().unwrap().body("Snake").unwrap().body);
+    assert!(check.ok(), "{check:?}");
+    Ok(volume(&s, "Snake"))
+}
+
+/// A spline through eight points that bends the other way five times, sharply: the tube's volume
+/// is still its circle times the spline's length. The length, 287.175277837, is Simpson's rule
+/// with 400 steps a piece over the natural cubic through the points (chord-length parameters),
+/// computed outside the kernel; the circle's radius is 0.3 of the sharpest bend's.
+#[test]
+fn circles_loft_along_a_spline_with_five_sharp_turns_back() {
+    let points = json!([
+        [0, 0],
+        [31.1728, -13.025],
+        [47.8445, 20.8353],
+        [80.8704, -21.7718],
+        [102.7454, 16.9063],
+        [119.3102, -7.326],
+        [142.7284, 14.8866],
+        [170.8974, -17.6658]
+    ]);
+    let radius = 0.5922;
+    let want = PI * radius * radius * 287.175_277_837;
+    let got = along_a_spline(points, radius).unwrap();
+    assert!((got - want).abs() < 1e-5 * want, "{got} vs {want}");
+}
+
+/// Hairpins of radius 0.0067 and 0.0079 mm in splines of 110 and 50 mm, far shorter than the
+/// loft's even steps: a tube that fits in them turns round with the spline, and its volume is the
+/// circle times the length (as above, with 20000 steps a piece). One too thick for them would cross
+/// itself there and is refused; it used to come out partly inside out (10.757 mm³ and 42 mm³).
+#[test]
+fn circles_lofted_round_a_hairpin_turn_with_it() {
+    for (points, thick, length) in [
+        (json!([[0, 0], [34.8661, 3.3404], [0, 2.2175], [37.7619, 5.4543]]), 0.3, 110.194_703_096),
+        (json!([[2.6716, 0], [26.481, 1.0182], [0.5225, 1.5043]]), 2.5, 49.836_707_163),
+    ] {
+        let want = PI * 0.005 * 0.005 * length;
+        let got = along_a_spline(points.clone(), 0.005).unwrap();
+        assert!((got - want).abs() < 1e-5 * want, "{got} vs {want}");
+        let refused = along_a_spline(points, thick).unwrap_err();
+        assert!(refused.contains("SMLib's check refuses the result"), "{refused}");
+    }
+}
+
 /// Breaking the centerline's curve keeps the loft along the whole of it.
 #[test]
 fn a_broken_centerline_curve_is_still_followed_whole() {
@@ -356,6 +460,42 @@ fn a_saved_surface_loft_with_a_centerline_and_a_connector_is_not_built_without_t
     assert!(said.contains("takes no connectors"), "{said}");
 }
 
+/// The same for a loft between two open lines in 3D sketches, which take a connector too (#34055).
+#[test]
+fn a_saved_surface_loft_of_3d_lines_with_a_centerline_and_a_connector_is_not_built_without_the_connector() {
+    fn add_centerline(v: &mut Value, line: &Value) -> usize {
+        match v {
+            Value::Object(o) if o.contains_key("connectors") => {
+                o.insert("centerline".into(), line.clone());
+                1
+            }
+            Value::Object(o) => o.values_mut().map(|v| add_centerline(v, line)).sum(),
+            Value::Array(a) => a.iter_mut().map(|v| add_centerline(v, line)).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = setup();
+    let mut lines = vec![];
+    for (name, x) in [("Low", 0), ("High", 10)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        lines.push(run(&mut s, "sketch.line3d", json!({"points": [[x, 0, 0], [x, 5, 3]]}))["curves"][0].clone());
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let (low, high) = (&lines[0], &lines[1]);
+    let sections = json!([{"sketch": "Low", "curves": [low]}, {"sketch": "High", "curves": [high]}]);
+    let connectors = json!([[{"curve": low, "at": 0.5}, {"curve": high, "at": 0.5}]]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": "Duct"}));
+    assert!(s.world_state().unwrap().body("Duct").is_some(), "built with the connector alone");
+    let path = s.doc.find_feature("Path").unwrap().id;
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(add_centerline(&mut saved, &json!({"sketch": path, "curves": ["quarter"]})), 1);
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reopened.world_state().unwrap().body("Duct").is_none(), "nothing is built in its place");
+    let said: Vec<&str> = reopened.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    let said = said.join("; ");
+    assert!(said.contains("takes no connectors"), "{said}");
+}
+
 /// The quarter circle drawn instead as a 3D arc in a 3D sketch (`Space`), through the same three
 /// points: the surface loft follows the arc itself, as it follows the planar `quarter`, so its
 /// walls are the same quarter torus walls, `100 pi^2`, and agree with the planar centerline's to
@@ -434,4 +574,31 @@ fn a_surface_loft_follows_a_3d_spline() {
     let built = area(&s, "Duct");
     assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
     surface_loft(&mut s, ["Start", "End"], "Back", json!({"centerline": {"sketch": "Space", "curves": [bent_back]}})).unwrap();
+}
+
+/// `loft-hairpins-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: a tube of radius
+/// 0.038592 mm lofted along five straights of 66.217 mm joined by four half circles of radius
+/// 0.12864 mm. It fits in the bends, so its volume is its section times the centerline's length,
+/// 1.5567 mm3. That release turned it inside out at each bend and made 0.30982 mm3. Opened now, the
+/// user is told that the loft came out differently and the saved body is kept; Undo shows the loft
+/// as it is made now.
+#[test]
+fn a_loft_along_hairpins_saved_by_0_70_0_says_it_came_out_differently_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-hairpins-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    let only = |s: &Session| {
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let [name] = names.as_slice() else { panic!("one body: {names:?}") };
+        volume(s, name)
+    };
+    let kept = only(&opened);
+    assert!((kept - 0.30982).abs() < 1e-4, "as 0.70.0 made it: {kept}");
+    opened.execute("edit.undo", &json!({})).unwrap();
+    let want = PI * 0.038592 * 0.038592 * (5.0 * 66.217 + 4.0 * PI * 0.12864);
+    let made = only(&opened);
+    assert!((made - want).abs() < 1e-4 * want, "{made} vs {want}");
 }

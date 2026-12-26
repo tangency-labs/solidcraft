@@ -616,8 +616,18 @@ fn cope(member: Traced, c: &Cope, offset_by: Option<f64>, out: Vec3, keep: Vec3,
             (member, pieces)
         }
         None if body.is_surface() => {
-            let pieces = kernel::split_body_by_sheet_where_it_cuts(&member.body, body, 0)?.ok_or_else(across)?;
-            (member, pieces)
+            // Offset across a sharp corner, a surface body's faces move apart into two separate sheets that the
+            // kernel's split refuses (#35163): the target moved back along the member cuts instead, when that
+            // gives the gap. The kernel gives no typed error to tell this refusal from another, so otherwise
+            // the first error is the one returned.
+            let split = match kernel::split_body_by_sheet_where_it_cuts(&member.body, body, 0) {
+                Err(first) => match offset_by {
+                    Some(gap) if c.face.is_none() => Some(split_moved_back(&member.body, &c.body, out, keep, gap).ok_or(first)?),
+                    _ => return Err(first.into()),
+                },
+                Ok(split) => split,
+            };
+            (member, split.ok_or_else(across)?)
         }
         None => {
             let mut left = member;
@@ -647,6 +657,38 @@ fn cope(member: Traced, c: &Cope, offset_by: Option<f64>, out: Vec3, keep: Vec3,
         }
     }
     Err(DocError::Invalid(format!("coping to {} leaves nothing of `{name}` near its other end", c.name)))
+}
+
+/// `member` split by the flat-faced sheet `target` moved back along `out` far enough that a face the
+/// member is cut by stands `gap` off it: `gap / |cos a|`, `a` between `out` and the face's normal. None
+/// unless every face the piece holding `keep` is cut by gets exactly the gap that way.
+fn split_moved_back(member: &Body, target: &Body, out: Vec3, keep: Vec3, gap: f64) -> Option<Vec<Body>> {
+    let planes = (0..target.face_count()).map(|f| target.planar_face(f)).collect::<Option<Vec<_>>>()?;
+    let cosine = |n: Vec3| kernel::direction_cosine(n.into(), out.into()).map_or(0.0, f64::abs);
+    let mut cosines: Vec<f64> = planes.iter().map(|p| cosine(p.normal())).filter(|c| *c > 0.1).collect();
+    cosines.sort_by(|a, b| b.total_cmp(a));
+    cosines.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    cosines.into_iter().find_map(|cos| {
+        let back = out * (-gap / cos);
+        let moved = kernel::transform(target, back, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).ok()?;
+        let pieces = kernel::split_body_by_sheet_where_it_cuts(member, &moved, 0).ok()??;
+        let kept = pieces.iter().find(|p| p.classify_point(keep).is_ok_and(|c| c == kernel::PointClass::Inside))?;
+        let mut cut = false;
+        for face in (0..kept.face_count()).filter_map(|f| kept.planar_face(f)) {
+            for p in &planes {
+                let n = p.normal();
+                if cad_geom::affine::directions_parallel(face.normal().into(), n.into(), 1e-6)
+                    && kernel::affine::distance_along((p.origin + back).into(), n.into(), face.origin.into()).abs() < 1e-4
+                {
+                    if (gap / cos * cosine(n) - gap).abs() > 1e-4 {
+                        return None;
+                    }
+                    cut = true;
+                }
+            }
+        }
+        cut.then_some(pieces)
+    })
 }
 
 /// A plane a member is trimmed to, where it is now: a body face's plane follows the face, as a
