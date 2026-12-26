@@ -42597,8 +42597,9 @@ pub fn state_in_frame_pinned_to<'a>(
 
 /// Relative transform placing `body` into `comp`'s frame `frame` (with precomputed inverse `inv`
 /// and optional pinned placements `pins`), including any body offset. Shared by
-/// [`state_in_frame_pinned`] and [`crate::anchor_frame::state_for_face_anchor_bodies`].
-pub(crate) fn body_frame_in(doc: &Document, comp: u64, frame: &Mat, inv: &Mat, pins: &[crate::PickedPlacement], body: &ModelBody) -> Mat {
+/// [`state_in_frame_pinned`], [`crate::anchor_frame::state_for_face_anchor_bodies`] and what reads one
+/// body as [`state_in_frame_at`] places it.
+pub fn body_frame_in(doc: &Document, comp: u64, frame: &Mat, inv: &Mat, pins: &[crate::PickedPlacement], body: &ModelBody) -> Mat {
     let c = doc.model_body_component(body);
     let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
     let m = match pinned {
