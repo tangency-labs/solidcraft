@@ -10383,46 +10383,66 @@ fn assert_on_top(s: &Session, dst: u64, top: f64, end: f64) -> String {
     s.model.result(dst).and_then(|r| r.warning.clone()).unwrap_or_default()
 }
 
-/// A link names the face it projects onto. A slot across P's top, x 15.5 to 16.5, splits that
-/// face, so its name finds no one face any more once the slot is suppressed, or set before
-/// the sketch in the timeline. The face under the saved point is the one meant, as in 0.73.0: the
-/// line stops at the slot, x = 15.5, and goes to its end, x = 16, without it.
-#[test]
-fn project_to_surface_finds_a_split_or_joined_face_at_its_saved_point() {
-    let slot = json!({"corner":[15.5,-1,3],"length":1,"width":22,"height":4,"operation":"cut"});
-    for sources in [false, true] {
-        let (mut s, _, dst, made) = curves_on_a_block(Some(slot.clone()), sources);
-        assert_on_top(&s, dst, 5., 15.5);
-        run(&mut s, "timeline.suppress", json!({"feature":made,"suppressed":true}));
-        assert_eq!(assert_on_top(&s, dst, 5., 16.), "");
-        run(&mut s, "timeline.suppress", json!({"feature":made,"suppressed":false}));
-        assert_on_top(&s, dst, 5., 15.5);
+/// A slot 2 deep across the top of [`curves_on_a_block`]'s block, x 15.5 to 16.5: it splits the top,
+/// and the line on the piece at (2, 3, 5) stops at x = 15.5.
+fn slot_across_the_block() -> Value {
+    json!({"corner":[15.5,-1,3],"length":1,"width":22,"height":4,"operation":"cut"})
+}
 
-        let (mut s, src, dst, _) = curves_on_a_block(None, sources);
-        assert_on_top(&s, dst, 5., 16.);
-        let made = run(&mut s, "solid.box", slot.clone())["feature"].clone();
-        run(&mut s, "timeline.reorder", json!({"feature":made,"before":src}));
+/// [`curves_on_a_block`] with the box `over` made after both sketches, then set before them.
+fn set_over_the_block_before_the_sketches(over: &Value, sources: bool) -> (Session, u64) {
+    let (mut s, src, dst, _) = curves_on_a_block(None, sources);
+    let made = run(&mut s, "solid.box", over.clone())["feature"].clone();
+    assert_on_top(&s, dst, 5., 16.);
+    run(&mut s, "timeline.reorder", json!({"feature":made,"before":src}));
+    (s, dst)
+}
+
+/// A link names the piece of the split top it projects onto. With the slot suppressed no face has
+/// that name. The top under the saved point is the one meant, as in 0.73.0: the circle is whole and
+/// the line goes to its end, x = 16.
+#[test]
+fn project_to_surface_keeps_its_face_when_the_slot_that_split_it_is_suppressed() {
+    for sources in [false, true] {
+        let (mut s, _, dst, slot) = curves_on_a_block(Some(slot_across_the_block()), sources);
+        assert_on_top(&s, dst, 5., 15.5);
+        run(&mut s, "timeline.suppress", json!({"feature":slot,"suppressed":true}));
+        assert_eq!(assert_on_top(&s, dst, 5., 16.), "");
+        run(&mut s, "timeline.suppress", json!({"feature":slot,"suppressed":false}));
+        assert_on_top(&s, dst, 5., 15.5);
+    }
+}
+
+/// The other way round: the link names the whole top, and two faces have that name once the slot
+/// is set before the sketch. The piece under the saved point is the one meant, as in 0.73.0.
+#[test]
+fn project_to_surface_keeps_its_face_when_a_slot_set_before_it_splits_it() {
+    for sources in [false, true] {
+        let (s, dst) = set_over_the_block_before_the_sketches(&slot_across_the_block(), sources);
         assert_eq!(assert_on_top(&s, dst, 5., 15.5), "");
     }
 }
 
-/// The face the link names is gone: milled down to z = 4, or under a layer up to z = 6, both set
-/// before the sketch. The curves land on the top that is there now, as in 0.73.0, and the sketch
-/// says that it is the nearest face, not the one named.
+/// The face the link names is milled off, down to z = 4. The curves land on the top that is there
+/// now, as in 0.73.0, and the sketch says that it is the nearest face, not the one named.
 #[test]
-fn project_to_surface_takes_the_face_nearest_to_one_milled_off_or_covered() {
-    for (over, top) in [
-        (json!({"corner":[-1,-1,4],"length":22,"width":22,"height":3,"operation":"cut"}), 4.),
-        (json!({"corner":[0,0,5],"length":20,"width":20,"height":1,"operation":"join","targets":["P"]}), 6.),
-    ] {
-        for sources in [false, true] {
-            let (mut s, src, dst, _) = curves_on_a_block(None, sources);
-            let made = run(&mut s, "solid.box", over.clone())["feature"].clone();
-            assert_on_top(&s, dst, 5., 16.);
-            run(&mut s, "timeline.reorder", json!({"feature":made,"before":src}));
-            let warning = assert_on_top(&s, dst, top, 16.);
-            assert_eq!(warning.matches("re-found on the nearest geometry").count(), 2, "one for each curve: {warning}");
-        }
+fn project_to_surface_takes_the_face_left_where_its_own_is_milled_off() {
+    let milled = json!({"corner":[-1,-1,4],"length":22,"width":22,"height":3,"operation":"cut"});
+    for sources in [false, true] {
+        let (s, dst) = set_over_the_block_before_the_sketches(&milled, sources);
+        let warning = assert_on_top(&s, dst, 4., 16.);
+        assert_eq!(warning.matches("re-found on the nearest geometry").count(), 2, "one for each curve: {warning}");
+    }
+}
+
+/// The same for a layer 1 mm thick joined over the face: the curves land on its top, z = 6.
+#[test]
+fn project_to_surface_takes_the_top_of_a_layer_joined_over_its_face() {
+    let layer = json!({"corner":[0,0,5],"length":20,"width":20,"height":1,"operation":"join","targets":["P"]});
+    for sources in [false, true] {
+        let (s, dst) = set_over_the_block_before_the_sketches(&layer, sources);
+        let warning = assert_on_top(&s, dst, 6., 16.);
+        assert_eq!(warning.matches("re-found on the nearest geometry").count(), 2, "one for each curve: {warning}");
     }
 }
 
