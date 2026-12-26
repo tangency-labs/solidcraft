@@ -16,7 +16,7 @@ mod common;
 
 use common::*;
 
-use solidcore::blend::chain_seams::{seam_turns_off_chain, seam_turns_off_chain_knots};
+use solidcore::blend::chain_seams::seam_turns_off_chain;
 use solidcore::topology::edge;
 use solidcore_ops::affine::{rotation, then, translation};
 use solidcore_ops::boolean::boolean;
@@ -1589,6 +1589,7 @@ fn a_blend_of_a_blade_s_foot_just_over_the_hub_s_seam_equals_its_twin() {
 /// every knot, and stays in the gap.
 #[test]
 fn a_seam_turned_off_a_chain_keeps_its_quarter_lines_off_the_chain_s_knots() {
+    use solidcore::blend::chain_seams::seam_turns_off_chain_knots;
     use solidcore::surface::surface::SurfaceKind;
     all_fixes();
     let b = blade_on_hub(16.0, HUB_SEAM, 1.0);
