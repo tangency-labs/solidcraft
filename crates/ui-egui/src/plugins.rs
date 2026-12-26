@@ -977,6 +977,11 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             crate::scenario::publish_rect("prefs:plugins:file_only", note.rect);
         }
         ui.add_space(8.0);
+        // Suggestions lead only while nothing is installed; after that, what is installed and its
+        // errors come first.
+        if plugins.is_empty() {
+            crate::plugin_install::featured(app, ui);
+        }
         let t = solidcraft_theme::Tokens::get();
         let path = dir.display().to_string();
         let searching = crate::ui_kit::settings_search::querying(ui);
@@ -1014,6 +1019,9 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
                 ui.label(tr!("ui.plugins_none"));
             }
         });
+        if !plugins.is_empty() {
+            crate::plugin_install::featured(app, ui);
+        }
         if !searching && query.trim().is_empty() && !skipped.is_empty() {
             ui.add_space(6.0);
             ui.label(RichText::new(tr!("ui.plugins_skipped", count = &skipped.len().to_string())).size(t.font_small).color(t.text_dim));

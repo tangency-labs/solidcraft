@@ -1,4 +1,5 @@
 ATTRIBUTION.md
+assets/featured-plugins.json
 assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf
 assets/fonts/craft-ui-kr/CraftUI-KR.otf
 assets/fonts/craft-ui-sc/CraftUI-SC.otf
