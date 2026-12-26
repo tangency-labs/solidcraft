@@ -199,3 +199,23 @@ fn a_shell_whose_end_wall_holds_a_rounds_first_piece_saved_by_0_70_0_rebuilds() 
     let rebuilt = volume(&mut s);
     assert!((rebuilt - 15992.34085).abs() < 1e-3, "rebuilt: {rebuilt}");
 }
+
+/// solidcraft#40687: a block of 24 x 15 x 18 with an edge rounded 1.5 mm, 1.52 mm at 1.305009 along it,
+/// then closed and hollowed by 1.305 mm. The hollow's end wall stands 0.000009 mm from that corner of the
+/// radius. The merge kept only a sliver of two faces as the hollow, and the part came back solid,
+/// without a message. The hollow is 21.39 x 12.39 x 15.39 mm less its rounded edge, so the part is
+/// 2394.083 mm³, or the shell is refused.
+#[test]
+fn a_shell_with_a_bulge_beside_the_hollows_end_wall_is_not_left_solid() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 24, "width": 15, "height": 18, "corner": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, 7.5, 18]], "radius": 1.5, "type": "variable", "radius2": 1.5, "start": [0, 0, 18], "mid": [[1.305_009 / 15.0, 1.52]], "smooth": false}),
+    );
+    if s.execute("solid.shell", &json!({"body": "Part", "faces": [], "thickness": 1.305})).is_ok() {
+        let got = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - 2394.083).abs() < 1e-2, "{got}");
+    }
+}
