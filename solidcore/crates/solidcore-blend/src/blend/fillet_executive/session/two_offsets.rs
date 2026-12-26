@@ -116,6 +116,13 @@ const TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
 /// bound that is open, as a refusal's fit size is (`docs/generic-blend.md`, §3.5).
 const FOLD_MARGIN: f64 = 1000.0;
 
+/// How far, as a part of the distance asked, one offset for a chain may take a straight edge beside
+/// a curved face from its size and still stand in for a chamfer that cannot be held (#37207). At an
+/// end that leans a little, or beside a top that is almost flat, as imported parts have many, the
+/// two offsets differ by about that angle, and by more where the distances differ. That is past
+/// the body's tolerance, but such a chamfer looks and measures as asked: it is not refused.
+const NEAR_THE_SIZE: f64 = 0.05;
+
 fn value<T: Copy>(op: &'static str, values: &[T], index: usize) -> Result<T> {
     values
         .get(if values.len() == 1 { 0 } else { index })
@@ -969,6 +976,9 @@ fn wedge_samples(
 /// ([`wedge_samples`] and [`widest_wedge_bound`]), and differ by more from those at the planar
 /// edge's. `flags` are which edges lie between planes and which are knife edges. An edge whose
 /// widest wedge cannot be bounded is left out: it takes the chain's offset, as before.
+/// With each, whether the planar edges' offsets would make it another size: of two distances, one
+/// more than [`NEAR_THE_SIZE`] off. Never for an angle, which one offset may stand in for, or a
+/// chord, which has no station solve.
 ///
 /// # Errors
 ///
@@ -981,7 +991,7 @@ fn steady_beside_planes<C: PartialEq>(
     chains: &[C],
     flags: [&[bool]; 2],
     wedges: &[f64],
-) -> Result<Vec<usize>> {
+) -> Result<Vec<(usize, bool)>> {
     let [planes, knife] = flags;
     let tol = 0.5 * b.tolerance();
     let offsets = |size: ChamferSize, w: f64| {
@@ -1002,11 +1012,26 @@ fn steady_beside_planes<C: PartialEq>(
             continue;
         };
         let mut other_offset = false;
+        let mut other_size = false;
         for (other, &w) in wedges.iter().enumerate() {
-            other_offset |= is(planes, other)
-                && chains.get(other) == chains.get(index)
-                && value(OP_ALONG, sizes, other)? == size
-                && offsets(size, w).is_some_and(|there| apart(here, there));
+            if !is(planes, other)
+                || chains.get(other) != chains.get(index)
+                || value(OP_ALONG, sizes, other)? != size
+            {
+                continue;
+            }
+            let Some(there) = offsets(size, w).filter(|&there| apart(here, there)) else {
+                continue;
+            };
+            other_offset = true;
+            if let ChamferSize::Distances(asked) = size {
+                other_size |= !ChamferDefinition::of_offsets(there, own).is_ok_and(|made| {
+                    made.setbacks()
+                        .iter()
+                        .zip(asked)
+                        .all(|(made, asked)| (made - asked).abs() <= NEAR_THE_SIZE * asked)
+                });
+            }
         }
         if !other_offset {
             continue;
@@ -1022,7 +1047,7 @@ fn steady_beside_planes<C: PartialEq>(
             .iter()
             .all(|&w| offsets(size, w).is_some_and(|there| !apart(here, there)))
         {
-            out.push(index);
+            out.push((index, other_size));
         }
     }
     Ok(out)
@@ -2042,8 +2067,13 @@ impl FilletSession<'_> {
         // where a spline face is flat) holds its size with one offset, as an edge between planes
         // does. Where the chain's edges between planes ask for another offset, taking theirs
         // makes it another size (#36730): it keeps its own, and the chain's other edges are held
-        // station by station, as between two edges between planes that differ.
-        if !conic && !super::open_chains_one_offset() {
+        // station by station, as between two edges between planes that differ. Two distances are
+        // held or refused where one offset for the chain would make them another size: at a slanted
+        // end that took the straight edge up to several times too deep, or not at all (#37207).
+        // Where it stays near the size, for an angle that cannot be held (#37076), and for a chord,
+        // which has no station solve, the chain may still be built so, as before.
+        if !conic {
+            let one_offset = super::open_chains_one_offset();
             let steady = steady_beside_planes(
                 k,
                 target,
@@ -2053,10 +2083,13 @@ impl FilletSession<'_> {
                 [&between_planes, &knife],
                 &wedges,
             )?;
-            if !steady.is_empty() {
-                super::note_open_chain_stationwise();
-            }
-            for index in steady {
+            for (index, other_size) in steady {
+                if !other_size {
+                    if one_offset {
+                        continue;
+                    }
+                    super::note_open_chain_stationwise();
+                }
                 if let Some(slot) = between_planes.get_mut(index) {
                     *slot = true;
                 }

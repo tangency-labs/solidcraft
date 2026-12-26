@@ -1,0 +1,1 @@
+blend: a chamfer of two distances whose edge runs on into a round at a slanted end, or at a square one where the edge lies beside an arc, is refused where its size cannot be held, not built with the upright edge's offset, unless that keeps every size within 5 % (#37207)

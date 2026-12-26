@@ -219,7 +219,9 @@ pub fn open_chains_held_stationwise() -> u64 {
 }
 
 /// `f`, with the chains and single edges [`open_chains_held_stationwise`] counts chamfered with
-/// one offset for the chain, as before T-7073 and #30528, not station by station.
+/// one offset for the chain, as before T-7073 and #30528, not station by station. Not where that
+/// takes a straight edge beside a curved face, one of `own_offset_chamfers`, to another size than
+/// the two distances asked (#37207).
 pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

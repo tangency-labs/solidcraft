@@ -13117,7 +13117,9 @@ fn chamfer_sides_impl_in(
 /// or a closed rim whose walls meet in creases, where its bands do not close up (the foot of a
 /// loft from a circle to a polygon, solidcraft#38005).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
-/// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+/// refused. Not where one offset would take a straight edge beside a curved face to another size
+/// than its two distances (#37207): that refusal stands. A cancellation, a fuel limit or a body
+/// changed meanwhile ends it at once.
 ///
 /// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
@@ -13183,9 +13185,9 @@ fn held_or_one_offset<T>(
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
-        // refusal, naming its own fit, is the answer. So for an angle past the other face
-        // somewhere along a round
+        // is refused too: a size main builds is never refused here, but where one offset
+        // makes it another size (above). Then the held chamfer's refusal, naming its own fit, is
+        // the answer. So for an angle past the other face somewhere along a round
         Error::TooLarge { .. } | Error::ChamferAngleTooLarge { .. } => match again() {
             Ok(built) => Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
