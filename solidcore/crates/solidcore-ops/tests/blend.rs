@@ -44496,14 +44496,14 @@ fn added_between(low: [f64; 2], high: [f64; 2], r: f64) -> f64 {
 }
 
 /// solidcraft#39124: a round of 2 on one straight inside edge between two flat walls, where the
-/// face that closes the part changes slope exactly at the edge's end. One end face continued
-/// over the whole end can leave the other wall, and Fillet in the app refused 17 of these 49 pairs:
-/// every one with the lower end "0.5, 1" or the upper end "0.5, -0.5", and some with "0, 0.5"
-/// below. The app has more ways to build a round than the one call here, which can refuse others
-/// of them too. As a caller's last try a refused round ends on both faces, each continued to the
-/// line they meet in, and has the volume worked out by hand. One that isn't refused builds as
-/// before: what it adds is the measured value of a build without the split, which is up to 0.0036
-/// off the one by hand where an end lies on one face continued.
+/// face that closes the part changes slope exactly at the edge's end. This call refuses 33 of the
+/// 49 pairs of ends: those where the two faces at either end meet in an outside crease (the part
+/// falls away on both sides of it). One of them continued over the whole end then passes the other
+/// wall's edge, and the round's contact runs off that wall. The app has more ways to build a round
+/// and refused 17 of the 33. As a caller's last try a refused round ends on both faces, each
+/// continued to the line they meet in, and has the volume worked out by hand. The other 16 build
+/// as before: what each adds is the measured value of a build without the split, which is up to
+/// 0.0036 off the one by hand where an end lies on one face continued.
 #[test]
 fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
     all_fixes();
@@ -44522,19 +44522,19 @@ fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
     let without_split = [
         [
             1.625_812,
-            1.624_606,
+            f64::NAN,
             1.625_378,
             1.625_595,
-            1.624_823,
+            f64::NAN,
             1.625_595,
             f64::NAN,
         ],
         [
             1.626_245,
-            1.625_039,
+            f64::NAN,
             1.625_812,
             1.626_028,
-            1.625_256,
+            f64::NAN,
             1.626_028,
             f64::NAN,
         ],
@@ -44548,38 +44548,38 @@ fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
             f64::NAN,
         ],
         [
-            1.624_964,
             f64::NAN,
             f64::NAN,
-            1.624_747,
+            f64::NAN,
+            f64::NAN,
             f64::NAN,
             f64::NAN,
             f64::NAN,
         ],
         [
             1.626_028,
-            1.624_823,
+            f64::NAN,
             1.625_595,
             1.625_812,
-            1.625_039,
+            f64::NAN,
             1.625_812,
             f64::NAN,
         ],
         [
-            1.624_051,
-            1.622_846,
-            1.622_846,
-            1.623_062,
-            1.623_062,
-            1.622_290,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
             f64::NAN,
         ],
         [
             1.626_028,
-            1.624_823,
+            f64::NAN,
             1.625_595,
             1.625_812,
-            1.625_039,
+            f64::NAN,
             1.625_812,
             f64::NAN,
         ],
@@ -44593,9 +44593,14 @@ fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
             // refused, the refusal counted and the part untouched, unless it is asked for
             let counted = solidcore_ops::inside_end_refusals();
             let made = blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled);
-            // more of them than the table's 17 may be refused here, never fewer
             let refused = made.is_err();
-            assert!(refused || !before_split.is_nan(), "{label}: {made:?}");
+            // an outside crease at either end
+            assert_eq!(
+                refused,
+                low[1] > low[0] || high[1] < high[0],
+                "{label}: {made:?}"
+            );
+            assert_eq!(refused, before_split.is_nan(), "{label}");
             if refused {
                 assert!(solidcore_ops::inside_end_refusals() > counted, "{label}");
                 assert!((volume(&b) - before).abs() < 1e-9, "{label}: touched");
