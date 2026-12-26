@@ -229,7 +229,7 @@ CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.
         .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| NORMAL_TO_NEEDS.into()))
         .contract(&NORMAL_TO_CONTRACT)
         .output(output_schema_for::<NormalToReply>)
-        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, flat face, plane, finished sketch curve or profile; use the first supported pick and aim at the circle center for rims and arcs; section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts (`cuts`: whether it cuts a visible body; if not, the view keeps looking where it did); repeat while aligned to flip the side; preserves scale and projection"),
+        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, flat face, cut face of a section, plane, finished sketch curve or profile; use the first supported pick and aim at the circle center for rims and arcs; section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts (`cuts`: whether it cuts a visible body; if not, the view keeps looking where it did); repeat while aligned to flip the side; preserves scale and projection"),
 CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("view_front").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("view_back").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("view_left").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
@@ -319,7 +319,8 @@ fn turn_to(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     camera_reply(cmd, cam)
 }
 
-const NORMAL_TO_NEEDS: &str = "select a planar face, a plane, a straight or planar edge, or a finished sketch curve or profile";
+const NORMAL_TO_NEEDS: &str =
+    "select a planar face, a cut face of a section, a plane, a straight or planar edge, or a finished sketch curve or profile";
 
 fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
     let state = s.world_state().ok()?;
@@ -328,6 +329,9 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
             let plane = state.body(body)?.body.planar_face(*index)?;
             Some((*point, plane.normal()))
         }
+        // The section's own plane, its normal towards the side it hides: that is where its cut
+        // face is seen from.
+        Sel::CutFace { plane, point, .. } => Some((*point, s.cut_plane_at(*plane, *point)?.normal)),
         Sel::Edge { body, index, point } if s.active_sketch.is_none() && point.is_finite() => {
             let shape = &state.body(body)?.body;
             // A line has no unique supporting plane. Sight along it instead. For an

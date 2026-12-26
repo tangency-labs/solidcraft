@@ -3647,10 +3647,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch3d::follow_view(app);
     crate::sketch3d::tab_shortcut(app, ctx);
-    // Insert Design's options panel and configuration picker, and an open Search commands box,
-    // handle Escape before clean view.
+    // Insert Design's options panel and configuration picker, an open Search commands box, and the
+    // card of an export that quitting waits for (`cad_ui`) handle Escape before clean view.
     if crate::view_windows::is_clean(app)
         && !app.ui.palette_open
+        && !(app.quit_waits_for_export() && app.file_load.card_shown)
         && app.insert_design_options.is_none()
         && !matches!(app.dialog.as_ref().map(|dialog| &dialog.kind), Some(crate::dialogs::Kind::InsertDesign(_)))
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -6377,6 +6378,60 @@ mod header_report_tests {
         h.app.force_close();
         assert!(h.app.ready_to_quit(), "the forced close does not");
         drop(release);
+    }
+
+    /// A clean view shows the export quitting waits for: in the operations panel, or on the card
+    /// where that panel is off, whose Cancel Escape is; it leaves the clean view as it is then.
+    #[test]
+    fn a_clean_view_shows_the_export_quitting_waits_for() {
+        let (mut h, out, release) = held_step_export();
+        h.app.home.open = false;
+        h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        assert!(h.app.operations.rect.is_some() && h.widget("Cancel").is_none(), "the panel shows it, and no card says it twice");
+        h.app.preferences.operations_panel = false;
+        h.frames(3);
+        assert!(h.app.operations.rect.is_none());
+        assert!(crate::view_windows::is_clean(&h.app) && h.widget("Cancel").is_some(), "the card says what the window waits for");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(crate::view_windows::is_clean(&h.app), "Escape went to the card");
+        quits_in_time(&mut h);
+        drop(release);
+        assert!(!out.exists(), "the export was cancelled");
+    }
+
+    /// The question about programs at work comes once the export is written: asked before, Escape
+    /// answered it and cancelled the export, and End them and quit ended them while the file was
+    /// still being written.
+    #[test]
+    fn quitting_asks_about_programs_at_work_after_the_export() {
+        use crate::update::{at_quit, others};
+        let (mut h, out, release) = held_step_export();
+        h.app.home.open = false;
+        at_quit::set_root(&mut h.app, Some(h.dir.join("installed")));
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        let at_work =
+            others::Other { pid: u32::MAX - 13, role: others::Role::Background, counted: true, launcher: false, started_by: None, busy: true };
+        let found = || Some(others::AtQuit { end: Vec::new(), ask: vec![at_work.clone()] });
+        at_quit::decide(&mut h.app, found());
+        h.frames(2);
+        assert!(!at_quit::asking(&h.app) && !h.app.ready_to_quit(), "the export comes first");
+        assert!(at_quit::take_ending(&mut h.app).is_none(), "nothing is ended meanwhile");
+        release.send(()).unwrap();
+        quits_in_time(&mut h);
+        assert!(out.exists());
+        at_quit::decide(&mut h.app, found());
+        h.frames(2);
+        assert!(at_quit::asking(&h.app) && !h.app.ready_to_quit(), "now it is asked");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.ready_to_quit() && at_quit::take_ending(&mut h.app).is_none(), "Escape leaves them running");
+        assert!(out.exists());
     }
 
     /// Frames until the app may close.

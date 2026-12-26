@@ -5385,6 +5385,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved converted sheets whose flange on several edges numbered its wings, not named them
         // by the edges they were bent up from (#38345), rebuild once with the features after them.
         "sheet-converted-wings-by-edge-38345".hash(&mut h);
+        // Saved converted sheets predating each rip keeping the edge of the body it parts (#34192)
+        // rebuild once, with the features after them: their cached sheets keep those edges in a
+        // list beside the joints, which this build does not read.
+        "sheet-rips-keep-their-edge-34192".hash(&mut h);
     }
     if matches!(
         f.kind,
@@ -16457,10 +16461,10 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     ) {
         return;
     }
-    // Every feature comes here: a sheet is changed (copied, when another state shares it) only
-    // when its mark is cleared.
+    // Every feature comes here. A clean sheet has no mark to clear. Looking up its
+    // previous state by name would scan the whole assembly once for each sheet.
     for i in 0..after.surface_sheets.len() {
-        let Some(sk) = after.surface_sheets.get(i) else { continue };
+        let Some(sk) = after.surface_sheets.get(i).filter(|s| s.altered_by.is_some()) else { continue };
         let Some(old) = before.surface_sheets.iter().find(|s| s.body == sk.body) else { continue };
         // A feature that left this sheet's body alone built another sheet (#41034).
         if before.body(&sk.body).zip(after.body(&sk.body)).is_some_and(|(was, now)| was.body.same_shape(&now.body)) {
@@ -16468,7 +16472,6 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
         }
         if old.altered_by.is_some()
             && (f.kind.is_sheet() || old.sheet != sk.sheet)
-            && sk.altered_by.is_some()
             && let Some(sk) = after.surface_sheets.get_mut(i)
             && let Some(lost) = sk.altered_by.take()
         {
@@ -18194,12 +18197,28 @@ fn meets_for_modelling(target: &Body, tool: &Body) -> kernel::Result<bool> {
     }
 }
 
-/// Whether `tool` (in the feature's tool frame) meets any tool already queued in `batch`.
-/// Used after `tool` misses the target's base body so chains of touching tools are never missed.
-fn tool_meets_pending(target_size: f64, tool: &Traced, tool_box: &mut Option<Option<solidcraft_geom::Aabb3>>, batch: &PendingJoin) -> Result<bool> {
+/// Contact for picking join targets: `Some(true)` proved, `Some(false)` proved apart, `None`
+/// undecided. Only proved contact may merge one target into another.
+fn meets_for_join(target: &Body, tool: &Body) -> kernel::Result<Option<bool>> {
+    match target.meets(tool) {
+        Err(kernel::KernelError::ContactUndecided(_)) => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+/// Whether `tool` (in the feature's tool frame) meets any tool already queued in `batch`, as
+/// [`meets_for_join`]. Used after `tool` misses the target's base body so chains of touching
+/// tools are never missed.
+fn tool_meets_pending(
+    target_size: f64,
+    tool: &Traced,
+    tool_box: &mut Option<Option<solidcraft_geom::Aabb3>>,
+    batch: &PendingJoin,
+) -> Result<Option<bool>> {
     let tb = *tool_box.get_or_insert_with(|| join_tool_bounds(&tool.body));
     let tool_size = tool.body.size();
     let tool_tol = tool.body.tolerance();
+    let mut verdict = Some(false);
     for (queued, qb) in &batch.tools {
         if let (Some(tb), Some(qb)) = (tb, *qb) {
             let reach = target_size.max(tool_size).max(queued.body.size());
@@ -18210,11 +18229,13 @@ fn tool_meets_pending(target_size: f64, tool: &Traced, tool_box: &mut Option<Opt
         }
         #[cfg(test)]
         cost_tests::count(|c| c.contact_tests += 1);
-        if meets_for_modelling(&queued.body, &tool.body)? {
-            return Ok(true);
+        match meets_for_join(&queued.body, &tool.body)? {
+            Some(true) => return Ok(Some(true)),
+            Some(false) => {}
+            None => verdict = None,
         }
     }
-    Ok(false)
+    Ok(verdict)
 }
 
 /// Apply one deferred batch of tools to its target body.
@@ -18297,6 +18318,9 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             break;
         }
         let mut met: Vec<String> = Vec::new();
+        // Targets the tool may meet but the kernel could not decide: one can take the tool,
+        // but none is merged into another on that verdict (#35653).
+        let mut undecided: Vec<String> = Vec::new();
         let mut tool_box: Option<Option<solidcraft_geom::Aabb3>> = None;
         let by_name = state.bodies_by_name();
         let sheet_names: Option<std::collections::HashSet<&str>> =
@@ -18329,20 +18353,27 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
                 _ => false,
             };
             let mut hit = if apart {
-                false
+                Some(false)
             } else {
                 #[cfg(test)]
                 cost_tests::count(|c| c.contact_tests += 1);
-                meets_for_modelling(&mb.body, placed_body)?
+                meets_for_join(&mb.body, placed_body)?
             };
-            if !hit && let Some(batch) = pending.iter().find(|p| p.keep == *name) {
-                hit = tool_meets_pending(mb.body.size(), &tool, &mut tool_box, batch)?;
+            if hit != Some(true)
+                && let Some(batch) = pending.iter().find(|p| p.keep == *name)
+            {
+                hit = match tool_meets_pending(mb.body.size(), &tool, &mut tool_box, batch)? {
+                    Some(false) => hit,
+                    pending_hit => pending_hit,
+                };
             }
-            if hit {
-                met.push(name.clone());
+            match hit {
+                Some(true) => met.push(name.clone()),
+                None => undecided.push(name.clone()),
+                Some(false) => {}
             }
         }
-        let Some(keep) = met.first().or(live.first()).cloned() else {
+        let Some(keep) = met.first().or(undecided.first()).or(live.first()).cloned() else {
             return Ok(Joined { names: joined, all_apart: false });
         };
         if !by_name.contains_key(keep.as_str()) {
@@ -18352,7 +18383,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             joined.push(keep.clone());
         }
         if met.len() <= 1 {
-            let missed = met.is_empty();
+            let missed = met.is_empty() && undecided.is_empty();
             let bounds = if !rest.as_slice().is_empty() { *tool_box.get_or_insert_with(|| join_tool_bounds(&tool.body)) } else { None };
             if let Some(batch) = pending.iter_mut().find(|p| p.keep == keep) {
                 batch.all_missed &= missed;
@@ -19874,6 +19905,45 @@ fn trusted_edge_name(f: &Feature, i: usize, p: Vec3) -> Option<&str> {
     }
 }
 
+/// The refusal for a blend edge that is gone: it keeps the saved name, and also describes the edge
+/// by the features its faces came from.
+fn lost_blend_edge(doc: &Document, name: &str) -> DocError {
+    use crate::lost_edge::{LostEdge, LostFace};
+    use crate::persistent_name::{Base, EdgeName, Role};
+    let bare = crate::naming::legacy_name(name).unwrap_or(name);
+    let faces = EdgeName::parse(bare).ok().and_then(|edge| {
+        edge.faces
+            .iter()
+            .map(|face| {
+                let Base::Made { feature, role } = &face.base else { return None };
+                let role = match role {
+                    Role::Top => "top",
+                    Role::Bottom => "bottom",
+                    Role::Start => "start",
+                    Role::End => "end",
+                    Role::Base => "base",
+                    Role::Wall | Role::Side { .. } => "side",
+                    _ => return None,
+                };
+                let feature = doc.feature(feature.0)?;
+                Some(LostFace { role, feature: feature.name.clone() })
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let lost = if let Some([first, second]) = faces.as_deref() {
+        LostEdge::Between(first.clone(), second.clone())
+    } else {
+        let ids = edge_maker_ids(name);
+        let names: Vec<String> = ids.iter().filter_map(|id| doc.feature(*id).map(|f| f.name.clone())).collect();
+        match (ids.is_empty(), names.is_empty()) {
+            (true, _) => LostEdge::Picked,
+            (false, true) => LostEdge::DeletedSource,
+            (false, false) => LostEdge::MadeBy(names),
+        }
+    };
+    DocError::reselect_described(name, lost.to_string())
+}
+
 /// The upstream feature ids that directly made the faces of edge name `name`: each face's base
 /// maker, nested blend/inner makers, and copy feature (`@F<n>.<k>`), excluding piece qualifiers
 /// (`#[...]`) which only name neighbouring splitters rather than the face's own makers.
@@ -20175,7 +20245,7 @@ fn blend_bodies(
     for (i, &p) in pts.iter().enumerate() {
         if let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) {
             let Some(name) = trusted_edge_name(f, i, p) else {
-                return Err(DocError::reselect(stored.as_str()));
+                return Err(lost_blend_edge(doc, stored.as_str()));
             };
             if let Some(ti) = named_body(st, name, p, &names) {
                 out.push(BlendPickTarget::Body(ti));
@@ -20184,7 +20254,7 @@ fn blend_bodies(
                 if !makers.is_empty() {
                     out.push(BlendPickTarget::Suppressed(makers.into_iter().map(str::to_string).collect()));
                 } else {
-                    return Err(DocError::reselect(stored.as_str()));
+                    return Err(lost_blend_edge(doc, stored.as_str()));
                 }
             }
         } else {
@@ -20348,7 +20418,7 @@ pub(crate) fn blend_edges_on(
                     lost.push(i);
                     continue;
                 }
-                return Err(DocError::reselect(stored.as_str()));
+                return Err(lost_blend_edge(doc, stored.as_str()));
             };
             out.extend(pieces.iter().map(|hit| (i, off_the_ends(mb, hit.edge, hit.point))));
             notes.push(format!("the saved edge `{stored}` now exists as {} pieces; every piece is blended", pieces.len()));
@@ -35535,6 +35605,18 @@ fn replay_planned(
             more::replay_sheet_fold(doc, vals, f, src, own, &transforms, st, sources)?;
             continue;
         }
+        // An Edge Flange is built again on the copy of its edges, with its own height, angle, bend
+        // radius, position, reliefs, profile and corner choices (#31935).
+        if matches!(src.kind, FeatureKind::SheetFlange { .. }) {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            let source = more::flange_source(doc, inputs.before(sources, src)?, src)?;
+            for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
+                more::replay_sheet_flange(doc, vals, f, src, &source, own, &placement.transform, st, warning)?;
+            }
+            continue;
+        }
         // A component pattern places assembly occurrences rather than solid geometry.
         if doc.validate_component_pattern(src.id)? {
             return Err(DocError::Invalid(format!(
@@ -41705,7 +41787,7 @@ fn eval_feature_kind(
                     }
                     if made.also_bands > 0 {
                         also(format!(
-                            "{} round face(s) of a ring could also be two bands of cylinders or cones, as the mesh's corners fit both; the middles of the sides of the mesh's facets are up to {:.3} mm from the round face",
+                            "{} round face(s) of a ball or ring could also be two bands of cylinders or cones, as the mesh's corners fit both; the middles of the sides of the mesh's facets are up to {:.3} mm from the round face",
                             made.also_bands, made.also_bands_off
                         ));
                     }

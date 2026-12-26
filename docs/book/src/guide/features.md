@@ -799,6 +799,11 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
 - Right-click a cut face and choose **Edit Section View** to move or flip its plane (the others
   stay as they are), or **Turn Off Section View** to take that plane out; the last one turns the
   section off.
+- Click a cut face to select it, together with other faces if you like: the view's corner shows
+  its area and perimeter when it shows measurements, **Measure** takes it, and **Look At** faces
+  it. Each separate piece of the cut is a cut face of its own. It is not a face of the body, so
+  tools that change faces don't take it, and it is let go when its plane moves or is hidden. Cut
+  faces of mesh bodies can't be selected.
 - **Look At** faces a cut squarely from its open side, centred on what the plane cuts, and from
   the other side when asked again. Click the section's row in the browser and press Ctrl+8 or the
   button, or choose it in the row's menu; in the cut face's menu it is **Look At Section**. A
