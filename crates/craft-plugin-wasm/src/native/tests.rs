@@ -3711,3 +3711,54 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
     run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
 }
+
+#[test]
+fn guidance_import_refuses_read_entries_even_when_the_guest_ignores_the_error() {
+    use guidance_bindings::craft::host::guidance::Host;
+    let mut state = state(App::default());
+    state.effect = Effect::Read;
+    state.panels = panel_manifest().runtime.unwrap().ui;
+    assert!(matches!(
+        state.point_at("jobs".into(), Some("browser".into())),
+        Err(guidance_bindings::craft::host::guidance::GuidanceError::Refused(_))
+    ));
+    assert!(matches!(state.failed, Some(HostError::PermissionDenied { .. })));
+}
+
+#[test]
+fn panel_guidance_import_links_for_execution_and_standalone_describe() {
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../ui_fixture.wat");
+    let import = "(import \"__PACKAGE__/ui@__VERSION__\" (instance $ui (type $ui-import)))";
+    let guidance = r#"(type $guidance-type (instance
+        (type $error-def (variant (case "unsupported" string) (case "refused" string)))
+        (export "guidance-error" (type $error (eq $error-def)))
+        (type $reply (result (error $error)))
+        (type $target (option string))
+        (type $point (func (param "panel" string) (param "target" $target) (result $reply)))
+        (export "point-at" (func (type $point)))))
+        (import "craft:host/guidance@0.1.0" (instance (type $guidance-type)))"#;
+    assert!(source.contains(import));
+    let component = wat::parse_str(
+        source
+            .replace(import, &format!("{import}\n{guidance}"))
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "app.write")
+            .replace("__COMMAND_LEN__", "9")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2"),
+    )
+    .unwrap();
+    let mut manifest = panel_manifest();
+    manifest.capabilities.push("point-at@0.1.0".into());
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let (app, declarations) = crate::describe_ui(App::default(), &manifest, &component);
+    assert_eq!(declarations.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    let (_, result) = crate::run(app, &manifest, &component, "make", &json!({}));
+    result.unwrap();
+    manifest.capabilities.retain(|capability| !capability.starts_with("point-at@"));
+    assert!(check_component(&manifest, &component, RuntimeOptions::default()).is_err());
+    assert!(crate::describe_ui(App::default(), &manifest, &component).1.is_err());
+    assert!(crate::run(App::default(), &manifest, &component, "make", &json!({})).1.is_err());
+}

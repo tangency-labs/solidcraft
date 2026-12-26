@@ -2540,6 +2540,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
                 continue;
             };
             let resp = &d.response;
+            crate::plugin_point_at::response(app, ui, b.selected.id, resp);
             if let Some(r) = reveal.as_ref().filter(|r| r.preview) {
                 if r.id == b.selected.id {
                     reveal_tooltip(app, ui, d.whole, b.selected, (&b.name, b.shortcut), egui::RectAlign::BOTTOM_START);
@@ -3131,10 +3132,11 @@ fn dispatch_ribbon_menu(app: &mut SolveApp, ui: &egui::Ui, item: &ui_kit::Item, 
     }
 }
 
-fn record_command_menu_rows(app: &SolveApp, ui: &egui::Ui, rows: &[(ui_kit::Item, egui::Response)]) -> Vec<(&'static str, Rect)> {
+fn record_command_menu_rows(app: &mut SolveApp, ui: &egui::Ui, rows: &[(ui_kit::Item, egui::Response)]) -> Vec<(&'static str, Rect)> {
     let mut placed = Vec::new();
     for (item, response) in rows {
         let Some(command) = solidcraft_engine::find_command(&item.id) else { continue };
+        crate::plugin_point_at::context_response(app, ui.ctx(), command.id, response);
         if response.drag_started() {
             response.dnd_set_drag_payload(ui_kit::ReorderPayload { id: command.id.to_string(), from_menu: true });
         }

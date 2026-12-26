@@ -1960,6 +1960,10 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
         };
         history_bar::strip(ui, &bar, r, strip_rect, ("history_strip", history.within), &mut steps)
     };
+    if let (Some(response), Some(clip)) = (&out.marker, out.marker_clip) {
+        let painter = ui.ctx().layer_painter(response.layer_id).with_clip_rect(clip);
+        crate::plugin_point_at::painted_response(app, &painter, "timeline-marker", response);
+    }
     crate::semantic_content::set_timeline_feature_hover(app, out.hovered);
     // The design's position of a slot; at the marker's, on the side of the marker the pointer is
     // on (features not shown may sit between it and the next one shown).

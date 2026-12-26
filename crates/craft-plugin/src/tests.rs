@@ -2853,6 +2853,16 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
 }
 
 #[test]
+fn capability_identity_ignores_numeric_patch() {
+    for spelling in ["point-at@0.1", "point-at@0.1.0", "point-at@0.1.42"] {
+        assert!(has_capability(&[spelling.into()], "point-at", (0, 1)));
+    }
+    for spelling in ["point-at@0.2", "point-at@0.1.no", "host@0.1"] {
+        assert!(!has_capability(&[spelling.into()], "point-at", (0, 1)));
+    }
+}
+
+#[test]
 fn entry_review_metadata_is_optional_bounded_and_round_trips() {
     let mut value = manifest();
     let legacy = parse(&value).unwrap().runtime.unwrap().entries.remove(0);

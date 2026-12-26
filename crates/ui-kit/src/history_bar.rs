@@ -118,6 +118,10 @@ pub trait Contents {
 pub struct StripOut {
     pub actions: Vec<Action>,
     pub hovered: Option<u64>,
+    /// The host may mark its own rollback control for a guided panel.
+    pub marker: Option<egui::Response>,
+    /// Paint context inside the history scroll viewport.
+    pub marker_clip: Option<Rect>,
 }
 
 /// An open chip of the app's own: its first slot is both before its tray and after the chip,
@@ -274,6 +278,7 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
             Rect::from_center_size(mr.center(), vec2(t.space_4, mr.height()))
         }
     });
+    let mut marker_response = None;
     if let (Some(mr), Some(grab)) = (marker_rect, grab) {
         solidcraft_ui_registry::publish_rect(bar.handles.marker, mr);
         let resp = ui.interact(grab, ui.scope_id().with("tl_marker"), Sense::drag());
@@ -284,6 +289,7 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
         crate::history_marker(&p, mr, false, bar.accent);
+        marker_response = Some(resp.clone());
         resp.backing_on_hover_text(bar.marker_tip);
     }
     let content_end = contents.trailing(ui, &p, end, rect).max(end);
@@ -355,7 +361,7 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
         }
     });
     actions.extend(edit.map(Action::Edit));
-    StripOut { actions, hovered }
+    StripOut { actions, hovered, marker: marker_response, marker_clip: Some(p.clip_rect()) }
 }
 
 /// The marker's rect at `x` in the bar `rect`.

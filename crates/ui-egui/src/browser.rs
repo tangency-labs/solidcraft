@@ -1552,6 +1552,9 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
         accept,
         ..Default::default()
     });
+    if browser_guidance_used(&out.events) {
+        rows.ui().data_mut(|data| data.insert_temp(browser_guidance_id(), true));
+    }
     let mut hit = Hit {
         rect: out.rect,
         label_rect: out.label_rect,
@@ -1617,6 +1620,7 @@ pub(crate) fn present(
         indent_guides: app.preferences.browser_indent_guides,
         color_tabs: app.preferences.browser_color_tabs,
     };
+    ui.data_mut(|data| data.insert_temp(browser_guidance_id(), false));
     let output = panel::Browser::new(&mut state, style, app.session.uid)
         .presentation(owner.0)
         .active(crate::semantic_content::presented(ui))
@@ -1632,12 +1636,28 @@ pub(crate) fn present(
         .show(ui, |rows| draw(app, rows, acts));
     app.tree.content.current_mut().browser = state;
     crate::semantic_content::record_drawn(ui, &output);
+    if browser_guidance_used(&output.events) || ui.data(|data| data.get_temp::<bool>(browser_guidance_id()).unwrap_or(false)) {
+        for (plugin, _, target) in app.session.plugin_point_at_targets() {
+            if target == "browser" {
+                app.session.clear_plugin_point_at(&plugin);
+            }
+        }
+    }
     for event in &output.events {
         if let panel::Event::EyeGesture(gesture) = event {
             crate::semantic_content::eye_gesture(ui, *gesture);
         }
     }
     output
+}
+
+fn browser_guidance_id() -> egui::Id {
+    egui::Id::unique("browser_guidance_used")
+}
+
+/// Only semantic actions consume guidance; scrolling and pointer releases do not.
+fn browser_guidance_used(events: &[panel::Event]) -> bool {
+    events.iter().any(|event| !matches!(event, panel::Event::Revealed(_) | panel::Event::EyeGesture(_)))
 }
 
 /// Whether rows dragged in the panel come from this document.
@@ -2228,6 +2248,7 @@ impl Actions {
 
 /// Existing Browser content without placement, title or collapse chrome.
 pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let browser_rect = ui.max_rect();
     sync_reveals(app);
     fold_other_components(app);
     // The rows above a hovered or selected body are marked from its placement's path: a large
@@ -2256,6 +2277,7 @@ pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
     if render {
         ui.ctx().data_mut(|data| data.remove::<bool>(egui::Id::unique("sc_compact_tree")));
     }
+    crate::plugin_point_at::region(app, ui, "browser", browser_rect, false);
 }
 
 /// "Fold other components on activate": when the active component changes, every placement row

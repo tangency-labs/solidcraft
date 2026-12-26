@@ -122,6 +122,8 @@ pub struct AppState {
     pub packages: BTreeMap<String, String>,
     /// Transient, host-drawn panel state. Never serialised into a design.
     pub panels: BTreeMap<String, PanelPackage>,
+    /// Actual host docking state, separate from guest visibility requests.
+    pub panel_open: BTreeMap<(String, String), bool>,
     /// Namespace of the component currently updating panel data.
     pub ui_caller: Option<String>,
     pub grants: BTreeMap<String, Grants>,
@@ -600,7 +602,7 @@ fn resolve_grant_paths(params: &Value, grants: &[(&str, &Path)]) -> std::io::Res
 pub fn command_group(id: &str) -> Option<&'static str> {
     // Whether the run is a preview, and the plugin's own last failure: they read nothing past
     // the plugin itself.
-    if id == "plugin.preview" || id == "plugin.last_failure" {
+    if id == "plugin.preview" || id == "plugin.last_failure" || id == "ui.point_at" {
         return None;
     }
     // Closing a design blanks the host session and drops its path, like `doc.new`.
@@ -1567,6 +1569,15 @@ impl PluginHost for SolidCraftHost {
         }
         panels::clear_data(self.transaction.as_mut(), panel)
     }
+    fn ui_point_at(&mut self, panel: &str, target: Option<&str>) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.workspace_hook {
+            return Err(HostError::PermissionDenied { permission: "ui.point-at from workspace hook".into() });
+        }
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.point-at from listener".into() });
+        }
+        panels::point_at(self.transaction.as_mut(), panel, target)
+    }
     fn ui_show_panel(&mut self, panel: &str, visible: bool) -> craft_plugin::Result<()> {
         if self.session.plugin_state.listener_design.is_some() {
             return Err(HostError::PermissionDenied { permission: "ui.show-panel from listener".into() });
@@ -1717,4 +1728,18 @@ pub fn resolve_call(s: &Session, id: &str, params: &Value) -> Result<Option<Valu
 /// schema `tools/list` gives it. Read with the app's authority, whatever the caller's folders.
 pub fn describe_entry(s: &Session, id: &str) -> Result<Option<Value>> {
     tools::describe(s, id)
+}
+
+/// Programmatic guidance uses the same namespace checks as the plugin import.
+pub fn point_at_command(session: &mut Session, plugin: &str, panel: &str, target: Option<&str>) -> craft_plugin::Result<()> {
+    if session.plugin_state.workspace_hook {
+        return Err(HostError::PermissionDenied { permission: "ui.point_at from workspace hook".into() });
+    }
+    if session.plugin_state.ui_caller.as_deref().is_some_and(|caller| caller != plugin) {
+        return Err(HostError::PermissionDenied { permission: "ui.point_at belongs to another plugin".into() });
+    }
+    let previous = session.plugin_state.ui_caller.replace(plugin.into());
+    let result = panels::point_at(Some(session), panel, target);
+    session.plugin_state.ui_caller = previous;
+    result
 }
