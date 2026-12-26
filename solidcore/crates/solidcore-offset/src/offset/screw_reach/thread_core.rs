@@ -54,6 +54,8 @@ use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, Brep, FaceId};
 use std::collections::BTreeSet;
 
+const OP: &str = "offset::screw_reach::thread_core";
+
 /// A thread wall's source line and its normal distance before and after the inset.
 type Wall = ([Vec3; 2], f64, f64);
 
@@ -151,6 +153,7 @@ fn cut_core(
     // the body's extent along the axis, from its faces' boxes
     let (mut low, mut high) = (rod.low.height, rod.high.height);
     for f in bp1::faces(body, None)? {
+        k.check_cancelled(OP)?;
         let bounds = face_bounding_box(k, body, f, true)?;
         let (a, b) = (bounds.min(), bounds.max());
         for x in [a.x, b.x] {
@@ -180,6 +183,7 @@ fn cut_core(
         remove_topological_edges_and_vertices(k, &mut core, None, None)?;
         let mut rims = Vec::new();
         for v in bp1::vertices(&core, None)? {
+            k.check_cancelled(OP)?;
             let vertex = core.vertex(v)?;
             let from = vertex.point - rod.origin;
             let height = rod.axis.dot(from);
@@ -235,6 +239,7 @@ fn consumed_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Core>> {
     // face must lie inside the root
     let mut beside = BTreeSet::new();
     for &id in &faces {
+        k.check_cancelled(OP)?;
         let screw = body.face(id)?.surface.as_ref().map(Surface::kept_sweep);
         if matches!(screw, Some(Some(_))) {
             for e in face_edges(body, id)? {
