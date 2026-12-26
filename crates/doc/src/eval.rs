@@ -26711,8 +26711,15 @@ mod pipe_sweep_error_tests {
     }
 }
 
+/// `wire` carried by the placement `matrix`. A reflection turns a drawn arc the other way round its
+/// mapped normal, so the normal is reversed: the arc keeps its sweep, not the rest of its circle.
 pub fn map_wire(wire: &mut solidcraft_sketch::Wire, matrix: &Mat) {
     wire.map(|p| crate::apply_point(matrix, p), |v| crate::apply_vector(matrix, v));
+    if let Some(arc) = &mut wire.arc
+        && crate::assembly::linear_determinant(matrix) < 0.0
+    {
+        arc.normal = -arc.normal;
+    }
 }
 
 /// A feature's sketch as its component sees it: a sketch of another component that is placed
@@ -32372,7 +32379,7 @@ fn replayed_body_copies(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<
 }
 
 /// The bodies `pattern` made that are copies of `seed` itself, as `(instance, index)`, for the
-/// copies of Remove `src`: each body whose own line of descent starts at a copy of `seed` (the
+/// copies of `src`, a Remove or a Split Face by a tool body (`does` says which): each body whose own line of descent starts at a copy of `seed` (the
 /// first operand of its lineage, through each stage it went through, see
 /// [`crate::lineage::Lineage::own_sources`]), or that a copy made `seed`'s copy too (a named
 /// Stitch's result, see `Traced::also_copy_of`). A body a copy of `seed` was only cut from,
@@ -32380,10 +32387,10 @@ fn replayed_body_copies(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<
 /// ([`replayed_body_copies`] counts those too). Refused for a piece a cut split off a body
 /// (`split_from`), and where a copy of `seed` was split into pieces: the pieces of a copy are put
 /// in the source's order only when the pattern ends, so which of them is `seed`'s is not known yet.
-fn copies_of_itself(st: &ModelState, pattern: u64, seed: &ModelBody, src: &Feature) -> Result<Vec<(usize, usize)>> {
+fn copies_of_itself(st: &ModelState, pattern: u64, seed: &ModelBody, src: &Feature, does: &str) -> Result<Vec<(usize, usize)>> {
     use crate::lineage::{Made, Operand};
     let pieces =
-        || DocError::Invalid(format!("{} removes `{}`, a piece of a split body, so it cannot be patterned or mirrored yet", src.name, seed.name));
+        || DocError::Invalid(format!("{} {does} `{}`, a piece of a split body, so it cannot be patterned or mirrored yet", src.name, seed.name));
     if seed.split_from.is_some() {
         return Err(pieces());
     }
@@ -32783,6 +32790,15 @@ fn pattern_tool_positions(
         }
         FeatureKind::OffsetFace { faces, .. } | FeatureKind::Draft { faces, .. } | FeatureKind::DeleteFace { faces, .. } => {
             Ok(centre(&crate::plain(faces)))
+        }
+        // Each pick is kept in its own body's frame, and the copies are made in this one.
+        FeatureKind::SplitFace { faces, face_bodies, .. } => {
+            let one = if face_bodies.is_empty() { kept_in(doc, st, own, src) } else { None };
+            let shown = |(i, p): (usize, Vec3)| {
+                let own_body = face_bodies.get(i).and_then(|name| st.body(name)).and_then(|b| body_in(doc, own, b));
+                own_body.or(one).map_or(p, |frame| crate::apply_point(&frame, p))
+            };
+            Ok(centre(&crate::plain(faces).into_iter().enumerate().map(shown).collect::<Vec<_>>()))
         }
         // The bodies a Stitch sewed in are part of its result now: that body's middle.
         FeatureKind::Stitch { form_seam: None, .. } => match stitch_result(doc, st, src).and_then(|i| st.bodies.get(i)) {
@@ -35262,6 +35278,124 @@ fn replay_planned(
             }
             continue;
         }
+        // A Split Face splits the copied faces of the body they lie on (#31010), each body's own for
+        // a split of several bodies' faces, with its tool moved: its plane, or its sketch's curves
+        // and direction, moved by the placement; its tool body, this pattern's copy of it for the
+        // same instance where the pattern copies the body's maker too, else the body as the Split
+        // Face found it (it is usually removed since), moved and not added to the model.
+        if matches!(src.kind, FeatureKind::SplitFace { .. }) {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            // Its picks where it found its named faces when it ran, as a Draft's copies take them.
+            let mut found = (*src).clone();
+            if let Some(points) = st.named_faces.get(&src.id) {
+                for (p, q) in found.kind.face_points_mut().into_iter().zip(points) {
+                    *p = *q;
+                }
+            }
+            if let FeatureKind::SplitFace { faces, body, face_bodies, tool, .. } = &found.kind {
+                let across = !face_bodies.is_empty();
+                // The picks on each body, with the frame they are kept in.
+                let mut targets: Vec<(Option<crate::BodyName>, Vec<Vec3>)> = Vec::new();
+                if across {
+                    for (face, name) in faces.iter().zip(face_bodies) {
+                        match targets.iter_mut().find(|(n, _)| n.as_ref() == Some(name)) {
+                            Some((_, at)) => at.push(face.0),
+                            None => targets.push((Some(name.clone()), vec![face.0])),
+                        }
+                    }
+                } else {
+                    targets.push((body.clone(), crate::plain(faces)));
+                }
+                let targets: Vec<_> = targets
+                    .into_iter()
+                    .map(|(name, at)| {
+                        let picks = match &name {
+                            Some(name) if across => PickFrames::on_body(doc, st, own, name),
+                            _ => PickFrames::new(doc, st, own, src),
+                        };
+                        let per_instance = instance_body_targets(doc, st, f.id, src.id, &name, mats, true);
+                        let world = crate::mat_mul(&doc.component_transform(own), &picks.at.unwrap_or(crate::IDENTITY));
+                        (name, at, picks, per_instance, world)
+                    })
+                    .collect();
+                let tool_seed = match tool {
+                    Some(t) => {
+                        let before = inputs.before(sources, src)?;
+                        let seed = before.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`, the tool of {}", t.body, src.name)))?;
+                        // Only a copy of the tool body itself, never a body the copy was used on.
+                        let copies = if replayed_face_owners(st, f.id, seed).is_empty() {
+                            Vec::new()
+                        } else {
+                            copies_of_itself(st, f.id, seed, src, "splits by")?
+                        };
+                        Some((before, seed, t.point.0, copies))
+                    }
+                    None => None,
+                };
+                for (k, placement) in mats.iter().enumerate() {
+                    if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                        continue;
+                    }
+                    // Every body's split is made before any is kept, as the Split Face makes them.
+                    let mut results: Vec<(usize, ModelBody)> = Vec::with_capacity(targets.len());
+                    for (name, picked, picks, per_instance, world) in &targets {
+                        let instance_body = match per_instance.as_ref().and_then(|per| per.get(k)) {
+                            Some(InstanceBodyTarget::AlreadyApplied) => continue,
+                            Some(InstanceBodyTarget::Apply(names)) => Some(names.as_slice()),
+                            None => None,
+                        };
+                        let (m, moved, i) = resolve_replayed_face_target(st, picks, &placement.transform, picked, name, instance_body)?;
+                        let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+                        // A copied body made in another part than its source is not where its copy
+                        // is shown, so its split would fall in the wrong place.
+                        if mb.feature == f.id && body_world(doc, &mb) != *world {
+                            return Err(DocError::Invalid(format!(
+                                "{} was made in a moved part, so its copies on copied bodies are made there: activate that part, then pattern or mirror",
+                                src.name
+                            )));
+                        }
+                        let tool_at = match &tool_seed {
+                            Some((before, seed, point, copies)) => {
+                                // The tool where the Split Face used it, in the frame of its picks.
+                                let (at_source, into) = split_tool_in(doc, before, seed, world)?;
+                                let point = match into {
+                                    Some(into) if across => crate::apply_point(&into, *point),
+                                    _ => *point,
+                                };
+                                let copy = copies.iter().find(|(n, _)| *n == placement.instance).and_then(|(_, j)| st.bodies.get(*j));
+                                let tb = match copy {
+                                    Some(copy) => split_tool_in(doc, st, copy, &body_world(doc, &mb))?.0.into_owned(),
+                                    None => ModelBody::new(
+                                        at_source.name.clone(),
+                                        transform_pattern_copy(&f.kind, &at_source.body, m)?,
+                                        at_source.feature,
+                                    ),
+                                };
+                                Some((tb, crate::apply_point(&m, point)))
+                            }
+                            None => None,
+                        };
+                        let tool_at = tool_at.as_ref().map(|(tb, p)| (tb, *p));
+                        let (nb, note) = split_faces_by(doc, vals, &found, st, &mb, &moved, tool_at, Some((world, &m)))?;
+                        if let Some(note) = note {
+                            append_warning(warning, note);
+                        }
+                        if results.iter().any(|(at, _)| *at == i) {
+                            return Err(DocError::Invalid(format!("{}: a copy's faces of two bodies land on the one body `{}`", src.name, mb.name)));
+                        }
+                        results.push((i, mb.remade(nb)));
+                    }
+                    for (i, body) in results {
+                        if let Some(slot) = st.bodies.get_mut(i) {
+                            *slot = body;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         // A Remove removes, instance by instance, this pattern's own copies of the bodies it
         // removed (#31010), as they are by then: what the copies before it in the timeline have
         // done with them goes too. The bodies are taken as the Remove found them, since they are
@@ -35279,7 +35413,7 @@ fn replay_planned(
             let mut gone: Vec<usize> = Vec::new();
             for n in &bodies {
                 let seed = before.body(n).ok_or_else(|| DocError::Unknown(format!("body `{n}`, removed by {}", src.name)))?;
-                for (instance, i) in copies_of_itself(st, f.id, seed, src)? {
+                for (instance, i) in copies_of_itself(st, f.id, seed, src, "removes")? {
                     let kept = mats.iter().any(|p| p.instance == instance && p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))));
                     if kept && !gone.contains(&i) {
                         gone.push(i);
@@ -36085,7 +36219,9 @@ fn picked_body(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> 
         }
         FeatureKind::OffsetFace { faces, body, .. } => (body.as_deref(), faces.first().map(|q| q.0)),
         FeatureKind::TransformFace { face, body, .. } => (Some(body.as_ref()), Some(face.0)),
-        FeatureKind::Draft { faces, body, .. } | FeatureKind::DeleteFace { faces, body, .. } => (body.as_deref(), faces.first().map(|q| q.0)),
+        FeatureKind::Draft { faces, body, .. } | FeatureKind::DeleteFace { faces, body, .. } | FeatureKind::SplitFace { faces, body, .. } => {
+            (body.as_deref(), faces.first().map(|q| q.0))
+        }
         // A Stitch's copies are sewn into its result.
         FeatureKind::Stitch { .. } => return stitch_result(doc, st, src),
         FeatureKind::Hole { position, points: None, .. } => (
@@ -39841,20 +39977,7 @@ fn eval_feature_kind(
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, made, *operation, &[]))
         }
-        FeatureKind::SplitFace {
-            faces,
-            body,
-            face_bodies,
-            plane,
-            tool,
-            sketch,
-            loops,
-            wires,
-            direction,
-            drawn_polylines,
-            whole_curves,
-            swept_through,
-        } => {
+        FeatureKind::SplitFace { faces, body, face_bodies, tool, .. } => {
             let mut targets: Vec<(usize, Vec<crate::FacePick>)> = Vec::new();
             if face_bodies.is_empty() {
                 let index = body_at(st, body, &crate::plain(faces))?;
@@ -39876,143 +39999,13 @@ fn eval_feature_kind(
             let mut partial_splits = Vec::new();
             for (i, faces) in targets {
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                let mut picked: Vec<usize> = Vec::new();
-                let mut picked_at = Vec::new();
-                for p in faces {
-                    let fi = crate::appearance::face_index_at(&mb, p.0)
-                        .ok_or_else(|| DocError::Invalid(format!("Split Face: no face of {} at {}", mb.name, p.0)))?;
-                    if !picked.contains(&fi) {
-                        picked.push(fi);
-                        picked_at.push(p.0);
-                    }
-                }
-                let moved_tool: ModelBody;
-                let into_body = || {
-                    crate::mat_inverse(&body_world(doc, &mb))
-                        .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))
+                let at: Vec<Vec3> = crate::plain(&faces);
+                let tool = match tool {
+                    Some(t) => Some(split_tool_of(doc, st, t, &mb, !face_bodies.is_empty())?),
+                    None => None,
                 };
-                let mut on_faces = None;
-                let split_tool = match (tool, sketch) {
-                    (Some(t), _) => {
-                        let mut tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
-                        // The tool cuts where it is shown. Its point is in the frame of the faces it
-                        // splits, so a tool body placed apart from them is moved into that frame
-                        // first; left where it was made, a tool placed less than its pick tolerance
-                        // away was found there and cut there, with no word (#30986).
-                        let (source, target) = (body_world(doc, tb), body_world(doc, &mb));
-                        let mut point = t.point.0;
-                        if source != target {
-                            let transform = crate::mat_mul(&into_body()?, &source);
-                            if !face_bodies.is_empty() {
-                                point = crate::apply_point(&transform, point);
-                            }
-                            moved_tool = st
-                                .body_in_frame(tb, &transform)
-                                .map_err(|e| DocError::Invalid(format!("the tool body `{}` cannot be moved to where it is shown: {e}", t.body)))?;
-                            tb = &moved_tool;
-                        }
-                        let face = crate::appearance::face_index_at(tb, point)
-                            .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the tool point", t.body)))?;
-                        kernel::SplitTool::Face { body: &tb.body, face }
-                    }
-                    (None, Some(sid)) if !wires.is_empty() || sketch_splits_with_wires(st, sid.0) => {
-                        let ss = require_sketch(doc, st, sid.0, "sketch")?;
-                        // The 3D curves, and the direction (given in this feature's frame), in the
-                        // frame the target body is stored in (its component's placement and its own
-                        // offset), each curve as its exact segments.
-                        let inverse = into_body()?;
-                        let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
-                        let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
-                        let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
-                        let picked_wires = split_wires(&ss, wires)?;
-                        let unit = split_face_direction(direction)?;
-                        let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;
-                        // With no direction given, a closed curve on the faces cuts along itself
-                        // only; a given direction sweeps it through all of them.
-                        if unit.is_none() && !*swept_through {
-                            on_faces = kernel::curves3d_on_faces(&mb.body, &picked, &swept)?;
-                        }
-                        swept
-                    }
-                    (None, Some(sid)) => {
-                        let ss = require_sketch(doc, st, sid.0, "sketch")?;
-                        // The sketch's plane, and the direction (given in this feature's frame), in the
-                        // frame the target body is stored in, as for 3D curves above: a sketch drawn
-                        // where a moved part's face is shown splits it there.
-                        let inverse = into_body()?;
-                        let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
-                        let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
-                        let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
-                        // Each curve's exact segments (lines and arcs split by their own plane and cylinder,
-                        // splines, ellipses and conics by their own swept spans), or with `loops` the curves
-                        // joined end to end: a closed chain is not extended. A split saved before free-form
-                        // curves split exactly keeps their drawn polylines.
-                        let curves: Vec<Vec<cad_values::Seg2>> = if *loops {
-                            let ids: Vec<String> = ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect();
-                            surface::curve_chains(&ss, &ids)?
-                        } else {
-                            (0..ss.sketch.curves.len())
-                                .filter(|ci| ss.sketch.curves.get(*ci).is_some_and(|c| !c.construction))
-                                .map(|ci| if *drawn_polylines { None } else { ss.sketch.exact_segs(ci) }.unwrap_or_else(|| ss.sketch.segs(ci)))
-                                .filter(|segs| !segs.is_empty())
-                                .collect()
-                        };
-                        if curves.is_empty() {
-                            return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
-                        }
-                        // The direction as its unit vector, as for 3D curves above.
-                        let unit = split_face_direction(direction)?;
-                        // A split saved before splines cut as one edge cuts them span by span.
-                        let one_curve =
-                            if *whole_curves { crate::config::ExactSketchCurves::new(&ss).one_curve(&ss.sketch, &curves) } else { Vec::new() };
-                        kernel::SplitTool::Curves { plane: ss.plane, curves, along: unit.map(|d| crate::apply_vector(&along, d)), one_curve }
-                    }
-                    (None, None) => {
-                        let framed = if face_bodies.is_empty() {
-                            std::borrow::Cow::Borrowed(plane)
-                        } else {
-                            construction_planes_in_frame(doc, st, f.component, plane)?
-                        };
-                        let mut plane = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(st))?;
-                        if !face_bodies.is_empty() {
-                            let relative = crate::mat_mul(&into_body()?, &doc.component_transform(f.component));
-                            plane = placed_plane(&relative, &plane)?;
-                        }
-                        kernel::SplitTool::Plane(plane)
-                    }
-                };
-                // A picked face the tool misses is left whole, with a warning, as long as the tool
-                // crosses one of them (#15583).
-                // Where that divides nothing the curve is swept through, so no split that worked is refused.
-                let near = match on_faces.map(|t| (kernel::split_faces_where_crossed(&mb.body, &picked, &t), t)) {
-                    Some((Ok(split), t)) => Some((t, split)),
-                    // Stopped work is no answer: it is passed on, not started again.
-                    Some((Err(e @ kernel::KernelError::Stopped(_)), _)) => return Err(e.into()),
-                    Some((Err(_), _)) | None => None,
-                };
-                let (split_tool, (nb, from, missed)) = match near {
-                    Some(near) => near,
-                    None => {
-                        let split = kernel::split_faces_where_crossed(&mb.body, &picked, &split_tool)?;
-                        (split_tool, split)
-                    }
-                };
-                if !missed.is_empty() {
-                    let at: Vec<String> = picked
-                        .iter()
-                        .zip(&picked_at)
-                        .filter(|(fi, _)| missed.contains(fi))
-                        .map(|(_, p)| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z))
-                        .collect();
-                    partial_splits.push(format!(
-                        "the tool does not cross {} of the {} picked faces, left whole: at {}",
-                        missed.len(),
-                        picked.len(),
-                        at.join(", ")
-                    ));
-                }
-                let pieces = split_piece_roles(&nb, &from, &picked, &split_tool);
-                let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces);
+                let (nb, note) = split_faces_by(doc, vals, f, st, &mb, &at, tool.as_ref().map(|(tb, p)| (tb.as_ref(), *p)), None)?;
+                partial_splits.extend(note);
                 results.push((i, mb.remade(nb)));
             }
             for (i, body) in results {
@@ -42129,6 +42122,177 @@ fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
     out.support_frame = Some(std::sync::Arc::new(crate::mat_mul(motion, &body.support_frame())));
     out.repair_issue = body.repair_issue.clone();
     out
+}
+
+/// Body `tb` of `st`, moved from its own frame into the frame placed at `world`, where it is shown.
+/// Left where it was made, a tool placed less than its pick tolerance away was found there and cut
+/// there, with no word (#30986).
+fn split_tool_in<'a>(doc: &Document, st: &ModelState, tb: &'a ModelBody, world: &Mat) -> Result<(std::borrow::Cow<'a, ModelBody>, Option<Mat>)> {
+    let source = body_world(doc, tb);
+    if source == *world {
+        return Ok((std::borrow::Cow::Borrowed(tb), None));
+    }
+    let inverse = crate::mat_inverse(world)
+        .ok_or_else(|| DocError::Invalid(format!("the placement the tool body `{}` splits in cannot be inverted", tb.name)))?;
+    let transform = crate::mat_mul(&inverse, &source);
+    let moved = st
+        .body_in_frame(tb, &transform)
+        .map_err(|e| DocError::Invalid(format!("the tool body `{}` cannot be moved to where it is shown: {e}", tb.name)))?;
+    Ok((std::borrow::Cow::Owned(moved), Some(transform)))
+}
+
+/// A Split Face's tool body and the point on its face, in the frame `mb` is stored
+/// in. The point is kept in the frame of the faces it splits, or with `across` (a split of several
+/// bodies' faces) in the tool body's own.
+fn split_tool_of<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    tool: &crate::FaceAt,
+    mb: &ModelBody,
+    across: bool,
+) -> Result<(std::borrow::Cow<'a, ModelBody>, Vec3)> {
+    let tb = st.body(&tool.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", tool.body)))?;
+    let (tb, moved) = split_tool_in(doc, st, tb, &body_world(doc, mb))?;
+    let point = match moved {
+        Some(transform) if across => crate::apply_point(&transform, tool.point.0),
+        _ => tool.point.0,
+    };
+    Ok((tb, point))
+}
+
+/// The faces of `mb` at `at` split by Split Face `f`'s tool: `tool` (a body where it splits, in
+/// `mb`'s frame, and a point on its face), else its sketch, else its plane. `place` is for a copy
+/// of `f` by a pattern or mirror (#31010): where the frame `f`'s picks are kept in is placed, and
+/// the copy's transform from that frame into `mb`'s, which the sketch or the plane is moved by.
+/// With what to say when the tool misses some of the faces.
+#[allow(clippy::too_many_arguments)]
+fn split_faces_by(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    mb: &ModelBody,
+    at: &[Vec3],
+    tool: Option<(&ModelBody, Vec3)>,
+    place: Option<(&Mat, &Mat)>,
+) -> Result<(Traced, Option<String>)> {
+    let FeatureKind::SplitFace { face_bodies, plane, sketch, loops, wires, direction, drawn_polylines, whole_curves, swept_through, .. } = &f.kind
+    else {
+        return Err(DocError::Invalid(format!("{} is not a Split Face", f.name)));
+    };
+    let mut picked: Vec<usize> = Vec::new();
+    let mut picked_at = Vec::new();
+    for p in at {
+        let fi = crate::appearance::face_index_at(mb, *p).ok_or_else(|| DocError::Invalid(format!("Split Face: no face of {} at {}", mb.name, p)))?;
+        if !picked.contains(&fi) {
+            picked.push(fi);
+            picked_at.push(*p);
+        }
+    }
+    // From the world into the frame the picks are kept in, then moved with the copy.
+    let into_body = || {
+        let world = place.map_or_else(|| body_world(doc, mb), |(frame, _)| *frame);
+        let inverse = crate::mat_inverse(&world).ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
+        Ok::<Mat, DocError>(place.map_or(inverse, |(_, m)| crate::mat_mul(m, &inverse)))
+    };
+    let mut on_faces = None;
+    let split_tool = match (tool, sketch) {
+        (Some((tb, point)), _) => {
+            let face = crate::appearance::face_index_at(tb, point)
+                .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the tool point", tb.name)))?;
+            kernel::SplitTool::Face { body: &tb.body, face }
+        }
+        (None, Some(sid)) if !wires.is_empty() || sketch_splits_with_wires(st, sid.0) => {
+            let ss = require_sketch(doc, st, sid.0, "sketch")?;
+            // The 3D curves, and the direction (given in this feature's frame), in the
+            // frame the target body is stored in (its component's placement and its own
+            // offset), each curve as its exact segments.
+            let inverse = into_body()?;
+            let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
+            let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
+            let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
+            let picked_wires = split_wires(&ss, wires)?;
+            let unit = split_face_direction(direction)?;
+            let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;
+            // With no direction given, a closed curve on the faces cuts along itself
+            // only; a given direction sweeps it through all of them.
+            if unit.is_none() && !*swept_through {
+                on_faces = kernel::curves3d_on_faces(&mb.body, &picked, &swept)?;
+            }
+            swept
+        }
+        (None, Some(sid)) => {
+            let ss = require_sketch(doc, st, sid.0, "sketch")?;
+            // The sketch's plane, and the direction (given in this feature's frame), in the
+            // frame the target body is stored in, as for 3D curves above: a sketch drawn
+            // where a moved part's face is shown splits it there.
+            let inverse = into_body()?;
+            let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
+            let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
+            let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
+            // Each curve's exact segments (lines and arcs split by their own plane and cylinder,
+            // splines, ellipses and conics by their own swept spans), or with `loops` the curves
+            // joined end to end: a closed chain is not extended. A split saved before free-form
+            // curves split exactly keeps their drawn polylines.
+            let curves: Vec<Vec<cad_values::Seg2>> = if *loops {
+                let ids: Vec<String> = ss.sketch.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect();
+                surface::curve_chains(&ss, &ids)?
+            } else {
+                (0..ss.sketch.curves.len())
+                    .filter(|ci| ss.sketch.curves.get(*ci).is_some_and(|c| !c.construction))
+                    .map(|ci| if *drawn_polylines { None } else { ss.sketch.exact_segs(ci) }.unwrap_or_else(|| ss.sketch.segs(ci)))
+                    .filter(|segs| !segs.is_empty())
+                    .collect()
+            };
+            if curves.is_empty() {
+                return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
+            }
+            // The direction as its unit vector, as for 3D curves above.
+            let unit = split_face_direction(direction)?;
+            // A split saved before splines cut as one edge cuts them span by span.
+            let one_curve = if *whole_curves { crate::config::ExactSketchCurves::new(&ss).one_curve(&ss.sketch, &curves) } else { Vec::new() };
+            kernel::SplitTool::Curves { plane: ss.plane, curves, along: unit.map(|d| crate::apply_vector(&along, d)), one_curve }
+        }
+        (None, None) => {
+            let framed =
+                if face_bodies.is_empty() { std::borrow::Cow::Borrowed(plane) } else { construction_planes_in_frame(doc, st, f.component, plane)? };
+            let mut plane = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(st))?;
+            if !face_bodies.is_empty() {
+                let relative = crate::mat_mul(&into_body()?, &doc.component_transform(f.component));
+                plane = placed_plane(&relative, &plane)?;
+            } else if let Some((_, m)) = place {
+                plane = placed_plane(m, &plane)?;
+            }
+            kernel::SplitTool::Plane(plane)
+        }
+    };
+    // A picked face the tool misses is left whole, with a warning, as long as the tool
+    // crosses one of them (#15583).
+    // Where that divides nothing the curve is swept through, so no split that worked is refused.
+    let near = match on_faces.map(|t| (kernel::split_faces_where_crossed(&mb.body, &picked, &t), t)) {
+        Some((Ok(split), t)) => Some((t, split)),
+        // Stopped work is no answer: it is passed on, not started again.
+        Some((Err(e @ kernel::KernelError::Stopped(_)), _)) => return Err(e.into()),
+        Some((Err(_), _)) | None => None,
+    };
+    let (split_tool, (nb, from, missed)) = match near {
+        Some(near) => near,
+        None => {
+            let split = kernel::split_faces_where_crossed(&mb.body, &picked, &split_tool)?;
+            (split_tool, split)
+        }
+    };
+    let note = (!missed.is_empty()).then(|| {
+        let at: Vec<String> = picked
+            .iter()
+            .zip(&picked_at)
+            .filter(|(fi, _)| missed.contains(fi))
+            .map(|(_, p)| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z))
+            .collect();
+        format!("the tool does not cross {} of the {} picked faces, left whole: at {}", missed.len(), picked.len(), at.join(", "))
+    });
+    let pieces = split_piece_roles(&nb, &from, &picked, &split_tool);
+    Ok((Traced::step(nb, &[&mb.traced()]).with_pieces(pieces), note))
 }
 
 /// What Delete Face leaves of `mb` once the faces at `at` go, with every face on the same surface
