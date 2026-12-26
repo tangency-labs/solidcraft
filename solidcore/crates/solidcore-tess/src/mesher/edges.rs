@@ -48,7 +48,7 @@ pub(crate) struct Nodes {
 /// How far past the tolerance, as a factor, a spline may run from a chord between the quarter points
 /// that found it within ([`strays`]). A cubic S-bend's farthest point is 1.03 times as far out as
 /// its quarter points; a bump they do not see at all is any number of times.
-const BETWEEN: f64 = 1.05;
+pub(crate) const BETWEEN: f64 = 1.05;
 
 /// Whether a spline leaves the chord over `ts` that its quarter points found within `tol`, between
 /// them (#36433): a narrow bump in an otherwise straight side lies between any few points. One

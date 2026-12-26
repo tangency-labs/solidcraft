@@ -77,6 +77,11 @@ pub struct EquationCurve {
     /// Whether plain angles in the formulas use the old radians convention (#19630).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub radians_trig: bool,
+    /// The length unit the curve's plain numbers are in ("in", "mm"), when it is not the
+    /// design's: set on a curve brought from a design in another unit, so that it keeps its size.
+    /// `None`: the design's unit, whatever that is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
 }
 
 /// The sketch's saved list contains the original flat records for radians curves and tagged
@@ -120,6 +125,13 @@ impl EquationCurve {
     /// The name the formulas use for the curve's variable.
     pub fn variable(&self) -> &'static str {
         if self.x.is_some() { "t" } else { "x" }
+    }
+
+    /// Whether `name` in the formula [`EquationCurve::list`] calls `what` is the curve's variable,
+    /// not a parameter. The start and end of the range are read without the variable, so a
+    /// parameter of its name is what they refer to.
+    pub fn hides(&self, what: &str, name: &str) -> bool {
+        name == self.variable() && !matches!(what, "Curve Start" | "Curve End")
     }
 
     /// Whether the curve leaves the sketch plane (it has a `z` formula, #12662).
@@ -283,13 +295,7 @@ impl Sketch {
         if self.wires.get(index).is_none_or(|w| w.link.is_some()) {
             return Err(SketchError::Invalid("a linked 3D curve is not an equation curve".into()));
         }
-        let pts = crate::wire::drawn_polyline(at)?;
-        self.wire_budget_for(Some(index), pts.len(), at.len())?;
-        if let Some(w) = self.wires.get_mut(index) {
-            w.fit = at.to_vec();
-            w.arc = None;
-            w.pts = pts;
-        }
+        self.set_equation_wire_fit(index, at)?;
         equation.curve = wire.to_string();
         self.equations.retain(|e| e.curve != wire);
         self.equations.push(equation);
@@ -313,14 +319,46 @@ impl Sketch {
         Ok(())
     }
 
-    /// The equation curves' formulas, each with the curve's variable: a parameter of that name
-    /// is hidden from the formulas by it, so a rename of it must not touch them.
+    /// Place a 3D equation curve on a new fit of its formulas, which may take another number of
+    /// points. A 3D constraint names a fit point by its index, so only a curve that no 3D
+    /// constraint names takes another number; the others keep theirs
+    /// ([`Sketch::place_equation_wire_points`]).
+    pub fn refit_equation_wire(&mut self, wire: usize, at: &[Vec3]) -> Result<()> {
+        let Some(w) = self.wires.get(wire).filter(|w| w.link.is_none() && !w.fit.is_empty()) else {
+            return Err(SketchError::Invalid("unknown 3D curve".into()));
+        };
+        if w.fit.len() == at.len() {
+            return self.place_equation_wire_points(wire, at);
+        }
+        if self.wire_constraints.iter().any(|c| c.kind.wires().contains(&w.id.as_str())) {
+            return Err(SketchError::Invalid("a 3D constraint holds the equation curve's point count".into()));
+        }
+        self.set_equation_wire_fit(wire, at)
+    }
+
+    /// Give drawn 3D curve `wire` the fit points `at`, however many, and its polyline made from
+    /// them, within the sketch's budget of 3D points.
+    fn set_equation_wire_fit(&mut self, wire: usize, at: &[Vec3]) -> Result<()> {
+        let pts = crate::wire::drawn_polyline(at)?;
+        self.wire_budget_for(Some(wire), pts.len(), at.len())?;
+        if let Some(w) = self.wires.get_mut(wire) {
+            w.fit = at.to_vec();
+            w.arc = None;
+            w.pts = pts;
+        }
+        Ok(())
+    }
+
+    /// The equation curves' formulas, each with the name hidden from it: the curve's variable for
+    /// x, y and z (a rename of a parameter of that name must not touch them), and none for the
+    /// range's start and end, which are read without it.
     pub fn equation_exprs_mut(&mut self) -> Vec<(&'static str, &mut String)> {
         self.equations
             .iter_mut()
             .flat_map(|e| {
                 let variable = e.variable();
-                e.list_mut().into_iter().map(move |s| (variable, s))
+                let formulas = e.x.iter_mut().chain([&mut e.y]).chain(e.z.iter_mut()).map(move |s| (variable, s));
+                formulas.chain([&mut e.start, &mut e.end].map(|s| ("", s)))
             })
             .collect()
     }
