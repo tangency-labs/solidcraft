@@ -5287,6 +5287,223 @@ fn a_chamfer_wider_than_the_round_its_edge_ends_on_runs_out_under_either_contrac
     }
 }
 
+/// An L-shaped plate 8 thick (legs 20 wide and 60 long, along x and y) with a post of radius
+/// `r` in its inside corner: the cylinder about (20 + r, 20 + r) touches both inside walls, and
+/// the square between it and the corner is filled. The inside wall x = 20 then ends at y = 20 + r,
+/// where the post's wall leaves it tangentially and turns back beside it: the air between the two
+/// walls closes to a point there, and behind that point the plate is solid. Its section is the L
+/// (2000), the square (r^2) and the three quarters of the disc outside the square.
+fn plate_with_a_post_in_its_corner(r: f64) -> (Body, f64) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let join = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let plate = join(
+        make_box([0.0; 3], [60.0, 20.0, 8.0]).unwrap(),
+        make_box([0.0; 3], [20.0, 60.0, 8.0]).unwrap(),
+    );
+    let plate = join(plate, make_box([20.0, 20.0, 0.0], [r, r, 8.0]).unwrap());
+    let plate = join(
+        plate,
+        make_cylinder([20.0 + r, 20.0 + r, 0.0], r, 8.0).unwrap(),
+    );
+    (plate, 8.0 * (2000.0 + r * r + 0.75 * PI * r * r))
+}
+
+/// A chamfer of the top edge of the inside wall x = 20 of [`plate_with_a_post_in_its_corner`]
+/// ends where that edge ends, at y = 20 + r: behind the end the plate is solid and no edge runs
+/// on, so nothing there is the chamfer's to take (tangency-labs/solidcore#3795: it ran on along
+/// the edge's line as a groove through the plate, from y = 60 to y = 0, and took `30 d^2`).
+/// The same on the other inside wall, y = 20, the plate's mirror image in x = y.
+/// The edge is `40 - r` long between flat faces at a right angle, so the chamfer takes the
+/// triangle `d^2 / 2` along it and ends in the plane square to the edge at its end.
+///
+/// Counts against the plate's: the chamfer and its flat end are two more faces. The picked edge
+/// goes; the two contact lines, the chamfer's end on the wall y = 60, the flat end's edges with
+/// the top and with the chamfer, and the upper piece of the upright edge at the post (cut where
+/// the contact line on the wall meets it) come: five more edges. The vertex at y = 60 becomes
+/// the two contact lines' ends, and the contact lines' other ends are new: three more vertices.
+/// The blend reports the chamfer and its flat end as the faces it made, both planes.
+#[test]
+fn a_chamfer_ends_where_its_edge_ends_at_a_wall_that_turns_back_beside_it() {
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::PointClass::{Inside, OnBoundary, Outside};
+    all_fixes();
+    let cases = [4.0, 6.0, 10.0]
+        .into_iter()
+        .flat_map(|r| [1.0, 2.0].map(|d| (r, d, false)))
+        .chain([(6.0, 1.0, true)]);
+    for (r, d, other_wall) in cases {
+        let wall = if other_wall { "y" } else { "x" };
+        let label = format!("post {r}, chamfer {d}, wall {wall} = 20");
+        // a point of the wall x = 20, or its mirror image on the wall y = 20
+        let on = |x: f64, y: f64, z: f64| if other_wall { [y, x, z] } else { [x, y, z] };
+        let (b, plate) = plate_with_a_post_in_its_corner(r);
+        let before = b.volume(1e-12).unwrap();
+        assert!(rel(before, plate) < 1e-9, "{label}: plate {before}");
+        let [faces, edges, vertices] = b.counts().unwrap();
+        let e = edge_at(&b, on(20.0, 40.0 + 0.5 * r, 8.0));
+        let made = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let want = plate - 0.5 * d * d * (40.0 - r);
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "{label}: volume {got} vs {want}, taken {} of {}",
+            before - got,
+            before - want
+        );
+        // inside the chamfer's triangle: off the part along the edge, in it behind the end
+        let (x, z) = (20.0 - 0.25 * d, 8.0 - 0.25 * d);
+        for (y, class) in [
+            (40.0 + 0.5 * r, Outside),
+            (20.0 + r + 0.25 * d, Outside),
+            (20.0 + r - 0.25 * d, Inside),
+            (10.0, Inside),
+        ] {
+            assert_eq!(
+                b.classify_point(on(x, y, z)).unwrap(),
+                class,
+                "{label}: at {y}"
+            );
+        }
+        let counts = b.counts().unwrap();
+        assert_eq!(counts, [faces + 2, edges + 5, vertices + 3], "{label}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{label}");
+        // the middle of the chamfer's face, and of its flat end in the plane square to the edge
+        for p in [
+            on(20.0 - 0.5 * d, 40.0 + 0.5 * r, 8.0 - 0.5 * d),
+            on(20.0 - 0.25 * d, 20.0 + r, 8.0 - 0.25 * d),
+        ] {
+            assert_eq!(b.classify_point(p).unwrap(), OnBoundary, "{label}: {p:?}");
+        }
+        // the faces made are the chamfer and its flat end, both planes
+        let (_, brep) = kernel_copy(&b);
+        assert_eq!(made.made.len(), 2, "{label}: made {:?}", made.made);
+        for &i in &made.made {
+            let surface = face::surface(&brep, brep.face_list()[i]).unwrap().unwrap();
+            assert!(
+                matches!(surface.kind(), SurfaceKind::Plane(_)),
+                "{label}: made face {i} is a {}",
+                surface_kind_name(surface)
+            );
+        }
+    }
+}
+
+/// The end of that chamfer is the vertex's: a bore through the plate just past the edge's end,
+/// inside the band the chamfer would have run on in, changes nothing of it. The plate of post 6
+/// less a bore of radius 1/4 about (19, 24), its wall edge chamfered 2: the chamfer still ends
+/// at y = 26 and takes `2 * 34`, the bore untouched, with the same two faces, five edges and
+/// three vertices more.
+#[test]
+fn a_chamfer_ends_where_its_edge_ends_whatever_lies_past_the_end() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let (plate, solid) = plate_with_a_post_in_its_corner(6.0);
+    let bore = make_cylinder([19.0, 24.0, -1.0], 0.25, 10.0).unwrap();
+    let b = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let bored = solid - 8.0 * PI * 0.25 * 0.25;
+    assert!(rel(b.volume(1e-12).unwrap(), bored) < 1e-9);
+    let [faces, edges, vertices] = b.counts().unwrap();
+    let e = edge_at(&b, [20.0, 43.0, 8.0]);
+    blend(&b, Blend::Chamfer, &[e], &[2.0], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let (got, want) = (b.volume(1e-12).unwrap(), bored - 2.0 * 34.0);
+    assert!((got - want).abs() < 1e-9 * want, "volume {got} vs {want}");
+    let counts = b.counts().unwrap();
+    assert_eq!(counts, [faces + 2, edges + 5, vertices + 3]);
+}
+
+/// The round of the same edge of [`plate_with_a_post_in_its_corner`] ends there too, in the
+/// plane square to the edge at its end: `(1 - pi / 4) r^2` along the edge's `40 - post`, with
+/// the counts of the chamfer that ends there (the round and its flat end for two more faces).
+/// The blend executives build this round, on main too: the test keeps the end the chamfer is
+/// held to, and does not reach the run-out.
+#[test]
+fn a_round_ends_where_its_edge_ends_at_a_wall_that_turns_back_beside_it() {
+    all_fixes();
+    for post in [4.0, 6.0, 10.0] {
+        let (b, plate) = plate_with_a_post_in_its_corner(post);
+        let [faces, edges, vertices] = b.counts().unwrap();
+        let e = edge_at(&b, [20.0, 40.0 + 0.5 * post, 8.0]);
+        blend(&b, Blend::Round, &[e], &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("post {post}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "post {post}: {report}");
+        let want = plate - (1.0 - 0.25 * PI) * (40.0 - post);
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "post {post}: volume {got} vs {want}"
+        );
+        let counts = b.counts().unwrap();
+        assert_eq!(counts, [faces + 2, edges + 5, vertices + 3], "post {post}");
+    }
+}
+
+/// The run-out plan of the inside walls' top edges of [`plate_with_a_post_in_its_corner`], for
+/// a chamfer and for a round: the run ends square at the edge's end on the post, where the top
+/// face goes on past it (at the edge's start or its end, whichever lies there: the run is then
+/// from 0, or to the edge's 34), and is carried on past its other end, on the leg's end face,
+/// where the part falls away. The edges either side of [`chamfered_groove`]'s groove, whose top
+/// face the groove cuts off, are carried on past both their ends.
+#[test]
+fn a_run_out_ends_square_only_at_an_end_its_face_goes_on_past() {
+    use solidcore::blend::run_out::{plan, RunOutKind};
+    all_fixes();
+    let (plate, _) = plate_with_a_post_in_its_corner(6.0);
+    let (k, mut brep) = kernel_copy(&plate);
+    let walls = [
+        ([20.0, 43.0, 8.0], [20.0, 26.0]),
+        ([43.0, 20.0, 8.0], [26.0, 20.0]),
+    ];
+    for (pick, post) in walls {
+        let e = brep.edge_list()[edge_at(&plate, pick)];
+        for kind in [RunOutKind::Chamfer, RunOutKind::Round] {
+            let label = format!("{kind:?} at {pick:?}");
+            let plans = plan(&k, &mut brep, &[e], kind, &[1.0]).unwrap().unwrap();
+            let [p] = plans.as_slice() else {
+                panic!("{label}: {} runs", plans.len());
+            };
+            let at_post = (p.origin.x - post[0]).abs() + (p.origin.y - post[1]).abs() < 1e-9;
+            if at_post {
+                assert!(
+                    p.from == 0.0 && p.to > 35.0,
+                    "{label}: {} to {}",
+                    p.from,
+                    p.to
+                );
+            } else {
+                assert!(
+                    p.from < -1.0 && (p.to - 34.0).abs() < 1e-9,
+                    "{label}: {} to {}",
+                    p.from,
+                    p.to
+                );
+            }
+        }
+    }
+    let grooved = chamfered_groove();
+    let (k, mut brep) = kernel_copy(&grooved);
+    for pick in [[-20.0, 0.0, 40.0], [20.0, 0.0, 40.0]] {
+        let e = brep.edge_list()[edge_at(&grooved, pick)];
+        let plans = plan(&k, &mut brep, &[e], RunOutKind::Chamfer, &[0.5])
+            .unwrap()
+            .unwrap();
+        // the edge is 20 long, less the groove's chamfer
+        for p in &plans {
+            assert!(
+                p.from < -1.0 && p.to > 21.0,
+                "{pick:?}: {} to {}",
+                p.from,
+                p.to
+            );
+        }
+    }
+}
+
 /// A chamfer deeper than the flat face its edge ends on runs on past that face's far edge into
 /// the curved wall the face turns into tangentially, until it leaves the part: no wall is left
 /// standing where the edge ends. The part is half a ring (radii 6 and 11, 12 high, x <= 0) with

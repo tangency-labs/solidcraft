@@ -11256,8 +11256,9 @@ pub fn rolled_off_other_face(
 /// between flat faces, no other concave edge at its ends, no two edges' blends in reach of
 /// each other, unless they lie on one line between the same two planes at one size) and its
 /// section is carried along the edge's line. Where that run would remove an unpicked
-/// span, the section ends at the last picked end on that side. A fill that would weld a
-/// loose solid is built again with that solid's edges on the line as such spans
+/// span, the section ends at the last picked end on that side; where a face of a convex edge
+/// goes on past an end of the edge, the plan ends the section at that end. A fill that would
+/// weld a loose solid is built again with that solid's edges on the line as such spans
 /// ([`solidcore::blend::run_out::RunOut::short_of_loose`]). On a
 /// convex edge, of the body's material within the prism, the pieces that hold the plan's point
 /// inside the blend are cut away, any other piece the prism meets further
@@ -11273,7 +11274,8 @@ pub fn rolled_off_other_face(
 /// its own boundary, `rounds_cross`, and the result proved a solid as `body` is;
 /// [`Contract::Closed`]: the topology test). `body` takes the result only if nothing has opened
 /// it to change since the copy ([`Body::take_from_unchanged`]). The returned native face indices
-/// include each blend's band and the planar end faces of stopped runs.
+/// include each blend's band and the planar end faces of stopped runs and of runs the plan ends
+/// square.
 /// `None`, `body` untouched, where there is no plan or a step gives nothing.
 ///
 /// # Errors
@@ -12045,8 +12047,10 @@ impl Prism {
 
     /// The prism as a body, the faces of it that run-out `p`'s blend makes marked
     /// ([`RunOutMade`]): its blend face, and the flat face at each end that stops short of the
-    /// full run (only a stopped end introduces a face of its own). They are found on the prism
-    /// itself, before any boolean, where each holds the plan's point whole.
+    /// full run or that the plan ends square
+    /// ([`solidcore::blend::run_out::RunOut::ends_square`]): only such an end introduces a face
+    /// of its own. They are found on the prism itself, before any boolean, where each holds the
+    /// plan's point whole.
     ///
     /// # Errors
     /// The kernel's errors from the extrusion or the turn, and the face lookups.
@@ -12097,8 +12101,11 @@ impl Prism {
             )?
         };
         let mut on = vec![p.face_point];
-        for (end, full) in [(self.from, p.from), (self.to, p.to)] {
-            if end != full {
+        for ((end, full), square) in [(self.from, p.from), (self.to, p.to)]
+            .into_iter()
+            .zip(p.ends_square())
+        {
+            if end != full || square {
                 on.push(p.end_point(end));
             }
         }
