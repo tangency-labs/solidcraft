@@ -5198,7 +5198,9 @@ fn trim_boundary_curves(
 /// its surface, the trace builds its own.
 ///
 /// The drop and the fit each get the tolerance first, as upstream. Only where the two together
-/// pass it is the curve dropped again with one tolerance for both.
+/// pass it is the curve dropped again with one tolerance for both. Where that finds no closer
+/// trim, the first one stands with its drop as the deviation, as upstream: the edge of a round
+/// that starts at a rounded boss's foot has no other.
 fn boundary_projection<O: Copy + PartialEq>(
     k: &Kernel,
     surface: &Surface,
@@ -5208,13 +5210,32 @@ fn boundary_projection<O: Copy + PartialEq>(
     side: usize,
     tol: f64,
 ) -> Result<Option<(Curve, f64)>> {
-    match boundary_projection_in(k, surface, cache, domain, curve, side, tol, false) {
-        Err(e) if e.intersect_failure() == Some(&IntersectFailure::BoundaryFixRefused) => {
-            boundary_projection_in(k, surface, cache, domain, curve, side, tol, true)
-        }
-        r => r,
+    let drop =
+        |combined| boundary_projection_in(k, surface, cache, domain, curve, side, tol, combined);
+    let refused =
+        |e: &SolidError| e.intersect_failure() == Some(&IntersectFailure::BoundaryFixRefused);
+    let first = match drop(false) {
+        Ok(Some(first)) => Some(first),
+        Ok(None) => return Ok(None),
+        Err(e) if refused(&e) => None,
+        Err(e) => return Err(e),
+    };
+    if let Some((uv, _, Some(gap))) = first {
+        return Ok(Some((uv, gap)));
+    }
+    match (drop(true), first) {
+        (Ok(Some((uv, _, Some(gap)))), _) => Ok(Some((uv, gap))),
+        (Err(e), _) if e.is_unported_or_cancelled() => Err(e),
+        (_, Some((uv, drop, _))) => Ok(Some((uv, drop))),
+        (Ok(None), None) => Ok(None),
+        (Ok(Some(_)), None) => Err(refused_boundary_fit()),
+        (Err(e), None) => Err(e),
     }
 }
+
+/// A trim of a boundary curve, its drop, and the bound of its drop and fit together where that
+/// is within the tolerance.
+type BoundaryTrim = (Curve, f64, Option<f64>);
 
 #[allow(clippy::too_many_arguments)]
 fn boundary_projection_in<O: Copy + PartialEq>(
@@ -5226,7 +5247,7 @@ fn boundary_projection_in<O: Copy + PartialEq>(
     side: usize,
     tol: f64,
     combined_error: bool,
-) -> Result<Option<(Curve, f64)>> {
+) -> Result<Option<BoundaryTrim>> {
     use crate::intersect::surface_drop_lib::p3::{projection_gap, trace_gap};
     use crate::surface::surface::exact_pieces::certified_boundary_lift;
     let mut trace_cache = match cache {
@@ -5257,7 +5278,7 @@ fn boundary_projection_in<O: Copy + PartialEq>(
     let Some(uv) = r.uv_curves.into_iter().nth(index) else {
         return Ok(None);
     };
-    let mut gap =
+    let gap =
         projection_gap(r.max_drop_to_surf, r.max_approx_dev).ok_or_else(refused_boundary_fit)?;
     // The two maxima can come from different points of the curve, so their
     // norm may pass the limit where the lift never does. A bound over the
@@ -5265,18 +5286,18 @@ fn boundary_projection_in<O: Copy + PartialEq>(
     // conics and other trims without a cubic enclosure, on the general lift.
     // A trim measured within the limit needs no proof: not every surface
     // here has one.
-    if gap > tol {
-        gap = match trace_gap(k, surface, curve, domain, &uv, tol)? {
-            Some(gap) => gap,
-            None => match certified_boundary_lift(k, surface, &uv, curve, tol) {
-                Ok(bound) if bound.is_finite() && bound <= tol => bound,
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(SolidError::Unsupported { .. }) | Ok(_) => return Err(refused_boundary_fit()),
-                Err(e) => return Err(e),
-            },
-        };
-    }
-    Ok(Some((uv, gap)))
+    let gap = if gap <= tol {
+        Some(gap)
+    } else if let Some(gap) = trace_gap(k, surface, curve, domain, &uv, tol)? {
+        Some(gap)
+    } else {
+        match certified_boundary_lift(k, surface, &uv, curve, tol) {
+            Ok(bound) => (bound.is_finite() && bound <= tol).then_some(bound),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        }
+    };
+    Ok(Some((uv, r.max_drop_to_surf, gap)))
 }
 
 /// The Euclidean control points of a rational Bézier piece (its homogeneous points);
@@ -6284,15 +6305,15 @@ mod tests {
             let [arch, wall] = arch_and_wall(lift, reverse);
             for (a, b, side) in [(&arch, &wall, 0), (&wall, &arch, 1)] {
                 let found = do_intersection(k, a, &domain, b, &domain, [true; 2], Some(tol), None);
-                if lift == [tol; 3] {
-                    assert_eq!(
-                        found.unwrap_err().intersect_failure(),
-                        Some(&IntersectFailure::BoundaryFixRefused)
-                    );
-                    continue;
-                }
                 let found = found.unwrap();
                 assert_eq!(found.curves_3d.len(), 1);
+                if lift == [tol; 3] {
+                    // no trim leaves room for the fit: the first stands, and reports its drop,
+                    // the whole lift
+                    let reported = found.deviations[0];
+                    assert!((reported - tol).abs() < 1e-9 * tol, "{reported:e}");
+                    continue;
+                }
                 assert_eq!(
                     found.curves_3d[0].natural_interval(),
                     Extent1d::from_min_max(0., 1.)
