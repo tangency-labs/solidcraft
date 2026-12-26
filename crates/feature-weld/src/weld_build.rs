@@ -44,6 +44,7 @@ use solidcraft_kernel::{
 
 mod contact;
 pub mod curved;
+pub mod section;
 
 #[cfg(test)]
 pub(crate) use contact::boundary_points;
@@ -7218,6 +7219,11 @@ fn slot_at_edge(parts: &[(&str, &Body)], p: &Picked) -> Option<(TabInSlot, usize
 const ROOT_BEAD: f64 = 1.0;
 
 fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    butt_on(s, parts, None)
+}
+
+/// [`butt`]; with a `reading`, a straight groove is left there as read, its passes not laid.
+fn butt_on(s: &WeldSettings, parts: &[(&str, &Body)], reading: section::Reading<'_>) -> Result<BuiltWeld> {
     if crate::weld::FLARE_GROOVES.contains(&s.groove.as_str()) {
         return flare(s, parts);
     }
@@ -7245,12 +7251,12 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     // the bead's end is one face; a V with a run on its root side), else one bead from each face
     if s.both_sides {
         if s.penetration != "partial"
-            && let Ok(built) = butt_from(s, parts, false, true)
+            && let Ok(built) = butt_from(s, parts, false, true, reading)
         {
             return Ok(built);
         }
-        let mut built = butt_from(s, parts, false, false)?;
-        other_side_added(&mut built, butt_from(s, parts, true, false), true);
+        let mut built = butt_from(s, parts, false, false, reading)?;
+        other_side_added(&mut built, butt_from(s, parts, true, false, reading), true);
         return Ok(built);
     }
     // the other side: welded from the opposite face. A groove closed there says so, rather than
@@ -7259,8 +7265,8 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     // (the symbol under the line). Picked on the stem's plain face (a fillet's other side made a
     // groove weld of its own, guide BT11), the cut lies behind it: read from there
     let cut_one_face = t_cut_one_face(s, parts);
-    let built = match butt_from(s, parts, s.side == "other" && !cut_one_face, false) {
-        Err(plain) if cut_one_face => butt_from(s, parts, true, false).map_err(|_| plain),
+    let built = match butt_from(s, parts, s.side == "other" && !cut_one_face, false, reading) {
+        Err(plain) if cut_one_face => butt_from(s, parts, true, false, reading).map_err(|_| plain),
         got => got,
     };
     // a square groove closed to nothing (a stem's foot on a plate with no gap: a T) has nothing
@@ -7278,22 +7284,27 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 /// The refusal of a weld made on the stretch of a joint (T241) whose parts no longer meet there.
 const STRETCH_GONE: WeldBuildRefusal = WeldBuildRefusal::Picks("the two parts no longer meet along the stretch of the joint this weld was made on");
 
-/// A butt weld `built` on the stretch of its joint left where another part stands on it (T241:
-/// weld all found joints): its bodies cut square to the joint at the stretch's ends, not through
-/// the other part. `built` itself for a weld on its whole joint.
-// shortcut: the groove is built whole and cut, so a stretch's ends are square; upgrade when the
-// groove builder takes a stretch (`groove_weld_over` counts mm from its own joint's start)
-fn butt_to_stretch(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) -> Result<BuiltWeld> {
-    use solidcraft_geom::PlaneGeom as _;
+/// The ends of the stretch of its joint the butt weld `s` was made on; none for a weld on its whole
+/// joint.
+fn stretch_ends(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<[[f64; 3]; 2]>> {
     if s.stretch.is_none() {
-        return Ok(built);
+        return Ok(None);
     }
     let groove = picked(s, "groove", parts)?;
     let [a, b] = named(&[&groove])[..] else {
         return Err(STRETCH_GONE);
     };
     let joint = crate::weld_joints::joint_of(s, [parts[a].1, parts[b].1], DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)?;
-    let [p, q] = joint.path;
+    Ok(Some(joint.path))
+}
+
+/// A butt weld `built` on the stretch of its joint left where another part stands on it (T241:
+/// weld all found joints): its bodies cut square to the joint at the stretch's ends, not through
+/// the other part. `built` itself for a weld on its whole joint.
+// shortcut: the groove is built whole and cut, so a stretch's ends are square; upgrade when the
+// groove builder takes a stretch (`groove_weld_over` counts mm from its own joint's start)
+fn butt_to_stretch(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) -> Result<BuiltWeld> {
+    let Some([p, q]) = stretch_ends(s, parts)? else { return Ok(built) };
     let d = vsub(q, p);
     // each end's plane facing the other end: the side kept
     let (Some(start), Some(end)) = (Plane::from_normal(Vec3::from(p), Vec3::from(d)), Plane::from_normal(Vec3::from(q), Vec3::from(vscale(d, -1.0))))
@@ -7316,13 +7327,13 @@ fn butt_to_stretch(s: &WeldSettings, parts: &[(&str, &Body)], built: BuiltWeld) 
 /// (a weld on both sides) it is one bead from the arrow side through every groove face of each
 /// plate, closed on the other side by a second face like the first: only where the groove is
 /// read from the two plates, refused otherwise.
-fn butt_from(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, through: bool) -> Result<BuiltWeld> {
+fn butt_from(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, through: bool, reading: section::Reading<'_>) -> Result<BuiltWeld> {
     // bent plates read round their bends first ([`bent_sides`], BR13-BR16); where that does not
     // build, the plates' ends as they lie (a touching mitre, B18; a channel's end through its
     // bends, B15), that reading's reason standing where neither builds
-    match butt_read(s, parts, other_side, through, true) {
+    match butt_read(s, parts, other_side, through, true, reading) {
         Err(bent) if parts.iter().any(|(_, b)| (0..b.face_count()).any(|f| b.planar_face(f).is_none())) => {
-            butt_read(s, parts, other_side, through, false).map_err(|_| bent)
+            butt_read(s, parts, other_side, through, false, reading).map_err(|_| bent)
         }
         got => got,
     }
@@ -7363,7 +7374,14 @@ pub(crate) fn groove_other_plate(s: &WeldSettings, parts: &[(&str, &Body)]) -> R
 }
 
 /// [`butt_from`], with `read_bent`: bent plates read round their bends ([`bent_sides`]).
-fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, through: bool, read_bent: bool) -> Result<BuiltWeld> {
+fn butt_read(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    other_side: bool,
+    through: bool,
+    read_bent: bool,
+    reading: section::Reading<'_>,
+) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "butt_from");
     let mut groove = picked(s, "groove", parts)?;
     let area = picked(s, "area", parts)?;
@@ -7479,7 +7497,8 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
     };
     let build = |second_face: Option<Contour>| -> Result<BuiltWeld> {
         let sides = [(oa.as_slice(), fa.as_slice()), (ob.as_slice(), fb.as_slice())];
-        butt_bead(s, parts, [a, b], sides, &backing, &FillOptions { run_out: None, face, second_face, depth }, &groove_notes, &unmarked)
+        let options = FillOptions { run_out: None, face, second_face, depth };
+        butt_bead(s, parts, [a, b], sides, &backing, &options, &groove_notes, &unmarked, reading)
     };
     if through {
         return build(Some(face));
@@ -7490,6 +7509,11 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
         && let Some(back) = t_back_run(parts, [a, b], groove.iter().find_map(|p| p.at), height)
     {
         let mut built = build(None)?;
+        if let Some(reading) = reading
+            && let Some(read) = reading.borrow_mut().as_mut()
+        {
+            read.back_run = true;
+        }
         built.bodies.push(back);
         return Ok(built);
     }
@@ -7542,7 +7566,8 @@ fn mitre_bead(s: &WeldSettings, picks: [(&Body, usize); 2], inside: bool) -> Res
 }
 
 /// The bead of a butt weld whose plates are read: `sides` is each plate's arrow-side faces and
-/// its groove faces, `options` the bead's faces and depth.
+/// its groove faces, `options` the bead's faces and depth; with a `reading`, a straight groove is
+/// left there and its passes are not laid.
 fn butt_bead(
     s: &WeldSettings,
     parts: &[(&str, &Body)],
@@ -7552,6 +7577,7 @@ fn butt_bead(
     options: &FillOptions,
     groove_notes: &dyn Fn(Vec<WeldNote>) -> Vec<WeldNotice>,
     unmarked: &dyn Fn(Box<NoGroove>) -> Result<BuiltWeld>,
+    reading: section::Reading<'_>,
 ) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "butt_bead");
     if oa.len() > 1 || ob.len() > 1 {
@@ -7683,6 +7709,10 @@ fn butt_bead(
         Err(e) => return Err(e.into()),
     };
     let mut notices = g.notes().into_iter().map(WeldNotice::Groove).collect();
+    if let Some(reading) = reading {
+        *reading.borrow_mut() = Some(section::GrooveRead::of(&g, [(a, oa0), (b, ob0)])?);
+        return Ok(BuiltWeld { bodies: vec![g.body], notices });
+    }
     // one pass: the bead itself (one pass drawn as a single round bar through the whole section's
     // corners bulges far out of the groove); each pass kept to the bead: no bulge under the root,
     // over the plates or past the ends

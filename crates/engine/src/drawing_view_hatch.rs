@@ -257,7 +257,7 @@ fn close_fill_loop(ring: &mut Loop2, tolerance_mm: f64) {
 
 /// Plain lines at `angle`, `spacing_mm` apart across the cut faces, each followed as a closed
 /// polygon. Offset faces of one body share a phase that gives their boundary vertices clearance.
-fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) -> std::result::Result<Vec<Seg2>, String> {
+pub(crate) fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) -> std::result::Result<Vec<Seg2>, String> {
     let polygons: Vec<_> = regions.iter().map(polygonal).collect();
     let origin = if offset { offset_hatch_origin(&polygons, angle, spacing_mm) } else { Vec2::ZERO };
     clipped_lines(&polygons, angle, spacing_mm, origin)

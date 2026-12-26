@@ -1276,6 +1276,10 @@ fn sketch_insert_inline_text_needs_no_file_permission_but_path_does() {
         assert_eq!(command_group_for(cmd, &json!({"text": "data", "path": "a.dxf"})), Some("file"), "{cmd} text+path");
         assert_eq!(command_group_for(cmd, &json!({})), Some("file"), "{cmd} missing text");
     }
+    // a weld's pass diagram reads the design alone until it is given a file to write (#40133)
+    for (params, group) in [(json!({"id": 1}), None), (json!({"id": 1, "path": null}), None), (json!({"id": 1, "path": "w1.svg"}), Some("file"))] {
+        assert_eq!(command_group_for("weld.pass_diagram", &params), group, "{params}");
+    }
 
     let mut m = manifest();
     m["runtime"]["commands"] = json!(["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"]);

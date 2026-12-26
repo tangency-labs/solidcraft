@@ -9,6 +9,7 @@ use std::f64::consts::TAU;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp};
 
+use super::section::{LayoutFrom, groove_section};
 use super::{BuiltWeld, WeldBuildRefusal, WeldEdit, WeldNotice, build_weld, fillet_picks_closed, sides_left_out};
 use crate::weld::{WeldOtherSide, WeldPick, WeldRecord, WeldSection, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
@@ -5745,6 +5746,20 @@ fn a_t_joint_groove_reads_bevel_or_k_and_its_back_run_lies_behind_the_stem() {
     let backed = backed.unwrap_or_else(|e| panic!("backing run: {e}"));
     assert_eq!(backed.len(), 2, "the groove's bead and the back run");
     let back = backed.iter().map(|b| b.exact_bounds().unwrap()).find(|bb| bb.max.x < -3.9).expect("a bead behind the stem");
+    // its section is drawn with no bead behind the stem, and with one, melt-through's too, refused,
+    // not drawn a bead short (#40133)
+    let drawn = |root: &str| {
+        let bevel = single.face_hits_by_ray([10.0, 0.0, 9.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("stem", bevel.face, bevel.point)])], |s| {
+            (s.groove, s.face, s.root) = ("bevel".into(), "flat".into(), root.into());
+        });
+        groove_section(&s, &[("stem", &single), ("base", &base)], None).map(|cut| cut.passes.len()).map_err(|e| e.to_string())
+    };
+    assert_eq!(drawn("as_welded"), Ok(1));
+    for root in ["melt_through", "backing_run"] {
+        assert_eq!(butt(&single, &|s| s.root = root.into()).1.map(|w| w.len()), Ok(2), "{root}: a bead behind the stem");
+        assert!(drawn(root).is_err_and(|why| why.contains("root bead behind the stem")), "{root}");
+    }
     assert!(back.min.x < -4.5 && back.min.z > 8.0 - 1e-6 && back.max.z > 8.5, "{back:?}");
     // pg2 W2, 14 Dec (the side follows the model): the single bevel is a T cut from one face, the
     // K is not; its other side is the same bead in the bevel (the arrow on the stem's flat face)
@@ -7134,4 +7149,152 @@ fn a_size_key_of_another_type_is_named() {
     let s = WeldSettings { weld_type: "plug".into(), size: [("z".to_owned(), 5.0)].into_iter().collect(), ..WeldSettings::default() };
     let why = s.validate().unwrap_err();
     assert!(why.starts_with("`size.z` is not a size of a plug weld: give "), "{why}");
+}
+
+/// Two plates `t` thick with a 35° single bevel and a `gap` on a backing strip, 60 long along z,
+/// their tops at y = 0, and the weld in the groove laid in `passes`.
+fn bevel_on_backing(t: f64, gap: f64, passes: &[u32]) -> (WeldSettings, [Body; 3]) {
+    let o = 35f64.to_radians().det_tan() * t;
+    let prism = |p: &[[f64; 2]]| {
+        let end = |i: usize| [p[i % p.len()][0], p[i % p.len()][1], 0.0];
+        let outline: Vec<Curve> = (0..p.len()).map(|i| Curve::Line { start: end(i), end: end(i + 1) }).collect();
+        profiles::extrude_curves(&outline, [0.0, 0.0, 1.0], 60.0, true).unwrap()
+    };
+    let left = prism(&[[-80.0, -t], [0.0, -t], [0.0, 0.0], [-80.0, 0.0]]);
+    let right = prism(&[[gap, -t], [100.0, -t], [100.0, 0.0], [gap + o, 0.0]]);
+    let strip = prism(&[[-20.0, -t - 9.0], [20.0 + gap, -t - 9.0], [20.0 + gap, -t], [-20.0, -t]]);
+    let mid = -t / 2.0;
+    let lf = left.face_hits_by_ray([3.0, mid, 30.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let rf = right.face_hits_by_ray([3.0, mid, 30.0], [1.0, 0.0, 0.0]).unwrap()[0];
+    let groove = vec![face("left", lf.face, lf.point), face("right", rf.face, rf.point)];
+    let under = [3.0, -t, 30.0];
+    let backing = vec![face("strip", face_at(&strip, UP_Y, under), under)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("backing", backing)], |s| {
+        (s.groove, s.root, s.face) = ("bevel".into(), "backing_permanent".into(), "flat".into());
+        (s.passes_shown, s.passes) = (true, passes.to_vec());
+    });
+    (s, [left, right, strip])
+}
+
+const UP_Y: [f64; 3] = [0.0, 1.0, 0.0];
+
+/// #40133: a groove weld cut half way along its joint gives the passes its bodies are drawn as,
+/// root first, together the whole section and none over another, with the plates and the backing
+/// strip beside them and each plate's thickness.
+#[test]
+fn a_groove_s_section_has_the_passes_its_bodies_are_drawn_as() {
+    use solidcraft_geom::Region2Geom as _;
+    let area = |regions: &[solidcraft_kernel::api::Region2]| regions.iter().map(|r| r.area()).sum::<f64>();
+    for (t, layout) in [(19.0, vec![1, 1, 1, 2]), (40.0, vec![1, 1, 1, 2, 2, 2, 3])] {
+        let (s, [left, right, strip]) = bevel_on_backing(t, 7.0, &layout);
+        let parts = [("left", &left), ("right", &right), ("strip", &strip)];
+        let cut = groove_section(&s, &parts, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((&cut.layout, cut.layout_from), (&layout, LayoutFrom::Saved));
+        let layers: Vec<usize> = layout.iter().enumerate().flat_map(|(j, &m)| std::iter::repeat_n(j, m as usize)).collect();
+        assert_eq!(cut.passes.iter().map(|p| p.layer).collect::<Vec<_>>(), layers);
+        assert!(cut.passes.iter().enumerate().all(|(k, p)| p.number == k + 1));
+        // the section by hand: the gap and the bevel's triangle
+        let by_hand = 7.0 * t + t * t * 35f64.to_radians().det_tan() / 2.0;
+        let whole = area(&cut.weld);
+        assert!((whole - by_hand).abs() <= 1e-6 * by_hand, "{whole} for {by_hand}");
+        let sum: f64 = cut.passes.iter().map(|p| area(&p.regions)).sum();
+        assert!((sum - whole).abs() <= 1e-6 * whole, "the passes add up to {sum} of {whole}");
+        // each the section of the body the weld is drawn with
+        let bodies = built(&s, &parts);
+        assert_eq!(bodies.len(), cut.passes.len());
+        for (p, b) in cut.passes.iter().zip(&bodies) {
+            let v = b.volume_at(1e-9).unwrap();
+            assert!((area(&p.regions) * 60.0 - v).abs() <= 1e-6 * v, "pass {}", p.number);
+        }
+        assert_eq!(cut.parts.iter().map(|p| p.part).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(cut.thickness, [Some(t), Some(t)]);
+        // the strip whole: 47 by 9
+        assert!((area(&cut.parts[2].regions) - 47.0 * 9.0).abs() < 1e-6);
+        // the saved layout is the procedure's, also while the weld is shown as one bead
+        let hidden = groove_section(&WeldSettings { passes_shown: false, ..s.clone() }, &parts, None).unwrap();
+        assert_eq!((&hidden.layout, hidden.layout_from), (&layout, LayoutFrom::Saved));
+        // another layout is drawn as given, the settings left as they are
+        let other = groove_section(&s, &parts, Some(&[1, 2])).unwrap();
+        assert_eq!((other.layout, other.layout_from, other.passes.len()), (vec![1, 2], LayoutFrom::Given, 3));
+    }
+}
+
+/// #40133: a groove weld's layers laid side by side are cut side by side: the picture stays upright.
+#[test]
+fn a_groove_s_section_lays_upright_layers_side_by_side() {
+    use solidcraft_geom::Region2Geom as _;
+    let (mut s, [left, right, strip]) = bevel_on_backing(19.0, 7.0, &[1, 1]);
+    s.passes_vertical = true;
+    let parts = [("left", &left), ("right", &right), ("strip", &strip)];
+    let cut = groove_section(&s, &parts, None).unwrap();
+    let bodies = built(&s, &parts);
+    let centres: Vec<_> = cut.passes.iter().map(|p| p.regions[0].centroid()).collect();
+    for (k, body) in bodies.iter().enumerate() {
+        let v = body.volume_at(1e-9).unwrap();
+        assert!((cut.passes[k].regions.iter().map(|r| r.area()).sum::<f64>() * 60.0 - v).abs() <= 1e-6 * v, "pass {}", k + 1);
+    }
+    assert!((centres[0].x - centres[1].x).abs() > (centres[0].y - centres[1].y).abs(), "{centres:?}");
+}
+
+/// #40133: a weld whose passes no picture is drawn of is refused with its reason.
+#[test]
+fn a_section_of_a_weld_not_drawn_in_section_says_why() {
+    let (s, [left, right, strip]) = bevel_on_backing(19.0, 7.0, &[1, 1]);
+    let parts = [("left", &left), ("right", &right), ("strip", &strip)];
+    let edits: [(&str, &dyn Fn(&mut WeldSettings)); 5] = [
+        ("butt", &|s| s.weld_type = "fillet".into()),
+        ("both sides", &|s| s.groove = "x".into()),
+        ("from both sides", &|s| s.both_sides = true),
+        ("flare", &|s| s.groove = "flare_v".into()),
+        ("fillet added", &|s| s.add_fillet = true),
+    ];
+    for (why, edit) in edits {
+        let mut other = s.clone();
+        edit(&mut other);
+        let told = groove_section(&other, &parts, None).unwrap_err().to_string();
+        assert!(told.contains(why), "{why}: {told}");
+    }
+    assert!(groove_section(&s, &parts, Some(&[0])).is_err() && groove_section(&s, &parts, Some(&[])).is_err());
+}
+
+/// Where a pass picture's time goes (#40133), against building the passes as bodies. Run with
+/// `cargo test --release -p solidcraft-feature-weld --lib -- --ignored --nocapture groove_section_timing`.
+#[test]
+#[ignore = "a timing probe: run by hand"]
+fn groove_section_timing() {
+    let best = |f: &dyn Fn()| {
+        let run = || {
+            let start = std::time::Instant::now();
+            f();
+            start.elapsed().as_secs_f64() * 1e3
+        };
+        let mut all: Vec<f64> = (0..15).map(|_| run()).collect();
+        all.sort_by(f64::total_cmp);
+        all[7]
+    };
+    for (t, layout) in [(16.0, vec![1, 1, 2]), (60.0, vec![1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3])] {
+        for (gap, on) in [(4.0, "an open root"), (7.0, "a backing strip")] {
+            let (mut s, [left, right, strip]) = bevel_on_backing(t, gap, &layout);
+            if gap < 7.0 {
+                // as a new weld is saved: the strip is a part under it, not a pick
+                s.picks.remove("backing");
+                s.root = WeldSettings::default().root;
+            }
+            let parts = [("left", &left), ("right", &right), ("strip", &strip)];
+            let one = WeldSettings { passes: vec![1], ..s.clone() };
+            let read = std::cell::RefCell::new(None);
+            super::butt_on(&s, &parts, Some(&read)).unwrap();
+            let whole = best(&|| drop(groove_section(&s, &parts, None).unwrap()));
+            let bodies = best(&|| drop(build_weld(&s, &parts).unwrap()));
+            let bead = best(&|| drop(build_weld(&one, &parts).unwrap()));
+            let reading = best(&|| super::butt_on(&s, &parts, Some(&std::cell::RefCell::new(None))).map(drop).unwrap());
+            let section = read.into_inner().unwrap().section().clone();
+            let passes = best(&|| drop(section.pass_sections(&[], &layout).unwrap()));
+            println!(
+                "TIMING {} passes on {on}, median ms: weld built with its passes as bodies {bodies:.2}, as one bead {bead:.2}; \
+                 groove_section {whole:.2} = groove read {reading:.2} + passes in 2D {passes:.2} + the rest",
+                layout.iter().sum::<u32>()
+            );
+        }
+    }
 }

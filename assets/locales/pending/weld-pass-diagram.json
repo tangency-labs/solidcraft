@@ -1,0 +1,8 @@
+{
+  "en": { "cmd.weld.pass_diagram": "Export Weld Pass Diagram" },
+  "ar": { "cmd.weld.pass_diagram": "تصدير مخطط تمريرات اللحام" },
+  "he": { "cmd.weld.pass_diagram": "ייצוא תרשים מעברי ריתוך" },
+  "ja": { "cmd.weld.pass_diagram": "溶接パス積層図のエクスポート" },
+  "vi": { "cmd.weld.pass_diagram": "Xuất sơ đồ các lớp hàn" },
+  "zh": { "cmd.weld.pass_diagram": "导出焊道布置图" }
+}

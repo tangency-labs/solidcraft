@@ -92,6 +92,10 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
+    // the weld's picture: written where it is given a path, else only answered with
+    if id == "weld.pass_diagram" {
+        return if given("path") { Effect::WritesFile } else { Effect::ReadsOnly };
+    }
     if FILE_COMMANDS.contains(&id) || (exports && given("path")) || (OUTPUT_PATH_COMMANDS.contains(&id) && given("output_path")) {
         Effect::WritesFile
     } else if command_reads_only(id) || exports {
@@ -215,6 +219,7 @@ mod tests {
             ("engine.execute", json!({"command": "library.entry.edit", "params": {"entry": "user.shop/material-steel"}})),
             ("engine.execute", json!({"command": "library.entry.remove", "params": {"entry": "user.shop/material-steel"}})),
             ("engine.execute", json!({"command": "motion.simulate", "params": {"duration": 1, "output_path": "/tmp/run.json"}})),
+            ("engine.execute", json!({"command": "weld.pass_diagram", "params": {"id": 1, "path": "/tmp/w1.svg"}})),
             ("ui.render", json!({"path": "/tmp/a.png"})),
             ("ui.screenshot", json!({"path": "/tmp/a.png"})),
         ] {
@@ -225,6 +230,10 @@ mod tests {
         for params in [json!({"duration": 1}), json!({"duration": 1, "output_path": null})] {
             let p = json!({"command": "motion.simulate", "params": params});
             assert_ne!(effect("engine.execute", &p), Effect::WritesFile, "{p}");
+        }
+        // Nor does a weld's pass diagram given no path (#40133).
+        for params in [json!({"id": 1}), json!({"id": 1, "path": null})] {
+            assert_eq!(command_effect("weld.pass_diagram", &params), Effect::ReadsOnly, "{params}");
         }
         assert!(
             Effect::WritesFile.when_done("design").contains("will still write the file") && !Effect::WritesFile.when_done("design").contains("apply")

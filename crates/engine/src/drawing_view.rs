@@ -41,7 +41,7 @@ mod exact;
 mod hatch;
 #[cfg(test)]
 pub(crate) use hatch::part_names_made;
-pub(crate) use hatch::polygonal;
+pub(crate) use hatch::{lines_across, polygonal};
 #[path = "drawing_view_lines.rs"]
 mod lines;
 #[path = "drawing_view_threads.rs"]

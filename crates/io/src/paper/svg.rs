@@ -25,11 +25,12 @@
 //!   One crossing its object's clip holds only the pixels that meet the clip's box, and is cut by a
 //!   `<clipPath>` on that grid too.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
-use solidcraft_geom::paper::{Clip, FillRule, GridDashes, GridItem, GridPath, GridPoint, GridReport, Picture, Pictures, Piece, Prepared};
+use solidcraft_geom::paper::{Clip, FillRule, GridDashes, GridItem, GridPath, GridPoint, GridReport, NoPictures, Picture, Pictures, Piece, Prepared};
 
 use super::png::{PICTURE_DPI, picture_png};
 use super::{LineRole, Lines, NANOMETRES, PaperColour, line_role};
@@ -50,6 +51,23 @@ pub fn paper_svg_on(
     scene: &Prepared,
     paper: Option<PaperColour>,
     lines: Lines,
+    pictures: &dyn Pictures,
+    picture_dpi: f64,
+) -> Result<(Vec<u8>, SvgReport)> {
+    write(scene, paper, lines, &BTreeMap::new(), pictures, picture_dpi)
+}
+
+/// [`paper_svg`] with every mark of an object named in `own` in the colour there, the rest black:
+/// a picture that is no sheet, such as a weld's passes. The scene holds no colour.
+pub fn paper_svg_coloured(scene: &Prepared, own: &BTreeMap<u64, [u8; 3]>) -> Result<(Vec<u8>, SvgReport)> {
+    write(scene, None, Lines::default(), own, &NoPictures, 300.0)
+}
+
+fn write(
+    scene: &Prepared,
+    paper: Option<PaperColour>,
+    lines: Lines,
+    own: &BTreeMap<u64, [u8; 3]>,
     pictures: &dyn Pictures,
     picture_dpi: f64,
 ) -> Result<(Vec<u8>, SvgReport)> {
@@ -74,11 +92,13 @@ pub fn paper_svg_on(
     for group in &on.groups {
         let kind = serde_json::to_value(group.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let _ = writeln!(w.out, "<g data-object=\"{}\" data-kind=\"{kind}\">", group.object);
+        let own = own.get(&group.object).map(|&rgb| hex(rgb));
         for item in &group.items {
-            let colour = colours.as_ref().and_then(|c| match line_role(group.kind, item.into()) {
+            let by_role = colours.as_ref().and_then(|c| match line_role(group.kind, item.into()) {
                 LineRole::Ink => None,
                 role => Some(role.colour("", c.each_ref().map(String::as_str))),
             });
+            let colour = own.as_deref().or(by_role);
             match item {
                 GridItem::Stroke { width, path, dashes } => {
                     w.out.push_str("<path ");

@@ -19,7 +19,7 @@ pub use pdf::{
     PdfMetadata, PdfOptions, PdfPictures, PdfReport, PdfText, paper_pdf, paper_pdf_pages, paper_pdf_pages_with, paper_pdf_pages_with_metadata,
 };
 pub use png::{DPI, MAX_PICTURE_DPI, MAX_POINTS, PICTURE_DPI, PngColour, PngOptions, PngReport, paper_png, paper_png_with};
-pub use svg::{SvgReport, paper_svg, paper_svg_on};
+pub use svg::{SvgReport, paper_svg, paper_svg_coloured, paper_svg_on};
 
 /// A coloured paper a sheet can be exported on, besides the default white (#10679). It belongs to
 /// the export: a sheet holds no colour, and nothing here is saved.

@@ -554,6 +554,7 @@ mod view_pick;
 pub(crate) mod weld;
 mod weld_export;
 mod weld_import;
+mod weld_pass_diagram;
 mod where_used;
 
 use serde::Serialize;
@@ -1047,6 +1048,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
     v.extend(weld_import::COMMANDS.iter());
+    v.extend(weld_pass_diagram::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());

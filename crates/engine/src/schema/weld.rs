@@ -2286,6 +2286,63 @@ pub enum WeldStatusKind {
     Suppressed,
     Converted,
 }
+/// One saved groove weld's section, cut square half way along it, as a picture with its passes
+/// numbered in the order they are welded. Read only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldPassDiagramParams {
+    /// The weld, by the identity weld.create returned.
+    pub id: u64,
+    /// Passes per layer, root first, to draw in place of the weld's own; not saved. At most 20
+    /// layers of at most 20 passes.
+    pub passes: Option<Vec<u32>>,
+    /// The .svg file to write; left out: the picture comes back in the reply.
+    pub path: Option<String>,
+}
+/// Where a pass diagram's layout comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WeldPassLayoutFrom {
+    /// The request's `passes`.
+    Given,
+    /// Saved with the weld.
+    Saved,
+    /// Laid by itself from the weld's size and its process, position or pass height.
+    ByItself,
+}
+/// One pass of a pass diagram.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldPassEntry {
+    /// Its number in the picture: 1 the root pass, then layer by layer, each from the same side.
+    pub number: usize,
+    /// Its layer, 1 the root's.
+    pub layer: usize,
+}
+/// What a pass diagram shows.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldPassDiagram {
+    pub id: u64,
+    /// The weld's number as shown (W3).
+    pub number: String,
+    /// Passes per layer, root first.
+    pub layout: Vec<u32>,
+    pub layout_from: WeldPassLayoutFrom,
+    /// Every pass, in the order welded.
+    pub passes: Vec<WeldPassEntry>,
+    /// How thick each of the two parts is beside the weld (mm); null where it can't be measured.
+    pub thickness_mm: [Option<f64>; 2],
+    /// The picture's width and height (mm); the joint is drawn at 1:1.
+    pub size_mm: [f64; 2],
+    /// The file written, when a path was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The picture's SVG text, when no path was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// The file a weld export writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
