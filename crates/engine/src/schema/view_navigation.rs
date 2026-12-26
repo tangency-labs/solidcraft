@@ -464,6 +464,10 @@ pub struct NavigatorParams {
     /// The Home button beside the custom navigator. Default: unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<bool>,
+    /// The world axes (X, Y and Z, named at their tips) beside the custom navigator's body.
+    /// Default: unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axes: Option<bool>,
 }
 
 /// A view navigator type.
