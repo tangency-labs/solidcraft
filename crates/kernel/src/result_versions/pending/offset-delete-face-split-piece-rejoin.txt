@@ -1,1 +1,0 @@
-offset: a healed Delete Face of a piece of a split planar face rejoins it and leaves the neighbours' split lines in place (#32212)

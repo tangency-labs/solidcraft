@@ -484,7 +484,7 @@ pub enum GrantStatus {
     Changed,
     /// No plugin of this id is installed.
     NotInstalled,
-    /// The installed plugin could not be read (the caller's file scope, a damaged package).
+    /// The app could not read the installed plugin, for example because the package is damaged.
     Unreadable,
 }
 /// What the user approved for one plugin.

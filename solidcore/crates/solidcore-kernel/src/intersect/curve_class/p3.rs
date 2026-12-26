@@ -116,7 +116,7 @@
 //!   whose stub still names `curve.curve_p2`) is [`curve_is_degenerate`] here for the one
 //!   case this file needs (an explicit tolerance).
 
-use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::curve::curve::p2::{Curve, CurveKind, CurvePieces};
 use crate::error::{ignore_status, EntityRef, Result, SolidError};
 use crate::geom::certified::{next_down, next_up};
 use crate::geom::extent1d::Extent1d;
@@ -130,6 +130,7 @@ use crate::intersect::curve_class::p1::{
     object_dimension, src_zone_tol_3d_of, xsect_tol_2d_or_3d_for_classify_pair,
     CurveClassification, CurveInterval, IntervalPosition,
 };
+use crate::intersect::curve_class::p5::contained_mid;
 use crate::intersect::curve_class::p6::{Imprint, MergeIntervalBrep, Mutable, ReadOnly};
 use crate::intersect::curve_class::p7::{edge_of, vertex_of, CoincidentMaybe};
 use crate::intersect::point_class::{
@@ -408,6 +409,64 @@ pub fn curve_is_degenerate(
     }
 }
 
+/// Not upstream (tangency-labs/solidcore#3700): the ends of `this`, an interval of a
+/// classification of `curve`, and of `mate`, the same interval of the other classification
+/// of the curve, are two points: farther apart than the larger of the tolerances they are
+/// known to (`zone_tol_3d`, the larger of the two classifications' zone tolerances, and each
+/// end's deviation, zone tolerance and object's zone tolerance, in both classifications), the
+/// rule of "One point or two" (`docs/booleans.md`). The curve
+/// classification and the proto stage treat a piece shorter than the intersection
+/// tolerance, the sum of the zone tolerances, as a point, though the proto vertices keep its
+/// two ends apart. A wall triangle of a faceted body whose corner lies 1.4e-5 below a cutting
+/// plane is crossed over 7e-7 between two of its edges, past the tolerance of 5e-7 and short
+/// of the sum: the crossing was removed, on the triangles beside it the piece of the curve
+/// past the corner edge gave its range to the crossing, which then ended 7e-7 from the point
+/// on the edge it was classified at, and the proto edge between the crossing's two proto
+/// vertices was not made. The loop was left open there. A 2D classification curve's piece,
+/// and a NaN distance, are not two points.
+///
+/// Not upstream (#32502): the ends must be farther apart than the reach by more than
+/// [`TWO_POINTS_MARGIN`] of it. Ends exactly the reach apart are one point, since either may
+/// lie where the other is, and the two lengths are then often one length read twice. Where
+/// a block's top corner lies g inside two walls of a box, the line where its top plane
+/// crosses one wall has an end piece g long, from the wall's corner edge to the foot of the
+/// corner, and that end's deviation, its distance from the corner, is g too. Read sharply,
+/// rounding chose at each corner and pose, and where it chose two points at g 1.9e-5 the
+/// union was refused. The two lengths differ by rounding alone: 1e-16 near the origin, and
+/// far from it, where the boolean moves the operands near the origin, by the rounding of
+/// that move (2.8e-11 at 1e5). The margin is far above both and far below a real gap (#3700's
+/// ends 7e-7 apart at a reach of 5e-7 are 40% past it).
+///
+/// # Errors
+///
+/// Those of the objects' zone tolerances and of evaluating `curve`.
+pub(crate) fn interval_ends_are_two_points<O: ClassObject>(
+    k: &Kernel,
+    geometry: &impl ClassGeometry<O>,
+    this: &CurveInterval<O>,
+    mate: &CurveInterval<O>,
+    curve: &Curve,
+    zone_tol_3d: f64,
+) -> Result<bool> {
+    if curve.dim() == 2 {
+        return Ok(false);
+    }
+    let mut reach = zone_tol_3d;
+    for pc in [&this.start, &this.end, &mate.start, &mate.end] {
+        reach = reach
+            .max(pc.deviation())
+            .max(pc.src_zone_tol_3d())
+            .max(pc.obj_zone_tol_3d(k, geometry)?);
+    }
+    let start = curve.evaluate_point(k, this.interval.min())?;
+    let end = curve.evaluate_point(k, this.interval.max())?;
+    Ok(start.distance(end) > reach * (1.0 + TWO_POINTS_MARGIN))
+}
+
+/// How far past their reach two ends of a short piece must lie, as a fraction of the reach,
+/// to be two points ([`interval_ends_are_two_points`]): ends at the reach are one point.
+const TWO_POINTS_MARGIN: f64 = 1.0e-3;
+
 // ---- helpers ------------------------------------------------------------------------------
 
 fn unresolved(op: &'static str) -> SolidError {
@@ -440,8 +499,11 @@ fn half_ends<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Resul
 /// runs along, where its two ends say. An end classified to a half is on it; an end at a
 /// vertex is on each half that vertex ends (the split vertex ends both). The interval
 /// runs along the one half both its ends are on. `None` where the ends leave it open: an
-/// end on neither half (in a face, say), both ends at vertices of both halves (a closed
-/// edge), or ends on different halves (a curve that doubles back past the split).
+/// end on neither half (in a face, say), ends on different halves (a curve that doubles
+/// back past the split), or any ends when the old edge was closed. The two halves of a
+/// closed edge share both their vertices, and an end at the edge's own vertex, where its
+/// parameter range starts and ends, is on both halves but is classified to only one of
+/// them, by its parameter: it may name the half the interval does not run along (#32351).
 fn half_between<O: ClassObject>(
     start: &PointClassification<O>,
     end: &PointClassification<O>,
@@ -454,6 +516,9 @@ fn half_between<O: ClassObject>(
             _ => false,
         };
     let [first, second] = halves;
+    if second.1.iter().all(|v| v.is_some() && first.1.contains(v)) {
+        return None;
+    }
     match (
         on(start, first) && on(end, first),
         on(start, second) && on(end, second),
@@ -2043,7 +2108,25 @@ impl<O: ClassObject> CurveClassification<O> {
                 if coin == Coincident::No && self.size() > 1 {
                     let curve = cc_curve(self, geometry, OP_CLEANUP)?;
                     let ivl = self.at(ii)?.interval;
-                    if curve_is_degenerate(k, Some(curve), &ivl, xsect_tol_3d)? {
+                    let two_points = if curve_is_degenerate(k, Some(curve), &ivl, xsect_tol_3d)? {
+                        Some(interval_ends_are_two_points(
+                            k,
+                            geometry,
+                            self.at(ii)?,
+                            other.at(ii)?,
+                            curve,
+                            src_zone_tol_3d.max(other.src_zone_tol_3d()),
+                        )?)
+                    } else {
+                        None
+                    };
+                    // Not upstream (tangency-labs/solidcore#3700): a piece whose ends are two
+                    // points is kept when it lies inside both objects
+                    // (`interval_ends_are_two_points`)
+                    let kept = two_points == Some(true)
+                        && contained_mid(self.at(ii)?.mid.point_class())
+                        && contained_mid(other.at(ii)?.mid.point_class());
+                    if two_points.is_some() && !kept {
                         coin = Coincident::Yes;
                         // Have to set eEndOfCM: doesn't matter except at ends of CC.
                         end_of_cm = if ii == 0 {
@@ -2051,6 +2134,22 @@ impl<O: ClassObject> CurveClassification<O> {
                         } else {
                             IntervalPosition::Start
                         };
+                        // Not upstream (tangency-labs/solidcore#3700): an end piece whose ends
+                        // are two points is cut off at the curve's end. Upstream's squeeze
+                        // gives its range to the neighbour, whose end then lies at the curve's
+                        // end, farther than its tolerance from the point it is classified at.
+                        // A closed curve's ends are one point, its last end set to its first
+                        // start after the merge, so its end pieces keep upstream's squeeze.
+                        if two_points == Some(true)
+                            && (ii == 0 || ii + 1 == self.size())
+                            && !curve.is_closed(k, &curve.natural_interval(), xsect_tol_3d)?
+                        {
+                            if ii == 0 {
+                                end_of_cm = IntervalPosition::Start;
+                            } else if ii + 1 == self.size() {
+                                end_of_cm = IntervalPosition::End;
+                            }
+                        }
 
                         // If Start and End are on different objects, set both to be the
                         // lower-dimensionality object.
@@ -3183,10 +3282,15 @@ fn piece_within_band(
     band: f64,
 ) -> Result<bool> {
     // written so that a NaN bound refuses
-    Ok(
-        pieces_apart_bound(k, curve, interval, edge_curve, edge_params, band)?
-            .is_some_and(|d| d < band),
-    )
+    Ok(pieces_apart_bound(
+        k,
+        &Pieces::of(curve),
+        interval,
+        &Pieces::of(edge_curve),
+        edge_params,
+        band,
+    )?
+    .is_some_and(|d| d < band))
 }
 
 /// A piece of a curve enclosed about its chord `[a, b]`: every point of the piece within
@@ -3210,6 +3314,23 @@ impl Tube {
             b: self.a,
             eb: self.ea,
             rho: self.rho,
+        }
+    }
+}
+
+/// A curve whose pieces [`piece_tube`] encloses, one after another.
+#[derive(Clone, Copy)]
+struct Pieces<'c> {
+    curve: &'c Curve,
+    /// The curve's certified control points ([`Curve::pieces`]), where it has them.
+    hulls: Option<CurvePieces<'c>>,
+}
+
+impl<'c> Pieces<'c> {
+    fn of(curve: &'c Curve) -> Self {
+        Self {
+            curve,
+            hulls: curve.pieces(),
         }
     }
 }
@@ -3256,8 +3377,13 @@ const CRV_ON_SURF_TUBE_PIECES: usize = 256;
 /// # Errors
 ///
 /// Those of the end evaluations, of the surface's copy and of the enclosure.
-fn piece_tube(k: &Kernel, curve: &Curve, interval: &Extent1d, tol: f64) -> Result<Option<Tube>> {
-    if let Some(points) = curve.piece_hull_points(interval) {
+fn piece_tube(
+    k: &Kernel,
+    &Pieces { curve, hulls }: &Pieces<'_>,
+    interval: &Extent1d,
+    tol: f64,
+) -> Result<Option<Tube>> {
+    if let Some(points) = hulls.and_then(|h| h.hull_points(interval)) {
         let (Some(&(a, ea)), Some(&(b, eb))) = (points.first(), points.last()) else {
             return Ok(None);
         };
@@ -3363,9 +3489,9 @@ fn chord_line(a: Point3, b: Point3, t0: f64, t1: f64, dim: u64) -> Option<Curve>
 /// Those of [`piece_tube`].
 fn pieces_apart_bound(
     k: &Kernel,
-    curve: &Curve,
+    curve: &Pieces<'_>,
     interval: &Extent1d,
-    other: &Curve,
+    other: &Pieces<'_>,
     other_params: [f64; 2],
     tol: f64,
 ) -> Result<Option<f64>> {
@@ -3438,11 +3564,12 @@ pub(crate) fn curve_runs_along(
     let mut pending = vec![(t0, t1, s0, s1)];
     let mut bounded = 0_usize;
     let mut circle_pair: Option<Option<CoplanarCircles>> = None;
+    let (mine, theirs) = (Pieces::of(curve), Pieces::of(other));
     while let Some((t0, t1, s0, s1)) = pending.pop() {
         let piece = Extent1d::from_min_max(t0, t1);
         // written so that a NaN bound refuses; two coplanar circles' arcs are proved in closed
         // form when their chords' enclosures are not tight enough
-        if pieces_apart_bound(k, curve, &piece, other, [s0, s1], tol)?.is_some_and(|d| d < tol)
+        if pieces_apart_bound(k, &mine, &piece, &theirs, [s0, s1], tol)?.is_some_and(|d| d < tol)
             || circle_pair
                 .get_or_insert_with(|| CoplanarCircles::prepare(curve, other, tol))
                 .as_mut()
@@ -4302,12 +4429,13 @@ fn run_along_gap_bound(
     let reversed =
         start.distance(other.evaluate_point(k, u1)?) < start.distance(other.evaluate_point(k, u0)?);
     let (s0, s1) = if reversed { (u1, u0) } else { (u0, u1) };
+    let (mine, theirs) = (Pieces::of(curve), Pieces::of(other));
     let bound = |t0: f64, t1: f64, s0: f64, s1: f64| -> Result<Option<f64>> {
         let b = pieces_apart_bound(
             k,
-            curve,
+            &mine,
             &Extent1d::from_min_max(t0, t1),
-            other,
+            &theirs,
             [s0, s1],
             tol,
         )?;
@@ -4628,6 +4756,48 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
     interval: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
+    let target = |short| {
+        let closed = closed_edge(geometry, edge)?;
+        if short && !closed {
+            return Ok(None);
+        }
+        Ok(Some((edge_interval(geometry, edge)?, closed)))
+    };
+    let runs = curve_matches_edge(k, (curve, interval), edge_crv, target, tol)?;
+    if runs {
+        k.work_counters.add_curved_edge_run();
+    }
+    Ok(runs)
+}
+
+/// Prove that a trimmed curve stays within `tol` of a trimmed edge. The drops of
+/// its ends choose the stretch, and [`curve_runs_along`] proves the whole pair on enclosures.
+/// If the ends of a short piece drop onto the same point of an open edge, that point is
+/// used in the proof.
+/// `closed` says the edge has one vertex at both ends, so a stretch may pass through its seam.
+///
+/// # Errors
+///
+/// Errors from evaluating the curves, dropping points, or bounding the curve pieces.
+pub fn curve_within_edge(
+    k: &Kernel,
+    curve: (&Curve, &Extent1d),
+    (edge_crv, edge_ivl): (&Curve, &Extent1d),
+    closed: bool,
+    tol: f64,
+) -> Result<bool> {
+    curve_matches_edge(k, curve, edge_crv, |_| Ok(Some((*edge_ivl, closed))), tol)
+}
+
+/// Resolve the target only after measuring the distance between the curve ends. The
+/// classifier can decline a short open run before it needs the edge interval.
+fn curve_matches_edge(
+    k: &Kernel,
+    (curve, interval): (&Curve, &Extent1d),
+    edge_crv: &Curve,
+    target: impl FnOnce(bool) -> Result<Option<(Extent1d, bool)>>,
+    tol: f64,
+) -> Result<bool> {
     let ends = [
         curve.evaluate_point(k, interval.min())?,
         curve.evaluate_point(k, interval.max())?,
@@ -4637,31 +4807,27 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
     if apart.is_nan() {
         return Ok(false);
     }
-    let closed = closed_edge(geometry, edge)?;
-    if apart <= tol {
-        // one point: the piece runs along the edge only all the way round a closed one
-        let runs = closed
-            && curve_runs_along(
-                k,
-                curve,
-                interval,
-                edge_crv,
-                &edge_interval(geometry, edge)?,
-                tol,
-            )?;
-        if runs {
-            k.work_counters.add_curved_edge_run();
-        }
-        return Ok(runs);
+    let short = apart <= tol;
+    let Some((edge_ivl, closed)) = target(short)? else {
+        return Ok(false);
+    };
+    if short && closed {
+        // Close ends on a closed edge can bound a loop.
+        return curve_runs_along(k, curve, interval, edge_crv, &edge_ivl, tol);
     }
     let mut params = [0.0; 2];
     for (p, s) in ends.into_iter().zip(params.iter_mut()) {
-        let Some((_, param)) = drop_onto_edge(k, geometry, (edge, edge_crv), p, tol)? else {
+        let drop =
+            edge_crv.drop_point(k, &edge_ivl, p, None, tol, None, SolverOperation::Minimize)?;
+        if !drop.success {
             return Ok(false);
-        };
-        *s = param;
+        }
+        *s = drop.parameter;
     }
     let [s0, s1] = params;
+    if short && !closed && s0.is_finite() && s0 == s1 {
+        return piece_within_band(k, curve, interval, edge_crv, params, tol);
+    }
     // written so that a NaN parameter refuses
     if !(s0 < s1 || s1 < s0) {
         return Ok(false);
@@ -4675,10 +4841,7 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
         tol,
     )?;
     if !runs && closed {
-        runs = runs_through_seam(k, geometry, (edge, edge_crv), curve, interval, params, tol)?;
-    }
-    if runs {
-        k.work_counters.add_curved_edge_run();
+        runs = runs_through_seam(k, (edge_crv, &edge_ivl), curve, interval, params, tol)?;
     }
     Ok(runs)
 }
@@ -4775,8 +4938,8 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
     Ok(gap.filter(|&g| g <= ball))
 }
 
-/// Not upstream (WR-305): whether `curve` over `interval` runs along the closed edge handle
-/// `edge` (its two ends one vertex, [`closed_edge`]), whose curve is `edge_crv`, through the
+/// Not upstream (WR-305): whether `curve` over `interval` runs along the closed edge with curve
+/// `edge_crv` and interval `edge_ivl`, through the
 /// edge's parameter seam, its ends dropping onto the edge at `[s0, s1]` (see
 /// [`curve_piece_runs_along_edge`], "A closed edge"): with a drop at one end of the edge's
 /// interval taken at its other end, or cut at the seam. `false` for a failed drop of the
@@ -4784,17 +4947,15 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
 ///
 /// # Errors
 ///
-/// An unresolved handle; those of the evaluations and of the drops.
-fn runs_through_seam<O: ClassObject>(
+/// Those of the evaluations and of the drops.
+fn runs_through_seam(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
-    (edge, edge_crv): (O, &Curve),
+    (edge_crv, edge_ivl): (&Curve, &Extent1d),
     curve: &Curve,
     interval: &Extent1d,
     [s0, s1]: [f64; 2],
     tol: f64,
 ) -> Result<bool> {
-    let edge_ivl = edge_interval(geometry, edge)?;
     let (e0, e1) = (edge_ivl.min(), edge_ivl.max());
     let (t0, t1) = (interval.min(), interval.max());
     // an end that drops onto the seam is at either end of the edge's interval
@@ -4962,6 +5123,33 @@ mod tests {
             ivl.interval = Extent1d::from_min_max(w[0], w[1]);
         }
         (geo, cc)
+    }
+
+    #[test]
+    fn nan_curve_ends_skip_the_edge_lookup() {
+        let k = Kernel::default();
+        let (geometry, _) = setup(&k, &[0.0, 1.0]);
+        let missing_edge = H(1, ClassObjectKind::Edge);
+        let edge_curve = &geometry.0[0];
+        let curve = Curve::from(Line::from_points(
+            Point3::new(-f64::MAX, 0.0, 0.0),
+            Point3::new(f64::MAX, 0.0, 0.0),
+            3,
+        ));
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let a = curve.evaluate_point(&k, interval.min()).unwrap();
+        let b = curve.evaluate_point(&k, interval.max()).unwrap();
+        assert!(a.distance(b).is_nan());
+        let runs = curve_piece_runs_along_edge(
+            &k,
+            &geometry,
+            (missing_edge, edge_curve),
+            &curve,
+            &interval,
+            1e-5,
+        )
+        .unwrap();
+        assert!(!runs);
     }
 
     #[test]
@@ -5733,6 +5921,82 @@ mod tests {
             many <= 6 * few.max(1),
             "{few} polls for 8 intervals, {many} for 32"
         );
+    }
+
+    /// #32351: a curve runs once round a cylinder's rim, a closed edge, in two intervals that
+    /// meet a third of the way round. Their other ends are at the rim's own vertex, which is
+    /// on the rim at both ends of its parameter range, and each is classified with the
+    /// parameter of the other interval's side. The split at the meeting point leaves two
+    /// pieces with the same two vertices; each interval is on the piece its middle is on,
+    /// not on the piece its end's parameter names.
+    #[test]
+    fn splitting_a_closed_edge_puts_each_interval_on_the_piece_it_runs_along() {
+        let mut k = Kernel::default();
+        let mut brep = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            12.2,
+            32.0,
+        )
+        .expect("cylinder");
+        brep.set_editing_enabled(true);
+        let rim = crate::topology::brep::p1::edges(&brep, None)
+            .expect("edges")
+            .into_iter()
+            .find(|&e| {
+                let start = topo_edge::start_vertex(&brep, e).expect("vertex");
+                start.is_some() && start == topo_edge::end_vertex(&brep, e).expect("vertex")
+            })
+            .expect("a rim");
+        let span = topo_edge::interval(&brep, rim).expect("interval");
+        let curve = topo_edge::curve(&brep, rim)
+            .expect("curve")
+            .expect("a curve")
+            .copy(&k)
+            .expect("copy");
+        let meet = span.evaluate(1.0 / 3.0);
+        let mut geo = EditedBox {
+            brep,
+            curve,
+            records: crate::topology::topology::NotifyRecords::default(),
+            attributes: crate::geom::attribute::AttributeStore::default(),
+        };
+        let whole = T::Entity(EntityRef::Edge(rim));
+        let mut cc = CurveClassification::<T>::new(&k);
+        cc.set_curve(Some(T::Curve), false);
+        cc.set_size(&k, 2).expect("size");
+        let pieces = [(span.min(), meet), (meet, span.max())];
+        for (i, (from, to)) in pieces.into_iter().enumerate() {
+            let ivl = cc.at_mut(i).expect("interval");
+            ivl.interval = Extent1d::from_min_max(from, to);
+            let (start, end) = if i == 0 {
+                (span.max(), meet)
+            } else {
+                (meet, span.min())
+            };
+            for pc in [&mut ivl.start, &mut ivl.mid, &mut ivl.end] {
+                pc.set_class_object(PointClassType::Edge, Some(whole));
+            }
+            ivl.start.set_t_param(start, false);
+            ivl.end.set_t_param(end, false);
+        }
+
+        cc.merge_point_class_mut(&mut k, &mut geo, 1, None, None)
+            .expect("merge");
+
+        for (i, (from, to)) in pieces.into_iter().enumerate() {
+            let Some(T::Entity(EntityRef::Edge(piece))) = cc.at(i).expect("interval").mid.object()
+            else {
+                panic!("interval {i} is on no edge");
+            };
+            let on = topo_edge::interval(&geo.brep, piece).expect("interval");
+            assert!(
+                (on.min() - from).abs() < 1e-9 && (on.max() - to).abs() < 1e-9,
+                "interval {i}, {from} to {to}, is on the piece from {} to {}",
+                on.min(),
+                on.max()
+            );
+        }
     }
 
     /// The curve `(x1 - len (1 - t), curv (len (1 - t))^2 / 2, 1)` over `[0, 1]`: a parabola
@@ -6756,12 +7020,16 @@ mod tests {
         assert_eq!(ivl.end.point_class(), PointClassType::Unknown);
     }
 
-    /// #30044: when `cleanup_and_validate` collapses a degenerate interval and one side picks
-    /// Start or End by strictly lower topology dimension while the partner ties in dimension
-    /// (for instance both ends on the same face at two distinct UV points), the tied partner
-    /// copies the same end so the surviving boundary stays a matched curve-parameter pair.
-    #[test]
-    fn cleanup_degenerate_interval_keeps_matched_partner_end() {
+    /// The two classifications of `cleanup_degenerate_interval_*`: a circle arc of radius 5e-4
+    /// and sweep 3.6 degrees, split at its middle into two pieces whose ends are
+    /// 2 * 5e-4 * sin(0.9 deg) = 1.5707e-5 apart, shorter than `xsect_tol_3d` (the sum of the
+    /// zone tolerances) at both tolerances used. `a` lies on a face with an edge, a vertex and an
+    /// edge at its boundaries; `b` lies on another face at four distinct UV points. Both
+    /// classifications get `zone_tol` and the pair is cleaned (`b` first for `swap`).
+    fn cleaned_partner_pair(
+        zone_tol: f64,
+        swap: bool,
+    ) -> (CurveClassification<H>, CurveClassification<H>, Extent1d) {
         use crate::curve::ellipse::{Ellipse, EllipseOptions};
         use crate::math::Point2;
         let mut k = Kernel::default();
@@ -6783,7 +7051,6 @@ mod tests {
         let f0 = crate::topology::brep::p1::faces(&brep, None).expect("faces")[0];
         let f1 = crate::topology::brep::p1::faces(&brep, None).expect("faces")[1];
 
-        // Circle arc of radius 5e-4, split at mid so the first sub-interval is ~1.5e-5 (< 2e-5).
         let arc = Curve::from(
             Ellipse::new_circle(
                 &k,
@@ -6809,98 +7076,147 @@ mod tests {
         let f0_h = geo.handle(EntityRef::Face(f0));
         let f1_h = geo.handle(EntityRef::Face(f1));
 
-        let build_pair = |swap: bool| {
-            let mut a = CurveClassification::<H>::new(&k);
-            a.set_curve(Some(curve_h), false);
-            a.set_face(Some(f0_h));
-            a.set_src_zone_tol_3d(1.0e-5);
-            a.set_size(&k, 2).expect("size");
-            a.at_mut(0).expect("i0").interval = Extent1d::from_min_max(nat.min(), mid);
-            a.at_mut(0)
-                .expect("i0")
-                .start
-                .set_class_object(PointClassType::Edge, Some(e_h));
-            a.at_mut(0)
-                .expect("i0")
-                .mid
-                .set_class_object(PointClassType::Face, Some(f0_h));
-            a.at_mut(0)
-                .expect("i0")
-                .end
-                .set_class_object(PointClassType::Vertex, Some(v_h));
-            a.at_mut(1).expect("i1").interval = Extent1d::from_min_max(mid, nat.max());
-            a.at_mut(1)
-                .expect("i1")
-                .start
-                .set_class_object(PointClassType::Vertex, Some(v_h));
-            a.at_mut(1)
-                .expect("i1")
-                .mid
-                .set_class_object(PointClassType::Face, Some(f0_h));
-            a.at_mut(1)
-                .expect("i1")
-                .end
-                .set_class_object(PointClassType::Edge, Some(e_h));
+        let mut a = CurveClassification::<H>::new(&k);
+        a.set_curve(Some(curve_h), false);
+        a.set_face(Some(f0_h));
+        a.set_src_zone_tol_3d(zone_tol);
+        a.set_size(&k, 2).expect("size");
+        a.at_mut(0).expect("i0").interval = Extent1d::from_min_max(nat.min(), mid);
+        a.at_mut(0)
+            .expect("i0")
+            .start
+            .set_class_object(PointClassType::Edge, Some(e_h));
+        a.at_mut(0)
+            .expect("i0")
+            .mid
+            .set_class_object(PointClassType::Face, Some(f0_h));
+        a.at_mut(0)
+            .expect("i0")
+            .end
+            .set_class_object(PointClassType::Vertex, Some(v_h));
+        a.at_mut(1).expect("i1").interval = Extent1d::from_min_max(mid, nat.max());
+        a.at_mut(1)
+            .expect("i1")
+            .start
+            .set_class_object(PointClassType::Vertex, Some(v_h));
+        a.at_mut(1)
+            .expect("i1")
+            .mid
+            .set_class_object(PointClassType::Face, Some(f0_h));
+        a.at_mut(1)
+            .expect("i1")
+            .end
+            .set_class_object(PointClassType::Edge, Some(e_h));
 
-            let mut b = CurveClassification::<H>::new(&k);
-            b.set_curve(Some(curve_h), false);
-            b.set_face(Some(f1_h));
-            b.set_src_zone_tol_3d(1.0e-5);
-            b.set_size(&k, 2).expect("size");
-            b.at_mut(0).expect("i0").interval = Extent1d::from_min_max(nat.min(), mid);
-            b.at_mut(0)
-                .expect("i0")
-                .start
-                .set_class_object(PointClassType::Face, Some(f1_h));
-            b.at_mut(0)
-                .expect("i0")
-                .start
-                .set_uv_param(Point2::new(0.1, 0.2));
-            b.at_mut(0)
-                .expect("i0")
-                .mid
-                .set_class_object(PointClassType::Face, Some(f1_h));
-            b.at_mut(0)
-                .expect("i0")
-                .end
-                .set_class_object(PointClassType::Face, Some(f1_h));
-            b.at_mut(0)
-                .expect("i0")
-                .end
-                .set_uv_param(Point2::new(0.3, 0.4));
-            b.at_mut(1).expect("i1").interval = Extent1d::from_min_max(mid, nat.max());
-            b.at_mut(1)
-                .expect("i1")
-                .start
-                .set_class_object(PointClassType::Face, Some(f1_h));
-            b.at_mut(1)
-                .expect("i1")
-                .start
-                .set_uv_param(Point2::new(0.3, 0.4));
-            b.at_mut(1)
-                .expect("i1")
-                .mid
-                .set_class_object(PointClassType::Face, Some(f1_h));
-            b.at_mut(1)
-                .expect("i1")
-                .end
-                .set_class_object(PointClassType::Face, Some(f1_h));
-            b.at_mut(1)
-                .expect("i1")
-                .end
-                .set_uv_param(Point2::new(0.5, 0.6));
+        let mut b = CurveClassification::<H>::new(&k);
+        b.set_curve(Some(curve_h), false);
+        b.set_face(Some(f1_h));
+        b.set_src_zone_tol_3d(zone_tol);
+        b.set_size(&k, 2).expect("size");
+        b.at_mut(0).expect("i0").interval = Extent1d::from_min_max(nat.min(), mid);
+        b.at_mut(0)
+            .expect("i0")
+            .start
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(0)
+            .expect("i0")
+            .start
+            .set_uv_param(Point2::new(0.1, 0.2));
+        b.at_mut(0)
+            .expect("i0")
+            .mid
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(0)
+            .expect("i0")
+            .end
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(0)
+            .expect("i0")
+            .end
+            .set_uv_param(Point2::new(0.3, 0.4));
+        b.at_mut(1).expect("i1").interval = Extent1d::from_min_max(mid, nat.max());
+        b.at_mut(1)
+            .expect("i1")
+            .start
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(1)
+            .expect("i1")
+            .start
+            .set_uv_param(Point2::new(0.3, 0.4));
+        b.at_mut(1)
+            .expect("i1")
+            .mid
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(1)
+            .expect("i1")
+            .end
+            .set_class_object(PointClassType::Face, Some(f1_h));
+        b.at_mut(1)
+            .expect("i1")
+            .end
+            .set_uv_param(Point2::new(0.5, 0.6));
 
-            if swap {
-                b.cleanup_and_validate(&k, &geo, &mut a).expect("cleanup");
-                (a, b)
-            } else {
-                a.cleanup_and_validate(&k, &geo, &mut b).expect("cleanup");
-                (a, b)
-            }
-        };
+        if swap {
+            b.cleanup_and_validate(&k, &geo, &mut a).expect("cleanup");
+        } else {
+            a.cleanup_and_validate(&k, &geo, &mut b).expect("cleanup");
+        }
+        (a, b, nat)
+    }
 
+    /// tangency-labs/solidcore#3700: at zone tolerances of 1e-5 the two pieces of
+    /// `cleaned_partner_pair` are degenerate (1.5707e-5, under the sum 2e-5) but their ends are
+    /// two points (farther apart than every tolerance they carry, 1e-5), and their middles lie on
+    /// a face in both classifications, so `cleanup_and_validate` keeps both pieces with their
+    /// ends where they were ("One point or two", `docs/booleans.md`).
+    #[test]
+    fn cleanup_degenerate_interval_keeps_matched_partner_end() {
+        use crate::math::Point2;
+        // The rule's premise in closed form: the pieces' ends lie between the larger tolerance
+        // (1e-5) and the sum of the tolerances (2e-5).
+        let chord = 2.0 * 5.0e-4 * det::sin(0.9_f64.to_radians());
+        assert!(chord > 1.0e-5 && chord < 2.0e-5, "chord {chord}");
         for swap in [false, true] {
-            let (a, b) = build_pair(swap);
+            let (a, b, nat) = cleaned_partner_pair(1.0e-5, swap);
+            let mid = nat.mid();
+            assert_eq!(a.size(), 2);
+            assert_eq!(b.size(), 2);
+            for cc in [&a, &b] {
+                assert_eq!(
+                    cc.at(0).expect("i0").interval,
+                    Extent1d::from_min_max(nat.min(), mid)
+                );
+                assert_eq!(
+                    cc.at(1).expect("i1").interval,
+                    Extent1d::from_min_max(mid, nat.max())
+                );
+            }
+            let a0 = a.at(0).expect("i0");
+            let a1 = a.at(1).expect("i1");
+            assert_eq!(a0.start.point_class(), PointClassType::Edge);
+            assert_eq!(a0.end.point_class(), PointClassType::Vertex);
+            assert_eq!(a1.start.point_class(), PointClassType::Vertex);
+            assert_eq!(a1.end.point_class(), PointClassType::Edge);
+            let b0 = b.at(0).expect("i0");
+            let b1 = b.at(1).expect("i1");
+            assert_eq!(b0.start.uv_param(), Point2::new(0.1, 0.2));
+            assert_eq!(b0.end.uv_param(), Point2::new(0.3, 0.4));
+            assert_eq!(b1.start.uv_param(), Point2::new(0.3, 0.4));
+            assert_eq!(b1.end.uv_param(), Point2::new(0.5, 0.6));
+        }
+    }
+
+    /// #30044: when `cleanup_and_validate` collapses a degenerate interval and one side picks
+    /// Start or End by strictly lower topology dimension while the partner ties in dimension
+    /// (for instance both ends on the same face at two distinct UV points), the tied partner
+    /// copies the same end so the surviving boundary stays a matched curve-parameter pair. At
+    /// zone tolerances of 2e-5 the pieces' ends (1.5707e-5 apart) are one point, so the squeeze
+    /// collapses the first piece (tangency-labs/solidcore#3700).
+    #[test]
+    fn cleanup_degenerate_interval_one_point_keeps_matched_partner_end() {
+        use crate::math::Point2;
+        for swap in [false, true] {
+            let (a, b, _) = cleaned_partner_pair(2.0e-5, swap);
             assert_eq!(a.size(), 1);
             assert_eq!(b.size(), 1);
             assert_eq!(

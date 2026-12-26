@@ -62,7 +62,7 @@ const PAIRS: [(f64, f64); 18] = [
     (0.7, -9.0),
 ];
 
-const UNARY: [&str; 24] = [
+const UNARY: [&str; 26] = [
     "sin",
     "cos",
     "sin_cos.0",
@@ -87,6 +87,8 @@ const UNARY: [&str; 24] = [
     "cbrt",
     "sqrt",
     "powi2",
+    "erfc",
+    "ln_gamma",
 ];
 
 const BINARY: [&str; 5] = ["atan2", "powf", "hypot", "log", "powi"];
@@ -117,6 +119,8 @@ fn unary(name: &str, x: f64) -> Option<f64> {
         "cbrt" => det::cbrt(x),
         "sqrt" => det::sqrt(x),
         "powi2" => det::powi(x, 2),
+        "erfc" => det::erfc(x),
+        "ln_gamma" => det::ln_gamma(x),
         _ => return None,
     })
 }
@@ -227,7 +231,7 @@ fn print_table() {
 
 // The table from `print_table` (x86_64 Linux, libm 0.2.16), four values to a line.
 #[rustfmt::skip]
-const UNARY_BITS: [[u64; 22]; 24] = [
+const UNARY_BITS: [[u64; 22]; 26] = [
     // sin
     [
         0x0000000000000000, 0x8000000000000000, 0x0000000000000001, 0x01a56e1fc2f8f359,
@@ -444,6 +448,24 @@ const UNARY_BITS: [[u64; 22]; 24] = [
         0x4911efc659cf7d4c, 0x3fb70a3d70a3d70a, 0x4019000000000000, 0x412e848000000000,
         0x7ff0000000000000, 0x3fefffffffffb9a2,
     ],
+    // erfc
+    [
+        0x3ff0000000000000, 0x3ff0000000000000, 0x3ff0000000000000, 0x3ff0000000000000,
+        0x3feffffff9f12ae0, 0x3fec66b42bb6099a, 0x3fdeb02147ce245c, 0x3fd1116cf45a523c,
+        0x3fc4226162fbddd5, 0x3f9af3e96ff0126b, 0x3f7328f5ec350e67, 0x3ee29d58448397f0,
+        0x36a7d8a7f2a8a2d0, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+        0x0000000000000000, 0x3ff5420e22077a84, 0x3ffffe5547a64df5, 0x4000000000000000,
+        0x0000000000000000, 0x3fc4226162fc1840,
+    ],
+    // ln_gamma
+    [
+        0x7ff0000000000000, 0x7ff0000000000000, 0x40874385446d71c3, 0x4085963447f87fb5,
+        0x40326bb1bb9c8a88, 0x4002058e35f3deed, 0x3fe250d048e7a1bd, 0x3fc54c87f5de5789,
+        0x0000000000000000, 0xbfbdabdf1a1d104e, 0x0000000000000000, 0x3fea7c795ea35deb,
+        0x40299a8921a7f7d0, 0x40767225b4879463, 0x40aed362888de387, 0x416871921236750d,
+        0x44da49c2d568d5d1, 0x3ff76ffc1f04debc, 0xbfaccbf9f5ed0f20, 0x7ff0000000000000,
+        0x7ff0000000000000, 0x3d644efb432d1310,
+    ],
 ];
 #[rustfmt::skip]
 const BINARY_BITS: [[u64; 18]; 5] = [
@@ -488,3 +510,25 @@ const BINARY_BITS: [[u64; 18]; 5] = [
         0xc0a1160000000000, 0x4038c7eb2c93fcc8,
     ],
 ];
+
+/// `sin_cos` is `sin` and `cos` with one argument reduction, bit for bit: callers that need both
+/// call it instead of the two (hidden lines evaluate arcs and turned surfaces this way), and must
+/// get the same points. Every argument the table checks, and a dense sweep over the angles a
+/// curve or surface parameter takes, with the far reductions too.
+#[test]
+fn sin_cos_is_sin_and_cos() {
+    let mut args: Vec<f64> = ARGS.to_vec();
+    for k in 0..200_000_i32 {
+        let x = f64::from(k - 100_000) * 1.000_123_456_7e-4;
+        args.extend([x, x * 1e3, x * 1e9, std::f64::consts::FRAC_PI_4 * x]);
+    }
+    for x in args {
+        let (s, c) = det::sin_cos(x);
+        for (got, want, what) in [(s, det::sin(x), "sin"), (c, det::cos(x), "cos")] {
+            assert!(
+                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                "{what} of {x:e}: sin_cos gives {got:e}, {what} {want:e}"
+            );
+        }
+    }
+}

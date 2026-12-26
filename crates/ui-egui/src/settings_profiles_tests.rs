@@ -50,10 +50,16 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
     // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
     // Navigation preferences; 121 -> 122 because sketch_state_marks ((-) and (+) before sketch
-    // names) is one more portable Sketch preference.
+    // names) is one more portable Sketch preference; 122 -> 124 because browser_indent_guides and
+    // browser_color_tabs (#27671) are two more portable Layout preferences.
+    // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
+    // 125 -> 126 because the Keep level key (level_key, #29141) is one more portable Navigation preference.
+    // 126 -> 127 because radial_tools adds one portable Navigation preference (the radial menu tool lists).
+    // Count against the independent list below so adding two portable settings in separate
+    // changes cannot leave the same stale count in both tests.
     assert_eq!(
         keys.len(),
-        122,
+        expected_profile_keys().len(),
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -61,12 +67,14 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "maya_horizontal_zoom",
         "mouse_gestures",
         "radial_context_menu",
+        "radial_tools",
         "zoom_reverse",
         "theme",
         "theme_day",
         "theme_night",
         "ui_scale",
         "ui_font",
+        "navigator_position",
         "navigator_style",
         "navigator_turn_around",
         "nav_bridge_enabled",
@@ -819,14 +827,16 @@ fn general_profile_row_rename_keeps_validation_and_unchanged_name_noop() {
     }
 }
 
-#[test]
-fn profile_keys_cover_the_current_portable_preferences() {
-    let expected = [
+fn expected_profile_keys() -> &'static [&'static str] {
+    &[
         "arcball_orbit",
         "arcball_sensitivity",
         "browser_bodies_folders",
+        "browser_color_tabs",
         "browser_eye_left",
+        "browser_indent_guides",
         "browser_scroll_wheel",
+        "catia_edge_roll",
         "center_arc_follows_cursor",
         "color_vision",
         "command_search_centred",
@@ -853,6 +863,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "keyboard_profile",
         "language",
         "layout",
+        "level_key",
         "line_drag_draws_one",
         "line_hover_tangent_arc",
         "live_panel_drag_preview",
@@ -869,6 +880,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "nav_button_map",
         "navigation_bar",
         "navigator_fit",
+        "navigator_position",
         "navigator_style",
         "navigator_turn_around",
         "orbit_around",
@@ -881,6 +893,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "project_options_dialog",
         "quick_measure",
         "radial_context_menu",
+        "radial_tools",
         "ribbon_click_ends_tool",
         "ribbon_help",
         "ribbon_icon_grid",
@@ -944,7 +957,12 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "zoom_reverse",
         "zoom_stop_at_model",
         "zoom_to_cursor",
-    ];
+    ]
+}
+
+#[test]
+fn profile_keys_cover_the_current_portable_preferences() {
+    let expected = expected_profile_keys();
     let mut actual: Vec<_> = keys().collect();
     actual.sort_unstable();
     // Test change: one more portable key, show_design_view_switcher, the setting the owner asked for.
@@ -959,7 +977,13 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
     // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
-    assert_eq!(expected.len(), 122);
+    // Test change: two more portable keys, browser_indent_guides and browser_color_tabs (#27671).
+    // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
+    // Test change: one more portable key, level_key.
+    // Test change: one more portable key, radial_tools.
+    // Test change: the independent inventory also checks the count above. Require every key
+    // exactly once, in order, even if a duplicate were added to both lists.
+    assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(actual, expected);
 }
 
@@ -1205,6 +1229,35 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     broken["view_navigator"] = json!({"texture": "glossy", "arrows": "yes", "home": true, "extra": 1});
     assert_eq!(sanitize(&broken).unwrap()["view_navigator"], json!({"home": true}), "only what this version reads");
     assert_eq!(checked["preferences"]["navigator_style"], "custom");
+}
+
+/// A profile file that holds only a few settings, such as a shared view navigator, changes only
+/// those: the keyboard shortcuts, the toolbar and the S box favourites it doesn't hold stay as
+/// they are. One that holds them, even empty, still sets them.
+#[test]
+fn a_profile_without_shortcuts_toolbar_or_favourites_leaves_them_alone() {
+    let mut h = Harness::new();
+    crate::keymap::bind(&mut h.app, "panel.sash.left", "Ctrl+Left", false).unwrap();
+    crate::toolbar_custom::quick_add(&mut h.app, "solid.fillet").unwrap();
+    h.app.sbox.pinned = vec!["solid.extrude".into()];
+    let partial = json!({"format": FORMAT, "name": "Navigator only", "preferences": {"navigator_fit": true}});
+    let checked = sanitize(&partial).unwrap();
+    for section in ["shortcuts", "toolbar", "favourites"] {
+        assert!(checked.get(section).is_none(), "`{section}` is not made up: {checked}");
+    }
+    run(&mut h, "settings.profile.import", json!({"profile": partial}));
+    run(&mut h, "settings.profile.apply", json!({"name": "Navigator only"}));
+    assert!(h.app.preferences.navigator_fit, "the setting the profile holds applies");
+    assert_eq!(crate::keymap::keys(&h.app, "panel.sash.left"), ["Ctrl+Left"]);
+    assert_eq!(h.app.toolbar_custom.quick_access, ["solid.fillet"]);
+    assert_eq!(h.app.sbox.pinned, ["solid.extrude"]);
+
+    let full = json!({"format": FORMAT, "name": "Clean", "shortcuts": {}, "toolbar": {"version": 3}, "favourites": []});
+    run(&mut h, "settings.profile.import", json!({"profile": full}));
+    run(&mut h, "settings.profile.apply", json!({"name": "Clean"}));
+    assert_ne!(crate::keymap::keys(&h.app, "panel.sash.left"), ["Ctrl+Left"], "an empty list of shortcuts still sets them");
+    assert!(h.app.toolbar_custom.quick_access.is_empty());
+    assert!(h.app.sbox.pinned.is_empty());
 }
 
 /// A profile that follows the system's light or dark setting wears its Day and Night themes, so

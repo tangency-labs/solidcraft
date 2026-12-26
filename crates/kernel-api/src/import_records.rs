@@ -16,8 +16,15 @@ use solidcore_record::brep::Brep;
 use crate::import::{ImportIssue, StepNode};
 use crate::look::Paint;
 
-/// Most body instances in one import.
-pub const MAX_BODIES: usize = 10_000;
+/// Deepest assembly nesting an import follows.
+pub const MAX_ASSEMBLY_DEPTH: usize = 32;
+/// Most body instances in one import: every placed copy counts, a mesh body as much as a solid.
+/// As many as a design places (the STEP reader's `MAX_VISITS`, and the document's own placement
+/// limit), so an assembly a design can hold is not cut short as it is read (#32276).
+pub const MAX_BODIES: usize = 100_000;
+/// Most product occurrences and mapped representations an import visits (a shared sub-assembly
+/// used twice at every level would otherwise grow exponentially).
+pub const MAX_VISITS: usize = 100_000;
 
 /// Hash, serialised byte length and SHA-256 digest of [`ImportRecords`], computed once by the
 /// kernel ([`ImportRecords::digest_with`]).
@@ -211,6 +218,16 @@ pub struct RecordBody {
     /// leaves this empty and keeps the original body's list. Older records omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked_faces: Vec<usize>,
+}
+
+impl RecordBody {
+    /// Whether its record is no solid: a sheet, or a body with an edge that bounds a face on one
+    /// side only. A solid that lost faces can still list a closed region beside its open shells.
+    /// The body made of it is then a surface body, with no volume. A copy
+    /// ([`RecordBody::copy_of`]) or a mesh has no record to ask.
+    pub fn is_open(&self) -> bool {
+        self.brep.as_ref().is_some_and(|b| self.sheet || b.material_regions().is_empty() || b.edges.iter().any(|e| e.uses.len() == 1))
+    }
 }
 
 /// A mesh body's triangles: vertex positions (millimetres, in the body's own coordinates) and

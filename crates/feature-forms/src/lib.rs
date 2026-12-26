@@ -5,19 +5,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Mesh;
+pub mod cage_check;
 pub mod edit;
 pub mod fitting;
 pub mod hierarchy;
+pub mod interpolate;
 pub mod make_symmetric;
 pub mod matching;
 pub mod pipe_network;
 pub mod primitives;
+pub mod profile_extrusion;
 pub mod projection;
+pub mod pull;
+pub mod smooth;
 pub mod stable_extrusion;
+mod surface_plan;
+mod symmetric_tools;
 pub mod symmetry;
 pub mod topology_tools;
 
+pub use cad_geom::symmetry::MAX_SECTORS;
 pub use solidcraft_kernel::form_services::form_cage::{MAX_FACES, MAX_POINTS};
+pub use surface_plan::SurfacePlan;
 pub const MAX_LEVELS: usize = 4;
 // CAD fitting evaluates a denser grid without exposing it as an editable cage or GPU preview.
 const MAX_EVAL_FACES: usize = 500_000;
@@ -64,6 +73,15 @@ struct Topology {
     incident: Vec<Vec<usize>>,
 }
 
+/// What a cage has besides where its points are.
+#[derive(Clone, Copy)]
+struct Net<'a> {
+    points: usize,
+    faces: &'a [Vec<usize>],
+    edge_creases: &'a [EdgeCrease],
+    vertex_creases: &'a [VertexCrease],
+}
+
 /// Evaluated logical elements on the displayed surface, independent of the cage display.
 #[derive(Clone, Debug)]
 pub struct SurfacePreview {
@@ -74,6 +92,13 @@ pub struct SurfacePreview {
 }
 fn key(a: usize, b: usize) -> (usize, usize) {
     (a.min(b), a.max(b))
+}
+
+fn check_coordinates(points: &[Vec3]) -> Result<()> {
+    if points.iter().any(|p| !p.is_finite() || p.x.abs().max(p.y.abs()).max(p.z.abs()) > 100_000.0) {
+        return Err(bad("coordinates must be finite and within 100000 mm"));
+    }
+    Ok(())
 }
 
 impl Cage {
@@ -98,15 +123,27 @@ impl Cage {
     }
 
     fn topology(&self) -> Result<Topology> {
-        if self.points.is_empty() || self.points.len() > MAX_EVAL_POINTS || self.faces.is_empty() || self.faces.len() > MAX_EVAL_FACES {
+        self.net().check_size()?;
+        check_coordinates(&self.points)?;
+        self.net().topology()
+    }
+    fn net(&self) -> Net<'_> {
+        Net { points: self.points.len(), faces: &self.faces, edge_creases: &self.edge_creases, vertex_creases: &self.vertex_creases }
+    }
+}
+
+impl Net<'_> {
+    fn check_size(&self) -> Result<()> {
+        if self.points == 0 || self.points > MAX_EVAL_POINTS || self.faces.is_empty() || self.faces.len() > MAX_EVAL_FACES {
             return Err(bad("empty cage or mesh budget exceeded"));
         }
-        if self.points.iter().any(|p| !p.is_finite() || p.x.abs().max(p.y.abs()).max(p.z.abs()) > 100_000.0) {
-            return Err(bad("coordinates must be finite and within 100000 mm"));
-        }
+        Ok(())
+    }
+    fn topology(&self) -> Result<Topology> {
+        self.check_size()?;
         let mut edges: Vec<Edge> = Vec::new();
         let mut lookup: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        let mut incident = vec![Vec::new(); self.points.len()];
+        let mut incident = vec![Vec::new(); self.points];
         let mut unique = BTreeSet::new();
         for (fi, face) in self.faces.iter().enumerate() {
             if !(3..=32).contains(&face.len()) {
@@ -118,7 +155,6 @@ impl Cage {
                 return Err(bad("repeated vertex or duplicate face"));
             }
             for &v in face {
-                self.point(v)?;
                 let list = incident.get_mut(v).ok_or_else(|| bad("invalid vertex"))?;
                 list.push(fi);
                 if list.len() > 64 {
@@ -139,7 +175,7 @@ impl Cage {
                 }
             }
         }
-        let mut vedges = vec![Vec::new(); self.points.len()];
+        let mut vedges = vec![Vec::new(); self.points];
         for (ei, e) in edges.iter().enumerate() {
             for v in [e.a, e.b] {
                 vedges.get_mut(v).ok_or_else(|| bad("invalid vertex"))?.push(ei);
@@ -169,7 +205,7 @@ impl Cage {
             }
         }
         let mut seen = BTreeSet::new();
-        for c in &self.edge_creases {
+        for c in self.edge_creases {
             if !c.sharpness.is_finite()
                 || !(0.0..=10.0).contains(&c.sharpness)
                 || !lookup.contains_key(&key(c.edge[0], c.edge[1]))
@@ -179,14 +215,60 @@ impl Cage {
             }
         }
         let mut seen = BTreeSet::new();
-        for c in &self.vertex_creases {
-            if !c.sharpness.is_finite() || !(0.0..=10.0).contains(&c.sharpness) || c.vertex >= self.points.len() || !seen.insert(c.vertex) {
+        for c in self.vertex_creases {
+            if !c.sharpness.is_finite() || !(0.0..=10.0).contains(&c.sharpness) || c.vertex >= self.points || !seen.insert(c.vertex) {
                 return Err(bad("invalid or duplicate vertex crease"));
             }
         }
         Ok(Topology { edges, lookup, incident: vedges })
     }
 
+    /// The net's edges and its vertices' sharpness, as the kernel's stencils take them.
+    fn step_edges(&self, t: &Topology) -> (Vec<solidcraft_kernel::form_services::form_subdivision::StepEdge>, Vec<f64>) {
+        let sharp: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect();
+        let vertex_sharp: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+        let edges = t
+            .edges
+            .iter()
+            .map(|edge| solidcraft_kernel::form_services::form_subdivision::StepEdge {
+                vertices: [edge.a, edge.b],
+                faces: [edge.faces.first().copied(), edge.faces.get(1).copied()],
+                sharpness: sharp.get(&key(edge.a, edge.b)).copied().unwrap_or(0.0),
+            })
+            .collect();
+        (edges, (0..self.points).map(|vertex| vertex_sharp.get(&vertex).copied().unwrap_or(0.0)).collect())
+    }
+
+    /// The net one subdivision step finer, as a cage whose points are still to be filled in.
+    fn refined(&self, t: &Topology) -> Result<Cage> {
+        let edge_start = self.points;
+        let edge = |a, b| t.lookup.get(&key(a, b)).copied();
+        let faces = solidcraft_kernel::form_services::form_subdivision::step_faces(self.faces, edge_start, t.edges.len(), edge)
+            .map_err(|e| bad(&e.to_string()))?;
+        let decay = solidcraft_kernel::form_services::form_subdivision::decay_sharpness;
+        let mut edge_creases = Vec::new();
+        for c in self.edge_creases {
+            let s = decay(c.sharpness);
+            if s > 0.0 {
+                let mid = edge_start + *t.lookup.get(&key(c.edge[0], c.edge[1])).ok_or_else(|| bad("invalid crease"))?;
+                for v in c.edge {
+                    edge_creases.push(EdgeCrease { edge: [v, mid], sharpness: s });
+                }
+            }
+        }
+        let vertex_creases = self
+            .vertex_creases
+            .iter()
+            .filter_map(|c| {
+                let s = decay(c.sharpness);
+                (s > 0.0).then_some(VertexCrease { vertex: c.vertex, sharpness: s })
+            })
+            .collect();
+        Ok(Cage { points: Vec::new(), faces, edge_creases, vertex_creases })
+    }
+}
+
+impl Cage {
     pub fn validate(&self) -> Result<()> {
         if self.points.len() > MAX_POINTS || self.faces.len() > MAX_FACES {
             return Err(bad("editable cage budget exceeded"));
@@ -214,55 +296,17 @@ impl Cage {
         (0..=preferred).rev().find(|&level| self.refined_budget(level).is_ok()).ok_or_else(|| bad("no supported preview level"))
     }
 
+    /// The cage's edges and its vertices' sharpness, as the kernel's stencils take them.
+    fn step_edges(&self, t: &Topology) -> (Vec<solidcraft_kernel::form_services::form_subdivision::StepEdge>, Vec<f64>) {
+        self.net().step_edges(t)
+    }
+
     fn step(&self) -> Result<Cage> {
         let t = self.topology()?;
-        let sharp: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect();
-        let vertex_sharp: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
-        let edges: Vec<_> = t
-            .edges
-            .iter()
-            .map(|edge| solidcraft_kernel::form_services::form_subdivision::StepEdge {
-                vertices: [edge.a, edge.b],
-                faces: [edge.faces.first().copied(), edge.faces.get(1).copied()],
-                sharpness: sharp.get(&key(edge.a, edge.b)).copied().unwrap_or(0.0),
-            })
-            .collect();
-        let corners: Vec<_> = (0..self.points.len()).map(|vertex| vertex_sharp.get(&vertex).copied().unwrap_or(0.0)).collect();
+        let (edges, corners) = self.step_edges(&t);
         let points = solidcraft_kernel::form_services::form_subdivision::step_points(&self.points, &self.faces, &edges, &t.incident, &corners)
             .map_err(|e| bad(&e.to_string()))?;
-        let edge_start = self.points.len();
-        let face_start = edge_start + t.edges.len();
-        let mut faces = Vec::with_capacity(self.faces.len() * 4);
-        for (fi, f) in self.faces.iter().enumerate() {
-            for i in 0..f.len() {
-                let v = f[i];
-                let next = f[(i + 1) % f.len()];
-                let prev = f[(i + f.len() - 1) % f.len()];
-                let a = *t.lookup.get(&key(v, next)).ok_or_else(|| bad("invalid edge"))?;
-                let b = *t.lookup.get(&key(prev, v)).ok_or_else(|| bad("invalid edge"))?;
-                faces.push(vec![v, edge_start + a, face_start + fi, edge_start + b]);
-            }
-        }
-        let decay = solidcraft_kernel::form_services::form_subdivision::decay_sharpness;
-        let mut edge_creases = Vec::new();
-        for c in &self.edge_creases {
-            let s = decay(c.sharpness);
-            if s > 0.0 {
-                let mid = edge_start + *t.lookup.get(&key(c.edge[0], c.edge[1])).ok_or_else(|| bad("invalid crease"))?;
-                for v in c.edge {
-                    edge_creases.push(EdgeCrease { edge: [v, mid], sharpness: s });
-                }
-            }
-        }
-        let vertex_creases = self
-            .vertex_creases
-            .iter()
-            .filter_map(|c| {
-                let s = decay(c.sharpness);
-                (s > 0.0).then_some(VertexCrease { vertex: c.vertex, sharpness: s })
-            })
-            .collect();
-        Ok(Cage { points, faces, edge_creases, vertex_creases })
+        Ok(Cage { points, ..self.net().refined(&t)? })
     }
 
     pub fn mesh(&self, levels: usize) -> Result<Mesh> {
@@ -270,54 +314,7 @@ impl Cage {
     }
 
     pub fn surface(&self, levels: usize) -> Result<SurfacePreview> {
-        // Validate the growth budget before carrying any per-edge ancestry forward.
-        self.refined_budget(levels)?;
-        let mut smooth = self.clone();
-        let mut roots: Vec<usize> = (0..self.faces.len()).collect();
-        let mut paths: Vec<([usize; 2], Vec<usize>)> = self.edges()?.into_iter().map(|e| (e, e.to_vec())).collect();
-        for _ in 0..levels {
-            let topology = smooth.topology()?;
-            for (_, path) in &mut paths {
-                let mut next = Vec::with_capacity(path.len() * 2 - 1);
-                if let Some(&first) = path.first() {
-                    next.push(first);
-                }
-                for pair in path.windows(2) {
-                    let edge = topology.lookup.get(&key(pair[0], pair[1])).copied().ok_or_else(|| bad("missing descendant edge"))?;
-                    next.push(smooth.points.len() + edge);
-                    next.push(pair[1]);
-                }
-                *path = next;
-            }
-            let mut next_roots = Vec::new();
-            for (face, &root) in smooth.faces.iter().zip(&roots) {
-                next_roots.extend(std::iter::repeat_n(root, face.len()));
-            }
-            smooth = smooth.step()?;
-            roots = next_roots;
-        }
-        let limit = smooth.limit_vertices()?;
-        let vertices = limit.get(..self.points.len()).ok_or_else(|| bad("missing evaluated vertices"))?.to_vec();
-        let boundaries = paths
-            .into_iter()
-            .map(|(edge, path)| {
-                Ok((
-                    edge,
-                    path.into_iter().map(|i| limit.get(i).copied().ok_or_else(|| bad("missing edge limit point"))).collect::<Result<Vec<_>>>()?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut mesh = Mesh { positions: limit, ..Default::default() };
-        for (fi, f) in smooth.faces.iter().enumerate() {
-            for corner in 1..f.len() - 1 {
-                let tri = [f[0], f[corner], f[corner + 1]];
-                mesh.push_triangle(tri.map(|v| v as u32), roots.get(fi).copied().ok_or_else(|| bad("missing logical face"))? as u32);
-            }
-        }
-        mesh.normals = solidcraft_kernel::form_services::form_subdivision::vertex_normals(&mesh.positions, mesh.triangle_indices())
-            .map_err(|e| bad(&e.to_string()))?;
-        let index = solidcraft_geom::MeshIndex::new(&mesh);
-        Ok(SurfacePreview { mesh, vertices, boundaries, index })
+        SurfacePlan::new(self, levels)?.surface(&self.points)
     }
 
     fn refined_budget(&self, levels: usize) -> Result<()> {
@@ -1197,7 +1194,7 @@ mod tests {
         let right: Vec<_> = after.leaves.iter().filter(|leaf| leaf.root >= 2).collect();
         let old: Vec<_> = h.leaves.iter().filter(|leaf| leaf.root >= 2).collect();
         assert_eq!(right, old);
-        assert!(h.aligned_loop(seed, 1.0 / 32.0).unwrap_err().to_string().contains("aligned dyadic"));
+        assert!(h.aligned_loop(seed, 1.0 / 32.0).unwrap_err().to_string().contains("in steps of 1/16"));
         assert!(
             h.split_at(&[hierarchy::LeafCut { parent: 0, axis: 1, coordinate: 8 }, hierarchy::LeafCut { parent: 0, axis: 1, coordinate: 4 }])
                 .is_err()

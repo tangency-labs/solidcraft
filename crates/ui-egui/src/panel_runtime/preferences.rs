@@ -828,6 +828,10 @@ pub struct LayoutPreferencesView {
     pub workspaces: Vec<LayoutPreferenceWorkspace>,
     pub selected_workspace: WorkspaceId,
     pub default_matches: bool,
+    /// A saved layout has not been restored yet and the panels show a fallback in its place:
+    /// Reset Layout is the way out, so it stays available though the fallback is the default
+    /// arrangement (#32618).
+    pub restore_pending: bool,
     pub current_layout: Layout,
 }
 
@@ -879,6 +883,7 @@ pub fn layout_preferences_view(app: &crate::SolveApp) -> PanelResult<LayoutPrefe
         workspaces: summaries.into_iter().map(|workspace| LayoutPreferenceWorkspace { id: workspace.id, title_key: workspace.title_key }).collect(),
         selected_workspace: current_layout.workspace.clone(),
         default_matches,
+        restore_pending: runtime.preferences.as_ref().is_some_and(|state| state.pending.is_some()),
         current_layout,
     })
 }

@@ -359,6 +359,11 @@ pub(crate) fn items(app: &SolveApp, slot: Slot) -> Vec<Item> {
         .collect()
 }
 
+/// The plugins found by the latest background discovery scan, if one has completed.
+pub(crate) fn discovered_plugins(app: &SolveApp) -> &[plugins::Plugin] {
+    app.plugin_slots.inventory.as_ref().map_or(&[], |inventory| inventory.plugins.as_slice())
+}
+
 /// The File menu's Export rows for the installed, enabled plugins' export slots (RFC 0015 §4):
 /// each slot's `plugin_id.entry` and its row label, "Export <label> (.ext)…", where the label is
 /// the slot's own or the plugin's name. From the discovered inventory: no file is read here.
@@ -516,10 +521,13 @@ pub(crate) fn restore_group_indices(out: &mut crate::ribbon::Out, builtin: usize
     }
 }
 
+/// Takes the running scan's result once its worker has ended: the worker asks for a frame after it
+/// sends the result, and that request must not come later, into frames a test counts.
 #[cfg(test)]
 pub(crate) fn wait_for_discovery(app: &mut SolveApp) {
     if let Some(rx) = app.plugin_slots.discovery.take() {
         discovered(app, rx.recv().unwrap());
+        assert!(rx.recv().is_err(), "a scan sends one result");
     }
 }
 

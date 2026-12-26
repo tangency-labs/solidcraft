@@ -1,1 +1,0 @@
-sketch: a sketch text from a text parameter reads CRLF, CR and other line breaks as a new line and leaves unprinted characters out, so its profiles differ from those with a ? drawn for them

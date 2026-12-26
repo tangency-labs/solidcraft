@@ -96,11 +96,11 @@ use crate::blend::fillet_corner::p3::{
 use crate::blend::fillet_corner::topology::{corner_input, no_original_face, set_up};
 use crate::blend::fillet_custom_solver::SurfaceId;
 use crate::blend::fillet_executive::p3::{ErrorInfo, FilletExecutive};
-use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletCornerId, FilletCornerType, FilletEdgeType, FilletGeomId,
     FilletGeomType, FilletSolverId, FilletVertex, FilletVertexType,
 };
+use crate::blend::fillet_geom::p1::{FilletErrorType, SplitHints};
 use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_geom::p4::set_edge_curve;
 use crate::blend::fillet_section::section::{GnSectionFsg, GN_DEFAULT_THUMBWEIGHT};
@@ -113,7 +113,6 @@ use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, FilletSetUp, SolverFailure};
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
-use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::SolutionObject;
 use crate::geom::vector2d::Point2;
@@ -274,7 +273,13 @@ impl FilletCorner {
         corners: &[FilletCorner],
     ) -> Result<()> {
         self.update_split_face_with_breps_apart_from(
-            k, pseudo, target, orig_face, split_face, corners, None,
+            k,
+            pseudo,
+            target,
+            orig_face,
+            split_face,
+            corners,
+            SplitHints::default(),
         )
     }
 
@@ -289,17 +294,10 @@ impl FilletCorner {
         orig_face: FaceId,
         split_face: FaceId,
         corners: &[FilletCorner],
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<()> {
         for &v in &self.vertices {
-            pseudo.update_split_face_apart_from(
-                k,
-                v,
-                target,
-                orig_face,
-                split_face,
-                new_face_box,
-            )?;
+            pseudo.update_split_face_apart_from(k, v, target, orig_face, split_face, split)?;
         }
         for &e in &self.edges {
             pseudo.update_edge_split_face_apart_from(
@@ -309,7 +307,7 @@ impl FilletCorner {
                 Some(split_face),
                 target,
                 corners,
-                new_face_box,
+                split,
             )?;
         }
         Ok(())
@@ -400,14 +398,31 @@ impl FilletCorner {
         let edge_param2 = pseudo.fillet_vertexuse(vu2)?.tsect_pnt().curve_parameter;
         let side_edge =
             eu1::edge(target, side_eu1)?.ok_or_else(|| null_deref("side edge use without edge"))?;
-        let side_edge_curve = target
-            .edge(side_edge)?
+        let (side_eu_for_1, step1) = pseudo
+            .fillet_vertexuse(vu1)?
+            .side_edgeuse()
+            .unwrap_or((side_eu1, 0));
+        let (side_eu_for_2, step2) = match pseudo.fillet_vertexuse(vu2)?.side_edgeuse() {
+            Some(pair) => pair,
+            None => (side_eu1, 0),
+        };
+        let side_edge1 = eu1::edge(target, side_eu_for_1)?
+            .ok_or_else(|| null_deref("side edge use without edge"))?;
+        let side_edge2 = eu1::edge(target, side_eu_for_2)?
+            .ok_or_else(|| null_deref("side edge use without edge"))?;
+        let side_edge_curve1 = target
+            .edge(side_edge1)?
+            .curve
+            .as_ref()
+            .ok_or_else(|| null_deref("side edge without curve"))?;
+        let side_edge_curve2 = target
+            .edge(side_edge2)?
             .curve
             .as_ref()
             .ok_or_else(|| null_deref("side edge without curve"))?;
         // fork 66b02de passes these on (SER)
-        let pnt1 = side_edge_curve.evaluate_point(k, edge_param1)?;
-        let pnt2 = side_edge_curve.evaluate_point(k, edge_param2)?;
+        let pnt1 = side_edge_curve1.evaluate_point(k, edge_param1)?;
+        let pnt2 = side_edge_curve2.evaluate_point(k, edge_param2)?;
 
         // See if we have coincident geometry, i.e. two rails intersect at this vertex.
         let gap_dist = pnt1.distance(pnt2);
@@ -425,11 +440,29 @@ impl FilletCorner {
                     .ok_or_else(|| null_deref("m_cpVertex is NULL"))?,
             )?
             .point;
-        let near1 = pnt1.distance(vert_pnt) < pnt2.distance(vert_pnt);
-        let (pnt_l, t_l, pnt_s, t_s) = if near1 {
-            (pnt2, edge_param2, pnt1, edge_param1)
+        let near1 = if step1 == step2 {
+            pnt1.distance(vert_pnt) < pnt2.distance(vert_pnt)
         } else {
-            (pnt1, edge_param1, pnt2, edge_param2)
+            step1 < step2
+        };
+        let (pnt_l, t_l, eu_l, pnt_s, t_s, eu_s) = if near1 {
+            (
+                pnt2,
+                edge_param2,
+                (side_edge2 != side_edge).then_some(side_eu_for_2),
+                pnt1,
+                edge_param1,
+                (side_edge1 != side_edge).then_some(side_eu_for_1),
+            )
+        } else {
+            (
+                pnt1,
+                edge_param1,
+                (side_edge1 != side_edge).then_some(side_eu_for_1),
+                pnt2,
+                edge_param2,
+                (side_edge2 != side_edge).then_some(side_eu_for_2),
+            )
         };
         let (large_fg, small_fg, vu_on_large_fg, vu_on_small_fg) = if near1 {
             (fillet_geom2, fillet_geom1, vu2, vu1)
@@ -437,11 +470,15 @@ impl FilletCorner {
             (fillet_geom1, fillet_geom2, vu1, vu2)
         };
         let side_face = if near1 {
-            eu1::face(target, side_eu1)?
+            eu1::face(target, side_eu_for_1)?
         } else {
-            let radial = eu1::radial(target, side_eu1)?
-                .ok_or_else(|| null_deref("side edge use without radial partner"))?;
-            eu1::face(target, radial)?
+            let eu2_on_face = if pseudo.fillet_vertexuse(vu2)?.side_edgeuse().is_some() {
+                side_eu_for_2
+            } else {
+                eu1::radial(target, side_eu1)?
+                    .ok_or_else(|| null_deref("side edge use without radial partner"))?
+            };
+            eu1::face(target, eu2_on_face)?
         };
 
         // Need to extend the side surface (made here, before anything changes, so that its
@@ -495,6 +532,16 @@ impl FilletCorner {
         // Create two new FilletVertices where each rail hits the side edge.
         let new_vert_l = new_rail_x_edgeuse_vertex_in(k, pseudo, corner, pnt_l, t_l)?; // "Large"
         let new_vert_s = new_rail_x_edgeuse_vertex_in(k, pseudo, corner, pnt_s, t_s)?; // "Small"
+        if let Some(eu) = eu_l {
+            pseudo
+                .fillet_vertex_mut(new_vert_l)?
+                .set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(eu)));
+        }
+        if let Some(eu) = eu_s {
+            pseudo
+                .fillet_vertex_mut(new_vert_s)?
+                .set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(eu)));
+        }
         self.vertices.push(new_vert_l);
         self.vertices.push(new_vert_s);
 

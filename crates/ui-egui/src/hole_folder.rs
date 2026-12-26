@@ -5,6 +5,7 @@
 //! it on its own does.
 
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::SolveApp;
 use crate::dialogs::Dialog;
@@ -15,7 +16,7 @@ const OPENED: &str = "hole_folder_opened";
 
 /// The holes of folder `id`, in History order, when it (with the folders inside it) holds holes
 /// only and no joints.
-pub(crate) fn holes(app: &SolveApp, id: u64) -> Option<Vec<u64>> {
+pub(crate) fn holes(app: &SolveApp, id: ObjectId) -> Option<Vec<u64>> {
     let doc = &app.session.doc;
     let mut pending = vec![id];
     let mut seen = std::collections::BTreeSet::new();
@@ -48,14 +49,14 @@ pub(crate) fn active(d: &Dialog) -> bool {
 /// How many holes the open folder dialog edits, and the folder's name.
 pub(crate) fn summary(app: &SolveApp, d: &Dialog) -> Option<(usize, String)> {
     let folder = d.extra.get(FOLDER)?;
-    let id = folder.get("group").and_then(Value::as_u64)?;
+    let id = folder.get("group").and_then(ObjectId::from_json)?;
     let count = folder.get("holes").and_then(Value::as_array).map_or(0, Vec::len);
     let name = app.session.doc.timeline_groups.iter().find(|group| group.id == id).map(|group| group.name.clone())?;
     Some((count, name))
 }
 
 /// Open the Hole dialog for every hole in folder `id`.
-pub(crate) fn open(app: &mut SolveApp, id: u64) -> Result<(), String> {
+pub(crate) fn open(app: &mut SolveApp, id: ObjectId) -> Result<(), String> {
     let ids = holes(app, id).ok_or("the folder holds something other than holes")?;
     let first = *ids.first().ok_or("the folder holds no holes")?;
     crate::dialogs::cancel(app);

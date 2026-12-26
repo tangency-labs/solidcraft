@@ -14,8 +14,9 @@
 //! |------------|--------------------------------------------------------------|
 //! | [`crease`] | the creases with the cliff faces: explicit graphs, certified |
 //! | [`geometry`] | the torus's frame, the cliff's profile, the creases as curves |
-//! | [`RollOver`], [`classify_roll_over`], [`classify_cusp`] | the event's corner: which vertex, which round goes first, ledge or cusp |
+//! | [`RollOver`], [`classify_roll_over`], [`classify_cusp`] | the event's corner: which vertex, which round goes first, ledge, cusp or notch |
 //! | [`concave_chain`] | the second pass's edges: B2's remainder and B1's end arc on E |
+//! | [`notch_chain_rolls_over`] | whether a non-collinear notch's second-pass chain grew onto B1's end arc on E and ends smoothly on B1's neighbour face |
 //! | [`is_concave_chain`] | whether edges asked of one round are such a chain (the event's second pass asked as a feature of its own) |
 //! | [`concave_chain_ends`] | the second pass's V: each end of an end arc where the cliff is |
 //! | [`has_end_arc`] | whether an edge lies between a cylinder and a plane square to its axis |
@@ -63,6 +64,7 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP_CLASSIFY: &str = "blend::blend_corner::rollover::classify_roll_over";
+const OP_NOTCH_ROLL: &str = "blend::blend_corner::rollover::notch_chain_rolls_over";
 
 /// A Roll-over corner: at `vertex`, the convex round's edge `convex` (B1) goes first and the
 /// concave round's edge `concave` (B2) then rolls over B1's surface and end face.
@@ -78,7 +80,7 @@ pub struct RollOver {
     pub kind: RollOverKind,
 }
 
-/// The two configurations of the Roll-over event.
+/// The configurations of the Roll-over event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollOverKind {
     /// The ledge (#10876, [`classify_roll_over`]): B1 ends square on its end face E, a plane, at
@@ -90,6 +92,20 @@ pub enum RollOverKind {
     /// E; the second pass rounds B2's remainder and B1's end on E as one tangent chain, its ball
     /// rolling off T onto B1's surface. Nothing overflows: no cliff.
     Cusp,
+    /// The roll-over notch (#23148, [`classify_roll_over`]): the seam between F1 and the face F3
+    /// beyond it is sharp and concave, the edge beyond it (E3, between E and F3) sharp and
+    /// convex, and B1 meets B2 at a sharp angle at V (not G1 within the kernel's angular
+    /// tolerance): a rib whose slope starts on a block's edge. B1 must end on E and leave a
+    /// concave end arc on E continuing B2's remainder G1 and ending at a smooth seam on B1's
+    /// face (where F1 survived); the second pass rounds B2's remainder and B1's end arc as one
+    /// chain, rolling over B1 down to the notch's seam ([`notch_chain_rolls_over`]). No cliff:
+    /// the rim E3 runs on away from B1.
+    Notch,
+    /// The end-to-end notch (#23148, [`classify_roll_over`]): a notch whose B1 and B2 continue
+    /// each other G1 across V within the kernel's angular tolerance (a wall flush with a plate's
+    /// notch). B1 ends on F3 and the second pass rounds B2 alone to F3, meeting end to end on F3
+    /// with no roll-over face.
+    EndToEndNotch,
 }
 
 /// The Roll-over of a vertex the session's Mixed corner of rounds takes (#22151): a convex
@@ -128,7 +144,10 @@ pub fn classify_cusp(
 /// E (E's normal along E1, within `tangency_tol_deg`), F1 a plane or a cylinder whose axis
 /// runs along E1 (B1 is then a cylinder about a line parallel to E1, and E is square to it);
 /// the seam tangent at V (the cliff F1 + F3 runs on smoothly), and E3 sharp and convex (the
-/// cliff's rim). `None` for every other vertex.
+/// cliff's rim). Or the notch ([`RollOverKind::Notch`], #23148): the seam sharp and concave
+/// at V and E3 sharp and convex, of any geometry (the second pass is a plain pass of the
+/// chain; where it does not build, the caller's refusal stands). `None` for every other
+/// vertex.
 ///
 /// # Errors
 /// Those of the ring's convexity and face lookups, and of the tangent tests.
@@ -151,6 +170,36 @@ pub fn classify_roll_over(
     let convex = eu1::edge(b, ring.convex)?.ok_or_else(nul)?;
     let concave = eu1::edge(b, ring.concave)?.ok_or_else(nul)?;
     let beyond_e = eu1::edge(b, beyond)?.ok_or_else(nul)?;
+    let seam_e = eu1::edge(b, ring.seam)?.ok_or_else(nul)?;
+    // the notch: the seam and E3 both sharp, the seam concave and E3 convex. Where B1 and B2
+    // continue each other G1 across V (within the kernel's own angular tolerance, not the
+    // wider chain-tangency angle) the two rounds meet end to end on F3; otherwise B1 and B2
+    // meet at a sharp corner and B2 must roll over B1's end arc on E (`notch_chain_rolls_over`).
+    if !check_tangential_edgeuse_at_vertex(k, b, ring.seam, vertex, tangency_tol_deg)?
+        && !check_tangential_edgeuse_at_vertex(k, b, beyond, vertex, tangency_tol_deg)?
+        && is_concave_edge(k, b, seam_e)?
+        && !is_concave_edge(k, b, beyond_e)?
+    {
+        let kind = if continues_g1(
+            k,
+            b,
+            vertex,
+            convex,
+            concave,
+            k.tolerances.ang_tol_deg,
+            OP_CLASSIFY,
+        )? {
+            RollOverKind::EndToEndNotch
+        } else {
+            RollOverKind::Notch
+        };
+        return Ok(Some(RollOver {
+            vertex,
+            convex,
+            concave,
+            kind,
+        }));
+    }
     // the cliff F1 + F3 runs on smoothly across the seam; its rim E3 is sharp and convex
     if !check_tangential_edgeuse_at_vertex(k, b, ring.seam, vertex, tangency_tol_deg)?
         || check_tangential_edgeuse_at_vertex(k, b, beyond, vertex, tangency_tol_deg)?
@@ -386,7 +435,11 @@ fn plane_normal(b: &Brep, f: FaceId) -> Result<Option<Vec3>> {
 /// it made): `remnants` (what is left of B2's edges) and, walked on from each end of the
 /// chain they form, every concave edge of a face in `first` that continues the chain G1 at
 /// its end (within the kernel's angular tolerance): B1's end arc on E, along which B2 rolls
-/// over B1. The walk takes each edge once, so it ends within the body's edge count.
+/// over B1. An edge of `input` (one the first pass did not make) is taken only as a piece of a
+/// chain edge's own curve past a seam's vertex (a run-on, #2864): at a notch (#23148) the seam,
+/// concave and on F1, continues B1's end arc G1 on E, and F1 is in `first` wherever the first
+/// pass gave it a new id, which depends only on the body's orientation.
+/// The walk takes each edge once, so it ends within the body's edge count.
 ///
 /// # Errors
 /// Those of the topology walks, the convexity and the tangency tests.
@@ -395,6 +448,7 @@ pub fn concave_chain(
     b: &mut Brep,
     remnants: &[EdgeId],
     first: &[FaceId],
+    input: &[EdgeId],
 ) -> Result<Vec<EdgeId>> {
     let tol_deg = k.tolerances.ang_tol_deg;
     let mut chain: Vec<EdgeId> = remnants.to_vec();
@@ -408,6 +462,20 @@ pub fn concave_chain(
                 };
                 for next in crate::topology::vertex::edges(b, end, None)? {
                     if chain.contains(&next) {
+                        continue;
+                    }
+                    // an edge of the input joins only as a piece of a chain edge's own curve
+                    // past a seam's vertex (which the session blends with it, #2864)
+                    if input.contains(&next)
+                        && !crate::blend::fillet_executive::session::runs_on_across_seams(
+                            k,
+                            b,
+                            &[at],
+                            tol_deg,
+                        )?
+                        .iter()
+                        .any(|r| r.edge == next)
+                    {
                         continue;
                     }
                     let on_first = edge::faces(b, next, None)?
@@ -433,6 +501,252 @@ pub fn concave_chain(
         }
     }
     Ok(chain)
+}
+
+/// Whether open edges `e1` and `e2` meet at `vertex` continuing each other G1 (leaving `vertex`
+/// in opposite directions parallel within `tol_deg`, excluding hairpin cusps).
+fn continues_g1(
+    k: &Kernel,
+    b: &Brep,
+    vertex: VertexId,
+    e1: EdgeId,
+    e2: EdgeId,
+    tol_deg: f64,
+    op: &'static str,
+) -> Result<bool> {
+    if edge::is_closed(b, e1)? || edge::is_closed(b, e2)? {
+        return Ok(false);
+    }
+    let d1 = leaving(k, b, e1, vertex, op)?;
+    let d2 = leaving(k, b, e2, vertex, op)?;
+    Ok(d1.dot(d2) < 0.0 && d1.is_parallel_to(d2, tol_deg))
+}
+
+/// Whether the second pass's concave `chain` (grown from `all_remnants` by [`concave_chain`])
+/// rolls over B1 onto E at a specific non-collinear [`RollOverKind::Notch`] `corner` (from the
+/// untouched input `orig`), whose surviving concave pieces are `notch_remnants`, and ends smoothly
+/// on B1's surviving neighbour face F1:
+///
+/// - From the end of `notch_remnants` corresponding to `corner.vertex` on `orig`'s concave edge,
+///   walking G1 through `chain` into added edges (not in `all_remnants`: B1's concave end arc on
+///   E) must reach at least one added edge. When the first pass ended B1 on F3 instead of E (e.g.
+///   a shallow slope under the solver's chain-tangency angle), no end arc lies on E at that end
+///   and rounding `notch_remnants` alone would cap B2 against an extended F3 wall. Checking the
+///   specific end of `notch_remnants` near `corner.vertex` keeps a valid corner at the opposite
+///   end of `corner.concave` from masking a missing end arc here.
+/// - Every end W of each reached added arc that does not continue G1 into another edge of `chain`
+///   must hold an edge of B1's face (the arc's face other than the end face E shared with the
+///   chain's preceding edge) whose faces meet tangentially at W (within `k.tolerances.ang_tol_deg`).
+///   When B1 consumed F1 whole (e.g. a rib rounded at full width `r >= 2 w`), B1 meets the far
+///   wall sharply at W and Pass 2's orientation-dependent end-face fallback can extend F3
+///   through the overhang.
+///
+/// An empty `notch_remnants` has no surviving chain and returns false. The caller omits
+/// fully consumed B2 edges from the second pass. The walk visits each edge of `chain` at most
+/// once.
+///
+/// # Errors
+/// Those of the topology lookups, closest-point projections and tangency tests.
+pub fn notch_chain_rolls_over(
+    k: &Kernel,
+    orig: &Brep,
+    corner: &RollOver,
+    b: &mut Brep,
+    notch_remnants: &[EdgeId],
+    all_remnants: &[EdgeId],
+    chain: &[EdgeId],
+) -> Result<bool> {
+    if notch_remnants.is_empty() {
+        return Ok(false);
+    }
+    let tol_deg = k.tolerances.ang_tol_deg;
+    let mut ends_of: BTreeMap<EdgeId, (Option<VertexId>, Option<VertexId>)> = BTreeMap::new();
+    let mut at_vertex: BTreeMap<VertexId, Vec<EdgeId>> = BTreeMap::new();
+    for &e in chain {
+        let ends = edge::start_end_vertices(b, e)?;
+        ends_of.insert(e, ends);
+        if let Some(v) = ends.0 {
+            at_vertex.entry(v).or_default().push(e);
+        }
+        if let Some(v) = ends.1 {
+            if ends.1 != ends.0 {
+                at_vertex.entry(v).or_default().push(e);
+            }
+        }
+    }
+    let mut rem_at_vertex: BTreeMap<VertexId, Vec<EdgeId>> = BTreeMap::new();
+    for &rem in notch_remnants {
+        if !chain.contains(&rem) {
+            continue;
+        }
+        let Some(&(v0, v1)) = ends_of.get(&rem) else {
+            continue;
+        };
+        if let Some(v) = v0 {
+            rem_at_vertex.entry(v).or_default().push(rem);
+        }
+        if let Some(v) = v1 {
+            if v1 != v0 {
+                rem_at_vertex.entry(v).or_default().push(rem);
+            }
+        }
+    }
+    let degree_1: Vec<(EdgeId, VertexId)> = rem_at_vertex
+        .iter()
+        .filter_map(|(&v, edges)| match edges.as_slice() {
+            [rem] => Some((*rem, v)),
+            _ => None,
+        })
+        .collect();
+    if degree_1.is_empty() {
+        return Ok(false);
+    }
+    // Locate the outer end of `notch_remnants` on `corner.vertex`'s side of `corner.concave`
+    // using exact curve parameters on `orig`'s concave edge (monotone even on curved edges).
+    let (orig_v0, orig_v1) = edge::start_end_vertices(orig, corner.concave)?;
+    let starts: Vec<(EdgeId, VertexId)> = if orig_v0 != orig_v1 && degree_1.len() > 1 {
+        let corner_pt = orig.vertex(corner.vertex)?.point;
+        let Some(corner_drop) =
+            crate::query::edge::closest_point(k, orig, corner.concave, corner_pt)?
+        else {
+            return Ok(false);
+        };
+        let mut best: Option<(f64, EdgeId, VertexId)> = None;
+        for &(rem, u) in &degree_1 {
+            let pt = b.vertex(u)?.point;
+            let Some(drop) = crate::query::edge::closest_point(k, orig, corner.concave, pt)? else {
+                return Ok(false);
+            };
+            let dt = (drop.parameter - corner_drop.parameter).abs();
+            if !dt.is_finite() {
+                return Ok(false);
+            }
+            if best.is_none_or(|(best_dt, _, _)| dt < best_dt) {
+                best = Some((dt, rem, u));
+            }
+        }
+        match best {
+            Some((_, rem, u)) => vec![(rem, u)],
+            None => return Ok(false),
+        }
+    } else {
+        degree_1
+    };
+
+    for (rem, start_v) in starts {
+        let rem_faces = edge::faces(b, rem, None)?;
+        let Some(incident) = at_vertex.get(&start_v) else {
+            return Ok(false);
+        };
+        let mut visited: BTreeSet<EdgeId> = BTreeSet::new();
+        let mut queue: Vec<(EdgeId, FaceId)> = Vec::new();
+        let mut added: Vec<(EdgeId, FaceId, FaceId)> = Vec::new();
+        for &next in incident {
+            if next == rem
+                || all_remnants.contains(&next)
+                || !continues_g1(k, b, start_v, rem, next, tol_deg, OP_NOTCH_ROLL)?
+            {
+                continue;
+            }
+            if !visited.insert(next) {
+                continue;
+            }
+            let next_faces = edge::faces(b, next, None)?;
+            let mut shared = next_faces.iter().copied().filter(|f| rem_faces.contains(f));
+            let (Some(ef), None) = (shared.next(), shared.next()) else {
+                return Ok(false);
+            };
+            let [f, g] = next_faces.as_slice() else {
+                return Ok(false);
+            };
+            let b1_face = match (*f == ef, *g == ef) {
+                (true, false) => *g,
+                (false, true) => *f,
+                _ => return Ok(false),
+            };
+            queue.push((next, ef));
+            added.push((next, ef, b1_face));
+        }
+        let mut head = 0;
+        while let Some(&(cur, ef)) = queue.get(head) {
+            head += 1;
+            let Some(&(v0, v1)) = ends_of.get(&cur) else {
+                continue;
+            };
+            for v in [v0, v1].into_iter().flatten() {
+                let Some(v_edges) = at_vertex.get(&v) else {
+                    continue;
+                };
+                for &next in v_edges {
+                    if next == cur
+                        || all_remnants.contains(&next)
+                        || !continues_g1(k, b, v, cur, next, tol_deg, OP_NOTCH_ROLL)?
+                    {
+                        continue;
+                    }
+                    if !visited.insert(next) {
+                        continue;
+                    }
+                    let next_faces = edge::faces(b, next, None)?;
+                    if !next_faces.contains(&ef) {
+                        return Ok(false);
+                    }
+                    let [f, g] = next_faces.as_slice() else {
+                        return Ok(false);
+                    };
+                    let b1_face = match (*f == ef, *g == ef) {
+                        (true, false) => *g,
+                        (false, true) => *f,
+                        _ => return Ok(false),
+                    };
+                    queue.push((next, ef));
+                    added.push((next, ef, b1_face));
+                }
+            }
+        }
+        if added.is_empty() {
+            return Ok(false);
+        }
+        for (arc, e_face, b1_face) in added {
+            let Some(&(v0, v1)) = ends_of.get(&arc) else {
+                return Ok(false);
+            };
+            for v in [v0, v1].into_iter().flatten() {
+                let mut continued_g1 = false;
+                if let Some(v_edges) = at_vertex.get(&v) {
+                    for &other in v_edges {
+                        if other != arc
+                            && continues_g1(k, b, v, arc, other, tol_deg, OP_NOTCH_ROLL)?
+                        {
+                            continued_g1 = true;
+                            break;
+                        }
+                    }
+                }
+                if continued_g1 {
+                    continue;
+                }
+                let mut has_tangent_seam = false;
+                for x in crate::topology::vertex::edges(b, v, None)? {
+                    if x == arc || edge::is_closed(b, x)? {
+                        continue;
+                    }
+                    let xf = edge::faces(b, x, None)?;
+                    if xf.contains(&b1_face)
+                        && !xf.contains(&e_face)
+                        && tangential_at(k, b, x, v, tol_deg)?
+                    {
+                        has_tangent_seam = true;
+                        break;
+                    }
+                }
+                if !has_tangent_seam {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// `edges` and the edges they run on into across seams' vertices (the pieces of their own

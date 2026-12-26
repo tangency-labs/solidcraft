@@ -145,6 +145,24 @@ pub(crate) fn model(doc: &Document, mm: f64) -> String {
     format!("{} {unit}", if text == "-0" { "0" } else { text })
 }
 
+/// Places that write `step` back as the same number. A power of ten needs its log; 0.125 and
+/// 0.254 need one more place than `ceil(-log10)`.
+fn places_that_keep(step: f64) -> u8 {
+    if !(step.is_finite() && step > 0.0) {
+        return 0;
+    }
+    let mut places = 0u8;
+    while places < 8 {
+        let scale = 10f64.det_powf(f64::from(places));
+        let rounded = (step * scale).round() / scale;
+        if (rounded - step).abs() <= step * 1e-9 {
+            break;
+        }
+        places += 1;
+    }
+    places
+}
+
 /// A snapped-drag length for an editable field: rounded to Preferences › Length decimals, but
 /// never coarser than the snap step so the written value still matches what the arrow snapped to
 /// (#9035). Alt/free drag keeps [`model`]'s full precision.
@@ -155,8 +173,7 @@ pub(crate) fn model_drag(doc: &Document, mm: f64, step_mm: f64, decimals: u8) ->
         return format!("{mm} {u}");
     }
     let step_u = if step_mm.is_finite() && step_mm > 0.0 { step_mm / scale } else { 0.0 };
-    let step_places = if step_u > 0.0 { (-step_u.det_log10()).ceil().max(0.0) as u8 } else { 0 };
-    let places = decimals.max(step_places).min(8);
+    let places = decimals.max(places_that_keep(step_u)).min(8);
     solidcraft_engine::doc::display_units::format_length(mm, u, places)
 }
 
@@ -293,6 +310,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::Emboss { depth, offset_x, offset_y, .. } => vec![depth, offset_x, offset_y],
         D::Rib { thickness, depth, .. } => vec![thickness, depth],
         D::CellGrid(c) => vec![&mut c.size, &mut c.web, &mut c.depth, &mut c.margin],
+        D::LivingHinge(h) => vec![&mut h.slot_length, &mut h.bridge, &mut h.row_spacing, &mut h.slot_width, &mut h.margin],
         D::PathPattern { spacing, start, fraction: false, .. } => vec![spacing, start],
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
@@ -349,7 +367,15 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 let mut values = vec![height, radius, distance, relief_size, offset];
                 values.extend(ends.iter_mut());
                 values.extend(own.iter_mut().map(|(_, _, height)| height));
-                values.extend(segments.iter_mut().flat_map(|(_, list)| list.iter_mut().map(|row| &mut row.height)));
+                for (_, list) in segments {
+                    for row in list {
+                        values.push(&mut row.height);
+                        if let Some((_, width, depth)) = &mut row.relief {
+                            values.push(width);
+                            values.push(depth);
+                        }
+                    }
+                }
                 values
             }
             Sm::Hem { length, gap, .. } => vec![length, gap],

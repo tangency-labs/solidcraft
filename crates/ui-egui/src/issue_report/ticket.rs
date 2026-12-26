@@ -399,15 +399,34 @@ pub(crate) fn record_step(app: &mut SolveApp, id: &str, r: &Result<Value, String
     if r.as_ref().is_ok_and(|v| v.get("continuous").and_then(Value::as_bool) == Some(true)) {
         return;
     }
-    match r {
-        Ok(_) => log::info!("command {id}"),
-        Err(e) => log::warn!("command {id} failed: {e}"),
-    }
+    log_command(id, r, "");
     let home = super::home_text();
     let steps = &mut app.issue_report.steps;
     steps.push_back(step(id, None, r.as_ref().err().map(String::as_str), home.as_deref()));
     while steps.len() > MAX_STEPS {
         steps.pop_front();
+    }
+}
+
+/// The command that ends a gesture ran as `continuous`, as every frame of the gesture did, so
+/// [`record_step`] left it out. Write it down once as a step and a line of the log: a drag then
+/// shows in a report and the log as the one command it applied, not as a frame that ran with
+/// no command. A command that failed is already written down by [`record_step`]: not again.
+pub(crate) fn record_released(app: &mut SolveApp, id: &str, params: &Value, r: &Result<Value, String>) {
+    if !r.as_ref().is_ok_and(|v| v.get("continuous").and_then(Value::as_bool) == Some(true)) {
+        return;
+    }
+    record_step(app, id, &Ok(Value::Null));
+    step_params(app, id, params);
+}
+
+/// A command's line of the log ([`record_step`]); `place` says where it ran when not on the
+/// shown design, as for a background tab's commands. A gesture's frames have none.
+pub(crate) fn log_command(id: &str, r: &Result<Value, String>, place: &str) {
+    match r {
+        Ok(v) if v.get("continuous").and_then(Value::as_bool) == Some(true) => {}
+        Ok(_) => log::info!("command {id}{place}"),
+        Err(e) => log::warn!("command {id}{place} failed: {e}"),
     }
 }
 
@@ -638,7 +657,7 @@ fn template(label: &str, failing: &payload::Failing) -> String {
 /// The 3D view's part of a window screenshot (`view` in points), or the whole of it.
 pub fn crop(image: &Arc<ColorImage>, view: Option<egui::Rect>, pixels_per_point: f32) -> Arc<ColorImage> {
     let Some(view) = view.filter(|r| r.is_positive()) else { return image.clone() };
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let px = |v: f32, max: usize| ((v * pixels_per_point).round().max(0.0) as usize).min(max);
     let (x0, y0, x1, y1) = (px(view.min.x, w), px(view.min.y, h), px(view.max.x, w), px(view.max.y, h));
     if x1 <= x0 + 8 || y1 <= y0 + 8 {
@@ -646,7 +665,7 @@ pub fn crop(image: &Arc<ColorImage>, view: Option<egui::Rect>, pixels_per_point:
     }
     let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
     for y in y0..y1 {
-        pixels.extend_from_slice(image.pixels.get(y * w + x0..y * w + x1).unwrap_or_default());
+        pixels.extend_from_slice(image.pixels().get(y * w + x0..y * w + x1).unwrap_or_default());
     }
     if pixels.len() != (x1 - x0) * (y1 - y0) {
         return image.clone();
@@ -704,9 +723,15 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         _ => (draft.title.clone(), draft.description.clone()),
     };
     let mut form = payload::Form { app: api::DEFAULT_APP.into(), title, description, kind: payload::Kind::Bug };
-    // The crash report's details start ticked (the person can untick them). The model starts
-    // ticked only when the person ticked it on their last report: their choice, kept for the next.
-    let mut ticks = payload::Ticks { design: app.preferences.report_include_design, ..Default::default() };
+    // The crash report's details start ticked (the person can untick them). The model and the
+    // kernel case start ticked only when the person ticked them on their last report: their
+    // choice, kept for the next. A ticked kernel case starts building when the form first shows.
+    let offered = offers_kernel_case(draft, failing.as_ref());
+    let mut ticks = payload::Ticks {
+        design: app.preferences.report_include_design,
+        kernel_case: offered && app.preferences.report_kernel_case,
+        ..Default::default()
+    };
     if let Some(ask) = &draft.agent {
         // What the agent asked for, but the crash report stays the person's to tick, and the model
         // box starts as the person left it, whatever the agent asked.
@@ -730,7 +755,7 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         id,
         images: Vec::new(),
         image_refused: None,
-        kernel_case: if offers_kernel_case(draft, failing.as_ref()) { KernelCaseBuild::Idle } else { KernelCaseBuild::NotOffered },
+        kernel_case: if offered { KernelCaseBuild::Idle } else { KernelCaseBuild::NotOffered },
         tab: app.docs.active_tab(),
         design: design_name(app),
     }
@@ -983,9 +1008,10 @@ fn link_with_copy(ui: &mut Ui, url: &str) {
     }
 }
 
-/// Sending: progress and Cancel. Done: Thanks with the link. Failed: the reason, Retry and Copy
-/// details. Never nothing.
-fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
+/// Sending: progress and Cancel. Done: Thanks with the link. Failed: the reason, Retry, Back to
+/// the form and Copy details. Never nothing. Returns whether Back to the form was clicked.
+fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) -> bool {
+    let mut back = false;
     match phase {
         Phase::Form => {}
         Phase::Sending { done, total } => {
@@ -1034,6 +1060,10 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
                 if r.clicked() {
                     tickets::retry(app, id);
                 }
+                // Back to what was typed, to change it or copy it out (#26540).
+                let r = ui_kit::button(ui, tr!("report.back_to_form"), ui_kit::Button::Normal);
+                crate::scenario::publish_target("report:back_to_form", r.rect);
+                back = r.clicked();
                 let r = ui_kit::button(ui, tr!("report.copy_details"), ui_kit::Button::Normal);
                 crate::scenario::publish_target("report:copy_details", r.rect);
                 if r.clicked() {
@@ -1047,6 +1077,7 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
             });
         }
     }
+    back
 }
 
 /// Retake brings the whole report up to date, not only its picture; what was typed and ticked
@@ -1078,6 +1109,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     // A ticked kernel case not yet built (building, or waiting for its own design's tab) holds
     // Send, so the report never goes without it.
     let held = ticket.kernel_case_holds_send(app.docs.current_tab());
+    let mut back = false;
     let (closed, action) = ui_kit::Window::new(Id::unique("sc_issue_report"), "bug_report", tr!("report.title"))
         .cards(cards)
         .placed(egui::Align2::CENTER_TOP, egui::pos2(screen.center().x, screen.top() + t.space_16))
@@ -1086,7 +1118,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
         .actions(ok, tr!("report.close"), None)
         .show(ctx, on_form && app.tickets.sending.is_none() && !held, |ui| {
             if !on_form {
-                after_send(app, ui, ticket.id, current);
+                back = after_send(app, ui, ticket.id, current);
                 return;
             }
             let chrome = ui_kit::header_height() + t.form_footer_height + 6.0 * t.space_8;
@@ -1153,11 +1185,19 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     if ticket.evidence.design.is_some() {
         app.preferences.report_include_design = ticket.ticks.design;
     }
+    // So is the kernel case box, where the report offers it. Not when the box was unticked for
+    // the person because this failure has no kernel case: that was not their choice.
+    if !matches!(ticket.kernel_case, KernelCaseBuild::NotOffered | KernelCaseBuild::Unavailable) {
+        app.preferences.report_kernel_case = ticket.ticks.kernel_case;
+    }
     if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() && !ticket.kernel_case_holds_send(app.docs.current_tab()) {
         // Never refused for a missing title: one is made from the description.
         ready_to_send(&mut ticket.form);
         let report = outgoing(draft, &ticket);
         tickets::send_for(app, report, ticket.id);
+    }
+    if back {
+        tickets::back_to_form(app, ticket.id);
     }
     if attach {
         // Through the app's Open dialog (the browser's file chooser on the web); the picture joins

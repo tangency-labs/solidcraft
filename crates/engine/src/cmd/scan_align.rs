@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
     "cloud?: point cloud id or name | occurrence?/occurrences?/path?/paths?: mesh occurrence(s) to align (give cloud or occurrences, not both); \
      plane: {points: [[x,y,z], ...]} (>= 3 noncollinear samples) | XY|XZ|YZ | construction plane name | {origin, normal} | {face: [x,y,z]}; \
      direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name or id (projected into primary plane); \
-     origin: [x,y,z] | \"origin\" (projected onto primary plane); \
+     origin: [x,y,z] | \"origin\" | {points: [[x,y,z], ...]} (the average of the points; points spread evenly round a hole or ring give its middle) (projected onto primary plane); \
      target?: \"world\" (default) | XY|XZ|YZ | construction plane name | {origin, x_axis, z_axis}; \
      flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6); \
      preview?: bool (compute fit residuals and transform without modifying the document); \
@@ -65,6 +65,24 @@ fn parse_point(v: &Value, label: &str, cmd: &str) -> Result<[f64; 3]> {
         .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
         .map(to_arr)
         .ok_or_else(|| bad(cmd, format!("`{label}` must be [x, y, z] or \"origin\"")))
+}
+
+/// The source origin: a point, or `{points: [...]}` for the centroid of several (#32185: a ring
+/// or a hole has no scanned point at its middle, but points round its rim have one between them).
+/// One point in `points` is that point.
+fn parse_origin(v: &Value, cmd: &str) -> Result<[f64; 3]> {
+    let Some(points) = v.as_object().and_then(|o| o.get("points")) else {
+        return parse_point(v, "origin", cmd);
+    };
+    let list = points.as_array().filter(|a| !a.is_empty()).ok_or_else(|| bad(cmd, "`origin.points` must be a list of one or more [x, y, z]"))?;
+    if list.len() > MAX_PLANE_POINTS {
+        return Err(bad(cmd, format!("`origin.points` has {} points, more than the {MAX_PLANE_POINTS} it takes", list.len())));
+    }
+    let pts = list.iter().map(|x| parse_point(x, "origin.points", cmd).map(|[x, y, z]| Vec3::new(x, y, z))).collect::<Result<Vec<_>>>()?;
+    if let [one] = pts.as_slice() {
+        return Ok(to_arr(*one));
+    }
+    solidcraft_doc::kernel::datum::centroid(&pts).map(to_arr).map_err(|e| bad(cmd, format!("`origin.points`: {e}")))
 }
 
 enum ResolvedPlane {
@@ -329,7 +347,7 @@ fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<
 
     let resolved_plane = resolve_plane(s, plane_val, cmd)?;
     let direction = resolve_direction(s, dir_val, cmd)?;
-    let raw_origin = parse_point(origin_val, "origin", cmd)?;
+    let raw_origin = parse_origin(origin_val, cmd)?;
     let target_frame = resolve_target_frame(s, p.get("target"), tol, cmd)?;
 
     let plane_input = match &resolved_plane {
@@ -539,14 +557,14 @@ mod tests {
         Vec3::new(x2 + 80.0, y1 - 40.0, z2 + 25.0)
     }
 
-    fn add_synthetic_cloud(s: &mut Session, pts: &[Vec3]) -> u64 {
+    fn add_synthetic_cloud(s: &mut Session, pts: &[Vec3]) -> solidcraft_doc::ids::ObjectId {
         let mut flat = Vec::with_capacity(pts.len() * 3);
         for p in pts {
             flat.push(p.x as f32);
             flat.push(p.y as f32);
             flat.push(p.z as f32);
         }
-        let id = s.doc_mut().allocate_id().unwrap();
+        let id = s.doc_mut().new_object_id().unwrap();
         s.doc_mut().point_clouds.push(PointCloud {
             id,
             name: "Scan".into(),
@@ -678,6 +696,42 @@ mod tests {
         assert!(s.doc.point_clouds[0].world_point(0).unwrap().dist(Vec3::ZERO) < 1e-3);
         run(&mut s, "edit.redo", json!({}));
         assert!(s.doc.point_clouds[0].world_point(1).unwrap().dist(Vec3::new(5.0, 10.0, 2.0)) < 1e-3);
+    }
+
+    /// #32185: several points for the origin stand for their centroid, as the middle of a ring
+    /// picked round its rim; one point in the list is that point, and a list with none or with
+    /// something that is no point is refused.
+    #[test]
+    fn an_origin_of_several_points_is_their_centroid() {
+        let mut s = Session::default();
+        // Eight points round (50, 30, 0), about 20 from it, and nothing at their middle.
+        let ring: Vec<Vec3> = [(20.0, 0.0), (14.0, 14.0), (0.0, 20.0), (-14.0, 14.0), (-20.0, 0.0), (-14.0, -14.0), (0.0, -20.0), (14.0, -14.0)]
+            .into_iter()
+            .map(|(x, y)| Vec3::new(50.0 + x, 30.0 + y, 0.0))
+            .collect();
+        let cloud_id = add_synthetic_cloud(&mut s, &ring);
+        let p = |i: usize| [ring[i].x, ring[i].y, ring[i].z];
+        let all: Vec<[f64; 3]> = (0..8).map(p).collect();
+        let ask = |origin: Value| json!({"cloud": cloud_id, "plane": "XY", "direction": "X", "origin": origin, "preview": true});
+        let raw = |r: &Value| -> Vec<f64> { r["origin"]["raw_origin"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+
+        let middle = run(&mut s, "scan.align", ask(json!({"points": all})));
+        let got = raw(&middle);
+        assert!((got[0] - 50.0).abs() < 1e-9 && (got[1] - 30.0).abs() < 1e-9 && got[2].abs() < 1e-9, "{middle}");
+        // Three of them give their own centroid, not the ring's middle.
+        let three = raw(&run(&mut s, "scan.align", ask(json!({"points": [p(0), p(1), p(2)]}))));
+        let want = (ring[0] + ring[1] + ring[2]) / 3.0;
+        assert!((three[0] - want.x).abs() < 1e-9 && (three[1] - want.y).abs() < 1e-9, "{three:?} against {want:?}");
+        // One point in the list is that point, as the plain form gives.
+        let one = raw(&run(&mut s, "scan.align", ask(json!({"points": [p(3)]}))));
+        assert_eq!(one, raw(&run(&mut s, "scan.align", ask(json!(p(3))))));
+
+        for (origin, says) in
+            [(json!({"points": []}), "one or more"), (json!({"points": [p(0), "x"]}), "origin.points"), (json!({"points": 3}), "one or more")]
+        {
+            let e = s.execute("scan.align", &ask(origin.clone())).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(says), "{origin}: {e}");
+        }
     }
 
     #[test]

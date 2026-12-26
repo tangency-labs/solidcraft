@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.fillet_between_faces": "Between faces",
+    "ui.fillet_between_faces_pair": "Select two faces on one solid.",
+    "ui.fillet_between_faces_tip": "Round the edges the faces share, or replace a straight chamfer between two flat faces with a constant radius.",
+    "ui.fillet_between_faces_variable": "For a variable or spline radius, turn off Between faces, then select an edge to set the start point."
+  },
+  "ar": {
+    "ui.fillet_between_faces": "بين الوجهين",
+    "ui.fillet_between_faces_pair": "حدّد وجهين على جسم صلب واحد.",
+    "ui.fillet_between_faces_tip": "دوّر الحواف المشتركة بين الوجهين، أو استبدل الشطفة المستقيمة بين وجهين مستويين بتدوير ذي نصف قطر ثابت.",
+    "ui.fillet_between_faces_variable": "لنصف قطر متغيّر أو منحنى سبلاين، أوقف خيار «بين الوجهين»، ثم حدّد حافة لتعيين نقطة البداية."
+  },
+  "de": {
+    "ui.fillet_between_faces": "Zwischen Flächen",
+    "ui.fillet_between_faces_pair": "Zwei Flächen desselben Volumenkörpers auswählen.",
+    "ui.fillet_between_faces_tip": "Die gemeinsamen Kanten verrunden oder eine gerade Fase zwischen zwei ebenen Flächen durch eine Verrundung mit konstantem Radius ersetzen.",
+    "ui.fillet_between_faces_variable": "Bei variablem Radius oder Spline „Zwischen Flächen“ ausschalten und dann eine Kante auswählen, um den Startpunkt festzulegen."
+  },
+  "he": {
+    "ui.fillet_between_faces": "בין הפאות",
+    "ui.fillet_between_faces_pair": "יש לבחור שתי פאות של גוף מוצק אחד.",
+    "ui.fillet_between_faces_tip": "עיגול הקצוות המשותפים לשתי הפאות או החלפת פאזה ישרה בין שתי פאות מישוריות בעיגול ברדיוס קבוע.",
+    "ui.fillet_between_faces_variable": "לרדיוס משתנה או לספליין יש לכבות את האפשרות ״בין הפאות״ ואז לבחור קצה כדי לקבוע את נקודת ההתחלה."
+  },
+  "ja": {
+    "ui.fillet_between_faces": "面の間",
+    "ui.fillet_between_faces_pair": "同じソリッド上で 2 つの面を選択してください。",
+    "ui.fillet_between_faces_tip": "2 つの面が共有するエッジを丸めるか、2 つの平面の間の直線状の面取りを一定半径のフィレットに置き換えます。",
+    "ui.fillet_between_faces_variable": "可変半径またはスプラインの場合は、「面の間」をオフにしてから、エッジを選択して始点を指定してください。"
+  },
+  "ko": {
+    "ui.fillet_between_faces": "면 사이",
+    "ui.fillet_between_faces_pair": "한 솔리드에서 두 면을 선택하세요.",
+    "ui.fillet_between_faces_tip": "두 면의 공통 모서리를 둥글게 만들거나 두 평면 사이의 직선 모따기를 일정한 반지름의 필렛으로 바꿉니다.",
+    "ui.fillet_between_faces_variable": "가변 반지름 또는 스플라인의 경우 ‘면 사이’를 끈 다음 모서리를 선택해 시작점을 지정하세요."
+  },
+  "vi": {
+    "ui.fillet_between_faces": "Giữa hai mặt",
+    "ui.fillet_between_faces_pair": "Chọn hai mặt trên cùng một khối đặc.",
+    "ui.fillet_between_faces_tip": "Bo tròn các cạnh chung của hai mặt hoặc thay phần vát thẳng giữa hai mặt phẳng bằng góc bo có bán kính không đổi.",
+    "ui.fillet_between_faces_variable": "Với bán kính biến thiên hoặc spline, hãy tắt “Giữa hai mặt”, rồi chọn một cạnh để đặt điểm bắt đầu."
+  },
+  "zh": {
+    "ui.fillet_between_faces": "两面之间",
+    "ui.fillet_between_faces_pair": "请在同一实体上选择两个面。",
+    "ui.fillet_between_faces_tip": "对两个面的公共边倒圆角，或将两个平面之间的直线倒角替换为等半径圆角。",
+    "ui.fillet_between_faces_variable": "对于可变半径或样条曲线，请先关闭“两面之间”，再选择一条边以指定起点。"
+  }
+}

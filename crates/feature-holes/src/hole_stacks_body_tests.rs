@@ -5,6 +5,30 @@ use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, transform_matrix};
 
 use super::hole_stacks;
 
+/// #11615: the entry rise of a hole tilted along (3, 0, 4) / 5 on the top of a plate with twelve bores
+/// looks only at the faces whose boxes hold the position, here the top face, and
+/// still finds that face's rise, reach x 0.6 / 0.8. The old loop looked at every face.
+#[test]
+fn the_entry_rise_looks_only_at_faces_whose_boxes_hold_the_position() {
+    let mut plate = box_solid(Vec3::ZERO, Vec3::new(80., 60., 10.)).unwrap();
+    for i in 0..4 {
+        for j in 0..3 {
+            let bore = cylinder(Vec3::new(10. + 20. * f64::from(i), 10. + 20. * f64::from(j), -5.), Vec3::Z, 3.0, 20.0).unwrap();
+            plate = boolean(&plate, &bore, BoolOp::Cut).unwrap().unwrap();
+        }
+    }
+    let (s, c) = (0.6, 0.8);
+    let at = Vec3::new(20., 30., 10.);
+    let reach = 2.0;
+    crate::entry_rise_body::FACES_LOOKED_AT.with(|n| n.set(0));
+    let rise = crate::entry_rise_body::body_entry_rise(&plate, at, Vec3::new(s, 0., c), reach, 1e-6);
+    let looked = crate::entry_rise_body::FACES_LOOKED_AT.with(core::cell::Cell::get);
+    let faces = plate.face_count();
+    assert!(faces >= 18, "{faces} faces");
+    assert!((rise - reach * s / c).abs() < 1e-9, "rise {rise}, expected {}", reach * s / c);
+    assert!(looked <= 3, "{looked} of {faces} faces looked at");
+}
+
 /// A hole of a body mirrored in SMLib is still a bore, where the mirror puts it: its wall's NURBS
 /// form runs against its cylinder, and the shell's side is read as the cylinder's.
 #[test]

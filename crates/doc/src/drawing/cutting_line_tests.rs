@@ -397,11 +397,11 @@ fn an_offset_section_closes_a_step_within_the_tolerance_at_every_part_size() {
     let parent = NamedView::Top.basis();
     let mut failures = Vec::new();
     let mut boxes: Vec<(f64, f64, f64)> = [1e-3, 1e-2, 0.1, 1.0, 10.0, 100.0, 1e3, 1e4].iter().map(|&k| (k, 0.5 * k, 0.2 * k)).collect();
-    let tol = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().record().tolerance;
+    let tol = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().try_record().unwrap().tolerance;
     boxes.extend([(1.0, 50.0 * tol, 1.0), (0.1, 10.0 * tol, 0.1)]);
     for (w, d, h) in boxes {
         let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(w, d, h)).unwrap_or_else(|e| panic!("box {w} x {d} x {h}: {e}"));
-        assert_eq!(body.record().tolerance, tol, "the record tolerance is one absolute length");
+        assert_eq!(body.try_record().unwrap().tolerance, tol, "the record tolerance is one absolute length");
         let block = crate::ModelBody::new("Block".into(), body, 1);
         let a = 0.2 * d;
         for jog in [MIN_LENGTH, 3e-6, 0.5 * tol, tol * (1.0 - 1e-3), tol, tol * (1.0 + 1e-3), 3e-5, 1e-4, 2e-4, 1e-3] {
@@ -445,7 +445,7 @@ fn a_cutting_lines_steps_are_closed_by_the_exact_body_never_a_mesh() {
     // at every part size.
     for k in [1e-3, 1.0, 1e4] {
         let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(k, 0.5 * k, 0.2 * k)).unwrap();
-        let tol = block.record().tolerance;
+        let tol = block.try_record().unwrap().tolerance;
         let block = crate::ModelBody::new("Block".into(), block, 1);
         assert_eq!(block.section_closing().unwrap(), tol, "box {k}");
     }
@@ -456,7 +456,7 @@ fn a_cutting_lines_steps_are_closed_by_the_exact_body_never_a_mesh() {
 #[test]
 fn a_closed_step_is_said_with_its_length_and_the_tolerance() {
     let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 5.0, 2.0)).unwrap();
-    let tol = block.record().tolerance;
+    let tol = block.try_record().unwrap().tolerance;
     let block = crate::ModelBody::new("Block".into(), block, 1);
     let stepped = |jog: f64| line(SectionKind::Offset, &[(-1.0, 1.0), (5.0, 1.0), (5.0, 1.0 + jog), (11.0, 1.0 + jog)], ArrowSide::Right).unwrap();
     let note = block.section_note(&stepped(1e-5)).unwrap().unwrap();
@@ -482,7 +482,7 @@ fn a_step_the_kernel_cannot_cut_on_a_large_part_is_refused_in_words() {
     // (size, leg, may the kernel's limit refuse it)
     for (size, leg, refusal_allowed) in [(1e4, 0.0, true), (1e3, 0.0, false), (1e4, 1e3, false)] {
         let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(size, size, size)).unwrap();
-        let tol = body.record().tolerance;
+        let tol = body.try_record().unwrap().tolerance;
         assert!(step > tol && step <= 10.0 * tol, "{tol}");
         assert_eq!(refusal_allowed, size >= 1e4 && leg == 0.0, "a refusal is for a 1e4 mm part with a leg on y = 0 only");
         let block = crate::ModelBody::new("Block".into(), body, 1);
@@ -520,7 +520,7 @@ fn a_step_the_kernel_cannot_cut_on_a_large_part_is_refused_in_words() {
 fn a_staircase_of_short_steps_says_the_step_it_adds_up_to() {
     let parent = NamedView::Top.basis();
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 0.5, 0.2)).unwrap();
-    let tol = body.record().tolerance;
+    let tol = body.try_record().unwrap().tolerance;
     assert!((18e-6..27e-6).contains(&tol), "9e-6 and 18e-6 close, 27e-6 stays: {tol:e}");
     let block = crate::ModelBody::new("Block".into(), body, 1);
     let a = 0.1;

@@ -26,13 +26,7 @@ use crate::step_out::{
 use crate::{KernelError, Result};
 
 /// The PMI a STEP file holds, on the imported bodies, and what of it was not read.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ReadPmi {
-    /// Items are indices into the bodies given to [`step_read_pmi`] and their records.
-    pub pmi: StepPmi,
-    /// One line for each record left out, saying which and why.
-    pub not_read: Vec<String>,
-}
+pub use solidcraft_kernel_api::step_export::ReadPmi;
 
 /// The semantic PMI of `text`, the STEP file `bodies` were imported from
 /// ([`crate::step_import`]'s bodies). A file with none reads as an empty [`ReadPmi`]; refused only
