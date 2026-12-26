@@ -1294,13 +1294,14 @@ fn a_hole_stays_on_the_face_the_pulled_parameter_moves() {
         let at = screen(&mut h, middle);
         h.step(&json!({"click": at})).unwrap();
         let Some(Kind::Hole { diameter, depth: deep, opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a hole's window") };
-        (*diameter, opts.all) = ("bore".into(), depth.is_none());
+        (*diameter, opts.all, opts.angled) = ("bore".into(), depth.is_none(), false);
         if let Some(depth) = depth {
             *deep = format!("{depth} mm");
         }
         h.settle();
         let bore = |h: &Harness| h.app.session.doc.param("bore").map(|p| short(&p.expr)).unwrap_or_default();
-        let out = right(&h) * 2.0;
+        // The arrow stands where the hole is widest in the view: up to the left on the upright face.
+        let out = if placed { Vec3::new(-1.0, 0.0, 1.0) * std::f64::consts::SQRT_2 } else { right(&h) * 2.0 };
         for (by, to) in [(out, 10.0), (out * -1.0, 6.0)] {
             let undo = h.app.session.undo.len();
             pull(&mut h, "diameter", by);
@@ -1339,7 +1340,7 @@ fn a_holes_object_and_reference_edges_follow_the_pulled_parameter() {
     let (right_edge, _) = world.body(&plate).unwrap().body.nearest_edge(edge, 1e-6).unwrap().expect("the plate's right edge");
     again(&mut h, |k| {
         let Kind::Hole { diameter, opts, .. } = k else { return };
-        (*diameter, opts.all) = ("bore".into(), false);
+        (*diameter, opts.all, opts.angled) = ("bore".into(), false, false);
     });
     let d = h.app.dialog.as_mut().expect("the Hole window");
     crate::dialogs::set_to_object(&mut d.inputs, &mut d.active, true);
