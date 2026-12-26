@@ -3,6 +3,7 @@
 //! drawing: the joint still constrains and drives. A hidden joint picked in the browser draws
 //! highlighted until the pick goes away.
 
+use cad_geom::det::DetMath;
 use egui::pos2;
 use serde_json::json;
 
@@ -2377,7 +2378,7 @@ fn places(h: &Harness) -> Vec<(u64, Option<Resolved>)> {
 
 /// Weld `id`'s place with the kernel asked directly, as the view did before it kept ties.
 fn place_direct(h: &Harness, id: u64) -> Option<Resolved> {
-    let state = h.app.session.model.state();
+    let state = h.app.session.world_state().unwrap();
     let record = h.app.session.doc.welds.iter().find(|w| w.id == id).unwrap();
     let parts: Vec<(&str, &Body)> = record
         .settings
@@ -2537,6 +2538,317 @@ fn a_weld_with_no_symbol_keeps_no_tie() {
     h.app.run("parameters.add", json!({"name": "k", "expression": "4", "unit": ""})).unwrap();
     assert_eq!(places(&h).len(), 1, "one weld still has a symbol");
     assert_eq!(crate::model_weld_symbols::kept_ties(), [ids[1]]);
+}
+
+/// A grounded base, and an arm: a plate with a rib standing on it and a fillet weld between them.
+/// The arm is one component under `parent`, or with `split` the rib has a component of its own.
+/// The weld, the base's occurrence and the rib's.
+fn welded_arm(h: &mut Harness, parent: &str, split: bool) -> (u64, u64, u64) {
+    h.app.home.open = false;
+    let base = run(h, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].as_u64().unwrap();
+    run(h, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-5, -5, 0], "body_name": "BaseB"}));
+    run(h, "component.activate", json!({"component": "root"}));
+    let mut rib = run(h, "component.create", json!({"name": "Arm", "parent": parent, "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(h, "solid.box", json!({"length": 63, "width": 16, "height": 5, "corner": [-5, -8, 5], "operation": "new", "body_name": "Plate"}));
+    if split {
+        run(h, "component.activate", json!({"component": "root"}));
+        rib = run(h, "component.create", json!({"name": "Stiffener", "grounded": false}))["occurrence"].as_u64().unwrap();
+    }
+    run(h, "solid.box", json!({"length": 45, "width": 3, "height": 14, "corner": [8, -1.5, 10], "operation": "new", "body_name": "Rib"}));
+    run(h, "component.activate", json!({"component": "root"}));
+    let state = h.app.session.model.state();
+    let side = state.body("Rib").unwrap().body.face_hits_by_ray([30.0, 10.0, 17.0], [0.0, -1.0, 0.0]).unwrap();
+    let side = side.iter().find(|hit| (hit.point[1] - 1.5).abs() < 1e-6).unwrap();
+    let top = state.body("Plate").unwrap().body.face_hits_by_ray([30.0, 5.0, 50.0], [0.0, 0.0, -1.0]).unwrap();
+    let top = top.iter().find(|hit| (hit.point[2] - 10.0).abs() < 1e-6).unwrap();
+    let picks = json!({"line": [
+        {"face": side.point, "body": "Rib", "index": side.face},
+        {"face": top.point, "body": "Plate", "index": top.face}
+    ]});
+    let weld = run(h, "weld.create", json!({"weld_type": "fillet", "size": {"a": 2.5}, "process": "135", "picks": picks}));
+    (weld["id"].as_u64().unwrap(), base, rib)
+}
+
+/// A command of [`welded_arm`]'s design.
+fn run(h: &mut Harness, id: &str, params: serde_json::Value) -> serde_json::Value {
+    crate::test_support::run_around_assemble(&mut h.app, id, params).unwrap_or_else(|e| panic!("{id}: {e}"))
+}
+
+/// The middle of [`welded_arm`]'s joint as built: the rib's +Y face on the plate, x 8 to 53.
+const ARM_JOINT: [f64; 3] = [30.5, 1.5, 10.0];
+
+/// `p` turned `degrees` about +Z through the origin.
+fn turned(p: [f64; 3], degrees: f64) -> [f64; 3] {
+    let (sin, cos) = (degrees.to_radians().det_sin(), degrees.to_radians().det_cos());
+    [p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos, p[2]]
+}
+
+/// Moves the arm's occurrence 30 degrees about +Z, as a saved move of the component.
+fn turn_arm(h: &mut Harness, arm: u64) {
+    run(h, "occurrence.move", json!({"occurrence": arm, "axis": [0, 0, 1], "angle": "30 deg", "origin": [0, 0, 0], "space": "world"}));
+}
+
+fn assert_near(got: [f64; 3], want: [f64; 3]) {
+    assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-3), "{got:?}, expected {want:?}");
+}
+
+/// Where the view draws the model point `p`.
+fn on_screen(h: &mut Harness, p: [f64; 3]) -> egui::Pos2 {
+    let [x, y] = h.at(&json!({"world": p})).expect("on screen");
+    egui::pos2(x as f32, y as f32)
+}
+
+/// Seen from the top, close enough that a few millimetres are many points.
+fn top_view(h: &mut Harness) {
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 200.0;
+    h.settle();
+    h.frames(3);
+}
+
+/// A revolute joint turning [`welded_arm`]'s arm about +Z, and a study `S` of 20 steps whose step
+/// 10 has it turned by -30 degrees.
+fn swing_study(h: &mut Harness, base: u64, arm: u64) {
+    let at = json!({"point": [0, 0, 5], "axis": [0, 0, 1]});
+    let joint = run(h, "joint.as_built", json!({"type": "revolute", "a": arm, "b": base, "at": at}))["joint"].as_u64().unwrap();
+    run(h, "motion.study", json!({"name": "S", "steps": 20, "keys": [{"joint": joint, "points": [[0, 0], [20, 60]]}]}));
+}
+
+/// #36197: a saved component move takes the weld's symbol with the parts, its arrow on the joint
+/// and its elbow where its saved offset puts it, turned with them.
+#[test]
+fn a_weld_symbol_goes_with_a_moved_component() {
+    let mut h = Harness::new();
+    let (id, _, arm) = welded_arm(&mut h, "root", false);
+    run(&mut h, "weld.symbol.place", json!({"id": id, "offset": [0, 30, 0]}));
+    let before = places(&h)[0].1.expect("placed");
+    assert_near(before.arrow, ARM_JOINT);
+    let elbow = before.elbow.expect("its saved offset");
+    let calls = crate::model_weld_symbols::tie_calls();
+    turn_arm(&mut h, arm);
+    let after = places(&h)[0].1.expect("placed");
+    assert_near(after.arrow, turned(ARM_JOINT, 30.0));
+    assert_near(after.elbow.expect("its saved offset"), turned(elbow, 30.0));
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "a move asks the kernel for no joint");
+}
+
+/// #36197: a symbol on a moved component is picked and dragged where it is drawn.
+#[test]
+fn a_weld_symbol_drags_where_a_moved_component_has_it() {
+    let mut h = Harness::new();
+    let (id, _, arm) = welded_arm(&mut h, "root", false);
+    turn_arm(&mut h, arm);
+    top_view(&mut h);
+    let joint = on_screen(&mut h, turned(ARM_JOINT, 30.0));
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn");
+    assert!(arrow.distance(joint) < 2.0, "on the moved joint: {arrow:?} vs {joint:?}");
+    let from = crate::model_weld_symbols::drawn_rect(id).expect("drawn").center();
+    let to = from + egui::vec2(60.0, -40.0);
+    h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.doc.welds[0].symbol_place.and_then(|p| p.offset).is_some(), "the drag saved a place");
+    let after = crate::model_weld_symbols::drawn_rect(id).expect("still drawn").center();
+    assert!(after.distance(to) < 4.0, "drawn where it was dropped: {after:?} vs {to:?}");
+}
+
+/// #36197: a previewed motion study takes the symbol with the parts, and back when it ends.
+#[test]
+fn a_weld_symbol_goes_with_a_previewed_motion() {
+    let mut h = Harness::new();
+    let (_, base, arm) = welded_arm(&mut h, "root", false);
+    swing_study(&mut h, base, arm);
+    assert_near(places(&h)[0].1.expect("placed").arrow, ARM_JOINT);
+    let calls = crate::model_weld_symbols::tie_calls();
+    run(&mut h, "motion.play", json!({"study": "S", "step": 10, "preview": true}));
+    assert_near(places(&h)[0].1.expect("placed").arrow, turned(ARM_JOINT, -30.0));
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no joint found again for the step");
+    run(&mut h, "motion.play", json!({"study": "S", "step": 0}));
+    assert_near(places(&h)[0].1.expect("placed").arrow, ARM_JOINT);
+}
+
+/// #36197: where the graphics card moves the parts, the symbol goes with them, and drawing it
+/// places no body and asks the kernel nothing.
+#[test]
+fn a_weld_symbol_moves_with_parts_drawn_moved_on_the_gpu() {
+    let mut h = Harness::new();
+    let (id, base, arm) = welded_arm(&mut h, "root", false);
+    swing_study(&mut h, base, arm);
+    h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: None,
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
+    h.app.viewport.suspend_refinement = true;
+    top_view(&mut h);
+    let (start, turned_to) = (on_screen(&mut h, ARM_JOINT), on_screen(&mut h, turned(ARM_JOINT, -30.0)));
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn");
+    assert!(arrow.distance(start) < 2.0, "{arrow:?} vs {start:?}");
+    let calls = crate::model_weld_symbols::tie_calls();
+    // the first step's frame places the world once, before the view follows the preview
+    run(&mut h, "motion.play", json!({"study": "S", "step": 5, "preview": true}));
+    h.frames(2);
+    run(&mut h, "motion.play", json!({"study": "S", "step": 10, "preview": true}));
+    h.frames(2);
+    assert!(!crate::viewport::joint_motions::motions(&h.app).is_empty(), "the arm is moved on the GPU");
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("still drawn");
+    assert!(arrow.distance(turned_to) < 2.0, "on the turned joint: {arrow:?} vs {turned_to:?}");
+    assert!(h.app.session.cached_world_state().is_none(), "no body is placed for it");
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no joint found again");
+    run(&mut h, "motion.play", json!({"study": "S", "step": 0}));
+    h.frames(2);
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("still drawn");
+    assert!(arrow.distance(start) < 2.0, "back when the preview ends: {arrow:?} vs {start:?}");
+}
+
+/// #36197: where a drag takes one part of a weld from the other, the symbol goes with the
+/// arrow-side part (the first picked), and the kernel is not asked while it lasts.
+#[test]
+fn a_weld_symbol_goes_with_its_arrow_side_part_while_a_drag_takes_the_parts_apart() {
+    let mut h = Harness::new();
+    let (_, _, rib) = welded_arm(&mut h, "root", true);
+    assert_near(places(&h)[0].1.expect("placed").arrow, ARM_JOINT);
+    let calls = crate::model_weld_symbols::tie_calls();
+    let mut up = solidcraft_engine::doc::IDENTITY;
+    up[3][2] = 40.0;
+    let s = &mut h.app.session;
+    s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(rib, up)].into() });
+    assert_near(places(&h)[0].1.expect("placed").arrow, [ARM_JOINT[0], ARM_JOINT[1], ARM_JOINT[2] + 40.0]);
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no joint asked for during the drag");
+}
+
+/// #36197: a component nested in another takes its weld's symbol with the move of either.
+#[test]
+fn a_weld_symbol_goes_with_a_nested_component() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let frame = run(&mut h, "component.create", json!({"name": "Frame", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    welded_arm(&mut h, "Frame", false);
+    turn_arm(&mut h, frame);
+    assert_near(places(&h)[0].1.expect("placed").arrow, turned(ARM_JOINT, 30.0));
+}
+
+/// #36197: a weld on a component's second occurrence has its symbol there, and keeps it on that
+/// occurrence's joint as it moves.
+#[test]
+fn a_weld_symbol_goes_with_a_second_occurrence() {
+    let mut h = Harness::new();
+    let (first, _, arm) = welded_arm(&mut h, "root", false);
+    let copy = run(&mut h, "occurrence.copy", json!({"occurrence": arm, "translate": [0, 40, 0]}))["occurrence"].as_u64().unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let second = |of: &str| world.bodies.iter().find(|b| b.name != of && b.name.starts_with(of)).expect("the copy's body");
+    let (rib, plate) = (second("Rib"), second("Plate"));
+    let side = rib.body.face_hits_by_ray([30.0, 50.0, 17.0], [0.0, -1.0, 0.0]).unwrap();
+    let side = side.iter().find(|hit| (hit.point[1] - 41.5).abs() < 1e-6).unwrap();
+    let top = plate.body.face_hits_by_ray([30.0, 45.0, 50.0], [0.0, 0.0, -1.0]).unwrap();
+    let top = top.iter().find(|hit| (hit.point[2] - 10.0).abs() < 1e-6).unwrap();
+    let picks = json!({"line": [
+        {"face": side.point, "body": rib.name, "index": side.face},
+        {"face": top.point, "body": plate.name, "index": top.face}
+    ]});
+    let id = run(&mut h, "weld.create", json!({"weld_type": "fillet", "size": {"a": 2.5}, "process": "135", "picks": picks}))["id"].as_u64().unwrap();
+    let at = |h: &Harness, id: u64| places(h).iter().find(|p| p.0 == id).and_then(|p| p.1).expect("placed").arrow;
+    assert_near(at(&h, id), [ARM_JOINT[0], ARM_JOINT[1] + 40.0, ARM_JOINT[2]]);
+    run(&mut h, "occurrence.move", json!({"occurrence": copy, "translate": [100, 0, 0]}));
+    assert_near(at(&h, id), [ARM_JOINT[0] + 100.0, ARM_JOINT[1] + 40.0, ARM_JOINT[2]]);
+    assert_near(at(&h, first), ARM_JOINT);
+}
+
+/// Two plates 6 apart in one component, and a grounded base far below: a square butt weld picked
+/// on the left plate's wall (`one_click`), or on both walls. The weld and the plates' occurrence.
+fn welded_pair(h: &mut Harness, one_click: bool) -> (u64, u64) {
+    h.app.home.open = false;
+    run(h, "component.create", json!({"name": "Base", "grounded": true}));
+    run(h, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-5, -5, -100], "body_name": "BaseB"}));
+    run(h, "component.activate", json!({"component": "root"}));
+    let pair = run(h, "component.create", json!({"name": "Pair", "grounded": false}))["occurrence"].as_u64().unwrap();
+    for (name, x) in [("Left", -100), ("Right", 3)] {
+        run(h, "solid.box", json!({"length": 97, "width": 60, "height": 6, "corner": [x, 0, 0], "operation": "new", "body_name": name}));
+    }
+    run(h, "component.activate", json!({"component": "root"}));
+    let state = h.app.session.model.state();
+    let wall = |name: &str, x: f64| {
+        let (_, face) = state.body(name).unwrap().body.nearest_face([x, 30.0, 3.0].into()).unwrap();
+        json!({"face": [x, 30.0, 3.0], "body": name, "index": face})
+    };
+    let groove = if one_click { vec![wall("Left", -3.0)] } else { vec![wall("Left", -3.0), wall("Right", 3.0)] };
+    let weld = run(h, "weld.create", json!({"weld_type": "butt", "groove": "square", "picks": {"groove": groove}}));
+    (weld["id"].as_u64().unwrap(), pair)
+}
+
+/// #36197: a groove picked with one click keeps its joint when its component moves away from where
+/// the click was made and the other parts stay.
+#[test]
+fn a_one_click_groove_symbol_goes_with_its_moved_plates() {
+    let mut h = Harness::new();
+    let (_, pair) = welded_pair(&mut h, true);
+    assert_near(places(&h)[0].1.expect("placed").arrow, [0.0, 30.0, 6.0]);
+    run(&mut h, "occurrence.move", json!({"occurrence": pair, "translate": [100, 0, 0]}));
+    assert_near(places(&h)[0].1.expect("placed").arrow, [100.0, 30.0, 6.0]);
+}
+
+/// #36197: a groove picked on both walls stays mid-gap when its component is turned half round.
+#[test]
+fn a_wall_picked_groove_symbol_stays_mid_gap_turned_about_z() {
+    let mut h = Harness::new();
+    let (_, pair) = welded_pair(&mut h, false);
+    assert_near(places(&h)[0].1.expect("placed").arrow, [0.0, 30.0, 6.0]);
+    run(&mut h, "occurrence.move", json!({"occurrence": pair, "axis": [0, 0, 1], "angle": "180 deg", "origin": [0, 0, 0], "space": "world"}));
+    assert_near(places(&h)[0].1.expect("placed").arrow, [0.0, -30.0, 6.0]);
+}
+
+/// #36197: a groove picked on both walls goes with its plates when they slide, as it is found
+/// afresh there, and the kernel is not asked for it again.
+#[test]
+fn a_wall_picked_groove_symbol_slides_with_its_plates_without_asking_again() {
+    let mut h = Harness::new();
+    let (id, pair) = welded_pair(&mut h, false);
+    assert_near(places(&h)[0].1.expect("placed").arrow, [0.0, 30.0, 6.0]);
+    let calls = crate::model_weld_symbols::tie_calls();
+    run(&mut h, "occurrence.move", json!({"occurrence": pair, "translate": [100, 20, 30]}));
+    let slid = places(&h)[0].1.expect("placed");
+    assert_near(slid.arrow, [100.0, 50.0, 36.0]);
+    let fresh = place_direct(&h, id).expect("found afresh");
+    assert_near(slid.arrow, fresh.arrow);
+    assert_near(slid.side, fresh.side);
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no joint asked for");
+}
+
+/// #36197: a square butt's arrow side is the upper one, so turned upside down its symbol is on the
+/// side now upper, as it is found afresh.
+#[test]
+fn a_wall_picked_groove_symbol_is_the_same_turned_over_as_found_afresh() {
+    let mut h = Harness::new();
+    let (id, pair) = welded_pair(&mut h, false);
+    assert_near(places(&h)[0].1.expect("placed").arrow, [0.0, 30.0, 6.0]);
+    run(&mut h, "occurrence.move", json!({"occurrence": pair, "axis": [1, 0, 0], "angle": "180 deg", "origin": [0, 0, 0], "space": "world"}));
+    let turned_over = places(&h)[0].1.expect("placed");
+    assert_near(turned_over.arrow, [0.0, -30.0, 0.0]);
+    assert_near(turned_over.side, [0.0, 0.0, 1.0]);
+    assert_eq!(Some(turned_over), place_direct(&h, id));
+    // nothing kept: a parameter changes the design, so the symbol is worked out again
+    crate::model_weld_symbols::forget_ties();
+    run(&mut h, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
+    assert_eq!(places(&h)[0].1, Some(turned_over));
+}
+
+/// #36197: moving a component a weld is not on asks the kernel for no joint, for a one-click
+/// groove too, which was looked for among every part.
+#[test]
+fn moving_another_component_finds_no_one_click_groove_again() {
+    let mut h = Harness::new();
+    welded_pair(&mut h, true);
+    let other = run(&mut h, "component.create", json!({"name": "Loose", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 200, 0], "body_name": "LooseB"}));
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    let before = places(&h);
+    let calls = crate::model_weld_symbols::tie_calls();
+    run(&mut h, "occurrence.move", json!({"occurrence": other, "translate": [0, 10, 0]}));
+    assert_eq!(places(&h), before);
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no joint asked for");
 }
 
 /// Prints the time `worked` takes after a change that touches no weld, with the ties kept and with

@@ -494,7 +494,7 @@ pub(crate) fn browser_rows(
     // Each note sits in its component's folder: under the plane it lies on, else in Notes.
     let notes = notes_on(app, component, None);
     // Weld symbols are the root's: welds belong to the design.
-    let welds = if component == 0 { crate::model_weld_symbols::worked(app) } else { std::sync::Arc::default() };
+    let welds = if component == 0 { crate::model_weld_symbols::listed(app) } else { std::sync::Arc::default() };
     if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
         return None;
     }

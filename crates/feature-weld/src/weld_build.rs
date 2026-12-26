@@ -7347,12 +7347,12 @@ fn plate_across(groove: &[Picked], parts: &[(&str, &Body)]) -> Option<(usize, us
 }
 
 /// The other plate of a butt weld picked on one plate's face, as its builder takes it
-/// ([`plate_across`]): its index in `parts` and its face's point nearest the pick. For the
+/// (`plate_across`): its index in `parts` and its face's point nearest the pick. For the
 /// symbol's tie to the seam (one-click groove).
 ///
 /// # Errors
 /// The kernel's failure reading a picked face.
-pub(crate) fn groove_other_plate(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<(usize, [f64; 3])>> {
+pub fn groove_other_plate(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<(usize, [f64; 3])>> {
     let groove = picked(s, "groove", parts)?;
     let Some(q) = groove.iter().find_map(|p| p.at) else { return Ok(None) };
     Ok(plate_across(&groove, parts).and_then(|(part, face)| {
