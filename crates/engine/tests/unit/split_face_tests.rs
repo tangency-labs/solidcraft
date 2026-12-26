@@ -1183,6 +1183,17 @@ fn on_side(x: f64, degrees: f64) -> [f64; 3] {
     [x, 4.0 * turn.det_cos(), 4.0 * turn.det_sin()]
 }
 
+/// Splits `faces` of body `B` by the lines from the axis to `ends`, drawn on [`split_twice`]'s end.
+fn split_side(s: &mut Session, name: &str, ends: &[[f64; 2]], faces: &[[f64; 3]]) {
+    let end = json!({"origin": [11.5, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    run(s, "sketch.create", json!({"plane": end, "name": name}));
+    for to in ends {
+        run(s, "sketch.line", json!({"points": [[0, 0], to]}));
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.split_face", json!({"faces": faces, "body": "B", "sketch": name}));
+}
+
 /// A cylinder of radius 4 along X from 0 to 11.5, its seam at +Y (0 degrees). Its side is split at
 /// 45, 90, 225 and 270 degrees, then the regions from 90 to 225 and from 270 to 405 degrees, the
 /// second picked at `pick` degrees, along the line through the axis and `(y, z)`. The seam holds
@@ -1193,17 +1204,8 @@ fn split_twice(pick: f64, [y, z]: [f64; 2]) -> Session {
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 11.5, "operation": "new", "body_name": "B"}));
-    let mut split = |name: &str, ends: [[f64; 2]; 2], faces: &[[f64; 3]]| {
-        let end = json!({"origin": [11.5, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
-        run(&mut s, "sketch.create", json!({"plane": end, "name": name}));
-        for to in ends {
-            run(&mut s, "sketch.line", json!({"points": [[0, 0], to]}));
-        }
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.split_face", json!({"faces": faces, "body": "B", "sketch": name}));
-    };
-    split("First", [[6.0, 6.0], [0.0, -8.0]], &[on_side(5.75, 150.0)]);
-    split("Second", [[y, z], [-y, -z]], &[on_side(5.75, 150.0), on_side(5.75, pick)]);
+    split_side(&mut s, "First", &[[6.0, 6.0], [0.0, -8.0]], &[on_side(5.75, 150.0)]);
+    split_side(&mut s, "Second", &[[y, z], [-y, -z]], &[on_side(5.75, 150.0), on_side(5.75, pick)]);
     s
 }
 
@@ -1243,6 +1245,34 @@ fn a_colour_stays_on_its_side_of_a_split_line_on_the_seam_of_a_split_face() {
         s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
         assert_eq!(coloured(&s, "B"), [(face_at(&s, "B", at).0, red)], "{degrees}, saved");
         assert_eq!(coloured(&s, &copy), [(face_at(&s, &copy, there).0, red)], "{degrees}, the copy saved");
+    }
+}
+
+/// A later split line across the coloured piece leaves the colour on both its parts, and still off
+/// the piece on the other side of the line on the seam (#39630). A linked component asks the same
+/// of a saved name when it takes over face colours, so each name stands for its own side alone.
+#[test]
+fn a_colour_stays_on_its_side_of_a_split_line_on_the_seam_when_its_piece_is_split_again() {
+    for (degrees, parts) in [(20.0, vec![10.0, 35.0]), (-20.0, vec![-20.0])] {
+        let mut s = split_twice(-20.0, [8.0, 0.0]);
+        run(&mut s, "appearance.assign", json!({"body": "B", "faces": [on_side(5.75, degrees)], "color": "#ff0000"}));
+        let name = face_at(&s, "B", on_side(5.75, degrees)).1;
+        let stands_for = |s: &Session| -> Vec<usize> {
+            let state = s.model.state();
+            let body = state.body("B").unwrap();
+            let named: Vec<usize> = (0..body.body.face_count()).filter(|i| solidcraft_doc::naming::face_has_look(body, *i, &name)).collect();
+            solidcraft_doc::appearance::seam_connected_split_pieces(body, &name, &named)
+        };
+        assert_eq!(stands_for(&s), [face_at(&s, "B", on_side(5.75, degrees)).0], "{degrees}: {name}");
+
+        // Cuts the piece from 0 to 45 degrees at 23.2 degrees.
+        split_side(&mut s, "Third", &[[7.0, 3.0]], &[on_side(5.75, 20.0)]);
+        let mut want: Vec<usize> = parts.iter().map(|d| face_at(&s, "B", on_side(5.75, *d)).0).collect();
+        want.sort();
+        want.dedup();
+        assert_eq!(want.len(), parts.len(), "{degrees}: a face for each part");
+        assert_eq!(coloured(&s, "B"), want.iter().map(|i| (*i, [255, 0, 0])).collect::<Vec<_>>(), "{degrees}: {name}");
+        assert_eq!(stands_for(&s), want, "{degrees}: {name}, split again");
     }
 }
 

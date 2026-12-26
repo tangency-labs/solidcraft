@@ -697,7 +697,6 @@ impl Document {
                     let candidates = lookup.faces_with_stem_slice(n);
                     if isolated_named_face(b, candidates, &named) { named } else { joined(b, candidates, named) }
                 };
-                let hits = lookup.without_parted(n, hits);
                 if !hits.is_empty() {
                     let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
                     for i in hits {

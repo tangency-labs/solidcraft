@@ -69,7 +69,7 @@ pub(crate) struct FaceInfo {
     /// The roles (`F6:split:left`) of the pieces of the same face, told apart from this one by
     /// their number alone, that a Split Face line parts from it: the line runs along the seam the
     /// two meet at, so it cut nothing and this face, which was not picked, has no role of it. This
-    /// one's colour is not theirs ([`without_parted`]).
+    /// one's colour is not theirs ([`parted_from`]).
     pub parted: BTreeSet<String>,
 }
 
@@ -468,23 +468,39 @@ fn numbered_alike(a: &str, b: &str) -> bool {
     at == bt && stem == other_stem && around == other_around && tie.is_some() && other_tie.is_some() && tie != other_tie
 }
 
-/// `faces`, the ones a colour saved on the face named `name` would show on, without those a split
-/// line along a seam parts from that very face ([`FaceInfo::parted`], #39630).
-pub(crate) fn without_parted(names: &Names, name: &str, mut faces: Vec<usize>) -> Vec<usize> {
-    let parted: BTreeSet<&str> = faces
-        .iter()
-        .filter_map(|&i| names.info.get(i).filter(|info| !info.parted.is_empty()).map(|info| (i, info)))
-        .filter(|&(i, _)| matches(names, i, name) == Some(Match::Exact))
-        .flat_map(|(_, info)| info.parted.iter().map(String::as_str))
-        .collect();
-    if !parted.is_empty() {
-        faces.retain(|&i| {
-            let Some(face) = names.faces.get(i) else { return true };
-            let (core, _) = instance_suffix(face);
-            crate::piece_names::piece_parts(core).is_none_or(|(_, around)| !around.iter().any(|q| parted.contains(*q)))
-        });
+/// Whether face `index` is the piece a colour is saved on as `name`, or a part a later split cut
+/// from that very piece: it keeps the number (`…#[F4:split:right,F8:split:left]#1` is a part of
+/// `…#[F4:split:right]#1`, and never of `#2`).
+fn own_piece(names: &Names, index: usize, name: &str) -> bool {
+    if matches(names, index, name) == Some(Match::Exact) {
+        return true;
     }
+    let Some(face) = names.faces.get(index) else { return false };
+    let ((name, at), (face, here)) = (instance_suffix(name), instance_suffix(face));
+    let ((stem, around, tie), (its_stem, its_around, its_tie)) = (split_piece(name), split_piece(face));
+    at == here
+        && tie.is_some()
+        && !around.is_empty()
+        && (descends(face, name) || (stem == its_stem && tie == its_tie && around.iter().all(|q| its_around.contains(q))))
+}
+
+/// The Split Face roles of the pieces that split lines along a seam part from the very piece a
+/// colour is saved on as `name` ([`FaceInfo::parted`], #39630), looked for among `faces`: the
+/// colour is not theirs, though the name can mean them ([`is_parted`]).
+pub(crate) fn parted_from<'a>(names: &'a Names, name: &str, faces: impl IntoIterator<Item = usize>) -> BTreeSet<&'a str> {
     faces
+        .into_iter()
+        .filter_map(|i| names.info.get(i).filter(|info| !info.parted.is_empty()).map(|info| (i, info)))
+        .filter(|&(i, _)| own_piece(names, i, name))
+        .flat_map(|(_, info)| info.parted.iter().map(String::as_str))
+        .collect()
+}
+
+/// Whether face `index` is a piece with one of the roles `parted` (see [`parted_from`]).
+pub(crate) fn is_parted(names: &Names, index: usize, parted: &BTreeSet<&str>) -> bool {
+    let Some(face) = names.faces.get(index).filter(|_| !parted.is_empty()) else { return false };
+    let (core, _) = instance_suffix(face);
+    crate::piece_names::piece_parts(core).is_some_and(|(_, around)| around.iter().any(|q| parted.contains(*q)))
 }
 
 /// The names a build before Split Face named its pieces (#22228) gave these faces, where one of
