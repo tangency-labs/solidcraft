@@ -311,6 +311,127 @@ fn a_revolves_axis_stays_when_its_component_was_moved_and_captured_later() {
     }
 }
 
+/// A revolve about the design's Y in a component that was moved before it, moved and captured again
+/// after it, or moved back: Edit Feature with OK turns about the line that was shown, with the axis
+/// left alone or Y picked again (#37646).
+#[test]
+fn a_revolves_line_axis_stays_when_its_component_is_moved_again_and_captured() {
+    let capture = |h: &mut Harness, by: [f64; 3], angle: &str| {
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":by,"axis":[0,0,1],"angle":angle,"capture":false})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+    };
+    let mut wrong = Vec::new();
+    for command in ["solid.revolve", "surface.revolve"] {
+        for back in [false, true] {
+            for (pick, angle) in [(false, None), (false, Some("45 deg")), (true, None)] {
+                let what = format!("{command}, moved back {back}, Y picked again {pick}, angle {angle:?}");
+                let mut h = Harness::new();
+                h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+                h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+                h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
+                h.app.run("sketch.finish", json!({})).unwrap();
+                capture(&mut h, [30.0, 0.0, 0.0], "90 deg");
+                let mut params = json!({"sketch":"Profile","profiles":[0],"axis":"Y","angle":"90 deg","name":"Turn","body_name":"Main"});
+                if command == "solid.revolve" {
+                    params["operation"] = json!("new");
+                }
+                h.app.run(command, params).unwrap();
+                let turn = |h: &Harness| match &h.app.session.doc.find_feature("Turn").unwrap().kind {
+                    FeatureKind::Revolve { axis, angle, .. } | FeatureKind::SurfaceRevolve { axis, angle, .. } => {
+                        (serde_json::to_value(axis).unwrap(), angle.to_string())
+                    }
+                    other => panic!("{other:?}"),
+                };
+                let axis = turn(&h).0;
+                assert!(axis.get("origin").is_some(), "{what}: the premise, a line: {axis}");
+                if back {
+                    capture(&mut h, [0.0, 30.0, 0.0], "-90 deg");
+                    let owner = h.app.session.doc.find_feature("Turn").unwrap().component;
+                    assert!(solidcraft_engine::doc::is_identity(&h.app.session.doc.component_transform(owner)), "{what}: the premise, moved back");
+                } else {
+                    capture(&mut h, [0.0, 40.0, 0.0], "90 deg");
+                }
+                let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+                let was = bounds(&h);
+                h.frames(4);
+                open(&mut h);
+                let mut dialog = h.app.dialog.take().unwrap();
+                if pick {
+                    dialog.active = 1;
+                    dialog.pick(&h.app.session, Sel::Axis { name: "Y".into(), feature: None });
+                    assert_eq!(dialog.inputs[1].items.len(), 1, "{what}");
+                }
+                if let Some(angle) = angle {
+                    match &mut dialog.kind {
+                        Kind::Revolve { angle: typed, .. } | Kind::Surface(crate::dialogs_surface::Surf::Revolve { angle: typed, .. }) => {
+                            *typed = angle.into();
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                h.app.dialog = Some(dialog);
+                h.frames(4);
+                h.step(&json!({"widget":"OK"})).unwrap();
+                assert!(h.app.dialog.is_none(), "{what}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+                let (now, turned) = turn(&h);
+                if angle.is_some() {
+                    assert!(turned.starts_with("45"), "{what}: {turned}");
+                }
+                if !pick && now != axis {
+                    wrong.push(format!("{what}: {axis} -> {now}"));
+                }
+                let after = bounds(&h);
+                if angle.is_none() && (after.min.dist(was.min) > 1e-6 || after.max.dist(was.max) > 1e-6) {
+                    wrong.push(format!("{what}: {was:?} -> {after:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A revolve in the root of a sketch in a part that is moved and not captured: X picked in Edit
+/// Feature gives what the command gives with X (#37646).
+#[test]
+fn a_root_revolves_picked_axis_is_the_worlds_while_its_sketchs_part_is_moved() {
+    let made = || {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Owner","grounded":false})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[15,5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.app.run("solid.revolve", turn_about("Y")).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":"Owner:1","translate":[0,20,0],"capture":false})).unwrap();
+        assert!(!h.app.session.pending_moves.is_empty(), "the move is not captured");
+        h
+    };
+    fn turn_about(axis: &str) -> serde_json::Value {
+        json!({"sketch":"Profile","profiles":[0],"axis":axis,"angle":"90 deg","operation":"new","name":"Turn","body_name":"Main"})
+    }
+    let axis = |h: &Harness| match &h.app.session.doc.find_feature("Turn").unwrap().kind {
+        FeatureKind::Revolve { axis, .. } => serde_json::to_value(axis).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+    let mut script = made();
+    script.app.run("timeline.redefine", json!({"feature":"Turn","command":"solid.revolve","params":turn_about("X")})).unwrap();
+    let mut h = made();
+    h.frames(4);
+    open(&mut h);
+    let mut dialog = h.app.dialog.take().unwrap();
+    dialog.active = 1;
+    dialog.pick(&h.app.session, Sel::Axis { name: "X".into(), feature: None });
+    assert_eq!(dialog.inputs[1].items, vec![Sel::Axis { name: "X".into(), feature: None }]);
+    h.app.dialog = Some(dialog);
+    h.frames(4);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (window, command) = (bounds(&h), bounds(&script));
+    assert_eq!(axis(&h), axis(&script));
+    assert!(window.min.dist(command.min) < 1e-9 && window.max.dist(command.max) < 1e-9, "{window:?}, by command {command:?}");
+}
+
 #[test]
 fn world_and_sketch_axis_handles_follow_authoring_occurrence() {
     for selected in [json!("Y"), json!("y")] {
