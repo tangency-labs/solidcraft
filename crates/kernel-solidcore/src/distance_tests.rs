@@ -114,6 +114,42 @@ fn balls_and_rings_are_as_far_as_their_nearest_point() {
     }
 }
 
+/// A rod lying along the top of a ring, the way the ring runs there. The rod leaves the ring with
+/// the fourth power of the way along it, so rounds between the two slow down without end. The
+/// nearest points are over the ring's top, at `(major, 0)`.
+#[test]
+fn a_rod_along_the_top_of_a_ring_is_as_far_as_over_the_top() {
+    for (major, minor, r) in [(300.0, 50.0, 50.0), (20.0, 5.0, 3.0), (100.0, 20.0, 10.0), (500.0, 200.0, 500.0)] {
+        for k in [0.01, 1.0, 1000.0] {
+            for far in [v(0.0, 0.0, 0.0), v(100.0, -200.0, 50.0) * (20.0 * k)] {
+                let ring = torus(far, major * k, minor * k).unwrap();
+                let long = 2.0 * (major + minor) * k;
+                for gap in GAPS {
+                    let base = far + v(major * k, -0.5 * long, (minor + r) * k + gap);
+                    let rod = cylinder(base, v(0.0, 1.0, 0.0), r * k, long).unwrap();
+                    let what = format!("a rod of radius {r} {gap} above a ring {major}/{minor}, scale {k}, at {far:?}");
+                    assert_apart(&ring, &rod, gap, &what);
+                    let off = measured(&ring, &rod).from.dist(far + v(major, 0.0, minor) * k);
+                    assert!(off <= 0.01 * major * k, "{what}: the nearest point is {off} from the top");
+                }
+            }
+        }
+    }
+}
+
+/// A ring lying on a wider one, their tubes one above the other and running the same way at one
+/// place: they part with the fourth power of the way from it too.
+#[test]
+fn a_ring_along_the_top_of_a_wider_ring_is_as_far_as_over_the_top() {
+    let ring = torus(v(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+    for (major, minor) in [(30.0, 4.0), (50.0, 10.0)] {
+        for gap in GAPS {
+            let wider = torus(v(20.0 - major, 0.0, 5.0 + minor + gap), major, minor).unwrap();
+            assert_apart(&ring, &wider, gap, &format!("a ring {major}/{minor} {gap} above a ring"));
+        }
+    }
+}
+
 /// Two rods end to end along one line of their sides: their rims come nearest.
 #[test]
 fn rods_past_each_others_ends_are_as_far_as_their_rims() {
@@ -127,18 +163,21 @@ fn rods_past_each_others_ends_are_as_far_as_their_rims() {
     }
 }
 
-/// Two rods, and a rod and a plate, sharing a sliver thinner than the boolean's tolerance: their
+/// Two rods, a rod and a plate, and a rod and a ring, sharing a sliver thinner than the boolean's tolerance: their
 /// faces cross, so they are no distance apart.
 #[test]
 fn bodies_overlapping_by_a_hair_are_no_distance_apart() {
     let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 20.0).unwrap();
     let plate = box_solid(v(0.0, 0.0, 0.0), v(60.0, 40.0, 25.0)).unwrap();
+    let ring = torus(v(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
     for deep in [1e-6, 1e-5, 2e-5] {
         let reach = 10.0 - deep;
         let other = cylinder(v(0.6 * reach, 0.8 * reach, 0.0), v(0.0, 0.0, 1.0), 5.0, 20.0).unwrap();
         assert_apart(&rod, &other, 0.0, &format!("rods {deep} into each other"));
         let lying = cylinder(v(15.0, 20.0, 30.0 - deep), v(1.0, 0.0, 0.0), 5.0, 30.0).unwrap();
         assert_apart(&plate, &lying, 0.0, &format!("a rod {deep} into a plate"));
+        let along = cylinder(v(20.0, -25.0, 8.0 - deep), v(0.0, 1.0, 0.0), 3.0, 50.0).unwrap();
+        assert_apart(&ring, &along, 0.0, &format!("a rod {deep} into the top of a ring"));
     }
 }
 
