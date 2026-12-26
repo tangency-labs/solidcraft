@@ -117,9 +117,9 @@ fn a_barrel_wall_moves_as_if_drawn_wherever_its_arcs_centre_is() {
 
 /// Two barrels whose arc's centre is past the axis, their walls moved out and then in by more: the
 /// first ends as wide as (26.863665, 0) and the second as (9.129255, 0). With the first move
-/// fitted, the first barrel was refused by 0.73.0 ("its surface opens across its seam") and is
-/// 0.00048 mm and 4e-7 of its volume off with #38003; the second is 0.00024 mm and 1.4e-7 off in
-/// both, without a message. The volumes are the closed form of a turned arc.
+/// fitted, the first barrel was refused by 0.73.0 ("its surface opens across its seam") and came
+/// out 0.00048 mm and 4e-7 of its volume off on `main` after it (3ba7be6849); the second was
+/// 0.00024 mm and 1.4e-7 off in both, without a message. The volumes are the closed form of a turned arc.
 #[test]
 fn a_wide_barrel_moved_out_and_in_ends_as_if_drawn() {
     struct Barrel {
