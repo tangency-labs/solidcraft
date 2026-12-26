@@ -457,12 +457,17 @@ impl Library {
         Ok(())
     }
 
-    fn rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+    fn rename_matching(&mut self, old: &str, new: &str, expected: Option<&serde_json::Value>) -> Result<(), &'static str> {
         let new = new.trim();
         if !valid_name(new) {
             return Err("hole_presets.invalid_name");
         }
         let index = self.find(old).ok_or("hole_presets.missing")?;
+        if let Some(expected) = expected
+            && !self.0.get(index).is_some_and(|item| crate::tool_form::presets::same_record(item, expected))
+        {
+            return Err("hole_presets.missing");
+        }
         if self.find(new).is_some_and(|other| other != index) {
             return Err("hole_presets.name_exists");
         }
@@ -561,7 +566,7 @@ pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut 
             active: library.find(&state.selected),
             selected: &state.selected,
             modified: library.modified(&state.selected, d, doc),
-            confirming: state.confirming_delete,
+            confirming: state.confirming_delete.is_some(),
             error: state.error.filter(|_| state.prompt.is_none()),
         },
     );
@@ -571,28 +576,40 @@ pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut 
         state.selected = selected;
         state.error = library.find(&state.selected).and_then(|index| library.0.get(index)).and_then(|item| item.recall(d).err());
         state.prompt = None;
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.overwrite {
         state.error = library.overwrite(&state.selected, d, doc).err();
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.save || intent.rename {
-        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { String::new() }, renaming: intent.rename });
+        let target = intent
+            .rename
+            .then(|| library.find(&state.selected).and_then(|i| library.0.get(i)).and_then(|item| serde_json::to_value(item).ok()))
+            .flatten();
+        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { String::new() }, renaming: intent.rename, target });
         state.error = None;
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.delete {
-        state.confirming_delete = true;
+        state.confirming_delete = library.find(&state.selected).and_then(|i| library.0.get(i)).and_then(|item| serde_json::to_value(item).ok());
         state.error = None;
     }
     if intent.confirm {
-        if let Some(index) = library.find(&state.selected) {
+        let matched = state.confirming_delete.as_ref().and_then(|expected| {
+            let index = library.find(&state.selected)?;
+            let item = library.0.get(index)?;
+            crate::tool_form::presets::same_record(item, expected).then_some(index)
+        });
+        if let Some(index) = matched {
             library.0.remove(index);
+            *state = PersonalState::default();
+        } else {
+            state.confirming_delete = None;
+            state.error = Some("hole_presets.missing");
         }
-        *state = PersonalState::default();
     } else if intent.cancel {
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     d.personal_presets = Some(state);
 }
@@ -632,7 +649,11 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     if closed || action == ui_kit::Action::Cancel {
         state.error = None;
     } else if action == ui_kit::Action::Ok {
-        state.error = if prompt.renaming { library.rename(&state.selected, &prompt.name).err() } else { library.save(d, &prompt.name, doc).err() };
+        state.error = if prompt.renaming {
+            library.rename_matching(&state.selected, &prompt.name, prompt.target.as_ref()).err()
+        } else {
+            library.save(d, &prompt.name, doc).err()
+        };
         if state.error.is_none() {
             state.selected = prompt.name.trim().into();
         } else {
@@ -810,5 +831,28 @@ mod tests {
         preset.thread_options.ease_out = None;
         preset.thread_options.drill = Some("7.5 mm".into());
         assert!(preset.validate().is_ok() && preset.validate_active(&doc).is_err(), "M8 takes 6.647 to 6.8 mm");
+    }
+
+    /// Pending rename and delete are bound to the record snapshot captured when they opened: if
+    /// another tab replaces the entry under the same name, the pending action refuses (#33554).
+    #[test]
+    fn pending_rename_and_delete_refuse_a_replaced_hole_preset() {
+        let harness = crate::scenario::Harness::new();
+        let doc = Document::default();
+        let mut d1 = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { diameter, .. } = &mut d1.kind else { panic!("expected Hole") };
+        *diameter = "4 mm".into();
+        let mut d2 = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { diameter, .. } = &mut d2.kind else { panic!("expected Hole") };
+        *diameter = "8 mm".into();
+        let mut library = Library::default();
+        library.save(&d1, "Bolt", &doc).unwrap();
+        let snapshot = serde_json::to_value(&library.0[0]).unwrap();
+        // Another tab deletes "Bolt" and saves a different preset under the same name.
+        library.0.clear();
+        library.save(&d2, "Bolt", &doc).unwrap();
+        assert_eq!(library.rename_matching("Bolt", "Renamed", Some(&snapshot)), Err("hole_presets.missing"));
+        assert!(library.find("Bolt").is_some() && library.find("Renamed").is_none());
+        assert!(!crate::tool_form::presets::same_record(&library.0[0], &snapshot));
     }
 }

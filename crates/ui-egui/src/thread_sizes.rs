@@ -150,6 +150,7 @@ impl Library {
     }
 
     /// Deletes the size `name`; whether there was one.
+    #[cfg(test)]
     pub(crate) fn remove(&mut self, name: &str) -> bool {
         let Some(index) = self.find(name) else { return false };
         self.0.remove(index);
@@ -172,17 +173,27 @@ impl Library {
         Ok(())
     }
 
-    fn rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+    fn rename_matching(&mut self, old: &str, new: &str, expected: Option<&serde_json::Value>) -> Result<(), &'static str> {
         let new = new.trim();
         if !valid_name(new) {
             return Err(INVALID_NAME);
         }
         let index = self.find(old).ok_or(MISSING)?;
+        if let Some(expected) = expected
+            && !self.0.get(index).is_some_and(|item| crate::tool_form::presets::same_record(item, expected))
+        {
+            return Err(MISSING);
+        }
         if self.find(new).is_some_and(|other| other != index) {
             return Err(NAME_EXISTS);
         }
         self.0.get_mut(index).ok_or(MISSING)?.name = new.into();
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+        self.rename_matching(old, new, None)
     }
 
     /// The designation of the size `name`, to fill the rows with; refused for a size a newer
@@ -253,7 +264,7 @@ pub(crate) fn rows(
             // Only an edit made here: rows that still make the value they were filled from are
             // not modified, whatever the profile holds now.
             modified: newer.is_none() && !untouched && library.modified(&state.selected, now.as_deref()),
-            confirming: state.confirming_delete,
+            confirming: state.confirming_delete.is_some(),
             error: state.error.filter(|_| state.prompt.is_none()),
         },
     );
@@ -262,7 +273,7 @@ pub(crate) fn rows(
     if let Some(selected) = intent.select {
         state.selected = selected;
         state.prompt = None;
-        state.confirming_delete = false;
+        state.confirming_delete = None;
         state.error = None;
         if !state.selected.is_empty() {
             match library.recall(&state.selected) {
@@ -285,23 +296,37 @@ pub(crate) fn rows(
             saved_as = now;
             stamp = library.stamp(&state.selected);
         }
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.save || intent.rename {
-        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { String::new() }, renaming: intent.rename });
+        let target = intent
+            .rename
+            .then(|| library.find(&state.selected).and_then(|i| library.0.get(i)).and_then(|item| serde_json::to_value(item).ok()))
+            .flatten();
+        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { String::new() }, renaming: intent.rename, target });
         state.error = None;
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.delete {
-        state.confirming_delete = true;
+        state.confirming_delete = library.find(&state.selected).and_then(|i| library.0.get(i)).and_then(|item| serde_json::to_value(item).ok());
         state.error = None;
     }
     if intent.confirm {
-        library.remove(&state.selected);
-        *state = PersonalState::default();
-        saved_as = None;
+        let matched = state.confirming_delete.as_ref().and_then(|expected| {
+            let index = library.find(&state.selected)?;
+            let item = library.0.get(index)?;
+            crate::tool_form::presets::same_record(item, expected).then_some(index)
+        });
+        if let Some(index) = matched {
+            library.0.remove(index);
+            *state = PersonalState::default();
+            saved_as = None;
+        } else {
+            state.confirming_delete = None;
+            state.error = Some(MISSING);
+        }
     } else if intent.cancel {
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     refill(r, designation, picked, (saved_as, stamp));
     picked
@@ -367,8 +392,11 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     if closed || action == ui_kit::Action::Cancel {
         state.error = None;
     } else if action == ui_kit::Action::Ok {
-        state.error =
-            if prompt.renaming { library.rename(&state.selected, &prompt.name).err() } else { library.save(&prompt.name, now.clone()).err() };
+        state.error = if prompt.renaming {
+            library.rename_matching(&state.selected, &prompt.name, prompt.target.as_ref()).err()
+        } else {
+            library.save(&prompt.name, now.clone()).err()
+        };
         if state.error.is_none() {
             state.selected = prompt.name.trim().into();
             if !prompt.renaming {
