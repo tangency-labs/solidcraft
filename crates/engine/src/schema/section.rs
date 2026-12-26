@@ -17,6 +17,10 @@ pub struct SectionParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Plane")]
     pub plane: Option<Plane>,
+    /// Cut to a box: hide everything outside it. It is made of three slices, one square to each
+    /// world axis, so it uses all 6 planes and stands alone.
+    #[serde(rename = "box")]
+    pub to_box: Option<SectionBoxParams>,
     /// Signed distance against the original plane normal (positive cuts more away), in design units or an expression.
     pub offset: Option<LengthExpr>,
     /// World coordinate on a named plane's normal axis; mutually exclusive with offset.
@@ -42,6 +46,22 @@ pub struct SectionParams {
     /// Keep the plane made or moved as a saved section of this name (one plane, on show),
     /// replacing a saved section of that name, in the same undo step.
     pub save: Option<String>,
+}
+/// The box to cut to: `around` parts with `space` between, or from `min` to `max`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SectionBoxParams {
+    /// The parts to put it around: world bodies, or components (with everything inside them), by
+    /// name. Default: every visible body.
+    pub around: Option<StringList>,
+    /// How far the box stands off the parts on every side, 0 or more, in design units or an
+    /// expression (default 5 mm).
+    pub space: Option<LengthExpr>,
+    /// The box's lowest corner [x, y, z], in the world (mm); give it with `max`, without `around`
+    /// and `space`.
+    pub min: Option<Point3>,
+    /// The box's highest corner [x, y, z], in the world (mm).
+    pub max: Option<Point3>,
 }
 /// One plane's id or a list of them.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -69,10 +89,29 @@ pub struct SectionResult {
     pub section: Option<Section>,
     /// Every plane of the section, by id.
     pub planes: Vec<SectionPlaneState>,
+    /// The box the section cuts to, when its planes are the three slices of one.
+    #[serde(rename = "box", skip_serializing_if = "Option::is_none")]
+    pub to_box: Option<SectionBox>,
     /// While the Analysis folder is hidden: the ids that come back with it.
     pub folder: Option<Vec<u64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+/// A box a section cuts to, in the world (mm).
+#[derive(Serialize, JsonSchema)]
+pub struct SectionBox {
+    /// Its lowest corner.
+    pub min: [f64; 3],
+    /// Its highest corner.
+    pub max: [f64; 3],
+    /// Its size along X, Y and Z.
+    pub size: [f64; 3],
+    /// The bodies it was put around, when `around` named some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub around: Vec<String>,
+    /// Why nothing shows, when no visible body reaches into the box.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 #[derive(Serialize, JsonSchema)]
 pub struct SectionPlaneState {
@@ -150,6 +189,9 @@ pub struct SectionShown {
     pub section: String,
     /// Every plane of the section by id, hidden ones included.
     pub planes: Vec<SectionPlaneState>,
+    /// The box the section cuts to, when its planes are the three slices of one.
+    #[serde(rename = "box", skip_serializing_if = "Option::is_none")]
+    pub to_box: Option<SectionBox>,
     /// Whether the cut faces are hatched.
     pub hatch: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -170,6 +212,9 @@ pub struct SectionDeleted {
 pub struct SectionEntry {
     pub name: String,
     pub planes: Vec<SectionPlaneState>,
+    /// The box it cuts to, when its planes are the three slices of one.
+    #[serde(rename = "box", skip_serializing_if = "Option::is_none")]
+    pub to_box: Option<SectionBox>,
     pub hatch: bool,
 }
 

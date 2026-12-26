@@ -5,6 +5,7 @@ use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
 use crate::rigid::{Rigid2, Rigid3};
+use crate::values::Aabb3;
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
@@ -365,6 +366,42 @@ pub fn swept_through(plane: &Plane, from: &[Vec3], to: &[Vec3], tol: f64) -> boo
 pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
     let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
     (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
+}
+
+/// A box square to the world axes as the three slabs that leave it, along X, Y and Z: each a point
+/// of its middle plane on that axis, the axis and its thickness. A side shorter than `thinnest`
+/// (a flat body's) grows to it about its middle.
+#[must_use]
+pub fn box_slabs(b: &Aabb3, thinnest: f64) -> [(Vec3, Vec3, f64); 3] {
+    let (middle, size) = (b.center(), b.size());
+    [
+        (Vec3::X, middle.x, size.x),
+        (Vec3::Y, middle.y, size.y),
+        (Vec3::Z, middle.z, size.z),
+    ]
+    .map(|(axis, at, thickness)| (axis * at, axis, thickness.max(thinnest)))
+}
+
+/// The box three slabs leave ([`box_slabs`] the other way), each a point of its middle plane, its
+/// unit normal and its thickness: `None` unless there is one square to each world axis (its normal
+/// within 1e-9 of the axis, either way round), all finite.
+#[must_use]
+pub fn box_of_slabs(slabs: &[(Vec3, Vec3, f64)]) -> Option<Aabb3> {
+    let &[a, b, c] = slabs else { return None };
+    let along = |axis: Vec3| {
+        let mut on = [a, b, c].into_iter().filter(|(_, n, _)| {
+            (n.dot(axis).abs() - 1.0).abs() <= 1e-9 && n.cross(axis).len() <= 1e-9
+        });
+        let (at, _, thickness) = on.next()?;
+        let (middle, half) = (at.dot(axis), thickness / 2.0);
+        (on.next().is_none() && middle.is_finite() && half.is_finite() && half >= 0.0)
+            .then_some([middle - half, middle + half])
+    };
+    let ([x0, x1], [y0, y1], [z0, z1]) = (along(Vec3::X)?, along(Vec3::Y)?, along(Vec3::Z)?);
+    Some(Aabb3 {
+        min: Vec3::new(x0, y0, z0),
+        max: Vec3::new(x1, y1, z1),
+    })
 }
 
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
@@ -1243,6 +1280,42 @@ mod dir_to_local_tests {
 #[cfg(test)]
 mod same_cut_tests {
     use super::*;
+
+    /// A 20 x 10 x 10 box is three slabs and back; two slabs, a leaning one and two along one axis
+    /// are no box.
+    #[test]
+    fn a_box_is_three_slabs_square_to_the_axes() {
+        let b = Aabb3 {
+            min: Vec3::new(20.0, 15.0, 10.0),
+            max: Vec3::new(40.0, 25.0, 20.0),
+        };
+        let slabs = box_slabs(&b, 0.01);
+        assert_eq!(slabs[0], (Vec3::new(30.0, 0.0, 0.0), Vec3::X, 20.0));
+        assert_eq!(slabs[1], (Vec3::new(0.0, 20.0, 0.0), Vec3::Y, 10.0));
+        assert_eq!(slabs[2], (Vec3::new(0.0, 0.0, 15.0), Vec3::Z, 10.0));
+        // in any order, turned over, and through any other point of the middle plane
+        let [x, y, z] = slabs;
+        assert_eq!(
+            box_of_slabs(&[z, (y.0 + Vec3::new(3.0, 0.0, 9.0), -y.1, y.2), x]),
+            Some(b)
+        );
+        assert_eq!(box_of_slabs(&[x, y]), None);
+        assert_eq!(box_of_slabs(&[x, y, (z.0, y.1, z.2)]), None);
+        assert_eq!(
+            box_of_slabs(&[x, y, (z.0, Vec3::new(0.0, 0.6, 0.8), z.2)]),
+            None
+        );
+        assert_eq!(box_of_slabs(&[x, y, (z.0, z.1, f64::NAN)]), None);
+        // a flat side is `thinnest` thick, about where it lies
+        let flat = Aabb3 {
+            max: Vec3::new(40.0, 25.0, 10.0),
+            ..b
+        };
+        assert_eq!(
+            box_slabs(&flat, 0.01)[2],
+            (Vec3::new(0.0, 0.0, 10.0), Vec3::Z, 0.01)
+        );
+    }
 
     /// A cut is the same as itself read back with a rounding, and not the same moved by a
     /// micrometre, turned over, or through another point of the same plane.
