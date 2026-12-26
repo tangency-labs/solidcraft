@@ -18,7 +18,7 @@ mod plane_trim;
 use solidcraft_feature_mesh_fit::ops::mesh::ConvertedMesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
@@ -1961,9 +1961,7 @@ fn append_warning(warning: &mut Option<String>, note: String) {
 /// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
 /// (#14683). Any other swept face is moved as a spline fitted to its offset, and so fewer faces are
 /// sweeps: `warning` then says so, once.
-fn offset_faces_noting(doc: &Document, mb: &ModelBody, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
-    let body = &mb.body;
-    let _kept = kernel::kept_rounds_scope(rounds_keeping_edges(doc, mb));
+fn offset_faces_noting(body: &Body, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
     let moved = kernel::offset_faces(body, faces, d)?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(
@@ -1974,19 +1972,6 @@ fn offset_faces_noting(doc: &Document, mb: &ModelBody, faces: &[Vec3], d: f64, w
         );
     }
     Ok(moved)
-}
-
-/// The faces of `mb` that a fillet asked to keep edges made (its `overflow`), by their names: a
-/// move that rolls such a round again keeps the edges too (#30685). Names are worked out only in
-/// a design that has such a fillet.
-fn rounds_keeping_edges(doc: &Document, mb: &ModelBody) -> Vec<usize> {
-    let keeps = |f: &Feature| matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
-    let fillets: BTreeSet<u64> = doc.features.iter().filter(|f| keeps(f)).map(|f| f.id).collect();
-    if fillets.is_empty() {
-        return Vec::new();
-    }
-    let names = crate::naming::face_names(mb);
-    names.iter().enumerate().filter(|(_, n)| crate::persistent_name::made_by(n).is_some_and(|m| fillets.contains(&m))).map(|(i, _)| i).collect()
 }
 
 /// The start of [`offset_faces_noting`]'s warning.
@@ -26898,6 +26883,7 @@ fn feature_tools_with_constructor(
         // sheet it builds.
         FeatureKind::SurfaceLoft { .. } | FeatureKind::SurfaceNetwork { operation: Operation::NewBody, .. } => surface_sheet_tools(doc, vals, f, st),
         FeatureKind::Scale { bodies, body_features, .. } => Err(scale_copy_refusal(f, st, bodies, body_features)),
+        FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } => Err(import_copy_refusal(f)),
         _ => Err(DocError::Invalid(format!("{} cannot be patterned or mirrored yet", f.name))),
     }
 }
@@ -26916,6 +26902,24 @@ fn scale_copy_refusal(f: &Feature, st: &ModelState, bodies: &[crate::BodyName], 
         _ => "the scaled body".to_string(),
     };
     DocError::Invalid(format!("{} cannot be patterned or mirrored yet: pattern or mirror {what} instead", f.name))
+}
+
+/// Why a pattern or mirror does not copy the import `f`, and what does the job (#38964): the
+/// imported body itself, or the feature that changed it, which is what is wanted when a hole in an
+/// imported part is to be repeated. The body is named when the import made one, by the name the
+/// import keeps for it: the model a copy is built from is the one before the import, without it.
+fn import_copy_refusal(f: &Feature) -> DocError {
+    let skipped = |slot: usize| matches!(&f.kind, FeatureKind::Import { skip, .. } if skip.contains(&(slot as u64)));
+    let names: Vec<&String> = f.body_names.iter().enumerate().filter(|(slot, _)| !skipped(*slot)).map(|(_, name)| name).collect();
+    let what = match names[..] {
+        [name] if !name.is_empty() => format!("the body `{name}`"),
+        [_, _, ..] => "the imported bodies".to_string(),
+        _ => "the imported body".to_string(),
+    };
+    DocError::Invalid(format!(
+        "{} cannot be patterned or mirrored yet: it is an import. Pattern or mirror {what} instead, or pick the feature to repeat, such as the one that made a hole in it",
+        f.name
+    ))
 }
 
 /// A chain of sketch curves as 3D path segments, starting at the end nearest `start`.
@@ -35565,7 +35569,7 @@ fn replay_planned(
                     continue;
                 }
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                let nb = mb.traced().then(offset_faces_noting(doc, &mb, &moved, d, warning)?);
+                let nb = mb.traced().then(offset_faces_noting(&mb.body, &moved, d, warning)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);
                 }
@@ -41779,7 +41783,7 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let moved = offset_faces_noting(doc, &mb, &crate::plain(faces), d, warning)?;
+            let moved = offset_faces_noting(&mb.body, &crate::plain(faces), d, warning)?;
             let nb = Traced::step(moved, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
