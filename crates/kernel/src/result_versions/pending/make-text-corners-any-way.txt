@@ -1,1 +1,0 @@
-make: a text letter whose curve is too tight in some direction gets its sharp corner in every direction (#39242)
