@@ -1,3 +1,5 @@
+use solidcraft_engine::geom::Vec3Geom as _;
+
 use super::*;
 use crate::scenario::{self, Harness};
 
@@ -80,7 +82,7 @@ fn a_click_on_a_row_shows_what_it_names() {
         assert_eq!(report(&h).row, Some((Group::Tiny as usize, row)));
         let [x, y, z] = report(&h).row().unwrap().found.as_ref().unwrap().at.unwrap();
         let target = h.app.cam.target;
-        assert!((target - Vec3::new(x, y, z)).length() < 3.0, "the view is centred on the row's place: {target:?}, not ({x}, {y}, {z})");
+        assert!(target.distance(Vec3::new(x, y, z)) < 3.0, "the view is centred on the row's place: {target:?}, not ({x}, {y}, {z})");
         assert!(h.app.cam.distance <= far, "the view goes in");
     }
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Body { name: "Block".into() }], "a row is no pick");
