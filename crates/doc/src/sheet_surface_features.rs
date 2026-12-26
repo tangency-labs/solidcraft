@@ -29,7 +29,7 @@ use solidcraft_kernel::BoolOp;
 
 use crate::sheet::{HeightFrom, WHOLE_EDGE};
 use crate::sheet_surface::{RegionOrigins, charge_sources, compose_regions, entry, split_sources, union_sources};
-use crate::sheet_surface_convert::{PanelMade, SheetPart};
+use crate::sheet_surface_convert::{PanelMade, Part, SheetPart};
 use crate::{DocError, FoldSide, Result, SurfaceSheet};
 
 // Observe only metadata storage/work. Failure keeps the same geometry-only call.
@@ -107,6 +107,16 @@ fn corner_tail_message(reason: solidcraft_feature_sheet_metal::CornerTailRefusal
         AmbiguousSide => "the corner's taller side is ambiguous",
         CannotSetBack => "the edge past the corner's taller side is not straight",
     }
+}
+
+type CornerSolids = std::collections::BTreeMap<Part, Vec<solidcraft_kernel::Body>>;
+
+/// Existing joins compare planar neighbours. An inside round can grow beyond
+/// the old rim into a bend or a curved wall even when every flat wall clears it.
+#[derive(Clone, Copy)]
+pub(crate) enum CornerChange<'a> {
+    Join([usize; 2]),
+    InsideRounds(&'a [[usize; 2]]),
 }
 
 fn panel_overlap(first: &[solidcraft_kernel::Body], second: &[solidcraft_kernel::Body]) -> Result<f64> {
@@ -758,62 +768,119 @@ impl SurfaceSheet {
         }
         candidate.remember_rip_origins(&rips);
         let dev = candidate.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-        self.check_corner_neighbours(&candidate, &dev, [a.panel, b.panel])?;
+        self.check_corner_neighbours(&candidate, &dev, CornerChange::Join([a.panel, b.panel]))?;
         *self = candidate;
         Ok(())
     }
 
-    fn check_corner_neighbours(&self, candidate: &Self, dev: &Development, joined: [usize; 2]) -> Result<()> {
-        if self.unfolded
-            || !self.sheet.panels.iter().enumerate().any(|(index, panel)| !joined.contains(&index) && matches!(panel.surface, Surface::Plane))
-        {
+    pub(crate) fn check_corner_neighbours(&self, candidate: &Self, dev: &Development, change: CornerChange<'_>) -> Result<()> {
+        if self.unfolded {
             return Ok(());
         }
-        let after = candidate.corner_panel_solids(dev)?;
+        let pairs = match &change {
+            CornerChange::Join(pair) => {
+                if !self.sheet.panels.iter().enumerate().any(|(i, p)| !pair.contains(&i) && matches!(p.surface, Surface::Plane)) {
+                    return Ok(());
+                }
+                std::slice::from_ref(pair)
+            }
+            CornerChange::InsideRounds(pairs) => *pairs,
+        };
+        let after = candidate.corner_panel_solids(dev, change)?;
         let mut before = None;
-        for selected in joined {
-            let Some(changed) = after.get(selected) else { continue };
-            for (index, neighbour) in after.iter().enumerate().filter(|(index, _)| !joined.contains(index)) {
+        for (joined, selected) in pairs.iter().flat_map(|pair| pair.iter().map(move |&i| (pair, i))) {
+            let Some(changed) = after.get(&Part::Panel(selected)) else { continue };
+            for (&part, neighbour) in &after {
+                if matches!(part, Part::Panel(i) if joined.contains(&i)) {
+                    continue;
+                }
                 let volume = panel_overlap(changed, neighbour)?;
                 if volume <= 1e-9 {
                     continue;
                 }
                 if before.is_none() {
                     let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-                    before = Some(self.corner_panel_solids(&dev)?);
+                    before = Some(self.corner_panel_solids(&dev, change)?);
                 }
                 let Some(previous) = &before else { continue };
                 let old = panel_overlap(
-                    previous.get(selected).map(Vec::as_slice).unwrap_or_default(),
-                    previous.get(index).map(Vec::as_slice).unwrap_or_default(),
+                    previous.get(&Part::Panel(selected)).map(Vec::as_slice).unwrap_or_default(),
+                    previous.get(&part).map(Vec::as_slice).unwrap_or_default(),
                 )?;
                 if volume - old > 1e-9_f64.max(volume * 1e-9) {
-                    let name = self.sheet.panels.get(index).map_or("another panel", |panel| panel.name.as_str());
-                    return err(format!("the corner join interferes with panel {name}"));
+                    let operation = match change {
+                        CornerChange::Join(_) => "the corner join",
+                        CornerChange::InsideRounds(_) => "the flange gap fillet",
+                    };
+                    return match part {
+                        Part::Panel(index) => {
+                            let name = self.sheet.panels.get(index).map_or("another panel", |panel| panel.name.as_str());
+                            err(format!("{operation} interferes with panel {name}"))
+                        }
+                        Part::Bend(joint) => {
+                            let number = self.bends.iter().position(|b| b.joint == joint);
+                            match number {
+                                Some(i) => err(format!("{operation} interferes with bend {}", i + 1)),
+                                None => err(format!("{operation} interferes with bend material")),
+                            }
+                        }
+                    };
                 }
             }
         }
         Ok(())
     }
 
-    fn corner_panel_solids(&self, dev: &Development) -> Result<Vec<Vec<solidcraft_kernel::Body>>> {
-        use crate::sheet_surface::Piece;
+    fn corner_panel_solids(&self, dev: &Development, change: CornerChange<'_>) -> Result<CornerSolids> {
+        use crate::sheet_surface::{Piece, PieceSource};
 
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, dev, &self.places)?;
-        let mut solids = vec![Vec::new(); self.sheet.panels.len()];
-        for (piece, region) in crate::sheet_surface::pieces(dev, &[], &[], &mut crate::sheet::FlatWork::new())?.geometry {
-            let (Piece::Panel(index) | Piece::Tab(_, index)) = piece else { continue };
+        let mut solids = CornerSolids::new();
+        let mut work = crate::sheet::FlatWork::new();
+        let pieces = crate::sheet_surface::pieces(dev, &[], &[], &mut work)?;
+        for (piece, region) in &pieces.geometry {
+            let (Piece::Panel(index) | Piece::Tab(_, index)) = *piece else { continue };
             if !matches!(self.sheet.panels.get(index).map(|panel| &panel.surface), Some(Surface::Plane)) {
                 continue;
             }
-            let (Some(slot), Some(at), Some(place)) =
-                (solids.get_mut(index), dev.placements.get(index).copied().flatten(), folded.places.get(index).copied().flatten())
-            else {
+            let (Some(at), Some(place)) = (dev.placements.get(index).copied().flatten(), folded.places.get(index).copied().flatten()) else {
                 continue;
             };
             let frame = crate::sheet_surface_cuts::lift(&place, &at.inverse());
             let plane = Plane::new(frame.shift, frame.x, frame.y).ok_or_else(|| DocError::Invalid("a corner panel has no plane".into()))?;
-            slot.push(solidcraft_kernel::extrude_planar_regions(&plane, &[region], 0.0, self.sheet.thickness)?);
+            let body = solidcraft_kernel::extrude_planar_regions(&plane, std::slice::from_ref(region), 0.0, self.sheet.thickness)?;
+            solids.entry(Part::Panel(index)).or_default().push(body);
+        }
+        let CornerChange::InsideRounds(pairs) = change else { return Ok(solids) };
+        // Only build nearby bends. A roll cannot be bounded by its unrolled slab.
+        let boxes: Vec<_> = pairs
+            .iter()
+            .flatten()
+            .filter_map(|&i| solids.get(&Part::Panel(i)))
+            .flatten()
+            .map(solidcraft_kernel::Body::exact_bounds)
+            .collect::<solidcraft_kernel::Result<_>>()?;
+        for item @ (piece, region) in &pieces.geometry {
+            let part = match *piece {
+                Piece::Panel(i) | Piece::Tab(_, i) => {
+                    if matches!(self.sheet.panels.get(i).map(|panel| &panel.surface), Some(Surface::Plane)) {
+                        continue;
+                    }
+                    Part::Panel(i)
+                }
+                Piece::Zone(z) => {
+                    let joint = entry(&dev.zones, z, "bend zone")?.joint;
+                    let bend = entry(&folded.bends, joint, "folded bend")?.as_ref().ok_or_else(|| DocError::Invalid("missing folded bend".into()))?;
+                    let bounds = bent_box(bend, region, self.sheet.thickness);
+                    if !boxes.iter().any(|b| b.meets(&bounds)) {
+                        continue;
+                    }
+                    Part::Bend(joint)
+                }
+            };
+            let source = PieceSource { geometry: std::slice::from_ref(item), origins: &[] };
+            let (body, _) = crate::sheet_surface_fold::solid(dev, &folded, self.sheet.thickness, source, &[], &[], &mut work, &|_, _| None)?;
+            solids.entry(part).or_default().push(body);
         }
         Ok(solids)
     }
@@ -6492,9 +6559,10 @@ mod tests {
         for (kind, overlap) in [(CornerJoinKind::FullOverlap, None), (CornerJoinKind::PartialOverlap, Some(1.0))] {
             let (mut sheet, [covering, covered]) = unequal_corner(20.0, 20.0, std::f64::consts::FRAC_PI_4);
             sheet.set_corner_join([covering, covered], covering, kind, overlap, Some(gap)).unwrap();
-            let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
-            let first = &solids[sheet.sheet.joints[covering].b.panel][0];
-            let second = &solids[sheet.sheet.joints[covered].b.panel][0];
+            let pair = [sheet.sheet.joints[covering].b.panel, sheet.sheet.joints[covered].b.panel];
+            let solids = sheet.corner_panel_solids(&sheet.develop().unwrap(), CornerChange::Join(pair)).unwrap();
+            let first = &solids[&Part::Panel(pair[0])][0];
+            let second = &solids[&Part::Panel(pair[1])][0];
             let first_mesh = first.mesh(&MeshTolerance::chord(chord)).unwrap();
             let second_mesh = second.mesh(&MeshTolerance::chord(chord)).unwrap();
             let first = DistanceShape::new(first, &first_mesh, chord);

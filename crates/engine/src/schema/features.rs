@@ -1466,8 +1466,8 @@ fn fillet_selection(schema: &mut Schema) {
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
     /// With `type: full_round`, pick three flat faces of one prism in order. Pick a side,
-    /// the end to round and the parallel side. Other types round each face's eligible boundary
-    /// edges, found again on replay.
+    /// the end to round and the parallel side. Omit for `type: flange_gap`. Other types
+    /// round each face's eligible boundary edges, found again on replay.
     #[serde(default)]
     pub faces: Option<FaceRefs>,
     /// Round only the edges shared by two faces on one solid, saving those edges. If a
@@ -1477,6 +1477,8 @@ pub struct FilletParams {
     #[serde(default)]
     pub between_faces: Option<[FaceRef; 2]>,
     /// The edges to round: a point on each, or `{body, index}`.
+    /// With `type: flange_gap`, pick either thickness edge at the free end of each
+    /// straight rip between two planar flanges. Both rims share the round and the gap stays open.
     #[serde(default)]
     pub edges: Option<EdgeRefs>,
     /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
@@ -1496,8 +1498,8 @@ pub struct FilletParams {
     /// body, shown or hidden, and a point on edges of 2 bodies is refused, naming them.
     #[serde(default)]
     pub body: Option<String>,
-    /// Round each picked edge's tangent chain with it. Defaults to true except with `between_faces`,
-    /// which requires tangent propagation off.
+    /// Round each picked edge's tangent chain with it. Defaults to true except with `between_faces`
+    /// or `type: flange_gap`, which require it off.
     #[serde(default)]
     pub tangent_chain: Option<bool>,
     /// Each picked edge's own radius, one per edge in the order of `edges`, all rounded in one
@@ -1545,15 +1547,12 @@ pub struct FilletParams {
     pub common: FeatureCommon,
 }
 
-/// A full round takes only its three faces and the usual body and feature settings.
-pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
-    "edges",
+/// Options for ordinary edge blends only.
+const BLEND_OPTIONS: &[&str] = &[
     "between_faces",
-    "radius",
     "distance",
     "distance2",
     "flip",
-    "tangent_chain",
     "edge_radii",
     "radius2",
     "start",
@@ -1568,16 +1567,31 @@ pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
     "overflow",
 ];
 
+/// A full round takes only its three faces and the usual body and feature settings.
+pub(crate) fn full_round_forbidden() -> impl Iterator<Item = &'static str> {
+    ["edges", "radius", "tangent_chain"].into_iter().chain(BLEND_OPTIONS.iter().copied())
+}
+
+/// A flange-gap round takes edges and a radius, with tangent propagation off.
+pub(crate) fn flange_gap_forbidden() -> impl Iterator<Item = &'static str> {
+    std::iter::once("faces").chain(BLEND_OPTIONS.iter().copied())
+}
+
 fn fillet_size(schema: &mut Schema) {
     schema.insert("if".into(), json!({"required": ["type"], "properties": {"type": {"pattern": "^[tT][wW][oO]_[dD][iI][sS][tT][aA][nN][cC][eE]$"}}}));
     schema.insert("then".into(), json!({"required": ["distance", "distance2"]}));
-    let excluded: Vec<_> = FULL_ROUND_FORBIDDEN.iter().map(|key| json!({"required": [key]})).collect();
+    let excluded: Vec<_> = full_round_forbidden().map(|key| json!({"required": [key]})).collect();
+    let gap_excluded: Vec<_> = flange_gap_forbidden().map(|key| json!({"required": [key]})).collect();
     schema.insert(
         "else".into(),
         json!({
             "if": {"required": ["type"], "properties": {"type": {"pattern": "^[fF][uU][lL][lL]_[rR][oO][uU][nN][dD]$"}}},
             "then": {"required": ["faces"], "properties": {"faces": {"type": "array", "minItems": 3, "maxItems": 3}}, "not": {"anyOf": excluded}},
-            "else": {"required": ["radius"]}
+            "else": {
+                "required": ["radius"],
+                "if": {"required": ["type"], "properties": {"type": {"pattern": "^[fF][lL][aA][nN][gG][eE]_[gG][aA][pP]$"}}},
+                "then": {"required": ["edges"], "properties": {"tangent_chain": {"const": false}}, "not": {"anyOf": gap_excluded}}
+            }
         }),
     );
 }

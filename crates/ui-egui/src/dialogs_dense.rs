@@ -280,7 +280,7 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
         "swap_ends" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
-        "tangent_chain" | "overflow" => extra.get("type").and_then(Value::as_str) != Some("full_round"),
+        "tangent_chain" | "overflow" => !matches!(extra.get("type").and_then(Value::as_str), Some("full_round" | "flange_gap")),
         "fit" => constant,
         "corner" => constant && exact,
         "setbacks" => constant && exact && extra.get("corner").and_then(Value::as_str) == Some("g2"),
@@ -686,9 +686,42 @@ fn pattern_skip_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) 
     }
 }
 
+pub(super) fn flange_gap(extra: &serde_json::Map<String, Value>) -> bool {
+    extra.get("type").and_then(Value::as_str) == Some("flange_gap")
+}
+
+/// The option follows the edges' sheet, including a placed copy. Leave
+/// identifying the actual mitre to the command, not the viewport mesh.
+fn sheet_edges(s: &Session, items: &[Sel]) -> bool {
+    let state = s.model.state();
+    if !cfg!(feature = "solidcore") || state.surface_sheets.is_empty() {
+        return false;
+    }
+    if items.is_empty() {
+        return state.surface_sheets.iter().any(|sheet| !sheet.unfolded);
+    }
+    let world = crate::open_meshing::session_world(s);
+    let mut previous = None;
+    for pick in items {
+        let Sel::Edge { body, .. } = pick else { return false };
+        if previous != Some(body) {
+            let Some(placed) = world.body(body) else { return false };
+            if !state.surface_sheets.iter().any(|sheet| sheet.body == placed.definition_name() && !sheet.unfolded) {
+                return false;
+            }
+            previous = Some(body);
+        }
+    }
+    true
+}
+
 fn fillet_type(extra: &serde_json::Map<String, Value>) -> usize {
     let value = extra.get("type").and_then(Value::as_str).unwrap_or("constant");
-    if value == "g2" { 3 } else { fillet_choices().position(|(_, key)| key == value).unwrap_or(0) }
+    match value {
+        "g2" => FILLET_CURVATURE,
+        "flange_gap" => FILLET_CONSTANT,
+        _ => fillet_choices().position(|(_, key)| key == value).unwrap_or(FILLET_CONSTANT),
+    }
 }
 
 /// Switch the fillet to type `index`. The size the person typed stays in the field whatever the
@@ -1453,7 +1486,32 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // A chamfer of two distances: the row the keyboard is in is the distance its arrow and
             // the canvas box follow.
             let mut editing = host.value_has_focus().then_some(0usize);
-            if !*chamfer && rtype == 0 {
+            let constant = !*chamfer && rtype == FILLET_CONSTANT;
+            let selected = flange_gap(&d.extra);
+            let picks = selection::items(&d.inputs, 0);
+            let saved = d
+                .mode_drafts
+                .saved_gap_picks
+                .as_deref()
+                .is_some_and(|original| original.len() == picks.len() && original.iter().zip(picks).all(|(a, b)| selection::same_item(a, b)));
+            let mut gap = false;
+            if constant && !between && !d.sheet_corners && (saved || sheet_edges(&app.session, picks)) {
+                gap = selected;
+                render(
+                    host,
+                    [Field::toggle("identify_gap", "ui.sheet_identify_flange_gap", &mut gap)
+                        .target("dialog:fillet:identify_gap")
+                        .with_help(tr!("ui.sheet_identify_flange_gap_tip"))],
+                );
+            }
+            if gap != selected {
+                if gap {
+                    d.extra.insert("type".into(), json!("flange_gap"));
+                } else {
+                    d.extra.remove("type");
+                }
+            }
+            if constant && !gap {
                 fillet_fit_rows(app, host, &mut d.extra);
                 if !between {
                     enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
@@ -1487,7 +1545,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut keep_edges = kept_edges;
             let mut sheet_corners = d.sheet_corners && !full_round && !between;
             let mut options = Vec::new();
-            if !full_round && !between {
+            if !full_round && !between && !gap {
                 options.push(Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")));
                 if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
                     options.push(
@@ -1495,7 +1553,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     );
                 }
             }
-            if !*chamfer && !full_round {
+            if !*chamfer && !full_round && !gap {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
                 // still saves `keep_edges`, so the fillet keeps the edge once those land.
@@ -4086,6 +4144,123 @@ mod tests {
                 choose(h, "Continuity", "Tangent (G1)");
             }
         }
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn flange_gap_tray() -> Harness {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        h.app.run("sheet.manage_rules", json!({"name":"R2","thickness":2,"bend_radius":1,"gap":0.5,"active":true})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,80]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"sketch":"Base","body_name":"Tray"})).unwrap();
+        h.app.run("sheet.flange", json!({"edges":[[50,0,2],[0,40,2]],"height":20,"angle":90})).unwrap();
+        h.app.run("sheet.flange", json!({"edges":[[50,2,20],[2,40,20]],"height":15,"angle":90})).unwrap();
+        h
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn pick_gap(h: &mut Harness) {
+        // The 0.5 mm gap runs along x = y. Pick its end on the y = 15 rim.
+        let tip = Vec3::new(15.0 + 0.5 / std::f64::consts::SQRT_2, 15.0, 19.0);
+        h.app.session.selection = vec![edge_sel(&h.app.session, tip).unwrap()];
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.frames(4);
+        assert!(parameters(h).get("type").is_none());
+        h.step(&json!({"click":{"handle":"dialog:fillet:identify_gap"}})).unwrap();
+        h.frames(2);
+        assert_eq!(parameters(h)["type"], "flange_gap");
+        assert!(scenario::handle_at("dialog:Tangent Chain").is_none());
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn flange_gap_fillet_clears_on_other_styles_and_solid_picks() {
+        let mut h = flange_gap_tray();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[200,0,0],"operation":"new"})).unwrap();
+        pick_gap(&mut h);
+        choose_type(&mut h, "Chord length");
+        assert_eq!(parameters(&h)["type"], "chord");
+        assert!(scenario::handle_at("dialog:fillet:identify_gap").is_none());
+        choose_type(&mut h, "Constant radius");
+        assert!(parameters(&h).get("type").is_none());
+        h.step(&json!({"click":{"handle":"dialog:fillet:identify_gap"}})).unwrap();
+        h.frames(2);
+        assert_eq!(parameters(&h)["type"], "flange_gap");
+        let solid = edge_sel(&h.app.session, Vec3::new(200.0, 0.0, 5.0)).unwrap();
+        h.app.dialog.as_mut().unwrap().take_box(&h.app.session, vec![solid], false);
+        h.frames(3);
+        assert!(parameters(&h).get("type").is_none());
+        assert!(scenario::handle_at("dialog:fillet:identify_gap").is_none());
+        assert!(scenario::handle_at("dialog:Tangent Chain").is_some());
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn flange_gap_fillet_reopens_with_its_radius() {
+        let mut h = flange_gap_tray();
+        pick_gap(&mut h);
+        h.step(&json!({"click":{"handle":"dialog:Radius"}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"10 mm"})).unwrap();
+        h.frames(2);
+        let p = parameters(&h);
+        assert_eq!(p["body"], "Tray");
+        assert_eq!(p["edges"].as_array().map(Vec::len), Some(1));
+        assert_eq!(p["radius"], "10 mm");
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        h.app.run("solid.fillet", p).unwrap();
+        let saved = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(saved);
+        h.frames(4);
+        let p = redefined(&h);
+        assert_eq!(p["type"], "flange_gap");
+        assert_eq!(p["radius"], "10 mm");
+        assert!(p.get("tangent_chain").is_none() && p.get("overflow").is_none(), "{p}");
+        h.step(&json!({"click":{"handle":"dialog:fillet:identify_gap"}})).unwrap();
+        h.frames(2);
+        assert!(redefined(&h).get("type").is_none());
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn flange_gap_fillet_keeps_its_style_when_the_refold_is_suppressed() {
+        let mut h = flange_gap_tray();
+        // Suppressing Refold later leaves the saved edge on the unfolded sheet.
+        h.app.run("sheet.unfold", json!({})).unwrap();
+        h.app.run("sheet.refold", json!({})).unwrap();
+        let refold = h.app.session.doc.features.last().unwrap().id;
+        pick_gap(&mut h);
+        let mut p = parameters(&h);
+        p["radius"] = json!("10 mm");
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        h.app.run("solid.fillet", p).unwrap();
+        let fillet = h.app.session.doc.features.last().unwrap().id;
+        let saved = h.app.session.doc.to_json();
+        h.app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&saved).unwrap());
+        h.app.run("timeline.suppress", json!({"feature":refold,"suppressed":true})).unwrap();
+        h.app.edit_feature(fillet);
+        h.frames(4);
+        let picks = selection::items(&h.app.dialog.as_ref().unwrap().inputs, 0);
+        assert_eq!(picks.len(), 1);
+        assert!(!sheet_edges(&h.app.session, picks));
+        assert_eq!(redefined(&h)["type"], "flange_gap");
+        assert!(scenario::handle_at("dialog:fillet:identify_gap").is_some());
+        h.step(&json!({"click":{"handle":"dialog:fillet:identify_gap"}})).unwrap();
+        h.frames(2);
+        assert!(redefined(&h).get("type").is_none());
+        h.step(&json!({"click":{"handle":"dialog:fillet:identify_gap"}})).unwrap();
+        h.frames(2);
+        assert_eq!(redefined(&h)["type"], "flange_gap");
+        // A different edge on this very same unfolded body is a new pick.
+        let other = edge_sel(&h.app.session, Vec3::new(100.0, 80.0, 1.0)).unwrap();
+        h.app.dialog.as_mut().unwrap().take_box(&h.app.session, vec![other], false);
+        h.frames(3);
+        assert!(redefined(&h).get("type").is_none());
+        assert!(scenario::handle_at("dialog:fillet:identify_gap").is_none());
     }
 
     #[test]

@@ -1410,7 +1410,7 @@ pub(crate) fn cuts_overlap(sk: &SurfaceSheet, p: usize, material: &[Region2], g:
 /// one point, as the body reads them; nothing else is close. Read exactly for each kind of curve
 /// (see [`near_each_other`]), never from points along them; refused for a pair of curves no exact
 /// form is known for.
-fn reaches(g: &Region2, edges: &[Seg2], near: f64) -> std::result::Result<bool, String> {
+pub(crate) fn reaches(g: &Region2, edges: &[Seg2], near: f64) -> std::result::Result<bool, String> {
     for e in edges {
         for s in &g.outer.segs {
             if near_each_other(e, s, near)? {

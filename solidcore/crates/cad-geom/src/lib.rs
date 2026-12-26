@@ -105,6 +105,7 @@ pub mod ring;
 pub mod rolling_circle;
 pub mod round_step;
 pub mod run;
+pub mod seam_round;
 pub mod sheet_crossing;
 pub mod sheet_tear;
 pub mod sheet_walls;

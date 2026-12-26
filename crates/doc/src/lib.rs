@@ -173,6 +173,7 @@ mod sheet_surface_bead;
 mod sheet_surface_convert;
 mod sheet_surface_cuts;
 mod sheet_surface_features;
+mod sheet_surface_fillet;
 mod sheet_surface_fold;
 mod sheet_surface_jog;
 mod sheet_surface_junction;

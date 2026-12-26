@@ -621,6 +621,112 @@ fn volume(b: &Body) -> f64 {
     b.volume(1e-8).unwrap()
 }
 
+/// The two coplanar returns of a 100 x 80 tray. Join their roots with a short
+/// web in place of the rest of the tray, so the open rip leaves a single shell.
+fn flange_gap_stock(radius: Option<f64>) -> Body {
+    use cad_geom::rigid::Rigid3;
+    use cad_geom::seam_round::{round, Rim};
+
+    let root = v(2.0, 2.0);
+    let tip = v(15.0, 15.0);
+    let rim = |far| Rim {
+        frame: Rigid3::IDENTITY,
+        root,
+        tip,
+        far,
+        inset: 0.25,
+    };
+    let (right, top) = (rim(v(100.0, 15.0)), rim(v(15.0, 80.0)));
+    let mut outer = Loop2::polygon(&[
+        Vec2::ZERO,
+        v(100.0, 0.0),
+        right.far,
+        tip,
+        top.far,
+        v(0.0, 80.0),
+    ]);
+    if let Some(r) = radius {
+        let [a, b] = round([right, top], r).unwrap().arcs;
+        // Each arc starts on the seam and ends tangent to its own rim.
+        outer.segs.splice(
+            2..4,
+            [
+                Seg2::Line {
+                    a: right.far,
+                    b: end(&a),
+                },
+                reversed(&a),
+                b,
+                Seg2::Line {
+                    a: end(&b),
+                    b: top.far,
+                },
+            ],
+        );
+        assert!(closed(&outer, 1e-9));
+    }
+    let stock = Region2 {
+        outer,
+        holes: vec![],
+    };
+    let d = v(FRAC_1_SQRT_2, -FRAC_1_SQRT_2) * right.inset;
+    let far = v(50.0, 50.0);
+    let rip = Region2 {
+        outer: Loop2::polygon(&[root + d, far + d, far - d, root - d]),
+        holes: vec![],
+    };
+    let cut = planar_regions_boolean(&[stock], &[rip], BooleanOp::Subtract, 1e-7).unwrap();
+    extrude_planar_regions(&Plane::XY, &cut, 18.0, 20.0).unwrap()
+}
+
+#[test]
+fn flange_gap_fillet_adds_material_on_both_rims_and_keeps_the_rip_open() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    // Both points are outside the original 15 mm rims. R8 and R10 cover
+    // them: each point is outside the circle centred at (15 + R, 15 + R).
+    let probes = [[16.0, 18.0, 19.0], [18.0, 16.0, 19.0]];
+    let before = flange_gap_stock(None);
+    for point in probes {
+        assert_eq!(before.classify_point(point).unwrap(), Outside);
+    }
+    for r in [10.0, 8.0] {
+        let body = flange_gap_stock(Some(r));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{report}");
+        assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+        for point in probes {
+            assert_eq!(body.classify_point(point).unwrap(), Inside);
+        }
+        for offset in [-0.26_f64, -0.24, 0.0, 0.24, 0.26] {
+            let d = offset * FRAC_1_SQRT_2;
+            let p = [16.5 + d, 16.5 - d, 19.0];
+            let expected = if offset.abs() > 0.25 { Inside } else { Outside };
+            assert_eq!(
+                body.classify_point(p).unwrap(),
+                expected,
+                "R{r}, offset {offset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn flange_gap_fillet_reaches_an_opposing_return_only_at_the_larger_radius() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::PointClass::Inside;
+    all_fixes();
+    // The round reaches x = y = 15 + R(1 - 1/sqrt(2)) before the rip.
+    // R2 stops short of 16. R25 reaches past (16.5, 20), clear of the rip.
+    let overlap = |r| {
+        let other = make_box([16.0, 16.0, 18.0], [81.0, 64.0, 2.0]).unwrap();
+        boolean(flange_gap_stock(Some(r)), other, BooleanOp::Intersect).unwrap()
+    };
+    assert!(overlap(2.0).is_none());
+    let common = overlap(25.0).unwrap();
+    assert_eq!(common.classify_point([16.5, 20.0, 19.0]).unwrap(), Inside);
+}
+
 #[test]
 fn compound_planar_extrusion_normalizes_overlap_and_retains_islands() {
     all_fixes();

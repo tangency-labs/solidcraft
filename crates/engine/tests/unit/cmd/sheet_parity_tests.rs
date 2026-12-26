@@ -109,6 +109,166 @@ fn bend_rows(s: &mut Session) -> Vec<(i64, String, f64)> {
     rows.iter().map(row).collect()
 }
 
+/// Two 15 mm returns at the top of a tray meet at the mitre x = y. The gap is
+/// 0.5 mm across, so the thickness edge on y = 15 is at x = 15 + 0.5/√2.
+fn tray_with_flange_gap() -> (Session, f64) {
+    let mut s = crate::session();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R2", "thickness": 2, "bend_radius": 1, "gap": 0.5, "active": true}));
+    base(&mut s, 100.0, 80.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2], [0, 40, 2]], "height": 20, "angle": 90}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 2, 20], [2, 40, 20]], "height": 15, "angle": 90}));
+    (s, 15.0 + 0.5 / SQRT_2)
+}
+
+#[test]
+fn flange_gap_fillet_refuses_a_round_that_would_hit_another_folded_panel() {
+    let (mut s, tip) = tray_with_flange_gap();
+    // An opposing return is clear in the flat but fills the inside of the corner when folded.
+    run(&mut s, "sheet.flange", json!({"edges":[[100,40,2]], "height":20, "start_setback":16}));
+    run(&mut s, "sheet.flange", json!({"edges":[[98,40,20]], "height":84}));
+    let before = s.doc.to_json();
+    let round = |radius| json!({"type":"flange_gap", "edges":[[tip,15,19]], "radius":radius});
+    let error = s.execute("solid.fillet", &round(25)).unwrap_err().to_string();
+    assert!(error.contains("interferes with panel"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.fillet", round(2));
+}
+
+/// A tray with two 11.3 mm outward returns. Their outside corner is at
+/// (-9.8, -9.8), and the two rims are 0.17 mm apart across the mitre.
+fn outward_returns() -> (Session, impl Fn(f64) -> Value) {
+    let mut s = crate::session();
+    run(&mut s, "sheet.manage_rules", json!({"name":"R", "thickness":1.5, "bend_radius":1.5, "gap":0.17, "active":true}));
+    base(&mut s, 117.5, 111.4);
+    run(&mut s, "sheet.flange", json!({"edges":[[58.75,0,1.5], [0,55.7,1.5]], "height":17.9, "angle":90}));
+    run(&mut s, "sheet.flange", json!({"edges":[[59.56,0,17.9], [0,56.51,17.9]], "height":11.3, "angle":90}));
+    let tip = -9.8 + 0.17 / SQRT_2;
+    (s, move |radius| json!({"type":"flange_gap", "edges":[[-9.8,tip,17.15]], "radius":radius}))
+}
+
+#[test]
+fn flange_gap_fillet_stops_at_its_own_bend_after_the_gap_is_cut() {
+    let (mut s, round) = outward_returns();
+    // The flat lip is 11.3 - (1.5 + 1.5) = 8.3 mm deep. At the edge of the gap,
+    // g = 0.085 mm off the bisector, the quarter circle cuts into each lip by
+    // R - (sqrt(R² - g²) + g)/√2. This reaches 8.3 at R = 28.542875... mm.
+    let before = s.doc.to_json();
+    let error = s.execute("solid.fillet", &round(28.55)).unwrap_err().to_string();
+    assert!(error.contains("the radius must reach both rims and leave room before the next corner"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.fillet", round(28.54));
+    s.model.state().surface_sheets[0].flat_matches_body().unwrap();
+    assert_eq!(bend_rows(&mut s).len(), 4);
+}
+
+#[test]
+fn flange_gap_fillet_cannot_leave_a_bare_bend_edge() {
+    let (mut s, round) = outward_returns();
+    let before = s.doc.to_json();
+    // The full R36.324 round would reach 3.22 mm past the bend along the gap.
+    let error = s.execute("solid.fillet", &round(36.324)).unwrap_err().to_string();
+    assert!(error.contains("the radius must reach both rims and leave room before the next corner"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn flange_gap_fillet_keeps_clear_of_a_neighbouring_bend() {
+    let (mut s, tip) = tray_with_flange_gap();
+    let round = |radius| json!({"type":"flange_gap", "edges":[[tip,15,19]], "radius":radius});
+    // Return the opposite wall over the tray and turn its tip down. The flat
+    // panels clear R25 but the outside of the last bend curls into the round.
+    run(&mut s, "sheet.flange", json!({"edges":[[100,40,2]], "height":20, "start_setback":18.6}));
+    run(&mut s, "sheet.flange", json!({"edges":[[98,40,20]], "height":79.5}));
+    run(&mut s, "sheet.flange", json!({"edges":[[20.5,40,18]], "height":10}));
+    let before = s.doc.to_json();
+    let error = s.execute("solid.fillet", &round(25)).unwrap_err().to_string();
+    assert!(error.contains("interferes with bend"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.fillet", round(2));
+}
+
+#[test]
+fn flange_gap_fillet_rounds_both_rims_and_keeps_the_rip_open() {
+    use solidcraft_feature_sheet_metal::JointKind;
+
+    let (mut s, tip) = tray_with_flange_gap();
+    let rips = |s: &Session| {
+        s.model.state().surface_sheets[0]
+            .sheet
+            .joints
+            .iter()
+            .filter_map(|joint| match &joint.kind {
+                JointKind::Rip(rip) => Some((joint.a.panel, joint.b.panel, rip.lap)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = rips(&s);
+    assert!(!original.is_empty());
+    let round = json!({"type": "flange_gap", "edges": [[tip, 15, 19]], "radius": 10, "name": "Opening"});
+    let before = s.doc.features.len();
+    for (key, value) in [
+        ("radius", json!(0)),
+        ("radius", json!(200)),
+        ("tangent_chain", json!(true)),
+        ("fit", json!("reduce")),
+        ("edge_radii", json!([10])),
+        ("faces", json!([[50, 10, 20]])),
+        ("edges", json!([[tip, 15, 19], [100, 80, 1]])),
+    ] {
+        let mut bad = round.clone();
+        bad[key] = value;
+        assert!(s.execute("solid.fillet", &bad).is_err(), "{bad}");
+        assert_eq!(s.doc.features.len(), before);
+    }
+    let tray = s.scratch();
+    let id = run(&mut s, "solid.fillet", round.clone())["feature"].clone();
+    assert_eq!(s.doc.features.len(), before + 1);
+    assert!(s.execute("solid.convert_blend", &json!({"feature": id})).is_err());
+    assert!(s.execute("solid.mirror", &json!({"features": ["Opening"], "plane": "XZ"})).is_err());
+    // The opposite edge names the same corner. Selecting both must round it only once.
+    let expected = volume(&mut s);
+    for edges in [json!([[15, tip, 19]]), json!([[15, tip, 19], [tip, 15, 19]])] {
+        let mut copy = tray.scratch();
+        let mut p = round.clone();
+        p["edges"] = edges;
+        run(&mut copy, "solid.fillet", p);
+        assert!(rel(volume(&mut copy), expected) < 1e-8);
+    }
+
+    let check = |s: &mut Session, radius: f64| {
+        assert!(no_errors(s), "{:?}", s.model.results);
+        // The round may shorten the rip but must keep its panels and lap settings.
+        assert_eq!(s.model.state().bodies.len(), 1);
+        assert_eq!(rips(s), original);
+        s.model.state().surface_sheets[0].flat_matches_body().unwrap();
+        assert_eq!(bend_rows(s).len(), 4);
+        let out = run(s, "sheet.export_dxf", json!({"layers": "roles"}));
+        let file = solidcraft_io::read_dxf_file(out["dxf"].as_str().unwrap()).unwrap();
+        let arcs = file.entities().iter().filter(|e| {
+            file.layer(e.layer()).unwrap().name() == "OUTLINE"
+                && matches!(e.geometry(), solidcraft_io::DxfShape::Arc { r, .. } if (*r - radius).abs() < 1e-6)
+        });
+        assert_eq!(arcs.count(), 2, "one outline arc per return at radius {radius}");
+    };
+    check(&mut s, 10.);
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "timeline.edit", json!({"feature": id, "set": {"radius": "8 mm"}}));
+    run(&mut reopened, "sheet.unfold", json!({}));
+    run(&mut reopened, "sheet.refold", json!({}));
+    check(&mut reopened, 8.);
+}
+
+#[test]
+fn flange_gap_fillet_cannot_fall_back_to_rounding_a_solid_edge() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 2}));
+    let before = s.doc.to_json();
+    assert!(s.execute("solid.fillet", &json!({"type": "flange_gap", "edges": [[0, 0, 1]], "radius": 3})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 1]], "radius": 3}));
+}
+
 /// A channel 40 wide with walls 30 high (outside sizes), 2 thick and 100 long, its two corners
 /// drawn as chamfers, as a model without bend radii draws a bend: 4 along each outer face and 2
 /// along each inner one (`main`'s `chamfered_channel`).

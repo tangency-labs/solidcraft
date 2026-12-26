@@ -3372,7 +3372,7 @@ type Engraving = (Vec<usize>, Vec<(f64, Region2)>);
 /// A part of a folded sheet, as [`SurfaceConversion::overlap`] weighs it: a panel with the tabs
 /// that ride with it, or the zone of a bend (by its joint).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Part {
+pub(crate) enum Part {
     Panel(usize),
     Bend(usize),
 }

@@ -34967,6 +34967,11 @@ fn replay_planned(
             if matches!(src.kind, FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. }) {
                 return Err(DocError::Invalid("a full round needs its three faces at each end. Mirror or pattern the finished body instead".into()));
             }
+            if matches!(src.kind, FeatureKind::Fillet { style: crate::FilletStyle::FlangeGap, .. }) {
+                return Err(DocError::Invalid(
+                    "a flange gap needs both rims at the copied corner. Mirror or pattern the finished body instead".into(),
+                ));
+            }
             let r = val(vals, radius, Kind::Length)?;
             // A fillet's own per-edge radii, in the order of its picks (as it saved its edges).
             let each_r: Option<Vec<f64>> = match &src.kind {
@@ -40915,6 +40920,18 @@ fn eval_feature_kind(
                 let list = suppressed_makers.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
                 let verb = if suppressed_makers.len() == 1 { "is" } else { "are" };
                 notes.push(format!("{suppressed_count} edge reference(s) skipped: {list} {verb} suppressed"));
+            }
+            if let FeatureKind::Fillet { style: crate::FilletStyle::FlangeGap, .. } = &f.kind {
+                if picks.is_empty() || lost_at_body > 0 || unnamed_lost > 0 || suppressed_count > 0 {
+                    return Err(DocError::Invalid("select a thickness edge at each open flange gap again".into()));
+                }
+                for (ti, points) in picks {
+                    more::round_flange_gaps(doc, vals, f, st, ti, &points, r)?;
+                }
+                if !notes.is_empty() {
+                    *warning = Some(notes.join("; "));
+                }
+                return Ok(());
             }
             let active_groups = without_smooth(st, picks, &mut notes)?;
             // A reduced fillet another version saved: the radii it has for this round, and how many

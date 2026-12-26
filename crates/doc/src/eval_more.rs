@@ -2564,6 +2564,36 @@ impl<'a> SheetFront<'a> {
     }
 }
 
+/// Change the two rims on the sheet itself, so its flat sees the same arcs.
+pub(super) fn round_flange_gaps(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    body: usize,
+    points: &[Vec3],
+    radius: f64,
+) -> Result<()> {
+    let mb = st.bodies.get(body).ok_or_else(|| DocError::Invalid("fillet body".into()))?;
+    let at = st
+        .surface_sheets
+        .iter()
+        .position(|sk| sk.body == mb.name)
+        .ok_or_else(|| DocError::Invalid("Identify flange gap requires a sheet metal body".into()))?;
+    let mut front = SheetFront::open(doc, vals, f, st, at, Some("refold the sheet before rounding a flange gap"))?;
+    if front.sheet.altered_by.is_some() || front.sheet.scaled.is_some() {
+        return Err(DocError::Invalid("round the flange gap before changing the solid outside the sheet".into()));
+    }
+    let grown = front.sheet.round_flange_gaps(points, radius, mb.body.tolerance())?;
+    // An inside round can extend both rims into another folded panel.
+    if !grown.is_empty() {
+        let before = st.surface_sheets.get(at).ok_or_else(|| DocError::Invalid("sheet".into()))?;
+        let dev = front.sheet.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        before.check_corner_neighbours(&front.sheet, &dev, crate::sheet_surface_features::CornerChange::InsideRounds(&grown))?;
+    }
+    front.build(st)
+}
+
 /// Builds a sheet made from surfaces again after a change to it, and puts its body in place, its
 /// faces named from what the sheet says each was made for (see `lineage::sheet_lineage`).
 fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {

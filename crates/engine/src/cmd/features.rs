@@ -239,7 +239,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "between_faces?: [point or face name, point or face name] (pick two faces of one solid without faces, edges, edge_radii or tangent_chain: true. Saves shared edges, or replaces one straight chamfer between flat faces with a constant exact round and saves the supports and chamfer); ",
             "radius: expr (required except with type: two_distance or full_round); ",
             "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
-            "tangent_chain?: bool (omit for full_round, default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
+            "type: flange_gap rounds both rims of a sheet metal opening and keeps the mitre gap. Pick either thickness edge at the free end of a straight rip between two planar flanges. Give edges and radius, omit faces and other blend settings; ",
+            "tangent_chain?: bool (omit for full_round, false with flange_gap or between_faces, default true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
             "type?: constant|curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, with the same section area as a circular round between planes. The radius sets the equivalent circular setback. Exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
@@ -3906,7 +3907,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // the edge does matter.
     let chained = matches!(cmd, "solid.fillet" | "solid.chamfer")
         && bool_(p, "tangent_chain").unwrap_or(true)
-        && !matches!(str_(p, "type").map(str::to_ascii_lowercase).as_deref(), Some("variable" | "spline"));
+        && !matches!(str_(p, "type").map(str::to_ascii_lowercase).as_deref(), Some("variable" | "spline" | "flange_gap"));
     let st = s.model.state();
     // A picked point must lie on an edge (within the distance the kernel re-finds an edge from)
     // of the body the feature names, or of any body: a pick far from every edge would round
@@ -4608,8 +4609,17 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
     let kind = str_(p, "type").map(str::to_ascii_lowercase);
     let full_round = kind.as_deref() == Some("full_round");
+    let flange_gap = kind.as_deref() == Some("flange_gap");
+    if flange_gap {
+        if let Some(key) = crate::schema::features::flange_gap_forbidden().find(|&k| p.get(k).is_some()) {
+            return Err(bad(cmd, format!("a flange-gap fillet takes a thickness edge and a radius. Omit `{key}`")));
+        }
+        if p.get("tangent_chain").is_some_and(|v| v.as_bool() != Some(false)) {
+            return Err(bad(cmd, "a flange-gap fillet rounds only the selected gaps. Turn off `tangent_chain`"));
+        }
+    }
     if full_round {
-        if let Some(key) = crate::schema::features::FULL_ROUND_FORBIDDEN.iter().find(|&&k| p.get(k).is_some()) {
+        if let Some(key) = crate::schema::features::full_round_forbidden().find(|&k| p.get(k).is_some()) {
             return Err(bad(cmd, format!("a full round takes three faces and sets its own radius. Omit `{key}`")));
         }
         if p.get("faces").and_then(Value::as_array).is_none_or(|faces| faces.len() != 3) {
@@ -4666,6 +4676,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let style = match kind.as_deref() {
         None | Some("constant") | Some("rolling_ball") => solidcraft_doc::FilletStyle::Constant,
         Some("full_round") => solidcraft_doc::FilletStyle::FullRound,
+        Some("flange_gap") => solidcraft_doc::FilletStyle::FlangeGap,
         Some("chord") | Some("chord_length") => solidcraft_doc::FilletStyle::Chord,
         Some("two_distance") => {
             let distance2 = req_expr(cmd, p, "distance2")?;
@@ -4736,7 +4747,10 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_doc::FilletStyle::Spline { start: Position(start), knots, radii }
         }
         Some(o) => {
-            return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, full_round, variable, spline or curvature)")));
+            return Err(bad(
+                cmd,
+                format!("unknown fillet type `{o}` (constant, chord, two_distance, full_round, flange_gap, variable, spline or curvature)"),
+            ));
         }
     };
     let fit = match str_(p, "fit").map(str::to_ascii_lowercase).as_deref() {
@@ -4779,7 +4793,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // where the mitre does not build (`auto`), except one at per-edge radii, which is mitred;
     // `swept` sweeps each turn where the swept turn builds and mitres the rest.
     let turn = match str_(p, "turn").map(str::to_ascii_lowercase).as_deref() {
-        None if edge_radii.is_empty() && !full_round => solidcraft_doc::FilletTurn::Auto,
+        None if edge_radii.is_empty() && !full_round && !flange_gap => solidcraft_doc::FilletTurn::Auto,
         Some("auto") => solidcraft_doc::FilletTurn::Auto,
         None | Some("mitre") => solidcraft_doc::FilletTurn::Mitre,
         Some("swept") => solidcraft_doc::FilletTurn::Swept,
@@ -4788,7 +4802,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
-    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
+    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between && !flange_gap);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {
