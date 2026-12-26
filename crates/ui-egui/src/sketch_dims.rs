@@ -124,6 +124,11 @@ pub(crate) fn radial_box(t: &Tool) -> Option<bool> {
     })
 }
 
+/// Whether the shape with a size box that is being drawn is an arc (`Some(true)`) or a circle.
+pub(crate) fn radial_shape_is_arc(t: &Tool) -> Option<bool> {
+    radial_box(t).map(|_| t.cmd.starts_with("sketch.arc."))
+}
+
 /// Swap the size box between Radius and Diameter; what was typed stays as typed.
 pub(crate) fn toggle_radial(t: &mut Tool) -> bool {
     let Some(diameter) = radial_box(t) else { return false };
@@ -933,8 +938,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
         app.tool.as_ref().is_some_and(|t| (0..t.dims.len()).any(|i| ui.ctx().memory(|m| m.had_focus_last_frame(egui::Id::unique(("sc_dim", i))))));
     if in_box && app.viewport.context_menu.is_none() && !app.esc_handled && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.esc_handled = true;
-        crate::tools::finish(app);
-        return;
+        if !crate::snap_cycle::release(app) {
+            crate::tools::finish(app);
+            return;
+        }
+        // Only the held snap is let go: the box keeps the keyboard Esc took from it.
+        if let Some(t) = app.tool.as_mut() {
+            t.dims_focus = true;
+        }
     }
     let Some(mut t) = app.tool.take() else { return };
     // Undo/Redo triggered outside the viewport (for example the Undo button) still leaves a line
@@ -955,6 +966,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
     app.tool = Some(t);
     if let Some(p) = place {
         crate::tools::place(app, (p, None));
+        crate::snap_cycle::release(app);
     }
 }
 
