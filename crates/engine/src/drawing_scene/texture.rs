@@ -83,7 +83,7 @@ pub fn lettered(indication: &Indication, parameters: &[String], fonts: &PaperFon
     items.extend(drawn.all_round_mark);
     let mut write = |slot: &TextSlot, runs: Vec<_>| {
         items.extend(runs.into_iter().map(|mut run: solidcraft_geom::paper::text::TextRun| {
-            run.origin = run.origin + slot.baseline_mm;
+            run.origin += slot.baseline_mm;
             Item::Text(run)
         }));
     };

@@ -30,7 +30,7 @@ const TEXTURE_CONTRACT: TypedContract<TextureParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ADD, "Add Model Surface Texture", crate::checked!("annotation.texture.add", add))
-        .icon("drawing_surface_texture").contract(&ADD_CONTRACT).output(output_schema_for::<ItemResult>)
+        .at("SOLID", "INSPECT").icon("drawing_surface_texture").contract(&ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls: {face: a face}; at: [x, y] the symbol's tip, mm on the plane; indication: {specification: {standard: \"iso_21920_1_2021\", lines: [{parameter: Ra|Rz|Rp|Rv|Rq|Rmax|Rt|Pt, tolerance: upper|lower, limit_um, acceptance: maximum|sixteen_percent|median}]} | {standard: \"asme_y14_36_2018\", unit: micrometre|microinch, lines: [{parameter: Ra|Rq|Rz|Rt|Rp|Rv, maximum, minimum?}]}, kind: any_process|removal_required|removal_prohibited, lay?, process?, all_round?}; dry_run? → the surface texture, its text, reference and status. Values stay in the unit given, whatever unit the design has. acceptance has no default. What the record can't hold (a filter, an areal parameter, another standard) is refused, never left out or replaced. One undo step."),
     CommandSpec::new(EDIT, "Edit Model Surface Texture", crate::checked!("annotation.texture.edit", edit))
         .icon("edit").contract(&EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)

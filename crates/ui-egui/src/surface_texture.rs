@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cad_values::Vec2;
 use egui::{Pos2, Rect, vec2};
@@ -21,12 +21,12 @@ use solidcraft_engine::geom::surface_texture::{
     AcceptanceRule, AmplitudeUnit, AsmeParameter, AsmeParameterLine, Indication, IsoParameter, IsoParameterLine, Lay, MAX_PARAMETER_LINES,
     MAX_PROCESS_BYTES, Specification, SymbolKind, ToleranceType,
 };
-use solidcraft_sketch::PaperFonts;
-use solidcraft_ui_intent::form::Accessory;
+use solidcraft_engine::sketch::PaperFonts;
+use solidcraft_ui_intent::form::{Accessory, CardDelete};
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::drawing_sheet_page::{Marks, OnScreen};
-use crate::tool_form::{CardDelete, Field};
+use crate::tool_form::Field;
 
 /// How finely the symbol's strokes and letters are flattened, on paper.
 const TOLERANCE_MM: f64 = 0.01;
@@ -355,7 +355,7 @@ fn line_fields(host: &mut impl ToolBody, draft: &mut Draft, i: usize, remove: Op
     let (group, delete) = (id("line"), handle("delete"));
     let (parameter_id, parameter_at) = (id("parameter"), handle("parameter"));
     let (limit_id, limit_at) = (id("limit"), handle("limit"));
-    let mut show = |children: Vec<Field<'_>>| match remove {
+    let show = |children: Vec<Field<'_>>| match remove {
         Some(clicked) => host.show([Field::removable_group(
             &group,
             &heading,
@@ -427,7 +427,8 @@ pub(crate) fn label(indication: &Indication) -> String {
 #[derive(Clone)]
 pub(crate) struct Symbol {
     pub(crate) size_mm: Vec2,
-    marks: Arc<Marks>,
+    /// Shared by every copy; a mutex, as the marks keep what they paint.
+    marks: Arc<Mutex<Marks>>,
     /// Some of its text waits for the search for its font.
     pub(crate) pending: bool,
     /// Why some of its text can't be set.
@@ -451,7 +452,7 @@ impl Symbol {
         .ok()?;
         Some(Symbol {
             size_mm: drawn.scene.size_mm,
-            marks: Arc::new(Marks::of(&drawn.scene, 0, TOLERANCE_MM)),
+            marks: Arc::new(Mutex::new(Marks::of(&drawn.scene, 0, TOLERANCE_MM))),
             pending: drawn.pending,
             refused: drawn.refused,
         })
@@ -460,7 +461,9 @@ impl Symbol {
     /// Draws it in `rect` on screen, its box there, in `ink`.
     pub(crate) fn paint(&self, painter: &egui::Painter, rect: Rect, ink: egui::Color32) {
         let scale = f64::from(rect.width()) / self.size_mm.x;
-        OnScreen::at(rect.left_bottom(), scale).paint_preview(painter, &self.marks, Vec2::ZERO, ink);
+        if let Ok(marks) = self.marks.lock() {
+            OnScreen::at(rect.left_bottom(), scale).paint_preview(painter, &marks, Vec2::ZERO, ink);
+        }
     }
 }
 

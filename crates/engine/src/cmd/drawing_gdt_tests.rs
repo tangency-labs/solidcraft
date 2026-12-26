@@ -1211,7 +1211,7 @@ fn a_surface_texture_symbol_holds_its_lettering_and_its_tip_never_moves() {
     use solidcraft_geom::surface_texture::Indication;
     use solidcraft_sketch::PaperFonts;
 
-    let fonts = PaperFonts::new("", "en", false);
+    let fonts = PaperFonts::new("", "en", true);
     let iso = |lines: Value| json!({"standard": "iso_21920_1_2021", "lines": lines});
     let limit = |parameter: &str, tolerance: &str, um: f64| json!({"parameter": parameter, "tolerance": tolerance, "limit_um": um, "acceptance": "sixteen_percent"});
     let asme = json!({"standard": "asme_y14_36_2018", "unit": "microinch", "lines": [{"parameter": "Ra", "maximum": 32, "minimum": 16}]});
@@ -1251,13 +1251,7 @@ fn a_surface_texture_symbol_holds_its_lettering_and_its_tip_never_moves() {
     }
     let one: Indication = serde_json::from_value(at_most("Ra", 0.8)).unwrap();
     // A noncharacter: no font has a glyph for it.
-    let unset = (0..200)
-        .map(|_| lettered(&one, &["\u{10ffff}".to_owned()], &fonts).unwrap())
-        .find(|s| {
-            std::thread::sleep(std::time::Duration::from_millis(if s.pending { 50 } else { 0 }));
-            !s.pending
-        })
-        .expect("the search for a font ends");
+    let unset = lettered(&one, &["\u{10ffff}".to_owned()], &fonts).unwrap();
     assert!(unset.refused.is_some());
     assert!(unset.scene.groups[0].items.iter().any(|i| matches!(i, Item::Text(_))), "an ellipsis stands for it");
 }
