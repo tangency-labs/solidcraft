@@ -3294,6 +3294,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
+    let converts = matches!(nf.kind, FeatureKind::MeshConvert { .. });
+    let converted_before = super::features::converted_parts(s, id);
     let copy_sources = super::features::copy_sources_of(s, Some(id), &nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
         super::features::copy_sources_of(s, Some(id), &f.kind)
@@ -3438,7 +3440,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.doc_mut().name_feature_inputs(id);
     }
-    if defer && copy_sources.is_none() {
+    if defer && copy_sources.is_none() && !converts {
         // Evaluated with the rest of the run; its error, if any, is the batch's then.
         s.defer_edit(id);
         let note = note.or_else(|| moved_onto_its_rails(s, id, on_its_rails));
@@ -3457,6 +3459,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(sources) = copy_sources {
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+    }
+    if converts {
+        super::features::carry_looks_to_new_parts(s, id, &converted_before);
     }
     reply(
         cmd,

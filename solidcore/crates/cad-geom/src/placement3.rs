@@ -235,6 +235,13 @@ pub fn bounds<'a>(points: impl IntoIterator<Item = &'a Vec3>) -> Option<([f64; 3
     })
 }
 
+/// The middle of the points' box ([`bounds`]), or `None` when there are none.
+#[must_use]
+pub fn middle<'a>(points: impl IntoIterator<Item = &'a Vec3>) -> Option<Vec3> {
+    let ([x0, y0, z0], [x1, y1, z1]) = bounds(points)?;
+    Some(Vec3::new((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5))
+}
+
 /// The XY box of the points as `(min, max)`, or `None` when there are none.
 #[must_use]
 pub fn xy_bounds<'a>(points: impl IntoIterator<Item = &'a Vec3>) -> Option<([f64; 2], [f64; 2])> {

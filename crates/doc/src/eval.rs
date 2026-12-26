@@ -11005,6 +11005,15 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.all = true;
             }
         }
+        // The solids of a mesh's parts past the first take the mesh's saved offset into their
+        // geometry, as Split Body's pieces do (`apply_piece_offset`).
+        FeatureKind::MeshConvert { body, method: crate::MeshConvertMethod::Reconstruct, .. } => {
+            let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
+            if let Some(offset) = offset {
+                hash_placement(offset, &mut h);
+                reads.placed_body(st, body);
+            }
+        }
         // A Midsurface carries its source's offset into the sheets it builds, unless a sheet has
         // a placement of its own: both are read, as a reduced mesh reads them.
         FeatureKind::SurfaceMidsurface { body, .. } => {
@@ -41777,14 +41786,16 @@ fn eval_feature_kind(
                         });
                     }
                     let converted = converted.with_color(source.body.color());
-                    crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
+                    vec![crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)]
                 }
                 crate::MeshConvertMethod::Reconstruct => {
-                    let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;
-                    if made.facet_faces > 0 {
+                    let parts = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;
+                    let facet_faces: usize = parts.iter().map(|p| p.facet_faces).sum();
+                    if facet_faces > 0 {
+                        let surface_faces: usize = parts.iter().map(|p| p.surface_faces).sum();
+                        let within = parts.iter().filter(|p| p.facet_faces > 0).map(|p| p.tolerance).fold(0.0, f64::max);
                         *warning = Some(format!(
-                            "{} faces on planes, cylinders, cones, spheres or tori; {} faces left as the mesh's facets, which no primitive holds within {} mm",
-                            made.surface_faces, made.facet_faces, made.tolerance
+                            "{surface_faces} faces on planes, cylinders, cones, spheres or tori; {facet_faces} faces left as the mesh's facets, which no primitive holds within {within} mm"
                         ));
                     }
                     let mut also = |note: String| {
@@ -41793,20 +41804,25 @@ fn eval_feature_kind(
                             None => note,
                         });
                     };
-                    if made.also_round > 0 {
+                    let also_round: usize = parts.iter().map(|p| p.also_round).sum();
+                    if also_round > 0 {
                         also(format!(
-                            "bands read as cylinders or cones in {} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both",
-                            made.also_round
+                            "bands read as cylinders or cones in {also_round} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both"
                         ));
                     }
-                    if made.also_bands > 0 {
+                    let also_bands: usize = parts.iter().map(|p| p.also_bands).sum();
+                    if also_bands > 0 {
+                        let off = parts.iter().map(|p| p.also_bands_off).fold(0.0, f64::max);
                         also(format!(
-                            "{} round face(s) of a ball or ring could also be two bands of cylinders or cones, as the mesh's corners fit both; the middles of the sides of the mesh's facets are up to {:.3} mm from the round face",
-                            made.also_bands, made.also_bands_off
+                            "{also_bands} round face(s) of a ball or ring could also be two bands of cylinders or cones, as the mesh's corners fit both; the middles of the sides of the mesh's facets are up to {off:.3} mm from the round face"
                         ));
                     }
-                    let converted = made.body.with_color(source.body.color());
-                    crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
+                    let color = source.body.color();
+                    let named = |part: crate::mesh_reconstruct::Reconstructed| {
+                        let crate::mesh_reconstruct::Reconstructed { body, positions, triangles, .. } = part;
+                        crate::lineage::reconstructed_primitives_tool(body.with_color(color), &positions, &triangles, tolerance)
+                    };
+                    parts.into_iter().map(named).collect()
                 }
             };
             // The solid takes the mesh's place, so the mesh's own name is free for it.
@@ -41814,9 +41830,21 @@ fn eval_feature_kind(
                 Some(stored) if !stored.is_empty() && stored != source.name => unique_body_name(st, stored),
                 _ => source.name.clone(),
             };
-            let result = ModelBody::traced_new(name, converted, f.id);
+            // The solids of a mesh's other parts are new bodies beside it, named after the mesh
+            // (`Mesh (2)`, whatever the first one is called) and shown where it is.
+            let offset = doc.model_body_offset(source).copied();
+            let mut names = BodyNames::new(st);
+            names.taken.insert(name.clone());
+            let mut made: Vec<ModelBody> = Vec::with_capacity(converted.len());
+            for (k, solid) in converted.into_iter().enumerate() {
+                let name = if k == 0 { name.clone() } else { names.import_copy(&f.body_names, k, &source.name) };
+                made.push(ModelBody::traced_new(name, solid, f.id));
+            }
+            apply_piece_offset(&mut made, offset.as_ref())?;
+            let mut made = made.into_iter();
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-            *target = result;
+            *target = made.next().ok_or_else(|| DocError::Invalid("the mesh has no part to convert".into()))?;
+            st.bodies.extend(made);
             Ok(())
         }
         FeatureKind::MeshReduce { body, triangle_count, percentage } => {

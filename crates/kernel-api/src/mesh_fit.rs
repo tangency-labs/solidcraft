@@ -48,6 +48,15 @@ pub struct MeshReconstruction {
     pub overlapping: bool,
 }
 
+/// A separate part of a mesh, over corners of its own ([`MeshFit::separate_mesh_parts`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshPart {
+    /// The corners the part's shells use (mm).
+    pub positions: Vec<Vec3>,
+    /// The part's outside first, wound outward, then each hollow in it, wound into the hollow.
+    pub shells: Vec<Vec<[u32; 3]>>,
+}
+
 /// A source mesh as it is handed to a kernel: its corners (mm), and its triangles over them.
 pub type SourceMesh<'a> = (&'a [Vec3], &'a [[u32; 3]]);
 
@@ -152,6 +161,15 @@ pub trait MeshFit: Backend {
         tolerance: f64,
         overlaps: Overlaps,
     ) -> Result<MeshReconstruction, MeshFitError>;
+
+    /// The separate parts of the closed source mesh `triangles` over `positions`, each with the
+    /// hollows in it, in the order of their first facets. Empty for a mesh that is one closed
+    /// surface, or whose surfaces are not all closed: it stays whole.
+    ///
+    /// # Errors
+    /// [`MeshFitError`]: a hollow that crosses the outside of a part, a shell wound as a hollow
+    /// that lies in no part, and cancellation.
+    fn separate_mesh_parts(&self, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<MeshPart>, MeshFitError>;
 
     /// The mesh `repaired`, what [`MeshFit::repair_mesh`] made of the source mesh `given`, fitted as
     /// [`MeshFit::reconstruct_mesh`] fits a mesh, but refused where strips of zero-area triangles

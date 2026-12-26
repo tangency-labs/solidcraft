@@ -222,7 +222,7 @@ const TEXT_DIGITS_ROUNDING: f64 = 5e-6;
 /// from it proves it inside in the body check ([`validate`]): either speaks for the whole cavity
 /// only when that solid's shell does not cross it. Returns, for each cavity that some outer shell
 /// crosses, the outer shells that hold it whole.
-fn check_crossings(
+pub(super) fn check_crossings(
     k: &Kernel,
     mesh: &TriMesh,
     outer: &[usize],
@@ -436,7 +436,7 @@ fn shells(
 }
 
 /// Axis-aligned box of a closed shell, with a margin far above the winding sum's rounding noise.
-struct ShellBox {
+pub(super) struct ShellBox {
     lo: [f64; 3],
     hi: [f64; 3],
     margin: f64,
@@ -446,7 +446,7 @@ impl ShellBox {
     /// `None` unless the shell is a closed cycle (every directed edge is matched by its reverse), has
     /// finite, moderate coordinates and resolves every vertex: only then is its winding number zero
     /// away from its box, so the filter is certain. Anything else keeps the full winding scan.
-    fn of(mesh: &TriMesh, triangles: &[usize]) -> Option<Self> {
+    pub(super) fn of(mesh: &TriMesh, triangles: &[usize]) -> Option<Self> {
         let mut forward = Vec::new();
         let mut backward = Vec::new();
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -485,7 +485,7 @@ impl ShellBox {
     }
 
     /// True only when `q` is certainly outside the shell's box, inflated by the margin.
-    fn excludes(&self, q: Vec3) -> bool {
+    pub(super) fn excludes(&self, q: Vec3) -> bool {
         let c = [q.x, q.y, q.z];
         c.iter()
             .zip(self.lo.iter().zip(&self.hi))
@@ -619,7 +619,7 @@ mod cavities_tests;
 
 /// The exact solid-angle integral of each planar source triangle, divided by a full sphere.
 /// Only shell nesting reads it; the reconstructed faces remain the source's own facets.
-fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
+pub(super) fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
     #[cfg(test)]
     WINDING_COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1 + triangles.len())));
     let mut corners = Vec::new();

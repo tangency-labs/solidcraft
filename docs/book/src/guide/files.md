@@ -421,8 +421,12 @@ intersections. A fitted face holds its vertices within the tolerance (kept betwe
 of the mesh's diagonal). A face whose fit is only doubtful is kept too: its vertices may lie up to
 1e-3 of the diagonal from its surface, or twice the tolerance when that is more. A face stays the
 mesh's planar facets when no primitive holds it, or when its neighbours' surfaces do not meet
-near the mesh; the feature's warning counts the facets of both kinds. It rebuilds one closed
-body; a mesh of several separate bodies is refused. The painting and fitting come from
+near the mesh; the feature's warning counts the facets of both kinds. A mesh of several separate
+parts becomes a solid for each: the first takes the mesh's place and name, the others are new
+bodies named after it (`Mesh (2)`, `Mesh (3)`), with its material and appearance. A hollow closed
+inside a part stays a hollow in its solid. Parts are never joined, also where they touch or pass
+through each other, and when one of them cannot be rebuilt the conversion is refused, naming it.
+The painting and fitting come from
 [untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/feature-mesh-fit/src/untessellator`).
 
 **Repair mesh first** (`repair: true`) repairs the mesh, without moving it, before either method

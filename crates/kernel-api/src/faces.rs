@@ -75,4 +75,7 @@ pub struct Solid {
     pub vertices: Vec<[f64; 3]>,
     pub edges: Vec<Edge>,
     pub faces: Vec<Face>,
+    /// The closed hollows inside it, each given as the solid that fills it (its faces' normals
+    /// point out of the hollow, into this solid's material).
+    pub voids: Vec<Solid>,
 }

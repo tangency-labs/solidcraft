@@ -8,7 +8,7 @@ use solidcraft_geom::PlaneGeom;
 
 use super::{
     CommandSpec,
-    features::{add_feature, check_expr},
+    features::{add_feature, carry_looks_to_made, check_expr},
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
@@ -32,7 +32,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&MESH_CONVERT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced copy; name?"),
+        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets; a mesh of several separate parts becomes a body for each); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced copy; name?"),
     CommandSpec::new("mesh.reduce", "Reduce Mesh", crate::checked!("mesh.reduce", reduce))
         .icon("mesh_reduce")
         .contract(&MESH_REDUCE_CONTRACT)
@@ -482,10 +482,12 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
     let repair = bool_(p, "repair").unwrap_or(false);
-    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair, parts_apart: false });
+    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.clone().into(), tolerance, method, repair, parts_apart: false });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
-    result
+    let reply = result?;
+    carry_looks_to_made(s, &reply, &body);
+    Ok(reply)
 }
 
 fn reduce(s: &mut Session, p: &Value) -> Result<Value> {

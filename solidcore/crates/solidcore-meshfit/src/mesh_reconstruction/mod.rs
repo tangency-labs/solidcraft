@@ -24,7 +24,10 @@ mod geometry;
 mod native;
 mod overlap;
 mod parts;
+mod shells;
 mod topology;
+
+pub use shells::{MeshPart, separate_parts};
 
 #[cfg(test)]
 mod tests;
