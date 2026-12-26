@@ -22526,6 +22526,107 @@ fn delete_fillet_chain_takes_a_hole_chamfer_off() {
     assert!((v - want).abs() < 1e-6 * want, "{v} {want}");
 }
 
+/// A chamfer made by a Boolean (a cone joined to a pin's end, or cut into a hole's mouth) keeps
+/// its own seam, away from the pin's or the hole's: the circle between them is two half circles.
+/// The chamfer is a ring chamfer all the same, and taking it off gives the plain pin (radius 4,
+/// 18 long) and the plain hole (radius 3 through 6) back, their rims whole circles again.
+#[test]
+fn delete_fillet_chain_takes_a_boolean_chamfer_with_a_split_rim_off() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let made = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    let pin = made(
+        make_cylinder([0.0; 3], 4.0, 16.5).unwrap(),
+        make_cone([0.0, 0.0, 16.5], 4.0, 2.5, 1.5).unwrap(),
+        Union,
+    );
+    let holed = made(
+        make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 6.0]).unwrap(),
+        make_cylinder([0.0, 0.0, -1.0], 3.0, 8.0).unwrap(),
+        Subtract,
+    );
+    let sunk = made(
+        holed,
+        make_cone([0.0, 0.0, 5.0], 3.0, 4.0, 1.0).unwrap(),
+        Subtract,
+    );
+    for (what, body, faces, want) in [
+        ("pin", pin, 3, 288.0 * PI),
+        ("hole", sunk, 7, 2400.0 - 54.0 * PI),
+    ] {
+        let (cone, order) = record_faces_where(&body, |s| matches!(s, S::Cone { .. }));
+        assert_eq!(cone.len(), 1, "{what}: {cone:?}");
+        let removed = blend::delete_fillet_chain(&body, &order, &cone)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{what}: a removable ring chamfer"));
+        assert_eq!(removed.record.faces.len(), faces, "{what}");
+        // the two rims and the cylinder's seam, beside the plate's twelve edges
+        let edges = if what == "pin" { 3 } else { 15 };
+        assert_eq!(removed.record.edges.len(), edges, "{what}");
+        let (back, _) = Body::from_record(&removed.record, true).unwrap();
+        let v = back.volume(1e-9).unwrap();
+        assert!((v - want).abs() < 1e-6 * want, "{what}: {v} {want}");
+    }
+}
+
+/// [`delete_fillet_chain_fills_a_chamfer_groove_round_a_plug`] with the groove cut as a cone, so
+/// that the circle between the hole's side and the chamfer is two half circles: it fills too,
+/// wherever the cone's and the plug's seams are. Seams more than a quarter turn apart put the
+/// groove's volume on the plate a second time instead of filling it: 3200 + 72 pi.
+#[test]
+fn delete_fillet_chain_fills_a_cone_cut_groove_round_a_plug() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let made = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    // a tool turned about its own axis, the z axis, so that its seam is elsewhere: (cos, sin)
+    let turned = |tool: Body, [c, s]: [f64; 2]| {
+        tool.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        tool
+    };
+    let turns = [
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [-0.6, 0.8],
+        [-1.0, 0.0],
+        [0.28, -0.96],
+    ];
+    for sink_turn in turns {
+        for plug_turn in turns {
+            let plate = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 8.0]).unwrap();
+            let sink = turned(
+                make_cone([0.0, 0.0, 7.0], 3.0, 4.0, 1.0).unwrap(),
+                sink_turn,
+            );
+            let bore = make_cylinder([0.0, 0.0, 5.0], 3.0, 3.0).unwrap();
+            let plug = turned(make_cylinder([0.0, 0.0, 5.0], 3.0, 3.0).unwrap(), plug_turn);
+            let plugged = made(
+                made(made(plate, sink, Subtract), bore, Subtract),
+                plug,
+                Union,
+            );
+            let (cone, order) = record_faces_where(&plugged, |s| matches!(s, S::Cone { .. }));
+            assert_eq!(cone.len(), 1, "{cone:?}");
+            let removed = blend::delete_fillet_chain(&plugged, &order, &cone)
+                .unwrap()
+                .expect("a removable ring chamfer");
+            let (back, _) = Body::from_record(&removed.record, true).unwrap();
+            let v = back.volume(1e-9).unwrap();
+            assert!(
+                (v - 3200.0).abs() < 1e-6 * 3200.0,
+                "sink {sink_turn:?}, plug {plug_turn:?}: {v}"
+            );
+        }
+    }
+}
+
 /// A hole's chamfer left as a V groove round a plug joined back into the hole: the plug's side
 /// above the groove is a band from the chamfer's lower rail up to the top's plane, where the top
 /// and the plug's side meet. Taking the chamfer off runs the top on to the plug's top edge, so

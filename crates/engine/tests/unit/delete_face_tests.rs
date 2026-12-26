@@ -850,6 +850,29 @@ fn one_round_under_a_sloping_end_of_a_block_comes_off() {
     }
 }
 
+/// A pin of radius 4 with a cone joined to each end: Delete Face takes one cone off, then both
+/// picked together, and the pin runs on to its full length. The cones came with a Boolean, so
+/// each rim is two half circles.
+#[test]
+fn joined_cones_at_a_pins_ends_come_off() {
+    let pi = std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 1], "radius": 4, "height": 16, "body_name": "Pin"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 0], "radius": 3, "top_radius": 4, "height": 1, "operation": "new", "body_name": "Foot"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 17], "radius": 4, "top_radius": 2.5, "height": 1.5, "operation": "new", "body_name": "Tip"}));
+    run(&mut s, "solid.combine", json!({"target": "Pin", "tools": ["Foot", "Tip"], "operation": "join"}));
+    // the foot's cone frustum, 1 high from radius 3 to 4
+    let foot = pi * (9.0 + 12.0 + 16.0) / 3.0;
+    run(&mut s, "face.delete", json!({"body": "Pin", "faces": [[3.25, 0, 17.75]], "heal": true}));
+    let (v, want) = (volume(&mut s, "Pin"), foot + pi * 16.0 * 17.5);
+    assert!((v - want).abs() < 1e-3, "the tip off: {v} vs {want}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "face.delete", json!({"body": "Pin", "faces": [[3.25, 0, 17.75], [3.5, 0, 0.5]], "heal": true}));
+    let (v, want) = (volume(&mut s, "Pin"), pi * 16.0 * 18.5);
+    assert!((v - want).abs() < 1e-3, "both off: {v} vs {want}");
+    assert_eq!(faces(&s, "Pin"), 3);
+}
+
 /// Beside #38553, as before it: all four rounds of the sloping block come off together, and one
 /// round of a block with upright ends comes off alone. With `c = sqrt(10z - z^2)` a round
 /// reaches `5 - c` from its wall at the height z, so the block with three rounds left is
