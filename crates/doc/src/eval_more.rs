@@ -145,12 +145,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Rib { .. } => {
+        FeatureKind::Rib { extent, .. } => {
             // The rib is built against the bodies where its sketch is drawn: a body of another,
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(vals, &shown, f)?;
+            let tools = rib_tools(doc, vals, st, &shown, f)?;
+            if extent.as_ref().is_some_and(|e| e.to.is_some() || e.to2.is_some()) {
+                let mut bounds = Aabb3::EMPTY;
+                for tool in &tools {
+                    bounds = bounds.union(&tool.body.exact_bounds()?);
+                }
+                st.rib_bounds.insert(f.id, bounds);
+            }
             apply_traced(doc, st, f, tools, feature_op(f).0, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -357,6 +364,14 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
     Ok(m)
 }
 
+/// A wall built in an explicit direction has already chosen its side before shifting the
+/// start. A fixed run on that side must reach its end even past intervening material.
+struct RibGrowth {
+    depth: Option<f64>,
+    flip: bool,
+    directed: bool,
+}
+
 /// The body the Remove feature `f` takes away only for the next feature to bring it in as it was
 /// saved: opening a design adds the two for a body this version builds differently (the engine's
 /// `kept_as_saved` knows them the same way). `None` for any other Remove, `body.remove_history`'s
@@ -401,17 +416,17 @@ fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Re
 /// Pattern markers, member keys and path bounds rebuild the seed in the model *after*
 /// the feature ran. Its own separate result cannot support or trim that seed. Actual
 /// copies still meet every solid at their new placement.
-pub(super) fn rib_source_tools(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
+pub(super) fn rib_source_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
     let mut shown = targets_as_shown(st, src, &["*".to_string()])?;
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    rib_tools(vals, &shown, src)
+    rib_tools(doc, vals, st, &shown, src)
 }
 
 /// The walls of rib `f` where it is drawn ([`rib_walls`]).
-pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
-    rib_walls(vals, st, f, None, &[])?
+pub(super) fn rib_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, shown: &ModelState, f: &Feature) -> Result<Vec<Traced>> {
+    rib_walls(doc, vals, st, shown, f, None, &[])?
 }
 
 /// What a copy keeps of one wall of a rib, whichever way the bodies lie at the copy.
@@ -427,8 +442,8 @@ pub(super) enum WallSide {
 
 /// [`WallSide`] of each wall of rib `f`, built against `st` where it is drawn, for a copy to keep
 /// ([`rib_walls`]).
-pub(super) fn rib_sides(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<WallSide>> {
-    Ok(walls_before_fitting(vals, st, f, None, &[])?.into_iter().filter_map(|(_, side)| side).collect())
+pub(super) fn rib_sides(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<WallSide>> {
+    Ok(walls_before_fitting(doc, vals, st, st, f, None, &[])?.into_iter().filter_map(|(_, side)| side).collect())
 }
 
 /// Whether a copy of rib `f` keeps a side of the rib's own ([`rib_sides`]): the taper of a
@@ -453,23 +468,25 @@ pub(super) fn rib_copies_keep_sides(f: &Feature) -> bool {
 /// `Ok(Err(why))`, so that a copy of it can be left out. A web with only some of its walls
 /// buried is an error, wherever it is.
 pub(super) fn rib_walls(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
+    shown: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
 ) -> Result<std::result::Result<Vec<Traced>, DocError>> {
-    let walls = walls_before_fitting(vals, st, f, at, own)?;
+    let walls = walls_before_fitting(doc, vals, st, shown, f, at, own)?;
     let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
     let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(Ok(walls)) };
     check_tool_budget(&walls)?;
-    match fitted_rib_tool(st, walls.clone(), curves) {
+    match fitted_rib_tool(shown, walls.clone(), curves) {
         Ok(tool) => Ok(Ok(vec![tool])),
         Err(why) => {
             for wall in &walls {
-                if !wall_consumed(st, wall)? {
+                if !wall_consumed(shown, wall)? {
                     return Err(why);
                 }
             }
@@ -490,13 +507,16 @@ fn wall_consumed(st: &ModelState, wall: &Traced) -> Result<bool> {
 
 /// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
 fn walls_before_fitting(
+    doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
+    shown: &ModelState,
     f: &Feature,
     at: Option<&crate::Mat>,
     own: &[WallSide],
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, extent, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } = &f.kind
+    else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -537,29 +557,201 @@ fn walls_before_fitting(
     } else {
         vec![ss.chain_order(curves).unwrap_or_else(|_| curves.clone())]
     };
+    // Resolve attachments on the original bodies, before placing them in the sketch frame.
+    let stop = |plane: &PlaneRef| -> Result<Plane> {
+        let p = match plane {
+            PlaneRef::Face { anchor: Some(anchor), plane: saved, .. } => {
+                let (p, fallback) = doc
+                    .resolve_face_anchor_saved(anchor, f.component, st, Some(saved))
+                    .map_err(|why| DocError::Invalid(format!("the rib has lost its target face ({why})")))?;
+                // A sketch can follow a replacement cap sharing some of the original
+                // edges. A selected stop must retain its exact face identity.
+                if fallback.is_some() {
+                    return Err(DocError::Invalid("the rib has lost its target face".into()));
+                }
+                p
+            }
+            PlaneRef::Face { .. } => return Err(DocError::Invalid("the rib has lost its target face".into())),
+            PlaneRef::Construction { feature, .. } if !st.construct.iter().any(|c| c.feature == feature.0) => {
+                return Err(DocError::Invalid("the rib has lost its target plane".into()));
+            }
+            _ => {
+                let plane = construction_planes_in_frame(doc, st, f.component, plane)?;
+                doc.resolve_plane_in(vals, &plane, 0, f.component, Some(st))?
+            }
+        };
+        let owner = doc.feature(sketch.0).map_or(f.component, |sk| sk.component);
+        if owner == f.component {
+            return Ok(p);
+        }
+        let inverse = crate::mat_inverse(&doc.component_transform(owner)).ok_or_else(|| DocError::Invalid("invalid rib sketch frame".into()))?;
+        placed_plane(&crate::mat_mul(&inverse, &doc.component_transform(f.component)), &p)
+    };
+    let length = |e: &Option<crate::Expr>| e.as_deref().map_or(Ok(0.0), |e| val(vals, e, Kind::Length));
+    let limits = if let Some(e) = extent {
+        if depth.is_some() && e.to.is_some() || e.depth2.is_some() && e.to2.is_some() {
+            return Err(DocError::Invalid("choose a depth or a target on each side of the rib".into()));
+        }
+        if e.clearance.is_some() && e.to.is_none() || e.clearance2.is_some() && e.to2.is_none() {
+            return Err(DocError::Invalid("a rib clearance needs a target on the same side".into()));
+        }
+        if *symmetric && (e.to.is_some() || e.depth2.is_some() || e.to2.is_some()) {
+            return Err(DocError::Invalid("turn off Symmetric to give the rib a target or an independent second side".into()));
+        }
+        let d2 = e.depth2.as_deref().map(|d| val(vals, d, Kind::Length)).transpose()?;
+        if d2.is_some_and(|d| d <= 0.) {
+            return Err(DocError::Invalid("the second rib depth must be positive".into()));
+        }
+        let offset = length(&e.growth_offset)?;
+        (offset != 0. || e.to.is_some() || e.to2.is_some() || d2.is_some()).then_some((
+            offset,
+            e.to.as_ref().map(stop).transpose()?,
+            length(&e.clearance)?,
+            d2,
+            e.to2.as_ref().map(stop).transpose()?,
+            length(&e.clearance2)?,
+        ))
+    } else {
+        None
+    };
+    let st = shown;
     let mut tools = Vec::new();
+    let original = ss.plane;
     for (i, g) in groups.iter().enumerate() {
-        tools.push(if *normal {
-            let draft = RibDraft { both_sides: normal_there, ..draft };
-            // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored
-            // plane's normal points against the mirrored normal.
-            let kept = match (own.get(i), normal_there) {
-                (Some(WallSide::Grows(side)), Some(n)) => Some(if cad_geom::facing::opposed(n, ss.plane.normal()) { -side } else { *side }),
-                _ => None,
-            };
-            let (wall, grew) = rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, draft, kept)?;
-            (wall, grew.map(WallSide::Grows))
+        // A mirrored plane's normal points against the mirrored normal.
+        let kept = match (own.get(i), normal_there) {
+            (Some(WallSide::Grows(side)), Some(n)) => Some(if cad_geom::facing::opposed(n, original.normal()) { -side } else { *side }),
+            _ => None,
+        };
+        let build = |ss: &SolvedSketch, depth, flip, directed| -> Result<(Traced, Option<WallSide>)> {
+            let growth = RibGrowth { depth, flip, directed };
+            if *normal {
+                let draft = RibDraft { both_sides: normal_there, ..draft };
+                let (wall, grew) = rib_tool_normal(st, ss, g, t, growth, *whole_curves, *symmetric, draft, kept)?;
+                Ok((wall, grew.map(WallSide::Grows)))
+            } else {
+                let narrows = match own.get(i) {
+                    Some(WallSide::Narrows(n)) => Some(ss.plane.dir_to_world(*n)),
+                    _ => None,
+                };
+                let draft = RibDraft { both_sides: narrows, ..draft };
+                let (wall, narrows) = rib_tool(st, ss, g, t, growth, *extend, *whole_curves, *symmetric, draft)?;
+                Ok((wall, Some(WallSide::Narrows(narrows))))
+            }
+        };
+        let Some((offset, to, clearance, d2, to2, clearance2)) = limits else {
+            tools.push(build(&ss, depth, *flip, false)?);
+            continue;
+        };
+        ss.plane = original;
+        let pts = chain_points(&ss, g)?;
+        let (axis, reverse) = rib_growth_axis(st, &ss, &pts, *normal, *flip, to, to2, kept)?;
+        ss.plane = kernel::plane_raised(&axis, &original, offset)?;
+        let axis = axis.offset(offset);
+        let side = |travel: Plane, reverse, depth, target: Option<Plane>, gap: f64| -> Result<(Traced, Option<WallSide>)> {
+            let Some(target) = target else { return build(&ss, depth, reverse, true) };
+            // Move the stop along travel, so a positive clearance leaves material short of it,
+            // whichever way the picked face is oriented. A ledge before this face is no stop.
+            let stop = kernel::plane_raised(&travel, &target, -gap)?;
+            let (run, trim) = rib_stop_run(st, &ss, &pts, t, *extend && !*normal, &travel, &stop)?;
+            let tool = build(&ss, Some(run), reverse, true)?;
+            if !trim {
+                return Ok(tool);
+            }
+            let (_, short) = kernel::slab_sides(travel.normal(), &travel, &stop)?;
+            half_space_traced(&tool.0, &stop, short, if reverse { "bottom" } else { "top" })?
+                .map(|trimmed| (trimmed, tool.1))
+                .ok_or_else(|| DocError::Invalid("nothing lies between the rib start and its target".into()))
+        };
+        let mut first = side(axis, reverse, depth, to, clearance)?;
+        if *normal && !*symmetric {
+            // The directed build applied the chosen direction as its flip. Copies need
+            // the side before the user's flip, as for a wall without an offset.
+            first.1 = Some(WallSide::Grows(if reverse != *flip { -1.0 } else { 1.0 }));
+        }
+        tools.push(if d2.is_some() || to2.is_some() {
+            let other = side(axis.flipped(false), !reverse, d2, to2, clearance2)?;
+            (union_all(&[&first.0, &other.0])?, first.1)
         } else {
-            let narrows = match own.get(i) {
-                Some(WallSide::Narrows(n)) => Some(ss.plane.dir_to_world(*n)),
-                _ => None,
-            };
-            let draft = RibDraft { both_sides: narrows, ..draft };
-            let (wall, narrows) = rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric, draft)?;
-            (wall, Some(WallSide::Narrows(narrows)))
+            first
         });
     }
     Ok(tools)
+}
+
+/// A target fixes the side. Without one, probe the whole run before shifting the start.
+/// A gap between supports can leave the midpoint facing nothing in either direction.
+fn rib_growth_axis(
+    st: &ModelState,
+    ss: &SolvedSketch,
+    pts: &[Vec2],
+    normal: bool,
+    flip: bool,
+    to: Option<Plane>,
+    to2: Option<Plane>,
+    kept: Option<f64>,
+) -> Result<(Plane, bool)> {
+    let (&a, &b) = pts.first().zip(pts.last()).ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
+    let axis = cad_geom::extrude::wall_axis(ss.plane, a, b, normal).ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
+    let centre = axis.origin;
+    let dir = axis.normal();
+    let reverse = if let Some(target) = to.or(to2) {
+        let hit = target.intersect_ray(centre, dir).ok_or_else(|| DocError::Invalid("the rib grows parallel to its target".into()))?;
+        (axis.height(hit) < 0.) != to.is_none()
+    } else {
+        let line: Vec<_> = pts.iter().map(|&p| ss.plane.to_world(p)).collect();
+        let probe = |side| -> Result<(usize, f64)> {
+            let (mut reached, mut nearest) = (0, f64::INFINITY);
+            for i in 0..=24 {
+                let Some(at) = cad_geom::polyline::polyline_point_at(&line, f64::from(i) / 24.) else { continue };
+                let mut hit = false;
+                for body in &st.bodies {
+                    match body.body.ray_meeting(at, side) {
+                        Ok(Some((_, d))) => {
+                            nearest = nearest.min(d);
+                            hit = true;
+                        }
+                        Ok(None) => {}
+                        // A ray starting on the support is undefined. That contact
+                        // favours neither side, so let the rest of the run decide.
+                        Err(_) if matches!(body.body.classify_point(at), Ok(kernel::PointClass::OnBoundary)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                reached += usize::from(hit);
+            }
+            Ok((reached, nearest))
+        };
+        let (ahead, behind) = (probe(dir)?, probe(axis.flipped(false).normal())?);
+        let backward = match kept {
+            // Keep the seed side unless only the other side has material.
+            Some(side) if (ahead.0 == 0) == (behind.0 == 0) => side < 0.,
+            _ => behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1),
+        };
+        backward != flip
+    };
+    Ok((if reverse { axis.flipped(false) } else { axis }, reverse))
+}
+
+fn rib_stop_run(st: &ModelState, ss: &SolvedSketch, pts: &[Vec2], t: f64, extend: bool, axis: &Plane, stop: &Plane) -> Result<(f64, bool)> {
+    use cad_geom::extrude::WallStopError;
+    let mut bounds: Option<Aabb3> = None;
+    if extend {
+        for body in &st.bodies {
+            let b = body.body.exact_bounds()?;
+            bounds = Some(bounds.map_or(b, |a| a.union(&b)));
+        }
+    }
+    cad_geom::extrude::wall_stop_run(ss.plane, pts, t, bounds, axis, stop).map_err(|why| {
+        DocError::Invalid(
+            match why {
+                WallStopError::Parallel => "the rib grows parallel to its target",
+                WallStopError::Behind => "the rib target must lie ahead of its start after applying the clearance",
+                WallStopError::OutOfRange => "the rib target is out of reach",
+            }
+            .into(),
+        )
+    })
 }
 
 /// Unit outward normal of the planar face through `p`: of the planar faces whose plane runs
@@ -775,8 +967,7 @@ fn rib_tool(
     ss: &SolvedSketch,
     ids: &[String],
     t: f64,
-    depth: Option<f64>,
-    flip: bool,
+    RibGrowth { depth, flip, directed }: RibGrowth,
     extend: bool,
     whole_curves: bool,
     symmetric: bool,
@@ -785,11 +976,22 @@ fn rib_tool(
     let mut pts = chain_points(ss, ids)?;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
-    let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
+    // A run of a set length, to a depth or a target from its own start, that no material stops.
+    let fixed = directed && depth.is_some();
+    let meshes: Vec<_> = if fixed { Vec::new() } else { st.bodies.iter().map(|b| b.mesh()).collect() };
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     // How far each end's edge goes on into the wall the end is drawn on.
-    let runs = extend_rib_ends(st, ss, &mut pts, t, reach, extend);
-    let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) else { return Err(DocError::Invalid("empty rib curve".into())) };
+    let mut far = reach;
+    if extend && fixed {
+        for b in &st.bodies {
+            far = far.max(b.body.exact_bounds()?.diagonal());
+        }
+    }
+    let runs = extend_rib_ends(st, ss, &mut pts, t, far, extend);
+    // Running on a curved end can change the chord. An explicit stop was measured
+    // across the original chord, so its growth direction stays there.
+    let ends = if directed { drawn } else { pts.first().copied().zip(pts.last().copied()) };
+    let (a, b) = ends.ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
     let tol = 1e-7 * (1.0 + reach);
     let normal = ss.plane.normal();
@@ -842,9 +1044,11 @@ fn rib_tool(
         }
         (reached, nearest)
     };
-    let (ahead, behind) = (probe(n), probe(n * -1.0));
-    if behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1) {
-        n = n * -1.0;
+    if !directed {
+        let (ahead, behind) = (probe(n), probe(n * -1.0));
+        if behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1) {
+            n = n * -1.0;
+        }
     }
     if flip {
         n = n * -1.0;
@@ -1022,6 +1226,9 @@ fn rib_tool(
     let ends = |wall: &[(Vec2, f64)]| -> (Vec<Vec2>, Vec<Vec2>) {
         let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return (Vec::new(), Vec::new()) };
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
+        if fixed {
+            return (rib_end_ledges(st, ss, t, q0, q0 + n * h0, dir0), rib_end_ledges(st, ss, t, q1, q1 + n * h1, dir1));
+        }
         (end_fill(q0, h0, dir0, runs.0), end_fill(q1, h1, dir1, runs.1))
     };
     if let Some(back) = back {
@@ -1031,6 +1238,9 @@ fn rib_tool(
         let (ahead, behind) = (side(wall, n)?, side(back, n * -1.0)?);
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
         let run_on = |a: Option<&Vec2>, b: Option<&Vec2>, dir: Vec2, run: Option<Vec2>| -> Vec<Vec2> {
+            if let (true, Some(a), Some(b)) = (fixed, a, b) {
+                return rib_end_ledges(st, ss, t, *a, *b, dir);
+            }
             let (Some(a), Some(b), Some(run)) = (a, b, run) else { return Vec::new() };
             let whole = (0..=PARTS).all(|i| runs_on(a.lerp(*b, i as f64 / PARTS as f64), dir, a.dist(*b), run));
             if whole { vec![*a + run, *b + run] } else { Vec::new() }
@@ -1202,6 +1412,124 @@ fn rib_faces_inside(st: &ModelState, ss: &SolvedSketch, t: f64, q: Vec2) -> bool
     })
 }
 
+/// Whether `q` (in sketch coordinates), moved `off` along the sketch normal, is in the material of
+/// `b`. A point the kernel cannot place counts as outside.
+fn rib_point_inside(b: &Body, ss: &SolvedSketch, q: Vec2, off: f64) -> bool {
+    let w = ss.plane.to_world(q) + ss.plane.normal() * off;
+    matches!(b.classify_point(w), Ok(c) if c != kernel::PointClass::Outside)
+}
+
+/// How far a rib's end at `p`, in the material at the sketch plane but not at both of the rib's
+/// faces, goes on along `dir` until it is at both, with a little overlap. None when the wall it is
+/// on does not reach both faces within the thickness `t` ([`extend_rib_ends`]).
+fn rib_end_run(st: &ModelState, ss: &SolvedSketch, t: f64, p: Vec2, dir: Vec2) -> Option<Vec2> {
+    let inside = |b: &ModelBody, q: Vec2, off: f64| rib_point_inside(&b.body, ss, q, off);
+    let both = |q: Vec2| rib_faces_inside(st, ss, t, q);
+    // Along the body the end is on, up to where the line first leaves it: past a gap is
+    // another wall, though it may be of the same body.
+    let along = ss.plane.to_world(p + dir) - ss.plane.to_world(p);
+    let first = t * 1e-3;
+    let met = st.bodies.iter().filter(|b| inside(b, p, 0.0) && inside(b, p + dir * first, 0.0)).find_map(|b| {
+        // The ray starts a little inside, so one back from there first finds the end's own
+        // wall, not the far side of a gap narrower than that. An end drawn on the wall's
+        // edge, flush with its top, starts off that face too: a ray along a flat face may
+        // miss it or meet it anywhere.
+        let start = p + dir * first;
+        let side = dir.perp() * first;
+        let off = match (inside(b, start + side, 0.0), inside(b, start - side, 0.0)) {
+            (true, false) => side,
+            (false, true) => side * -1.0,
+            _ => Vec2::ZERO,
+        };
+        let from = ss.plane.to_world(start + off);
+        let back = b.body.fire_ray(from, along * -1.0).ok()??.depth;
+        if back < first - 1e-6 {
+            return None;
+        }
+        let out = b.body.fire_ray(from, along).ok()??.depth + first;
+        (1..=60).map(|i| t * f64::from(i) / 60.0).take_while(|d| *d <= out).find(|d| both(p + dir * *d)).map(|d| (d, out))
+    });
+    let (d, out) = met?;
+    // A little farther for a clear overlap, within the thickness and the same material,
+    // unless that comes out on the wall's far side.
+    let over = (d + t * 0.05).min(t).min(out);
+    Some(dir * if both(p + dir * over) { over } else { d })
+}
+
+/// The outline of a rib's end between its corners `a` and `b` where the rib runs a set length that
+/// no material stops: wherever that edge is on a wall that curves away across the thickness, it
+/// goes on along `dir` into the wall, and it comes back where the wall ends, so nothing stands out
+/// above the wall's top, in a recess or below it (#29931). The rib may start above the wall and run
+/// far past it, so the wall is measured on the bodies' exact faces, not sampled at set places. No
+/// points where the end is in the open, or where the kernel cannot say.
+fn rib_end_ledges(st: &ModelState, ss: &SolvedSketch, t: f64, a: Vec2, b: Vec2, dir: Vec2) -> Vec<Vec2> {
+    const ACROSS: [f64; 5] = [-0.5, -0.25, 0.0, 0.25, 0.5];
+    let (h, first) = (a.dist(b), t * 1e-3);
+    let tol = 1e-7 * (1.0 + h);
+    let Some(n) = cad_geom::sketch::line_direction(a, b) else { return Vec::new() };
+    let mut region = Aabb3::EMPTY;
+    for q in [a, b, a + dir * t, b + dir * t] {
+        for k in [-0.5, 0.5] {
+            region.add(ss.plane.to_world(q) + ss.plane.normal() * (k * t));
+        }
+    }
+    let near = |body: &&Body| !body.is_mesh() && !body.is_surface() && body.exact_bounds().map_or(true, |bb| bb.may_penetrate(&region, 0.0));
+    let solids: Vec<&Body> = st.bodies.iter().map(|mb| &mb.body).filter(near).collect();
+    let inside = |q: Vec2, k: f64| solids.iter().any(|body| rib_point_inside(body, ss, q, k * t));
+    // Where lines from `q` along `d` in the rib's band meet the faces of the part.
+    let cuts = |q: Vec2, d: Vec2, across: &[f64]| -> Option<Vec<f64>> {
+        let d = ss.plane.dir_to_world(d);
+        let mut met = Vec::new();
+        for k in across {
+            let o = ss.plane.to_world(q) + ss.plane.normal() * (k * t);
+            for body in &solids {
+                met.extend(body.face_hits_by_ray([o.x, o.y, o.z], [d.x, d.y, d.z]).ok()?.iter().map(|hit| hit.distance));
+            }
+        }
+        Some(met)
+    };
+    // Where the wall is at both faces of the rib at the far side of `run`, and the end reaches it
+    // there without a gap between.
+    let holds = |s: f64, run: Vec2| {
+        let p = a + n * s;
+        ACROSS.iter().all(|k| inside(p + run, *k))
+            && cuts(p, dir, &[0.0])
+                .and_then(|met| ray_entry(met, tol, |d| inside(p + dir * d, 0.0)))
+                .is_some_and(|(from, out)| from <= run.len() && run.len() <= out)
+    };
+    let stretches = |run: Vec2| -> Vec<[f64; 2]> {
+        let Some(met) = cuts(a + run, n, &ACROSS) else { return Vec::new() };
+        cad_geom::extrude::stretches_where(met, h, tol, true, |s| holds(s, run))
+    };
+    // The edge a hair into the wall it is on, in pieces: a flat floor the wall stands on is a piece
+    // of its own, as the end is at both faces of the rib there already.
+    let Some(met) = cuts(a + dir * first, n, &ACROSS) else { return Vec::new() };
+    let on_wall = cad_geom::extrude::stretches_where(met, h, tol, false, |s| inside(a + n * s + dir * first, 0.0));
+    // Back on the edge between its corners, which the outline has already.
+    let on_edge = |s: f64| (s > 0.0 && s < h).then(|| a + n * s);
+    let (mut out, mut done, mut run, mut parts) = (Vec::new(), 0.0, Vec2::ZERO, Vec::<[f64; 2]>::new());
+    for [from, to] in on_wall {
+        let mid = 0.5 * (from + to);
+        let there = a + n * mid;
+        if mid < done || rib_faces_inside(st, ss, t, there) {
+            continue;
+        }
+        // The same wall again past a groove goes on by the same run.
+        let holding = |parts: &[[f64; 2]]| parts.iter().copied().find(|[s0, s1]| *s0 <= mid && mid <= *s1);
+        if holding(&parts).is_none() {
+            let Some(next) = rib_end_run(st, ss, t, there, dir) else { continue };
+            (run, parts) = (next, stretches(next));
+        }
+        let Some([s0, s1]) = holding(&parts) else { continue };
+        let s0 = s0.max(done);
+        out.extend(on_edge(s0));
+        out.extend([a + n * s0 + run, a + n * s1 + run]);
+        out.extend(on_edge(s1));
+        done = s1;
+    }
+    out
+}
+
 /// Runs the ends of a rib's curves on into the material they meet, until both faces of the wall,
 /// `t` / 2 to each side of the sketch plane, are in it. An end already in the material at the
 /// sketch plane but not at both faces keeps its place in `pts`, and how far it goes on is returned
@@ -1211,13 +1539,7 @@ fn rib_faces_inside(st: &ModelState, ss: &SolvedSketch, t: f64, q: Vec2) -> bool
 /// side). An end short of the material is run on only with `extend`
 /// (#13019), and not where it faces none within `reach`. Decided on the bodies' exact faces.
 fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64, extend: bool) -> (Option<Vec2>, Option<Vec2>) {
-    let normal = ss.plane.normal();
-    // A point the kernel cannot place counts as outside: the end then stays or runs on no further.
-    let inside = |b: &ModelBody, q: Vec2, off: f64| {
-        let w = ss.plane.to_world(q) + normal * off;
-        matches!(b.body.classify_point(w), Ok(c) if c != kernel::PointClass::Outside)
-    };
-    let solid = |q: Vec2, off: f64| st.bodies.iter().any(|b| inside(b, q, off));
+    let solid = |q: Vec2, off: f64| st.bodies.iter().any(|b| rib_point_inside(&b.body, ss, q, off));
     let both = |q: Vec2| rib_faces_inside(st, ss, t, q);
     let mut runs = (None, None);
     let step = (reach / 200.0).max(1e-3);
@@ -1230,35 +1552,7 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
             if both(p) {
                 continue;
             }
-            // Along the body the end is on, up to where the line first leaves it: past a gap is
-            // another wall, though it may be of the same body.
-            let along = ss.plane.to_world(p + dir) - ss.plane.to_world(p);
-            let first = t * 1e-3;
-            let met = st.bodies.iter().filter(|b| inside(b, p, 0.0) && inside(b, p + dir * first, 0.0)).find_map(|b| {
-                // The ray starts a little inside, so one back from there first finds the end's own
-                // wall, not the far side of a gap narrower than that. An end drawn on the wall's
-                // edge, flush with its top, starts off that face too: a ray along a flat face may
-                // miss it or meet it anywhere.
-                let start = p + dir * first;
-                let side = dir.perp() * first;
-                let off = match (inside(b, start + side, 0.0), inside(b, start - side, 0.0)) {
-                    (true, false) => side,
-                    (false, true) => side * -1.0,
-                    _ => Vec2::ZERO,
-                };
-                let from = ss.plane.to_world(start + off);
-                let back = b.body.fire_ray(from, along * -1.0).ok()??.depth;
-                if back < first - 1e-6 {
-                    return None;
-                }
-                let out = b.body.fire_ray(from, along).ok()??.depth + first;
-                (1..=60).map(|i| t * f64::from(i) / 60.0).take_while(|d| *d <= out).find(|d| both(p + dir * *d)).map(|d| (d, out))
-            });
-            let Some((d, out)) = met else { continue };
-            // A little farther for a clear overlap, within the thickness and the same material,
-            // unless that comes out on the wall's far side.
-            let over = (d + t * 0.05).min(t).min(out);
-            let run = dir * if both(p + dir * over) { over } else { d };
+            let Some(run) = rib_end_run(st, ss, t, p, dir) else { continue };
             if at_start {
                 runs.0 = Some(run)
             } else {
@@ -1311,8 +1605,7 @@ fn rib_tool_normal(
     ss: &SolvedSketch,
     ids: &[String],
     t: f64,
-    depth: Option<f64>,
-    flip: bool,
+    RibGrowth { depth, flip, directed }: RibGrowth,
     whole_curves: bool,
     symmetric: bool,
     draft: RibDraft,
@@ -1327,7 +1620,7 @@ fn rib_tool_normal(
     let samples = ((len / (t * 0.5).max(len / 400.0)).ceil() as usize).clamp(2, 400);
     let along: Vec<Vec3> = (0..=samples).map(|k| ss.plane.to_world(point_on_polyline(&pts, len * k as f64 / samples as f64))).collect();
     let normal = ss.plane.normal();
-    let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
+    let meshes: Vec<_> = if directed && depth.is_some() { Vec::new() } else { st.bodies.iter().map(|b| b.mesh()).collect() };
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     let tol = 1e-7 * (1.0 + reach);
     let inside = |q: Vec3| meshes.iter().any(|m| m.contains(q));
@@ -1391,6 +1684,7 @@ fn rib_tool_normal(
         // With bodies on both sides that is a tie the sketch's normal decides, which a copy
         // does not decide again (#37240).
         let mut sign = match kept {
+            _ if directed => 1.0,
             Some(side) => {
                 let (there, across) = if side > 0.0 { (&front, &back) } else { (&back, &front) };
                 if there.is_empty() && !across.is_empty() { -side } else { side }

@@ -20,8 +20,8 @@ use super::config::NameList;
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, DomeShapeParam,
-    EmbossFacePoint, EmbossModeParam, FaceRef, FeatureCommon, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3, PointExpr3,
-    ProfilesParam, RibDirectionParam, RibOperationParam, SketchRef, StringList, TouchingParam, feature_common, present,
+    EmbossFacePoint, EmbossModeParam, FaceRef, FeatureCommon, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneOrFace, PlaneParam, Point3,
+    PointExpr3, ProfilesParam, RibDirectionParam, RibOperationParam, SketchRef, StringList, TouchingParam, feature_common, present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -106,6 +106,24 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "rib_pull")]
     #[schemars(with = "Option<AxisDir>")]
     pub pull: Option<AxisDir>,
+    /// Move the start along the first growth direction. Negative moves it back.
+    #[serde(default)]
+    pub growth_offset: Option<LengthExpr>,
+    /// Stop at this plane or planar face instead of giving a depth. Sets the growth direction.
+    #[serde(default)]
+    pub to: Option<PlaneOrFace>,
+    /// With to, stop this far short along the growth direction. Negative goes past.
+    #[serde(default)]
+    pub clearance: Option<LengthExpr>,
+    /// Grow this far the other way from the same start. Omit symmetric.
+    #[serde(default)]
+    pub depth2: Option<LengthExpr>,
+    /// A plane or planar face on the second side instead of depth2. Omit symmetric.
+    #[serde(default)]
+    pub to2: Option<PlaneOrFace>,
+    /// With to2, stop this far short on the second side. Negative goes past.
+    #[serde(default)]
+    pub clearance2: Option<LengthExpr>,
     /// True: the wall grows to the other side of the curves. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,

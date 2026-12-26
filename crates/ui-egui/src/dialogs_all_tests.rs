@@ -839,6 +839,11 @@ fn representative(h: &Harness, command: &str) -> Dialog {
         if crate::hole_refs::stands(command) {
             continue; // its face and reference edges place it (cylinder and cone reference tests); this form checks its fields
         }
+        // Check the default Rib and Web depth fields. Picking a stop replaces the depth with
+        // its clearance and the picked face decides the direction.
+        if matches!(input.label, "ui.rib_to" | "ui.rib_to2") {
+            continue;
+        }
         if matches!(input.label, "Rail" | "Second Rail" | "Pass through" | "Direction" | "Roller (optional)" | "Tip (optional)") {
             continue;
         }
@@ -1718,7 +1723,7 @@ fn scale_about_follows_the_features_before_it() {
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
-form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth"]);
+form_case!(rib, "solid.rib", ["Direction", "Thickness", "Growth offset", "Depth", "Depth 2"]);
 
 /// Extend ends is opt-in (#13019): a new Rib or Web starts with it off, so it builds as before
 /// unless it is ticked.
@@ -1754,6 +1759,34 @@ fn rib_and_web_send_the_new_body_option() {
 }
 
 form_case!(web, "solid.web", ["Direction", "Thickness", "Depth"]);
+
+#[test]
+fn rib_and_web_can_replace_or_clear_each_lost_stop() {
+    let h = fixture();
+    for command in ["solid.rib", "solid.web"] {
+        for (i, lost, stop, distance) in [(1, "lost_to", "to", "depth"), (2, "lost_to2", "to2", "depth2")] {
+            let mut d = representative(&h, command);
+            d.extra.insert(lost.into(), json!(true));
+            assert_eq!(stored_input_reference_key(&d, i), Some(lost));
+            assert!(apply_commands(&h.app, &d).is_err());
+            d.active = i;
+            d.pick(&h.app.session, Sel::Plane { name: "XY".into(), feature: None });
+            assert!(!d.extra.contains_key(lost));
+            assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1[stop], "XY");
+            clear_input(&mut d, i);
+            let Kind::Rib { depth, depth2, .. } = &mut d.kind else { panic!("rib or web") };
+            *if i == 1 { depth } else { depth2 } = "4 mm".into();
+            let params = &apply_commands(&h.app, &d).unwrap()[0].1;
+            assert_eq!(params[distance], "4 mm");
+            assert!(params.get(stop).is_none());
+            d.extra.insert(lost.into(), json!(true));
+            clear_input(&mut d, i);
+            assert!(!d.extra.contains_key(lost));
+            assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1[distance], "4 mm");
+        }
+    }
+}
+
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
     cell_grid,

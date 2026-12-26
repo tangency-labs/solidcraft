@@ -666,6 +666,227 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+#[test]
+fn rib_and_web_growth_offset_between_two_touching_ends() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = bracket();
+        run(&mut s, command, json!({"sketch":"RibSketch","curves":["l1"],"thickness":4,"growth_offset":"1 mm"}));
+        // Moving the diagonal 1 mm toward the corner shortens both 20 mm legs by sqrt(2).
+        let leg = 20.0 - std::f64::consts::SQRT_2;
+        assert_eq!(measure(&mut s)["body_count"], 1, "{command}");
+        let v = volume(&mut s);
+        assert!(rel(v, 7500.0 + 2.0 * leg * leg) < 1e-6, "{command}: {v}");
+    }
+}
+
+/// The same 20 mm line at Z = 20, drawn on a vertical section or on the rim.
+fn divider_layout(direction: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":3,"name":"Base","body_name":"Floor"}));
+    let y = if direction == "normal" { [0, 1, 0] } else { [0, 0, 1] };
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,10,20],"x_dir":[1,0,0],"y_dir":y},"name":"Layout"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,0],[25,0]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+#[test]
+fn rib_and_web_save_only_extended_walls_with_a_distinct_feature_tag() {
+    for command in ["solid.rib", "solid.web"] {
+        for (offset, tag) in [(None, "rib"), (Some(2), "rib_with_extents")] {
+            let mut s = divider_layout("normal");
+            let mut p = json!({"sketch":"Layout","curves":["l1"],"direction":"normal","thickness":2});
+            if let Some(distance) = offset {
+                p["growth_offset"] = json!(distance);
+            }
+            run(&mut s, command, p);
+            let text = s.doc.to_json();
+            let saved: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(saved["features"].as_array().unwrap().last().unwrap()["type"], tag);
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&text).unwrap());
+            assert!(rel(volume(&mut reopened), volume(&mut s)) < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn rib_and_web_take_normal_form_planes_on_either_side() {
+    for (command, direction) in [("solid.rib", "in_plane"), ("solid.web", "normal")] {
+        let mut s = divider_layout(direction);
+        run(
+            &mut s,
+            command,
+            json!({"sketch":"Layout","curves":["l1"],"direction":direction,"thickness":2,
+            "to":{"origin":[0,0,3],"normal":[0,0,1]},"to2":{"origin":[0,0,25],"normal":[0,0,-1]},"clearance2":1}),
+        );
+        // The wall spans Z = 3 through Z = 24, regardless of each plane's orientation.
+        assert!(rel(volume(&mut s), 2700. + 40. * 21.) < 1e-6, "{command}");
+    }
+}
+
+#[test]
+fn rib_and_web_growth_offset_looks_for_support_beyond_the_midpoint() {
+    let mut layout = Session::default();
+    for x in [0, 22] {
+        run(&mut layout, "solid.box", json!({"corner":[x,0,0],"length":8,"width":20,"height":3}));
+    }
+    run(&mut layout, "sketch.create", json!({"name":"Layout","plane":"XY","offset":20}));
+    run(&mut layout, "sketch.line", json!({"points":[[5,10],[25,10]],"ids":["l1"]}));
+    run(&mut layout, "sketch.finish", json!({}));
+    for command in ["solid.rib", "solid.web"] {
+        for depth in [None, Some(15)] {
+            let mut s = layout.scratch();
+            run(
+                &mut s,
+                command,
+                json!({"sketch":"Layout","curves":["l1"],"direction":"normal","thickness":2,
+                "growth_offset":2,"depth":depth}),
+            );
+            // Both pads are below the line, but neither is beneath x = 15. The wall starts
+            // at Z = 18 and bridges the gap at Z = 10, with either depth or next face.
+            let state = s.model.state();
+            assert!(
+                state.bodies.iter().any(|b| b.body.classify_point(Vec3::new(15., 10., 10.)).unwrap() == solidcraft_kernel::PointClass::Inside),
+                "{command} {depth:?}"
+            );
+            let top = state.bodies.iter().map(|b| b.body.exact_bounds().unwrap().max.z).fold(f64::NEG_INFINITY, f64::max);
+            assert!((top - 18.).abs() < 1e-6, "{command} {depth:?}: {top}");
+        }
+    }
+}
+
+#[test]
+fn rib_growth_preserves_a_shallow_slope_over_a_long_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,-1],"length":1000,"width":10,"height":1}));
+    run(&mut s, "sketch.create", json!({"name":"Layout","plane":"XY"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,5],[1000,5]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch":"Layout","curves":["l1"],"direction":"normal","thickness":2,
+        "to":{"origin":[0,0,10],"normal":[-0.000001,0,1]}}),
+    );
+    // z = 10 + 1e-6 x. The average height is 10.0005. Using the last station as a
+    // constant depth instead would add one cubic millimetre.
+    let v = volume(&mut s);
+    assert!(rel(v, 10000. + 2000. * 10.0005) < 1e-6, "{v}");
+}
+
+#[test]
+fn rib_and_web_pattern_uses_the_wall_before_its_join_consumes_the_stop_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":1}));
+    for y in [9, 19] {
+        run(&mut s, "solid.box", json!({"corner":[5,y,1],"length":20,"width":2,"height":2,"operation":"join"}));
+    }
+    run(&mut s, "sketch.create", json!({"name":"Layout","plane":"XY","offset":20}));
+    run(&mut s, "sketch.line", json!({"points":[[5,10],[25,10]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"name":"Divider","sketch":"Layout","curves":["l1"],"direction":"normal","thickness":2,
+        "to":{"face":[15,10,3]}}),
+    );
+    // The entire top of the first pad is now inside the wall. Neither marker lookup
+    // nor measuring the seed centre for the reference can pick it on the joined body.
+    let saved = s.model.saved(&s.doc).unwrap();
+    let mut cached = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    cached.model = solidcraft_doc::Model::adopt(&cached.doc, &saved).unwrap();
+    let pattern = "solid.pattern.rectangular";
+    let p = json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"reference1":{"face":[5,30,0.5]},"offset1":10});
+    for mut session in [s, cached] {
+        let info = session.pattern_marker_info(pattern, &p).unwrap();
+        assert_eq!(info.unavailable_members, 1);
+        run(&mut session, pattern, p.clone());
+        // The second wall is centred on y = 20, ten short of the end face.
+        let v = volume(&mut session);
+        assert!(rel(v, 900. + 2. * 40. * 19.) < 1e-6, "{v}");
+        assert!(
+            session
+                .model
+                .state()
+                .bodies
+                .iter()
+                .any(|b| b.body.classify_point(Vec3::new(15., 20., 10.)).unwrap() == solidcraft_kernel::PointClass::Inside)
+        );
+    }
+}
+
+#[test]
+fn rib_and_web_growth_offset_follow_the_picked_floor() {
+    for (command, direction) in [("solid.rib", "in_plane"), ("solid.web", "normal")] {
+        let mut s = divider_layout(direction);
+        let mut p = json!({"sketch":"Layout","curves":["l1"],"direction":direction,"thickness":2,"name":"Divider",
+            "growth_offset":"2 mm","to":{"face":[3,3,3]}});
+        let mut clear = s.scratch();
+        run(&mut s, command, p.clone());
+        // 2 below the rim to the floor at 3 gives 15. The wall is 20 long and 2 thick.
+        assert!(rel(volume(&mut s), 2700. + 40. * 15.) < 1e-6);
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let mut lost = s.scratch();
+        run(&mut s, "timeline.edit", json!({"feature":"Base","set":{"height":"4"}}));
+        assert!(rel(volume(&mut s), 3600. + 40. * 14.) < 1e-6);
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"spacing1":10}));
+        assert!(rel(volume(&mut s), 3600. + 2. * 40. * 14.) < 1e-6);
+
+        p["clearance"] = json!(1);
+        run(&mut clear, command, p);
+        assert!(rel(volume(&mut clear), 2700. + 40. * 14.) < 1e-6);
+        run(&mut lost, "timeline.suppress", json!({"feature":"Base","suppressed":true}));
+        let error = lost.model.results.last().and_then(|r| r.error.as_deref()).unwrap_or_default();
+        assert!(error.contains("face"), "{command} lost face: {error}");
+    }
+}
+
+#[test]
+fn rib_and_web_reach_a_selected_face_past_a_ledge_on_the_same_body() {
+    for (command, direction) in [("solid.rib", "in_plane"), ("solid.web", "normal")] {
+        let mut s = divider_layout(direction);
+        run(&mut s, "solid.box", json!({"corner":[0,0,3],"length":2,"width":20,"height":6,"operation":"join"}));
+        run(&mut s, "solid.box", json!({"corner":[0,6,9],"length":30,"width":8,"height":1,"operation":"join"}));
+        run(
+            &mut s,
+            command,
+            json!({"sketch":"Layout","curves":["l1"],"direction":direction,"thickness":2,
+            "growth_offset":2,"to":{"face":[3,3,3]}}),
+        );
+        // The entire wall crosses the 1 mm ledge and reaches the floor another 6 mm below it.
+        let v = volume(&mut s);
+        assert!(rel(v, 2700. + 240. + 240. + 40. * 14.) < 1e-6, "{command}: {v}");
+    }
+}
+
+#[test]
+fn rib_and_web_keep_independent_depths_and_stops() {
+    for (command, direction) in [("solid.web", "in_plane"), ("solid.rib", "normal")] {
+        let mut base = divider_layout(direction);
+        run(&mut base, "construct.plane.offset", json!({"base":"XY","offset":25,"name":"Ceiling"}));
+        // The shifted start is Z = 18. The two sides reach 3 and 24, or run for their
+        // own fixed depths. Both forms measure depths from that same start.
+        for (ends, height) in [
+            (json!({"to":{"face":[3,3,3]},"to2":"Ceiling","clearance2":1}), 21.),
+            (json!({"depth":4,"to2":"Ceiling","clearance2":1}), 10.),
+            (json!({"to":{"face":[3,3,3]},"depth2":2}), 17.),
+            (json!({"depth":4,"depth2":2}), 6.),
+            (json!({}), 15.),
+        ] {
+            let mut s = base.scratch();
+            let mut p = json!({"sketch":"Layout","curves":["l1"],"thickness":2,"growth_offset":2,"direction":direction});
+            p.as_object_mut().unwrap().extend(ends.as_object().unwrap().clone());
+            run(&mut s, command, p.clone());
+            let v = volume(&mut s);
+            assert!(rel(v, 2700. + 40. * height) < 1e-6, "{command} {p}: {v}");
+            if p.get("to2").is_some() {
+                run(&mut s, "timeline.suppress", json!({"feature":"Ceiling","suppressed":true}));
+                assert!(s.model.results.last().and_then(|r| r.error.as_ref()).is_some());
+            }
+        }
+    }
+}
+
 /// A straight wall 20 long, from z = 15 down to a plate at z = 5. Each side inclines
 /// independently, with 2 mm at the sketch and 2 + 20 tan(a) at the root for a +Z pull.
 /// The ends stay square. A crossing web's overlap is the integral of the squared width.
@@ -734,6 +955,52 @@ fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
         let angle = reopened.doc.features.last().unwrap().param_names.last().unwrap().clone();
         run(&mut reopened, "parameters.change", json!({"name": angle, "expression": "0 deg"}));
         assert!(rel(volume(&mut reopened), if grid { 8760.0 } else { 8400.0 }) < 1e-7);
+    }
+}
+
+/// A pull is given in the world, also while a turned and moved component is active, so the wall
+/// comes out as in a component left in place. It is 45 long and 2 thick at its sketch, 20 above
+/// the plate, and pulled down onto the plate: h below the sketch each side has leaned in by
+/// h tan(2°). Its volume is the integral, 0 to 20, of 45 (2 − 2 h tan(2°)), which is
+/// 45 (2 · 20 − 20² tan(2°)) = 1800 − 18000 tan(2°) = 1171.426 mm³.
+/// Neither turn keeps the pull: half a turn about X makes it point up in the part (read there
+/// without the turn the wall would widen, to 2428.574 mm³) and 35° about (1, 2, 0) tilts it.
+#[test]
+fn rib_and_web_draft_pull_turns_into_a_turned_and_moved_component() {
+    let expected = 45.0 * (2.0 * 20.0 - 20.0 * 20.0 * 2.0_f64.to_radians().det_tan());
+    for (command, normal) in [("solid.rib", true), ("solid.web", false)] {
+        let wall = |turn: Option<(Value, &str)>| {
+            let mut s = Session::default();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+            let up = if normal { json!([0, 1, 0]) } else { json!([0, 0, 1]) };
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 30, 25], "x_dir": [1, 0, 0], "y_dir": up}, "name": "W"}));
+            run(&mut s, "sketch.line", json!({"points": [[5, 0], [50, 0]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            if let Some((axis, angle)) = turn {
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                let place = json!({"occurrence": part["occurrence"], "translate": [30, 5, 2], "axis": axis, "angle": angle});
+                run(&mut s, "occurrence.move", place);
+                run(&mut s, "component.capture_position", json!({}));
+                run(&mut s, "component.activate", json!({"component": part["component"]}));
+            }
+            // Down onto the plate, as the part is shown.
+            let placed = s.doc.component_transform(part["component"].as_u64().unwrap());
+            let pull = solidcraft_doc::apply_vector(&placed, -Vec3::Z);
+            let mut params = json!({"sketch": "W", "curves": ["l1"], "thickness": 2, "draft": "2 deg", "pull": [pull.x, pull.y, pull.z]});
+            if normal {
+                params["direction"] = json!("normal");
+            }
+            run(&mut s, command, params);
+            body_volume(&s, "Plate") - 60.0 * 60.0 * 5.0
+        };
+        let in_place = wall(None);
+        assert!(rel(in_place, expected) < 1e-7, "{command} in place: {in_place} vs {expected}");
+        for (axis, angle) in [(json!([1, 0, 0]), "180 deg"), (json!([1, 2, 0]), "35 deg")] {
+            let turned = wall(Some((axis, angle)));
+            assert!(rel(turned, expected) < 1e-7, "{command} turned {angle}: {turned} vs {expected}");
+            assert!(rel(turned, in_place) < 1e-7, "{command} turned {angle}: {turned} vs {in_place} in place");
+        }
     }
 }
 
@@ -978,6 +1245,53 @@ fn copies_of_a_drafted_rib_saved_by_0_70_0_open_as_saved_and_say_they_came_out_d
     assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
     assert!((volume(&mut s) - rebuilt).abs() < 1e-3, "{} for {rebuilt}", volume(&mut s));
+}
+
+#[test]
+fn rib_and_web_growth_lengths_follow_the_design_unit() {
+    for (command, direction) in [("solid.web", "in_plane"), ("solid.rib", "normal")] {
+        let mut s = divider_layout(direction);
+        run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":7,"name":"Shelf"}));
+        run(&mut s, "document.units", json!({"units":"cm"}));
+        // The negative offset starts 2 mm above the sketch. Negative clearance runs 1 mm
+        // past the shelf, to Z = 6. The second side adds 3 mm to the 16 mm first side.
+        run(
+            &mut s,
+            command,
+            json!({"sketch":"Layout","curves":["l1"],"direction":direction,"thickness":"2 mm",
+            "growth_offset":-0.2,"to":"Shelf","clearance":-0.1,"depth2":0.3}),
+        );
+        let v = volume(&mut s);
+        assert!(rel(v, 2700. + 40. * 19.) < 1e-6, "{command}: {v}");
+    }
+}
+
+#[test]
+fn rib_growth_stops_at_a_sloping_plane_and_refuses_conflicting_ends() {
+    let mut base = divider_layout("normal");
+    let common = json!({"sketch":"Layout","curves":["l1"],"thickness":2,"direction":"normal","growth_offset":2});
+    let mut p = common.clone();
+    // At x = 5 the plane is Z = 7, at x = 25 it is 9. The wall's mean height is 10.
+    p["to"] = json!({"origin":[15,10,8],"x_dir":[1,0,0.1],"y_dir":[0,1,0]});
+    let mut s = base.scratch();
+    run(&mut s, "solid.rib", p);
+    assert!(rel(volume(&mut s), 2700. + 40. * 10.) < 1e-6);
+    for invalid in [
+        json!({"depth":3,"to":"XY"}),
+        json!({"to":"YZ"}),
+        json!({"depth2":3,"to2":"XY"}),
+        json!({"clearance":1}),
+        json!({"clearance2":2}),
+        json!({"depth2":0}),
+        json!({"to":{"face":[3,3,3]},"clearance":15}),
+        json!({"to":"XY","to2":{"face":[3,3,3]}}),
+        json!({"symmetric":true,"depth2":1}),
+        json!({"growth_offset":"1 deg"}),
+    ] {
+        let mut p = common.clone();
+        p.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+        assert!(base.execute("solid.rib", &p).is_err(), "{p}");
+    }
 }
 
 #[test]
@@ -1666,6 +1980,20 @@ fn a_mirrored_wall_along_the_normal_goes_to_the_side_the_wall_took() {
     }
 }
 
+/// The 2 mm offset leaves 8 mm to the plate. Both walls grow to the same plate,
+/// adding 2 × 20 × 2 × 8 = 640 mm³, including when Flip selects the lower plate.
+#[test]
+fn a_mirrored_normal_wall_keeps_its_side_before_shifting_the_start() {
+    for command in ["solid.rib", "solid.web"] {
+        for (flip, low, high) in [(false, 20000.0, 20640.0), (true, 20640.0, 20000.0)] {
+            let mut s = normal_wall_between_plates(command, &json!({"flip": flip, "growth_offset": 2}));
+            run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+            assert!(rel(body_volume(&s, "Low"), low) < 1e-7, "{command} flip {flip}: {}", body_volume(&s, "Low"));
+            assert!(rel(body_volume(&s, "High"), high) < 1e-7, "{command} flip {flip}: {}", body_volume(&s, "High"));
+        }
+    }
+}
+
 /// Walls kept as separate bodies (#36492) are mirrored to the same side too: both walls stand on
 /// the sketch at z = 0 and end on the upper plate at z = 10, 400 mm3 each, and the plates keep
 /// their 20000.
@@ -1812,6 +2140,62 @@ fn a_rib_drawn_flush_with_the_top_of_a_round_wall_meets_it_across_the_whole_thic
         let got = volume(&mut s) - before;
         let faces = s.model.state().bodies[0].body.face_count();
         assert!((got - want).abs() < 1e-6 && faces == 9, "extend {extend}, symmetric {symmetric}: {got} vs {want}, {faces} faces");
+    }
+}
+
+/// A rib grown a set length from a shifted start meets a round wall across its whole thickness, like
+/// one that stops at the part, and only where the wall is. On a radius 90 plate, 8 thick, stands a
+/// boss 60 high, radius 40 but for a groove or a recess of radius 30 in two cases. The 6 mm rib's
+/// line runs from the boss's wall at x = 40 out to x = 80.
+///
+/// Beside the wall the rib adds 6 x 80 from the boss's axis less what the boss takes, the integral
+/// of sqrt(1600 - y^2) over y from -3 to 3, for each mm of height. Beside the groove, above the boss
+/// or below the recess it ends flat at x = 40 and adds 6 x 40. In the plate it adds nothing.
+#[test]
+fn a_rib_with_a_shifted_start_and_a_set_depth_meets_a_round_wall_only_where_the_wall_is() {
+    let wall = 6.0 * 80.0 - (3.0 * 1591.0_f64.sqrt() + 1600.0 * 0.075_f64.det_asin());
+    let open = 6.0 * 40.0;
+    let (whole, groove, recess): (&[[i32; 2]], &[[i32; 2]], &[[i32; 2]]) = (&[[0, 60]], &[[0, 30], [35, 60]], &[[35, 60]]);
+    // The line's height, where the boss has its full radius, the rib's extents, and how much of the
+    // rib's height is beside the wall and how much is not.
+    let cases = [
+        // z = 45 down to 25.
+        ("wall", 50, whole, json!({"growth_offset": 5, "depth": 20}), 20.0, 0.0),
+        // The same start down to the plate's top, picked as the target: 45 to 8.
+        ("target", 50, whole, json!({"growth_offset": 5, "to": {"face": [85, 0, 8]}}), 37.0, 0.0),
+        // Through the plate, whose underside is z = 0, to z = -5.
+        ("past the plate", 50, whole, json!({"growth_offset": 5, "depth": 50}), 37.0, 5.0),
+        // 45 to 25, and up from 45 to 70, past the boss's top.
+        ("second side", 50, whole, json!({"growth_offset": 5, "depth": 20, "depth2": 25}), 35.0, 10.0),
+        // From z = 65, above the boss, down to 45.
+        ("start above", 60, whole, json!({"growth_offset": -5, "depth": 20}), 15.0, 5.0),
+        // 5 to each side of z = 58: 63 to 53.
+        ("symmetric", 60, whole, json!({"growth_offset": 2, "depth": 5, "symmetric": true}), 7.0, 3.0),
+        // 45 to 25, across the groove from z = 35 to 30.
+        ("groove", 50, groove, json!({"growth_offset": 5, "depth": 20}), 15.0, 5.0),
+        // 45 to 25, past the wall's lower edge at z = 35.
+        ("recess", 50, recess, json!({"growth_offset": 5, "depth": 20}), 10.0, 10.0),
+    ];
+    for (what, z, full, extents, beside, clear) in cases {
+        for extend in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": 90, "height": 8, "base": [0, 0, 0], "operation": "new", "body_name": "Body1"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 60, "base": [0, 0, 0], "operation": "join"}));
+            for [from, to] in full {
+                run(&mut s, "solid.cylinder", json!({"radius": 40, "height": to - from, "base": [0, 0, from], "operation": "join"}));
+            }
+            let before = volume(&mut s);
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+            run(&mut s, "sketch.line", json!({"points": [[40, z], [80, z]], "ids": ["top"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut p = json!({"thickness": 6, "curves": ["top"], "extend": extend});
+            p.as_object_mut().unwrap().extend(extents.as_object().unwrap().clone());
+            run(&mut s, "solid.rib", p);
+            let want = beside * wall + clear * open;
+            let got = volume(&mut s) - before;
+            assert!((got - want).abs() < 1e-6, "{what}, extend {extend}: {got} vs {want}");
+            assert_eq!(s.model.state().bodies.len(), 1, "{what}, extend {extend}");
+        }
     }
 }
 

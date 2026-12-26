@@ -3360,6 +3360,37 @@ fn rib_and_web_take_a_name_as_the_feature_is_made() {
 }
 
 #[test]
+fn rib_and_web_edit_keep_the_face_and_the_second_depth() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":3,"name":"Base"})).unwrap();
+        h.app.run("sketch.create", json!({"name":"Layout","plane":"XY","offset":20})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[5,10],[25,10]],"ids":["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app
+            .run(
+                command,
+                json!({"name":"Divider","sketch":"Layout","curves":["l1"],"direction":"normal","thickness":2,
+            "growth_offset":2,"to":{"face":[3,3,3]},"clearance":1,"depth2":3}),
+            )
+            .unwrap();
+        h.app.run("timeline.edit", json!({"feature":"Base","set":{"height":"4"}})).unwrap();
+        let id = feature_id(&h, "Divider");
+        h.app.edit_feature(id);
+        h.frames(5);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.inputs[1].items.first(),Some(solidcraft_engine::Sel::Face {point,..}) if (point.z-4.).abs()<1e-6));
+        let crate::dialogs::Kind::Rib { growth_offset, clearance, depth2, .. } = &d.kind else { panic!("rib or web") };
+        assert_eq!((growth_offset.as_str(), clearance.as_str(), depth2.as_str()), ("2 mm", "1 mm", "3 mm"));
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
+        let FeatureKind::Rib { extent: Some(e), .. } = &h.app.session.doc.feature(id).unwrap().kind else { panic!("missing extent") };
+        assert!(matches!(e.to, Some(solidcraft_engine::doc::PlaneRef::Face { anchor: Some(_), .. })));
+        assert!(e.depth2.is_some() && e.growth_offset.is_some() && e.clearance.is_some());
+    }
+}
+
+#[test]
 fn rib_draft_and_pull_survive_opening_the_feature_editor() {
     for command in ["solid.rib", "solid.web"] {
         let mut h = Harness::new();

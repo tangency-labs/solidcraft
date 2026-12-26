@@ -873,6 +873,9 @@ impl Writer {
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
         }
+        if !st.rib_bounds.is_empty() {
+            r["rib_bounds"] = serde_json::to_value(&st.rib_bounds).ok()?;
+        }
         // The pieces a join split off, so a rename of one finds the join that names it (#30840).
         if !st.split_off.is_empty() {
             r["split_off"] = serde_json::to_value(&st.split_off).ok()?;
@@ -1517,6 +1520,9 @@ impl SavedModel {
                 held = held.saturating_add(surface_weight.get(index(Some(i), surface_weight.len())?).copied().unwrap_or(usize::MAX));
             }
             held = held.saturating_add(key_sets.get(index(s.get("sketch_key_set"), key_sets.len())?).map_or(0, BTreeMap::len));
+            if let Some(bounds) = s.get("rib_bounds") {
+                held = held.saturating_add(bounds.as_object().ok_or_else(|| bad("saved model: rib bounds"))?.len());
+            }
             if let Some(layouts) = s.get("pattern_body_layouts") {
                 let invalid = || bad("saved model: pattern layouts");
                 for layout in layouts.as_object().ok_or_else(invalid)?.values() {
@@ -1647,6 +1653,10 @@ impl SavedModel {
                     None => BTreeMap::new(),
                 },
                 named_faces,
+                rib_bounds: match s.get("rib_bounds") {
+                    Some(v) => decode(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
                 // Nor a living hinge's report: its result is read from the evaluation that cut it.

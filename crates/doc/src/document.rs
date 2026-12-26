@@ -783,6 +783,28 @@ impl ExtrudeConvention {
     }
 }
 
+/// Optional start and stops of a Rib or Web. Both sides start at the shifted curves.
+/// A second distance or stop requests an independent second side.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct RibExtent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Growth offset")]
+    pub growth_offset: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<PlaneRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Clearance")]
+    pub clearance: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Depth 2")]
+    pub depth2: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to2: Option<PlaneRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Clearance 2")]
+    pub clearance2: Option<Expr>,
+}
+
 /// Extent of an extrude.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct Extent {
@@ -3038,6 +3060,7 @@ pub enum FeatureKind {
     /// A thin wall from open sketch curves: `thickness` across the sketch plane, filling from
     /// the curves toward the body (to the next face, or `depth`), or with `normal` along the
     /// sketch normal. A web makes one per curve.
+    #[serde(alias = "rib_with_extents")]
     Rib {
         /// Keep fitted walls separate from the solids that limit them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3057,6 +3080,8 @@ pub enum FeatureKind {
         /// The draft pull direction. By default the pull points back from the part toward the sketch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pull: Option<Dir>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extent: Option<Box<RibExtent>>,
         /// Fill toward the other side of the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
@@ -7716,8 +7741,21 @@ pub struct Feature {
     /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "write_feature_kind")]
     pub kind: FeatureKind,
+}
+
+/// An older reader must keep an extended wall as an unevaluable feature.
+/// Otherwise it can silently export the legacy depth while preserving the
+/// unknown extent for a native resave. Keep the original tag for plain walls.
+fn write_feature_kind<S: serde::Serializer>(kind: &FeatureKind, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    if matches!(kind, FeatureKind::Rib { extent: Some(_), .. }) {
+        let mut wall = serde_json::to_value(kind).map_err(serde::ser::Error::custom)?;
+        wall["type"] = serde_json::Value::from("rib_with_extents");
+        wall.serialize(serializer)
+    } else {
+        kind.serialize(serializer)
+    }
 }
 
 /// Record `name` as the request in `slot` of `requests`; an empty name clears it.

@@ -39,21 +39,59 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { new_body, thickness, depth, draft, pull, flip, normal, extend, symmetric, .. } => {
-            let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
-            if !*normal {
-                options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
-            }
+        Kind::Rib {
+            new_body, thickness, depth, draft, pull, growth_offset, clearance, depth2, clearance2, flip, normal, extend, symmetric, ..
+        } => {
             let has_draft = !draft.trim().is_empty();
-            vec![
+            let selected = |i: usize, k: &str| d.inputs.get(i).is_some_and(|input| !input.items.is_empty()) || d.extra.contains_key(k);
+            let (to, to2) = (selected(1, "to"), selected(2, "to2"));
+            let in_plane = !*normal;
+            let mut fields = vec![
                 Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
                 Field::positive("thickness", "Thickness", thickness, ""),
-                Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
+                Field::expr("growth_offset", tr!("ui.rib_growth_offset"), growth_offset, "0")
+                    .with_quantity(Quantity::Length)
+                    .with_help(tr!("ui.rib_growth_tip")),
+                if to {
+                    Field::expr("clearance", tr!("ui.rib_clearance"), clearance, "0")
+                        .with_quantity(Quantity::Length)
+                        .with_help(tr!("ui.rib_clearance_tip"))
+                } else {
+                    Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face"))
+                },
+            ];
+            if to2 {
+                fields.push(
+                    Field::expr("clearance2", tr!("ui.rib_clearance2"), clearance2, "0")
+                        .with_quantity(Quantity::Length)
+                        .with_help(tr!("ui.rib_clearance_tip")),
+                );
+            } else if !*symmetric {
+                fields.push(
+                    Field::positive("depth2", tr!("ui.rib_depth2"), depth2, solidcraft_ui_text::tr_label("none"))
+                        .with_quantity(Quantity::Length)
+                        .with_help(tr!("ui.rib_to2_tip")),
+                );
+            }
+            fields.extend([
                 Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
                 Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
                 Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
-                Field::section("feature_options", "Options", true, options),
-            ]
+            ]);
+            let mut options = Vec::new();
+            if !to && !to2 {
+                options.push(Field::toggle("flip", "Flip", flip));
+            }
+            if (!to && !to2) || *symmetric {
+                options.push(Field::toggle("symmetric", "ui.symmetric", symmetric));
+            }
+            if in_plane {
+                options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
+            }
+            if !options.is_empty() {
+                fields.push(Field::options("feature_options", options));
+            }
+            fields
         }
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![
             Field::expr("depth", "Depth", depth, ""),

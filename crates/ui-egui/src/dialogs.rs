@@ -552,6 +552,10 @@ crate::dialog_descriptor::dialog_descriptors! {
                 depth: String,
                 draft: String,
                 pull: String,
+                growth_offset: String,
+                clearance: String,
+                depth2: String,
+                clearance2: String,
                 flip: bool,
                 /// Grow along the sketch normal rather than across the plane.
                 normal: bool,
@@ -1817,12 +1821,20 @@ impl Dialog {
                     depth: String::new(),
                     draft: String::new(),
                     pull: String::new(),
+                    growth_offset: String::new(),
+                    clearance: String::new(),
+                    depth2: String::new(),
+                    clearance2: String::new(),
                     flip: false,
                     normal: false,
                     extend: false,
                     symmetric: false,
                 },
-                vec![SelInput::new("Curves", CURVES, true)],
+                vec![
+                    SelInput::new("Curves", CURVES, true),
+                    SelInput::new("ui.rib_to", PLANES | PLANAR_FACES, false).tip("ui.rib_to_tip"),
+                    SelInput::new("ui.rib_to2", PLANES | PLANAR_FACES, false).tip("ui.rib_to2_tip"),
+                ],
             ),
             "solid.replace_face" => Dialog::new(
                 Kind::ReplaceFace,
@@ -6271,6 +6283,17 @@ fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
 
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
+    if matches!(d.kind, Kind::Rib { .. }) {
+        // A missing stop is still a selection until the user clears or replaces it.
+        // Keep each side independent, including when a replacement is later cleared.
+        return match index {
+            1 if d.extra.contains_key("lost_to") => Some("lost_to"),
+            2 if d.extra.contains_key("lost_to2") => Some("lost_to2"),
+            1 => Some("to"),
+            2 => Some("to2"),
+            _ => None,
+        };
+    }
     if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         return match index {
             0 => Some(crate::dialogs_surface::SPLIT_MISSING_TARGET),
@@ -6459,13 +6482,15 @@ fn pick_text(
                         .unwrap_or_else(|| tr!("dialog.missing_alignment_reference").into());
                     reference.get("curve").and_then(Value::as_str).map_or_else(|| name.clone(), |curve| format!("{name} / {curve}"))
                 })
+        } else if matches!(d.kind, Kind::Rib { .. }) && stored_reference.is_some_and(Value::is_boolean) {
+            tr!("dialog.missing_alignment_reference").into()
         } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
             tr!("ui.viewport_status_section_plane").into()
         } else if stored_reference.is_some()
             && (matches!(d.kind, Kind::OffsetPlane { .. } | Kind::PartingDraft { .. })
                 || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0)
                 || stored_reference.is_some_and(|v| v.get("origin").is_some() && v.get("x_dir").is_some())
-                    && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
+                    && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Rib { .. } | Kind::Surface(_)))
         {
             tr!("sketch_panel.plane_fixed").into()
         } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
@@ -6486,7 +6511,9 @@ fn pick_text(
     let input_hint =
         || inp.tip.map_or_else(|| format!("{} (click to pick into this input)", hint(inp)), |id| solidcraft_ui_text::tr_by_id(id).to_string());
     let help = if let Some(reference) = stored_reference {
-        if alignment.is_some() && !selected_text.is_empty() {
+        if matches!(d.kind, Kind::Rib { .. }) && reference.is_boolean() {
+            tr!("ui.rib_to_lost").into()
+        } else if alignment.is_some() && !selected_text.is_empty() {
             format!("{selected_text}\n{}", input_hint())
         } else if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && reference.is_object() {
             // A Coil's saved line or lost model edge, in the words Revolve uses (#29824).
@@ -12967,7 +12994,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { new_body, web, thickness, depth, draft, pull, flip, normal, extend, symmetric } => {
+        Kind::Rib { new_body, draft, pull, web, thickness, depth, growth_offset, clearance, depth2, clearance2, flip, normal, extend, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
@@ -12978,7 +13005,23 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *symmetric {
                 p["symmetric"] = json!(true);
             }
-            put(&mut p, &[("depth", depth), ("draft", draft)]);
+            put(&mut p, &[("growth_offset", growth_offset)]);
+            for (input, key, distance, value, gap, amount) in
+                [(1, "to", "depth", depth, "clearance", clearance), (2, "to2", "depth2", depth2, "clearance2", clearance2)]
+            {
+                let target = match sels(d, input).first() {
+                    Some(pick) => Some(plane_arg(app, Some(pick))?),
+                    None if d.extra.contains_key(&format!("lost_{key}")) => return Err(tr!("ui.rib_to_lost").into()),
+                    None => d.extra.get(key).cloned(),
+                };
+                if let Some(target) = target {
+                    p[key] = target;
+                    put(&mut p, &[(gap, amount)]);
+                } else if input == 1 || !*symmetric {
+                    put(&mut p, &[(distance, value)]);
+                }
+            }
+            put(&mut p, &[("draft", draft)]);
             if !draft.trim().is_empty() && !pull.trim().is_empty() {
                 p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
             }
@@ -17564,13 +17607,54 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { new_body, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { new_body, draft, pull, sketch, curves, thickness, depth, extent, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
+            let e = extent.as_deref();
+            let length = |value: Option<&str>| value.map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_default();
+            for (input, key, stop) in [(1, "to", e.and_then(|e| e.to.as_ref())), (2, "to2", e.and_then(|e| e.to2.as_ref()))] {
+                let Some(stop) = stop else { continue };
+                match stop {
+                    PlaneRef::Face { anchor, plane, .. } => {
+                        let found = anchor.as_deref().and_then(|a| {
+                            let (_, fallback) = s.placed_document().resolve_face_anchor_saved(a, f.component, &s.model.state(), Some(plane)).ok()?;
+                            if fallback.is_some() {
+                                return None;
+                            }
+                            crate::sketch_attachment_ui::anchored_faces(app, a).into_iter().next()
+                        });
+                        if let Some(pick) = found {
+                            d.inputs.get_mut(input)?.items = vec![pick];
+                        } else {
+                            d.extra.insert(format!("lost_{key}"), json!(true));
+                        }
+                    }
+                    PlaneRef::Placed { .. } => {
+                        let mut world = stop.clone();
+                        solidcraft_engine::doc::map_plane_ref(&feature_frame(s, f.component), &mut world);
+                        if let PlaneRef::Placed { origin, x_dir, y_dir } = world {
+                            d.extra.insert(key.into(), json!({"origin":pt_expr(&origin),"x_dir":pt(x_dir),"y_dir":pt(y_dir)}));
+                        }
+                    }
+                    _ => {
+                        refill_plane_input(s, &mut d, f.component, stop, input, key);
+                        if !matches!(stop, PlaneRef::Custom { .. }) {
+                            d.extra.remove(key);
+                            if d.inputs.get(input)?.items.is_empty() {
+                                d.extra.insert(format!("lost_{key}"), json!(true));
+                            }
+                        }
+                    }
+                }
+            }
             d.kind = Kind::Rib {
                 new_body: *new_body,
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),
-                depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
+                depth: length(depth.as_deref()),
+                growth_offset: length(e.and_then(|e| e.growth_offset.as_deref())),
+                clearance: length(e.and_then(|e| e.clearance.as_deref())),
+                depth2: length(e.and_then(|e| e.depth2.as_deref())),
+                clearance2: length(e.and_then(|e| e.clearance2.as_deref())),
                 draft: draft.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
                 pull: pull.map(|d| pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), d.0)).to_string()).unwrap_or_default(),
                 flip: *flip,

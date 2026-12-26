@@ -59,7 +59,9 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. } => {
             Ok(st.bodies.iter().filter(|body| body.feature == src.id).map(|body| Some(body_key(&body.name, &[]))).collect())
         }
-        FeatureKind::Rib { .. } => Ok(tool_keys(st, src, &more::rib_source_tools(vals, st, src)?)),
+        // Every curve of a Web is a separate wall. The join can consume a Rib's
+        // selected end face, so never re-resolve its inputs just to count the walls.
+        FeatureKind::Rib { curves, web, .. } => Ok(vec![None; if *web { curves.len() } else { 1 }]),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(

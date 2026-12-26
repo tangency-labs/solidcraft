@@ -3,6 +3,221 @@
     "call": {
       "command": "solid.web",
       "params": {
+        "clearance": "$V",
+        "curves": [
+          "l1"
+        ],
+        "direction": "normal",
+        "sketch": "Front",
+        "thickness": "2 mm",
+        "to": {
+          "origin": [
+            0,
+            "-35 mm",
+            0
+          ],
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            0,
+            1
+          ]
+        }
+      }
+    },
+    "field": ".clearance",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -28.65,
+        "text": -28.65,
+        "unit": -28.65
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "10 mm",
+          "length": "20 mm",
+          "width": "20 mm"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Front",
+          "plane": {
+            "origin": [
+              0,
+              -10,
+              0
+            ],
+            "x_dir": [
+              1,
+              0,
+              0
+            ],
+            "y_dir": [
+              0,
+              0,
+              1
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              2,
+              5
+            ],
+            [
+              18,
+              5
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.web",
+      "params": {
+        "clearance2": "$V",
+        "curves": [
+          "l1"
+        ],
+        "depth": "2 mm",
+        "direction": "normal",
+        "sketch": "Front",
+        "thickness": "2 mm",
+        "to2": {
+          "origin": [
+            0,
+            "-35 mm",
+            0
+          ],
+          "x_dir": [
+            1,
+            0,
+            0
+          ],
+          "y_dir": [
+            0,
+            0,
+            1
+          ]
+        }
+      }
+    },
+    "field": ".clearance2",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -28.65,
+        "text": -28.65,
+        "unit": -28.65
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "10 mm",
+          "length": "20 mm",
+          "width": "20 mm"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Front",
+          "plane": {
+            "origin": [
+              0,
+              -10,
+              0
+            ],
+            "x_dir": [
+              1,
+              0,
+              0
+            ],
+            "y_dir": [
+              0,
+              0,
+              1
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              2,
+              5
+            ],
+            [
+              18,
+              5
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.web",
+      "params": {
         "curves": [
           "l1"
         ],
@@ -24,6 +239,189 @@
         "number": -16.35,
         "text": -16.35,
         "unit": -16.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "10 mm",
+          "length": "20 mm",
+          "width": "20 mm"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Front",
+          "plane": {
+            "origin": [
+              0,
+              -10,
+              0
+            ],
+            "x_dir": [
+              1,
+              0,
+              0
+            ],
+            "y_dir": [
+              0,
+              0,
+              1
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              2,
+              5
+            ],
+            [
+              18,
+              5
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.web",
+      "params": {
+        "curves": [
+          "l1"
+        ],
+        "depth": "2 mm",
+        "depth2": "$V",
+        "direction": "normal",
+        "sketch": "Front",
+        "thickness": "2 mm"
+      }
+    },
+    "field": ".depth2",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -16.35,
+        "text": -16.35,
+        "unit": -16.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "10 mm",
+          "length": "20 mm",
+          "width": "20 mm"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Front",
+          "plane": {
+            "origin": [
+              0,
+              -10,
+              0
+            ],
+            "x_dir": [
+              1,
+              0,
+              0
+            ],
+            "y_dir": [
+              0,
+              0,
+              1
+            ]
+          }
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              2,
+              5
+            ],
+            [
+              18,
+              5
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.web",
+      "params": {
+        "curves": [
+          "l1"
+        ],
+        "depth": "2 mm",
+        "direction": "normal",
+        "flip": true,
+        "growth_offset": "$V",
+        "sketch": "Front",
+        "thickness": "2 mm"
+      }
+    },
+    "field": ".growth_offset",
+    "read": {
+      "bbox": "y",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -18.35,
+        "text": -18.35,
+        "unit": -18.35
       },
       "text": "design"
     },
