@@ -300,9 +300,9 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
     let stride = cpu_stride(app);
     let mut shapes = Vec::new();
     for raw_c in clouds {
-        let placed = previewed(app, raw_c);
-        let c = crate::point_cloud_deviation::drawn(app, &placed);
+        let c = previewed(app, raw_c);
         let r = (c.point_size as f32 / painter.ctx().pixels_per_point() * 0.5).max(0.5);
+        let c = crate::point_cloud_deviation::drawn(app, &c);
         let shade = c.shade(color_range(painter.ctx(), &c));
         for i in (0..c.len()).step_by(stride) {
             let Some(p) = c.world_point(i) else { continue };

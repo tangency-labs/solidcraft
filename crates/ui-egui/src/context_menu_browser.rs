@@ -394,16 +394,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(app, c));
             }
         }
-        "ui.pointCloudDeviation" => {
-            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
-                app.tree.deviation_card = Some(crate::point_cloud_deviation::DeviationCard::new(c));
-            }
-        }
         "scan.align" if item.params.is_some() => {
             if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.dialog = Some(crate::dialogs_scan_align::start_for_cloud(&app.session, c));
             } else {
                 app.start("scan.align");
+            }
+        }
+        "ui.pointCloudDeviation" => {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
+                app.tree.deviation_card = Some(crate::point_cloud_deviation::DeviationCard::new(c));
             }
         }
         "ui.editCanvas" | "ui.calibrateCanvas" => {
