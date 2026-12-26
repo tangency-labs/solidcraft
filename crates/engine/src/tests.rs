@@ -2830,6 +2830,7 @@ mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod ring_sliver_saved;
 mod robustness;
+mod rod_round_picks_saved;
 mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;

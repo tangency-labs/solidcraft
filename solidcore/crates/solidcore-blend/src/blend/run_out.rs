@@ -4643,6 +4643,566 @@ fn leaving_tangent(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Optio
     Ok(Some(d * (1.0 / len)))
 }
 
+/// A revolved run-out's closed 3D profile in the half-plane `(centre, radial, axis)` placed in
+/// the missing-arc air gap, whose 360-degree revolution about `(centre, axis)` cuts the exact
+/// convex chamfer cone or round torus inside the rod (`rho <= R, t <= 0`) without coplanar faces
+/// on the cylinder wall (`rho = R`) or end plane (`t = 0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RevolvedRunOutSection {
+    /// Extended right triangle `[a_ext, b_ext, c_ext]` in model space whose hypotenuse passes
+    /// through `(R, -d)` and `(R - d, 0)` while `a_ext -> b_ext` lies strictly in `rho > R` and
+    /// `b_ext -> c_ext` lies strictly in `t > 0`.
+    Triangle([Point3; 3]),
+    /// Quarter-circle arc from `a` (`(R, -r)`) to `c` (`(R - r, 0)`) in model space, closed
+    /// through three air-collar corners `collar` strictly outside material.
+    Round {
+        /// Arc centre in model space (`(R - r, -r)` in the profile half-plane).
+        arc_centre: Point3,
+        /// Unit normal of the profile half-plane (`radial × axis`).
+        arc_axis: Vec3,
+        /// Unit zero-angle direction in the profile half-plane (`radial`).
+        arc_reference: Vec3,
+        /// Arc radius `r`.
+        arc_radius: f64,
+        /// Start angle in radians (`0.0`).
+        arc_start: f64,
+        /// End angle in radians (`pi / 2`).
+        arc_end: f64,
+        /// Contact on the cylinder wall `(R, -r)` in model space.
+        a: Point3,
+        /// Contact on the end plane `(R - r, 0)` in model space.
+        c: Point3,
+        /// Air-collar corners in model space closing the profile strictly outside material.
+        collar: [Point3; 3],
+    },
+}
+
+/// One coaxial circular-arc group's revolved run-out: a convex chamfer or round on an open
+/// circular arc (or co-circular open arcs on the same circle, such as a seam-split arc or a
+/// double-D rod end) between a cylinder and a perpendicular end plane where the part falls away
+/// past the arcs' ends (e.g. a flat cut up to the rod's end) and the blend reaches or runs past
+/// that end cut (`d >= R - h`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevolvedRunOut {
+    /// Centre of the circular rim on the end plane.
+    pub centre: Point3,
+    /// Unit axis pointing out of the rod through the end plane (`t <= 0` is material).
+    pub axis: Vec3,
+    /// Closed 3D profile in model space to revolve 360 degrees about `(centre, axis)`.
+    pub section: RevolvedRunOutSection,
+    /// Points strictly inside the blend's cut region (one per picked arc, at each arc's middle):
+    /// only connected components of `body ∩ cutter` holding at least one of these points are cut.
+    pub insides: Vec<Point3>,
+    /// Points on the middle of the new blend face (one per picked arc), for face identification.
+    pub face_points: Vec<Point3>,
+    /// Tolerance for face-point matching.
+    pub tolerance: f64,
+}
+
+/// One candidate open convex circular arc between a cylinder face and a perpendicular end plane.
+struct CircularRimArc {
+    edge: EdgeId,
+    cyl_face: FaceId,
+    plane_face: FaceId,
+    vertices: [VertexId; 2],
+    centre: Point3,
+    axis: Vec3,
+    radius: f64,
+    u_mid: Vec3,
+    size: f64,
+}
+
+/// Built revolved run-out together with its cutter axial/radial envelope for inter-group checks.
+struct PlannedBand {
+    centre: Point3,
+    axis: Vec3,
+    t_lo: f64,
+    t_hi: f64,
+    r_out: f64,
+    plan: RevolvedRunOut,
+}
+
+/// Maximum axial interval and maximum radial distance of `bounds` relative to `(centre, axis)`.
+fn box_axial_radial(bounds: &Extent3d, centre: Point3, axis: Vec3) -> (f64, f64, f64) {
+    let lo = bounds.min();
+    let hi = bounds.max();
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    let mut rho_max = 0.0_f64;
+    for x in [lo.x, hi.x] {
+        for y in [lo.y, hi.y] {
+            for z in [lo.z, hi.z] {
+                let d = Point3::new(x, y, z) - centre;
+                let t = d.dot(axis);
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+                let rho = (d - axis * t).length();
+                rho_max = rho_max.max(rho);
+            }
+        }
+    }
+    (t_min, t_max, rho_max)
+}
+
+/// Exact (or conservative AABB) maximum radial distance of edge `e` from `(centre, axis)`.
+fn max_edge_radial(k: &Kernel, b: &Brep, e: EdgeId, centre: Point3, axis: Vec3) -> Result<f64> {
+    use crate::curve::curve::CurveKind;
+    use crate::query::api_queries::edge_bounding_box;
+
+    let radial_dist = |p: Point3| {
+        let d = p - centre;
+        (d - axis * d.dot(axis)).length()
+    };
+    if let Some(curve) = edge::curve(b, e)? {
+        match curve.kind() {
+            CurveKind::Line(_) => {
+                if let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? {
+                    return Ok(
+                        radial_dist(vertex::point(b, v0)?).max(radial_dist(vertex::point(b, v1)?))
+                    );
+                }
+            }
+            CurveKind::Ellipse(el) => {
+                return Ok(radial_dist(el.position.origin()) + el.radius_x.max(el.radius_y));
+            }
+            _ => {}
+        }
+    }
+    let hb = edge_bounding_box(k, b, e, true)?;
+    Ok(box_axial_radial(&hb, centre, axis).2)
+}
+
+/// Plans revolved run-outs for convex open circular arc(s) between a cylinder wall and a
+/// perpendicular end plane where the part falls away past the arc ends (such as a flat milled to
+/// the end of a rod, tangency-labs/solidcraft#34350).
+///
+/// Returns `Ok(None)` whenever any picked edge is not a convex open cylinder-plane arc, the size
+/// reaches or exceeds the cylinder radius, either face lacks room for the blend's contact line,
+/// a hole on the end plane would be clipped, any end vertex continues smoothly or rises into
+/// material, or another face protrudes outside the cylinder inside the cutter's axial band.
+///
+/// # Errors
+/// Topology and geometry query errors from `b`.
+#[allow(clippy::too_many_lines)]
+pub fn plan_revolved(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<Vec<RevolvedRunOut>>> {
+    use crate::blend::fill_past_rim::{exact_implicit_of, SQUARE};
+    use crate::blend::fillet_solver::p5::is_concave_edge;
+    use crate::surface::implicit::Implicit;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if edges.len() != each.len() || edges.is_empty() {
+        return Ok(None);
+    }
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default());
+    let approx = brep_approx_tol_3d(k, b, SmallTopoType::default());
+    let tolerance = (size * 1e-9).max(1e-9);
+
+    let mut arcs = Vec::new();
+    for (&e, &d) in edges.iter().zip(each) {
+        if !(d > zone && d.is_finite() && edge::is_manifold(b, e)?)
+            || edge::is_closed(b, e)?
+            || is_concave_edge(k, b, e)?
+        {
+            return Ok(None);
+        }
+        let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? else {
+            return Ok(None);
+        };
+        if v0 == v1 {
+            return Ok(None);
+        }
+        let faces = edge::faces(b, e, None)?;
+        let [f0, f1] = faces.as_slice() else {
+            return Ok(None);
+        };
+        if f0 == f1 {
+            return Ok(None);
+        }
+        let Some(mid) = edge_midpoint(k, b, e)? else {
+            return Ok(None);
+        };
+        let imp0 = exact_implicit_of(k, b, *f0)?;
+        let imp1 = exact_implicit_of(k, b, *f1)?;
+        let (cyl_face, plane_face, cyl_origin, cyl_axis, radius) = match (imp0, imp1) {
+            (
+                Some(Implicit::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                }),
+                Some(Implicit::Plane { .. }),
+            ) if tan_angle == 0.0 && radius > zone => (*f0, *f1, origin, axis, radius),
+            (
+                Some(Implicit::Plane { .. }),
+                Some(Implicit::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                }),
+            ) if tan_angle == 0.0 && radius > zone => (*f1, *f0, origin, axis, radius),
+            _ => return Ok(None),
+        };
+        if d >= radius - zone {
+            return Ok(None);
+        }
+        let Some(n_plane) = face_normal_at(k, b, plane_face, mid, approx)? else {
+            return Ok(None);
+        };
+        let Some(n_cyl) = face_normal_at(k, b, cyl_face, mid, approx)? else {
+            return Ok(None);
+        };
+        if cyl_axis.cross(n_plane).length() > SQUARE {
+            return Ok(None);
+        }
+        let axis = n_plane;
+        let p0 = vertex::point(b, v0)?;
+        let p1 = vertex::point(b, v1)?;
+        let centre = cyl_origin + axis * (p0 - cyl_origin).dot(axis);
+
+        // Verify vertices and midpoint lie on the exact rim circle (centre, axis, radius).
+        for p in [p0, p1, mid] {
+            let rel = p - centre;
+            let axial = rel.dot(axis);
+            let radial = (rel - axis * axial).length();
+            if axial.abs() > zone || (radial - radius).abs() > zone {
+                return Ok(None);
+            }
+        }
+        // Cylinder must hold material inside (a rod, outward normal pointing radially away from axis).
+        let mid_rad = (mid - centre) - axis * (mid - centre).dot(axis);
+        let Some((_, u_mid)) = mid_rad.length_and_unit() else {
+            return Ok(None);
+        };
+        if u_mid.dot(n_cyl) <= 1.0 - 1e-4 {
+            return Ok(None);
+        }
+
+        // Contact arcs must lie on both trimmed faces at the edge's middle.
+        let mid_cyl = centre + u_mid * radius - axis * d;
+        if point_on_face(k, b, cyl_face, mid_cyl, zone)?.is_none() {
+            return Ok(None);
+        }
+        let mid_plane = centre + u_mid * (radius - d);
+        if point_on_face(k, b, plane_face, mid_plane, zone)?.is_none() {
+            return Ok(None);
+        }
+
+        // Any hole loop on the end plane must stay strictly inside the remaining end disc `R - d`.
+        let outer_edges = crate::topology::face::p4::edges(b, plane_face, None, true, None)?;
+        let all_edges = crate::topology::face::p4::edges(b, plane_face, None, false, None)?;
+        for he in all_edges {
+            if outer_edges.contains(&he) {
+                continue;
+            }
+            let rho_max = max_edge_radial(k, b, he, centre, axis)?;
+            if rho_max >= radius - d - zone {
+                return Ok(None);
+            }
+        }
+
+        // Any outer-loop edge other than the picked arc(s) whose neighbour face rises above
+        // the end plane (such as a boss standing on the end face flush with the flat cut)
+        // must also stay strictly inside `R - d`.
+        for &oe in &outer_edges {
+            if edges.contains(&oe) {
+                continue;
+            }
+            let mut rises_above = false;
+            for f in edge::faces(b, oe, None)? {
+                if f == plane_face {
+                    continue;
+                }
+                let fb = face_bounding_box(k, b, f, true)?;
+                let (_, f_tmax, _) = box_axial_radial(&fb, centre, axis);
+                if f_tmax > zone {
+                    rises_above = true;
+                    break;
+                }
+            }
+            if rises_above {
+                let rho_max = max_edge_radial(k, b, oe, centre, axis)?;
+                if rho_max >= radius - d - zone {
+                    return Ok(None);
+                }
+            }
+        }
+
+        arcs.push(CircularRimArc {
+            edge: e,
+            cyl_face,
+            plane_face,
+            vertices: [v0, v1],
+            centre,
+            axis,
+            radius,
+            u_mid,
+            size: d,
+        });
+    }
+
+    // Group co-circular arcs sharing centre, axis, radius, and blend size.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (idx, arc) in arcs.iter().enumerate() {
+        let existing = groups.iter_mut().find(|g| {
+            g.first().and_then(|&i| arcs.get(i)).is_some_and(|rep| {
+                (rep.centre - arc.centre).length() <= zone
+                    && (rep.axis - arc.axis).length() <= SQUARE
+                    && (rep.radius - arc.radius).abs() <= zone
+                    && (rep.size - arc.size).abs() <= tolerance
+            })
+        });
+        if let Some(g) = existing {
+            g.push(idx);
+        } else {
+            groups.push(vec![idx]);
+        }
+    }
+
+    let all_faces = b.face_list().to_vec();
+    let mut built: Vec<PlannedBand> = Vec::new();
+
+    for group in groups {
+        let Some(rep) = group.first().and_then(|&i| arcs.get(i)) else {
+            return Ok(None);
+        };
+        let (centre, axis, radius, d) = (rep.centre, rep.axis, rep.radius, rep.size);
+
+        let mut vertex_arcs: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
+        let mut group_faces: BTreeSet<FaceId> = BTreeSet::new();
+        for &idx in &group {
+            let Some(arc) = arcs.get(idx) else {
+                return Ok(None);
+            };
+            group_faces.insert(arc.cyl_face);
+            group_faces.insert(arc.plane_face);
+            for v in arc.vertices {
+                vertex_arcs.entry(v).or_default().push(idx);
+            }
+        }
+
+        // Open end vertices have degree 1 within the picked group.
+        let mut open_ends: Vec<(VertexId, usize)> = Vec::new();
+        for (&v, incident) in &vertex_arcs {
+            match incident.as_slice() {
+                [idx] => open_ends.push((v, *idx)),
+                [_, _] => {}
+                _ => return Ok(None),
+            }
+        }
+        if open_ends.len() < 2 {
+            return Ok(None);
+        }
+
+        let mut flat_normals = Vec::new();
+        let mut any_overflow = false;
+        for &(v, arc_idx) in &open_ends {
+            let Some(arc) = arcs.get(arc_idx) else {
+                return Ok(None);
+            };
+            let Some(leave_e) = leaving_tangent(k, b, arc.edge, v)? else {
+                return Ok(None);
+            };
+            let t_out = leave_e * -1.0;
+
+            // No other edge may continue tangentially past `v`.
+            for other in vertex::edges(b, v, None)? {
+                if other == arc.edge {
+                    continue;
+                }
+                if let Some(out) = leaving_tangent(k, b, other, v)? {
+                    if out.dot(t_out) >= TANGENT {
+                        return Ok(None);
+                    }
+                }
+            }
+
+            // Find the non-picked side face meeting `v` across the end plane's side edge; continuing
+            // along the circle past `v` must exit that face into air (`n_flat · t_out > 0`) and the
+            // face must not overhang outward past the end plane (`n_flat · axis <= IN_PLANE`).
+            // At least one open end's side face must lie at or inside the blend's radial depth
+            // (`(v_pt - centre) · u_flat >= radius - d - zone`), so ordinary blends whose contact
+            // circle still meets the side face stay on the blend session.
+            let v_pt = vertex::point(b, v)?;
+            let mut found_exit = false;
+            for f in vertex::faces(b, v)? {
+                if f == arc.cyl_face || f == arc.plane_face {
+                    continue;
+                }
+                let Some(n_flat) = face_normal_at(k, b, f, v_pt, approx)? else {
+                    return Ok(None);
+                };
+                if n_flat.dot(t_out) <= IN_PLANE || n_flat.dot(axis) > IN_PLANE {
+                    return Ok(None);
+                }
+                if let Some((_, u_flat)) = (n_flat - axis * n_flat.dot(axis)).length_and_unit() {
+                    let h = (v_pt - centre).dot(u_flat);
+                    if h >= radius - d - zone {
+                        any_overflow = true;
+                    }
+                }
+                group_faces.insert(f);
+                flat_normals.push(n_flat);
+                found_exit = true;
+            }
+            if !found_exit {
+                return Ok(None);
+            }
+        }
+        if !any_overflow {
+            return Ok(None);
+        }
+
+        let m = (0.1 * d).min(0.25 * (radius - d)).max(2.0 * zone);
+        if m >= 0.5 * (radius - d) {
+            return Ok(None);
+        }
+        let m_comp = m * std::f64::consts::FRAC_1_SQRT_2;
+        let t_lo = match kind {
+            RunOutKind::Chamfer => -d - m_comp - zone,
+            RunOutKind::Round => -d - zone,
+        };
+        let t_hi = match kind {
+            RunOutKind::Chamfer => m_comp + zone,
+            RunOutKind::Round => m + zone,
+        };
+        let r_out = match kind {
+            RunOutKind::Chamfer => radius + m_comp + zone,
+            RunOutKind::Round => radius + m + zone,
+        };
+
+        // Ensure no unrelated face protrudes outside the cylinder inside the cutter's axial band,
+        // or rises above the end plane inside the cutter's radial collar.
+        let collar_r_min = (radius - d - m_comp - zone).max(0.0);
+        for &f in &all_faces {
+            if group_faces.contains(&f) {
+                continue;
+            }
+            let fb = face_bounding_box(k, b, f, true)?;
+            let (f_tmin, f_tmax, f_rmax) = box_axial_radial(&fb, centre, axis);
+            if (f_tmax >= t_lo && f_tmin <= t_hi && f_rmax > radius + zone)
+                || (f_tmax > zone && f_tmin <= t_hi && f_rmax >= collar_r_min)
+            {
+                return Ok(None);
+            }
+        }
+
+        // Place the 360-degree revolution seam in a missing-arc air gap.
+        let flat_sum = flat_normals
+            .iter()
+            .fold(Vec3::ZERO, |acc, &n| acc + (n - axis * n.dot(axis)));
+        let radial = if let Some((_, dir)) = flat_sum.length_and_unit() {
+            dir
+        } else if let Some((_, dir)) = flat_normals
+            .first()
+            .and_then(|&n| (n - axis * n.dot(axis)).length_and_unit())
+        {
+            dir
+        } else {
+            rep.u_mid * -1.0
+        };
+        let at_half_plane = |rho: f64, t: f64| centre + radial * rho + axis * t;
+
+        let section = match kind {
+            RunOutKind::Chamfer => RevolvedRunOutSection::Triangle([
+                at_half_plane(radius + m_comp, -d - m_comp),
+                at_half_plane(radius + m_comp, m_comp),
+                at_half_plane(radius - d - m_comp, m_comp),
+            ]),
+            RunOutKind::Round => RevolvedRunOutSection::Round {
+                arc_centre: at_half_plane(radius - d, -d),
+                arc_axis: radial.cross(axis),
+                arc_reference: radial,
+                arc_radius: d,
+                arc_start: 0.0,
+                arc_end: std::f64::consts::FRAC_PI_2,
+                a: at_half_plane(radius, -d),
+                c: at_half_plane(radius - d, 0.0),
+                collar: [
+                    at_half_plane(radius - d, m),
+                    at_half_plane(radius + m, m),
+                    at_half_plane(radius + m, -d),
+                ],
+            },
+        };
+
+        let mut insides = Vec::new();
+        let mut face_points = Vec::new();
+        for &idx in &group {
+            let Some(arc) = arcs.get(idx) else {
+                return Ok(None);
+            };
+            let (in_off, face_off) = match kind {
+                RunOutKind::Chamfer => (0.25 * d, 0.5 * d),
+                RunOutKind::Round => {
+                    let diag =
+                        d * (std::f64::consts::SQRT_2 - 1.0) * std::f64::consts::FRAC_1_SQRT_2;
+                    (0.5 * diag, diag)
+                }
+            };
+            insides.push(centre + arc.u_mid * (radius - in_off) - axis * in_off);
+            face_points.push(centre + arc.u_mid * (radius - face_off) - axis * face_off);
+        }
+
+        built.push(PlannedBand {
+            centre,
+            axis,
+            t_lo,
+            t_hi,
+            r_out,
+            plan: RevolvedRunOut {
+                centre,
+                axis,
+                section,
+                insides,
+                face_points,
+                tolerance,
+            },
+        });
+    }
+
+    // Reject groups whose cutter volumes may overlap: for coaxial groups compare their actual
+    // axial bands in a common frame; for non-coaxial groups require disjoint bounding spheres.
+    for (gi, a) in built.iter().enumerate() {
+        for b in built.iter().skip(gi + 1) {
+            let delta = b.centre - a.centre;
+            let axial = delta.dot(a.axis);
+            let radial_offset = (delta - a.axis * axial).length();
+            let coaxial = a.axis.cross(b.axis).length() <= SQUARE && radial_offset <= zone;
+            if coaxial {
+                let sign = if a.axis.dot(b.axis) >= 0.0 { 1.0 } else { -1.0 };
+                let p1 = axial + sign * b.t_lo;
+                let p2 = axial + sign * b.t_hi;
+                let (b_lo, b_hi) = (p1.min(p2), p1.max(p2));
+                if !(a.t_hi < b_lo - zone || b_hi < a.t_lo - zone) {
+                    return Ok(None);
+                }
+            } else {
+                let bound_a = det::hypot(a.r_out, a.t_lo.abs().max(a.t_hi.abs()));
+                let bound_b = det::hypot(b.r_out, b.t_lo.abs().max(b.t_hi.abs()));
+                if delta.length() <= bound_a + bound_b + zone {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    Ok(Some(built.into_iter().map(|b| b.plan).collect()))
+}
+
 /// The least distance between the line through `p` along unit `u` and the line through `q`
 /// along unit `v`.
 fn line_distance(p: Point3, u: Vec3, q: Point3, v: Vec3) -> f64 {
@@ -5048,6 +5608,110 @@ mod tests {
             }
         }
         assert!(checked_inward && checked_outward);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_revolved_handles_flat_rod_and_rejects_oversize_hole_and_flange() -> Result<()> {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::query::api_queries::edge_closest_point;
+
+        let mut k = Kernel::default();
+        let pick_edge = |k: &Kernel, b: &Brep, q: Point3| -> EdgeId {
+            b.edge_list()
+                .iter()
+                .copied()
+                .filter_map(|e| {
+                    edge_closest_point(k, b, e, q)
+                        .ok()
+                        .map(|c| (c.closest.distance, e))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, e)| e)
+                .unwrap()
+        };
+
+        let make_part = |k: &mut Kernel| -> Result<Brep> {
+            let rod = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 1.5, 10.0)?;
+            let flat = create_box(k, Point3::new(1.0, -3.0, 2.0), 2.0, 6.0, 9.0)?;
+            boolean_difference(k, rod, flat)
+        };
+
+        // 1. Standard rod (R = 1.5, z in [0, 10]) with flat x >= 1.0 over z in [2, 10].
+        let mut part = make_part(&mut k)?;
+        let arc = pick_edge(&k, &part, Point3::new(-1.5, 0.0, 10.0));
+
+        // Ordinary blend below the flat depth (d = 0.4 < R - h = 0.5) stays on the blend session.
+        assert!(plan_revolved(&k, &mut part, &[arc], RunOutKind::Chamfer, &[0.4])?.is_none());
+        // Exact tangency (d = 0.5 == R - h) and overflow (d = 1.0 > R - h) both plan upfront.
+        assert!(plan_revolved(&k, &mut part, &[arc], RunOutKind::Chamfer, &[0.5])?.is_some());
+
+        let plans = plan_revolved(&k, &mut part, &[arc], RunOutKind::Chamfer, &[1.0])?
+            .expect("d = 1.0 chamfer must plan");
+        assert_eq!(plans.len(), 1);
+        assert!((plans[0].centre - Point3::new(0.0, 0.0, 10.0)).length() < 1e-9);
+        assert!((plans[0].axis - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9);
+        let RevolvedRunOutSection::Triangle(tri) = plans[0].section else {
+            panic!("expected Triangle section");
+        };
+        assert!(
+            tri.iter().all(|p| p.x > 0.0 && p.y.abs() < 1e-9),
+            "profile seam should lie in +X air gap: {tri:?}"
+        );
+
+        let round_plans = plan_revolved(&k, &mut part, &[arc], RunOutKind::Round, &[1.0])?
+            .expect("r = 1.0 round must plan");
+        assert_eq!(round_plans.len(), 1);
+        assert!(matches!(
+            round_plans[0].section,
+            RevolvedRunOutSection::Round { .. }
+        ));
+
+        // 2. Oversize d >= R (1.5) is rejected.
+        assert!(plan_revolved(&k, &mut part, &[arc], RunOutKind::Chamfer, &[1.5])?.is_none());
+        assert!(plan_revolved(&k, &mut part, &[arc], RunOutKind::Chamfer, &[2.0])?.is_none());
+
+        // 3. Central hole of radius 0.8 (> R - d = 0.5) on the end face is rejected.
+        let hole = create_cylinder(&mut k, Point3::new(0.0, 0.0, -1.0), 0.8, 12.0)?;
+        let base_for_hole = make_part(&mut k)?;
+        let mut holed = boolean_difference(&mut k, base_for_hole, hole)?;
+        let h_arc = pick_edge(&k, &holed, Point3::new(-1.5, 0.0, 10.0));
+        assert!(plan_revolved(&k, &mut holed, &[h_arc], RunOutKind::Chamfer, &[1.0])?.is_none());
+        // Smaller hole clearance: d = 0.6 leaves R - d = 0.9 > 0.8 -> plans cleanly.
+        assert!(plan_revolved(&k, &mut holed, &[h_arc], RunOutKind::Chamfer, &[0.6])?.is_some());
+
+        // 4. Protruding flange (R = 3.0) inside the axial band z in [9.2, 9.6] is rejected.
+        let flange = create_cylinder(&mut k, Point3::new(0.0, 0.0, 9.2), 3.0, 0.4)?;
+        let mut flanged = boolean_union(&mut k, part, flange)?;
+        let f_arc = pick_edge(&k, &flanged, Point3::new(-1.5, 0.0, 10.0));
+        assert!(plan_revolved(&k, &mut flanged, &[f_arc], RunOutKind::Chamfer, &[1.0])?.is_none());
+
+        // 5. Coaxial opposite ends on a 2 mm flat-sided rod (R = 1.5, L = 2.0): disjoint 0.6 mm
+        // cutter bands (~0.642 mm each) plan cleanly, while overlapping 1.0 mm bands are rejected.
+        let short_rod = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 1.5, 2.0)?;
+        let short_flat = create_box(&mut k, Point3::new(1.0, -3.0, -1.0), 2.0, 6.0, 4.0)?;
+        let mut short = boolean_difference(&mut k, short_rod, short_flat)?;
+        let bot_arc = pick_edge(&k, &short, Point3::new(-1.5, 0.0, 0.0));
+        let top_arc = pick_edge(&k, &short, Point3::new(-1.5, 0.0, 2.0));
+        let both = plan_revolved(
+            &k,
+            &mut short,
+            &[bot_arc, top_arc],
+            RunOutKind::Chamfer,
+            &[0.6, 0.6],
+        )?
+        .expect("disjoint opposite-end bands on 2 mm rod must plan");
+        assert_eq!(both.len(), 2);
+        assert!(plan_revolved(
+            &k,
+            &mut short,
+            &[bot_arc, top_arc],
+            RunOutKind::Chamfer,
+            &[1.0, 1.0],
+        )?
+        .is_none());
+
         Ok(())
     }
 
