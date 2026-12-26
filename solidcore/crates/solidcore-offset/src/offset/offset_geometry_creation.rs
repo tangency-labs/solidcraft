@@ -8548,24 +8548,49 @@ impl OffsetGeometryCreation {
         else {
             return Ok(None);
         };
-        let mut corners = vec![(vertex, edges.clone())];
+        // the edges that end at the first cut they reach, of which one face is enough to leave
+        // nothing; the creases end at the last
+        let mut first = vec![(vertex, Self::of_kind(&edges, &sides, !convex))];
         for &e in &edges {
             let Some(other) = brep.edge_other_vertex(e, vertex)?.filter(|&v| v != vertex) else {
                 continue;
             };
             let edges = brep.vertex_edges(other)?;
-            corners.push((other, edges.clone()));
+            if edges.len() == 3 {
+                first.push((other, edges));
+                continue;
+            }
             if edges.len() != 4 {
                 continue;
             }
             if let Some(ends) = Self::edge_sides(k, brep, &edges, shell, tan_tol_deg)? {
-                if Self::by_turns(k, brep, executive, other, &edges, &ends, tol)? == ByTurns::Untold
-                {
-                    return Ok(None);
+                match Self::by_turns(k, brep, executive, other, &edges, &ends, tol)? {
+                    ByTurns::Untold => return Ok(None),
+                    ByTurns::Creases(convex) => {
+                        first.push((other, Self::of_kind(&edges, &ends, !convex)));
+                    }
+                    ByTurns::Other => {
+                        // of one edge unlike the three others, the one across from it ends last
+                        let count = ends.iter().filter(|&&(convex, _)| convex).count();
+                        let odd = match count {
+                            1 | 3 => Self::of_kind(&edges, &ends, count == 1).first().copied(),
+                            _ => None,
+                        };
+                        if let Some(odd) = odd {
+                            let faces = brep.edge_faces(odd)?;
+                            let mut beside = vec![odd];
+                            for &e in edges.iter().filter(|&&e| e != odd) {
+                                if brep.edge_faces(e)?.iter().any(|f| faces.contains(f)) {
+                                    beside.push(e);
+                                }
+                            }
+                            first.push((other, beside));
+                        }
+                    }
                 }
             }
         }
-        for (corner, edges) in &corners {
+        for (corner, edges) in &first {
             if let Some(edge) = Self::edge_taken_over(k, brep, executive, *corner, edges, tol)? {
                 return Err(failed(
                     OP_CREASES,
@@ -8577,6 +8602,16 @@ impl OffsetGeometryCreation {
             }
         }
         Ok(Some(convex))
+    }
+
+    /// Not upstream: those of `edges` that are convex (`true`) or concave, by their `sides`
+    /// ([`Self::edge_sides`]).
+    fn of_kind<O: Copy>(edges: &[O], sides: &[(bool, O)], convex: bool) -> Vec<O> {
+        let kinds = edges.iter().zip(sides);
+        kinds
+            .filter(|&(_, &(kind, _))| kind == convex)
+            .map(|(&e, _)| e)
+            .collect()
     }
 
     /// Not upstream: whether four edges meet at `vertex` and its creases are told, or those at
@@ -8728,12 +8763,12 @@ impl OffsetGeometryCreation {
         Ok(false)
     }
 
-    /// Not upstream: an edge of a moved face at `vertex`, one of its `edges`, of which nothing is
-    /// left although the face still has some: the face beside it there, which stays, carried on
-    /// reaches past the place the edge's other end moves to (a wall drafted at its top by more
-    /// than the wall beside it, carried on, lies behind it). The corner would have to go on to
-    /// the edge's other end, a change of topology the offset does not make. `None` where every
-    /// edge keeps a piece, or the whole face goes.
+    /// Not upstream: one of `edges`, those at `vertex` that end at the first cut they reach there, of
+    /// which nothing is left although its moved face still has some: the face beside it there,
+    /// which stays, carried on reaches past the place the edge's other end moves to (a wall
+    /// drafted at its top by more than the wall beside it, carried on, lies behind it). The corner
+    /// would have to go on to the edge's other end, a change of topology the offset does not make.
+    /// `None` where every edge keeps a piece, or the whole face goes.
     ///
     /// # Errors
     ///
