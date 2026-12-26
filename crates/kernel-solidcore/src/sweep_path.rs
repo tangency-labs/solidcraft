@@ -705,4 +705,22 @@ mod tests {
         assert!(crate::sweep_with(&Plane::XY, &holed, &up(10.0), &max).is_ok());
         assert!(SweepOptions::default().is_default());
     }
+
+    /// A quadratic rail tangent to y = 0 at t = 0.5 keeps its exact on-plane sample so
+    /// `rail_crossing` matches the station plane.
+    #[test]
+    fn tangent_quadratic_rail_matches_station_plane() {
+        let span = crate::PathSeg::Bezier(
+            cad_geom::bezier::SpaceBezier::new(&[
+                cad_geom::bezier::HPoint::weighted(Vec3::new(0.0, 1.0, 0.0), 1.0),
+                cad_geom::bezier::HPoint::weighted(Vec3::new(5.0, -1.0, 0.0), 1.0),
+                cad_geom::bezier::HPoint::weighted(Vec3::new(10.0, 1.0, 0.0), 1.0),
+            ])
+            .unwrap(),
+        );
+        let rail = crate::path_polyline_at_planes(&[span], &[(Vec3::ZERO, Vec3::Y)]).unwrap();
+        assert!(rail.iter().any(|p| p.y == 0.0), "missing exact y == 0 sample: {rail:?}");
+        let (hit, _) = super::rail_crossing(&rail, Vec3::ZERO, Vec3::Y, (0, 0.0), 1e-3).expect("tangent contact must match station plane");
+        assert!(hit.y.abs() < 1e-12 && (hit.x - 5.0).abs() < 1e-12, "{hit:?}");
+    }
 }

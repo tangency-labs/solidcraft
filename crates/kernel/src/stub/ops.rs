@@ -864,6 +864,14 @@ pub fn path_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
     refused("path polyline")
 }
 
+/// [`path_polyline`] with exact interior crossings on `planes`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_polyline_at_planes(_path: &[PathSeg], _planes: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>> {
+    refused("path polyline")
+}
+
 /// The least and the most of `to`'s level above `sketch` less `from`'s over the profiles' outer
 /// loops (`solidcore_ops::prism::plane_gap`).
 ///
@@ -2062,6 +2070,14 @@ pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails
     refused("loft shown")
 }
 
+/// Whether each of `rails` meets each of `sections` (`crate::loft_rails_meet`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_rails_meet(_sections: &[(Plane, Vec<Seg2>)], _rails: &[Vec<Vec3>]) -> Result<()> {
+    refused("loft rails meet")
+}
+
 /// `crate::fillet` of `radius`, each edge whose round is too large for its faces tapered to
 /// fit instead, with the taper each edge took (`None`: the constant round).
 ///
@@ -2239,6 +2255,14 @@ pub fn point_path_outline(_path: &PointPath) -> Result<Vec<SpaceLoftPoint>> {
 #[must_use]
 pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
+}
+
+/// [`point_path_points`] with exact interior crossings on `planes`.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn point_path_points_at_planes(_path: &PointPath, _planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+    unanswered("point_path_points_at_planes", Vec::new())
 }
 
 /// The path as segments, each spline span exactly.

@@ -418,10 +418,10 @@ pub fn seg_chords(s: &Seg2, tol: f64) -> f64 {
     }
 }
 
-/// Points along the segment from its start to its end, every chord within `tol` of it.
-pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
-    if let Seg2::Line { a, b } = *s {
-        return vec![a, b];
+/// Number of uniform chord steps along the segment that keep every chord within `tol` of it.
+pub fn seg_polyline_steps(s: &Seg2, tol: f64) -> usize {
+    if matches!(*s, Seg2::Line { .. }) {
+        return 1;
     }
     let tol = if let Seg2::Arc { radius, .. } = *s {
         tol.max(radius.abs() * 1e-6)
@@ -429,7 +429,15 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
         tol
     }
     .max(1e-9);
-    let n = (seg_chords(s, tol).ceil() as usize).clamp(2, 4096);
+    (seg_chords(s, tol).ceil() as usize).clamp(2, 4096)
+}
+
+/// Points along the segment from its start to its end, every chord within `tol` of it.
+pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
+    if let Seg2::Line { a, b } = *s {
+        return vec![a, b];
+    }
+    let n = seg_polyline_steps(s, tol);
     (0..=n)
         .map(|i| seg_point_at(s, i as f64 / n as f64))
         .collect()

@@ -1997,10 +1997,16 @@ fn smlib_sweep(
 /// The path as a polyline: its first point, then each segment's points (arcs within 0.01 mm of
 /// their chords).
 pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
+    path_polyline_at_planes(path, &[])
+}
+
+/// [`path_polyline`], also inserting exact interior crossing points where curved segments meet
+/// any plane `(origin, normal)` in `planes` (#35852).
+pub fn path_polyline_at_planes(path: &[PathSeg], planes: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>> {
     let first = path.first().map(PathSeg::start).ok_or_else(|| KernelError::Invalid("the path needs 1…1000 segments".into()))?;
     let mut pts = vec![first];
     for seg in path {
-        pts.extend(seg.points_after_start(1e-2));
+        pts.extend(seg.points_after_start_at_planes(1e-2, planes));
     }
     Ok(pts)
 }

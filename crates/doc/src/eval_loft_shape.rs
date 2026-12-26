@@ -704,6 +704,21 @@ fn handles_of(
     Ok(LoftHandles { sections: outlines, connectors, ends, proposed, problems })
 }
 
+/// The guide rails as the loft through `sections` follows them, so its handles show the pairing it
+/// is built with: chosen as the body's are ([`super::along_rails`]), by whether they meet the
+/// sections. Rails that miss a section either way, which the loft refuses, as they are sampled.
+fn rails_as_built(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], component: u64, sections: &[ShapeSection]) -> Result<Vec<Vec<Vec3>>> {
+    let start = sections.first().and_then(|s| s.segs.first().map(|seg| s.ss.plane.to_world(seg.start())));
+    let Some(start) = start.filter(|_| !rails.is_empty()) else { return Ok(Vec::new()) };
+    let planes: Vec<_> = sections.iter().map(|s| super::rail_plane(&s.ss.plane)).collect();
+    let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
+    let met = super::along_rails(doc, st, rails, component, start, &planes, |rails| {
+        kernel::loft_rails_meet(&secs, &rails)?;
+        Ok(rails)
+    });
+    met.or_else(|_| super::rail_polylines(doc, st, rails, component, start, &[]))
+}
+
 /// What the app draws to edit the shape of a loft described by `kind` (a [`FeatureKind::Loft`] or
 /// [`FeatureKind::SurfaceLoft`], as a feature stores it or as its command would make it) in
 /// `component`, read against the model `st`: every section's outline, every connector the loft
@@ -742,10 +757,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
-            let rails = match sections.first().and_then(|s| s.segs.first().map(|seg| s.ss.plane.to_world(seg.start()))) {
-                Some(start) if !rails.is_empty() => super::rail_polylines(doc, st, rails, component, start)?,
-                _ => Vec::new(),
-            };
+            let rails = rails_as_built(doc, st, rails, component, &sections)?;
             // The frames of the loft as it is built: through the outlines, without rails (a loft
             // with holes or rails takes no end angle, and has none).
             let plain = rails.is_empty() && !holes;
@@ -805,10 +817,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
-            let rails = match sections.first().and_then(|s| s.segs.first().map(|seg| s.ss.plane.to_world(seg.start()))) {
-                Some(start) if !rails.is_empty() => super::rail_polylines(doc, st, rails, component, start)?,
-                _ => Vec::new(),
-            };
+            let rails = rails_as_built(doc, st, rails, component, &sections)?;
             // The frames of the sheet as it is built, through the same sections and rails.
             let fit = super::kernel_rail_fit(*rail_fit);
             let (frame_joins, frame_rails) = (joins.clone(), rails.clone());

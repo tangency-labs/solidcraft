@@ -79,9 +79,46 @@ pub fn piece_spans(piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 /// The path as one polyline: the first piece's points, then each next piece's after its first
 /// (where the one before ended).
 pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
+    point_path_points_at_planes(path, &[])
+}
+
+/// [`point_path_points`], also inserting exact interior crossing points where curved pieces meet
+/// any plane `(origin, normal)` in `planes` (#35852).
+pub fn point_path_points_at_planes(path: &PointPath, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+    if planes.is_empty() {
+        let mut chain: Vec<Vec3> = Vec::new();
+        for p in &path.pieces {
+            let pts = piece_points(p);
+            if chain.is_empty() {
+                chain = pts;
+            } else {
+                chain.extend(pts.into_iter().skip(1));
+            }
+        }
+        return chain;
+    }
     let mut chain: Vec<Vec3> = Vec::new();
     for p in &path.pieces {
-        let pts = piece_points(p);
+        let pts = match p {
+            PointPiece::Polyline(_) => piece_points(p),
+            PointPiece::Spans(segs) => {
+                let mut out: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
+                for s in segs {
+                    out.extend(s.points_after_start_at_planes(1e-2, planes));
+                }
+                out
+            }
+            PointPiece::Spline { .. } => match piece_spans(p) {
+                Ok(Some(spans)) if spans.iter().any(|s| planes.iter().any(|&(o, n)| !s.plane_crossings(o, n).is_empty())) => {
+                    let mut out: Vec<Vec3> = spans.first().map(PathSeg::start).into_iter().collect();
+                    for s in &spans {
+                        out.extend(s.points_after_start_with_steps_at_planes(catmull_rom::SPAN_SAMPLES, 1e-2, planes));
+                    }
+                    out
+                }
+                _ => piece_points(p),
+            },
+        };
         if chain.is_empty() {
             chain = pts;
         } else {
