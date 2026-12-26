@@ -10484,6 +10484,54 @@ mod tests {
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[0, 10, 5]], "distance": built}));
     }
 
+    /// A tube of radius 10, 20 high, trimmed by the sheet x = 0 to its half x > 0 (#38414).
+    fn half_tube(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "Ring", "curves": ["c1"], "distance": 20, "body_name": "Tube"}));
+        upright(s, "Cut", [[0, -15], [0, 15]]);
+        run(s, "surface.trim", json!({"body": "Tube", "with": "Cut", "keep": [10, 0, 10], "keep_with": [0, 12, 10]}));
+    }
+
+    /// A flat sheet standing 20 high on the line `points`.
+    fn upright(s: &mut Session, name: &str, points: [[i32; 2]; 2]) {
+        let sketch = format!("{name} line");
+        run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        run(s, "sketch.line", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": sketch, "curves": ["l1"], "distance": 20, "body_name": name}));
+    }
+
+    /// #38414: the half tube's side at (0, -10) up to x = -9 goes asin 0.9 round, the area
+    /// 10 · 20 (π + asin 0.9) = 852.2726. The trim left it half a turn, 10 π = 31.416, which
+    /// reaches neither y = -20 nor x = -11: both are refused as past a full turn, naming the
+    /// distance that fits, at which it builds: 20 (10 π + that).
+    #[test]
+    fn extend_a_trimmed_tube_up_to_a_target_past_its_turn_names_why() {
+        let turn = 10.0 * std::f64::consts::PI;
+        let mut s = Session::default();
+        half_tube(&mut s);
+        let ask =
+            |origin: [i32; 3], normal: [i32; 3]| json!({"body": "Tube", "edges": [[0, -10, 10]], "up_to": {"origin": origin, "normal": normal}});
+        run(&mut s, "surface.extend", ask([-9, 0, 0], [1, 0, 0]));
+        let want = 200.0 * (std::f64::consts::PI + 0.9f64.det_asin());
+        assert!((area(&s, "Tube") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "Tube"));
+        run(&mut s, "edit.undo", json!({}));
+        let before = s.doc.features.len();
+        for (origin, normal) in [([0, -20, 0], [0, 1, 0]), ([-11, 0, 0], [1, 0, 0])] {
+            let e = s.execute("surface.extend", &ask(origin, normal)).unwrap_err().to_string();
+            assert!(e.contains("can't reach the target") && e.contains("past a full turn"), "{e}");
+            let fits = solidcraft_kernel::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+            assert!(fits <= turn && turn - fits < 1e-3, "{e}");
+            assert_eq!(s.doc.features.len(), before);
+            run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [[0, -10, 10]], "distance": fits}));
+            let want = 20.0 * (turn + fits);
+            assert!((area(&s, "Tube") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "Tube"));
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
     /// A sphere's band, latitudes -45° to 45° (R 10) over half a turn about y: its edge at
     /// y = 5 √2 extended up to the plane y = 9.5 grows along the meridians, the band then
     /// 100 π (0.95 + sin 45°) = 520.5893; up to y = 11, past the pole at y = 10, it is refused
@@ -11313,6 +11361,22 @@ mod tests {
         let l = &st.body("Floor").unwrap().body;
         assert_eq!((l.face_count(), l.edge_count()), (2, 7));
         assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "{}", area(&s, "Floor"));
+    }
+
+    /// The half tube of [`half_tube`] never comes to the flat sheet on y = -20 however far round
+    /// it goes: with `extend` the trim is refused for that, naming the 10 π = 31.416 that fits
+    /// before the tube meets itself (#38414).
+    #[test]
+    fn mutual_trim_says_a_trimmed_tube_would_wrap_past_its_turn() {
+        let turn = 10.0 * std::f64::consts::PI;
+        let mut s = Session::default();
+        half_tube(&mut s);
+        upright(&mut s, "Stop", [[-30, -20], [30, -20]]);
+        let ask = json!({"body": "Tube", "keep": [10, 0, 10], "with": "Stop", "keep_with": [0, -20, 10], "extend": true});
+        let e = s.execute("surface.trim", &ask).unwrap_err().to_string();
+        assert!(e.contains("can't be extended to meet the other one") && e.contains("past a full turn"), "{e}");
+        let fits = solidcraft_kernel::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+        assert!(fits <= turn && turn - fits < 1e-3, "{e}");
     }
 
     /// A 10 x 6 sheet in XY with a slit 0.4 wide (x = 5 to 5.4) and 3 deep running in from its

@@ -3030,13 +3030,24 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "picked edges"));
             }
             s.flush_deferred_edits();
-            nf.edge_names = solidcraft_doc::sheet::sheet_edge_names_for(
-                &s.doc,
-                &s.model.state_before(id),
-                body,
-                nf.component,
-                &solidcraft_doc::plain(&points(a)),
-            );
+            let before = s.model.state_before(id);
+            let mut names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &before, body, nf.component, &solidcraft_doc::plain(&points(a)));
+            // A point sent as it was saved means the pick's own edge while that edge is there, as
+            // for the window (#31498): another edge may lie at the point by now.
+            if let FeatureKind::SheetFlange { body: was, .. } = &f.kind
+                && body == was
+            {
+                for (name, point) in names.iter_mut().zip(points(a)) {
+                    let saved = b.iter().position(|w| w.point.0.dist(point.0) < 1e-9).and_then(|k| f.edge_names.get(k));
+                    if let Some(saved) = saved.filter(|n| {
+                        let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
+                        !n.is_empty() && on.any(|m| solidcraft_doc::naming::find_edge(m, n, point.0).is_ok())
+                    }) {
+                        *name = saved.clone();
+                    }
+                }
+            }
+            nf.edge_names = names;
         }
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
@@ -3351,6 +3362,26 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         s.pending_joint_bases = pending_bases;
+    }
+    // An extrude's To or From point sent again as it was saved may lie on no face by now, the part
+    // having changed size: it still means the face it was saved on. A point on another face picks
+    // that one (#16661).
+    if matches!(nf.kind, FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. })
+        && nf.face_names.iter().any(String::is_empty)
+        && !f.plain_face_names
+        && !f.piece_face_names
+    {
+        s.flush_deferred_edits();
+        let before = s.model.state_before(id);
+        let old = f.kind.face_points();
+        for (name, point) in nf.face_names.iter_mut().zip(nf.kind.face_points()) {
+            let saved = old.iter().position(|w| w.dist(point) < 1e-9).and_then(|k| f.face_names.get(k));
+            if name.is_empty()
+                && let Some(saved) = saved.filter(|n| !n.is_empty() && solidcraft_doc::naming::locate_face(&before, n, point).is_some())
+            {
+                name.clone_from(saved);
+            }
+        }
     }
     if set.get("param_names").is_none() {
         // Allocate before replacing the feature so even a name removed in this edit is still taken.
