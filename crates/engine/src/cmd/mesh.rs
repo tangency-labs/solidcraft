@@ -23,6 +23,10 @@ const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::n
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
 
+/// Why the section at the stack's end has no slab, in a reply's `skipped`: every stack that
+/// reaches its end has it, so the window does not report it.
+pub const SECTION_STACK_END: &str = "the stack's end: drawn, not extruded";
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("mesh.convert", "Convert Mesh", crate::checked!("mesh.convert", convert)).begins_edit()
         .icon("import")
@@ -356,7 +360,7 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
         let mut number = 0usize;
         for (sketch, i) in &made {
             let Some(mut height) = heights.get(*i).copied().flatten() else {
-                skipped.push(SkippedSection { sketch: *sketch, reason: "the stack's end: drawn, not extruded".into() });
+                skipped.push(SkippedSection { sketch: *sketch, reason: SECTION_STACK_END.into() });
                 continue;
             };
             if let (Some(at), Some(next)) = (offsets.get(*i), offsets.get(i + 1))

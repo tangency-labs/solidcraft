@@ -64,13 +64,14 @@ use solidcore::topology::brep::validation::{
     check_brep_scoped, validate_and_update_tolerances, CheckLevel, ValidityScope,
 };
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
+use solidcore::topology::edgeuse::p3::has_very_long_edges;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
 use solidcore::EntityRef;
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
+use crate::body::{finish, finish_under, give_missing_trims, Body, Contract, Expect, Proof};
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
@@ -155,8 +156,26 @@ pub fn stitch_uncovered(body: Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_with(body, how)
 }
 
+/// [`stitch`] of the faces a file's import read. In a part that [`has_very_long_edges`], the trims
+/// of the long ones are held to their edges by a sampled distance, not a proved one
+/// ([`Kernel::with_long_trims_sampled`]), and the sewn body gets the trims it lacks in the same
+/// way, which its record would otherwise prove one by one. Any other body is sewn as [`stitch`]
+/// sews it.
+///
+/// # Errors
+/// Those of [`stitch`].
+#[allow(clippy::needless_pass_by_value)]
+pub fn stitch_imported(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    let how = How {
+        imported: true,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
+}
+
 /// How [`stitch_with`] sews.
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // independent switches of the sewing
 struct How {
     /// The distance vertices and edges are paired within.
     tolerance: f64,
@@ -167,6 +186,8 @@ struct How {
     /// Sew seams again whose sheets run on into each other facing opposite ways
     /// ([`with_smooth_seams_joined`]).
     sheets: bool,
+    /// The faces are a file's ([`stitch_imported`]), with very long edges among theirs.
+    imported: bool,
 }
 
 impl How {
@@ -177,6 +198,7 @@ impl How {
             cover: true,
             requested: false,
             sheets: false,
+            imported: false,
         }
     }
 }
@@ -196,27 +218,41 @@ fn stitch_with(body: Body, how: How) -> Result<(Body, bool)> {
         ));
     }
     run_taking("SmBrep::StitchFaces", &[("body", &body)], |k| {
-        let b = std::mem::replace(&mut *body.lock(), Brep::new());
-        // the sheets as they came, to sew again: two alone share no seam with a third
-        let unsewn = if how.sheets && b.face_list().len() > 2 {
-            unless_stopped(brep_copy_mapped(k, &b))?
+        if how.imported && has_very_long_edges(&body.lock())? {
+            k.with_long_trims_sampled(|k| taken_sewn(k, &body, how))
         } else {
-            None
-        };
-        let mut sewn = match sewn(k, b, how, &[])? {
-            Ok(sewn) => sewn,
-            Err(e) => return Ok(Err(e)),
-        };
-        if let Some((unsewn, copies)) = unsewn {
-            // a sewing tried and given up is no refusal of this one
-            let noted = note();
-            sewn = with_smooth_seams_joined(k, sewn, &unsewn, &copies, how)?;
-            note_back(noted);
+            let how = How {
+                imported: false,
+                ..how
+            };
+            taken_sewn(k, &body, how)
         }
-        let (b, lamina) = sewn;
-        let closed = lamina == 0 && is_manifold_solid(&b)?;
-        Ok(Ok((Body::new(b), closed)))
     })?
+}
+
+/// [`stitch_with`]'s work on `body`'s B-rep, which it takes; the outer error is the kernel's, the
+/// inner one the stitch's refusal.
+fn taken_sewn(k: &mut Kernel, body: &Body, how: How) -> solidcore::Result<Out<(Body, bool)>> {
+    let b = std::mem::replace(&mut *body.lock(), Brep::new());
+    // the sheets as they came, to sew again: two alone share no seam with a third
+    let unsewn = if how.sheets && b.face_list().len() > 2 {
+        unless_stopped(brep_copy_mapped(k, &b))?
+    } else {
+        None
+    };
+    let mut sewn = match sewn(k, b, how, &[])? {
+        Ok(sewn) => sewn,
+        Err(e) => return Ok(Err(e)),
+    };
+    if let Some((unsewn, copies)) = unsewn {
+        // a sewing tried and given up is no refusal of this one
+        let noted = note();
+        sewn = with_smooth_seams_joined(k, sewn, &unsewn, &copies, how)?;
+        note_back(noted);
+    }
+    let (b, lamina) = sewn;
+    let closed = lamina == 0 && is_manifold_solid(&b)?;
+    Ok(Ok((Body::new(b), closed)))
 }
 
 /// `b` glued, closed onto shared edges where that closes a space, and its faces oriented; the
@@ -231,6 +267,7 @@ fn sewn(
         tolerance,
         cover,
         requested,
+        imported,
         ..
     } = how;
     let outcome = if !join_first.is_empty() {
@@ -258,6 +295,9 @@ fn sewn(
     });
     if let Err(e) = oriented {
         return Ok(Err(status(e)));
+    }
+    if imported {
+        give_missing_trims(k, &mut b)?;
     }
     if cover {
         if let Err(e) = cover_widest_tolerance(k, &mut b) {
