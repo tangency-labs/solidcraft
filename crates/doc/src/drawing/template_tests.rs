@@ -173,6 +173,7 @@ fn a_lost_property_a_formats_note_reads_comes_back() {
         wrap_mm: None,
         align: None,
         branches: Vec::new(),
+        leaders: Vec::new(),
         hardware: None,
         format: true,
     };

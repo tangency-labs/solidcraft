@@ -8,6 +8,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use solidcraft_doc::drawing::note::LeaderShape;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 
 use super::drawing_dimension::{ArrowResult, CandidateResult, CornerParam, EdgeParam};
@@ -116,6 +117,45 @@ pub enum BranchParam {
     Corner(CornerParam),
 }
 
+/// The line a leader draws through its points.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderShapeParam {
+    /// A straight piece from each point to the next.
+    Straight,
+    /// One smooth curve through the same points.
+    Curve,
+}
+
+impl From<LeaderShapeParam> for LeaderShape {
+    fn from(shape: LeaderShapeParam) -> Self {
+        match shape {
+            LeaderShapeParam::Straight => LeaderShape::Straight,
+            LeaderShapeParam::Curve => LeaderShape::Curve,
+        }
+    }
+}
+
+/// How one of a note's leaders runs from its arrow to its text. What isn't given stays as it is: a new
+/// leader is straight, with no bend.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct LeaderParam {
+    /// Which leader: 0 is the anchor's, and the branches' follow in order from 1.
+    #[serde(default)]
+    pub leader: usize,
+    /// Up to 4 points it runs through, in order from its arrow to its text, each in millimetres of paper
+    /// from the note's `at`, so they move with the text. An empty list takes its bends out.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<[f64; 2]>")]
+    pub bends: Option<Vec<[f64; 2]>>,
+    /// `straight` (a new leader's) or `curve`: one smooth curve through the same points.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "LeaderShapeParam")]
+    pub shape: Option<LeaderShapeParam>,
+}
+
 /// What `drawing.note.add` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -142,6 +182,9 @@ pub struct AddParams {
     /// More leaders, for a note on a view: 16 leaders in all, its anchor's included.
     #[serde(default)]
     pub branches: Vec<BranchParam>,
+    /// How its leaders run, each named once: one not named is straight, with no bend.
+    #[serde(default)]
+    pub leaders: Vec<LeaderParam>,
     /// Where an edge anchor's leader ends on the edge: `middle` (the default) or `picked`, the
     /// edge's `point`. Branches end on their edges' middles.
     #[serde(default)]
@@ -192,6 +235,11 @@ pub struct NoteSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BranchesSet")]
     pub branches: Option<BranchesSet>,
+    /// How its leaders run, each named once, by their numbers once `branches` is done; one not named
+    /// stays as it is.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<LeaderParam>")]
+    pub leaders: Option<Vec<LeaderParam>>,
 }
 
 /// The branches an edit takes out and adds, as a dimension set's targets edit does.
@@ -280,8 +328,8 @@ pub struct NoteResult {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NoteLayoutResult {
     /// Each leader found, in order (its anchor's first, then its branches'): from its arrow's tip
-    /// through its elbow to its end by the text, its landing included, before the arrowhead stops its
-    /// line at its base.
+    /// through its bends and its elbow to its end by the text, its landing included, before the arrowhead
+    /// stops its line at its base. A curved one runs smoothly through the same points.
     pub leaders: Vec<Vec<[f64; 2]>>,
     /// Each leader's arrowhead, in the same order.
     pub arrows: Vec<ArrowResult>,

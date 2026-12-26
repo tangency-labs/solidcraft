@@ -94,6 +94,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         wrap_mm: None,
         align: Some(HAlign::Left),
         branches: Vec::new(),
+        leaders: Vec::new(),
         hardware: Some(hole),
         format: false,
     };
