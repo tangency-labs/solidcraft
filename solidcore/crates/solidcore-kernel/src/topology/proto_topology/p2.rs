@@ -2957,8 +2957,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// ([`ProtoTopologyManager::create_vertex_definition`], which may compute the
     /// classifications' parameters) listed at `pv`, whose position becomes the average
     /// of its definitions' and whose tolerance grows to the objects' zone tolerances.
-    /// Not upstream (#38419): a new one between two crossings of an edge and a face replaces
-    /// their definitions. Returns the definition and whether it was created.
+    /// Not upstream (#38419): a new one that lies between two crossings of an edge and a face, and
+    /// could share the definition of each, takes the place of both. Returns the definition and
+    /// whether it was created.
     ///
     /// # Errors
     ///
@@ -2988,7 +2989,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // cannot be evaluated there) measures no distance to tell two crossings apart by: the
         // first matching definition stands for it, as before #33617.
         let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
-        // the definitions of two crossings that the point stands between, which it replaces
+        // the definitions of the two crossings that the point takes the place of
         let mut split = Vec::new();
         if !matching.is_empty() {
             let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
@@ -3030,22 +3031,36 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         closest = Some((dist, vd));
                     }
                 }
-                // Not upstream (#38419): a point that could share the definition of each of two
-                // crossings stands between them, where the edge grazes the face. Met first, it
-                // holds both. Met last, it joined the one rounding made the nearer and moved it
-                // there: the edge's piece between the crossings then began and ended on one
-                // vertex, and split the face where nothing divides it. So it replaces both, as
-                // if met first.
-                let edge_and_face = matches!(
-                    (pc1.point_class(), pc2.point_class()),
-                    (PointClassType::Edge, PointClassType::Face)
-                        | (PointClassType::Face, PointClassType::Edge)
-                );
-                if known
-                    || !edge_and_face
-                    || split.len() < 2
-                    || self.seam_straddles().iter().any(|s| split.contains(&s.vd))
-                {
+                // Not upstream (#38419): the point lies between two crossings of the edge and the
+                // face, too far apart to share a definition, and could share each one's. Met
+                // first, it would have taken in both. Met last, it joined the one rounding made
+                // the nearer and moved it there: a piece of the edge then began and ended on one
+                // vertex and split the face where nothing divides it. So it takes their place, as
+                // if met first. That is not where the vertex ends up: `resolve_proto_edge` moves
+                // this definition to one crossing and makes another at the other, and the body
+                // keeps one vertex, at one of the two, whose tolerance covers the other. A
+                // definition that took two crossings' place is not replaced in turn, so none
+                // moves on step by step.
+                let between = match (split.as_slice(), pc1.point_class(), pc2.point_class()) {
+                    (
+                        &[a, b],
+                        PointClassType::Edge | PointClassType::Face,
+                        PointClassType::Edge | PointClassType::Face,
+                    ) if !known && pc1.point_class() != pc2.point_class() => {
+                        let (a, b) = (self.vd_ref(a)?, self.vd_ref(b)?);
+                        !a.joins_crossings()
+                            && !b.joins_crossings()
+                            && within_tolerance_of_segment(
+                                new_pos,
+                                a.position(),
+                                b.position(),
+                                new_tol,
+                            )
+                            && !self.seam_straddles().iter().any(|s| split.contains(&s.vd))
+                    }
+                    _ => false,
+                };
+                if !between {
                     split.clear();
                 }
                 if !split.is_empty() {
@@ -3072,6 +3087,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // add VertexDef to ProtoVertex list
         self.pv_attach_vertex_def(pv, vd)?;
+        if !split.is_empty() {
+            self.vertex_def_mut(vd)
+                .ok_or(dangling("vertex definition is deleted"))?
+                .set_joins_crossings();
+        }
         for old in split {
             let def = self.vd_ref(old)?;
             let [mut old1, mut old2] = [1, 2].map(|which| *def.brep_point_classif(which));
