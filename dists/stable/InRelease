@@ -5,35 +5,35 @@ Acquire-By-Hash: yes
 Architectures: amd64 arm64
 Codename: stable
 Components: main
-Date: Fri, 25 Dec 2026 15:23:34 +0000
+Date: Sat, 26 Dec 2026 01:42:24 +0000
 Description: SolidCraft, open-source parametric 3D CAD (stable)
 Label: SolidCraft
 Origin: SolidCraft
 Suite: stable
 MD5Sum:
- 99a89d08078167ab8965f90502c452d0            16231 main/binary-amd64/Packages
- 08880ff17023cd7a085cb1f7dbc2cf5d             3538 main/binary-amd64/Packages.gz
- ce1b9c3c87867cc09fbf9902a3903999            16246 main/binary-arm64/Packages
- 27f5afbe77b0bfd6d0e0b35fb7dd9227             3542 main/binary-arm64/Packages.gz
+ 4a3fd2b973b08687910487e82e45dab2            17311 main/binary-amd64/Packages
+ db371eda50426307059d56ae1869ae13             3736 main/binary-amd64/Packages.gz
+ 23cac6659d0d738c0eea2d341c26434b            17327 main/binary-arm64/Packages
+ deabe395840ca8eab79ad7450deca7cc             3737 main/binary-arm64/Packages.gz
 SHA1:
- c504f429245621ac68a2213f67b1cf71d5478ded            16231 main/binary-amd64/Packages
- 5c163bab930d00a506818e81abdc5b95808906a3             3538 main/binary-amd64/Packages.gz
- 9e17170ca8eed6a3d8ba7d2faac189130f694b28            16246 main/binary-arm64/Packages
- a7e2184d1d493f061d24dc44830d9ff23439d7c8             3542 main/binary-arm64/Packages.gz
+ c537e5949fe4852b9cb60f6575b62f78feb7acc5            17311 main/binary-amd64/Packages
+ bbbe097fda752a2c3824f7ee479c6a55161bbdf5             3736 main/binary-amd64/Packages.gz
+ d33dc0d081fafe19e3a50c7149a4ff43b205d70d            17327 main/binary-arm64/Packages
+ 50cd89ef96863eb3a2f663a7017a92b52ce3f111             3737 main/binary-arm64/Packages.gz
 SHA256:
- e1cd23c9ecea08f557c79fb7ea42a087ab30f6243b204f0ae11b25c77c78d595            16231 main/binary-amd64/Packages
- 66e46d21ea6ab46764ab6f31be8629a88c1ce328c768adb37b743067e52cc5c5             3538 main/binary-amd64/Packages.gz
- 2788b9fd542d4a65bb324bfd97174ab1eb79176630cf48e918e4bd79c59c0eda            16246 main/binary-arm64/Packages
- 63a8ca7952f606ee7dca7a60d1f657ffe0fd0259a46ac6e1ca86699731a850cc             3542 main/binary-arm64/Packages.gz
+ 3cc35baad8d4282eee1980005ee37c6734bbc711dd4a4757a4f198c4a3825021            17311 main/binary-amd64/Packages
+ d0a54d95ff8898240dd3e3c1bece43532c7ee6347ee4bc2f466c773814552be5             3736 main/binary-amd64/Packages.gz
+ ee7f37295ab45a09c037aad70edf217a35a5b287deeb67a3d9beafcb040fd3bb            17327 main/binary-arm64/Packages
+ 2c6ecbac4bbbd98b37073ed56be3f32a144724dba2a3af1e7ae6a52fcdad4f2c             3737 main/binary-arm64/Packages.gz
 SHA512:
- f4528f8da3221140f502596288e99ae115976f3a73e0860cf06c6f76469bd5a9ea29630e07c51e9c033fe48eb096356298d341f8142e0c11c54f1734928b8343            16231 main/binary-amd64/Packages
- 4dc9bbce166abcb5ca1058897a32543cbba96d6b5da5f3a9b2f0ce0a98f2d781de42d22e1e1a476287a696f109f771ced06de2393ba79cd3699cb5ed7f224636             3538 main/binary-amd64/Packages.gz
- 749501f4ce3e0197f98dae1fe1b875d22ef4bd915be40043869d527ffd312eb69a71c0c5e40e8036966993b7024fd3aee1d6b8ef23a1dbe604f902007cedb487            16246 main/binary-arm64/Packages
- 4d7c869d891df1af8ba3a737bce6a713789cd92160cb909e4f81c09c331813067737cdef6c3db9510fe84a5c902791b5ae752f88fbfc0d2c081af4f06e148920             3542 main/binary-arm64/Packages.gz
+ 61b2e2c05be990d4c6802ee34d53af830eb49a0930542f089bf676cd0d0824e6c2c9b41aa13c3683f3d96ff3cb073bfcc61afa99971c3a8457d68efddb655a97            17311 main/binary-amd64/Packages
+ f007c575eb2be41ec9b5da9018412bc6cf4bbc10983d172adda9c8d4316b21eb200d7b566c9c5d4188a651a6b1f7877506a32ef4ca9d30e10841968660621a14             3736 main/binary-amd64/Packages.gz
+ 42e5028a93a6d4b38cebd913b0de6fcaa7f08c6f54eb860b5c5cd483e0a98908381c2c73667188b305cc8643b249c7d5160b3cc776d5b551041ab8889bfee089            17327 main/binary-arm64/Packages
+ 55cfcb1a0761270524e71e4b58834b3581d5c506c02b2ff43bda2e676c5446824c730dab2a1de13e802410151aefb5eec5d32366eff79168b40a41dc87bde6d3             3737 main/binary-arm64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQQ1HfbnT8B3IEIHbjz9Jj+V/LjAGgUCay6KdwAKCRD9Jj+V/LjA
-GjpmAP4m3ZP/w8KS23Me3K39xrK2GHXupdQSqFCsZnCMtB5mJQEAuya3S3WwE7zN
-mXl0xodsRUTxyy59TpArQdwcRZ5w2Qw=
-=QVYa
+iHUEARYKAB0WIQQ1HfbnT8B3IEIHbjz9Jj+V/LjAGgUCay8bgQAKCRD9Jj+V/LjA
+GpARAQDhvLoT0lyFEbNsC/CvdEkcTz+XA7KqUJ0mqFma6O+iWAEA7rLW20XjJOy3
+a19OqidbbzyYfLH0q0rSD6E2tk0Xwg0=
+=XCZL
 -----END PGP SIGNATURE-----
