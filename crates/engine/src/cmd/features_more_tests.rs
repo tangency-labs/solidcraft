@@ -14070,6 +14070,44 @@ fn a_groin_round_builds_where_its_refined_skin_is_refused() {
     }
 }
 
+/// A square lofted to a circle, its side edges rounded: rounds that touch the walls beside them and
+/// narrow to a point at the circle. Its flat bottom moves in with Offset Face, and the part is the one
+/// cut off at that height. Of the three only the second moved before rounds were refined at their
+/// point.
+#[test]
+fn the_bottom_of_a_loft_with_rounds_to_a_point_moves_in() {
+    for (half, height, radius, by) in [(12., 30., 0.8, 0.5), (48., 72., 1.6, 0.8), (192., 288., 3.2, 3.2)] {
+        let rounded = || {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}));
+            run(&mut s, "sketch.line", json!({"points": [[half, half], [-half, half], [-half, -half], [half, -half], [half, half]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": height, "name": "T"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": half}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.loft", json!({"sections": [{"sketch": "B"}, {"sketch": "T"}], "operation": "new", "body_name": "A"}));
+            // A tenth of the way from the square's corner to the circle.
+            let at = half * (0.9 + 0.1 * std::f64::consts::FRAC_1_SQRT_2);
+            let edges: Vec<[f64; 3]> = [[at, at], [-at, at], [-at, -at], [at, -at]].iter().map(|[x, y]| [*x, *y, height / 10.]).collect();
+            run(&mut s, "solid.fillet", json!({"body": "A", "edges": edges, "radius": radius, "tangent_chain": false}));
+            s
+        };
+        let measured = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({}));
+            assert_eq!(m["body_count"], 1, "{half}: {m}");
+            m["total"]["volume_mm3"].as_f64().unwrap()
+        };
+        let mut moved = rounded();
+        run(&mut moved, "solid.offset_face", json!({"body": "A", "faces": [[0, 0, 0]], "distance": -by}));
+        let mut cut = rounded();
+        let wide = 4. * half;
+        let slab = json!({"corner": [-wide / 2., -wide / 2., -1], "length": wide, "width": wide, "height": 1. + by, "operation": "cut", "targets": ["A"]});
+        run(&mut cut, "solid.box", slab);
+        let (moved, cut) = (measured(&mut moved), measured(&mut cut));
+        assert!(rel(moved, cut) < 1e-9, "{half}: {moved} {cut}");
+    }
+}
+
 /// Regression for #34786 review: a cylinder (r = 4, h = 11.5) split in half along Y and painted
 /// red on the seam-crossing half in 0.70.0 saved only one of its two seam pieces
 /// (`F1:side#[F3:split:left]#2`). Opening it must colour the whole painted half across the
