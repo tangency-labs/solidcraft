@@ -3571,7 +3571,7 @@
   "prefs.browser_hover_shows_origin": "მოდელის ხეში მაჩვენებლის ქვეშ მყოფი სათავის ელემენტის ჩვენება",
   "prefs.browser_hover_shows_origin_help": "მოდელის ხეში სათავის სიბრტყეზე, ღერძზე ან წერტილზე მაჩვენებლის მიტანა მას ხედში აჩვენებს, დამალულის შემთხვევაშიც. გამორთული: ნათდება მხოლოდ უკვე ნაჩვენები სათავის სიბრტყე.",
   "prefs.browser_reveal_on_hover": "ჩვენება მაჩვენებლის მიტანისას",
-  "prefs.browser_scroll_wheel": "გადახვევის ბორბალი ბრაუზერში",
+  "prefs.browser_scroll_wheel": "გადახვევის ბორბალი",
   "prefs.browser_scroll_wheel.always_pan": "ყოველთვის პანორამა",
   "prefs.browser_scroll_wheel.always_zoom": "ყოველთვის მასშტაბი",
   "prefs.browser_scroll_wheel.automatic": "ავტომატური",

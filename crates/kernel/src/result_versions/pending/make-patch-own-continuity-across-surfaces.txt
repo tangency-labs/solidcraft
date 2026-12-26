@@ -1,1 +1,0 @@
-make: a patch around a loop over several surfaces builds with a continuity given edge by edge, as it does with one for the whole loop, not refused with "no edge at" (#36444)
