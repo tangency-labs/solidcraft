@@ -10537,6 +10537,21 @@ fn face_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, face: usize, 
     mesh_tris(sc, m, col, lit, |f| f as usize == face);
 }
 
+/// Lights `faces` of a changed body's original, the quiet ghost round its preview: tinted `fill`,
+/// the result seen through it, and outlined.
+fn original_face(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, faces: &[usize], fill: Color32, edge: EdgeColours, width: f32) {
+    let [r, g, b, _] = c4(fill);
+    mesh_tris(sc, m, [r, g, b, ORIGINAL_FACE_ALPHA], true, |f| faces.contains(&(f as usize)));
+    for (ei, e) in m.edges.iter().enumerate() {
+        if m.edge_pickable(ei) && m.edge_faces.get(ei).is_some_and(|on| on.iter().any(|f| faces.contains(&(*f as usize)))) {
+            edge_lines(sc, e, edge, width, &[]);
+        }
+    }
+}
+
+/// How see-through a lit face of a changed body's original is.
+const ORIGINAL_FACE_ALPHA: u8 = 90;
+
 /// Emit a set of faces in one mesh pass. Whole-body feedback must not scan every triangle
 /// again for each face of a detailed imported part.
 fn mesh_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, col: [u8; 4], lit: bool, takes: impl Fn(u32) -> bool) {
@@ -12320,6 +12335,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     for x in &sel {
         match x {
             Sel::Face { body, index, .. } => {
+                // On the quiet original round a preview, a picked face is tinted, not filled: the
+                // result shows through it.
+                if app.preview.shows_original(body)
+                    && let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body))
+                {
+                    original_face(&mut feedback, &drawn(b), &[*index], weld_colour(x).unwrap_or(t.sel_face), selected_edge, 2.0);
+                    continue;
+                }
                 // A live preview stands in for the body: its old faces would fight with it.
                 // Lit, not flat: an imported mesh (STL, OBJ) is one face, and a flat fill would
                 // paint the whole part as a single silhouette.
@@ -12843,6 +12866,16 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         edge_lines(&mut feedback, p, lit, LIT_EDGE_W, &[]);
                     }
                 }
+            }
+        }
+        Some(Hit::Face { body, index, .. })
+            if app.preview.shows_original(body) && !crate::selection_mode::lights_whole(app) && body_hover.as_ref() != Some(body) =>
+        {
+            // One drawn as picked stays so; one whose dialog row is under the pointer is not (`sel`).
+            let picked = sel.iter().any(|x| matches!(x, Sel::Face { body: b, index: i, .. } if b == body && i == index));
+            if let Some(b) = st.body(body).filter(|_| !picked) {
+                let m = drawn(b);
+                original_face(&mut feedback, &m, &m.surface_patch(*index), t.body, hover_edge, 1.5);
             }
         }
         // (a weld's bead is lit whole with its texture, above: its face is not drawn over that)

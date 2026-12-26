@@ -372,7 +372,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             let tint_new = setting::preview_tint_new_faces(app, ui).backing_on_hover_text(tr!(app, "prefs.preview_tint_new_faces_help"));
             crate::scenario::publish_target("prefs:preview_tint_new_faces", tint_new.rect);
-            let cut_tint = setting::cut_preview_tint(app, ui).backing_on_hover_text(tr!(app, "prefs.cut_preview_tint_help"));
+            let cut_tint = setting::cut_preview_tint(app, ui).backing_on_hover_text(tr!(app, "prefs.cut_preview_tint_tool_help"));
             crate::scenario::publish_target("prefs:cut_preview_tint", cut_tint.rect);
             let hidden_edges = setting::show_selected_hidden_edges(app, ui).backing_on_hover_text(tr!(app, "prefs.show_selected_hidden_edges_help"));
             crate::scenario::publish_target("prefs:show_selected_hidden_edges", hidden_edges.rect);

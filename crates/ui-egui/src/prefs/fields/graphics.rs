@@ -13,9 +13,9 @@ macro_rules! graphics_preferences {
             /// Soft contact shading in the GPU viewport, on by default and applied immediately. While
             /// the view or the pointer moves it is left out where frames are slow (`viewport::shades_contacts`).
             ambient_occlusion: bool = true, PAGE_GRAPHICS;
-            /// A preview that removes material shows the removed shape as a red see-through ghost. Off:
-            /// the ghost is fully transparent and only its outline is drawn (`preview::Colors::cut_tint`).
-            /// A Combine's preview always shows its ghosts.
+            /// The tool of a cut is previewed as a red see-through shape while it is dragged. Off: only
+            /// its outline is drawn (`preview::Colors::cut_tint`). A Combine's preview always shows its
+            /// ghosts.
             cut_preview_tint: bool = true, PAGE_GRAPHICS => check_id("prefs.cut_preview_tint");
             /// Shade the viewport in linear light with a sky fill, so dark parts keep their shape
             /// (#7974). Off by default: the viewport shades as it always has.
@@ -62,9 +62,10 @@ macro_rules! graphics_preferences {
             /// saved value outside that range as the default ([`perspective_fov`]).
             perspective_fov: f64 = PERSPECTIVE_FOV, PAGE_GRAPHICS, accept(15f64.to_radians()..=90f64.to_radians());
             /// A preview of a feature that changes a body draws the surface it adds in the preview
-            /// colour, working out face by face which surface that is. Off: the body is drawn as itself
-            /// and nothing is worked out (`preview::Colors::tint_new`).
-            preview_tint_new_faces: bool = true, PAGE_GRAPHICS => check_id("prefs.preview_tint_new_faces");
+            /// colour, working out face by face which surface that is. Off by default: the body is drawn
+            /// as itself, its original a ghost round it, and only what is picked is in a colour of its
+            /// own (`preview::Colors::tint_new`).
+            preview_tint_new_faces: bool = false, PAGE_GRAPHICS => check_id("prefs.preview_tint_new_faces");
             /// Weld beads show their process's texture (W73, Q95): ripples and colour, never a shape.
             process_textures: bool = true, PAGE_GRAPHICS => check_id_help("prefs.process_textures", "prefs.process_textures_help");
             /// Record where the time goes (SMLib's calls, kernel operations, features, commands, imports)

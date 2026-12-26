@@ -69,14 +69,12 @@ pub struct Colors {
     /// (Graphics' Tint new surface in a preview). Off: that body is drawn as itself, and which
     /// of its faces are new is never worked out.
     pub tint_new: bool,
-    /// Whether removed material is shown in the cut colour (Graphics' Show removed material in
-    /// red): the faces a feature cuts into a body it changes, drawn red, and the ghost of a body
-    /// it removes. Off: those faces are drawn as the rest of the new surface and the ghost is left
-    /// out, so only outlines are drawn. A combine's ghosts always show.
+    /// Whether the tool of a cut is shown in the cut colour, see-through, while its inputs change
+    /// (Graphics' Show removed material in red). Off: only its outline is drawn. Nothing else is
+    /// drawn red: what a preview changes, moves or takes away keeps its original as a quiet ghost.
     pub cut_tint: bool,
-    /// Whether a body that lost volume shows its new faces in the cut colour, and a body the
-    /// preview removes is drawn as a ghost. Off (Scale): only the new body shows, in its own
-    /// colour, so a smaller result is never tinted as cut.
+    /// Whether a body the preview changes or removes keeps its original as a ghost. Off (Scale,
+    /// Align): only the result shows.
     pub replaced_ghost: bool,
     /// Whether bodies the preview creates are drawn see-through, in `new_body` and its alpha
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
@@ -95,7 +93,19 @@ pub struct Colors {
     pub hidden_edge: [u8; 4],
 }
 
+/// How see-through the original of a changed body is, and its edges: there to pick on, and never
+/// to be taken for the result.
+const BEFORE_ALPHA: u8 = 56;
+const BEFORE_EDGE_ALPHA: u8 = 140;
+
 impl Colors {
+    /// The original of a body a feature changes, a quiet ghost round the result: the body's own
+    /// colour, nearly clear, and its edges.
+    pub(crate) fn original(&self) -> ([u8; 4], [u8; 4]) {
+        let ([r, g, b, _], [er, eg, eb, _]) = (self.body, self.edge);
+        ([r, g, b, BEFORE_ALPHA], [er, eg, eb, BEFORE_EDGE_ALPHA])
+    }
+
     pub fn from_tokens(t: &Tokens) -> Colors {
         let c = |c: egui::Color32| c.to_srgba_unmultiplied();
         Colors {
@@ -168,6 +178,9 @@ pub struct Built {
     /// it. A combine's target (and a join's tools) outline its result; a tool it ghosts, its own
     /// shape. A body with none is not lit, its old faces fighting with the preview.
     pub outlines: Vec<(String, Arc<Mesh>)>,
+    /// The bodies of `replaced` whose original is drawn as a quiet ghost: their faces light under
+    /// the pointer and once picked, as they do with no preview up.
+    pub originals: Vec<String>,
     /// Why the feature failed, when the scene only shows its tool body.
     pub error: Option<String>,
     /// The faces the feature refused, grouped by why, when `error` is such a refusal: the
@@ -334,6 +347,10 @@ const PLUGIN_QUIET_MS: f64 = 300.0;
 /// while inputs that have stood still show what OK builds.
 const CERTIFY_QUIET_MS: f64 = 250.0;
 
+/// How long the inputs of a cut or intersect stand still, no button held, before the preview
+/// turns from its tool to the part it leaves: a drag shows the tool, which costs no boolean.
+const TOOL_QUIET_MS: f64 = 250.0;
+
 /// Picking and feedback use the same placed geometry as the joint preview. The inverse
 /// placement maps a primary re-pick back to where the part shows without the preview.
 pub struct JointInteraction {
@@ -422,6 +439,11 @@ pub struct PreviewState {
     /// The running job is a certified retry after an unretried fast-preview refusal (#29568):
     /// cancelled at once if inputs change.
     running_certified: bool,
+    /// The running job builds what a cut or intersect leaves, once its tool stood still.
+    running_settled: bool,
+    /// The cut or intersect whose tool is shown: its key, since when its inputs stand still, and
+    /// whether they did long enough ([`TOOL_QUIET_MS`]). Turning the view keeps it settled.
+    tool_inputs: Option<(u64, f64, bool)>,
     /// No pointer button is held: the inputs change by typing, not by dragging an arrow. A value
     /// typed on leaves the running job for the one before behind (see [`PreviewState::poll_at`]).
     typing: bool,
@@ -438,6 +460,9 @@ pub struct PreviewState {
     pub replaced: Vec<String>,
     /// What hovering one of them outlines (see [`Built::outlines`]).
     pub outlines: Vec<(String, Arc<Mesh>)>,
+    /// The bodies of `replaced` whose original is drawn as a quiet ghost: their faces light under
+    /// the pointer and once picked, as they do with no preview up.
+    pub originals: Vec<String>,
     /// The preview scene for the GPU and its key (changes whenever the scene does).
     pub slot: SceneSlot,
     pub key: u64,
@@ -595,6 +620,11 @@ impl PreviewState {
         Some(self.error.as_deref().map_or(Ok(()), Err))
     }
 
+    /// Whether body `name`'s original is drawn round its preview, so what is picked on it shows.
+    pub(crate) fn shows_original(&self, name: &str) -> bool {
+        self.active && !self.rolled_back && self.originals.iter().any(|b| b == name)
+    }
+
     pub fn effective_replaced(&self) -> &[String] {
         if self.rolled_back { &[] } else { &self.replaced }
     }
@@ -710,6 +740,7 @@ impl PreviewState {
             self.bounds = Aabb3::EMPTY;
             self.replaced.clear();
             self.outlines.clear();
+            self.originals.clear();
             self.set_scene(GpuScene::default());
         }
     }
@@ -875,6 +906,7 @@ impl PreviewState {
                 self.sketches = b.sketches;
                 self.replaced = b.replaced;
                 self.outlines = b.outlines;
+                self.originals = b.originals;
                 self.bounds = b.bounds;
                 self.plugin_view = b.plugin_view;
                 self.active = true;
@@ -1037,6 +1069,7 @@ impl PreviewState {
                 self.running_loft = false;
                 self.running_plugin = false;
                 self.running_certified = false;
+                self.running_settled = false;
                 // An unretried fast-preview refusal may still build certified (#29568): hold off
                 // on showing a refusal so `update` can run a certified pass once inputs stand still.
                 if k == key && outcome.unretried && !was_certified {
@@ -1079,7 +1112,7 @@ impl PreviewState {
         // A plugin preview or certified retry for inputs since changed: its result would only be
         // dropped, so cancel it at once (#22297, #29568).
         if self.running.as_ref().is_some_and(|(k, _)| *k != key)
-            && (other_setup || stale_motion || typed_over || self.running_plugin || self.running_certified)
+            && (other_setup || stale_motion || typed_over || self.running_plugin || self.running_certified || self.running_settled)
             && self.detached.len() < DETACHED
         {
             self.detach();
@@ -1102,6 +1135,23 @@ impl PreviewState {
         self.running_loft = false;
         self.running_plugin = false;
         self.running_certified = false;
+        self.running_settled = false;
+    }
+
+    /// Whether the inputs `key` of a cut or intersect have stood still for [`TOOL_QUIET_MS`]:
+    /// a button held (an arrow dragged) or another input starts the wait again.
+    fn tool_settled(&mut self, key: u64, now: f64, held: bool) -> bool {
+        match &mut self.tool_inputs {
+            Some((k, _, true)) if *k == key => true,
+            Some((k, since, settled)) if *k == key && !held => {
+                *settled = now - *since >= TOOL_QUIET_MS;
+                *settled
+            }
+            inputs => {
+                *inputs = Some((key, now, false));
+                false
+            }
+        }
     }
 
     /// Whether inputs `key` have stood unchanged for [`CERTIFY_QUIET_MS`] (with no pointer drag
@@ -1264,17 +1314,7 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
         colors.replaced_ghost = false;
         colors.tint_new = false;
     }
-    if app.dialog.as_ref().and_then(|d| d.command()).is_some_and(rounds_edges) {
-        colors.cut_tint = false;
-    }
     colors
-}
-
-/// A fillet or chamfer previews its result as any other feature does, with no removed material
-/// in red: the material it takes off an edge is a thin strip, and drawn red down a long rim it
-/// read as a large broken shape.
-fn rounds_edges(command: &str) -> bool {
-    matches!(command, "solid.fillet" | "solid.chamfer" | "solid.vertex_chamfer")
 }
 
 /// Keep the preview in step with the open dialog: start a computation when its inputs changed,
@@ -1408,7 +1448,22 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         key = h.finish();
     }
     let stream_key = stream_key(&cmds, app.session.revision, colors);
-    let tool = as_new_body(&cmds).is_some() && joined.is_none();
+    let now = app.status_now_ms();
+    // A cut or intersect shows its tool while its inputs change and then, as every other feature,
+    // the part it leaves with a ghost of the original round it. A Join has its own check for that.
+    let removes = joined.is_none()
+        && fallback.is_none()
+        && plugin.is_none()
+        && as_new_body(&cmds).is_some_and(|(_, op)| matches!(op.as_str(), "cut" | "intersect"));
+    let settled = removes && app.preview.tool_settled(key, now, ctx.input(|i| i.pointer.any_down()));
+    if settled {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "settled").hash(&mut h);
+        key = h.finish();
+    } else if removes {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+    let tool = as_new_body(&cmds).is_some() && joined.is_none() && !settled;
     // What poses the preview, and the design it was computed against: a reader of the pose knows
     // what posed it and which design it belongs to.
     let source = if review {
@@ -1423,7 +1478,6 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     // drawn on, so a scripted or tested run waits the same number of frames however fast the
     // machine is (#34316). The worker's own running time, and the check that cancels obsolete
     // joint or loft work (`poll`), stay on the wall clock.
-    let now = app.status_now_ms();
     let pv = &mut app.preview;
     pv.set_source(source, revision);
     pv.typing = !ctx.input(|i| i.pointer.any_down());
@@ -1450,7 +1504,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
         pv.running_loft = shapes_loft(&cmds);
         let mut job = None;
-        if !certify && joined.is_none() {
+        if !certify && joined.is_none() && !settled {
             let mut straight = std::mem::take(&mut app.preview.straight);
             job = straight.compute(app, &cmds, colors);
             app.preview.straight = straight;
@@ -1476,7 +1530,17 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
             scratch.prime(evaluated);
         }
         let revision = app.session.revision;
-        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { revision, fallback, joined: lit, certify, ..PreviewWork::default() });
+        let whole = lit.or_else(|| settled.then(Vec::new));
+        spawn(
+            &mut app.preview,
+            key,
+            scratch,
+            cmds,
+            colors,
+            tool,
+            PreviewWork { revision, fallback, joined: whole, certify, ..PreviewWork::default() },
+        );
+        app.preview.running_settled = settled && app.preview.running.is_some();
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
     let waiting_certify_timer = app.preview.certify_retry == Some(key) && app.preview.typing;
@@ -1706,7 +1770,22 @@ fn compute_candidate(
     let result = if tool {
         compute_tool_outcome(scratch, cmds, colors)
     } else if let Some(lit) = joined {
-        compute_whole_outcome(scratch, cmds, colors, lit)
+        let whole = compute_whole_outcome(scratch, cmds, colors, lit);
+        // A cut that changes no body (it misses the part, or is refused) keeps its tool in
+        // sight, with why.
+        let nothing = match &whole.job {
+            Ok(b) => b.replaced.is_empty(),
+            Err(_) => true,
+        };
+        if nothing && as_new_body(cmds).is_some_and(|(_, op)| op != "join") {
+            let mut tool = compute_tool_outcome(scratch, cmds, colors);
+            if let (Ok(b), Err(why)) = (&mut tool.job, &whole.job) {
+                b.error = Some(why.clone());
+            }
+            WorkerResult { unretried: whole.unretried, ..tool }
+        } else {
+            whole
+        }
     } else {
         compute_outcome(scratch, cmds, colors)
     };
@@ -2224,6 +2303,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         sketches: Vec::new(),
         replaced: Vec::new(),
         outlines: Vec::new(),
+        originals: Vec::new(),
         error: None,
         refused: None,
         warning: None,
@@ -2328,6 +2408,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         sketches: Vec::new(),
         replaced: Vec::new(),
         outlines: Vec::new(),
+        originals: Vec::new(),
         error: None,
         refused: None,
         warning: None,
@@ -2503,6 +2584,7 @@ fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str
     ghost_mesh(&mut b.scene, &m, fill, edge, |_| true);
     // Hovered, the ghost is outlined by its own shape.
     b.outlines.push((name.to_string(), m.clone()));
+    b.originals.push(name.to_string());
     b.replaced.push(name.to_string());
 }
 
@@ -2597,21 +2679,19 @@ fn build_scene(
     let added_plane = sc.color([c.added[0], c.added[1], c.added[2], 64]);
     let body_color = sc.color(c.body);
     let new_body = sc.color(c.new_body);
-    let cut_face = sc.color([c.removed[0], c.removed[1], c.removed[2], 255]);
     let selected = sc.color(c.selected);
     let edge = sc.color(c.edge);
     let wire_edge = sc.color(c.wire_edge);
     let hidden_edge = sc.color(c.hidden_edge);
     let tint_new = c.tint_new && combine.is_none();
-    // Graphics' Show removed material in red leaves a combine alone: its tools' ghosts are all
-    // it shows of what it does, so they always show.
-    let cut_tint = c.cut_tint || combine.is_some() || (motion && c.ghost);
+    // A part's old pose is ghosted where Drive Joints asks for it.
+    let ghosts = c.replaced_ghost && (!motion || c.ghost);
     let mut replaced = Vec::new();
-    // Bodies a feature took material off: drawn with their cut faces red (or, for a fillet or
-    // chamfer, as they are), never with a ghost of the old shape.
-    let mut shrunk = Vec::new();
     let mut changed = std::collections::HashSet::new();
+    // Bodies only placed elsewhere: ghosted where they were, picked where they are.
+    let mut moved_away = std::collections::HashSet::new();
     let mut outlines = Vec::new();
+    let mut originals = Vec::new();
     let mut points = Vec::new();
     let mut directions = Vec::new();
     let mut axes = Vec::new();
@@ -2655,25 +2735,12 @@ fn build_scene(
         if old.as_ref().is_some_and(|bm| same(bm, &am)) {
             continue;
         }
-        // Material removed from a body (a hole, a pocket, a round on an outside edge): its new
-        // faces are drawn in the cut colour, opaque, where they are, so the faces the feature cuts
-        // show red. No ghost of the old shape and nothing seen through the body: a translucent
-        // ghost of the removed material draped down a long rounded rim, and the cut faces seen
-        // through the part from any side, read as a large broken shape. A combine's cut
-        // shows its tools instead, as ghosts that bodies in front of them hide.
-        // Not for a body only resized (Scale): smaller is not cut material, and the tint would
-        // colour the whole result.
-        let lost = !moved && combine.is_none() && old.as_ref().is_some_and(|bm| am.measure().volume < bm.measure().volume - 1e-6);
-        if lost {
-            shrunk.push(a.name.clone());
-        }
-        let cut = lost && c.cut_tint && c.replaced_ghost;
         // Which of the body's faces the feature made, asked only when something is drawn from
-        // the answer: the cut above, and the tint the preference offers. A changed body is
+        // the answer: the tint the preference offers. A changed body is
         // otherwise drawn as itself, so a preview looks like the model and nothing has to be
         // worked out face by face.
         let new_face: Vec<bool> = match &old {
-            Some(bm) if !moved && (cut || tint_new) => {
+            Some(bm) if !moved && tint_new => {
                 let mut new = new_faces(&am, am.tri_face.iter().max().map_or(0, |m| *m as usize + 1), bm);
                 // The kernel recorded which faces the operation that made this body generated,
                 // i.e. has no face of an input under it. The two answers are taken together
@@ -2721,13 +2788,7 @@ fn build_scene(
         let style = PosedStyle::of(motion, c, &am);
         for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
-            let col = if new && cut {
-                cut_face
-            } else if new && tint_new {
-                added_color
-            } else {
-                kept
-            };
+            let col = if new && tint_new { added_color } else { kept };
             for k in t {
                 let i = *k as usize;
                 if let (Some(p), Some(n)) = (am.positions.get(i), am.normals.get(i)) {
@@ -2756,6 +2817,9 @@ fn build_scene(
         if old.is_some() {
             replaced.push(a.name.clone());
             changed.insert(a.name.as_str());
+            if moved {
+                moved_away.insert(a.name.as_str());
+            }
         }
     }
     // The surface of a combine's result (its target and the pieces split off it), which a tool's
@@ -2788,24 +2852,16 @@ fn build_scene(
         if combine.is_some_and(|k| k.op == "join" && (tool || k.target == b.name)) {
             outlines.push((b.name.clone(), m.clone()));
         }
-        // What a combine takes away: a cut, its tools whole; an intersect, its tools' material
-        // outside what remains; a join, nothing. Its target's old shape is not ghosted. Nor is
-        // the old shape of a body a feature took material off (its cut faces are drawn red
-        // instead, above); a body it removes or moves, and a part's old pose, are.
-        let fill = match combine {
-            None if !motion && shrunk.contains(&b.name) => None,
-            None => Some(c.removed),
-            Some(k) => match (k.op.as_str(), tool) {
-                ("cut", true) => Some(c.removed),
-                ("intersect", true) => Some(c.lost),
-                _ => None,
-            },
-        };
-        if cut_tint
-            && c.replaced_ghost
-            && let Some(colour) = fill
-        {
-            let fill = sc.color(colour);
+        // Whatever is no longer where it was keeps its original as one quiet ghost, in the body's
+        // own colour and nearly clear: a body a feature changes or removes (what is picked is
+        // picked on it), a part's old pose, a cut's tools whole and an intersect's outside what
+        // remains. A join takes nothing away, and a combine's target is not ghosted.
+        let original = !motion && combine.is_none();
+        let ghosted = combine.is_none_or(|k| tool && k.op != "join");
+        if ghosts && ghosted {
+            let (fill, edge) = c.original();
+            let fill = sc.color(fill);
+            let edge = sc.color(edge);
             // A changed body's surface it keeps is not removed material: drawn as ghost there it
             // lies on the new body's face, and where that face is curved and meshed anew (its
             // boundary moved) the two triangulations cross by up to their chord error, far past the
@@ -2823,19 +2879,21 @@ fn build_scene(
                     }
                 }
             }
-            if tool {
-                // A tool's ghost has its outline in its own colour, depth-tested as a body's own
-                // edges (the renderer draws no on-top line of a preview).
-                let edge = sc.color([colour[0], colour[1], colour[2], 255]);
+            if original || tool {
                 for (ei, e) in m.edges.iter().enumerate() {
                     if m.shaded_edge_visible(ei) {
                         for w in e.windows(2) {
-                            sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                            sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.0, false);
                         }
                     }
                 }
-                // Hovered, a tool drawn as a ghost of itself is outlined by its own edges.
-                outlines.push((b.name.clone(), m.clone()));
+                // Hovered, a ghost is outlined by its own shape.
+                if tool || !moved_away.contains(b.name.as_str()) {
+                    outlines.push((b.name.clone(), m.clone()));
+                }
+                if original && !moved_away.contains(b.name.as_str()) {
+                    originals.push(b.name.clone());
+                }
             }
         }
         if gone || kept_cutter {
@@ -2849,6 +2907,7 @@ fn build_scene(
         sketches,
         replaced,
         outlines,
+        originals,
         error: None,
         refused: None,
         warning: None,
@@ -3596,6 +3655,7 @@ mod tests {
             sketches: Vec::new(),
             replaced: vec!["Lid".into()],
             outlines: Vec::new(),
+            originals: Vec::new(),
             error: None,
             refused: None,
             warning: None,
@@ -4237,6 +4297,7 @@ mod tests {
         s.execute("solid.cylinder", &json!({"base": [10, 10, -5], "diameter": 6, "height": 30, "body_name": "Pin"})).unwrap();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 4, "center": [10, 10, 10], "body_name": "Slab"})).unwrap();
         let c = colors();
+        let (ghost, ghost_edge) = c.original();
         let combine = |op: &str, tool: &str, keep: bool| {
             let cmd = ("solid.combine".to_string(), json!({"target": "Cube", "tools": [tool], "operation": op, "keep_tools": keep}));
             compute(&s, &[cmd], c).unwrap_or_else(|e| panic!("{op}: {e}"))
@@ -4260,13 +4321,12 @@ mod tests {
         let join = preview("join");
         assert!(join.scene.ghost.is_empty() && join.scene.xray.is_empty(), "a join takes nothing away");
         let cut = preview("cut");
-        assert!(count(&cut.scene, &cut.scene.ghost, crate::gpu::TRI_SIZE, c.removed) > 0, "the tool, red");
+        assert!(count(&cut.scene, &cut.scene.ghost, crate::gpu::TRI_SIZE, ghost) > 0, "the tool, a quiet ghost");
         assert!(cut.scene.xray.is_empty(), "nothing drawn through the bodies");
-        assert_eq!(count(&cut.scene, &cut.scene.ghost, crate::gpu::TRI_SIZE, c.lost), 0);
         let z = heights(&cut.scene.ghost);
         assert!(z.iter().any(|z| *z < -1.0) && z.iter().any(|z| *z > 21.0), "the whole pin, out of the cube too");
         let kept = combine("cut", "Pin", true);
-        assert!(count(&kept.scene, &kept.scene.ghost, crate::gpu::TRI_SIZE, c.removed) > 0, "a kept tool is shown red as well");
+        assert!(count(&kept.scene, &kept.scene.ghost, crate::gpu::TRI_SIZE, ghost) > 0, "and a kept tool");
         assert!(kept.replaced.contains(&"Pin".to_string()), "the preview stands in for the kept tool");
         // Hovered, a cut's target outlines what is left of it and a ghosted tool itself; a join's
         // target and tool are outlined apart, each by its own shape, not the joined body.
@@ -4286,17 +4346,14 @@ mod tests {
         assert_eq!(count(&split.scene, &split.scene.tris, crate::gpu::TRI_SIZE, c.new_body), 0, "the piece split off is no new body");
         assert!(count(&split.scene, &split.scene.tris, crate::gpu::TRI_SIZE, c.selected) > 0);
         let intersect = preview("intersect");
-        assert!(count(&intersect.scene, &intersect.scene.ghost, crate::gpu::TRI_SIZE, c.lost) > 0, "the pin's dropped material");
-        assert_eq!(count(&intersect.scene, &intersect.scene.ghost, crate::gpu::TRI_SIZE, c.removed), 0);
-        assert_eq!(count(&intersect.scene, &intersect.scene.xray, crate::gpu::TRI_SIZE, c.removed), 0, "what remains is shown as it is");
-        // Each ghosted tool has its outline in its own colour, in the lines the renderer draws for
-        // a preview (it draws no on-top ones); a join's has none.
-        let outline = |colour: [u8; 4]| [colour[0], colour[1], colour[2], 255];
-        let lines = |b: &Built, colour: [u8; 4]| count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, outline(colour));
-        assert!(lines(&cut, c.removed) > 0, "the red tool's outline");
-        assert!(lines(&kept, c.removed) > 0, "a kept tool's outline");
-        assert!(lines(&intersect, c.lost) > 0, "the yellow tool's outline");
-        assert_eq!(lines(&join, c.removed) + lines(&join, c.lost), 0);
+        assert!(count(&intersect.scene, &intersect.scene.ghost, crate::gpu::TRI_SIZE, ghost) > 0, "the pin's dropped material");
+        assert!(intersect.scene.xray.is_empty(), "what remains is shown as it is");
+        assert!([&cut, &kept, &split, &intersect].into_iter().all(|b| !red(b, c)), "nothing red");
+        // Each ghosted tool has its edges, in the lines the renderer draws for a preview (it draws
+        // no on-top ones); a join's has none.
+        let lines = |b: &Built| count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, ghost_edge);
+        assert!(lines(&cut) > 0 && lines(&kept) > 0 && lines(&intersect) > 0, "the tools' edges");
+        assert_eq!(lines(&join), 0);
         assert!(cut.scene.overlay.is_empty() && intersect.scene.overlay.is_empty(), "nothing the renderer leaves out");
     }
 
@@ -4351,9 +4408,13 @@ mod tests {
         assert!((b.max.z - 18.0).abs() < 1e-6 && (b.max.y - 30.0).abs() < 1e-6, "on top, not at right angles: {b:?}");
     }
 
-    /// The colour a preview draws the faces a feature cuts in: the cut colour, opaque.
-    fn cut_face(c: Colors) -> [u8; 4] {
-        [c.removed[0], c.removed[1], c.removed[2], 255]
+    /// Whether any surface of the preview is drawn in the red of removed material, opaque or
+    /// see-through.
+    fn red(b: &Built, c: Colors) -> bool {
+        let opaque = [c.removed[0], c.removed[1], c.removed[2], 255];
+        [&b.scene.tris, &b.scene.xray, &b.scene.ghost]
+            .into_iter()
+            .any(|tris| [opaque, c.removed].into_iter().any(|colour| count(&b.scene, tris, crate::gpu::TRI_SIZE, colour) > 0))
     }
 
     fn count(scene: &GpuScene, bytes: &[u8], stride: usize, col: [u8; 4]) -> usize {
@@ -4693,28 +4754,52 @@ mod tests {
         assert!(built.points[0].dist(Vec3::new(55.0, 0.0, 10.0)) < 1e-6, "{:?}", built.points);
     }
 
+    /// A feature that takes material off a body draws the result in the body's own colour, with a
+    /// quiet ghost of the original where the result no longer is: nothing red. One that only adds
+    /// material leaves no such place, and shows the original's edges.
     #[test]
-    fn a_hole_shows_its_cut_faces_red() {
+    fn a_changed_body_is_drawn_as_itself_with_a_quiet_ghost_of_its_original() {
         let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
-        let p = s.preview(&[("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 5, "depth": 10}))]).unwrap();
-        let c = colors();
-        let b = build(&p.before, &p.after, c);
-        // The hole's walls are drawn red where they are, depth-tested like the rest of the body:
-        // nothing of the cut is seen through the part, and the old shape is not ghosted.
-        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(c)) > 0, "the hole's faces, red");
-        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest of the box as itself");
-        assert!(b.scene.xray.is_empty(), "nothing drawn through the body");
-        assert!(b.scene.ghost.is_empty(), "no ghost of the old shape");
-        // A feature that only adds material shows no cut.
-        let p = s.preview(&[("solid.box".to_string(), json!({"length": 10, "width": 10, "height": 30, "operation": "join"}))]).unwrap();
-        let b = build(&p.before, &p.after, c);
-        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(c)), 0);
-        assert_eq!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, c.removed), 0);
+        let c = Colors { tint_new: false, ..colors() };
+        let (ghost, ghost_edge) = c.original();
+        let hole = ("solid.hole", json!({"position": [20, 15, 20], "diameter": 5, "depth": 10}));
+        let boss = ("solid.box", json!({"length": 10, "width": 10, "height": 30, "operation": "join"}));
+        for (command, params) in [hole, boss] {
+            let p = s.preview(&[(command.to_string(), params)]).unwrap();
+            let b = build(&p.before, &p.after, c);
+            assert!(!red(&b, c), "{command}: nothing red");
+            assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "{command}: the result as itself");
+            let gone = count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, ghost) > 0;
+            assert_eq!(gone, command == "solid.hole", "{command}: the original where the result is not, see-through");
+            assert!(count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, ghost_edge) > 0, "{command}: its edges");
+            assert!(b.scene.xray.is_empty(), "{command}: nothing drawn through the body");
+            assert_eq!(b.originals, ["Body1"], "{command}: its faces and edges can still be picked");
+        }
     }
 
-    /// Graphics' Show removed material in red, off: the cut and the ghost of the shape the
-    /// feature replaces are left out, and the body itself is still drawn.
+    /// A cut's tool gives way to the part it leaves once its inputs stand still with no button
+    /// held, and stays away while the view is turned; other inputs bring it back.
+    #[test]
+    fn a_cuts_tool_gives_way_once_its_inputs_stand_still() {
+        let mut pv = PreviewState::default();
+        let steps = [
+            (1, 0.0, false, false),
+            (1, 249.0, false, false),
+            (1, 250.0, false, true),
+            (1, 260.0, true, true),
+            (2, 300.0, true, false),
+            (2, 900.0, true, false),
+            (2, 1149.0, false, false),
+            (2, 1150.0, false, true),
+        ];
+        for (key, now, held, settled) in steps {
+            assert_eq!(pv.tool_settled(key, now, held), settled, "inputs {key} at {now} ms, held {held}");
+        }
+    }
+
+    /// Graphics' Show removed material in red, off: the tool of a cut is left out, its outline
+    /// alone showing where it goes. The body a feature changes is never drawn red, on or off.
     #[test]
     fn removed_material_can_be_left_fully_transparent() {
         let mut s = solidcraft_engine_app::session();
@@ -4722,15 +4807,13 @@ mod tests {
         let cmds = [("solid.hole".to_string(), json!({"position": [20, 15, 20], "diameter": 5, "depth": 10}))];
         let p = s.preview(&cmds).unwrap();
         let plain = colors();
-        let b = build(&p.before, &p.after, plain);
-        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(plain)) > 0, "the cut faces are red while the tint is on");
         let quiet = Colors { cut_tint: false, ..plain };
-        let b = build(&p.before, &p.after, quiet);
-        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(quiet)), 0, "no red faces");
-        assert_eq!(count(&b.scene, &b.scene.xray, crate::gpu::TRI_SIZE, quiet.removed), 0, "no see-through cut");
-        assert_eq!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, quiet.removed), 0, "no ghost of the old shape");
-        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, quiet.body) > 0, "the body is still drawn");
-        // The tool of a cut is left out too, its outline alone showing where it goes.
+        for c in [plain, quiet] {
+            let b = build(&p.before, &p.after, c);
+            assert!(!red(&b, c), "no red faces");
+            assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the body is drawn");
+            assert!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, c.original().0) > 0, "with its original round it");
+        }
         let cmds = [("solid.box".to_string(), json!({"length": 10, "width": 10, "height": 30, "operation": "new"}))];
         let p = s.preview(&cmds).unwrap();
         let shown = build_tool(&p.before, &p.after, plain, "cut");
@@ -4741,22 +4824,20 @@ mod tests {
     }
 
     #[test]
-    fn assembly_motion_keeps_the_real_part_solid_and_only_the_original_pose_red() {
+    fn assembly_motion_keeps_the_real_part_solid_and_its_original_pose_a_ghost() {
         let mut a = solidcraft_engine_app::session();
         let mut b = solidcraft_engine_app::session();
         a.execute("solid.box", &json!({"length":100,"width":80,"height":10})).unwrap();
         // Stand in for the small volume drift of a moved display mesh. The caller knows
-        // these are two placements, not a material-removing feature.
+        // these are two placements, not a feature.
         b.execute("solid.box", &json!({"length":100,"width":80,"height":9.99999999,"corner":[150,0,0]})).unwrap();
         let (before, after) = (a.model.state(), b.model.state());
         let c = colors();
-        let generic = build(&before, &after, c);
-        assert!(count(&generic.scene, &generic.scene.tris, 28, cut_face(c)) > 0, "reproduce the cut heuristic's false positive");
         let motion = build_motion(&before, &after, Colors { added: c.body, new_body: c.body, ..c });
         assert_eq!(count(&motion.scene, &motion.scene.xray, 28, c.removed), 0);
-        assert_eq!(count(&motion.scene, &motion.scene.tris, 28, cut_face(c)), 0);
+        assert_eq!(count(&motion.scene, &motion.scene.tris, 28, [c.removed[0], c.removed[1], c.removed[2], 255]), 0);
         assert!(count(&motion.scene, &motion.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0);
-        assert!(count(&motion.scene, &motion.scene.ghost, 28, c.removed) > 0);
+        assert!(count(&motion.scene, &motion.scene.ghost, 28, c.original().0) > 0 && !red(&motion, c));
         assert_eq!(motion.replaced, ["Body1"]);
     }
 
@@ -4876,18 +4957,20 @@ mod tests {
         assert!(small > 0 && big <= 8 * small, "900 faces measured {small} triangles, 3 600 measured {big}");
     }
 
-    /// A fillet preview stands in for the body: the round, which cuts the edge away, is drawn
-    /// red, the rest is kept, and the old body is not ghosted. The session is unchanged.
+    /// A fillet preview stands in for the body: the round is tinted as new surface, the rest is
+    /// kept, and the original is a quiet ghost round it. The session is unchanged.
     #[test]
     fn fillet_preview_scene() {
         let s = plate();
         let (rev, undo) = (s.revision, s.undo.len());
-        let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[0, 0, 10]], "radius": 3}))], colors()).unwrap();
+        let c = colors();
+        let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[0, 0, 10]], "radius": 3}))], c).unwrap();
         assert_eq!(b.replaced, vec!["Body1".to_string()]);
-        let cut = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(colors()));
-        let kept = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, colors().body);
-        assert!(cut > 0 && kept > 0, "cut {cut} kept {kept}");
-        assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty());
+        let round = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.added);
+        let kept = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body);
+        assert!(round > 0 && kept > 0, "round {round} kept {kept}");
+        assert!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, c.original().0) > 0 && b.scene.xray.is_empty());
+        assert!(!red(&b, c));
         assert_eq!(s.revision, rev);
         assert_eq!(s.undo.len(), undo);
     }
@@ -4903,15 +4986,14 @@ mod tests {
         assert!(!b.scene.tris.is_empty(), "the scaled body is drawn");
         assert!(b.scene.ghost.is_empty(), "no ghost of the old body");
         assert!(b.scene.xray.is_empty(), "the smaller body is not shown as cut material");
-        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(colors())), 0, "nor drawn red");
+        assert!(!red(&b, colors()), "nor drawn red");
     }
 
-    /// A fillet on the outside edges of a part draws the round red where it is, opaque and
-    /// depth-tested, instead of a see-through ghost of the material it removes. That ghost,
-    /// draped down a long rounded rim, and the round seen through the part from every side,
-    /// read as a large broken shape. Running into a boss, the boss stays the body's colour.
+    /// A fillet on the outside edges of a part, running into a boss: the ghost is the two strips of
+    /// the walls the round takes away, in one quiet colour. The surface the result keeps, the boss
+    /// among it, is not drawn twice.
     #[test]
-    fn a_fillet_preview_draws_its_cut_faces_red_without_a_ghost() {
+    fn a_fillets_ghost_is_only_what_the_round_takes_away() {
         let s = session_of(&[
             ("solid.box", json!({"length": 60, "width": 40, "height": 30, "center": [0, 0, 15]})),
             ("solid.cylinder", json!({"radius": 12, "height": 50, "base": [10, -20, 0], "operation": "join"})),
@@ -4919,61 +5001,32 @@ mod tests {
         let c = colors();
         let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[-16, -20, 30]], "radius": 4}))], c).unwrap();
         assert_eq!(b.replaced, vec!["Body1".to_string()]);
-        assert!(b.scene.ghost.is_empty(), "no ghost of the removed material");
         assert!(b.scene.xray.is_empty(), "nothing drawn through the part");
-        let red: Vec<[f64; 3]> = b
-            .scene
-            .tris
-            .as_chunks::<{ crate::gpu::TRI_SIZE }>()
-            .0
-            .iter()
-            .filter(|v| {
-                v.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).and_then(|i| b.scene.palette.get(crate::gpu::PaletteIndex(i)))
-                    == Some(cut_face(c))
-            })
-            .map(|v| {
-                let f = |k: usize| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]) as f64;
-                [f(0), f(1), f(2)]
-            })
-            .collect();
-        assert!(!red.is_empty(), "the round is drawn red");
-        // Every red point is on the round: within its radius of the edge it replaced (y = -20,
-        // z = 30), never down the walls or over the top.
-        for [_, y, z] in &red {
-            assert!((y + 20.0).abs() <= 4.0 + 1e-3 && (30.0 - z) <= 4.0 + 1e-3, "red away from the round at y {y} z {z}");
-        }
-        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest of the part, and the boss, as themselves");
+        assert!(!red(&b, c));
+        let all = 3 * s.model.state().body("Body1").unwrap().mesh().triangles.len();
+        let ghost = count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, c.original().0);
+        assert!(ghost > 0 && ghost < all / 10, "{ghost} of the original's {all} corners");
+        assert_eq!(b.scene.ghost.len(), ghost * crate::gpu::TRI_SIZE, "and nothing in another colour");
     }
 
-    /// Fillet and Chamfer show their result as any other feature does: no removed material in
-    /// red at all (no ghost, nothing seen through the part, no red faces), the round tinted as
-    /// new surface. A shell or a hole keeps its cut faces red, and the preference still turns the
-    /// red off everywhere.
+    /// Every feature that changes a body previews it the same way, whatever it does to it: a
+    /// fillet, a chamfer, a shell and a hole all show the result with the original round it.
     #[test]
-    fn fillet_and_chamfer_previews_show_no_removed_material() {
-        use crate::scenario::Harness;
-        let mut h = Harness::new();
-        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
-        for (command, red) in
-            [("solid.fillet", false), ("solid.chamfer", false), ("solid.vertex_chamfer", false), ("solid.shell", true), ("solid.hole", true)]
-        {
-            h.app.start(command);
-            assert!(h.app.dialog.is_some(), "{command} opens its dialog");
-            assert_eq!(super::colors(&h.app).cut_tint, red, "{command}");
-            h.app.dialog = None;
-        }
-        h.app.preferences.cut_preview_tint = false;
-        h.app.start("solid.shell");
-        assert!(!super::colors(&h.app).cut_tint, "the preference turns the red off for every feature");
-        h.app.dialog = None;
-        // The scene the fillet's colours draw: the round as new surface, nothing red.
+    fn every_feature_shows_the_original_the_same_way() {
         let s = plate();
-        let c = Colors { cut_tint: false, ..colors() };
-        let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[0, 0, 10]], "radius": 3}))], c).unwrap();
-        assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty(), "no ghost and nothing through the part");
-        assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(c)), 0, "no red faces");
-        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.added) > 0, "the round, tinted as new surface");
-        assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "the rest as itself");
+        let c = colors();
+        for (command, params) in [
+            ("solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 3})),
+            ("solid.chamfer", json!({"edges": [[0, 0, 10]], "distance": 3})),
+            ("solid.shell", json!({"faces": [[20, 15, 20]], "thickness": 2})),
+            ("solid.hole", json!({"position": [20, 15, 20], "diameter": 5, "depth": 4})),
+        ] {
+            let b = compute(&s, &[(command.into(), params)], c).unwrap_or_else(|e| panic!("{command}: {e}"));
+            assert!(!red(&b, c), "{command}");
+            assert!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, c.original().0) > 0, "{command}");
+            assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0, "{command}: the rest as itself");
+            assert_eq!(b.originals, ["Body1"], "{command}");
+        }
     }
 
     /// Graphics' Tint new surface in a preview, off: the changed body is drawn as itself, and
@@ -5007,8 +5060,7 @@ mod tests {
         // millimetre: a 0.5 mm round never leaves it, bulging 0.15 mm at the most.
         let tinted = Colors { tint_new: true, ..colors() };
         let b = compute(&s, &[("solid.fillet".into(), json!({"edges": [[100, 0, 10]], "radius": 0.5}))], tinted).unwrap();
-        // The round cuts the edge away, so it is new surface in the cut colour.
-        let added = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, cut_face(tinted));
+        let added = count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, tinted.added);
         assert!(added > 0, "the round is drawn as new surface, not as part of the old body");
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, tinted.body) > 0, "the rest of the plate is kept");
     }

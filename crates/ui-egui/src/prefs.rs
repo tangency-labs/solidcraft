@@ -16880,7 +16880,7 @@ mod graphics_preset_tests {
             reveal_preference(&mut h, "dialog:Section hatch:One style");
             h.step(&json!({"click":{"handle":"dialog:Section hatch:One style"}})).unwrap();
             h.frames(2);
-            assert!(!h.app.preferences.preview_tint_new_faces && !h.app.preferences.cut_preview_tint);
+            assert!(h.app.preferences.preview_tint_new_faces && !h.app.preferences.cut_preview_tint);
             assert!(h.app.preferences.profile_operations);
             assert_eq!(h.app.preferences.section_hatch, SectionHatch::One);
             // The look sets ambient occlusion with it, which can still be changed on its own.
@@ -16899,7 +16899,7 @@ mod graphics_preset_tests {
             h.call("ui.prefs", json!({"button":"apply"}));
             let applied = h.app.preferences.clone();
             h.call("ui.prefs", json!({"button":"defaults"}));
-            assert!(h.app.preferences.preview_tint_new_faces && h.app.preferences.cut_preview_tint);
+            assert!(!h.app.preferences.preview_tint_new_faces && h.app.preferences.cut_preview_tint);
             assert!(!h.app.preferences.profile_operations);
             assert_eq!(h.app.preferences.section_hatch, SectionHatch::ByPart);
             assert_eq!(h.app.preferences.viewport_look, ViewportLook::Studio);

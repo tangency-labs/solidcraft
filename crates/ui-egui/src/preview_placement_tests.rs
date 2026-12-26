@@ -58,26 +58,21 @@ fn two_circle_cut_on_face(s: &mut Session, component: u64, occurrence: u64, face
     (commands, sketch)
 }
 
-/// The vertices the cut preview draws in the cut colour (the faces the cut makes, opaque red in
-/// `GpuScene::tris`: records of `TRI_SIZE` bytes, position first, colour index at 24..28), as
-/// their world bounds.
-fn tool_bounds(built: &crate::preview::Built, colors: crate::preview::Colors) -> (Vec3, Vec3) {
-    let red = [colors.removed[0], colors.removed[1], colors.removed[2], 255];
-    let scene = &built.scene;
-    let cut: Vec<&[u8; crate::gpu::TRI_SIZE]> = scene
-        .tris
-        .as_chunks::<{ crate::gpu::TRI_SIZE }>()
-        .0
-        .iter()
-        .filter(|record| scene.palette.get(crate::gpu::PaletteIndex(u32::from_le_bytes(record[24..28].try_into().unwrap()))) == Some(red))
-        .collect();
+/// The world bounds of the walls and floors the cut preview draws in the 10 mm block: the opaque
+/// triangles (`GpuScene::tris`: records of `TRI_SIZE` bytes, position first) that reach between
+/// its bottom and its top, where the uncut block has no vertex.
+fn cut_bounds(built: &crate::preview::Built) -> (Vec3, Vec3) {
+    let at = |record: &[u8; crate::gpu::TRI_SIZE]| -> [f64; 3] {
+        std::array::from_fn(|k| f32::from_le_bytes(record[k * 4..k * 4 + 4].try_into().unwrap()) as f64)
+    };
+    let corners: Vec<[f64; 3]> = built.scene.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>().0.iter().map(at).collect();
+    let cut: Vec<&[[f64; 3]; 3]> = corners.as_chunks::<3>().0.iter().filter(|t| t.iter().any(|p| p[2] > 0.01 && p[2] < 9.99)).collect();
     assert!(!cut.is_empty(), "the cut preview must draw the faces it cuts");
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-    for record in cut {
+    for p in cut.into_iter().flatten() {
         for k in 0..3 {
-            let v = f32::from_le_bytes(record[k * 4..k * 4 + 4].try_into().unwrap()) as f64;
-            lo[k] = lo[k].min(v);
-            hi[k] = hi[k].max(v);
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
         }
     }
     (Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2]))
@@ -86,9 +81,9 @@ fn tool_bounds(built: &crate::preview::Built, colors: crate::preview::Colors) ->
 /// The tool must sit at `want` (world): its bounds centre within a tenth of a millimetre, its
 /// spans within half a millimetre (an inscribed tessellation), and far from `buggy` — where a
 /// preview built from the component-local state would draw it (#2103).
-fn assert_tool_at(built: &crate::preview::Built, colors: crate::preview::Colors, want: [f64; 3], buggy: [f64; 3]) {
+fn assert_tool_at(built: &crate::preview::Built, want: [f64; 3], buggy: [f64; 3]) {
     assert_eq!(built.error, None, "the cut preview must not fail");
-    let (lo, hi) = tool_bounds(built, colors);
+    let (lo, hi) = cut_bounds(built);
     let mid = [(lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, (lo.z + hi.z) / 2.0];
     let span = [hi.x - lo.x, hi.y - lo.y, hi.z - lo.z];
     for k in 0..3 {
@@ -103,7 +98,7 @@ fn assert_tool_at(built: &crate::preview::Built, colors: crate::preview::Colors,
 }
 
 /// #2103: a copy of a component translated by [10, 20, 0], a sketch on its top face with two
-/// circular cut profiles: the red Cut preview sits on the sketch where the viewport shows it
+/// circular cut profiles: the Cut preview sits on the sketch where the viewport shows it
 /// (centred at the placed face, spanning both circles, 5 mm down into the material), not at the
 /// component's own frame offset by the placement.
 #[test]
@@ -113,7 +108,7 @@ fn extrude_cut_preview_on_a_face_sketch_in_a_translated_component_sits_at_the_sk
     let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
     let built = crate::preview::compute(&s, &commands, colors).unwrap();
     // Placed: the local top-face centre (20, 10, 10) plus [10, 20, 0]; the tool cuts 5 mm down.
-    assert_tool_at(&built, colors, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
+    assert_tool_at(&built, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
     // The sketch is anchored to the face of the placed body, as in the issue.
     let FeatureKind::Sketch { plane: PlaneRef::Face { .. }, .. } = s.doc.feature(sketch).unwrap().kind else { panic!("a sketch on a face") };
 }
@@ -145,7 +140,7 @@ fn extrude_cut_preview_on_a_face_sketch_in_a_mirrored_component_sits_at_the_sket
     let (commands, sketch) = two_circle_cut_on_face(&mut s, component, occurrence, [30.0, 30.0, 10.0]);
     let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
     let built = crate::preview::compute(&s, &commands, colors).unwrap();
-    assert_tool_at(&built, colors, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
+    assert_tool_at(&built, [30.0, 30.0, 7.5], [20.0, 10.0, 7.5]);
     let FeatureKind::Sketch { plane: PlaneRef::Face { .. }, .. } = s.doc.feature(sketch).unwrap().kind else { panic!("a sketch on a face") };
 }
 

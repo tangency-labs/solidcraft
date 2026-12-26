@@ -179,19 +179,18 @@ impl Cached {
         bounds
     }
 
-    /// A layer's scenes: the ghost of where the bodies are (none for a copy, or with the cut
-    /// tint off), which stays, and the bodies where they stand, which the GPU draws moved. The
+    /// A layer's scenes: the ghost of where the bodies are (none for a copy), which stays, and the bodies where they stand, which the GPU draws moved. The
     /// layer draws them in their own look, outlined as picked (`draw`): the highlight leaves them
     /// to the layer (`dialogs_move::drawn_as_layer`), so a change of the move builds no triangles
     /// (#17804).
     fn rest_scenes(&self, colors: Colors, copy: bool, fits: &[bool]) -> (GpuScene, GpuScene) {
         let (mut still, mut moving) = (GpuScene::default(), GpuScene::default());
-        let removed = still.color(colors.removed);
+        let before = still.color(colors.original().0);
         let mut bounds = Aabb3::EMPTY;
         for (mesh, look) in self.meshes.iter().zip(&self.looks) {
             draw(&mut moving, mesh, look, &IDENTITY, colors, Some(self.hidden_edges), &mut bounds);
-            if !copy && colors.cut_tint && !colors.wireframe() {
-                ghost(&mut still, mesh, removed);
+            if !copy && !colors.wireframe() {
+                ghost(&mut still, mesh, before);
             }
         }
         self.draw_welds(&mut moving, &IDENTITY, colors, fits, &mut bounds);
@@ -451,6 +450,7 @@ impl MovePreview {
             members: Vec::new(),
             replaced,
             outlines: Vec::new(),
+            originals: Vec::new(),
             error: None,
             refused: None,
             warning: None,
@@ -479,12 +479,12 @@ impl MovePreview {
             return None;
         }
         let mut scene = GpuScene::default();
-        let removed = scene.color(colors.removed);
+        let before = scene.color(colors.original().0);
         let mut bounds = Aabb3::EMPTY;
         for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
             draw(&mut scene, mesh, look, m, colors, Some(cache.hidden_edges), &mut bounds);
-            if !copy && colors.cut_tint && !colors.wireframe() {
-                ghost(&mut scene, mesh, removed);
+            if !copy && !colors.wireframe() {
+                ghost(&mut scene, mesh, before);
             }
         }
         // bodies placed by different components move differently: their welds stay where they stand
@@ -503,12 +503,12 @@ impl MovePreview {
 }
 
 /// Where a body was, as the scratch-design preview shows a body moved away: `mesh` where it
-/// stands, as removed material in the colour `removed`.
-fn ghost(scene: &mut GpuScene, mesh: &Mesh, removed: crate::gpu::PaletteIndex) {
+/// stands, as a ghost in the colour `before`.
+fn ghost(scene: &mut GpuScene, mesh: &Mesh, before: crate::gpu::PaletteIndex) {
     for t in &mesh.triangles {
         for k in t {
             if let (Some(p), Some(n)) = (mesh.positions.get(*k as usize), mesh.normals.get(*k as usize)) {
-                scene.ghost_tri(p.to_f32(), n.to_f32(), removed);
+                scene.ghost_tri(p.to_f32(), n.to_f32(), before);
             }
         }
     }
@@ -646,10 +646,10 @@ mod tests {
         let copied = MovePreview::default().compute(&gpu, &copy, c).expect("taken here").expect("built");
         let (still, moving) = copied.layer.expect("a layer").scenes.expect("its scenes");
         assert!(copied.replaced.is_empty() && still.ghost.is_empty() && !moving.tris.is_empty());
-        // Removed material left transparent: no ghost.
+        // The ghost is the bodies' own, not the red of a cut: it shows with that turned off too.
         let (still, _) =
             MovePreview::default().compute(&gpu, &cmds, Colors { cut_tint: false, ..c }).unwrap().unwrap().layer.unwrap().scenes.unwrap();
-        assert!(still.ghost.is_empty());
+        assert!(!still.ghost.is_empty());
     }
 
     /// Bodies with nothing to draw have no extent, where they stand, moved or turned, and are
