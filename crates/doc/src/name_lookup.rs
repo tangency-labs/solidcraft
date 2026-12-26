@@ -4633,7 +4633,7 @@ pub(crate) fn recover_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Op
 }
 
 /// Bound the quadratic scan in remove_faces, which takes the list of faces to remove.
-const MAX_PROJECTION_RECOVERY_FACES: usize = 1024;
+pub(crate) const MAX_PROJECTION_RECOVERY_FACES: usize = 1024;
 
 /// A numbered piece of a face its feature now builds whole: that face, when the feature's new body
 /// is as it made it ([`built_whole_by_its_maker`]), or only moved rigidly since (#30454), and the

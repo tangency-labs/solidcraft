@@ -746,6 +746,24 @@ pub fn faces_volume_sign(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<V
     sign_of(k, b, Some(faces), usize::MAX, None)
 }
 
+/// [`faces_volume_sign`] evaluating at most `cells` cells, as [`volume_sign_within_cells`] does
+/// for a whole body.
+///
+/// # Errors
+///
+/// Those of [`faces_volume_sign`]; [`SolidError::Unsupported`] once the faces' starting cells
+/// pass `cells`.
+pub fn faces_volume_sign_within_cells(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    cells: usize,
+) -> Result<VolumeSign> {
+    crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
+    k.work_counters.add_volume_sign_decision();
+    sign_of(k, b, Some(faces), cells, None)
+}
+
 /// [`volume_sign`] evaluating at most `cells` cells, its starting cells and its refinement
 /// together, so that its work is bounded whatever the body: [`VolumeSign::Undecided`] (stopped
 /// at [`EnclosureStop::Budget`]) when refinement spends what the starting cells leave. A body

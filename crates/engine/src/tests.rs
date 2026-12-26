@@ -2809,6 +2809,7 @@ mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
 mod join_copies_saved;
 mod join_cylinder_sliver_saved;
+mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
@@ -2847,6 +2848,7 @@ mod offset_flat_past_round_saved;
 mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_twice;
+mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
 mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2873,6 +2875,7 @@ mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;
 mod round_just_past_a_wall;
+mod round_names_settled;
 mod round_over_two_holes_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
@@ -2913,6 +2916,7 @@ mod stitch_mirrored_nose_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
+mod surface_pick_on_seam_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
@@ -15467,6 +15471,37 @@ fn join_with_targets_leaves_other_touched_bodies_alone() {
     // A gains the half of the tool outside it.
     let a = run(&mut s, "inspect.measure", json!({"bodies": ["A"]}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!(rel(a, 1032.0) < 1e-6, "A: {a}");
+}
+
+/// A join with several targets merges one target into another only on proved contact: rings
+/// that touch neither target nor each other go to the first target, and an undecided contact
+/// between two of them does not bridge the targets (#35653).
+#[test]
+fn join_with_targets_merges_targets_only_where_its_pieces_touch_both() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    // Rings round Z at r 20..25 (on B's side), r 40..45 and r 60..62 (touching nothing).
+    for pts in [[[20, 0], [25, 0], [25, -10], [20, -10]], [[40, 0], [45, 0], [45, -10], [40, -10]], [[60, 0], [62, 0], [62, -5], [60, -5]]] {
+        run(&mut s, "sketch.line", json!({"points": pts, "closed": true, "infer": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "S", "axis": {"type": "world", "axis": "Z"}, "operation": "join", "targets": ["A", "B"],
+               "profiles": [{"point": [22, -5]}, {"point": [42, -5]}, {"point": [61, -2]}]}),
+    );
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["A", "B"], "no ring touches both A and B");
+    // B: the cylinder r 20 and its ring r 20..25, both 10 high.
+    let b = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(b, PI * 25.0 * 25.0 * 10.0) < 1e-6, "B: {b}");
+    // A: the box and the two loose rings, r 40..45 x 10 and r 60..62 x 5.
+    let a = run(&mut s, "inspect.measure", json!({"bodies": ["A"]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let expected = 1000.0 + PI * ((45.0 * 45.0 - 40.0 * 40.0) * 10.0 + (62.0 * 62.0 - 60.0 * 60.0) * 5.0);
+    assert!(rel(a, expected) < 1e-6, "A: {a} vs {expected}");
 }
 
 /// Deleting a sketch takes its extrude with it; a later combine that names the extrude's body must
