@@ -402,8 +402,8 @@ fn shared_edge_note(locale: Locale, text: &str) -> Option<String> {
     Some(format!("{}{message}{}", found.before, found.after))
 }
 
-/// What a Trim or a Stitch says of the gaps it leaves open, each sentence translated where it
-/// stands in `text`; `None` where there is none.
+/// What a Trim or a Stitch says of the gaps it leaves open and of the sides that run on past
+/// another surface, each sentence translated where it stands in `text`; `None` where there is none.
 fn left_open_note(locale: Locale, text: &str) -> Option<String> {
     use solidcraft_engine::doc::slot_text::{LeftOpenText, left_open_parts};
     let mut rest = text;
@@ -417,6 +417,13 @@ fn left_open_note(locale: Locale, text: &str) -> Option<String> {
             LeftOpenText::Both { body, at, other, other_at, width } => {
                 let (body, other) = (locale.given_name(body), locale.given_name(other));
                 tr!(locale, "diagnostic.sides_left_short", body = &body, at = at, other = &other, other_at = other_at, width = width)
+            }
+            LeftOpenText::Past { count, body, base, at } => {
+                let (body, base) = (locale.given_name(body), locale.given_name(base));
+                match count {
+                    1 => tr!(locale, "diagnostic.side_past_one", body = &body, base = &base, at = at),
+                    count => tr!(locale, "diagnostic.side_past", count = &count.to_string(), body = &body, base = &base, at = at),
+                }
             }
             LeftOpenText::More("1") => tr!(locale, "diagnostic.more_gap_left_open").to_owned(),
             LeftOpenText::More(count) => tr!(locale, "diagnostic.more_gaps_left_open", count = count),
@@ -1872,6 +1879,30 @@ mod tests {
                 "1 edge lies along an edge that two other faces already share, near {at}: an edge joins only two faces, so the faces there are not all joined."
             );
             assert_eq!(locale.diagnostic(&format!("{beside}; {text}")), format!("{}; {expected}", locale.diagnostic(&beside)), "{language}");
+        }
+    }
+
+    /// What a Trim or a Stitch says of the sides of a surface that run on past another, of one edge and
+    /// of several, after a gap and after a Stitch's open edges, in the interface's language.
+    #[test]
+    fn a_side_that_runs_on_past_another_is_said_in_the_interface_language() {
+        install();
+        let at = "(-5.000, 30.000, 0.000)";
+        let gap = format!("The side of `Lid` near {at} stops up to 3 mm short of `Base`: the gap between them is left open.");
+        let one = format!("1 edge of `Wall` runs on past `Base`, near {at}: it is left open there.");
+        let two = format!("27 edges of `Wall` run on past `Base`, the first near {at}: they are left open there.");
+        let open = "Stitch result `Lid` remains open (boundary edges: 16).";
+        let text = format!("{open} {gap} {one} {two}; another warning");
+        assert_eq!(Locale::for_language("en").diagnostic(&text), text);
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let names = [("body", "Wall"), ("base", "Base"), ("at", at)];
+            let several = names.into_iter().chain([("count", "27")]).collect::<Vec<_>>();
+            let (one, two) = (locale.format("diagnostic.side_past_one", &names), locale.format("diagnostic.side_past", &several));
+            let expected = format!("{} {} {one} {two}; another warning", locale.diagnostic(open), locale.diagnostic(&gap));
+            assert_eq!(locale.diagnostic(&text), expected, "{language}");
+            let kept = [at, "Wall", "Base"].iter().all(|s| one.contains(s) && two.contains(s)) && two.contains("27");
+            assert!(kept && !expected.contains("runs on") && !expected.contains("run on"), "{language}: {expected}");
         }
     }
 

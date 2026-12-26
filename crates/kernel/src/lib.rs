@@ -266,11 +266,12 @@ pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 pub use solidcraft_kernel_api::op_values::{
     Boundary, BoundaryNote, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport,
     CurveCuspHeal, EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal,
-    FillSide, Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, LoopHeal,
+    FillSide, Frame, GapRepair, Growth, Hole, IsoLine, LeftOpen, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, LoopHeal,
     MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode,
     MorphOptions, MorphProjection, OffsetFrom, OpenSlot, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline,
-    RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftPoint,
-    SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
+    RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, RunsPast, SeamHeal, SectionNearest, SewnGap,
+    SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles,
+    UntrimOuter,
 };
 /// Which side of a curve an offset on a face goes to.
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};

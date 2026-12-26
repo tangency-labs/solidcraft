@@ -6737,6 +6737,7 @@ mod tests {
     ///   the other two each other, 3 free edges each: 12; with one part of one gone, 1800 and 10.
     ///
     /// The Trim's warning is what the Stitch says after its open edges, with the middle of the line.
+    /// Of the wider W it says as well that its foot runs on past F at both ends, 20 to 30 from the middle.
     #[test]
     fn a_trim_onto_the_middle_of_a_sheet_stitches_as_a_stitch_after_it_does() {
         type Sheet = (&'static str, &'static str, [f64; 2], [f64; 2]);
@@ -6776,14 +6777,22 @@ mod tests {
             let mut one = trim.clone();
             one["stitch"] = json!(true);
             let reply = run(&mut s, "surface.trim", one);
-            assert_eq!(reply["warning"], left, "{what}");
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{what}: {reply}")).to_string();
+            let beside = said.strip_prefix(left.as_str()).unwrap_or_else(|| panic!("{what}: {said}"));
+            let past = sides_past(beside.trim_start_matches("; "));
+            if what == "wider" {
+                let [(2, body, base, [0.0, y, 0.0])] = &past[..] else { panic!("{said}") };
+                assert!((body.as_str(), base.as_str()) == ("W", "F") && y.abs() == 25.0, "{said}");
+            } else {
+                assert!(past.is_empty(), "{what}: {said}");
+            }
             assert!((area(&s, body) - want_area).abs() < 1e-6, "{what}: {}", area(&s, body));
             assert_eq!(sewn_shape(&s, body), shape, "{what}");
             assert!(s.world_state().unwrap().body(other).is_none(), "{what}: sewn in");
             let id = s.doc.features.last().unwrap().id;
             let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
             assert_eq!(sewn_shape(&cold, body), shape, "{what}, reopened");
-            assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some(left.as_str()), "{what}, reopened");
+            assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some(said.as_str()), "{what}, reopened");
 
             run(&mut s, "edit.undo", json!({}));
             run(&mut s, "surface.trim", trim.clone());
@@ -6963,10 +6972,26 @@ mod tests {
             LeftOpenText::Both { body, at, other, other_at, width } => {
                 (vec![(body.to_string(), point(at)), (other.to_string(), point(other_at))], width)
             }
-            LeftOpenText::More(_) => panic!("{text}"),
+            LeftOpenText::More(_) | LeftOpenText::Past { .. } => panic!("{text}"),
         };
         sides.sort_by(|a, b| a.0.cmp(&b.0));
         (sides, width.parse().unwrap())
+    }
+
+    /// What `text` says of sides that run on past another surface, and nothing else: how many, of
+    /// which surface, past which, and the point it names.
+    fn sides_past(text: &str) -> Vec<(usize, String, String, [f64; 3])> {
+        use solidcraft_doc::slot_text::{LeftOpenText, left_open_parts};
+        let (mut out, mut rest) = (Vec::new(), text);
+        while let Some(found) = left_open_parts(rest) {
+            let LeftOpenText::Past { count, body, base, at } = found.said else { panic!("{text}") };
+            assert!(matches!(found.before, "" | " "), "{text}");
+            let at: Vec<f64> = at.trim_matches(['(', ')']).split(", ").map(|v| v.parse().unwrap()).collect();
+            out.push((count, body.to_string(), base.to_string(), at.try_into().unwrap()));
+            rest = found.after;
+        }
+        assert_eq!(rest, "", "{text}");
+        out
     }
 
     fn total_area(s: &Session) -> f64 {
@@ -7086,10 +7111,147 @@ mod tests {
         assert!((width - missed).abs() < 1e-3, "{said}, {missed} wanted");
     }
 
+    /// A wall that reaches past the sides of the base it is trimmed to is built, open there, and the
+    /// Trim says so and where. The base is 100 x 60 with half of it kept, 3000; the wall stands over
+    /// its middle line from x `from` to `to`, 3 to 33 high, and is grown down 3 to the base: 33 high.
+    /// Drawn from either end, picked in either order (stitched, and left as two bodies), and with
+    /// the whole turned about a slanted axis and moved. A wall just as wide as the base says nothing,
+    /// and neither does the base where the wall ends over it, at x 50.
+    #[test]
+    fn a_trim_names_a_side_that_runs_on_past_the_base() {
+        let third = |x: f64, y: f64, z: f64| [x / 3.0, y / 3.0, z / 3.0];
+        let turned = ([7.0, -4.0, 11.0], [third(2.0, 2.0, 1.0), third(-2.0, 1.0, 2.0), third(1.0, -2.0, 2.0)]);
+        for (origin, axes) in [([0.0; 3], [X, Y, Z]), turned] {
+            let placed = |p: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| origin[i] + (0..3).map(|k| p[k] * axes[k][i]).sum::<f64>()) };
+            for (from, to, left) in [(-10.0, 110.0, vec![-5.0, 105.0]), (0.0, 110.0, vec![105.0]), (-10.0, 50.0, vec![-5.0]), (0.0, 100.0, vec![])] {
+                for (back, wall_first) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let what = format!("{from} to {to}, back {back}, wall first {wall_first}, at {origin:?}");
+                    let mut s = Session::default();
+                    rectangle(&mut s, "Base", [origin, axes[0], axes[1]], 100.0, 60.0);
+                    let (start, along) = if back { (to, axes[0].map(|v| -v)) } else { (from, axes[0]) };
+                    rectangle(&mut s, "Wall", [placed([start, 30.0, 3.0]), along, axes[2]], to - from, 30.0);
+                    let (base, wall) = (placed([50.0, 10.0, 0.0]), placed([25.0, 30.0, 20.0]));
+                    let trim = if wall_first {
+                        json!({"body": "Wall", "with": "Base", "keep": wall, "keep_with": base, "extend": true, "stitch": true})
+                    } else {
+                        json!({"body": "Base", "with": "Wall", "keep": base, "keep_with": wall, "extend": true, "stitch": false})
+                    };
+                    let reply = run(&mut s, "surface.trim", trim);
+                    let want = 3000.0 + 33.0 * (to - from);
+                    assert!((total_area(&s) - want).abs() < 1e-6, "{what}: {} for {want}", total_area(&s));
+                    if left.is_empty() {
+                        assert!(reply["warning"].is_null(), "{what}: {reply}");
+                        continue;
+                    }
+                    let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{what}: {reply}"));
+                    let [(count, body, past, at)] = &sides_past(said)[..] else { panic!("{what}: {said}") };
+                    assert_eq!((*count, body.as_str(), past.as_str()), (left.len(), "Wall", "Base"), "{what}: {said}");
+                    let near = |x: &f64| placed([*x, 30.0, 0.0]).iter().zip(at).all(|(a, b)| (a - b).abs() < 1e-3);
+                    assert!(left.iter().any(near), "{what}: {said}");
+                    let id = s.doc.features.last().unwrap().id;
+                    let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                    assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some(said), "{what}, reopened");
+                }
+            }
+        }
+    }
+
+    /// The same without Extend, of sheets that cross: the base 100 x 60 and a wall from 5 under it to
+    /// 30 over it, each kept on one side. Either may be the base then, so what runs on past either is
+    /// said, whichever is picked first: a wall 10 past both sides of the base (3000 + 120 x 30), and
+    /// the base past a wall that ends 20 short of its side (3000 + 80 x 30). Left as two bodies, by a
+    /// Trim that was not asked to make them meet, nothing is said.
+    #[test]
+    fn a_trim_of_crossing_sheets_names_the_wider_one() {
+        for (from, to, wide, narrow, left) in [(-10.0, 110.0, "Wall", "Base", vec![-5.0, 105.0]), (0.0, 80.0, "Base", "Wall", vec![90.0])] {
+            for (wall_first, stitch) in [(false, true), (true, true), (false, false)] {
+                let mut s = Session::default();
+                rectangle(&mut s, "Base", [[0.0; 3], X, Y], 100.0, 60.0);
+                rectangle(&mut s, "Wall", [[from, 30.0, -5.0], X, Z], to - from, 35.0);
+                let (base, wall) = (json!([50, 10, 0]), json!([25, 30, 20]));
+                let (body, with, keep, keep_with) = if wall_first { ("Wall", "Base", wall, base) } else { ("Base", "Wall", base, wall) };
+                let trim = json!({"body": body, "with": with, "keep": keep, "keep_with": keep_with, "stitch": stitch});
+                let reply = run(&mut s, "surface.trim", trim);
+                let want = 3000.0 + 30.0 * (to - from);
+                assert!((total_area(&s) - want).abs() < 1e-6, "{wide}: {} for {want}", total_area(&s));
+                if !stitch {
+                    assert!(reply["warning"].is_null(), "{wide}: {reply}");
+                    continue;
+                }
+                let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{wide}, wall first {wall_first}: {reply}"));
+                let [(count, body, past, [x, y, z])] = &sides_past(said)[..] else { panic!("{said}") };
+                assert_eq!((*count, body.as_str(), past.as_str()), (left.len(), wide, narrow), "{said}");
+                assert!(left.contains(x) && (*y, *z) == (30.0, 0.0), "{said}");
+            }
+        }
+    }
+
+    /// One Trim of three: the base 100 x 60 cut to its corner of 50 x 30 by two walls, 3 to 33 high,
+    /// that reach 10 past its sides at x 0 and at y 0, where 60 and 40 of them are kept: 1500 +
+    /// 60 x 33 + 40 x 33. Each is said by its name; a point is the same with a wall in a moved component.
+    #[test]
+    fn a_list_trim_names_each_side_that_runs_on_past_the_base() {
+        for moved in [0.0, 20.0] {
+            let mut s = Session::default();
+            rectangle(&mut s, "Base", [[0.0; 3], X, Y], 100.0, 60.0);
+            rectangle(&mut s, "WallA", [[-10.0, 30.0, 3.0], X, Z], 120.0, 30.0);
+            if moved != 0.0 {
+                run(&mut s, "component.create", json!({"name": "SidePart", "grounded": false}));
+            }
+            rectangle(&mut s, "WallB", [[50.0 - moved, -10.0, 3.0], Y, Z], 80.0, 30.0);
+            if moved != 0.0 {
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [moved, 0, 0]}));
+            }
+            let trim = json!({"body": "Base", "with": ["WallA", "WallB"], "keep": [20, 10, 0],
+                "keep_with": [[20, 30, 20], [50, 10, 20]], "extend": true, "stitch": true});
+            let reply = run(&mut s, "surface.trim", trim);
+            assert!((total_area(&s) - 4800.0).abs() < 1e-6, "{}", total_area(&s));
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("moved {moved}: {reply}"));
+            let mut past = sides_past(said);
+            past.sort_by(|a, b| a.1.cmp(&b.1));
+            let named = |body: &str, at: [f64; 3]| (1, body.to_string(), "Base".to_string(), at);
+            assert_eq!(past, [named("WallA", [-5.0, 30.0, 0.0]), named("WallB", [50.0, -5.0, 0.0])], "moved {moved}: {said}");
+        }
+    }
+
+    /// The same of a sheet beside a lower one, whose side stands free above it, and of a wall that
+    /// reaches past a round base. SheetA, 20 high, is grown 3 to `Low`, 12 high: 40 x 20 and 40 x 12,
+    /// and its side is free from z 12 to 20. The wall, 60 wide, stands on a chord of a disc of radius
+    /// 25, 20 from its centre: the chord is 30 long, and the wall's foot runs on 15 past either end.
+    /// The disc's rim turns away from it there by the angle whose cosine is 4 / 5.
+    #[test]
+    fn a_trim_names_a_side_above_a_lower_sheet_and_past_a_round_base() {
+        let said = |reply: &Value| {
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}")).to_string();
+            sides_past(&said).try_into().unwrap_or_else(|_| panic!("{said}"))
+        };
+        let mut s = Session::default();
+        rectangle(&mut s, "SheetA", [[3.0, 0.0, 0.0], X, Z], 37.0, 20.0);
+        rectangle(&mut s, "Low", [[0.0, 40.0, 0.0], [0.0, -1.0, 0.0], Z], 50.0, 12.0);
+        let trim = json!({"body": "SheetA", "with": "Low", "keep": [20, 0, 8], "keep_with": [0, 20, 8], "extend": true, "stitch": true});
+        let [found] = said(&run(&mut s, "surface.trim", trim));
+        assert_eq!(found, (1, "SheetA".to_string(), "Low".to_string(), [0.0, 0.0, 16.0]));
+        assert!((total_area(&s) - 1280.0).abs() < 1e-6, "{}", total_area(&s));
+
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "Base sketch", "plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 25}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "Base sketch", "body_name": "Base"}));
+        rectangle(&mut s, "Wall", [[-30.0, 20.0, 3.0], X, Z], 60.0, 17.0);
+        let trim = json!({"body": "Base", "with": "Wall", "keep": [0, 0, 0], "keep_with": [5, 20, 10], "extend": true, "stitch": true});
+        let [(count, body, past, [x, y, z])] = said(&run(&mut s, "surface.trim", trim));
+        assert_eq!((count, body.as_str(), past.as_str()), (2, "Wall", "Base"));
+        assert!((x.abs() - 22.5).abs() < 1e-3 && (y, z) == (20.0, 0.0), "({x}, {y}, {z})");
+        let segment = 625.0 * 0.8_f64.det_acos() - 20.0 * 15.0;
+        let want = 625.0 * std::f64::consts::PI - segment + 1200.0;
+        assert!((total_area(&s) - want).abs() < 1e-3, "{} for {want}", total_area(&s));
+    }
+
     /// Trims that leave no gap, or one nobody asked to close, say nothing. The corner of #37038 closed
-    /// by one Trim of all three: 40 x 40 and 2 of 40 x 20. A sheet beside a lower one, whose side
-    /// stands free above it: 40 x 20 and 40 x 12. A sheet narrower than the base it is grown down to:
-    /// 20 x 20, and 50 x 30 of the base. And SheetB left 3 short of SheetA by a Trim without Extend:
+    /// by one Trim of all three: 40 x 40 and 2 of 40 x 20. A sheet narrower than the base it is grown
+    /// down to: 20 x 20, and 50 x 30 of the base. And SheetB left 3 short of SheetA by a Trim without Extend:
     /// 40 x 40, 40 x 20 and 37 x 20.
     #[test]
     fn a_trim_that_leaves_no_gap_says_nothing() {
@@ -7105,15 +7267,6 @@ mod tests {
         base_and_two_sheets(&mut s);
         let all = json!({"body": "Base", "with": ["SheetA", "SheetB"], "keep": [20, 20, 0], "keep_with": [[20, 0, 12], [0, 20, 12]], "extend": true, "stitch": true});
         trims(&mut s, &[all], 3200.0);
-
-        let mut s = Session::default();
-        rectangle(&mut s, "SheetA", [[3.0, 0.0, 0.0], X, Z], 37.0, 20.0);
-        rectangle(&mut s, "Low", [[0.0, 40.0, 0.0], back, Z], 50.0, 12.0);
-        trims(
-            &mut s,
-            &[json!({"body": "SheetA", "with": "Low", "keep": [20, 0, 8], "keep_with": [0, 20, 8], "extend": true, "stitch": true})],
-            1280.0,
-        );
 
         let mut s = Session::default();
         rectangle(&mut s, "Base", [[0.0; 3], X, Y], 50.0, 40.0);
@@ -7134,14 +7287,13 @@ mod tests {
         trims(&mut s, &[first, second], 3140.0);
     }
 
-    /// An opening cut in a surface where the other crosses it is no gap, nor is a side that turns away
-    /// from a wider surface. Each is a base trimmed by a wall 20 high, or grown down to 20, with both
+    /// An opening cut in a surface where the other crosses it is no gap, and no side runs on past the
+    /// surface there: it comes to it again. Each is a base trimmed by a wall 20 high, or grown down to 20, with both
     /// sewn: a base 50 x 40 with a hole of radius 5 under the wall across its middle; a whole one
-    /// under a wall with a notch 10 x 5 in its foot; one with a hole 20 x 10 under a wall of two
-    /// faces, 25 long and then sqrt(25^2 + 2^2), which meet over the hole; and a disc of radius 25
-    /// under a wall 60 wide at 20 from its centre, which cuts off a segment.
+    /// under a wall with a notch 10 x 5 in its foot; and one with a hole 20 x 10 under a wall of two
+    /// faces, 25 long and then sqrt(25^2 + 2^2), which meet over the hole.
     #[test]
-    fn a_trim_across_an_opening_or_a_round_side_says_nothing() {
+    fn a_trim_across_an_opening_says_nothing() {
         let base = |s: &mut Session, hole: Option<(&str, Value)>| {
             run(s, "sketch.create", json!({"name": "Base sketch", "plane": "XY"}));
             run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [50, 40]}));
@@ -7180,15 +7332,6 @@ mod tests {
         wall(&mut s, "Wall", [[0.0; 3], X, Y], ("sketch.line", json!({"points": [[0, 20], [25, 20], [50, 22]]})), 20.0);
         // Under the wall's line: 25 x 20 and 25 x 21, less 10 x 5 and 10 x 5.4 of the hole.
         trimmed(&mut s, "a hole under two faces", [5.0, 5.0, 0.0], 1025.0 - 104.0 + 20.0 * (25.0 + 629.0_f64.sqrt()));
-
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"name": "Base sketch", "plane": "XY"}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 25}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.patch", json!({"sketch": "Base sketch", "body_name": "Base"}));
-        rectangle(&mut s, "Wall", [[-30.0, 20.0, 3.0], X, Z], 60.0, 17.0);
-        let segment = 625.0 * 0.8_f64.det_acos() - 20.0 * 15.0;
-        trimmed(&mut s, "a disc", [0.0; 3], 625.0 * pi - segment + 1200.0);
     }
 
     /// A notch 20 wide in the side of a base 50 wide, under a wall 20 high, is no gap where the base

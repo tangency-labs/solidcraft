@@ -1,6 +1,8 @@
-//! What Trim and Stitch say of a narrow gap they leave open between two surfaces, and the same
-//! read back from a feature's stored text for the interface's translations.
+//! What Trim and Stitch say of what they leave open between two surfaces where they were to meet, a
+//! narrow gap or a side that runs on past the other, and the same read back from a feature's stored
+//! text for the interface's translations.
 
+use crate::stitch_text::point;
 use cad_values::Vec3;
 
 const ONE: &str = "The side of `";
@@ -14,6 +16,8 @@ const ONE_END: &str = "`: the gap between them is left open.";
 const BOTH_END: &str = " mm short of each other: the gap between them is left open.";
 const MORE_ONE: &str = "1 more such gap is left open.";
 const MORE: &str = " more such gaps are left open.";
+const PAST_ONE: [&str; 4] = [" edge of `", "` runs on past `", "`, near ", ": it is left open there."];
+const PAST: [&str; 4] = [" edges of `", "` run on past `", "`, the first near ", ": they are left open there."];
 
 /// How many gaps are told one by one; the rest are counted.
 const TOLD: usize = 3;
@@ -28,6 +32,27 @@ pub(crate) struct Gap<'a> {
     pub other_at: Option<Vec3>,
     /// The widest it is found, in mm.
     pub width: f64,
+}
+
+/// Sides of one surface that run on past the end of the line it is joined to another on, to tell of.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Past<'a> {
+    /// How many edges, one at least.
+    pub count: usize,
+    pub body: &'a str,
+    /// The surface they run on past.
+    pub base: &'a str,
+    /// A point on the first of them.
+    pub at: Vec3,
+}
+
+/// The sentences for `past`, in their order; `None` for none. The one text for a Trim and a Stitch.
+pub(crate) fn runs_past(past: &[Past<'_>]) -> Option<String> {
+    let said = past.iter().map(|p| {
+        let [of, on_past, near, end] = if p.count == 1 { PAST_ONE } else { PAST };
+        format!("{}{of}{}{on_past}{}{near}{}{end}", p.count, p.body, p.base, point(p.at))
+    });
+    (!past.is_empty()).then(|| said.collect::<Vec<_>>().join(" "))
 }
 
 /// The sentences for `gaps`, in their order; `None` for none.
@@ -50,12 +75,6 @@ fn sentence(gap: &Gap<'_>) -> String {
     }
 }
 
-/// A point to a micrometre, never `-0.000`.
-fn point(p: Vec3) -> String {
-    let r = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
-    format!("({:.3}, {:.3}, {:.3})", r(p.x), r(p.y), r(p.z))
-}
-
 /// A width to three significant digits, so that a small gap never reads 0.
 fn millimetres(width: f64) -> String {
     format!("{width:.2e}").parse::<f64>().map_or_else(|_| width.to_string(), |w| w.to_string())
@@ -68,8 +87,10 @@ pub enum LeftOpenText<'a> {
     One { body: &'a str, at: &'a str, width: &'a str, other: &'a str },
     /// Two surfaces' sides stop short of each other.
     Both { body: &'a str, at: &'a str, other: &'a str, other_at: &'a str, width: &'a str },
-    /// How many more there are.
+    /// How many more gaps there are.
     More(&'a str),
+    /// Edges of one surface run on past another: how many, and a point on the first.
+    Past { count: usize, body: &'a str, base: &'a str, at: &'a str },
 }
 
 /// A sentence of this module found in a text ([`left_open_parts`]).
@@ -85,7 +106,7 @@ pub struct LeftOpenParts<'a> {
 /// The first sentence of this module in `text`, whatever stands around it (other warnings);
 /// `None` where it holds none.
 pub fn left_open_parts(text: &str) -> Option<LeftOpenParts<'_>> {
-    [one(text), both(text), more(text)].into_iter().flatten().min_by_key(|p| p.before.len())
+    [one(text), both(text), more(text), past(text, PAST_ONE), past(text, PAST)].into_iter().flatten().min_by_key(|p| p.before.len())
 }
 
 /// `at` as [`point`] writes one: three numbers.
@@ -132,6 +153,22 @@ fn more(text: &str) -> Option<LeftOpenParts<'_>> {
     let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
     let count = head.get(before.len()..).filter(|c| !c.is_empty())?;
     Some(LeftOpenParts { before, said: LeftOpenText::More(count), after })
+}
+
+/// As [`named`], a name can hold the words that follow it: the first are taken that the rest of the
+/// sentence follows.
+fn past<'a>(text: &'a str, [of, on_past, near, end]: [&str; 4]) -> Option<LeftOpenParts<'a>> {
+    text.match_indices(of).find_map(|(i, _)| {
+        let head = text.get(..i)?;
+        let before = head.trim_end_matches(|c: char| c.is_ascii_digit());
+        let count = head.get(before.len()..)?.parse().ok().filter(|n| *n > 0)?;
+        let (body, rest) = text.get(i + of.len()..)?.split_once(on_past)?;
+        rest.match_indices(near).find_map(|(j, _)| {
+            let base = rest.get(..j)?;
+            let (at, after) = rest.get(j + near.len()..)?.split_once(end)?;
+            is_point(at).then_some(LeftOpenParts { before, said: LeftOpenText::Past { count, body, base, at }, after })
+        })
+    })
 }
 
 #[cfg(test)]
@@ -185,6 +222,36 @@ mod tests {
             let second = left_open_parts(first.after).unwrap_or_else(|| panic!("{text}"));
             let said = LeftOpenText::Both { body: a, at, other: b, other_at: "(0.000, 3.000, 10.000)", width: "2" };
             assert_eq!((second.before, second.said, second.after), (" ", said, ""), "{text}");
+        }
+    }
+
+    /// The sentences for sides that run on past another read back with what stands around them, one
+    /// edge and several, with gaps before them, and with a base named with the words that follow it.
+    #[test]
+    fn a_side_that_runs_on_past_another_reads_back() {
+        let at = Vec3::new(45.0, -1e-9, 0.0);
+        let written = "(45.000, 0.000, 0.000)";
+        let past = |count, base| Past { count, body: "Wall", base, at };
+        assert_eq!(runs_past(&[]), None);
+        assert_eq!(
+            runs_past(&[past(1, "Base"), past(2, "Floor")]).unwrap(),
+            "1 edge of `Wall` runs on past `Base`, near (45.000, 0.000, 0.000): it is left open there. \
+             2 edges of `Wall` run on past `Floor`, the first near (45.000, 0.000, 0.000): they are left open there."
+        );
+        let gaps = left_open(&[gap("A", "B", None, 3.0)]).unwrap();
+        for base in ["Base", "B`, near C", "B`, the first near C"] {
+            let text = format!("{gaps}; {}; after", runs_past(&[past(1, base), past(12, base)]).unwrap());
+            let mut rest = left_open_parts(&text).unwrap().after;
+            for (before, count) in [("; ", 1), (" ", 12)] {
+                let found = left_open_parts(rest).unwrap_or_else(|| panic!("{rest}"));
+                let said = LeftOpenText::Past { count, body: "Wall", base, at: written };
+                assert_eq!((found.before, found.said), (before, said), "{text}");
+                rest = found.after;
+            }
+            assert_eq!(rest, "; after");
+        }
+        for other in ["an edge of `A` runs on past `B`, near (1, 2, 3): it is left open there.", "1 edge of `A` runs on past `B`, near here"] {
+            assert_eq!(left_open_parts(other), None, "{other}");
         }
     }
 

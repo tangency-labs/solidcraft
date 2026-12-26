@@ -37,6 +37,30 @@ pub struct OpenSlot {
     pub width: f64,
 }
 
+/// A side of one of the bodies sewn that runs on past the end of the line it is joined to another
+/// on, such as the foot of a wall wider than the floor it stands on: it is left open there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunsPast {
+    /// The body whose side runs on, by its place among the bodies sewn.
+    pub body: usize,
+    /// The body it runs on past.
+    pub past: usize,
+    /// The middle of the edge left open there.
+    pub at: Vec3,
+    /// Whether the line they are joined on runs through `body`, and through `past`, as they were
+    /// before they were cut there.
+    pub through: [bool; 2],
+}
+
+/// What a stitch leaves open between the bodies sewn, where they were to meet.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LeftOpen {
+    /// The narrow gaps.
+    pub slots: Vec<OpenSlot>,
+    /// The sides that run on past another body, one for each edge.
+    pub runs_past: Vec<RunsPast>,
+}
+
 /// One piece of an isoparametric curve of a face, inside the face.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IsoLine {
