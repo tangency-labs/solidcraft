@@ -9,6 +9,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_doc::point_cloud::{On, VIEW_FILTERS};
 use solidcraft_kernel::{Members, PointClass};
 
 use super::CommandSpec;
@@ -197,13 +198,13 @@ fn shown_points(samples: &Samples<'_>, count: usize, shown_only: bool, cmd: &str
         let Samples::Cloud { cloud, shown } = samples else {
             return Err(bad(cmd, "`shown_only` needs a point cloud"));
         };
-        // The viewport can draw only the first four filters. Never silently measure
+        // The view applies only the first filters. Never silently measure
         // a different subset or treat a face property as a point property.
-        if cloud.filters.len() > 4 {
+        if cloud.filters.len() > VIEW_FILTERS {
             return Err(bad(cmd, "keep at most four filters to measure the points shown in the view"));
         }
         for f in &cloud.filters {
-            if cloud.source(&f.property, solidcraft_doc::point_cloud::On::Point).is_none() {
+            if cloud.source(&f.property, On::Point).is_none() {
                 return Err(bad(cmd, format!("{} does not filter individual points", f.property)));
             }
             if !left_out_by.contains(&f.property) {
@@ -216,7 +217,7 @@ fn shown_points(samples: &Samples<'_>, count: usize, shown_only: bool, cmd: &str
         } else if !cloud.filters.is_empty() {
             // One bit per source row. Evaluate the filters once, then choose the stride
             // from the number of survivors, keeping the original point indices.
-            let filter = cloud.point_filter();
+            let filter = cloud.view_filter();
             let watch = solidcraft_kernel::watch::current();
             eligible = 0;
             selected.reserve(count.div_ceil(64));
@@ -790,6 +791,44 @@ mod tests {
             // Without `shown_only` every point counts, in a hidden folder too.
             let all = s.execute("pointcloud.deviation", &json!({"cloud": "scan", "body": "Box"})).unwrap();
             assert_eq!(all["measured"], 2, "{all}");
+        }
+    }
+
+    #[test]
+    fn a_limit_counts_as_shown_in_the_single_precision_the_view_draws_with() {
+        // 0.1 as a 32-bit float lies a little above 0.1, and 0.3 a little above 0.3: the view rounds
+        // the limits the same way, so points on a limit are drawn.
+        let mut s = box_and_cloud("limits", &[[0.0, 5.0, 11.0], [0.1, 5.0, 11.0], [0.2, 5.0, 11.0], [0.3, 5.0, 11.0], [0.4, 5.0, 11.0]]);
+        let cmd = "pointcloud.deviation";
+        let params = json!({"cloud": "scan", "body": "Box", "shown_only": true, "per_point": true});
+        for (range, shown) in [([0.0, 0.1], json!([0, 1])), ([0.1, 0.3], json!([1, 2, 3])), ([0.31, 0.39], json!([]))] {
+            s.execute("pointcloud.edit", &json!({"cloud": "scan", "filters": [{"property": "x", "range": range}]})).unwrap();
+            assert_eq!(s.execute(cmd, &params).unwrap()["sample_indices"], shown, "{range:?}");
+        }
+    }
+
+    #[test]
+    fn a_named_value_past_the_views_32_is_not_shown() {
+        // The view holds a set of values as 32 bits from the smallest named one, here -1: 30 is
+        // the last it can show, 31 and 40 are named but never drawn.
+        let labels = [-1, 0, 30, 31, 40];
+        let names: Vec<String> = labels.iter().map(|v| format!("{v} n{v}")).collect();
+        let rows: String = labels.iter().enumerate().map(|(i, v)| format!("{} 5 11 {v}\n", i + 1)).collect();
+        let text = format!(
+            "ply\nformat ascii 1.0\ncomment role: {}\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty int role\nend_header\n{rows}",
+            names.join(", "),
+            labels.len()
+        );
+        let dir = crate::tests::Folder::new("deviation-labels");
+        let path = dir.path("scan.ply");
+        std::fs::write(&path, text).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+        s.execute("pointcloud.insert", &json!({"path": path, "name": "scan"})).unwrap();
+        let params = json!({"cloud": "scan", "body": "Box", "shown_only": true, "per_point": true});
+        for (values, shown) in [(json!([-1, 0, 30, 31, 40]), json!([0, 1, 2])), (json!([30, 40]), json!([2])), (json!([31, 40]), json!([]))] {
+            s.execute("pointcloud.edit", &json!({"cloud": "scan", "filters": [{"property": "role", "values": values}]})).unwrap();
+            assert_eq!(s.execute("pointcloud.deviation", &params).unwrap()["sample_indices"], shown, "{values}");
         }
     }
 
