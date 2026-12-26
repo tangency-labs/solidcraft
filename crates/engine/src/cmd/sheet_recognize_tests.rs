@@ -1292,3 +1292,63 @@ fn a_drawn_box_names_all_its_corners_at_once() {
     assert_eq!(s.model.state().surface_sheets.len(), 1);
     assert!((volume(&mut s) - sheet).abs() < 1e-5, "{} vs {sheet}", volume(&mut s));
 }
+
+/// An L of walls `a` and `b` long and `t` thick round a bend of inside radius `r`, 100 long, its
+/// first wall's outside on y = 0 and its coordinates rounded to `decimals`. Each arc goes through its
+/// middle, moved `off` out from the bend's axis.
+fn rounded_l(s: &mut Session, [t, r, a, b]: [f64; 4], decimals: i32, off: f64) {
+    let ten = 10f64.det_powi(decimals);
+    let at = |x: f64, y: f64| [(x * ten).round() / ten, (y * ten).round() / ten];
+    let (o, w) = (r + t, a + r + t);
+    let mid = |radius: f64| at(a + (radius + off) * FRAC_1_SQRT_2, o - (radius + off) * FRAC_1_SQRT_2);
+    run(s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(s, "sketch.line", json!({"points": [at(0.0, t), at(0.0, 0.0), at(a, 0.0)]}));
+    run(s, "sketch.arc.three_point", json!({"start": at(a, 0.0), "through": mid(o), "end": at(w, o)}));
+    run(s, "sketch.line", json!({"points": [at(w, o), at(w, o + b), at(w - t, o + b), at(w - t, o)]}));
+    run(s, "sketch.arc.three_point", json!({"start": at(w - t, o), "through": mid(r), "end": at(a, t)}));
+    run(s, "sketch.line", json!({"points": [at(a, t), at(0.0, t)]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "L", "distance": 100, "body_name": "L"}));
+}
+
+/// #40049: a wide round (R 5 thicknesses and more) drawn with coordinates rounded to 3 or 4
+/// decimals meets its walls a hair off smoothly. The sheet lost the round and a wall without a word;
+/// it is the whole L, as from 9 decimals: (a + b)t + π/4((r + t)² - r²) by 100, laid flat a + b +
+/// π/2(r + t/2) by 100, both walls where they were drawn.
+///
+/// The arc's middle is at most 0.0005·√2 off along the diagonal, so its radius is at most that over
+/// 1 - cos 45° off, 0.0025 mm: 0.0025·(π/2)·t·100 < 0.8 mm³ and 0.004 mm of the flat, for t = 2.
+#[test]
+fn a_wide_round_drawn_with_rounded_coordinates_keeps_both_its_walls() {
+    for l @ [t, r, a, b] in [[1.5, 12.0, 29.0, 70.0], [1.0, 12.0, 30.0, 40.0], [1.5, 10.0, 25.0, 60.0], [2.0, 14.0, 35.0, 50.0]] {
+        let solid = ((a + b) * t + std::f64::consts::FRAC_PI_4 * ((r + t) * (r + t) - r * r)) * 100.0;
+        let across = a + b + FRAC_PI_2 * (r + t / 2.0);
+        for decimals in [3, 4, 9] {
+            let mut s = Session::default();
+            rule(&mut s, "T", t, 0.44, r, 0.5);
+            rounded_l(&mut s, l, decimals, 0.0);
+            run(&mut s, "sheet.recognize", json!({"body": "L", "rule": "T"}));
+            assert!((volume(&mut s) - solid).abs() < 0.8, "{l:?}, {decimals} decimals: {} vs {solid}", volume(&mut s));
+            assert!(same_size(flat_size(&mut s), (across, 100.0), 0.004), "{l:?}, {decimals} decimals: {:?} vs {across}", flat_size(&mut s));
+            // Two walls and the round, each with two sides, and the rims of the one outline.
+            assert_eq!(run(&mut s, "inspect.measure", json!({}))["bodies"][0]["kernel"]["shells"], json!(1), "{l:?}, {decimals} decimals");
+            let (lo, hi) = bbox(&mut s);
+            let ends = [lo[0], lo[1], hi[0] - (a + r + t), hi[1] - (r + t + b)];
+            assert!(ends.iter().all(|d| d.abs() < 0.01), "{l:?}, {decimals} decimals: {lo:?} {hi:?}");
+        }
+    }
+}
+
+/// #40049: a wide round that misses its walls by more than a hair (its arcs' middles 0.1 mm out,
+/// more than a degree at the walls) is refused, says where, and leaves the body as it was.
+#[test]
+fn a_wide_round_that_only_nearly_runs_into_its_walls_is_refused() {
+    let mut s = Session::default();
+    rule(&mut s, "T", 1.5, 0.44, 12.0, 0.5);
+    rounded_l(&mut s, [1.5, 12.0, 29.0, 70.0], 9, 0.1);
+    let before = volume(&mut s);
+    let e = s.execute("sheet.recognize", &json!({"body": "L", "rule": "T"})).unwrap_err().to_string();
+    assert!(e.contains("the bend's round meets the face beside it at") && e.contains("not smoothly"), "{e}");
+    assert_eq!(volume(&mut s), before);
+    assert!(s.model.state().surface_sheets.is_empty(), "no sheet created on refusal");
+}

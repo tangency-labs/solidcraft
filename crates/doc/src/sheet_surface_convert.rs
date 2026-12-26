@@ -74,12 +74,19 @@ use crate::{DocError, ModelBody, Result};
 /// Normals closer than this (radians) meet smoothly: the sheet runs on across their edge.
 const SMOOTH: f64 = 1e-6;
 
-/// The widest angle (radians) between the normals of a modelled bend and a face it runs into that
-/// can still be a hair's miss (see `tangent` in [`read_surfaces`]).
+/// The widest angle (radians) between the normals of a round and a face it runs into that can still
+/// be a hair's miss (see `smooth` and `tangent` in [`read_surfaces`]).
 const HAIR_TURN: f64 = 1e-2;
 
-/// A picked roll that meets a face at less than this (radians), but not smoothly, was meant to run
-/// into it: refused, as the face would otherwise be left out of the sheet.
+/// How far (mm) the line where a wide round would touch a wall, or another wide round, may lie from
+/// the edge they share. A section drawn through points rounded to three decimals has each up to
+/// 0.0007 mm off, and an arc through three such points misses its walls by up to 14 times that (a 30°
+/// arc; less for a longer one).
+const WIDE_MISS: f64 = 0.01;
+
+/// A round, picked as a roll or of a sheet recognized, that meets a face at less than this (radians),
+/// but not smoothly, was meant to run into it: refused, as the face would otherwise be left out of
+/// the sheet.
 const NEARLY: f64 = 0.1;
 
 /// The rule's values Convert works with.
@@ -174,6 +181,9 @@ pub struct SurfaceConversion {
     pub development: Development,
     pub faces: Vec<usize>,
     pub places: Vec<Rigid3>,
+    /// Where the body has each panel's face, where the sheet has some a hair off it: Recognize
+    /// joined a round smoothly to walls it meets a hair off (#40049).
+    pub drawn_places: Option<Vec<Rigid3>>,
     pub edges: Vec<Vec3>,
     pub thickness: f64,
     pub notes: Vec<String>,
@@ -1898,13 +1908,38 @@ fn read_surfaces(
             }
         }
     };
-    let smooth = |e: usize, x: &Shape, y: &Shape| turn(e, x, y).is_some_and(|a| a <= SMOOTH);
+    // The radius of a wide round (a roll by [`ROLL_FROM`], no modelled bend) whose axis edge `e` runs
+    // along to within `sine`, recognizing.
+    let wide_round = |e: usize, s: &Shape, sine: f64| -> Option<f64> {
+        let Shape::Cylinder { axis, radius, inward, .. } = *s else { return None };
+        let inside = if inward { radius - modelled_t } else { radius };
+        let [t0, t1] = q.edge_interval(e).filter(|_| recognizing && inside >= ROLL_FROM * t)?;
+        cad_geom::sheet_round::runs_along(q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0, axis, sine)?.then_some(radius)
+    };
+    // The radius of a wide round that meets a plane along a straight edge. Of two wide rounds that
+    // meet, the radius at which their angle is both their misses: each misses the line they would
+    // share by its own.
+    let wide = |e: usize, x: &Shape, y: &Shape| -> Option<f64> {
+        let round = |s: &Shape| wide_round(e, s, 1e-6);
+        match (x, y) {
+            (Shape::Cylinder { .. }, Shape::Plane { .. }) => round(x),
+            (Shape::Plane { .. }, Shape::Cylinder { .. }) => round(y),
+            (Shape::Cylinder { .. }, Shape::Cylinder { .. }) => round(x).zip(round(y)).map(|(a, b)| a * b / (a + b)),
+            _ => None,
+        }
+    };
+    // A wide round of a sheet runs on into its walls a hair off smoothly too, as one drawn with
+    // rounded coordinates does (#40049): the joint is a seam (see [`onto_walls`]).
+    let smooth = |e: usize, x: &Shape, y: &Shape| -> bool {
+        turn(e, x, y).is_some_and(|a| a <= SMOOTH || (a <= HAIR_TURN && wide(e, x, y).is_some_and(|r| a * r <= WIDE_MISS)))
+    };
     // Whether a cylinder runs into a plane at edge `e`, as a bend modelled with its radius does:
     // smoothly, or a hair off it, as in a section drawn with rounded coordinates (#9644). The line
-    // the cylinder would touch the plane at is then within ten tolerances of the edge.
+    // the cylinder would touch the plane at is then within ten tolerances of the edge. What is
+    // `smooth` is tangent too: the walk crosses every edge that becomes a seam (#40049).
     let tangent = |e: usize, x: &Shape, y: &Shape| -> bool {
         let Some(a) = turn(e, x, y) else { return false };
-        a <= SMOOTH
+        smooth(e, x, y)
             || match (x, y) {
                 (Shape::Cylinder { radius, .. }, Shape::Plane { .. }) | (Shape::Plane { .. }, Shape::Cylinder { radius, .. }) => {
                     a <= HAIR_TURN && a * radius <= tol * 10.0
@@ -2217,6 +2252,40 @@ fn read_surfaces(
                 "Material is missing from the recognised sheet at face `{name}` at {point}. {reason} \
                  This saved recognition keeps its previous result."
             ));
+        }
+    }
+
+    // A wide round that misses a wall by more than a hair, but was meant to run into it (#40049):
+    // the walk stops there, and what lies beyond would be left out without a word. A wall the walk
+    // reached another way (round a tube) is no such: the sheet is cut open at the edge. So with any
+    // round the walk did not cross to or from a wide one, whatever kept the two from joining.
+    if let (true, Some(d)) = (recognizing && !surface, sheet) {
+        // Whether another face lies about the sheet's thickness behind face `g`, facing back.
+        let walled = |g: usize| -> bool {
+            const AT: [f64; 3] = [0.5, 0.25, 0.75];
+            let Some([[u0, u1], [v0, v1]]) = q.record().faces.get(g).map(|f| f.domain) else { return false };
+            AT.iter().flat_map(|a| AT.iter().map(move |b| [u0 + a * (u1 - u0), v0 + b * (v1 - v0)])).any(|uv| {
+                let (Some(p), Some(n)) = (q.face_point(g, uv).filter(|p| q.face_contains(g, *p, tol * 10.0)), q.face_normal(g, uv)) else {
+                    return false;
+                };
+                let back = p - n * d;
+                q.faces_at(back, d * NEARLY)
+                    .into_iter()
+                    .any(|(_, h)| h != g && q.face_uv(h, back, d).and_then(|uv| q.face_normal(h, uv)).is_some_and(|m| between(n, -m) <= 2.0 * NEARLY))
+            })
+        };
+        let missed = side.difference(&skipped).flat_map(|&f| edges_of(f).iter().map(move |&(e, g)| (f, e, g))).find_map(|(f, e, g)| {
+            let (Ok(sf), Ok(sg)) = (shape(f), shape(g)) else { return None };
+            let a = turn(e, &sf, &sg).filter(|a| *a <= NEARLY && !tangent(e, &sf, &sg))?;
+            wide_round(e, &sf, NEARLY).or_else(|| wide_round(e, &sg, NEARLY))?;
+            (!side.contains(&g) && !skipped.contains(&g) && !rim(f, g) && !recessed(f, g) && walled(g)).then_some((middle_of(e)?, a))
+        });
+        if let Some((p, a)) = missed {
+            let said = format!("the bend's round meets the face beside it at {} at an angle of {:.4}°, not smoothly", at(p), a.to_degrees());
+            if require_all {
+                return err(format!("{said}: make the round tangent to the face"));
+            }
+            coverage_notes.push(format!("{said}: what lies beyond it is left out. This saved recognition keeps its previous result."));
         }
     }
 
@@ -2560,7 +2629,7 @@ fn read_surfaces(
     for (&g, sg) in shaped.iter().filter(|(g, s)| rolled.contains(g) && matches!(s, Shape::Cylinder { .. })) {
         for &(e, h) in edges_of(g).iter().filter(|(_, h)| side.contains(h) && !skipped.contains(h) && !engraved.contains(h)) {
             let Ok(sh @ Shape::Plane { .. }) = shape(h) else { continue };
-            if let Some(a) = turn(e, sg, &sh).filter(|a| *a > SMOOTH && *a <= NEARLY) {
+            if let Some(a) = turn(e, sg, &sh).filter(|a| *a <= NEARLY && !smooth(e, sg, &sh)) {
                 let (p, by) = (at(middle_of(e).unwrap_or_default()), a.to_degrees());
                 return err(format!(
                     "the bend's round meets the face beside it at {p} at an angle of {by:.4}°, not smoothly: make the round tangent to the face"
@@ -2628,8 +2697,16 @@ fn read_surfaces(
         return err(format!("the bend at {} is not between two faces of the sheet", at(*p)));
     }
 
+    // The seams a hair off smooth (#40049).
+    let hairs: BTreeMap<usize, f64> = roles
+        .iter()
+        .filter(|r| r.3 == Role::Seam)
+        .filter_map(|&(e, x, y, _)| turn(e, shaped.get(&x)?, shaped.get(&y)?).filter(|a| *a > SMOOTH).map(|a| (e, a)))
+        .collect();
+
     // The panels, each piece from its first face in the body's order, across its bends and
-    // seams; the first piece's start is the flat's frame.
+    // seams; the first piece's start is the flat's frame. A seam a hair off smooth is crossed only
+    // to a face no other way leads to: a tube opens there.
     let mut left = sheet_faces.clone();
     let mut parent: BTreeMap<usize, usize> = BTreeMap::new();
     // The edges the walk crossed, each to a face it had not reached.
@@ -2640,7 +2717,21 @@ fn read_surfaces(
         left.remove(&root);
         order.push(root);
         let mut queue = VecDeque::from([root]);
-        while let Some(f) = queue.pop_front() {
+        loop {
+            let Some(f) = queue.pop_front() else {
+                let on = |f: usize, g: usize| order.contains(&f) && left.contains(&g);
+                let next = roles
+                    .iter()
+                    .filter(|r| hairs.contains_key(&r.0))
+                    .find_map(|&(e, x, y, _)| if on(x, y) { Some((e, x, y)) } else { on(y, x).then_some((e, y, x)) });
+                let Some((e, f, g)) = next else { break };
+                left.remove(&g);
+                crossed.insert(e);
+                parent.insert(g, f);
+                order.push(g);
+                queue.push_back(g);
+                continue;
+            };
             for &(e, x, y, role) in &roles {
                 let g = if x == f {
                     y
@@ -2649,7 +2740,7 @@ fn read_surfaces(
                 } else {
                     continue;
                 };
-                if role != Role::Rip && left.remove(&g) {
+                if role != Role::Rip && !hairs.contains_key(&e) && left.remove(&g) {
                     crossed.insert(e);
                     parent.insert(g, f);
                     order.push(g);
@@ -2738,8 +2829,28 @@ fn read_surfaces(
             place.shift += *by;
         }
         places.push(place);
-        let (mut region, uses) =
+        let (mut region, mut uses) =
             face_chart(b, &q, shape, f, sag, tol).map_err(|e| DocError::Invalid(format!("the face at {} can't be a panel: {e}", at(point))))?;
+        // A wide round a hair off its walls, between two of them, turns by the angle between them.
+        // Two rounds that meet each turn to halfway between their normals there.
+        let seams: Option<Vec<(usize, Vec3)>> = roles
+            .iter()
+            .filter(|(_, x, y, _)| recognizing && shape.angular() && (*x == f || *y == f))
+            .map(|&(e, x, y, role)| match shaped.get(if x == f { &y } else { &x }) {
+                Some(Shape::Plane { out, .. }) if role == Role::Seam && crossed.contains(&e) => Some((e, *out)),
+                Some(next @ Shape::Cylinder { .. }) if role == Role::Seam && crossed.contains(&e) => {
+                    let m = middle_of(e)?;
+                    Some((e, cad_geom::sheet_round::halfway(shape.out(m), next.out(m))?))
+                }
+                _ => None,
+            })
+            .collect();
+        if let Some(spread) = seams.and_then(|s| onto_walls(shape, &uses, &s))
+            && let Some(r) = in_chart(&region, |c| spread.at(c))
+        {
+            region = r;
+            uses.iter_mut().flat_map(|u| &mut u.chart).for_each(|c| *c = spread.at(*c));
+        }
         let mut origins = RegionOrigins::unknown(&region);
         for u in &uses {
             let tags = if u.loop_index == 0 { Some(&mut origins.outer) } else { origins.holes.get_mut(u.loop_index - 1) };
@@ -2801,7 +2912,6 @@ fn read_surfaces(
         }
         // A step's joint on the face past it: that face's own edge to the step, run as the joint's
         // edge runs.
-        let mut uses = uses;
         for (&e1, &(_, _, e2)) in stepped.iter().filter(|(_, s)| s.1 == f) {
             if partial.contains(&e1) {
                 let Some(read) = q.edge_points(e1, sag) else { continue };
@@ -3044,6 +3154,54 @@ fn read_surfaces(
         edges.push(s0.lerp(s1, 0.5));
     }
 
+    // Where a seam joins a round and a wall a hair off smoothly, the sheet runs on smoothly: what
+    // lies beyond the round is moved onto it, by about as little as the round misses its walls by.
+    // So it is where the hairs are each too fine to tell from smooth, but the sheet would fold off
+    // its faces by more than [`fold_onto`] allows.
+    // Farther than the hairs explain, a joint was read wrong: the panels stay, and [`fold_onto`]
+    // refuses.
+    let mut drawn_places = None;
+    let mut joined_note = None;
+    if recognizing && roles.iter().any(|r| r.3 == Role::Seam) {
+        let onto = joined_places(&panels, &joints, &places);
+        let reaches: Vec<f64> = panels.iter().map(|p| panel_reach(p, t)).collect();
+        let reach = reaches.iter().copied().fold(1.0, f64::max);
+        let moved = panels.iter().zip(places.iter().zip(&onto)).flat_map(|(panel, (was, is))| {
+            let ends = panel.region.outer.segs.iter().map(|s| s.start());
+            ends.map(move |c| chart_point(&panel.surface, was, c).dist(chart_point(&panel.surface, is, c)))
+        });
+        let moved = moved.fold(0.0, f64::max);
+        // A seam's hair turns what lies past it about the seam, no point of it farther off than the
+        // whole sheet is long, and makes its round longer or shorter by the hair times its radius.
+        let long: f64 = reaches.iter().sum();
+        let radius = |f: usize| match shaped.get(&f) {
+            Some(Shape::Cylinder { radius, .. }) => *radius,
+            _ => 0.0,
+        };
+        let seams = roles.iter().filter(|(e, _, _, role)| *role == Role::Seam && crossed.contains(e));
+        let most: f64 = seams.map(|&(e, x, y, _)| hairs.get(&e).copied().unwrap_or(SMOOTH) * (long + radius(x).max(radius(y)))).sum();
+        let hair = hairs.iter().filter(|(e, _)| crossed.contains(*e)).max_by(|a, b| a.1.total_cmp(b.1));
+        // Not past a tight round: the walk stops where such a round misses its other wall, and
+        // [`fold_onto`]'s refusal is all that says so.
+        let tight = |e: usize, x: usize, y: usize| {
+            let (Some(x), Some(y)) = (shaped.get(&x), shaped.get(&y)) else { return true };
+            [x, y].iter().any(|s| matches!(s, Shape::Cylinder { .. })) && wide(e, x, y).is_none()
+        };
+        let off = !roles.iter().any(|&(e, x, y, role)| role == Role::Seam && crossed.contains(&e) && tight(e, x, y))
+            && places.iter().zip(&onto).any(|(was, is)| is.farthest_off(was, reach) > fold_tol(reach));
+        if (hair.is_some() || off) && moved <= most + fold_tol(reach) {
+            joined_note = hair.filter(|_| moved > tol * 10.0).and_then(|(e, a)| {
+                let (p, by) = (at(middle_of(*e)?), a.to_degrees());
+                Some(format!(
+                    "the bend's round meets the face beside it at {p} {by:.4}° off smooth: the sheet runs on smoothly there, its faces moved by up to {moved:.4} mm"
+                ))
+            });
+            drawn_places = Some(std::mem::replace(&mut places, onto));
+        }
+    }
+    // Where the body has each panel, for what is read from the body's own points.
+    let drawn = drawn_places.as_ref().unwrap_or(&places);
+
     // What of each modelled bend's zone no face of its cylinder covers: the cut-outs across it,
     // and at its ends whatever the body's corner left (a relief's bite, a torn end). Of the strip
     // the zone takes along its sharp, each face of the cylinder is read in the cylinder's own
@@ -3054,7 +3212,7 @@ fn read_surfaces(
     let mut uncovered: Vec<(usize, Region2, bool, bool)> = Vec::new();
     for &(mi, j) in &bend_of {
         let (Some(m), Some(Joint { a: an, kind: JointKind::Bend(bend), .. })) = (modelled.get(mi), joints.get(j)) else { continue };
-        let (Some(place), Some(&face_a)) = (places.get(an.panel), order.get(an.panel)) else { continue };
+        let (Some(place), Some(&face_a)) = (drawn.get(an.panel), order.get(an.panel)) else { continue };
         let (Some((_, on_a, _)), Some((_, on_b, _))) = (m.sides.iter().find(|(g, ..)| *g == face_a), m.sides.iter().find(|(g, ..)| *g != face_a))
         else {
             continue;
@@ -3171,6 +3329,7 @@ fn read_surfaces(
     let reliefs = Reliefs::of(rule);
     let mut notes = settle(&mut model, &places, &reliefs, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new())?;
     notes.extend(coverage_notes);
+    notes.extend(joined_note);
     // Where walls round an opening were cut on its corners' diagonals, say so.
     if let Some((panel, corner)) = opening_corners.first() {
         let p = places.get(*panel).map_or(Vec3::default(), |place| place.point(corner.extend(0.0)));
@@ -3315,6 +3474,7 @@ fn read_surfaces(
         development,
         faces: order,
         places,
+        drawn_places,
         edges,
         thickness: t,
         notes,
@@ -3363,6 +3523,96 @@ fn read_surfaces(
         conversion.notes.extend(said);
     }
     Ok(Reading::Converted(Box::new(conversion)))
+}
+
+/// The map of the chart of a round between two walls, drawn a hair off them (#40049), that turns it
+/// by the angle between the walls: `seams` are the edges it joins them along, each with the outward
+/// normal the sheet has there (the wall's), and each edge goes to the angle at which the round faces
+/// that way. The walls then stay parallel to where the body has them. None for a round that is smooth
+/// already, or has no two seams.
+fn onto_walls(shape: &Shape, uses: &[UseChart], seams: &[(usize, Vec3)]) -> Option<cad_geom::sheet_round::AngleSpread> {
+    let Shape::Cylinder { origin, inward, .. } = *shape else { return None };
+    let tau = std::f64::consts::TAU;
+    let turned = |&(e, out): &(usize, Vec3)| -> Option<(f64, f64)> {
+        let chart = &uses.iter().find(|u| u.edge == e)?.chart;
+        let from = chart.first()?.lerp(*chart.last()?, 0.5).y;
+        let to = shape.params(origin + if inward { out } else { -out }).y;
+        Some((from, to + ((from - to) / tau).round() * tau))
+    };
+    let &[a, b] = seams else { return None };
+    let ((a0, a1), (b0, b1)) = (turned(&a)?, turned(&b)?);
+    let off = |from: f64, to: f64| (to - from).abs();
+    if off(a0, a1).max(off(b0, b1)) <= SMOOTH || off(a0, b0) <= 10.0 * HAIR_TURN {
+        return None;
+    }
+    cad_geom::sheet_round::AngleSpread::new((a0, a1), (b0, b1))
+}
+
+/// A roll's `region` in the chart `map` makes of its own, a linear one; none where an arc is no arc
+/// in it.
+fn in_chart(region: &Region2, map: impl Fn(Vec2) -> Vec2 + Copy) -> Option<Region2> {
+    let laid = |l: &Loop2| -> Option<Loop2> {
+        let segs = l.segs.iter().map(|s| (!matches!(s, Seg2::Arc { .. })).then(|| s.map_controls(map))).collect::<Option<Vec<_>>>()?;
+        Some(Loop2 { segs })
+    };
+    Some(Region2 { outer: laid(&region.outer)?, holes: region.holes.iter().map(laid).collect::<Option<_>>()? })
+}
+
+/// How far off its place a panel of a sheet that reaches `reach` may fold (see [`fold_onto`]).
+fn fold_tol(reach: f64) -> f64 {
+    (reach * 1e-6).max(1e-6)
+}
+
+/// How far `panel` reaches laid flat, in a sheet `t` thick (a cone's is left out).
+fn panel_reach(panel: &Panel, t: f64) -> f64 {
+    let size = crate::sheet_surface_cuts::loop_box(&panel.region.outer).size();
+    match panel.surface {
+        Surface::Plane => size.len(),
+        Surface::Cylinder { radius, material_inward } => size.x.det_hypot(size.y * (radius + if material_inward { -t } else { t } / 2.0)),
+        Surface::Cone { .. } => 0.0,
+    }
+}
+
+/// The panels' `places`, each moved so that the sheet runs on smoothly across every seam: from the
+/// panel of each piece [`fold_onto`] folds it from, which stays, along the seams and bends. A bend
+/// carries the panel past it as it lies.
+fn joined_places(panels: &[Panel], joints: &[Joint], places: &[Rigid3]) -> Vec<Rigid3> {
+    let frame = |an: &Anchor, place: &Rigid3| -> Option<Rigid3> {
+        let surface = &panels.get(an.panel)?.surface;
+        let (at, out) = (chart_point(surface, place, an.origin), chart_out(surface, place, an.origin));
+        Rigid3::on_surface(at, chart_way(surface, place, an.origin, an.dir), out)
+    };
+    let mut roots: Vec<(usize, &Panel, Vec3)> = panels.iter().enumerate().zip(places).map(|((i, p), at)| (i, p, at.shift)).collect();
+    roots.sort_by(|(_, p, a), (_, q, b)| {
+        q.region.area().total_cmp(&p.region.area()).then(a.x.total_cmp(&b.x)).then(a.y.total_cmp(&b.y)).then(a.z.total_cmp(&b.z))
+    });
+    let mut onto = places.to_vec();
+    let mut placed = vec![false; panels.len()];
+    for (root, ..) in roots {
+        let mut queue = VecDeque::from([(root, Rigid3::IDENTITY)]);
+        while let Some((i, moved)) = queue.pop_front() {
+            let (Some(done), Some(place), Some(own)) = (placed.get_mut(i), onto.get_mut(i), places.get(i)) else { continue };
+            if std::mem::replace(done, true) {
+                continue;
+            }
+            *place = own.then(&moved);
+            let place = *place;
+            for joint in joints {
+                let (here, there) = match &joint.kind {
+                    JointKind::Rip(_) => continue,
+                    _ if joint.a.panel == i => (&joint.a, &joint.b),
+                    _ if joint.b.panel == i => (&joint.b, &joint.a),
+                    _ => continue,
+                };
+                let next = match (&joint.kind, frame(here, &place), places.get(there.panel).and_then(|at| frame(there, at))) {
+                    (JointKind::Seam, Some(here), Some(there)) => there.inverse().then(&here),
+                    _ => moved,
+                };
+                queue.push_back((there.panel, next));
+            }
+        }
+    }
+    onto
 }
 
 /// An engraving Convert keeps (see [`read_surfaces`]): the edges of the hole in its panel's face
@@ -4477,7 +4727,7 @@ pub(crate) fn fold_onto(sheet: &Sheet, dev: &Development, places: &[Option<Rigid
         folded = fold(sheet, dev, &roots).map_err(|e| DocError::Invalid(e.to_string()))?;
     }
     let reach = dev.panels.iter().flatten().map(|p| crate::sheet_surface_cuts::loop_box(&p.region.outer).size().len()).fold(1.0, f64::max);
-    let tol = (reach * 1e-6).max(1e-6);
+    let tol = fold_tol(reach);
     // A ring that closes laid flat must close folded too: strips side by side, bent alike, do;
     // one stepping up beside one stepping down as far lies flat the same but parts when folded.
     if let Some(m) = folded.loops.iter().find(|m| !ring_closes(m.distance, m.angle, tol)) {
@@ -4490,7 +4740,7 @@ pub(crate) fn fold_onto(sheet: &Sheet, dev: &Development, places: &[Option<Rigid
     }
     for (i, (got, own)) in folded.places.iter().zip(places).enumerate() {
         let (Some(got), Some(own)) = (got, own) else { continue };
-        let off = got.shift.dist(own.shift) + reach * (got.x.dist(own.x) + got.y.dist(own.y) + got.z.dist(own.z));
+        let off = got.farthest_off(own, reach);
         if off > tol {
             let name = sheet.panels.get(i).map_or_else(|| format!("panel {i}"), |p| p.name.clone());
             return err(format!("the sheet folds {name} {off:.3e} mm from where the body has it"));
@@ -6641,6 +6891,288 @@ mod tests {
             assert!(solid.validity().is_empty(), "sheet {deg}° outward={outward}: {:?}", solid.validity());
             assert_eq!(sheet.regions.len(), 1, "sheet {deg}° outward={outward}: expected 1 flat region");
         }
+    }
+
+    /// The arc from `p` through `m` to `q`.
+    fn arc_through(p: Vec2, m: Vec2, q: Vec2) -> Seg2 {
+        use solidcraft_geom::prelude::*;
+        let (a, b) = (m - p, q - p);
+        let d = 2.0 * a.cross(b);
+        let c = p + Vec2::new(b.y * a.dot(a) - a.y * b.dot(b), a.x * b.dot(b) - b.x * a.dot(a)) * (1.0 / d);
+        let angle = |p: Vec2| (p.y - c.y).det_atan2(p.x - c.x);
+        let ccw = d > 0.0;
+        let sweep = if ccw { angle(q) - angle(p) } else { angle(p) - angle(q) }.rem_euclid(2.0 * PI);
+        Seg2::Arc { center: c, radius: p.dist(c), start: angle(p), sweep: if ccw { sweep } else { -sweep } }
+    }
+
+    /// A section through `points`, each an end of its segments, with the point an arc to the next
+    /// runs through where there is one.
+    fn section_through(points: &[(f64, f64, Option<(f64, f64)>)]) -> Region2 {
+        use solidcraft_geom::prelude::*;
+        let ends = points.iter().zip(points.iter().cycle().skip(1));
+        let segs = ends.map(|(p, q)| {
+            let (a, b) = (Vec2::new(p.0, p.1), Vec2::new(q.0, q.1));
+            p.2.map_or(Seg2::Line { a, b }, |m| arc_through(a, Vec2::new(m.0, m.1), b))
+        });
+        Region2 { outer: Loop2 { segs: segs.collect() }.ccw(), holes: Vec::new() }
+    }
+
+    /// `body`, `t` thick, as Recognize makes it a sheet by a rule of its thickness, inside radius
+    /// `r` and a gap of 0.5: the conversion, the sheet, its volume, one valid piece, and how far the
+    /// corners of its box lie from the body's.
+    fn recognized(
+        body: solidcraft_kernel::Body,
+        t: f64,
+        r: f64,
+    ) -> std::result::Result<(super::SurfaceConversion, super::SurfaceSheet, [f64; 2]), String> {
+        use solidcraft_geom::prelude::*;
+
+        use super::{ConvertRule, ReliefShape, SheetFaces, SurfaceSheet, convert_surfaces};
+        use crate::{IDENTITY, ModelBody};
+        let rule = ConvertRule {
+            thickness: t,
+            k_factor: 0.44,
+            bend_radius: r,
+            gap: 0.5,
+            corner_relief: ReliefShape::Round,
+            corner_relief_size: 1.0,
+            relief_width: 1.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let mb = ModelBody::new("S".into(), body, 1);
+        let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY)
+            .map_err(|e| e.to_string())?;
+        let (sheet, solid) = SurfaceSheet::converted("S", "T", &conv, 1, &crate::naming::face_names(&mb)).map_err(|e| e.to_string())?;
+        assert!(solid.validity().is_empty(), "{:?}", solid.validity());
+        assert_eq!(solid.lumps().unwrap().len(), 1);
+        let (was, is) = (mb.body.outline_bounds(), solid.outline_bounds());
+        let volume = solidcraft_kernel::measure(&solid).unwrap().volume;
+        Ok((conv, sheet, [volume, was.min.dist(is.min).max(was.max.dist(is.max))]))
+    }
+
+    /// #40049: an L 1.5 thick, walls 29 and 70, a wide round of inside R 12, 100 long, its arcs drawn
+    /// through points rounded to 3 decimals: the round meets its walls about 0.001° off smoothly. It is
+    /// one sheet of three panels joined by two seams, and no rip. Solid (29 + 70)·1.5 + π/4(13.5² - 12²)
+    /// by 100, flat 29 + 70 + (π/2)·12.75 by 100: the arc's middle is under 0.0001 off, so its radius is
+    /// within 0.0001/(1 - cos 45°) = 0.00034 mm, 0.08 mm³ of the solid. With the arcs' middles 0.1 mm
+    /// out, over a degree off, it is refused.
+    #[test]
+    fn a_wide_round_a_hair_off_its_walls_joins_them() {
+        use cad_values::Plane;
+        use solidcraft_geom::Region2Geom;
+        use solidcraft_kernel::extrude;
+
+        use super::JointKind;
+
+        let read = |outer: (f64, f64), inner: (f64, f64)| {
+            let l = section_through(&[
+                (0.0, 0.0, None),
+                (29.0, 0.0, Some(outer)),
+                (42.5, 13.5, None),
+                (42.5, 83.5, None),
+                (41.0, 83.5, None),
+                (41.0, 13.5, Some(inner)),
+                (29.0, 1.5, None),
+                (0.0, 1.5, None),
+            ]);
+            recognized(extrude(&Plane::XY, &[l], 0.0, 100.0).unwrap().remove(0), 1.5, 12.0)
+        };
+        let (conv, sheet, [volume, off]) = read((38.546, 3.954), (37.485, 5.015)).unwrap();
+        assert_eq!(conv.sheet.panels.len(), 3);
+        assert_eq!(conv.sheet.joints.iter().filter(|j| matches!(j.kind, JointKind::Seam)).count(), 2);
+        assert_eq!(conv.sheet.joints.len(), 2);
+        let expected = (99.0 * 1.5 + PI / 4.0 * (13.5 * 13.5 - 144.0)) * 100.0;
+        assert!((volume - expected).abs() < 0.08, "{volume} vs {expected}");
+        assert_eq!(sheet.regions.len(), 1);
+        let flat = (99.0 + PI / 2.0 * 12.75) * 100.0;
+        assert!((sheet.regions[0].area() - flat).abs() < 0.06, "{} vs {flat}", sheet.regions[0].area());
+        // The walls stay parallel to where they were, and the farther end within twice the hair.
+        assert!(off < 0.001, "{off}");
+
+        let out = 0.1 / 2f64.sqrt();
+        let said = read((38.546 + out, 3.954 - out), (37.485 + out, 5.015 - out)).err().unwrap();
+        assert!(said.contains("the bend's round meets the face beside it at (") && said.contains("not smoothly"), "{said}");
+    }
+
+    /// #40049: an S 1.5 thick, walls 30 and 40, two wide rounds of 50° running straight into each
+    /// other, inside R 12, 100 long, rounded to 3 decimals: each round meets its wall and the other
+    /// round a hair off smoothly. One sheet of four panels and three seams, as drawn exactly:
+    /// ((30 + 40)·1.5 + 2·(50°/2)(13.5² - 12²))·100, to 0.01 mm of each round's length (0.75 mm³ each
+    /// side of the two).
+    #[test]
+    fn two_wide_rounds_a_hair_off_each_other_join() {
+        use cad_values::Plane;
+        use solidcraft_kernel::extrude;
+
+        let s = section_through(&[
+            (0.0, 0.0, None),
+            (30.0, 0.0, Some((35.705, 1.265))),
+            (40.342, 4.822, Some((44.463, 7.985))),
+            (49.534, 9.109, None),
+            (89.534, 9.109, None),
+            (89.534, 10.609, None),
+            (49.534, 10.609, Some((43.829, 9.344))),
+            (39.193, 5.787, Some((35.071, 2.624))),
+            (30.0, 1.5, None),
+            (0.0, 1.5, None),
+        ]);
+        let (conv, sheet, [volume, off]) = recognized(extrude(&Plane::XY, &[s], 0.0, 100.0).unwrap().remove(0), 1.5, 12.0).unwrap();
+        assert_eq!((conv.sheet.panels.len(), conv.sheet.joints.len(), sheet.regions.len()), (4, 3, 1));
+        let expected = (70.0 * 1.5 + 50f64.to_radians() * (13.5 * 13.5 - 144.0)) * 100.0;
+        assert!((volume - expected).abs() < 3.0, "{volume} vs {expected}");
+        assert!(off < 0.02, "{off}");
+    }
+
+    /// #40049: a wide round that misses its walls by 0.0035 mm, more than ten of the body's tolerances
+    /// (0.0019), is crossed by the walk as it is joined by the seam. An L 3.87 thick, walls 53.918 and
+    /// 78.557, inside R 48.17, turning 0.616956, 100 long, rounded to 3 decimals: 48 % of it was left,
+    /// without a word. Solid ((53.918 + 78.557)·3.87 + 0.616956/2·(52.04² - 48.17²))·100, each side, 163
+    /// long, within 0.0005 of where it should be: 8 mm³.
+    #[test]
+    fn a_wide_round_more_than_ten_tolerances_off_keeps_its_wall() {
+        use cad_values::Plane;
+        use solidcraft_kernel::extrude;
+
+        let l = section_through(&[
+            (0.0, -1.935, None),
+            (53.918, -1.935, Some((69.718, 0.521))),
+            (84.026, 7.659, None),
+            (148.1, 53.109, None),
+            (145.861, 56.265, None),
+            (81.787, 10.815, Some((68.543, 4.209))),
+            (53.918, 1.935, None),
+            (0.0, 1.935, None),
+        ]);
+        let (conv, sheet, [volume, off]) = recognized(extrude(&Plane::XY, &[l], 0.0, 100.0).unwrap().remove(0), 3.87, 48.17).unwrap();
+        assert_eq!((conv.sheet.panels.len(), conv.sheet.joints.len(), sheet.regions.len()), (3, 2, 1));
+        let expected = ((53.918 + 78.557) * 3.87 + 0.616956 / 2.0 * (52.04 * 52.04 - 48.17 * 48.17)) * 100.0;
+        assert!((volume - expected).abs() < 16.0, "{volume} vs {expected}");
+        assert!(off < 0.02, "{off}");
+    }
+
+    /// #40049: a section of three walls and two wide rounds, rounded to 3 decimals, whose last wall's
+    /// two sides the rounding left out of parallel, so that the sheet has no face behind it: it is
+    /// refused, naming the wall. 31 % of it was left out without a word, where the walk stopped at a
+    /// round that misses its wall by 0.0024 mm.
+    #[test]
+    fn a_wide_round_beside_a_wall_out_of_parallel_is_refused() {
+        use cad_values::Plane;
+        use solidcraft_kernel::extrude;
+
+        let s = section_through(&[
+            (0.0, -1.355, None),
+            (54.873, -1.355, Some((68.162, 3.838))),
+            (74.409, 16.665, None),
+            (78.907, 72.293, Some((80.073, 77.236))),
+            (82.655, 81.609, None),
+            (124.903, 133.391, None),
+            (122.803, 135.104, None),
+            (80.556, 83.322, Some((77.559, 78.248))),
+            (76.206, 72.512, None),
+            (71.708, 16.884, Some((66.324, 5.83))),
+            (54.873, 1.355, None),
+            (0.0, 1.355, None),
+        ]);
+        let said = recognized(extrude(&Plane::XY, &[s], 0.0, 100.0).unwrap().remove(0), 2.71, 16.89).err().unwrap();
+        assert!(said.contains("the panel from the face at (124.903, 133.391") && said.contains("leave it no material"), "{said}");
+    }
+
+    /// #40049: a closed tube 1 thick, two flats and two rounds of outside R 20, 50 long, one round 3°
+    /// off smooth with the flat beside it: the walk reaches that flat the other way round, and the tube
+    /// opens at the crease, as it did before a wide round could join a wall it nearly meets. Its section
+    /// is the walls' middle line, two flats of 60 and two half rounds of 19.5 to 0.1, less the gap of 0.5.
+    #[test]
+    fn a_tube_with_one_crease_beside_a_wide_round_opens_there() {
+        use cad_values::Plane;
+        use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::extrude;
+
+        let ring = |points: &[(f64, f64, Option<(f64, f64)>)]| section_through(points).outer;
+        let outer = ring(&[
+            (-1.046719125, 0.027409305, None),
+            (59.991019561, 2.016e-06, Some((79.999999496, 19.99550978))),
+            (60.0, 40.0, None),
+            (0.0, 40.0, Some((-19.9931465, 20.523538966))),
+        ]);
+        let inner = ring(&[
+            (-1.019975726, 1.027397397, None),
+            (59.991468582, 1.000001915, Some((78.999999521, 19.995734291))),
+            (60.0, 39.0, None),
+            (0.0, 39.0, Some((-18.993149416, 20.510171809))),
+        ]);
+        let tube = Region2 { outer, holes: vec![inner.reversed()] };
+        let (conv, sheet, [volume, _]) = recognized(extrude(&Plane::XY, &[tube], 0.0, 50.0).unwrap().remove(0), 1.0, 19.0).unwrap();
+        assert_eq!((conv.sheet.panels.len(), sheet.regions.len()), (4, 1));
+        assert_eq!(conv.sheet.joints.iter().filter(|j| matches!(j.kind, super::JointKind::Seam)).count(), 3);
+        let expected = (120.0 + 2.0 * PI * 19.5 - 0.5) * 50.0;
+        assert!((volume - expected).abs() < 5.0, "{volume} vs {expected}");
+    }
+
+    /// #40049: an L 3.93 thick with a tight bend, inside R 9.64, 100 long, drawn through points rounded
+    /// to 4 decimals, its bend smooth with one wall only, and one wall's sides a hair out of
+    /// parallel. The sheet is refused or whole, never given with 37 % of the body as when a tight round was joined like a
+    /// wide one.
+    #[test]
+    fn a_tight_bend_a_hair_off_never_loses_a_wall_in_silence() {
+        use cad_values::Plane;
+        use solidcraft_geom::Region2Geom;
+        use solidcraft_kernel::extrude;
+
+        let l = section_through(&[
+            (0.0, -1.965, None),
+            (21.0819, -1.965, Some((29.3136, -6.5882))),
+            (29.6497, -16.0233, None),
+            (-5.231, -83.6638, None),
+            (-1.7381, -85.465, None),
+            (33.1427, -17.8245, Some((32.6694, -4.5429))),
+            (21.0819, 1.965, None),
+            (0.0, 1.965, None),
+        ]);
+        let whole = l.area() * 100.0;
+        match recognized(extrude(&Plane::XY, &[l], 0.0, 100.0).unwrap().remove(0), 3.93, 9.64) {
+            Ok((_, _, [volume, _])) => assert!((volume - whole).abs() < 5.0, "{volume} vs {whole}"),
+            Err(said) => assert!(said.contains("from where the body has it") || said.contains("leave it no material"), "{said}"),
+        }
+    }
+
+    /// #40049: a flange with a tight bend on the side of a wall that a wide round, rounded to 3
+    /// decimals, carries a hair off its place: the bend's own faces are read where the body has the
+    /// wall, and no sliver of the bend is cut. An L 2 thick, walls 35 and 50, inside R 14, 100 long, with
+    /// a flange 22 wide on the 35 wall's end: a bend of inside R 3 and 8 straight.
+    #[test]
+    fn a_tight_bend_past_a_wide_round_a_hair_off_is_not_cut() {
+        use cad_values::Plane;
+        use solidcraft_kernel::{BoolOp, boolean, extrude};
+
+        let l = section_through(&[
+            (0.0, 0.0, None),
+            (35.0, 0.0, Some((46.314, 4.686))),
+            (51.0, 16.0, None),
+            (51.0, 66.0, None),
+            (49.0, 66.0, None),
+            (49.0, 16.0, Some((44.899, 6.101))),
+            (35.0, 2.0, None),
+            (0.0, 2.0, None),
+        ]);
+        let h = 0.5f64.sqrt();
+        let flange = section_through(&[
+            (0.0, 100.0, None),
+            (2.0, 100.0, Some((5.0 - 3.0 * h, 100.0 + 3.0 * h))),
+            (5.0, 103.0, None),
+            (13.0, 103.0, None),
+            (13.0, 105.0, None),
+            (5.0, 105.0, Some((5.0 - 5.0 * h, 100.0 + 5.0 * h))),
+        ]);
+        let plane = Plane { origin: Vec3::new(5.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let (l, flange) = (extrude(&Plane::XY, &[l], 0.0, 100.0).unwrap().remove(0), extrude(&plane, &[flange], 0.0, 22.0).unwrap().remove(0));
+        let body = boolean(&l, &flange, BoolOp::Union).unwrap().unwrap();
+        let (conv, sheet, [volume, off]) = recognized(body, 2.0, 3.0).unwrap();
+        assert!(conv.sheet.cuts.is_empty(), "{:?}", conv.sheet.cuts);
+        assert_eq!(sheet.regions.len(), 1);
+        let expected = (85.0 * 2.0 + PI / 4.0 * (256.0 - 196.0)) * 100.0 + (PI / 4.0 * (25.0 - 9.0) + 16.0) * 22.0;
+        assert!((volume - expected).abs() < 2.0, "{volume} vs {expected}");
+        assert!(off < 0.01, "{off}");
     }
 
     #[test]

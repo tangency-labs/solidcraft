@@ -1,0 +1,102 @@
+//! Shared geometry of a sheet's round and the walls it runs into.
+//!
+//! Not upstream (SolidCraft's sheet metal reading).
+
+use cad_values::{Vec2, Vec3};
+
+use crate::vec_geom::Vec3Geom;
+
+/// Whether the edge from `start` to `end` runs along the unit direction `axis`, either way: the
+/// sine of the angle between them is at most `sine`. `None` when the edge has no length.
+#[must_use]
+pub fn runs_along(start: Vec3, end: Vec3, axis: Vec3, sine: f64) -> Option<bool> {
+    Some((end - start).normalized()?.cross(axis).len() <= sine)
+}
+
+/// The unit direction halfway between the unit directions `a` and `b`. `None` when they are
+/// opposite.
+#[must_use]
+pub fn halfway(a: Vec3, b: Vec3) -> Option<Vec3> {
+    (a + b).normalized()
+}
+
+/// The linear map of a round's chart (length along the axis, angle about it) that takes one angle
+/// to another at each of two places, and keeps every length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngleSpread {
+    from: f64,
+    to: f64,
+    rate: f64,
+}
+
+impl AngleSpread {
+    /// The map that takes the angle `a.0` to `a.1` and `b.0` to `b.1`. `None` when `a.0` and `b.0`
+    /// are one angle, or a part is not finite.
+    #[must_use]
+    pub fn new(a: (f64, f64), b: (f64, f64)) -> Option<AngleSpread> {
+        let rate = (b.1 - a.1) / (b.0 - a.0);
+        (rate.is_finite() && a.0.is_finite() && a.1.is_finite()).then_some(AngleSpread {
+            from: a.0,
+            to: a.1,
+            rate,
+        })
+    }
+
+    /// Where the chart's point `c` goes.
+    #[must_use]
+    pub fn at(&self, c: Vec2) -> Vec2 {
+        Vec2::new(c.x, self.to + (c.y - self.from) * self.rate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rigid::Rigid3;
+
+    #[test]
+    fn an_edge_runs_along_an_axis_either_way() {
+        let along = |end: Vec3| runs_along(Vec3::ZERO, end, Vec3::Z, 1e-6);
+        assert_eq!(along(Vec3::new(0.0, 0.0, 5.0)), Some(true));
+        assert_eq!(along(Vec3::new(0.0, 0.0, -5.0)), Some(true));
+        assert_eq!(along(Vec3::new(0.0, 0.1, 5.0)), Some(false));
+        assert_eq!(along(Vec3::ZERO), None);
+    }
+
+    #[test]
+    fn halfway_lies_between_two_directions() {
+        let mid = halfway(Vec3::X, Vec3::Y).unwrap();
+        assert!((mid.dot(Vec3::X) - mid.dot(Vec3::Y)).abs() < 1e-15);
+        assert!((mid.len() - 1.0).abs() < 1e-15);
+        assert_eq!(halfway(Vec3::X, -Vec3::X), None);
+    }
+
+    #[test]
+    fn an_angle_spread_takes_both_ends_where_asked_and_keeps_lengths() {
+        let map = AngleSpread::new((1.0, 1.5), (3.0, 2.5)).unwrap();
+        assert_eq!(map.at(Vec2::new(7.0, 1.0)), Vec2::new(7.0, 1.5));
+        assert_eq!(map.at(Vec2::new(7.0, 3.0)), Vec2::new(7.0, 2.5));
+        assert_eq!(map.at(Vec2::new(-2.0, 2.0)), Vec2::new(-2.0, 2.0));
+        assert_eq!(AngleSpread::new((1.0, 1.0), (1.0, 2.0)), None);
+    }
+
+    #[test]
+    fn a_surface_frame_runs_along_the_way_and_faces_out() {
+        let frame = Rigid3::on_surface(Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 0.0, 0.0), Vec3::Z);
+        let frame = frame.unwrap();
+        assert_eq!((frame.x, frame.y, frame.z), (Vec3::X, Vec3::Y, Vec3::Z));
+        assert_eq!(frame.shift, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(Rigid3::on_surface(Vec3::ZERO, Vec3::ZERO, Vec3::Z), None);
+        assert_eq!(Rigid3::on_surface(Vec3::ZERO, Vec3::Z, Vec3::Z), None);
+    }
+
+    #[test]
+    fn farthest_off_bounds_how_far_two_motions_part_a_point() {
+        let turned = Rigid3::frame(Vec3::new(0.0, 0.0, 1.0), Vec3::Y, -Vec3::X).unwrap();
+        let far = turned.farthest_off(&Rigid3::IDENTITY, 10.0);
+        for p in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!((turned.point(p * 10.0) - p * 10.0).len() <= far);
+        }
+        assert_eq!(turned.farthest_off(&turned, 10.0), 0.0);
+    }
+}
