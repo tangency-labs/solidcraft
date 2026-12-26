@@ -1909,6 +1909,168 @@ fn a_reference_whose_body_is_gone_fails_its_sketch_naming_the_lost_projection() 
     assert!(!error.contains(&name), "{error}");
 }
 
+/// A disc of radius 50 and height 20 with an oval pocket 10 deep that is wider than the disc: the
+/// disc's top is two pieces with the same neighbours, told apart by a number, and its rim two arcs.
+/// `Rim` projects the arc on the +Y side, picked at (14, 48, 20): 14² + 48² = 50². `notched` cuts a
+/// notch 10 wide through the rim at each end of the X axis.
+fn disc_with_a_pocket_over_its_rim(notched: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 50}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Disc"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [60, 0], "minor_radius": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": -10, "operation": "cut", "name": "Pocket"}));
+    for x in [40, -60].into_iter().filter(|_| notched) {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, 5], "length": 20, "width": 10, "height": 30, "operation": "cut"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [14, 48, 20], "body": "Disc"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The one link of the sketch `Rim`, as the design saves it.
+fn rim_link(s: &Session) -> solidcraft_sketch::Link {
+    let id = s.doc.find_feature("Rim").unwrap().id;
+    let [link] = s.doc.sketch(id).unwrap().links.as_slice() else { panic!("one link") };
+    link.clone()
+}
+
+/// The one curve of the sketch `Rim`, as the design builds it.
+fn rim_curve(s: &Session) -> solidcraft_sketch::LinkGeom {
+    let id = s.doc.find_feature("Rim").unwrap().id;
+    let result = s.model.result(id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let state = s.model.state();
+    let sketch = &state.sketch(id).unwrap().sketch;
+    let [curve] = sketch.link_curves(&sketch.links[0].id)[..] else { panic!("one curve") };
+    sketch.curve_link_geom(curve).unwrap()
+}
+
+/// Checks that the curve of `Rim` is the arc of the circle of radius 50 from (x, y) to (-x, y).
+fn rim_is_the_arc_to(s: &Session, x: f64, y: f64) {
+    let curve = rim_curve(s);
+    let solidcraft_sketch::LinkGeom::Arc { c, a, b } = curve else { panic!("an arc, not {curve:?}") };
+    let near = |p: cad_values::Vec2, x: f64, y: f64| (p.x - x).abs() < 1e-7 && (p.y - y).abs() < 1e-7;
+    assert!(near(c, 0.0, 0.0) && near(a, x, y) && near(b, -x, y), "{c:?} {a:?} {b:?}, not ({x}, {y})");
+}
+
+/// Edits the sketch `Rim` without touching its projection, which saves the link as it was last read.
+fn edit_rim(s: &mut Session) {
+    run(s, "sketch.edit", json!({"sketch": "Rim"}));
+    run(s, "sketch.point", json!({"point": [1, 1]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// #41339: the point a projected edge is saved with was the nearest point of the edge's display
+/// polyline: 0.056 mm inside this rim. It is on the circle, when the edge is projected and when the
+/// sketch is saved again after its body changed.
+#[test]
+fn a_projected_rim_is_saved_with_a_point_on_its_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 2, "body_name": "Disc", "name": "Disc"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [30, 40, 2], "body": "Disc"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on_circle = |s: &Session, want: cad_values::Vec3| {
+        let solidcraft_sketch::LinkSource::Edge { at, .. } = rim_link(s).source else { panic!("an edge") };
+        assert!(at.dist(want) < 1e-9, "{at:?}, not {want:?}");
+    };
+    // 30² + 40² = 50²: the picked point is on the rim, and stays where it is.
+    on_circle(&s, cad_values::Vec3::new(30.0, 40.0, 2.0));
+    // The nearest point of a circle of radius 60 about the same axis is straight out: (36, 48).
+    run(&mut s, "timeline.edit", json!({"feature": "Disc", "set": {"radius": "60"}}));
+    edit_rim(&mut s);
+    on_circle(&s, cad_values::Vec3::new(36.0, 48.0, 2.0));
+}
+
+/// #41339: once the pocket is gone, the disc's side and its whole top meet along two arcs, one each
+/// side of the notches, and the saved point tells which one was projected. It has to be on that arc
+/// within the body's tolerance; a point on the display polyline is not, and the sketch failed with
+/// "projected edge of Disc is lost".
+#[test]
+fn a_projected_arc_is_found_again_when_the_pocket_that_split_its_face_goes() {
+    let mut s = disc_with_a_pocket_over_its_rim(true);
+    edit_rim(&mut s);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    // The notches end the arc at Y = 5: X = ±√(50² − 5²).
+    rim_is_the_arc_to(&s, 2475f64.sqrt(), 5.0);
+}
+
+/// `projected-arc-over-pocket-0.73.0.sc` was saved by SolidCraft 0.73.0: the notched disc of
+/// [`disc_with_a_pocket_over_its_rim`] with its arc projected, saved with a point 0.03 mm inside
+/// the rim, and a pipe of 4 mm along the whole bottom rim, included in a sketch 5 mm below it.
+/// It opens as saved, and once `Rim` is saved again its arc is found without the pocket too.
+#[test]
+fn a_projected_arc_saved_by_0_73_0_opens_as_saved_and_is_found_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-arc-over-pocket-0.73.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    // The pipe is a torus of radii 50 and 2.
+    let pipe = |s: &mut Session| {
+        let measured = run(s, "inspect.measure", json!({}));
+        let volume = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Pipe").unwrap()["volume_mm3"].as_f64().unwrap();
+        let torus = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 50.0 * 4.0;
+        assert!((volume - torus).abs() < 1e-6 * torus, "{volume} mm³, not {torus}");
+    };
+    pipe(&mut s);
+    // x² + y² = 50² meets the oval x²/60² + y²/30² = 1 at x² = 6400/3 and y² = 1100/3.
+    let (x, y) = ((6400f64 / 3.0).sqrt(), (1100f64 / 3.0).sqrt());
+    rim_is_the_arc_to(&s, x, y);
+    edit_rim(&mut s);
+    rim_is_the_arc_to(&s, x, y);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    rim_is_the_arc_to(&s, 2475f64.sqrt(), 5.0);
+    pipe(&mut s);
+}
+
+/// An S-shaped edge whose ends and middle lie in the sketch plane, its end tangents alike, is still
+/// a 3D curve when it is included: z = 30 t (1 − t) (1 − 2t), which is 5 √3 / 3 = 2.88675 at most.
+#[test]
+fn an_included_s_shaped_edge_keeps_its_height_over_the_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}));
+    run(&mut s, "sketch.line", json!({"infer": false, "points": [[30, 0], [30, -30], [0, -30], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Wave"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"edge": [0, 15, 0], "body": "Wave"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    edit_rim(&mut s);
+    let id = s.doc.find_feature("Rim").unwrap().id;
+    let state = s.model.state();
+    let [wire] = state.sketch(id).unwrap().sketch.wires.as_slice() else { panic!("one 3D curve") };
+    let top = wire.pts.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+    let height = 5.0 * 3f64.sqrt() / 3.0;
+    // The chords stand off the curve by the display tolerance at most: a thousandth of the size.
+    let sag = state.body("Wave").unwrap().display_tol();
+    assert!((height - sag..=height + 1e-9).contains(&top), "{top}, not {height}, sag {sag}");
+}
+
+/// The rim is one whole circle once the pocket is gone, and its projection becomes that circle. An
+/// older design can hold an arc under a numbered name although its rim was whole all along, and
+/// keeps it (`numbered_arc_projections_keep_the_pieces_that_an_offset_uses`); this arc was a piece.
+#[test]
+fn a_projected_arc_becomes_the_whole_rim_when_the_pocket_over_it_goes() {
+    for edited in [false, true] {
+        let mut s = disc_with_a_pocket_over_its_rim(false);
+        if edited {
+            edit_rim(&mut s);
+        }
+        assert!(matches!(rim_curve(&s), solidcraft_sketch::LinkGeom::Arc { .. }), "{:?}", rim_curve(&s));
+        assert!(rim_link(&s).edge_name.is_some_and(|name| name.contains("top#")), "the top's pieces are numbered");
+        run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+        let curve = rim_curve(&s);
+        let solidcraft_sketch::LinkGeom::Circle(c, r) = curve else { panic!("the whole rim, edited {edited}: {curve:?}") };
+        assert!(c.len() < 1e-7 && (r - 50.0).abs() < 1e-7, "{c:?} {r}");
+    }
+}
+
 /// #25835: a design saved when a join took a sweep's two collinear walls into the face beside
 /// them named the projected edge past them by that face. A sweep saved before `whole_curves`
 /// sweeps a wall per profile segment, and its join leaves the outer one, a strip, a face of its
