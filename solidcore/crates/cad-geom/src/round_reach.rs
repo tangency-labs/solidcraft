@@ -9,7 +9,7 @@
 use cad_values::Vec3;
 
 use crate::det;
-use crate::vec_geom::{Vec3Geom, EPS};
+use crate::vec_geom::{EPS, Vec3Geom};
 
 /// A whole circle, or a whole cylinder's wall: radius `radius` about the axis through `center`
 /// along the unit direction `axis`, from `lo` to `hi` along it (both 0 for a circle).
