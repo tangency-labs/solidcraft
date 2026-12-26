@@ -194,6 +194,10 @@ const NO_READ_BACK: &[&str] = &[];
 /// (0.9999999999999999, 0, 0) where it was exactly (1, 0, 0), a direction the writer had shared, so
 /// the text has one `DIRECTION` more and later entities move up by one. Every other line is the
 /// same text after that renumbering.
+/// `tiny_rounds_stepped_bar.step` differs only on line #8, the uncertainty (#40245):
+/// 0.0015307337294608824 -> 0.0015307337294600618, by hand r sqrt(2 - sqrt(2)) / 4 =
+/// 0.00153073372946036. It is the finer tolerance the file is read at, a quarter of its shortest
+/// edge, now measured on the whole body where it was measured on the face that enclosed no area.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -282,7 +286,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/thin_plate_spline_round.step", "3d6cea157efd7d9c"),
     ("tests/step-regressions/thread_crest_band.step", "31553eedc077cfad"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "e5d0198ee2d623fa"),
-    ("tests/step-regressions/tiny_rounds_stepped_bar.step", "24875908e23e31b1"),
+    ("tests/step-regressions/tiny_rounds_stepped_bar.step", "561ea49a9b32b5aa"),
     ("tests/step-regressions/torus_patch_and_rest.step", "5e60327182b61bc7"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6193a62e16430f82"),
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "d45d085e644c9bee"),

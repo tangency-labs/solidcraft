@@ -32,7 +32,7 @@ fn an_import_0_69_0_left_open_for_a_strip_on_each_of_two_rounds_becomes_a_solid(
     assert!(said.contains("block came out differently") && said.contains("it is shown as rebuilt, not kept as saved"), "{said}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let warning = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect::<Vec<_>>().join(" ");
-    assert!(warning.contains("encloses no area: read at") && !warning.contains("imported as surfaces"), "{warning}");
+    assert!(warning.contains("the part has edges as short as 8.724e-4 mm: read at") && !warning.contains("imported as surfaces"), "{warning}");
     let m = run(&mut s, "inspect.measure", json!({}));
     let block = &m["bodies"][0];
     assert!(m["bodies"].as_array().unwrap().len() == 1 && block["closed"] == true && block["kernel"]["faces"] == 10, "{m}");

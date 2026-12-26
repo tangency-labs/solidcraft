@@ -581,9 +581,10 @@ fn shortest_face_edge(ex: &Exchange, reader: &Reader<'_>, face: u64) -> Option<f
 }
 
 /// A solid's smallest feature, and what it is for its notes: its shortest edge
-/// ([`shortest_edge`]) or its narrowest strip ([`narrowest_strip`]), whichever is smaller.
+/// ([`shortest_edge`]) or its narrowest strip ([`narrowest_strip`], [`narrowest_ruled_strip`]),
+/// whichever is smaller.
 fn smallest_feature(brep: &Brep) -> (f64, &'static str) {
-    let (shortest, narrowest) = (shortest_edge(brep), narrowest_strip(brep));
+    let (shortest, narrowest) = (shortest_edge(brep), narrowest_strip(brep).min(narrowest_ruled_strip(brep)));
     if narrowest < shortest { (narrowest, "faces as narrow as") } else { (shortest, "edges as short as") }
 }
 
@@ -667,6 +668,66 @@ fn narrowest_strip(brep: &Brep) -> f64 {
                 let turn = norm(sub(na, nb)).min(norm(sub(na, scale(nb, -1.0))));
                 let apart = norm(sub(fa.origin, fb.origin)) + (ra - rb).abs() + ra.max(rb) * turn;
                 if apart > 0.0 && apart < narrowest {
+                    narrowest = apart;
+                }
+            }
+        }
+    }
+    narrowest
+}
+
+/// The narrowest strip any face has between two straight edges, measured at its widest: the
+/// distance of one line from the other where they run side by side, over every two line edges with
+/// one edge between them in a loop (a narrow round's two long sides and its end). The ends of such
+/// a strip may be cut on a slant and be far longer than it is wide, so its edges do not tell its
+/// width (issue #40245: a round 0.0105 mm wide whose shortest edge is 0.0844 mm). The two sides run
+/// side by side over more than their distance, and the edge between them runs from one to the
+/// other across the strip: its middle lies no further from either line than they lie apart, and
+/// between its own ends along them, which the rim of a nearly whole cylinder or disc, its two
+/// rulings or radii as near each other, does not. Infinite when
+/// no loop has such a pair; one no wider than [`MIN_TOLERANCE`], which no read tells apart, is none.
+fn narrowest_ruled_strip(brep: &Brep) -> f64 {
+    // A line edge's ends.
+    let line = |u: &brep::OrientedEdge| -> Option<(Vec3, Vec3)> {
+        let e = brep.edges.get(u.edge as usize).filter(|e| matches!(e.curve, BCurve::Line { .. }))?;
+        let [a, b] = e.vertices.map(|v| brep.vertices.get(v as usize).map(|v| v3(v.point)));
+        Some((a?, b?))
+    };
+    let mut narrowest = f64::INFINITY;
+    for f in &brep.faces {
+        for l in &f.loops {
+            let brep::Loop::Edges { edges: uses } = l else { continue };
+            for ((a, end), b) in uses.iter().zip(uses.iter().cycle().skip(1)).zip(uses.iter().cycle().skip(2)) {
+                // (a seam is one edge, used twice)
+                if a.edge == b.edge {
+                    continue;
+                }
+                let (Some((p, q)), Some((from, to))) = (line(a), line(b)) else { continue };
+                let (Some(along), Some(own)) = ((to - from).normalized(), (q - p).normalized()) else { continue };
+                // The stretch of `a` beside `b`, by their places along `b`.
+                let (s, t) = ((p - from).dot(along), (q - from).dot(along));
+                let (lo, hi) = (s.min(t).max(0.0), s.max(t).min((to - from).len()));
+                if !(hi > lo) {
+                    continue;
+                }
+                let off = |x: Vec3, on: Vec3, along: Vec3| (x - on).cross(along).len();
+                let at = |x: f64| p + (q - p) * ((x - s) / (t - s));
+                let apart = off(at(lo), from, along).max(off(at(hi), from, along));
+                if !(apart > MIN_TOLERANCE && apart < narrowest && hi - lo > apart) {
+                    continue;
+                }
+                let Some(end) = brep.edges.get(end.edge as usize) else { continue };
+                // Square across the strip, its end is as long as the strip is wide: a short edge.
+                let [Some(v), Some(z)] = end.vertices.map(|v| brep.vertices.get(v as usize)) else { continue };
+                if !(apart < v3(v.point).dist(v3(z.point)) * (1.0 - 1e-9)) {
+                    continue;
+                }
+                let middle =
+                    CurveEval::new(end.nurbs.as_ref().unwrap_or(&end.curve)).ok().and_then(|c| c.point(0.5 * (end.interval[0] + end.interval[1])));
+                let Some(m) = middle else { continue };
+                let [v, m_at, z] = [v3(v.point), m, v3(z.point)].map(|x| (x - from).dot(along));
+                let between = m_at >= v.min(z) - apart && m_at <= v.max(z) + apart;
+                if between && off(m, from, along).max(off(m, p, own)) <= apart * (1.0 + 1e-6) {
                     narrowest = apart;
                 }
             }
