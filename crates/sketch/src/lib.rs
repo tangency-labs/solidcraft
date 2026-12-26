@@ -259,6 +259,7 @@ pub use shape::LineInferenceKind;
 pub use shape::Shape;
 pub use shape::TangentDragHit;
 pub use shape::axis_mode_between;
+pub use shape::curve_intersections_near;
 pub use shape::curves_tangent_within;
 pub use shape::find_tangent_drag;
 pub use shape::infer_line_direction;
