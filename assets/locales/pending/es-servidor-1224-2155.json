@@ -1,0 +1,30 @@
+{
+  "es": {
+    "cmd.inspect_terminals": "Buscar terminales",
+    "cmd.surface_inset": "Retranquear superficie",
+    "forms.add_face.help": "Haz clic en 3 o 4 puntos del Form, en orden, alrededor de la nueva cara. Haz clic otra vez en un punto elegido para quitarlo; Retroceso deshace el último. La cara sigue la dirección de las caras vecinas y, con la simetría activada, también se añaden sus copias.",
+    "forms.add_face.picked": "Puntos elegidos: {count}",
+    "forms.add_face.take_back": "Deshacer último punto",
+    "forms.cage.cage": "Jaula",
+    "forms.cage.edit": "Editar",
+    "forms.cage.none_on_fitted_faces": "Este Form tiene una tapa, un borde colapsado o una pared de recorte extruida hecha a partir de su superficie ajustada. Ningún punto de control las sostiene, así que edítalo sobre la superficie.",
+    "forms.cage.none_on_surface_grid": "Los puntos de una superficie Form ya están sobre su cara, por lo que no hay jaula a su lado.",
+    "forms.cage.surface": "Superficie",
+    "forms.prototype.add_face": "Añadir cara",
+    "sdf_export.mesh_paths": "Rutas de malla",
+    "sdf_export.mesh_paths_both": "model:// y file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "Cómo nombra model.sdf sus mallas e imágenes. Gazebo encuentra model:// a través de su ruta de recursos. RViz lee file://, la ruta completa de la carpeta del modelo. La última opción escribe ambas: model.sdf con model:// y model_file_uris.sdf con file://.",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "Relativa a model.sdf",
+    "sdf_export.simple_collisions": "Formas de colisión simples",
+    "sdf_export.simple_collisions_help": "Desactivado por defecto. Cada cuerpo cuya Forma de colisión es Automática colisiona como la caja, el cilindro o la esfera que mejor se le ajusta. Un simulador los calcula mucho más rápido que una malla.",
+    "step_export.edition": "Edición de AP242",
+    "step_export.edition_1": "Edición 1 (2014)",
+    "step_export.edition_3": "Edición 3 (2022)",
+    "step_export.edition_4": "Edición 4 (2025)",
+    "step_export.edition_help": "La edición del estándar STEP AP242 que declara el archivo. Elige la 3 o la 4 cuando el receptor la pida. El escritor de SolidCraft escribe entonces el mismo modelo y los mismos PMI.",
+    "ui.agent_chat_replace_unsaved": "{command}: reemplazar el diseño y descartar sus cambios sin guardar",
+    "ui.minimum_radius_unmeasured": "Radio mínimo: no se ha podido medir esta cara"
+  }
+}
