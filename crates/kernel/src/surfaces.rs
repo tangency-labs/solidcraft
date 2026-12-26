@@ -1115,6 +1115,11 @@ pub fn sheet_facings(was: &Body, now: &Body) -> SheetFacings {
         return out;
     }
     let reach = was.tolerance().max(now.tolerance()).max(1e-6);
+    // A body that states a loose tolerance may have the same face a little further off: it is looked
+    // for within what is stated, but never further than this (mm).
+    const LOOSE: f64 = 0.01;
+    let stated = |b: &Body| (0..b.vertex_count()).filter_map(|v| b.vertex_tolerance(v)).fold(0.0, f64::max);
+    let loose = stated(was).max(stated(now)).min(LOOSE);
     // `Some(None)`: the same way.
     let compare = |face: usize| -> Option<Option<Vec3>> {
         let p = was.point_inside_face(face).ok()?;
@@ -1125,7 +1130,15 @@ pub fn sheet_facings(was: &Body, now: &Body) -> SheetFacings {
         if matches!(now.point_lies_on_face(face, p, reach), Ok(Some(_))) && faces(face) == Some(Alignment::Same) {
             return Some(None);
         }
-        let there: Vec<_> = now.faces_within(p, reach).ok()?.iter().map(|(g, _)| faces(*g)).collect();
+        let mut there: Vec<_> = now.faces_within(p, reach).ok()?.iter().map(|(g, _)| faces(*g)).collect();
+        if there.is_empty() && loose > reach {
+            // `p` is not on such a face, which has a normal only where it is: at its nearest point.
+            let across = |g: usize| -> Option<Alignment> {
+                let foot = Vec3::from(now.closest_to_point(&[g], &[], p.into()).ok()??.to);
+                now.face_normal_at(g, foot).ok().flatten().map(|n| up.alignment(xv(n), std::f64::consts::FRAC_PI_3))
+            };
+            there = now.faces_within(p, loose).ok()?.iter().map(|(g, _)| across(*g)).collect();
+        }
         let all = |way: Alignment| !there.is_empty() && there.iter().all(|f| *f == Some(way));
         if all(Alignment::Opposite) { Some(Some(p)) } else { all(Alignment::Same).then_some(None) }
     };
