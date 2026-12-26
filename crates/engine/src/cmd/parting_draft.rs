@@ -25,10 +25,9 @@ pub static COMMANDS: &[CommandSpec] =
         .params(concat!(
             "plane: XY|XZ|YZ|plane name|{origin?, normal} (the parting plane; each side is drafted away from it; a plane that misses ",
             "the body is refused, one on a face of it (a flat-back pattern) drafts the whole body away from it); ",
-            "angle: expr; ",
+            "angle: expr (side the plane normal points to), angle2?: expr (opposite side, defaults to angle). Each must be above 0 and below 45 deg. ",
             "method?: enlarge|shrink (enlarge, the default, shown as \"Enlarge at parting line\": the outline at the parting line ",
-            "grows by H × tan(angle), H the taller side's height, so every wall keeps its size at the taller side's far end and a ",
-            "shorter feature's far end comes out oversize by (H − its height) × tan(angle); adds material. shrink, \"Shrink at far ",
+            "grows by the larger of the two values of height × tan(angle), so neither end loses material. shrink, \"Shrink at far ",
             "ends\": the walls keep their size at the parting line and get smaller toward the far ends; removes material. Faces ",
             "left alone keep their drawn size); ",
             "split?: bool (split the part into two bodies at the parting plane, one for each side; default false); ",
@@ -49,11 +48,13 @@ pub static COMMANDS: &[CommandSpec] =
 fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.parting_draft";
     let angle = req_expr(cmd, p, "angle")?;
-    super::features::check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    // Angles evaluate to radians.
-    let degrees = crate::cmd::features::typed_value(&s.doc, &angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?.to_degrees();
-    if !(degrees.is_finite() && degrees > 0.0 && degrees < 45.0) {
-        return Err(bad(cmd, "`angle` must be more than 0 deg and less than 45 deg"));
+    let angle2 = super::features::optional_expr(p, "angle2", cmd)?;
+    for (key, expr) in [("angle", Some(&angle)), ("angle2", angle2.as_ref())] {
+        let Some(expr) = expr else { continue };
+        let radians = super::features::typed_value(&s.doc, expr, Kind::Angle).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+        if !(radians > 0.0 && radians < std::f64::consts::FRAC_PI_4) {
+            return Err(bad(cmd, format!("`{key}` must be more than 0 deg and less than 45 deg")));
+        }
     }
     let method = match str_(p, "method") {
         None | Some("enlarge") => PartingMethod::Enlarge,
@@ -90,7 +91,8 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Split on a plane that only touches the body has nothing on the other side: say so.
     let one_side = split && p.get("plane").is_some_and(|pl| s.parting_draft_flat_back(pl, str_(p, "body"), None));
-    let mut out = super::features::add_feature(s, p, FeatureKind::PartingDraft { plane, angle, method, split, normal: Dir(normal), body, exclude })?;
+    let mut out =
+        super::features::add_feature(s, p, FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal: Dir(normal), body, exclude })?;
     let mut notes: Vec<String> = Vec::new();
     if one_side {
         notes.push("split made one body: the parting plane lies on a face of it, so there is nothing on the other side".into());

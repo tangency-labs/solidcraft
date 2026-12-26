@@ -160,15 +160,16 @@ fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.trim_start_matches('\u{feff}');
     // An ESRI grid is an ASC file too, but one of heights in rows: read as points it is nonsense.
-    let first = text.lines().find_map(|line| line.split_whitespace().next());
+    let first = crate::text_lines(text).find_map(|line| line.split_whitespace().next());
     if first.is_some_and(|word| word.eq_ignore_ascii_case("ncols")) {
         return Err(IoError::Invalid("the file is a grid of heights (an ESRI ASCII grid), not a list of points".into()));
     }
     let mut v = Vec::with_capacity(16);
     // Count point rows when the physical lines could exceed the cap. A PTS count line,
     // comments, blank lines and invalid rows are not part of the sampling stride.
-    let stride = if text.lines().nth(keep.max).is_some() {
-        let points = text.lines().filter(|line| numbers(line, &mut v) && v.len() >= 3 && keep.scaled_point([v[0], v[1], v[2]]).is_some()).count();
+    let stride = if crate::text_lines(text).nth(keep.max).is_some() {
+        let points =
+            crate::text_lines(text).filter(|line| numbers(line, &mut v) && v.len() >= 3 && keep.scaled_point([v[0], v[1], v[2]]).is_some()).count();
         points.div_ceil(keep.max).max(1) as u64
     } else {
         1
@@ -177,7 +178,7 @@ fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
     let mut rgb_at: Option<Option<usize>> = None;
     let mut data = 0u64;
     let mut eligible = 0u64;
-    for line in text.lines() {
+    for line in crate::text_lines(text) {
         if !numbers(line, &mut v) {
             if !line.trim().is_empty() && !line.trim_start().starts_with('#') && !line.trim_start().starts_with("//") {
                 keep.bad += 1;
@@ -401,5 +402,18 @@ mod tests {
         }
         assert!(is_point_cloud_path("x.PLY") && is_point_cloud_path("y.xyz") && is_point_cloud_path("z.pts") && !is_point_cloud_path("w.stl"));
         assert!(is_point_cloud_path("x.PCD") && is_point_cloud_path("y.asc") && is_point_cloud_path("z.E57") && !is_point_cloud_path("w.las"));
+    }
+
+    #[test]
+    fn an_xyz_file_with_carriage_return_line_ends_has_one_point_a_line() {
+        let lf = "0 0 0\n1 0 0\n2 0 0\n3 0 0\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
+            let c = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+            assert_eq!(c.points, [0., 0., 0., 1., 0., 0., 2., 0., 0., 3., 0., 0.], "{text:?}");
+            assert!(c.colors.is_empty() && c.warnings.is_empty(), "{text:?}: {:?}", c.warnings);
+            // The point limit counts the lines too, so the file is thinned evenly.
+            let thinned = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, 2).unwrap();
+            assert_eq!((thinned.source_points, &thinned.points[..]), (4, &[0., 0., 0., 2., 0., 0.][..]), "{text:?}");
+        }
     }
 }

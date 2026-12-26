@@ -11,13 +11,17 @@
 //! |--------------------------------------------|-------------------------------------------|
 //! | `SessionObjects::holds_its_law` (private)   | `sm_HoldsItsLaw`                          |
 //!
-//! Deviations: none.
+//! Deviations: a round whose radius law has corners is held to its law on its exact pieces, and
+//! at a corner to the law's slope on either side
+//! (tangency-labs/solidcraft#29652): the fork reads one side's slope, on the surface joined from
+//! the pieces, whose row at a corner is neither side's.
 
 use super::{invalid, FilletExecutive, FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::fillet_cliff_overflow::Refusal;
 use crate::blend::fillet_executive::p3::{FaceFit, NoRoomReason, SolverGeometryAccess};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomId, FilletSurfaceStorage};
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+use crate::blend::law_corners::law_corner_pieces_joined_in;
 use crate::error::blend::{BlendFailure, OverflowInput};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::kernel::Kernel;
@@ -206,6 +210,10 @@ impl SessionObjects<'_> {
     /// centres' line, its centre moved along that line by `-r dr/ds` (`s` the
     /// centres' arc length) and its radius `r sqrt(1 - (dr/ds)^2)`, its point in the
     /// bisector plane on the edge's side; the law's value and slope are read with `SER`.
+    ///
+    /// Not the fork's (tangency-labs/solidcraft#29652): where the law has corners, the point
+    /// must lie on one of the exact pieces the surface is joined from (the round is built from
+    /// them), and at a corner both sides' points must, each with its own side's slope.
     pub(super) fn holds_its_law(&self, k: &Kernel, solver: FilletObject) -> Result<bool> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
@@ -244,7 +252,20 @@ impl SessionObjects<'_> {
         let Some(fillet) = self.fillet_surface(geom)? else {
             return Ok(true);
         };
-        let fillet = fillet.clone_for_evaluation()?;
+        // the round's surfaces, each with its domain: its exact pieces between its law's
+        // corners, or itself
+        let pieces = law_corner_pieces_joined_in(k, &base.law_corner_pieces, fillet)?
+            .and_then(|i| base.law_corner_pieces.get(i))
+            .map_or_else(
+                || std::slice::from_ref(fillet),
+                |kept| kept.pieces.as_slice(),
+            );
+        let mut round = Vec::new();
+        for piece in pieces {
+            let piece = piece.clone_for_evaluation()?;
+            let domain = piece.natural_uv_domain_with_nurb(k)?;
+            round.push((piece, domain));
+        }
         let eu = base.edgeuse(0)?.ok_or_else(|| null_defect(SOLVER_EDGE))?;
         let target = &*self.target;
         let e = eu1::edge(target, eu)?.ok_or_else(|| null_defect(SOLVER_EDGE))?;
@@ -258,7 +279,6 @@ impl SessionObjects<'_> {
             return Ok(true);
         }
         let interval = edge::interval(target, e)?;
-        let domain = fillet.natural_uv_domain_with_nurb(k)?;
         let tol = 20.0 * base.approx_tol_3d;
         // (the law evaluates through its own caches: a copy, the solver stays shared)
         let mut law = vr.law.clone();
@@ -280,60 +300,74 @@ impl SessionObjects<'_> {
                     },
                 ));
             };
-            let [r, dr, _] = law.evaluate(t, &vr.law_interval, vr.law_orientation)?;
+            let [r, after, _] = law.evaluate_side(t, &vr.law_interval, vr.law_orientation, true)?;
+            let [_, before, _] =
+                law.evaluate_side(t, &vr.law_interval, vr.law_orientation, false)?;
             let radius = r.abs();
-            let slope = if r < 0.0 { -dr } else { dr }; // d|r|/dT
-                                                        // The ball's centre on the wedge's bisector, r / sin(a/2) off the edge, and the
-                                                        // touch circle's point on the bisector plane toward the edge. The planes' normals
-                                                        // are both outward (or inward), the bisector along their sum and the angle pi
-                                                        // less theirs, or one of each, the bisector along their difference.
-            let mut fits = false;
-            let mut c = 0;
-            while c < 4 && !fits {
-                let bisector = if c < 2 { n0 + n1 } else { n0 - n1 };
-                let angle = if c < 2 { PI - phi } else { phi };
-                let sign = if c % 2 == 1 { -1.0 } else { 1.0 };
-                c += 1;
-                let len = bisector.length();
-                if len <= EFF_ZERO_SQRT || angle <= EFF_ZERO_SQRT {
-                    continue;
+            // the law's slopes there: one, or each side's at a corner
+            let slopes = [Some(after), (before != after).then_some(before)];
+            for dr in slopes.into_iter().flatten() {
+                // d|r|/dT
+                let slope = if r < 0.0 { -dr } else { dr };
+                // The ball's centre on the wedge's bisector, r / sin(a/2) off the edge, and the
+                // touch circle's point on the bisector plane toward the edge. The planes'
+                // normals are both outward (or inward), the bisector along their sum and the
+                // angle pi less theirs, or one of each, the bisector along their difference.
+                let mut fits = false;
+                let mut c = 0;
+                while c < 4 && !fits {
+                    let bisector = if c < 2 { n0 + n1 } else { n0 - n1 };
+                    let angle = if c < 2 { PI - phi } else { phi };
+                    let sign = if c % 2 == 1 { -1.0 } else { 1.0 };
+                    c += 1;
+                    let len = bisector.length();
+                    if len <= EFF_ZERO_SQRT || angle <= EFF_ZERO_SQRT {
+                        continue;
+                    }
+                    let out = bisector * (sign / len); // edge to centre
+                    let off = 1.0 / det::sin(angle / 2.0);
+                    let centre = pnt + out * (radius * off);
+                    let along = edge_d + out * (slope * off); // dC/dT
+                    let speed = along.length();
+                    if speed <= EFF_ZERO {
+                        continue;
+                    }
+                    let along = along / speed;
+                    let rate = slope / speed; // dr/ds
+                    if rate.abs() >= 1.0 {
+                        continue;
+                    }
+                    let to_edge = -out - along * (-out).dot(along);
+                    let to_edge_len = to_edge.length();
+                    if to_edge_len <= EFF_ZERO {
+                        continue;
+                    }
+                    let middle = centre
+                        + along * (-radius * rate)
+                        + to_edge * (radius * (1.0 - rate * rate).sqrt() / to_edge_len);
+                    for (piece, domain) in &round {
+                        let dropped = piece.drop_point::<NoObject>(
+                            k,
+                            middle,
+                            domain,
+                            &DropPointOptions::default(),
+                        )?;
+                        fits = dropped.success && dropped.gap <= tol + 1.0e-4 * radius;
+                        if fits {
+                            break;
+                        }
+                    }
                 }
-                let out = bisector * (sign / len); // edge to centre
-                let off = 1.0 / det::sin(angle / 2.0);
-                let centre = pnt + out * (radius * off);
-                let along = edge_d + out * (slope * off); // dC/dT
-                let speed = along.length();
-                if speed <= EFF_ZERO {
-                    continue;
-                }
-                let along = along / speed;
-                let rate = slope / speed; // dr/ds
-                if rate.abs() >= 1.0 {
-                    continue;
-                }
-                let to_edge = -out - along * (-out).dot(along);
-                let to_edge_len = to_edge.length();
-                if to_edge_len <= EFF_ZERO {
-                    continue;
-                }
-                let middle = centre
-                    + along * (-radius * rate)
-                    + to_edge * (radius * (1.0 - rate * rate).sqrt() / to_edge_len);
-                let dropped = fillet.drop_point::<NoObject>(
-                    k,
-                    middle,
-                    &domain,
-                    &DropPointOptions::default(),
-                )?;
-                fits = dropped.success && dropped.gap <= tol + 1.0e-4 * radius;
+                holds = holds && fits;
             }
-            holds = fits;
         }
         Ok(holds)
     }
 
     /// The face of the intermediate body each of `solver`'s fillet geometries' surfaces is
-    /// on (`pFG->GetFilletSurface()->GetOwner()` in `m_pFilletBrep`), `None` for none.
+    /// on (`pFG->GetFilletSurface()->GetOwner()` in `m_pFilletBrep`), `None` for none; each of
+    /// its faces for one built at its law's corners there
+    /// ([`FilletSession::build_law_corners_in_sheet`]).
     pub(super) fn fillet_faces(
         &self,
         solver: FilletObject,
@@ -345,6 +379,12 @@ impl SessionObjects<'_> {
             self.intermediate_identity(EntityRef::Brep(crate::topology::BrepId::from_index(0)))?;
         let mut out = Vec::new();
         for &g in &self.solver(id)?.base().fillet_geoms {
+            let built = self.round_faces.iter().filter(|&&(of, _)| of == g);
+            let before = out.len();
+            out.extend(built.map(|&(_, face)| (g, Some(face))));
+            if out.len() > before {
+                continue;
+            }
             let face = match self.pseudo.geom(g)?.fillet_surface {
                 Some(FilletSurfaceStorage::ManagedFace { body: owner, face }) if owner == body => {
                     Some(face)
