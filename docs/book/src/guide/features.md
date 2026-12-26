@@ -67,6 +67,28 @@ and click **Apply**. The window stays open with the selection cleared, ready for
 To move the same part again, select it again. **Done** applies the last move and closes the
 window. **Cancel** discards the current preview and keeps moves and copies already applied.
 
+**Identification Color** lets you mark machining steps. Right-click the stock body in the
+Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
+right-click the feature that cut the pocket and give it a red colour. Setting a colour turns on
+**Component Colors** (Solid › Inspect). After later edits, only faces that the model still
+traces back to the pocket cut keep its red colour.
+
+You can also colour a component or the design root. A feature's colour takes priority over
+the body's, and a body's over its component's. For a single colour across a body or component,
+select **Show one color** after choosing the colour. Clear the checkbox to see individual colours again.
+
+The design saves these colours. Turn off **Component Colors** to see the usual appearances.
+Identification colours leave physical materials, renders and exports unchanged.
+
+**Extract to File** saves the marks on the bodies, features and subcomponents that move
+to the new file. The assembly's root colour stays in the assembly. After extraction or
+**Insert Design**, open the linked part itself to see its saved marks. In the assembly,
+you can give the linked component or its bodies their own identification colours.
+
+Scripts use `appearance.identification_color` with either a `body` name, a `feature` id or a `component`
+id (0 for the design root). Set `color` to `[255, 0, 0]` or `"#ff0000"` for red, or omit it
+to clear the colour. For a body or component, add `"uniform": true` to show one colour.
+
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
 torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
@@ -458,7 +480,7 @@ with a flat face through the ends of the chamfers. A chamfered corner is made fo
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
-**Between faces**. The faces must be adjacent on one solid. By default Fillet rounds eligible
+**Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
 boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
 can still have its hole rim rounded on its own. **Between faces** keeps only the shared edges and stops at their
 ends, even when a tangent edge continues beyond them. Editing the fillet shows the saved edges.
@@ -469,6 +491,23 @@ For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces s
 ```json
 {"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
 ```
+
+If a straight chamfer separates the two flat faces, the same picks replace that bevel
+with a round. Use **Constant radius** and **Exact radius**. For example, on a fresh box
+of the same size, bevel the top front edge first and then round between the same faces.
+
+```json
+[
+  {"command":"solid.chamfer","params":{"edges":[[20,0,10]],"distance":1}},
+  {"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
+]
+```
+
+The earlier Chamfer stays in the timeline. Fillet remembers both faces and the
+single four-sided bevel made by that Chamfer. Editing the fillet shows the two
+faces. Suppressing it restores the bevel. Fillet refuses other gaps, including
+an imported bevel with no Chamfer feature. You cannot pattern or mirror this
+fillet as a feature.
 
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
 **Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
@@ -786,6 +825,32 @@ type a name and press **Save as…** to keep the section on show, **Rename** or 
 delete one. They are saved with the design. Scripts use `inspect.section.save` (`name`),
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
+
+### Following a reference
+
+A saved plane is **Fixed** in world coordinates by default. To inspect a moving part, pick a
+construction plane or axis, a planar face, a bore or an edge and choose **Follow reference**.
+If you used several picks to position the cut, the first supported pick carries the frame.
+For a construction plane or axis shared by several copies, choose the **Instance** to follow.
+Moving the section changes only the view. Saving a copy keeps the original section on show.
+When adding cuts, coincident fixed planes share a slot. Attached planes with different saved
+sources can move apart, so each uses its own slot even when the cuts initially coincide.
+
+In **Analysis**, edit a saved section and choose **Reattach** to preview a new support with
+the same local position, orientation and distance. Select **Keep current world position**
+before picking to preserve the cut where it is. **Detach** fixes the current cut in place.
+**Save** applies the edit. Cancel keeps the old reference. A warning on the row means that
+the support or distance can no longer be resolved. The view shows the last cut until you
+repair the reference or restore the original geometry.
+
+For a construction plane called Bore, use `{"plane":"Bore","follow":true,"save":"Inside"}`
+with `inspect.section`. For one particular copy use `{"follow":{"feature":12,"path":[4,9]},"save":"Inside"}`
+with the feature ID and full path of occurrence IDs. A pick such as `{"body":"Block","face":2}`
+or `{"body":"Block","edge":1}` in `follow` uses the current display body and zero-based index
+once. Subsequent rebuilds use the stored topology and path. An explicit `plane` object sets
+the initial world position and direction. The saved `offset` can be a length expression.
+`inspect.section.list` returns the saved section ID and reports `reference` and `stale`
+for attached planes.
 
 ## Comparing two bodies
 

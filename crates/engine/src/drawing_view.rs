@@ -39,6 +39,11 @@ use crate::{Result, Session};
 mod exact;
 #[path = "drawing_view_hatch.rs"]
 mod hatch;
+
+/// A piece of an edge as exact segments, none where a free-form curve has no exact ones.
+pub(crate) fn edge_piece_segs(piece: &solidcraft_kernel::PlanarPiece) -> Option<Vec<solidcraft_kernel::api::Seg2>> {
+    hatch::piece_segs(piece, true)
+}
 #[cfg(test)]
 pub(crate) use hatch::part_names_made;
 pub(crate) use hatch::polygonal;

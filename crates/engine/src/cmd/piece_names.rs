@@ -26,9 +26,22 @@ use crate::Session;
 
 /// Give the pieces the joins of `s`, just opened, split bodies into the names its saved model
 /// `saved` has them under, or say which later steps to check. Nothing for a design this build
-/// saved. The record is no unsaved change and no undo step.
+/// saved. The record is no unsaved change and no undo step. The faces of rounds get their names of
+/// today after that ([`super::round_names`]).
 pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
     super::cap_names::settle(s);
+    settle_pieces(s, saved)
+}
+
+/// [`settle`] after the names of the caps have already been settled.
+pub(super) fn settle_pieces(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
+    let said = name_pieces(s, saved);
+    super::round_names::settle(s, saved);
+    said
+}
+
+/// The pieces' part of [`settle_pieces`].
+fn name_pieces(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
     if !s.doc.pieces_named_before {
         return Vec::new();
     }
@@ -131,10 +144,10 @@ fn never_asked(doc: &Document) -> BTreeSet<u64> {
     joins().filter(|f| f.name_kept_by.is_none() && f.id < first).map(|f| f.id).collect()
 }
 
-/// Whether an older build saved `doc` with a join that may split a body into pieces
-/// and stores no name for them, which [`settle`] has not looked at yet.
+/// Whether an older build saved `doc` with a step on a face of a round, or with a join that may split
+/// a body into pieces and stores no name for them, which [`settle`] has not looked at yet.
 pub(crate) fn unsettled(doc: &Document) -> bool {
-    doc.pieces_named_before && doc.features.iter().any(|f| !f.suppressed && nameless(f))
+    doc.pieces_named_before && doc.features.iter().any(|f| !f.suppressed && nameless(f)) || super::round_names::unsettled(doc)
 }
 
 /// Whether `f` is a join that may split a body into pieces and stores no name for them.
@@ -454,9 +467,12 @@ fn on_a_piece(s: &Session, f: &solidcraft_doc::Feature, names: &BTreeSet<&str>) 
 }
 
 /// Take into `doc` the pieces' names stored in `from`, the same design as it was settled beside
-/// the window, for the joins that have none of their own, and which joins keep one body as saved.
+/// the window, for the joins that have none of their own, and which joins keep one body as saved; and
+/// the names its steps on faces of rounds got.
 pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
-    let mut taken = super::cap_names::take(doc, from);
+    // The rounds' first: the caps' are taken for a step that differs from its settled one in them alone.
+    let mut taken = super::round_names::take(doc, from);
+    taken |= super::cap_names::take(doc, from);
     for f in &from.features {
         if is_one_as_saved(from, f)
             && let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.name_kept_by.is_none() && mine.touching == Touching::Separate)
