@@ -956,6 +956,7 @@ pub use topo::cylinder_start_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
 pub use topo::running_on_vertices;
+pub use topo::seam_face_pairs;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
 pub use tspline::fitted_nurbs_region_sheet;

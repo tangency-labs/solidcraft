@@ -969,6 +969,72 @@ fn surface_patch_names_a_missed_edge_point_as_parameters_write_it() {
     assert!(!error.contains("Vec3"), "{error}");
 }
 
+/// A point of an edge list that cannot be read (text for a number, two numbers for three) is
+/// refused, whatever the check: skipped, the surface was made from the edges left.
+#[test]
+fn an_edge_point_that_cannot_be_read_is_refused_not_skipped() {
+    let z = |x: f64| 50.0 - (1600.0 - x * x).sqrt();
+    // The rim the shell fixture patches, with one more point written as text.
+    let rim = json!([[14, 0, z(14.0)], [0, 14, z(0.0)], [-14, 0, z(-14.0)], [0, -14, z(0.0)], "top"]);
+    let good = json!([5, 0, 10]);
+    // A flat surface and a line 20 mm over its near edge, for a loft between the two.
+    fn sheet_and_line(level: ParamCheck) -> Session {
+        let mut s = sheet(level);
+        let plane = json!({"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        for (id, p) in [
+            ("sketch.create", json!({"name": "B", "plane": plane})),
+            ("sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["b"]})),
+            ("sketch.finish", json!({})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        s
+    }
+    let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
+        (
+            sheet,
+            "surface.extend",
+            json!({"body": "Sheet", "edges": [[10, 5, 0], ["0", "5", "0"]], "distance": 5}),
+            "`edges` must list points on the edges to extend",
+        ),
+        (
+            sheet,
+            "surface.extend",
+            json!({"body": "Sheet", "edges": [[10, 5, 0], [5, 0]], "distance": 5}),
+            "`edges` must list points on the edges to extend",
+        ),
+        (shell, "surface.patch", json!({"edges": rim, "body": "Saddle"}), "`edges` must list points [x, y, z] on a closed loop of a body's edges"),
+        (
+            cube,
+            "surface.blend",
+            json!({"from": {"body": "Box", "edges": [good, "top"]}, "to": {"body": "Box", "edges": [[5, 0, 0]]}}),
+            "`from.edges`: a point must be [x, y, z]",
+        ),
+        (
+            cube,
+            "surface.blend",
+            json!({"from": {"body": "Box", "edges": [good]}, "to": {"body": "Box", "edges": [[5, 0, 0], [5]]}}),
+            "`to.edges`: a point must be [x, y, z]",
+        ),
+        (
+            sheet_and_line,
+            "surface.loft",
+            loft_of(json!({"body": "Sheet", "edges": [[5, 0, 0], "top"]})),
+            "`sections.edges` must list 1 to 10000 points on the edges of a chain",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (fixture, id, p, message) in cases {
+        let mut s = fixture(ParamCheck::Off);
+        let before = s.doc.features.len();
+        match s.execute(id, &p) {
+            Err(e) if e.to_string().contains(message) && s.doc.features.len() == before => {}
+            other => wrong.push(format!("{id} {p}: {}", other.map(|r| r.to_string()).unwrap_or_else(|e| e.to_string()))),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `surface-extend-curved-split-far-rim-0.69.0.sc` was saved by the SolidCraft 0.69.0 release
 /// CLI: a curved half-cylinder (`R = 10, z = 0..10`) sewn along its top rim `z = 10` to two
 /// quarter-cylinders (splitting its far rim into two edges), then extended `5 mm` along its free

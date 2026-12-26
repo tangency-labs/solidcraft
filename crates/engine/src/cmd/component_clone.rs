@@ -1415,7 +1415,7 @@ fn build_to(
         let frozen_body_imports: BTreeMap<String, u64> = frozen_info.iter().map(|(body, info)| (body.clone(), info.import_id)).collect();
         let mut f = old.clone();
         if let Some((units, values)) = &other_units {
-            super::clipboard_foreign::keep_length_units(&mut f.kind, units, values);
+            super::clipboard_foreign::keep_foreign_units(&mut f.kind, units, values);
         }
         if let Some(info) = brought.get(&old.id) {
             external::prepare_brought_feature(&mut f, old, info, source, &origin.model.state_before(old.id), &features, &brought)?;

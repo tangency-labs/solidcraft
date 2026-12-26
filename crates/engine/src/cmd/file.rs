@@ -836,7 +836,8 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
     let profiled = solidcraft_profile::enabled().then(solidcraft_profile::mark);
     let keep_link = keep_link && !cfg!(target_arch = "wasm32") && super::component_link::is_step_source(path);
     let warning = memory_warning(path);
-    let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let bytes =
+        solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let reply = add_step_bytes(s, path, name, options, &bytes, profiled)?;
     if keep_link {
         let (Some(component), Some(feature)) = (reply["component"].as_u64(), reply["feature"].as_u64()) else {
@@ -1112,7 +1113,8 @@ fn open_step(
     };
     let cache = cache.filter(|_| reuse && !solidcraft_io::is_native_cad_path(path) && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none());
     let warning = memory_warning(path);
-    let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let bytes =
+        solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     // Every `doc.open` option that changes the imported design is in the key: a reused import is
     // the one this open asks for. The tolerance heal preference too, named only when it is off
     // (the default on keeps the keys written before it).
@@ -1319,7 +1321,8 @@ fn add_mesh(
     let err = |e: solidcraft_io::IoError| EngineError::Other(format!("{path}: {e}"));
     // A mesh file is read up to the limit for STEP and import files, which Preferences raise
     // (#17446, #14548).
-    let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let bytes =
+        solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     // The files it names (a glTF file's buffers) are read from its folder, as the file itself is.
     let dir = std::path::Path::new(path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     let mut load =
@@ -1420,7 +1423,8 @@ struct ExactInserted {
 /// origin once stood up. Returns `file.insert_step`'s reply.
 fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<bool>, origin: bool) -> Result<Value> {
     let profiled = solidcraft_profile::enabled().then(solidcraft_profile::mark);
-    let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let bytes =
+        solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let BrepRead { feature: sf, y_up: file_y_up } =
         formats::read_brep(&bytes, path, &ReadOptions::default()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let options = StepOptions {
@@ -1972,8 +1976,8 @@ struct KicadRead {
 fn read_board(path: &str, options: &solidcraft_io::KicadOptions, paths: &KicadPaths) -> Result<KicadRead> {
     let board_path = solidcraft_io::kicad_board_path(std::path::Path::new(path)).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let board_path = board_path.to_string_lossy().into_owned();
-    let bytes =
-        solidcraft_io::vfs::read(&board_path, solidcraft_io::MAX_KICAD_BYTES).map_err(|e| EngineError::Other(format!("{board_path}: {e}")))?;
+    let bytes = solidcraft_io::vfs::read(&board_path, solidcraft_io::MAX_KICAD_BYTES)
+        .map_err(|e| EngineError::Other(solidcraft_io::vfs::named(&board_path, &e)))?;
     board_from_bytes(board_path, bytes, options, paths)
 }
 
@@ -5545,11 +5549,11 @@ fn make_export_folder(path: &str) -> Result<()> {
     let at = folder.to_string_lossy();
     // Authorize the folder before asking the filesystem about it: on Windows a UNC path
     // would connect to the host before the VFS refuses it.
-    solidcraft_io::vfs::check_new(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;
+    solidcraft_io::vfs::check_new(&at).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(&at, &e)))?;
     if folder.is_dir() {
         return Ok(());
     }
-    solidcraft_io::vfs::create_new_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))
+    solidcraft_io::vfs::create_new_dir_all(&at).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(&at, &e)))
 }
 
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
@@ -5557,7 +5561,7 @@ fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
     let _span = solidcraft_profile::span("export", "write_file");
     refuse_cancelled_export()?;
     make_export_folder(path)?;
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     solidcraft_io::write_atomic(std::path::Path::new(path), bytes, false).map_err(|e| {
         if e.kind() == std::io::ErrorKind::Interrupted && solidcraft_kernel::watch::cancelled() {
             EngineError::Cancelled("export".into())
@@ -6322,11 +6326,11 @@ fn stl_solids(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 /// face is laid on it, as [`write_laid`] does.
 fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, lay: bool) -> Result<Value> {
     make_export_folder(path)?;
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let mut state = s.doc.painted(&*s.world_state()?);
     let laid = if lay { print_face::lay_on_print_faces(s, &mut state, bodies, &[]) } else { print_face::Laid::default() };
     let (bytes, notes) = solidcraft_io::export_stl_face_solids(&state, bodies, quality)?;
-    solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let mut warnings = laid.warnings;
     warnings.extend(notes);
     let skipped = skipped_from_warnings(&warnings);
@@ -6399,7 +6403,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
     targets.push((path.to_string(), files.obj.as_bytes()));
     for (t, _) in &targets {
         make_export_folder(t)?;
-        solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
+        solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(t, &e)))?;
     }
     let mut written: Vec<String> = Vec::new();
     for (t, bytes) in &targets {
@@ -6429,7 +6433,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
 /// it would show it wrongly.
 fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, hierarchy: bool) -> Result<Value> {
     // As a destination whose folder may be missing: `write_export_file` makes it.
-    solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let world = s.world_state()?;
     let textured = super::render::textured_bodies(s, cmd)?;
@@ -6746,12 +6750,12 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     }
     let targets: Vec<(String, &[u8])> = pkg.files.iter().map(|(n, b)| (folder.join(n).to_string_lossy().to_string(), b.as_slice())).collect();
     for t in std::iter::once(&dir).chain(&subfolders).chain(targets.iter().map(|(t, _)| t)) {
-        solidcraft_io::vfs::check_new(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
+        solidcraft_io::vfs::check_new(t).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(t, &e)))?;
     }
     // Missing folders above the model folder are made too: checked as a new destination, as the
     // files were above, so an allowed folder's new subfolders are in scope.
     for d in std::iter::once(&dir).chain(&subfolders) {
-        solidcraft_io::vfs::create_new_dir_all(d).map_err(|e| EngineError::Other(format!("{d}: {e}")))?;
+        solidcraft_io::vfs::create_new_dir_all(d).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(d, &e)))?;
     }
     let mut written: Vec<String> = Vec::new();
     for (t, bytes) in &targets {
@@ -6838,7 +6842,7 @@ fn export_cadmpeg(
 ) -> Result<Value> {
     let CadmpegChoices { physics, setup, images, meshes_only, viewer, omit_instance_suffix } = choices;
     // As a destination whose folder may be missing: `write_export_file` makes it.
-    solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
     // the design shows it, as chosen bodies are; with physics written, as URDF has them, a
@@ -6917,7 +6921,7 @@ fn write_package(path: &str, meshes: &[(String, Vec<u8>)], main: &[u8]) -> Resul
     let mut targets: Vec<(String, &[u8])> = meshes.iter().map(|(n, b)| (dir.join(n).to_string_lossy().to_string(), b.as_slice())).collect();
     targets.push((path.to_string(), main));
     for (t, _) in &targets {
-        solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
+        solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(t, &e)))?;
     }
     refuse_cancelled_export()?;
     let mut written: Vec<String> = Vec::new();
@@ -7053,7 +7057,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         pkg.meshes.iter().map(|(n, b)| (folder.join(format!("{name_start}{n}")).to_string_lossy().to_string(), b.as_slice())).collect();
     targets.push((path.to_string(), pkg.xml.as_bytes()));
     for (t, _) in &targets {
-        solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(format!("{t}: {e}")))?;
+        solidcraft_io::vfs::check(t).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(t, &e)))?;
     }
     if !pkg.meshes.is_empty() && solidcraft_io::safe_write::is_document_portal_grant_parent(&folder) {
         return Err(bad(cmd, "Save the URDF in Documents or give SolidCraft access to the export folder so it can write the meshes."));
@@ -7061,7 +7065,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     refuse_cancelled_export()?;
     if folder != dir && !pkg.meshes.is_empty() {
         let at = folder.to_string_lossy();
-        solidcraft_io::vfs::create_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;
+        solidcraft_io::vfs::create_dir_all(&at).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(&at, &e)))?;
     }
     let mut written: Vec<String> = Vec::new();
     for (t, bytes) in &targets {

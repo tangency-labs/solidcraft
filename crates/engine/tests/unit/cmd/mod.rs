@@ -118,6 +118,7 @@ pub(crate) mod features {
     mod revolve_convention_tests;
     mod ring_default_tests;
     mod single_hole_tests;
+    mod split_body_cavity_tests;
     mod stable_profiles_sides_tests;
     mod stacked_face_tests;
     mod sweep_options_tests;

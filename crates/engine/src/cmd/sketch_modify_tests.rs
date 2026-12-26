@@ -13734,6 +13734,50 @@ fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
 }
 
+/// An outline of more than 500 curves is offset when all of them are picked, as it is from one
+/// of them with `chain`; 501 curves apart from each other are refused, and nothing changes.
+#[test]
+fn an_outline_of_more_than_500_picked_curves_is_offset() {
+    let sides = 600;
+    let radius = 300.0;
+    let half = std::f64::consts::PI / sides as f64;
+    let outline: Vec<_> = (0..sides).map(|i| (2.0 * half * i as f64).det_sin_cos()).map(|(y, x)| json!([radius * x, radius * y])).collect();
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    let picked: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    assert_eq!(picked.len(), sides);
+    let made = run(&mut s, "sketch.offset", json!({"curves": picked, "distance": 1, "side": [400, 0]}));
+    let curves: Vec<String> = serde_json::from_value(made["curves"].clone()).unwrap();
+    assert_eq!(curves.len(), sides);
+    assert_eq!(made["sides"].as_array().map(Vec::len), Some(1), "one chain, one offset");
+    // The sides move out by the distance, so the corners by the distance over cos(half).
+    let corners_stand_out_by = |s: &Session, distance: f64| {
+        let sk = sketch(s);
+        assert_closed_offset(&sk, &curves);
+        for id in &curves {
+            let (a, b) = sk.curves[sk.curve_index(id).unwrap()].kind.ends().unwrap();
+            for p in [a, b] {
+                let out = sk.points[p].pos.len() - radius;
+                assert!(close(out, distance / half.det_cos()), "{id}: {out} for {distance}");
+            }
+        }
+    };
+    corners_stand_out_by(&s, 1.0);
+    run(&mut s, "parameters.change", json!({"name": made["param"], "expression": "2"}));
+    corners_stand_out_by(&s, 2.0);
+
+    let mut s = new_sketch();
+    for i in 0..501 {
+        let (x, y) = ((i % 25) as f64 * 10.0, (i / 25) as f64 * 10.0);
+        run(&mut s, "sketch.line", json!({"points": [[x, y], [x + 6.0, y + 1.0]]}));
+    }
+    let before = sketch(&s);
+    let apart: Vec<String> = before.curves.iter().map(|c| c.id.clone()).collect();
+    let error = s.execute("sketch.offset", &json!({"curves": apart, "distance": 1})).unwrap_err().to_string();
+    assert!(error.contains("more than 500 separate chains"), "{error}");
+    assert_eq!(sketch(&s), before);
+}
+
 /// #39672: deleting one copy of a sketch pattern turns the others into ordinary geometry; the reply
 /// names the pattern, from the Delete key's command too. Deleting every copy, the whole pattern or
 /// something outside it releases nothing.

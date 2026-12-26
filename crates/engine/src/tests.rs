@@ -2762,6 +2762,7 @@ mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_corner_intersect_saved;
 mod graze_side_saved;
+mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
 mod hollow_ball_trimmed_block_saved;
@@ -2774,6 +2775,7 @@ mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
 mod join_copies_saved;
+mod join_cylinder_sliver_saved;
 mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
@@ -2786,6 +2788,7 @@ mod leg_foot_cut_saved;
 mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
+mod loft_shell_inside_out_saved;
 mod loft_spacing;
 mod loft_spiral_shell_saved;
 mod loose_hole_rim_join_refused_saved;
@@ -2813,6 +2816,7 @@ mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
+mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
@@ -2829,11 +2833,13 @@ mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
+mod ring_lost_saved;
 mod ring_sliver_saved;
 mod robustness;
 mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;
+mod round_just_past_a_wall;
 mod round_over_two_holes_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
@@ -5279,6 +5285,8 @@ fn hole_direction_rejects_malformed_vectors_without_changing_the_design() {
         assert!((volume(&mut s) - 12_000.0).abs() < 1e-6);
     }
 }
+
+mod leftover_wedge_at_hole_exit_saved;
 
 /// The default normal and the accepted numeric vector forms still make the same blind hole.
 #[test]
@@ -16693,6 +16701,27 @@ fn spline_fillet_follows_a_rounded_corner_chain() {
         }),
     );
     assert!(rel(volume(&mut spline), volume(&mut constant)) < 1e-9);
+}
+
+#[test]
+fn a_fillet_radius_that_cannot_be_read_is_refused_and_not_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30}));
+    let whole = volume(&mut s);
+    let fillet = |s: &mut Session, extra: Value| {
+        let mut p = json!({"edges": [[50, 0, 30]], "radius": 2, "start": [0, 0, 30]});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k.as_str()] = v.clone();
+        }
+        s.execute("solid.fillet", &p).map_err(|e| e.to_string())
+    };
+    // A `mid` that is not a list was ignored: a plain R2 round was built without the R6.
+    let e = fillet(&mut s, json!({"type": "variable", "radius2": 2, "mid": {"0.5": 6}})).unwrap_err();
+    assert!(e.contains("`mid` is a list"), "{e}");
+    // A knot given as text was skipped, so this cubic was built as a quadratic.
+    let e = fillet(&mut s, json!({"type": "spline", "radii": [8, 1, 6], "knots": ["0", 0, 0, 0, 1, 1, 1, 1]})).unwrap_err();
+    assert!(e.contains("`knots` are numbers"), "{e}");
+    assert_eq!(volume(&mut s), whole);
 }
 
 #[test]

@@ -365,14 +365,15 @@ pub struct ContactReadings {
 
 /// Where a boolean puts the vertex that splits an edge beside a seam of the other body, when the
 /// edge's own tolerance covers the seam's point (not upstream, tangency-labs/solidcraft#36678): an
-/// edge read from a file can lie 0.04 beside its face. The vertex goes to the seam, off the edge;
+/// edge read from a file can lie 0.04 beside its face; or when the seam's point is more than a tenth
+/// of that tolerance away: two walls can run a hair apart. The vertex goes to the seam, off the edge;
 /// a boolean may build only so, or only with the vertex on the edge. A clone notes into the same
 /// record.
 #[derive(Clone, Debug, Default)]
 struct LooseEdges {
-    /// The vertex stays on the edge ([`ContactReadings::on_loose_edges`]).
+    /// The vertex is merged as without the seam ([`ContactReadings::on_loose_edges`]).
     kept: bool,
-    /// Whether some vertex was put on the seam that the edge's tolerance would have kept.
+    /// Whether some vertex was put on the seam that would have been merged otherwise.
     left: Arc<AtomicBool>,
 }
 
@@ -387,6 +388,7 @@ pub struct AddedCrossings {
     every_dip: bool,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
+    walls: Arc<AtomicBool>,
 }
 
 /// A place where a curve of one body that goes through a plane of the other, by a crossing that was
@@ -448,6 +450,19 @@ impl AddedCrossings {
     #[must_use]
     pub fn any(&self) -> bool {
         self.added.load(Ordering::Relaxed)
+    }
+
+    /// Notes that some crossing was added to where a wall and a plane meet, not to where a curve
+    /// meets one (tangency-labs/solidcraft#38047).
+    pub fn note_wall(&self) {
+        self.note();
+        self.walls.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added to where a wall and a plane meet.
+    #[must_use]
+    pub fn of_a_wall(&self) -> bool {
+        self.walls.load(Ordering::Relaxed)
     }
 
     /// Notes where the curves a crossing was added to are farthest from the plane.
@@ -653,8 +668,10 @@ impl ContactReadings {
 }
 
 impl ContactReadings {
-    /// These readings with the vertex that splits an edge beside a seam of the other body left on
-    /// the edge where the edge's own tolerance covers the seam's point, not moved to the seam.
+    /// These readings with the vertex that splits an edge beside a seam of the other body not
+    /// moved to the seam in two cases: where the edge's own tolerance covers the seam's point it
+    /// stays on the edge, and where that point is more than a tenth of the tolerance away it goes
+    /// between the two, as it does with no seam there.
     /// They note into the same record.
     #[must_use]
     pub fn on_loose_edges(&self) -> Self {
@@ -663,7 +680,7 @@ impl ContactReadings {
         readings
     }
 
-    /// Whether such a vertex stays on its edge ([`Self::on_loose_edges`]); where it does not, that
+    /// Whether such a vertex is merged as without the seam ([`Self::on_loose_edges`]); where it does not, that
     /// is noted ([`Self::left_a_loose_edge`]).
     pub(crate) fn keeps_on_loose_edge(&self) -> bool {
         if !self.loose_edges.kept {
@@ -672,7 +689,7 @@ impl ContactReadings {
         self.loose_edges.kept
     }
 
-    /// Whether a vertex was moved to a seam that [`Self::on_loose_edges`] leaves on its edge, so
+    /// Whether a vertex was moved to a seam that [`Self::on_loose_edges`] does not move there, so
     /// an operation that failed with these may succeed with those.
     #[must_use]
     pub fn left_a_loose_edge(&self) -> bool {
@@ -1005,6 +1022,7 @@ pub struct WorkCounters {
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
     loop_walk_edge_uses: Cell<u64>,
+    loop_walk_candidates: Cell<u64>,
     target_record_seedings: Cell<u64>,
     classification_snapshots: Cell<u64>,
     orient_boxes: Cell<u64>,
@@ -1269,6 +1287,15 @@ impl WorkCounters {
     #[must_use]
     pub fn loop_walk_edge_uses(&self) -> u64 {
         self.loop_walk_edge_uses.get()
+    }
+
+    /// Edge uses the loop walks ([`Self::loop_walks`]) look at: each is asked whether its
+    /// edge curve's box reaches the point and whether its trim lies off the point's axes,
+    /// and only the few that do not pass are dropped onto or stepped along. Not the
+    /// fork's.
+    #[must_use]
+    pub fn loop_walk_candidates(&self) -> u64 {
+        self.loop_walk_candidates.get()
     }
 
     /// Seedings of a fillet session's notification records over every entity of its target
@@ -1920,6 +1947,7 @@ impl WorkCounters {
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
         self.loop_walk_edge_uses.set(0);
+        self.loop_walk_candidates.set(0);
         self.target_record_seedings.set(0);
         self.classification_snapshots.set(0);
         self.orient_boxes.set(0);
@@ -2455,6 +2483,7 @@ impl WorkCounters {
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
+            loop_walk_candidates,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -2556,6 +2585,7 @@ impl WorkCounters {
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
+            loop_walk_candidates,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -2687,6 +2717,12 @@ impl WorkCounters {
     pub(crate) fn add_loop_walk_edge_use(&self) {
         self.loop_walk_edge_uses
             .set(self.loop_walk_edge_uses.get().saturating_add(1));
+    }
+
+    /// Counts one edge use a loop walk looks at.
+    pub(crate) fn add_loop_walk_candidate(&self) {
+        self.loop_walk_candidates
+            .set(self.loop_walk_candidates.get().saturating_add(1));
     }
 
     /// Counts one seeding of a fillet session's records over its whole target.
