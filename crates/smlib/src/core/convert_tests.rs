@@ -284,17 +284,79 @@ fn an_import_with_a_sealed_void_reuses_its_proven_shell_order() {
     assert!(rel(prepared.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
 }
 
+/// The containment tests made so far, each a ray cast through every face of the body.
+fn tests() -> usize {
+    super::convert::CONTAINMENT_TESTS.with(std::cell::Cell::get)
+}
+
+/// A body SMLib wrote lists its enclosing shell first, and that shell's box holds the others':
+/// it comes back without a containment test, in the same order, and not proven. In any other
+/// order, or from another modeller, its order is tested and proven, and comes out the same.
+#[test]
+fn a_body_smlib_wrote_outer_shell_first_is_read_without_a_containment_test() {
+    let written = to_arrays(&sealed_void()).unwrap();
+    let reversed = shells_reversed(&written);
+    let mut foreign = written.clone();
+    foreign.ints.insert(crate::flat::SOURCE, vec![0]);
+    for (arrays, expected, at) in [(&written, 0, "written"), (&reversed, 1, "inner first"), (&foreign, 1, "foreign")] {
+        let before = tests();
+        let body = crate::Brep::from_arrays(arrays).unwrap();
+        assert_eq!(tests() - before, expected, "{at}");
+        assert_eq!(body.enclosing_shell_order_proven(), expected > 0, "{at}");
+        outer_first(&to_arrays(body.core()).unwrap(), at);
+    }
+}
+
+/// A 20 mm cube with a ball of radius 9.9 inside, turned by 35 and 45 degrees so the ball's
+/// control-net bounding box sticks out past the cube: written outer-first, the ball's tight box
+/// still leaves every cube corner outside so no containment test is cast; listed inner-first (or
+/// from another modeller), the ball's pole vertices lie inside the cube's box so 2 containment
+/// tests put the cube first and validate the record.
+#[test]
+fn a_turned_ball_cavity_leaves_the_cube_first_and_saves_rays_when_already_first() {
+    let (s35, c35) = 35.0_f64.to_radians().det_sin_cos();
+    let (s45, c45) = 45.0_f64.to_radians().det_sin_cos();
+    let rx = [[1.0, 0.0, 0.0, 0.0], [0.0, c35, s35, 0.0], [0.0, -s35, c35, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let ry = [[c45, 0.0, -s45, 0.0], [0.0, 1.0, 0.0, 0.0], [s45, 0.0, c45, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rot: [[f64; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| rx[i][k] * ry[k][j]).sum()));
+
+    let cube = crate::Brep::make_box([-10.0; 3], [20.0; 3]).unwrap();
+    let ball = crate::Brep::make_sphere([0.0; 3], 9.9).unwrap().transformed(&rot).unwrap();
+    let cavity = cube.boolean(&ball, BooleanOp::Subtract).unwrap().unwrap();
+    let want = 8000.0 - 4.0 / 3.0 * PI * (9.9 * 9.9 * 9.9);
+
+    let written = to_arrays(cavity.core()).unwrap();
+    let reversed = shells_reversed(&written);
+    let mut foreign = written.clone();
+    foreign.ints.insert(crate::flat::SOURCE, vec![0]);
+
+    for (arrays, expected, at) in [(&written, 0, "written"), (&reversed, 2, "inner first"), (&foreign, 2, "foreign")] {
+        let before = tests();
+        let body = crate::Brep::from_arrays(arrays).unwrap();
+        assert_eq!(tests() - before, expected, "{at}");
+        assert_eq!(body.enclosing_shell_order_proven(), expected > 0, "{at}");
+        let out = to_arrays(body.core()).unwrap();
+        let mut got = reaches(&record(&out));
+        got.sort_by_key(|x| std::cmp::Reverse(x.len()));
+        assert_eq!(got.len(), 2, "{at}: {got:?}");
+        assert_eq!(got[0].len(), 2, "{at}: {got:?}");
+        assert_eq!(got[0][0], 10.0, "{at}: cube shell must be first");
+        assert!(got[0][1] < 9.9, "{at}: ball pole reach {}", got[0][1]);
+        assert_eq!(got[1], vec![got[0][1]], "{at}: void shell reach");
+        assert!(rel(body.volume(1e-9).unwrap(), want) < 1e-9, "{at}");
+    }
+}
+
 /// A record whose region lists its enclosing shell first, imported keeping that order: the same
 /// body as one whose order SMLib proved, and said to be proven, so its export prepares the form
 /// a saved design rebuilds, without a single containment test (each a ray cast through the
 /// shells, the cost of a STEP part with many voids).
 #[test]
 fn a_record_with_its_enclosing_shell_first_keeps_its_order_proven() {
-    let tests = || super::convert::CONTAINMENT_TESTS.with(std::cell::Cell::get);
     let (record, _, _, _) = crate::Brep::from_arrays(&to_arrays(&sealed_void()).unwrap()).unwrap().to_native_prepared().unwrap();
     let before = tests();
-    let proved = crate::Brep::from_record(&record, true).unwrap();
-    assert!(tests() > before, "SMLib proves the order of a record it is not told");
+    let proved = crate::Brep::from_record(&record, false).unwrap();
+    assert!(tests() > before, "SMLib proves the order of another modeller's record it is not told");
     let before = tests();
     let kept = crate::Brep::from_record_enclosing_first(&record, true).unwrap();
     assert_eq!(tests(), before, "no containment test for an order given as proven");
