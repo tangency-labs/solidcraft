@@ -679,58 +679,72 @@ fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
     assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
 }
 
-/// Two upright edges of a 40 x 30 x 20 block that share no face, their rounds each running past
-/// both its faces. The round of (40, 0) touches the face y = 0 along x = 40 − R, and the round of
-/// (0, 30), its axis at (R, 30 − R), removes that point once (2R − 40)² + (30 − R)² > R², that is
-/// 4R² − 220R + 2500 > 0: R > (55 + √525) / 2 = 38.956. Past that the two cylinders cross inside
-/// the block (and from R = 35 + √600 = 59.495 they leave nothing of it), which is refused
-/// (solidcore#3252: at R58 and R100 it gave bodies of 1576.71 and 21600.45 mm³). Below it each round takes
-/// 20 ∫₀³⁰ (R − √(R² − (R − y)²)) dy on its own.
-#[test]
-fn rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits() {
-    let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
-    let edges = [Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
-    let limit = (55.0 + 525f64.sqrt()) / 2.0;
-    for r in [39.0, 56.0, 58.0, 59.49, 60.0, 70.0, 100.0] {
-        let e = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap_err();
-        assert!(matches!(e, KernelError::TooLarge(_)), "R{r}: {e}");
-        let e = fillet(&b, &edges, r).unwrap_err();
-        assert!(matches!(e, KernelError::TooLarge(_)), "R{r}: {e}");
-    }
-    // R35 runs past the 30 mm faces and the rounds stay apart: the area each takes off the
-    // corner is 30R − ∫ from R − 30 to R of √(R² − t²) dt.
-    let under = |t: f64, r: f64| (t * (r * r - t * t).sqrt() + r * r * (t / r).det_asin()) / 2.0;
-    let want = |r: f64| 24000.0 - 2.0 * 20.0 * (30.0 * r - (under(r, r) - under(r - 30.0, r)));
-    for r in [35.0, 38.9] {
-        let (fits, gone) = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap();
-        assert!(gone.is_empty(), "{gone:?}");
-        assert!(rel(measure(&fits).unwrap().volume, want(r)) < 1e-6, "R{r}: {} vs {}", measure(&fits).unwrap().volume, want(r));
-    }
-    let (largest, _) = fillet_max(&b, &edges, 58.0, FilletTurn::Mitre).unwrap().unwrap();
-    assert!(largest <= limit + 1e-3 && largest > limit - 0.01, "{largest} vs {limit}");
+/// What two rounds of `r` on the opposite uprights (l, 0) and (0, w) of an l x w x 20 block leave of
+/// it: over each x, from the one round's arc, or y = 0, up to the other's, or y = w, where that is
+/// anything. The rounds' axes are at (l - r, r) and (r, w - r). Midpoint sums in x, a hundred
+/// thousand of them, settle within 1e-4 mm³.
+fn left_by_opposite_rounds(l: f64, w: f64, r: f64) -> f64 {
+    const N: usize = 100_000;
+    let dx = l / N as f64;
+    let reach = |x: f64| (r * r - x * x).max(0.0).sqrt();
+    let height = |x: f64| {
+        let low = if x >= l - r { (r - reach(x - l + r)).max(0.0) } else { 0.0 };
+        let high = if x <= r { (w - r + reach(x - r)).min(w) } else { w };
+        (high - low).max(0.0)
+    };
+    20.0 * dx * (0..N).map(|i| height((i as f64 + 0.5) * dx)).sum::<f64>()
 }
 
-/// [`rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits`]
-/// on a 60 x 20 x 20 block, whose limit is where 4R² − 280R + 4000 = 0, R = 50: there the two
-/// rounds just meet on the faces y = 0 and y = 20, and they still build. On a 30 x 30 block the
-/// limit is R = 30, where the rounds leave the lens two quarter discs share, 30²(π/2 − 1) along
-/// 20.
+/// Two upright edges of a 40 x 30 x 20 block that share no face, their rounds each running past
+/// both its faces. The round of (40, 0) touches the face y = 0 along x = 40 - R, and the round of
+/// (0, 30), its axis at (R, 30 - R), removes that point once (2R - 40)² + (30 - R)² > R², that is
+/// R > (55 + √525) / 2 = 38.956. Past that the two cylinders cross inside the block and meet in a
+/// ridge, up to R = 35 + √600 = 59.495, where the axes are 2R apart and nothing is left.
+///
+/// Test change (r45, rule B, PF3326, Brett's 12-14): main refuses the rounds that cross (#37358; its
+/// kernel gave bodies turned inside out there, solidcore#3252). scx builds what the two rounds leave.
+#[test]
+fn rounds_of_opposite_edges_that_run_into_each_other_meet_in_a_ridge_until_nothing_is_left() {
+    let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
+    let edges = [Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+    for r in [35.0, 38.9, 39.0, 56.0, 58.0, 59.0] {
+        for fits in [fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap().0, fillet(&b, &edges, r).unwrap()] {
+            let (got, want) = (measure(&fits).unwrap().volume, left_by_opposite_rounds(40.0, 30.0, r));
+            // its two arcs' faces, no larger than 20 x 50, within the design's 1e-6 mm each
+            assert!((got - want).abs() < 2e-3, "R{r}: {got} vs {want}");
+            assert!(fits.validity().is_empty(), "R{r}: {:?}", fits.validity());
+        }
+    }
+    for r in [59.5, 60.0, 70.0, 100.0] {
+        let e = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap_err();
+        assert!(matches!(e.peeled(), KernelError::TooLarge(_)), "R{r}: {e}");
+        let e = fillet(&b, &edges, r).unwrap_err();
+        assert!(matches!(e.peeled(), KernelError::TooLarge(_)), "R{r}: {e}");
+    }
+    let limit = 35.0 + 600f64.sqrt();
+    let (largest, _) = fillet_max(&b, &edges, 70.0, FilletTurn::Mitre).unwrap().unwrap();
+    assert!(largest <= limit && largest > limit - 0.02, "{largest} vs {limit}");
+}
+
+/// [`rounds_of_opposite_edges_that_run_into_each_other_meet_in_a_ridge_until_nothing_is_left`]
+/// on a 60 x 20 x 20 block, where the two rounds just meet on the faces y = 0 and y = 20 at
+/// 4R² - 280R + 4000 = 0, R = 50, and on a 30 x 30 one, where they do at R = 30. Just past that
+/// and well past it they meet in a ridge, and past ((l + w) + √(2lw)) / 2 nothing is left.
+///
+/// Test change (r45, rule B, PF3326): main refuses the rounds past where they just meet.
 #[test]
 fn rounds_of_opposite_edges_that_just_meet_are_built() {
     for (length, width, limit) in [(60.0, 20.0, 50.0), (30.0, 30.0, 30.0)] {
         let b = extrude(&Plane::XY, &[rect(length, width)], 0.0, 20.0).unwrap().pop().unwrap();
         let edges = [Vec3::new(length, 0.0, 10.0), Vec3::new(0.0, width, 10.0)];
-        let (fits, _) = fillet_removing(&b, &edges, limit, FilletTurn::Mitre).unwrap();
-        let area = length * width
-            - 2.0 * {
-                let under = |t: f64| (t * (limit * limit - t * t).sqrt() + limit * limit * (t / limit).det_asin()) / 2.0;
-                width * limit - (under(limit) - under(limit - width))
-            };
-        assert!(rel(measure(&fits).unwrap().volume, area * 20.0) < 1e-6, "{length} x {width}: {}", measure(&fits).unwrap().volume);
-        for r in [limit + 0.1, limit * 1.4] {
-            let e = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap_err();
-            assert!(matches!(e, KernelError::TooLarge(_)), "{length} x {width} R{r}: {e}");
+        for r in [limit, limit + 0.1, limit * 1.2] {
+            let (fits, _) = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap();
+            let (got, want) = (measure(&fits).unwrap().volume, left_by_opposite_rounds(length, width, r));
+            assert!((got - want).abs() < 2e-3, "{length} x {width} R{r}: {got} vs {want}");
         }
+        let gone = ((length + width) + (2.0 * length * width).sqrt()) / 2.0;
+        let e = fillet_removing(&b, &edges, gone + 0.1, FilletTurn::Mitre).unwrap_err();
+        assert!(matches!(e.peeled(), KernelError::TooLarge(_)), "{length} x {width}: {e}");
     }
 }
 
@@ -761,6 +775,11 @@ fn reduced_rounds_of_a_thin_tube_start_from_the_size_the_refusal_names() {
 /// beside their edges, the size of the search's grid next under the narrower one (0.01 apart for
 /// these radii), and each round takes its whole section, (1 − π/4) r², off along its edge. A radius
 /// asked for itself is no reduced one, and is built as it was.
+///
+/// Test change (r45): both top edges take 3.51, not main's 3.49. Two rounds of 3.51 on a top 7 wide
+/// meet in a ridge along its middle at `2 asin(0.01 / 3.51)`, a third of a degree, which is under the
+/// half degree within which faces run on smoothly; 3.52 gives 0.65. What both take is there once: over
+/// `t = r - 3.5` either side of the middle, each `s² / (2r)` deep, `t³ / (3r)` in section.
 #[test]
 fn a_reduced_round_stays_on_the_faces_beside_its_edge_where_the_widest_leaves_a_sliver() {
     // as a design's evaluation builds a reduced fillet
@@ -785,14 +804,15 @@ fn a_reduced_round_stays_on_the_faces_beside_its_edge_where_the_widest_leaves_a_
         ("standing", &strip(32.0, 5.0, 7.0), &[Vec3::new(8.0, 0.0, 7.0)][..], 40.0, 4.99, 32.0),
         ("bored", &bored, &[edge][..], 40.0, 4.99, 32.0),
         ("stepped", &stepped, &[Vec3::new(8.0, 0.0, 3.5)][..], 30.0, 3.49, 37.0),
-        ("both top edges", &plain, &top[..], 40.0, 3.49, 64.0),
+        ("both top edges", &plain, &top[..], 40.0, 3.51, 64.0),
     ] {
         let named = fillet(body, edges, asked).err().and_then(|e| named_fit(&e.to_string()));
         for hint in [None, named] {
             let (radii, rounded) = fillet_max_each(body, edges, asked, FilletTurn::Mitre, hint).unwrap().unwrap();
             assert!(radii.iter().all(|r| (r - largest).abs() < 1e-9), "{name}, {hint:?}: {radii:?}");
             assert!(rounded.validity().is_empty(), "{name}: {:?}", rounded.validity());
-            let want = measure(body).unwrap().volume - section(largest) * length;
+            let twice = if name == "both top edges" { (largest - 3.5).det_powi(3) / (3.0 * largest) * 32.0 } else { 0.0 };
+            let want = measure(body).unwrap().volume - section(largest) * length + twice;
             let got = measure(&rounded).unwrap().volume;
             assert!(rel(got, want) < 1e-9, "{name}, {hint:?}: {got} vs {want}");
         }
@@ -942,16 +962,23 @@ fn a_corner_round_wider_than_its_faces_overflows_beside_the_corners_other_rounds
 }
 
 /// PR #37330 / #36057: a tray drafted outwards, its uprights rounded, its bottom edges chamfered
-/// and the chamfer's top edges rounded: the seams at the corners, nearly tangent, close. The
-/// volumes (mm³) are main's, from its kernel's own test of the same parts.
+/// and the chamfer's top edges rounded: the seams at the corners, nearly tangent, close.
+///
+/// Test change (r45, D99): main's volumes have the chamfer's foot set back otherwise at the drafted
+/// corners. Here both feet are the distance from the edge along their face, round the corner's
+/// cylinder on the wall. The volumes (mm³) are worked out from the numbers alone: the drafted box less
+/// its four corners, each `R² (tan(φ/2) - φ/2)` square to its cylinder by `h √(1 + 2 tan² d)`; less
+/// the chamfer, `C²/2 cos d` along the straight edges and summed over 20,000 steps round each corner;
+/// less the round, `r² (tan(θ/2) - θ/2)` at each step for the turn `θ` there from the wall to the
+/// chamfer, along the path of that section's middle.
 #[test]
 fn a_drafted_trays_chamfer_is_rounded_along_its_top() {
     for (hx, hy, h, draft_deg, upright, chamfered, round, expected) in [
-        (50.0f64, 35.0f64, 10.0f64, 2.0f64, 5.0f64, 2.0f64, 0.2f64, 69_727.277_860),
-        (30.0, 30.0, 8.0, 2.0, 4.0, 1.5, 0.2, 28_700.832_358),
-        (50.0, 35.0, 10.0, 2.0, 8.0, 1.19, 0.4, 69_817.180_787),
-        (30.0, 30.0, 8.0, 0.8, 5.0, 1.5, 0.4, 28_478.344_198),
-        (20.0, 15.0, 15.0, 2.0, 4.0, 0.8, 0.36, 18_307.532_863),
+        (50.0f64, 35.0f64, 10.0f64, 2.0f64, 5.0f64, 2.0f64, 0.2f64, 69_726.337_429),
+        (30.0, 30.0, 8.0, 2.0, 4.0, 1.5, 0.2, 28_700.402_344),
+        (50.0, 35.0, 10.0, 2.0, 8.0, 1.19, 0.4, 69_816.561_974),
+        (30.0, 30.0, 8.0, 0.8, 5.0, 1.5, 0.4, 28_478.116_437),
+        (20.0, 15.0, 15.0, 2.0, 4.0, 0.8, 0.36, 18_307.396_987),
     ] {
         let what = format!("{hx}x{hy} h={h} d={draft_deg} R={upright} C={chamfered} r={round}");
         let draft = draft_deg.to_radians();
@@ -3945,6 +3972,9 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
 /// ramped along the groove's roof or floor, touches the groove's corners. Half of what it sweeps
 /// in the sector is material: `pi r^2` times half its rise over the sector's angle. Built with
 /// that volume or refused, never the sector as it was or another volume.
+///
+/// Test change (r45): scx refuses the first in its own words, that the two screw walls were not
+/// intersected where they touch.
 #[test]
 fn a_disc_as_wide_as_a_screwed_groove_never_leaves_the_sector_whole() {
     // the sector's first angle and its angle (degrees), radii and half height; the groove's middle radius, half width
@@ -3979,7 +4009,10 @@ fn a_disc_as_wide_as_a_screwed_groove_never_leaves_the_sector_whole() {
             // since then before it, because the traced crossing curves do not close
             Err(e) => {
                 let why = e.to_string();
-                assert!(["screw-swept wall", "intersection loop is left open"].iter().any(|w| why.contains(w)), "{case}: {why}");
+                assert!(
+                    ["screw-swept wall", "intersection loop is left open", "is neither proved apart nor loop-free"].iter().any(|w| why.contains(w)),
+                    "{case}: {why}"
+                );
             }
             Ok(made) => {
                 let left = made.map_or(0.0, |b| measure(&b).unwrap().volume);

@@ -11082,8 +11082,12 @@ fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_opens_as_saved() 
 
 /// `extrude-sharp-beside-an-end-built-after-0.72.0.sc` was saved by a development build after 0.72.0
 /// that cut such a curve in two (#36745), which is taken out again (#39440): the outline of the test
-/// above, with h = 0.01, extruded 2 mm. It holds 2 (2 - h/4) mm^3. The extrude is refused now; the
-/// design opens with its saved body, says that it is no longer built and keeps the body.
+/// above, with h = 0.01, extruded 2 mm. It holds 2 (2 - h/4) mm^3. The design opens with its saved
+/// body and keeps it.
+///
+/// Test change (r45): scx builds the outline whole, so the body is made again: the same 2 (2 - h/4) mm^3
+/// with one face where the saved body has two. The two could not be proved the same, so the saved one
+/// is kept and Undo shows the rebuild.
 #[test]
 fn an_outline_turning_sharply_beside_its_end_saved_built_keeps_its_body() {
     let want = 2.0 * (2.0 - 0.01 / 4.0);
@@ -11093,8 +11097,10 @@ fn an_outline_turning_sharply_beside_its_end_saved_built_keeps_its_body() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((volume(&mut opened) - want).abs() < 1.7e-5, "shown as saved: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Letter came out differently") && said.contains("no longer built"), "{said}");
+    assert!(said.contains("The rebuild of Letter could not be verified against the saved body"), "{said}");
     assert!((volume(&mut opened) - want).abs() < 1.7e-5, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - want).abs() < 1.7e-5, "rebuilt: {}", volume(&mut opened));
 }
 
 /// #18075: a fillet reaches the corner symmetric to the one it rounds. Two corners tied by a

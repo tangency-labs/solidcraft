@@ -4,7 +4,7 @@
 use solidcraft_values::Vec3;
 
 use crate::det;
-use crate::vector::{cross, dot};
+use crate::vector::{cross, dot, length as norm, scaled as scale};
 
 /// An analytic surface by its placement: points and unit directions in the caller's coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,14 +102,6 @@ impl Analytic {
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     (Vec3::from(a) - Vec3::from(b)).into()
-}
-
-fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
-    (Vec3::from(a) * s).into()
-}
-
-fn norm(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
 }
 
 /// The unit vector along `v`; z for a vector of next to no length.

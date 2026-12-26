@@ -379,7 +379,9 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
         }
     }
     let (moved, _) = draft.finish(&doc).map_err(|e| KernelError::Failed(format!("transform: {e}")))?;
-    let moved = Body::of_brep(moved);
+    let mut held = crate::scx::ScxBody::hold(moved);
+    crate::scx::queries::keep_folds(body.scx_held()?, &mut held, &crate::body::affine_of(&m));
+    let moved = Body::of_scx(held);
     let history = History::identity(&moved);
     let placed = moved.with_history(history, &[body])?;
     Ok(placed
@@ -437,6 +439,10 @@ pub fn half_space_part(body: &Body, plane: &solidcraft_values::Plane, positive: 
     let _span = solidcraft_profile::span("kernel", "half_space_part");
     let plan = half_box_plan(body, plane, positive)?;
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
+        let half = |positive| Ok(half_box(body, plane, positive)?.with_face_sources(None));
+        if let Some((part, _)) = slab_cut(body, plane, positive, half)? {
+            return Ok(Some(part));
+        }
         return if on_kept_side { wholly_kept(body).map(Some) } else { Ok(None) };
     }
     boolean(body, &plan.build()?.with_face_sources(None), BoolOp::Intersect)
@@ -460,7 +466,12 @@ pub fn half_space(body: &Body, plane: &solidcraft_values::Plane, positive: bool)
     // The box's own construction roles describe no face of the design: the cut face has none.
     let tool = half_box(body, plane, positive)?.with_face_sources(None);
     // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
+    // Where a slab of it is past the plane after all, the boolean is asked first.
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
+        let half = |positive| Ok(half_box(body, plane, positive)?.with_face_sources(None));
+        if let Some((part, tool)) = slab_cut(body, plane, positive, half)? {
+            return Ok((Some(part), tool));
+        }
         if !on_kept_side {
             return Ok((None, tool));
         }
@@ -481,6 +492,10 @@ pub fn half_space_body_sized(body: &Body, plane: &solidcraft_values::Plane, posi
     let _span = solidcraft_profile::span("kernel", "half_space_body_sized");
     let tool = body_sized_half_box(body, plane, positive)?.with_face_sources(None);
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
+        let half = |positive| Ok(body_sized_half_box(body, plane, positive)?.with_face_sources(None));
+        if let Some((part, tool)) = slab_cut(body, plane, positive, half)? {
+            return Ok((Some(part), tool));
+        }
         if !on_kept_side {
             return Ok((None, tool));
         }
@@ -556,9 +571,39 @@ pub fn behind_planes(body: &Body, planes: &[solidcraft_values::Plane]) -> Result
     Ok((crate::route::boolean(body, &region, BoolOp::Intersect)?, Some(region)))
 }
 
+/// The part of `body` on one side of `plane`, with the box it is cut with (`half` makes it for that
+/// side), where [`wholly_on_one_side`] takes the body to lie on one side and yet a whole side of its
+/// box is past the plane by more than two faces can be apart and touch: on a body over about 10 m a
+/// billionth of its size is more than that, and hides a slab the kernel can hold (main's #32093).
+/// `None` where the box leaves no such slab, and where either half does not stand, so the body
+/// counts as on one side as before. Both halves are made whichever is asked for, so that the two
+/// always tell the same: a slab cut off the body, or none.
+///
+/// # Errors
+/// Work that was stopped: never taken for a body without a slab.
+fn slab_cut(body: &Body, plane: &solidcraft_values::Plane, positive: bool, half: impl Fn(bool) -> Result<Body>) -> Result<Option<(Body, Body)>> {
+    if body.is_surface() || !body.exact_bounds()?.half_space_leaves_slab(crate::measure::corner_levels(body, plane)?, body.tolerance()) {
+        return Ok(None);
+    }
+    let part = |positive: bool| -> Result<Option<(Body, Body)>> {
+        let made = half(positive).and_then(|tool| {
+            let Some(part) = boolean(body, &tool, BoolOp::Intersect)? else { return Ok(None) };
+            crate::validation::check_kept_since(&part, Some(body))?;
+            Ok((part.measured_volume()? > 0.0).then_some((part, tool)))
+        });
+        if crate::watch::stopped() || crate::stop::current().is_some_and(|s| s.is_stopped()) {
+            return Err(crate::watch::cancelled_error("split"));
+        }
+        Ok(made.unwrap_or(None))
+    };
+    let Some(cut) = part(positive)? else { return Ok(None) };
+    Ok(part(!positive)?.map(|_| cut))
+}
+
 /// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
 /// `positive`), wholly on the other (`Some(false)`), or across it (`None`). Within a billionth of the body's size of
-/// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds.
+/// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds. On a large body
+/// that can hide a slab the boolean would cut off, which [`slab_cut`] looks for.
 fn wholly_on_one_side(body: &Body, plane: &solidcraft_values::Plane, positive: bool) -> Result<Option<bool>> {
     let b = body.exact_bounds()?;
     let [lo, hi] = crate::measure::box_levels(body, plane)?;

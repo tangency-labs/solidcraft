@@ -1477,6 +1477,7 @@ fn section_first_click_prefers_a_flat_face_to_an_origin_axis() {
     assert!(matches!(candidate(&h.app, &hits[..1]), Some((_, Sel::Axis { .. }))));
 }
 
+/// Test change (r45, D98): the label numbers a body's faces from 1.
 #[test]
 fn section_keeps_a_single_planar_face_in_the_plane_field() {
     use crate::dialogs;
@@ -1491,7 +1492,10 @@ fn section_keeps_a_single_planar_face_in_the_plane_field() {
     let input = &d.inputs[0];
     assert!(!input.multi && d.listed.is_none());
     assert_eq!(input.items, std::slice::from_ref(&face));
-    assert_eq!(dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, input, &face), format!("{body} · face {index}"));
+    assert_eq!(
+        dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, input, &face),
+        format!("{body} · face {}", index + 1)
+    );
     let again = dialogs::face_sel(&h.app.session, Vec3::new(60., 18., 22.)).unwrap();
     assert!(crate::selection::same_item(&face, &again));
     let d = h.app.dialog.as_mut().unwrap();

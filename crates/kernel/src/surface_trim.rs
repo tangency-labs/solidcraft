@@ -135,7 +135,7 @@ fn regions_beside_solid(body: &Body, tool: &Body, boundary: &Body, side: Vec3) -
         PointClass::Outside => false,
         PointClass::OnBoundary => {
             return Err(KernelError::Invalid(
-                "the point to keep lies on the solid's boundary: pick a point inside the solid to keep the surface inside it, or outside it to keep the rest"
+                "a point to keep is on the solid's boundary: pick a point inside the solid to keep the surface inside it, or outside it to keep the rest"
                     .into(),
             ));
         }
@@ -707,14 +707,23 @@ fn nearest_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
 }
 
 /// For each face of `split` (`body` cut by `tool`, a tool of one field), whether it lies on the
-/// side of the tool `p` is on.
+/// side of the tool `p` is on. A curve that crosses itself has no one side over a whole piece: the
+/// piece below a loop lies left of the loop's foot and right of the arm beside it. So the piece `p`
+/// itself lies on is kept whatever its own inner point says: what is picked to keep never goes.
 fn side_kept(body: &Body, split: &Body, tool: &SplitTool, p: Vec3) -> Result<Vec<bool>> {
     let side = ToolSide::of(tool, body)?;
     let want = side.at(p);
     if !want.is_finite() {
         return Err(KernelError::Invalid("the side of the tool the point is on can't be told".into()));
     }
-    Ok(face_sides(split, &side)?.into_iter().map(|x| (x >= 0.0) == (want >= 0.0)).collect())
+    let mut kept: Vec<bool> = face_sides(split, &side)?.into_iter().map(|x| (x >= 0.0) == (want >= 0.0)).collect();
+    // (a point on two pieces is on the cut between them, and tells neither)
+    if let [(on, _)] = split.faces_within(p, touch_of(split))?.as_slice()
+        && let Some(kept) = kept.get_mut(*on)
+    {
+        *kept = true;
+    }
+    Ok(kept)
 }
 
 /// For each face, whether its region (`region`, each face's, of `count`) holds a face of
@@ -1793,7 +1802,7 @@ fn whole(x: &Body) -> Body {
 }
 
 /// How near a surface ends on the other: a millionth of its size (the pin's mutual-trim reach).
-fn touch_of(x: &Body) -> f64 {
+pub(crate) fn touch_of(x: &Body) -> f64 {
     x.size() * 1e-6 + 1e-9
 }
 

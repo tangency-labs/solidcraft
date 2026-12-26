@@ -137,6 +137,32 @@ impl Aabb3 {
             _ => None,
         }
     }
+    /// Whether a box that [`Aabb3::half_space_side`], without a clearance, takes to lie on one
+    /// side of a plane still reaches past it by a slab: `heights` are its eight corners' signed
+    /// heights over the plane, corner `k` at the greatest x where bit 0 of `k` is set, y where
+    /// bit 1 is and z where bit 2 is, and all four corners of one side of the box lie past the
+    /// plane by more than `contact`, the distance at which two faces touch. The billionth of the
+    /// box scale is more than that from a size of `1e9 * contact` up. A plane that tilts by
+    /// rounding, so that it passes one edge of the side and not the other, or a corner and its
+    /// three neighbours, leaves a wedge that thins out to nothing: no slab. A height that is
+    /// not finite tells nothing: no slab either.
+    #[must_use]
+    pub fn half_space_leaves_slab(&self, heights: [f64; 8], contact: f64) -> bool {
+        if !contact.is_finite() || contact <= 0.0 || !heights.iter().all(|h| h.is_finite()) {
+            return false;
+        }
+        let ends = heights.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], h| [lo.min(*h), hi.max(*h)]);
+        let past = |other: f64| {
+            [1, 2, 4].into_iter().any(|bit| {
+                [0, bit].into_iter().any(|end| heights.iter().enumerate().filter(|(k, _)| k & bit == end).all(|(_, h)| h * other > contact))
+            })
+        };
+        match self.half_space_side(ends, None) {
+            Some(true) => past(-1.0),
+            Some(false) => past(1.0),
+            None => false,
+        }
+    }
     /// The box grown by `by` on every side; an empty box stays empty.
     pub fn inflated(&self, by: f64) -> Aabb3 {
         if self.is_empty() {

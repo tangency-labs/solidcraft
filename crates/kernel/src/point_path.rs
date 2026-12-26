@@ -440,6 +440,53 @@ fn pieces_on_face(
 pub fn projection_folds(curve: &Curve, interval: [f64; 2], direction: Vec3) -> Result<Vec<f64>> {
     /// How small, against the speed, the part of the derivative across the direction is at a turn.
     const TURN: f64 = 1e-6;
+    folds_within(curve, interval, direction, TURN)
+}
+
+/// How much of `curve`'s speed at `t` runs across the unit direction `d` (0 to 1), and which way.
+fn across(curve: &Curve, t: f64, d: Vec3) -> (f64, Vec3) {
+    let [w] = curve.jet::<1>(t, scx_nurbs::Approach::Above).d;
+    let w = Vec3::new(w.x, w.y, w.z);
+    let over = w - d * w.dot(d);
+    (over.len() / w.len().max(f64::MIN_POSITIVE), over)
+}
+
+/// The turns of a curve that was fitted to a projection, inside `interval`, ascending. Where the true
+/// projection turns back, its tangent runs along `direction`; the fit's two parts across the
+/// direction pass through zero a little apart there, so its tangent need not run along it exactly
+/// anywhere, and [`projection_folds`] finds no turn (#36676). Taken is a place where one part is zero
+/// and the other small, and the curve runs back the way it came, seen along `direction`, on the
+/// other side of it.
+fn fitted_folds(curve: &Curve, interval: [f64; 2], direction: Vec3) -> Result<Vec<f64>> {
+    /// How much of the speed may run across the direction where the fit turns (3 degrees).
+    const NEAR: f64 = 0.05;
+    /// How far, against the interval, the places one turn is found at lie apart, and how far either
+    /// side of it the curve's way is read.
+    const APART: f64 = 0.01;
+    let Some(d) = direction.normalized() else { return Ok(Vec::new()) };
+    let (a, b) = (interval[0].min(interval[1]), interval[0].max(interval[1]));
+    let apart = APART * (b - a);
+    let mut found: Vec<Vec<f64>> = Vec::new();
+    for t in folds_within(curve, interval, direction, NEAR)? {
+        match found.last_mut() {
+            Some(group) if group.last().is_some_and(|l| t - l <= apart) => group.push(t),
+            _ => found.push(vec![t]),
+        }
+    }
+    Ok(found
+        .into_iter()
+        .filter_map(|group| {
+            let (first, last) = (*group.first()?, *group.last()?);
+            let (before, after) = ((first - apart).max(0.5 * (a + first)), (last + apart).min(0.5 * (last + b)));
+            let back = across(curve, before, d).1.dot(across(curve, after, d).1) < 0.0;
+            let least = group.into_iter().min_by(|x, y| across(curve, *x, d).0.total_cmp(&across(curve, *y, d).0))?;
+            back.then_some(least)
+        })
+        .collect())
+}
+
+/// [`projection_folds`], where at most `turn` of the curve's speed runs across the direction.
+fn folds_within(curve: &Curve, interval: [f64; 2], direction: Vec3, turn: f64) -> Result<Vec<f64>> {
     /// How near square (the cosine) the tangent is held to be to a direction across.
     const SQUARE: f64 = 1e-9;
     let [a, b] = interval;
@@ -450,11 +497,11 @@ pub fn projection_folds(curve: &Curve, interval: [f64; 2], direction: Vec3) -> R
     }
     let Some(d) = direction.normalized() else { return Ok(Vec::new()) };
     let Some(over) = scx_num::extent1d::Extent1d::new(a, b).filter(|_| a < b) else { return Ok(Vec::new()) };
-    let across = d.any_perp();
+    let side = d.any_perp();
     let lost =
         |why: &dyn std::fmt::Display| KernelError::Invalid(format!("projected curve: where it turns behind the face could not be found: {why}"));
     let mut found = Vec::new();
-    for e in [across, d.cross(across)] {
+    for e in [side, d.cross(side)] {
         let e = scx_num::vector3d::Vec3::new(e.x, e.y, e.z).normalized().ok_or_else(|| lost(&"a direction across it"))?;
         let zeros = crate::scx::with_cx(|cx| {
             let mut budget = cx.budget();
@@ -467,12 +514,7 @@ pub fn projection_folds(curve: &Curve, interval: [f64; 2], direction: Vec3) -> R
         // plane along the view) says nothing by itself: the other direction finds its turns.
         found.extend(zeros.iter().filter(|z| !matches!(z, scx_curve::Zero::Along(_))).map(|z| z.start()));
     }
-    let turns = |t: f64| {
-        let [w] = curve.jet::<1>(t, scx_nurbs::Approach::Above).d;
-        let w = Vec3::new(w.x, w.y, w.z);
-        (w - d * w.dot(d)).len() <= TURN * w.len()
-    };
-    let mut out: Vec<f64> = found.into_iter().filter(|&t| t > a && t < b && turns(t)).collect();
+    let mut out: Vec<f64> = found.into_iter().filter(|&t| t > a && t < b && across(curve, t, d).0 <= turn).collect();
     out.sort_by(f64::total_cmp);
     // A turn both directions find once.
     out.dedup_by(|x, y| (*x - *y).abs() <= 1e-9 * (b - a));
@@ -483,7 +525,8 @@ pub fn projection_folds(curve: &Curve, interval: [f64; 2], direction: Vec3) -> R
 /// face's edges.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PastFace {
-    /// The projection onto the face, cut at its edges, as [`project_onto_face`] gives it.
+    /// The projection onto the face, cut at its edges, as [`project_onto_face`] gives it. Empty for
+    /// a span wholly past the edges of a curve that meets the face with another of its spans.
     pub on_face: Vec<(Curve, [f64; 2])>,
     /// The same projection continued past the face's edges on the face's surface extended,
     /// holding every curve of [`PastFace::on_face`]; `None` where it cannot be continued.
@@ -494,8 +537,9 @@ pub struct PastFace {
 
 /// [`project_onto_face`] with each piece on the face continued past the face's edges on the
 /// face's surface extended, untrimmed, until the curve ends (main's #36065). On a flat face: each
-/// sketch curve that meets the face, projected onto the face's whole plane. scx has no
-/// continuation on a curved face, which is refused by name.
+/// sketch curve that meets the face, projected onto the face's whole plane. On a curved face, a
+/// projection that passes no edge is whole as it is ([`whole_on_face`]); scx has no continuation there
+/// for one that does (PF9937), which is refused by name.
 pub fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[solidcraft_values::Seg2], direction: Vec3) -> Result<Vec<PastFace>> {
     let bad = || KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into());
     if !face_at.is_finite() || !direction.is_finite() || segs.is_empty() || segs.len() > 4096 {
@@ -504,17 +548,35 @@ pub fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[soli
     let along = direction.normalized().ok_or_else(bad)?;
     let face = crate::surfaces::nearest_face(body, face_at)?;
     let Some(floor) = body.face_plane(face) else {
-        return Err(crate::scx::gaps::unported(
-            crate::scx::gaps::Gap::CurveSheetTools,
-            "continuing a projected curve past the edge of a face that is not flat",
-        )
-        .into());
+        return whole_on_face(body, face_at, plane, segs, direction)?.ok_or_else(|| {
+            crate::scx::gaps::unported(
+                crate::scx::gaps::Gap::CurveSheetTools,
+                "continuing a projected curve past the edge of a face that is not flat",
+            )
+            .into()
+        });
     };
+    let on = segs.iter().map(|seg| pieces_on_face(body, face_at, plane, std::slice::from_ref(seg), direction)).collect::<Result<Vec<_>>>()?;
+    // Segments that run on one into the next are one curve (a spline's spans): a span wholly past
+    // the edge goes on from the one that met the face.
+    let mut run = 0_usize;
+    let mut runs = vec![0_usize];
+    for pair in segs.windows(2) {
+        if let [a, b] = pair {
+            run += usize::from((b.start() - a.end()).len() > 1e-9);
+        }
+        runs.push(run);
+    }
+    let met: std::collections::BTreeSet<usize> = runs.iter().zip(&on).filter(|(_, o)| o.is_some()).map(|(r, _)| *r).collect();
     let mut out = Vec::new();
-    for seg in segs {
+    for ((seg, on_face), run) in segs.iter().zip(on).zip(&runs) {
         let one = std::slice::from_ref(seg);
         // A curve that misses the face has nothing to continue; the others may not miss it.
-        let Some(on_face) = pieces_on_face(body, face_at, plane, one, direction)? else { continue };
+        let on_face = match on_face {
+            Some(on_face) => on_face,
+            None if met.contains(run) => Vec::new(),
+            None => continue,
+        };
         // A square of the face's plane that holds the whole curve's shadow with room to spare.
         let spots = seg
             .polyline(1e-2)
@@ -537,6 +599,48 @@ pub fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[soli
     Ok(out)
 }
 
+/// The projection of `segs` onto a curved face where it passes no edge of it, so nothing is left to
+/// continue: each piece runs back into itself, or from one end of its sketch curve to the other. Cut
+/// where it turns behind the face, each part on its own. `None` where a piece ends anywhere else.
+fn whole_on_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[solidcraft_values::Seg2], direction: Vec3) -> Result<Option<Vec<PastFace>>> {
+    let Some(along) = direction.normalized() else { return Ok(None) };
+    let near = 1e-6 * body.size().max(1.0);
+    let mut out = Vec::new();
+    for seg in segs {
+        let ends = [plane.to_world(seg.start()), plane.to_world(seg.end())];
+        // Whether `p` is on the projecting line through an end of the sketch curve.
+        let at_an_end = |p: Vec3| {
+            ends.iter().any(|e| {
+                let off = p - *e;
+                (off - along * off.dot(along)).len() <= near
+            })
+        };
+        let Some(pieces) = pieces_on_face(body, face_at, plane, std::slice::from_ref(seg), direction)? else { continue };
+        for (curve, [a, b]) in pieces {
+            let point = |t: f64| {
+                let p = curve.point(t);
+                Vec3::new(p.x, p.y, p.z)
+            };
+            let (from, to) = (point(a), point(b));
+            if from.dist(to) > near && !(at_an_end(from) && at_an_end(to)) {
+                return Ok(None);
+            }
+            let mut cuts = vec![a];
+            cuts.extend(projection_folds(&curve, [a, b], direction)?);
+            cuts.push(b);
+            for part in cuts.windows(2) {
+                let &[p, q] = part else { continue };
+                let part = (curve.clone(), [p, q]);
+                out.push(PastFace { on_face: vec![part.clone()], whole: Some(part), cut: false });
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(KernelError::Invalid("curve projection: no curve on the face".into()));
+    }
+    Ok(Some(out))
+}
+
 /// A curve [`project_onto_face_with_turns`] made.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turning {
@@ -548,7 +652,8 @@ pub struct Turning {
     pub turns: Vec<f64>,
 }
 
-/// [`project_onto_face`], each curve with its turns ([`projection_folds`]) (main's #36958).
+/// [`project_onto_face`], each curve with its turns, told as a fitted curve's (`fitted_folds`)
+/// (main's #36958).
 ///
 /// # Errors
 /// As [`project_onto_face`], and where a curve's turns could not all be found.
@@ -562,7 +667,7 @@ pub fn project_onto_face_with_turns(
     project_onto_face(body, face_at, plane, segs, direction)?
         .into_iter()
         .map(|(curve, interval)| {
-            let turns = projection_folds(&curve, interval, direction)?;
+            let turns = fitted_folds(&curve, interval, direction)?;
             Ok(Turning { curve, interval, turns })
         })
         .collect()

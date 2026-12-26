@@ -202,6 +202,11 @@ fn a_block_with_a_slot_turned_a_few_degrees_shells_to_its_closed_form() {
 /// shelled 4.1 with the top open. 0.69.0 left out the piece of the hole's wall that comes back out
 /// past the side y = 6, moved in, and built 4.020 mm³ too little wall (#37123). That piece is not
 /// made, so the shell is refused now: the design opens as saved, and a rebuild says why.
+///
+/// Test change (r45): the shell is built here with that piece, instead of being refused, so Undo shows
+/// it. The hollow is the plate's 70 x 70 less 4.1 all round, less the hole grown by 4.1: the union of
+/// the disc of radius 7.1 and the rectangle x -4.1 to 11.1, y -4.1 to 10.1, 263.764746 mm² integrated
+/// over x. It is 9 - 4.1 high, which leaves 26081.93316 mm³, 4.020 more than 0.69.0 saved.
 #[test]
 fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused() {
     // the disc of radius 3 and the rectangle share the disc's part past x = 0, 1.8 from its axis
@@ -217,6 +222,7 @@ fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused
     assert!(said.contains("came out differently"), "{said}");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().any(|r| r.error.is_some()), "{:?}", s.model.results);
-    assert!(rel(volume(&mut s), plate) < 1e-9, "unshelled: {} against {plate}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let shelled = plate - 4.9 * (61.8 * 61.8 - 263.764_746);
+    assert!((volume(&mut s) - shelled).abs() < 1e-4, "shelled: {} against {shelled}", volume(&mut s));
 }

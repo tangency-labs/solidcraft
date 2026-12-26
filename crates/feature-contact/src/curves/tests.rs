@@ -192,6 +192,9 @@ const TRACED: [Vec2; 5] = [
 /// square to it to the last digit, and else traced in many short pieces. A part whose section is traced
 /// is read all the same, from its caps: without a cut by the kernel, in some hundred arcs, and with a few
 /// comparisons for each.
+///
+/// Test change (r45): scx gives the wall's own curve a rounding error off square too: the spline's four
+/// pieces and the three lines, not many short traced ones.
 #[test]
 fn a_spline_nose_whose_section_is_traced_in_short_pieces_is_read_from_its_caps_in_a_set_amount_of_work() {
     let nose = nose_through(&TRACED);
@@ -200,11 +203,10 @@ fn a_spline_nose_whose_section_is_traced_in_short_pieces_is_read_from_its_caps_i
     let walls: Vec<WallCurve> = (0..nose.face_count()).filter_map(|f| wall_curve(&nose, f, &plane)).collect();
     assert_eq!(walls.len(), 1);
     let band = crate::BAND * nose.size();
-    // Its section as the kernel cuts it: more pieces than the spline's four and the three lines, and no
-    // trace of the wall.
+    // Its section as the kernel cuts it: the spline's four pieces and the three lines, on the wall.
     let cut = crate::section(&nose, &plane.offset(2.5)).unwrap();
-    assert!(cut[0].outer.segs.len() > 7, "{}", cut[0].outer.segs.len());
-    assert!(bounded(&cut, &walls, band).is_none());
+    assert_eq!(cut[0].outer.segs.len(), 7);
+    assert!(bounded(&cut, &walls, band).is_some());
     // Read whole, without a cut.
     let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
     let read = crate::outlines(&nose);

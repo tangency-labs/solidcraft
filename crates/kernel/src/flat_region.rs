@@ -153,18 +153,24 @@ fn plane_of(l: &[(PathSeg, usize)]) -> Result<Option<Plane>> {
     let bad = || invalid("a 3D sketch loop of a loft section does not evaluate");
     let start = l.first().ok_or_else(|| invalid("a loft section has no curves"))?.0.start();
     let mut points = Vec::new();
+    // The same with each curve's start, for the area: where it misses the end before it, the gap is
+    // part of the loop until its joints are closed. A start on that end adds nothing.
+    let mut round = Vec::new();
     for (s, _) in l {
         // Close enough together to tell which way a curve bulges, whatever its size.
         let reach = s.points_after_start(1e-2).iter().map(|p| p.dist(s.start())).fold(0.0, f64::max);
-        points.extend(s.points_after_start((reach * 1e-3).clamp(1e-7, 1e-2)));
+        let along = s.points_after_start((reach * 1e-3).clamp(1e-7, 1e-2));
+        round.push(s.start());
+        round.extend(along.iter().copied());
+        points.extend(along);
     }
     if points.is_empty() || !points.iter().all(|p| p.is_finite()) {
         return Err(bad());
     }
     let origin = points.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / points.len() as f64);
     let mut area = Vec3::ZERO;
-    for (p, q) in points.iter().zip(points.iter().cycle().skip(1)) {
-        area = area + (*p - origin).cross(*q - origin) * 0.5;
+    for (p, q) in round.iter().zip(round.iter().cycle().skip(1)) {
+        area += (*p - origin).cross(*q - origin) * 0.5;
     }
     let size = points.iter().map(|p| p.dist(origin)).fold(0.0, f64::max);
     if !(area.len() > AREA * (1.0 + size * size)) {

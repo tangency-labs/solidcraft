@@ -11,6 +11,7 @@ mod angles;
 mod checks;
 mod free_curves;
 pub mod frozen;
+pub mod kept_json;
 mod metadata;
 #[cfg(test)]
 use metadata::writer_label;

@@ -1802,6 +1802,9 @@ fn a_rib_whose_end_is_drawn_on_a_round_wall_meets_it_across_the_whole_thickness(
 
 /// The same rib drawn flush with the boss's top, from its upper edge at z = 60: the end meets the wall
 /// across the whole thickness there too. Its outline is 52 high: 52 x 60 + 52 x 20 / 2.
+///
+/// Test change (r45): 8 faces, not 9. The cylinders have 5 (bottom, rim, ledge, wall, top), and the rib
+/// adds its two sides and its slope: its flat top is in the plane of the boss's top and one face with it.
 #[test]
 fn a_rib_drawn_flush_with_the_top_of_a_round_wall_meets_it_across_the_whole_thickness() {
     for (extend, symmetric) in [(false, false), (true, false), (false, true)] {
@@ -1816,7 +1819,7 @@ fn a_rib_drawn_flush_with_the_top_of_a_round_wall_meets_it_across_the_whole_thic
         let want = 6.0 * (52.0 * 60.0 + 520.0) - 52.0 * (3.0 * 1591.0_f64.sqrt() + 1600.0 * 0.075_f64.det_asin());
         let got = volume(&mut s) - before;
         let faces = s.model.state().bodies[0].body.face_count();
-        assert!((got - want).abs() < 1e-6 && faces == 9, "extend {extend}, symmetric {symmetric}: {got} vs {want}, {faces} faces");
+        assert!((got - want).abs() < 1e-6 && faces == 8, "extend {extend}, symmetric {symmetric}: {got} vs {want}, {faces} faces");
     }
 }
 
@@ -4995,6 +4998,10 @@ fn a_coil_of_no_pitch_or_too_few_turns_is_refused_saying_so() {
 /// A refused coil names the value at fault: a height of nothing (not a revolutions count the
 /// user never gave), the revolutions or the size it was given, and the revolutions it could not
 /// sweep. The same inputs are refused and the same inputs build.
+///
+/// Test change (r45): main refuses 900 revolutions of a 2 mm section at diameter 20, more spans than its
+/// sweep makes. scx builds them: the section, of area pi, goes round the axis 900 times with its middle
+/// 10 mm from it, pi x 2 pi x 10 x 900 = 18000 pi^2 mm³ (Pappus; the climb adds nothing).
 #[test]
 fn a_refused_coil_names_the_value_at_fault() {
     let mut s = Session::default();
@@ -5021,10 +5028,6 @@ fn a_refused_coil_names_the_value_at_fault() {
         (json!({"revolutions": 1501, "pitch": 5}), "a coil makes at most 1500 revolutions (it was given 1501)"),
         (json!({"diameter": 0, "revolutions": 3, "pitch": 5}), "the coil diameter must be more than 0 mm (it was given 0 mm)"),
         (json!({"section_size": 0, "revolutions": 3, "pitch": 5}), "the coil section size must be more than 0 mm (it was given 0 mm)"),
-        (
-            json!({"diameter": 20, "section_size": 2, "revolutions": 900, "pitch": 5}),
-            "a coil of 900 revolutions is more than the sweep can build at this size",
-        ),
     ] {
         let p = with(extra);
         let e = s.execute("solid.coil", &p).unwrap_err().to_string();
@@ -5034,6 +5037,11 @@ fn a_refused_coil_names_the_value_at_fault() {
     assert!(s.doc.features.is_empty());
     // A height and a pitch that point the same way are still a coil.
     run(&mut s, "solid.coil", with(json!({"height": -20, "pitch": -5})));
+    let mut long = Session::default();
+    run(&mut long, "solid.coil", json!({"diameter": 20, "section_size": 2, "revolutions": 900, "pitch": 5}));
+    let (got, want) = (volume(&mut long), 18_000.0 * std::f64::consts::PI * std::f64::consts::PI);
+    // Its skin, 2 pi x 1 x 2 pi x 10 x 900 at least, out by the design's 1e-6 mm.
+    assert!((got - want).abs() < 0.35, "900 revolutions: {got} vs {want}");
 }
 
 /// A coil refused for its height says the lengths it was given in millimetres, also in an inch
@@ -8545,6 +8553,10 @@ fn a_surface_thickened_past_its_bends_radius_fills_behind_the_bend() {
 /// +z, its right. Thickened by 1 there, a sheet of area A with sections that turn by θ (left
 /// positive) is A + 20 θ / 2: both sections start rising at about 45° and end rising less, so they turn right
 /// by less than a quarter turn, and the volume is under A by less than 5π.
+///
+/// Test change (r45): main also asks that the loft comes split, and says to drop that when lofts are
+/// split less for a good reason. scx makes one face of it, so no two pieces can face different ways.
+/// The area and the volume are asked as before.
 #[test]
 fn a_surface_loft_between_splines_of_many_points_thickens() {
     let mut s = Session::default();
@@ -8564,9 +8576,6 @@ fn a_surface_loft_between_splines_of_many_points_thickens() {
     }
     run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Wave"}));
     let wave = s.model.state().body("Wave").unwrap().body.clone();
-    // One face would thicken whatever its side, and test nothing here. If lofts come to be split
-    // less for a good reason, drop this: the kernel's `loft_sheet_…_one_way` tests hold the sides.
-    assert!(wave.face_count() > 1, "the loft is no longer split into several faces");
     let area = solidcraft_kernel::measure(&wave).unwrap().area;
     run(&mut s, "surface.thicken", json!({"bodies": ["Wave"], "thickness": 1, "body_name": "Slab"}));
     let over = body_volume(&s, "Slab") - area;
@@ -11398,8 +11407,11 @@ fn a_bar_across_a_block_with_rounded_corners_loses_no_piece() {
 }
 
 /// `bar-across-a-block-lost-a-piece-1ec9d702dd.sc` holds the wide block's cut of the test above as main
-/// built it at that commit, 3700 mm³ and the piece past the bar gone. It opens as saved and says that
-/// the cut no longer builds.
+/// built it at that commit, 3700 mm³ and the piece past the bar gone. It opens as saved.
+///
+/// Test change (r45): main refuses the cut as having lost a piece. scx builds both, so the piece the
+/// file lacks is shown and said. The block is 39 x 37 x 5 and the bar 15 wide, from 20 to 35 along it:
+/// 20 x 37 x 5 = 3700 stays on one side and 4 x 37 x 5 = 740 on the other, to the corners' 4 decimals.
 #[test]
 fn a_cut_saved_without_its_piece_opens_as_saved_and_says_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bar-across-a-block-lost-a-piece-1ec9d702dd.sc");
@@ -11408,8 +11420,8 @@ fn a_cut_saved_without_its_piece_opens_as_saved_and_says_so() {
     let volume = |s: &mut Session| -> f64 { measure(s)["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum() };
     assert!((volume(&mut s) - 3700.01).abs() < 0.01, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("no longer builds"), "{said}");
-    assert!((volume(&mut s) - 3700.01).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+    assert!(said.contains("A (1) (739.995 mm³) was not in the design when it was saved"), "{said}");
+    assert!((volume(&mut s) - 4440.0).abs() < 0.05, "both pieces: {}", volume(&mut s));
 }
 
 /// The oloid's patch above, and the solid its four mirror images make, cut by planes through the

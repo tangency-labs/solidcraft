@@ -1,6 +1,7 @@
 //! Drafts and drafted extrudes whose saved results change on open.
 use serde_json::json;
 use solidcraft_engine::Session;
+use solidcraft_math::det::DetMath;
 
 fn run(s: &mut Session, id: &str, p: serde_json::Value) {
     if let Err(e) = s.execute(id, &p) {
@@ -119,12 +120,30 @@ fn warning(s: &Session) -> Option<String> {
     s.model.results.last().and_then(|r| r.warning.clone())
 }
 
+/// A profile leaning in by 3 degrees has moved in by `z` tan 3 deg at height `z`, and its 0.2 mm wide
+/// part is gone from 0.1 / tan 3 deg = 1.908114 mm on. This is the integral of `of(moved in)` over the
+/// height, up to `to`: Simpson's rule below and above that height, exact as `of` is a quadratic in each.
+fn over_the_height(to: f64, of: impl Fn(f64) -> f64) -> f64 {
+    let lean = 3f64.to_radians().det_tan();
+    let closes = 0.1 / lean;
+    let simpson = |a: f64, b: f64| (b - a) / 6.0 * (of(a * lean) + 4.0 * of((a + b) / 2.0 * lean) + of(b * lean));
+    simpson(0.0, to.min(closes)) + if to > closes { simpson(closes, to) } else { 0.0 }
+}
+
+/// The section of a `wide` x 20 mm block with a 0.2 x 20 mm strip on its end, each side moved in by `d`.
+fn step_section(wide: f64, d: f64) -> f64 {
+    (wide - 2.0 * d) * (20.0 - 2.0 * d) + (0.2 - 2.0 * d).max(0.0) * 20.0
+}
+
 /// #36572: a 0.2 mm strip leaning in 3 degrees closes at 0.1 / tan 3 deg = 1.9081 mm, and the
 /// extrude says so; one that runs its whole distance says nothing.
+///
+/// Test change (r45): decision 152's words, which also give the place: the strip's two long walls meet over
+/// its middle, x = 0.1, and the ridge's middle is y = 10.
 #[test]
 fn a_taper_that_closes_the_profile_says_how_far_it_reached() {
     let strip = json!([[0, 0], [0.2, 0], [0.2, 20], [0, 20]]);
-    let note = "the taper closes the profile 1.908 mm from the start, short of the 10 mm asked for";
+    let note = "The walls meet 1.908114 mm along, near (0.1, 10, 1.908), so it ends there, short of the 10 mm asked";
     let one = tapered(strip.clone(), json!({"distance": 10, "taper": "-3 deg"})).unwrap();
     assert_eq!(warning(&one).as_deref(), Some(note));
     let both = tapered(strip.clone(), json!({"distance": 10, "distance2": 1, "taper": "-3 deg"})).unwrap();
@@ -136,41 +155,57 @@ fn a_taper_that_closes_the_profile_says_how_far_it_reached() {
     }
 }
 
-/// #36572: a 0.2 mm strip beside a 2 mm one is refused with its width, the depth 0.1 / tan 3 deg
-/// it closes at, and a distance and a taper (below atan(0.1 / 10) = 0.5729 deg) that build.
+/// #36572: a 0.2 mm strip beside a 2 mm one closes at 0.1 / tan 3 deg = 1.9081 mm.
+///
+/// Test change (r45): main refuses the whole extrude there and names a distance and a taper that build. Here
+/// only the strip ends (decision 152) and the wide part goes on to the 10 mm asked, 292.181213 mm³ by the
+/// integral of its sections; the note names the strip's end. What main says builds still does, without a note.
 #[test]
 fn a_refused_taper_names_the_narrow_part_and_what_builds() {
     let step = json!([[0, 0], [2, 0], [2, 20], [0.2, 20], [0.2, 40], [0, 40]]);
-    let Err(e) = tapered(step.clone(), json!({"distance": 10, "taper": "-3 deg"})) else { panic!("built") };
-    assert!(e.contains("the profile is 0.2 mm wide there, which closes 1.9081 mm from the start"), "{e}");
-    assert!(e.contains("a distance of 1.9042 mm builds, and so does a taper within 0.5717° of straight"), "{e}");
+    let built = tapered(step.clone(), json!({"distance": 10, "taper": "-3 deg"})).unwrap();
+    let note = "The walls of one piece meet 1.908114 mm along, near (0.1, 29.9, 1.908), so that piece ends there, short of the 10 mm asked";
+    assert_eq!(warning(&built).as_deref(), Some(note));
+    let (got, right) = (volume(&built), over_the_height(10.0, |d| step_section(2.0, d)));
+    assert!((got - right).abs() < 1e-6, "{got}, not {right}");
     for extent in [json!({"distance": 1.9042, "taper": "-3 deg"}), json!({"distance": 10, "taper": "-0.5717 deg"})] {
         assert_eq!(warning(&tapered(step.clone(), extent.clone()).unwrap()), None, "{extent}");
     }
 }
 
-/// #36572: what a refusal says builds was tried on one side of a two-sided extrude, so it names
-/// the side: with the first distance shortened as it says, the second side is the one refused.
+/// #36572: a two-sided extrude says on which side the narrow part closes.
+///
+/// Test change (r45): main refuses these and names the side in the refusal. Here they build (decision 152): the
+/// note's place is above the sketch for the first side and below it for the second, and each volume is the
+/// integral of the sections of both sides.
 #[test]
 fn a_refused_taper_on_two_sides_names_the_side() {
     let step = json!([[0, 0], [2, 0], [2, 20], [0.2, 20], [0.2, 40], [0, 40]]);
-    let refusal = |extent: serde_json::Value| tapered(step.clone(), extent).err().unwrap();
-    let e = refusal(json!({"distance": 10, "distance2": 10, "taper": "-3 deg"}));
-    assert!(e.contains("a distance of 1.9042 mm builds") && e.ends_with("(for the first side only)"), "{e}");
-    let e = refusal(json!({"distance": 1.9042, "distance2": 10, "taper": "-3 deg"}));
-    assert!(e.ends_with("(for the second side only)"), "{e}");
-    let e = refusal(json!({"distance": 20, "direction": "symmetric", "taper": "-3 deg"}));
-    assert!(e.ends_with("(for each side)"), "{e}");
+    let note =
+        |z: &str| format!("The walls of one piece meet 1.908114 mm along, near (0.1, 29.9, {z}), so that piece ends there, short of the 10 mm asked");
+    let (first, second) = (note("1.908"), note("-1.908"));
+    let both = format!("{first}; {second}");
+    let side = |to: f64| over_the_height(to, |d| step_section(2.0, d));
+    for (extent, says, right) in [
+        (json!({"distance": 10, "distance2": 10, "taper": "-3 deg"}), &both, 2.0 * side(10.0)),
+        (json!({"distance": 1.9042, "distance2": 10, "taper": "-3 deg"}), &second, side(1.9042) + side(10.0)),
+        (json!({"distance": 20, "direction": "symmetric", "taper": "-3 deg"}), &both, 2.0 * side(10.0)),
+    ] {
+        let built = tapered(step.clone(), extent.clone()).unwrap();
+        assert_eq!(warning(&built).as_deref(), Some(says.as_str()), "{extent}");
+        let got = volume(&built);
+        assert!((got - right).abs() < 1e-6, "{extent}: {got}, not {right}");
+    }
 }
 
 /// #36572: Through All's tool runs past the bodies by a margin nobody asked for. A strip that
 /// closes at 1.9081 mm goes through a 1.9 mm plate, and is short only in a thicker one.
+///
+/// Test change (r45): decision 152's words. The strip's middle is (0.1, 10), and it closes at 1.908 mm.
 #[test]
 fn a_tapered_through_all_is_short_only_when_it_does_not_go_through() {
     let plate = json!([[-5, -5], [5, -5], [5, 25], [-5, 25]]);
-    for (thick, note) in
-        [(1.9, None), (5.0, Some("the taper closes the profile 1.908 mm from the start, short of the 5 mm to the far side of the bodies"))]
-    {
+    for (thick, note) in [(1.9, None), (5.0, Some("The walls meet inside the body, near (0.1, 10, 1.908), so it does not go all the way through"))] {
         let mut s = tapered(plate.clone(), json!({"distance": thick})).unwrap();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Strip"}));
         run(&mut s, "sketch.line", json!({"points": [[0, 0], [0.2, 0], [0.2, 20], [0, 20]], "closed": true}));
@@ -192,31 +227,57 @@ fn sketched(loops: &[serde_json::Value]) -> Session {
 }
 
 /// #36572: in the one sheet of a surface extrude a profile that runs the whole 10 mm must not hide
-/// one that closes at 1.9081 mm, and a refusal says which profile its distance was tried on.
+/// one that closes at 1.9081 mm.
+///
+/// Test change (r45): decision 152's words, which name the profile by the place where its walls meet, not by a
+/// count. Main refuses the second sheet; here only its profile's 0.2 mm part ends early. Each sheet's area is
+/// its outline's length at each height, over cos 3 deg.
 #[test]
 fn a_tapered_surface_extrude_reports_each_profile() {
     let strip = json!([[0, 0], [0.2, 0], [0.2, 20], [0, 20]]);
     let wide = json!([[5, 0], [10, 0], [10, 20], [5, 20]]);
     let step = json!([[20, 0], [22, 0], [22, 20], [20.2, 20], [20.2, 40], [20, 40]]);
-    let extrude =
-        |s: &mut Session| s.execute("surface.extrude", &json!({"sketch": "S", "distance": 10, "taper": "-3 deg"})).map_err(|e| e.to_string());
-    let mut s = sketched(&[strip, wide.clone()]);
-    extrude(&mut s).unwrap();
-    let note = "the taper closes 1 of 2 profiles 1.908 mm from the start, short of the 10 mm asked for";
-    assert_eq!(warning(&s).as_deref(), Some(note));
-    let e = extrude(&mut sketched(&[wide, step])).unwrap_err();
-    assert!(e.contains("a distance of 1.9042 mm builds") && e.ends_with("(for profile 2 of 2 only)"), "{e}");
+    let around = |x: f64, y: f64, d: f64| 2.0 * ((x - 2.0 * d).max(0.0) + y - 2.0 * d);
+    let upright = 3f64.to_radians().det_cos();
+    let closes = 0.1 / 3f64.to_radians().det_tan();
+    let wide_walls = over_the_height(10.0, |d| around(5.0, 20.0, d)) / upright;
+    let step_walls = |to: f64, long: f64| over_the_height(to, |d| around(2.0, long, d)) / upright;
+    let step_walls = step_walls(closes, 40.0) + step_walls(10.0, 20.0) - step_walls(closes, 20.0);
+    for (loops, note, right) in [
+        (
+            [strip, wide.clone()],
+            "The walls meet 1.908114 mm along, near (0.1, 10, 1.908), so it ends there, short of the 10 mm asked",
+            wide_walls + over_the_height(closes, |d| around(0.2, 20.0, d)) / upright,
+        ),
+        (
+            [wide, step],
+            "The walls of one piece meet 1.908114 mm along, near (20.1, 29.9, 1.908), so that piece ends there, short of the 10 mm asked",
+            wide_walls + step_walls,
+        ),
+    ] {
+        let mut s = sketched(&loops);
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 10, "taper": "-3 deg"}));
+        assert_eq!(warning(&s).as_deref(), Some(note));
+        let measured = s.execute("inspect.measure", &json!({})).unwrap();
+        let got = measured["total"]["area_mm2"].as_f64().unwrap_or(f64::NAN);
+        assert!((got - right).abs() < 1e-6, "{got}, not {right}");
+    }
 }
 
-/// #36572: the distance a refusal names was tried on the outline that closes, not on the profile's
-/// holes, so with a hole it says so.
+/// #36572: a profile with a hole whose outline has a 0.2 mm part.
+///
+/// Test change (r45): main refuses it and says that the distance it names was tried on one outline only. Here the
+/// narrow part ends at 1.9081 mm (decision 152) and the rest goes on: the volume is the integral of the sections,
+/// the 2 mm hole growing by as much on each side as the outline moves in.
 #[test]
 fn a_refused_taper_of_a_profile_with_a_hole_names_the_outline() {
     let step = json!([[0, 0], [10, 0], [10, 20], [0.2, 20], [0.2, 40], [0, 40]]);
     let mut s = sketched(&[step, json!([[4, 5], [6, 5], [6, 7], [4, 7]])]);
-    let p = json!({"sketch": "S", "profiles": [{"point": [1, 1]}], "distance": 10, "taper": "-3 deg"});
-    let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
-    assert!(e.contains("a distance of 1.9042 mm builds") && e.ends_with("(for one outline of the profile only)"), "{e}");
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"point": [1, 1]}], "distance": 10, "taper": "-3 deg"}));
+    let note = "The walls of one piece meet 1.908114 mm along, near (0.1, 29.9, 1.908), so that piece ends there, short of the 10 mm asked";
+    assert_eq!(warning(&s).as_deref(), Some(note));
+    let (got, right) = (volume(&s), over_the_height(10.0, |d| step_section(10.0, d) - (2.0 + 2.0 * d) * (2.0 + 2.0 * d)));
+    assert!((got - right).abs() < 1e-6, "{got}, not {right}");
 }
 
 /// Two tapered extrudes saved by the SolidCraft 0.71.0 release CLI, each a wrong body it gave

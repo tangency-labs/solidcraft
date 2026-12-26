@@ -537,7 +537,7 @@ fn a_loop_across_two_surfaces_follows_edges_that_moved_within_the_picks_reach() 
 /// edges makes the patch G1 on the whole loop makes, and G1 on one edge alone makes the mirror
 /// image of G1 on the other alone, whichever wall is named first.
 #[test]
-#[ignore = "scx gap: scx_repair::patch_loop takes one continuity for the whole loop; edges that ask different ones are refused by name"]
+#[ignore = "scx PF9938: scx_repair::patch_loop takes one continuity for the whole loop; edges that ask different ones are refused by name"]
 fn a_loop_across_two_surfaces_keeps_each_edges_own_continuity() {
     use std::f64::consts::PI;
     let wall = |start: f64| {

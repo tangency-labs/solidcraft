@@ -996,7 +996,7 @@ pub(crate) fn shadow(
             along.extend(samples.iter().filter(|(t, _)| *t > a && *t < b));
             along.push(on(b).ok_or_else(unread)?);
             spread_ends(&mut along, r.join(), on).ok_or_else(unread)?;
-            let pts: Vec<Vec3> = along.into_iter().map(|(_, p)| p).collect();
+            let pts: Vec<Vec3> = fill_turns(&along, r.join(), on).ok_or_else(unread)?;
             // On flat material the chart takes rigidly, a line or a circle is one exactly: within
             // one piece of it, or across pieces the chart takes alike (laid out flat, a hole across
             // a tangent line).
@@ -1215,6 +1215,34 @@ fn spread_ends(along: &mut [(f64, Vec3)], join: f64, on: impl Fn(f64) -> Option<
         along.reverse();
     }
     Some(())
+}
+
+/// The points of a piece of an edge, `along`, with more between them wherever the edge turns by
+/// more than a fortieth of a turn from one to the next. The edge's samples only keep its chords
+/// within the reading's sag, which is sized by the whole part: round a hole not much wider than
+/// the sag that leaves so few that the curve through them cuts the hole's outline short. Points
+/// within `join` of each other are left. `on` gives the edge's point at a parameter.
+fn fill_turns(along: &[(f64, Vec3)], join: f64, on: impl Fn(f64) -> Option<(f64, Vec3)>) -> Option<Vec<Vec3>> {
+    const HALVINGS: u32 = 8;
+    // Halfway along a step that turns by `h` the two halves' chords differ by `h / 2`.
+    let straight = (TAU / 80.0).det_cos();
+    let mut out: Vec<Vec3> = along.first().map(|a| a.1).into_iter().collect();
+    for pair in along.windows(2) {
+        let &[a, b] = pair else { continue };
+        let mut rest = vec![(a, b, HALVINGS)];
+        while let Some((a, b, left)) = rest.pop() {
+            let mid = on(0.5 * (a.0 + b.0))?;
+            let (to, from) = (mid.1 - a.1, b.1 - mid.1);
+            let near = to.len() <= join || from.len() <= join;
+            if left == 0 || near || to.dot(from) >= straight * to.len() * from.len() {
+                out.push(b.1);
+            } else {
+                rest.push((mid, b, left - 1));
+                rest.push((a, mid, left - 1));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Convert an ordered chain of pieces into 2D segments and junction points.

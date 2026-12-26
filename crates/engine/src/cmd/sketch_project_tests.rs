@@ -630,6 +630,9 @@ fn sketch_on_face_projects_its_edges_and_follows_edits() {
 /// face's hole loop is tangent to its outer loop. A sketch put on that face shows its border
 /// with a current link, Project of the face again is refused as already shown, and the link
 /// follows the plate when it gets thicker.
+///
+/// Test change (r45): the hole touches the side x = 20 at (20, 15), where scx parts that side in two,
+/// so the border is the three other sides, the two pieces of this one and the hole.
 #[test]
 fn a_face_whose_hole_touches_its_outer_edge_projects_with_a_current_link() {
     let mut s = Session::default();
@@ -648,7 +651,7 @@ fn a_face_whose_hole_touches_its_outer_edge_projects_with_a_current_link() {
     let refs = run(&mut s, "sketch.references", json!({}));
     let reference = &refs["references"][0];
     assert_eq!(reference["status"], "current", "{refs}");
-    assert_eq!(reference["curves"].as_array().unwrap().len(), 5, "four sides and the hole: {refs}");
+    assert_eq!(reference["curves"].as_array().unwrap().len(), 6, "three sides, the side touched in two pieces, and the hole: {refs}");
     let e = s.execute("sketch.project", &json!({"refs": [{"face": [2, 2, 10]}]})).unwrap_err().to_string();
     assert!(e.contains("already projected into this sketch"), "{e}");
     run(&mut s, "sketch.finish", json!({}));

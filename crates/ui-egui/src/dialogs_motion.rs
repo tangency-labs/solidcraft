@@ -1399,7 +1399,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                             // A pair decided by shared volume claims an overlap, not a depth past
                             // the tolerance (decision 92): its bracket's upper bound, or no depth.
                             let value = match (h["basis"].as_str(), h["depth_bracket_mm"][1].as_f64()) {
-                                (Some(_), Some(upper)) => tr!("ui.contact_overlap_bracket", upper = &format!("{upper:.3}")),
+                                (Some(_), Some(upper)) => tr!("ui.contact_overlap_bracket", upper = &crate::prefs::show_mm(app, upper, 1)),
                                 (Some(_), None) => tr!("ui.contact_overlap_depth_unavailable").to_owned(),
                                 (None, _) => crate::prefs::show_mm(app, h["depth_mm"].as_f64().unwrap_or(0.0), 1),
                             };
@@ -1866,6 +1866,8 @@ mod tests {
     }
 
     /// The depth Check collisions lists is in the design's units, as the Interference results are.
+    ///
+    /// Test change (r45, D92): scx proves an upper bound of the depth, so the row says that bound.
     #[test]
     fn contact_check_lists_the_depth_in_the_designs_units() {
         let mut h = crate::scenario::Harness::new();
@@ -1884,7 +1886,8 @@ mod tests {
         h.frames(3);
         let shown = crate::prefs::show_mm(&h.app, depth, 1);
         assert!(shown.ends_with(" in"), "{shown}");
-        assert!(h.widget(&shown).is_some(), "the depth is listed as {shown}");
+        let row = tr!("ui.contact_overlap_bracket", upper = &shown);
+        assert!(h.widget(&row).is_some(), "the depth is listed as {row}");
         assert!(h.widget(&format!("{depth:.3} mm")).is_none(), "not in millimetres");
     }
 

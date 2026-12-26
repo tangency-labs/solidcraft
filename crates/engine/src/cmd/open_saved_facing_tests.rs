@@ -149,7 +149,7 @@ fn leaning_ribs_saved_facing_apart_are_told_and_offset_to_the_side_shown() {
     let (mut ways, mut saved, mut turned) = (Vec::new(), None, Vec::new());
     for way in ["", "edit.undo", "timeline.use_rebuilt"] {
         let (mut s, said) = opened(&copy);
-        let about: Vec<&String> = said.iter().filter(|one| one.starts_with("Mid came out differently")).collect();
+        let about: Vec<&String> = said.iter().filter(|one| one.starts_with("Mid, the midsurface of Midsurface1, came out differently")).collect();
         let [one] = about.as_slice() else { panic!("{said:?}") };
         assert!(one.contains("; some sheets face the other way in the rebuild). The body as it was saved is kept"), "{one}");
         if way.is_empty() {
@@ -254,7 +254,10 @@ fn a_midsurface_saved_with_the_pair_rule_is_never_swapped() {
     let s = plate();
     let dir = tempfile::tempdir().unwrap();
     let (shown, said) = opened(&turned_over(dir.path(), &s, false));
-    assert!(matches!(said.as_slice(), [one] if one.starts_with("Mid came out differently") && one.contains("faces the other way")), "{said:?}");
+    assert!(
+        matches!(said.as_slice(), [one] if one.starts_with("Mid, the midsurface of Halfway, came out differently") && one.contains("faces the other way")),
+        "{said:?}"
+    );
     assert_eq!(pair_names(&shown.doc), pair_names(&s.doc));
     assert!((up(&shown, "Mid") + up(&s, "Mid")).abs() < 1e-9, "kept as saved");
 }
@@ -270,7 +273,10 @@ fn a_swap_that_does_not_turn_its_sheet_is_taken_back() {
     run(&mut s, "surface.midsurface", json!({"body": "Tube", "body_name": "Mid", "name": "Halfway"}));
     let dir = tempfile::tempdir().unwrap();
     let (shown, said) = opened(&turned_over(dir.path(), &s, true));
-    assert!(matches!(said.as_slice(), [one] if one.starts_with("Mid came out differently") && one.contains("faces the other way")), "{said:?}");
+    assert!(
+        matches!(said.as_slice(), [one] if one.starts_with("Mid, the midsurface of Halfway, came out differently") && one.contains("faces the other way")),
+        "{said:?}"
+    );
     assert_eq!(pair_names(&shown.doc), pair_names(&s.doc));
 }
 

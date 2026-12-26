@@ -288,18 +288,18 @@ fn a_saved_import_keeps_its_construction_bodies_and_a_new_one_has_none() {
     assert!(are(&volumes(&again), &new), "opened again: {:?}", volumes(&again));
 }
 
-/// `text` (a STEP file) inserted in an empty design.
-fn inserted(dir: &std::path::Path, text: &str) -> Session {
+/// `text` (a STEP file) inserted in an empty design, and what the import said.
+fn inserted(dir: &std::path::Path, text: &str) -> (Session, String) {
     let file = dir.join("part.step");
     std::fs::write(&file, text).unwrap();
     let mut s = crate::session();
-    s.execute("file.insert_step", &json!({"path": file, "link": false})).unwrap();
-    s
+    let said = s.execute("file.insert_step", &json!({"path": file, "link": false})).unwrap()["warnings"].to_string();
+    (s, said)
 }
 
 /// The one body of `s` packaged without its history comes back in the opened package as the same
-/// B-rep, and the package's import says `why` the body is not sound.
-fn packages_flat_as_it_is(s: &mut Session, dir: &std::path::Path, why: &str) {
+/// B-rep: the same faces, edges and vertices, where they were.
+fn packages_flat_as_it_is(s: &mut Session, dir: &std::path::Path) {
     let package = dir.join("flat.sc");
     s.execute("file.package", &json!({"path": package, "keep_history": false})).unwrap();
     let mut opened = crate::session();
@@ -311,8 +311,6 @@ fn packages_flat_as_it_is(s: &mut Session, dir: &std::path::Path, why: &str) {
     let still = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     assert!(now.body.is_moved_from(&was.body, &still), "the same faces, edges and vertices, where they were");
     assert_eq!(was.body.is_surface(), now.body.is_surface());
-    let said: Vec<_> = opened.model.results.iter().filter_map(|r| r.warning.clone()).collect();
-    assert!(said.iter().any(|w| w.contains(why)), "{said:?}");
 }
 
 /// Save as Package without history, of imported bodies the kernel's check fails (#37071). Each was
@@ -320,7 +318,14 @@ fn packages_flat_as_it_is(s: &mut Session, dir: &std::path::Path, why: &str) {
 ///
 /// The stepped block without one of its faces, one vertex 1 µm above its edges' ends: an open body
 /// whose faces the STEP round trip makes otherwise ("does not come back the same"). The torus with
-/// one of its two faces turned over: the kernel cannot measure it ("nonpositive mass or volume").
+/// one of its two faces turned over: solidcore could not measure it ("nonpositive mass or volume").
+///
+/// Test change (r45): decision 153. The package's import had to say "needs repair", the mark of a part
+/// the kernel cannot model on. Neither is one here. The block's vertex is read at the accuracy it
+/// has, 1e-3 mm; the torus, whose turned face and its neighbour lie on one side of the edge they
+/// share, bounds no solid and comes in as surfaces instead of as a solid no one can measure. So the
+/// import must say each of these where it happens, and both must be surfaces, which the package
+/// keeps as they are.
 #[test]
 fn flawed_imports_package_without_history_as_they_are() {
     let dir = std::env::temp_dir().join(format!("solidcraft-flat-flawed-{}", std::process::id()));
@@ -335,14 +340,16 @@ fn flawed_imports_package_without_history_as_they_are() {
     let block = include_str!("../../../tests/step-regressions/stepped_block_wide_lens.step");
     let open =
         edited(block, &[("#167,#179,#191", "#167,#191"), ("#8 = CARTESIAN_POINT('',(0.0,10.0,0.0))", "#8 = CARTESIAN_POINT('',(0.0,10.0,0.001))")]);
-    let mut s = inserted(&dir, &open);
+    let (mut s, said) = inserted(&dir, &open);
     assert!(s.model.state().bodies[0].body.is_surface(), "the block is open");
-    packages_flat_as_it_is(&mut s, &dir, "needs repair");
+    assert!(said.contains("1 vertices lie off their edges' ends, by up to 1.000e-3 mm") && said.contains("imported as surfaces"), "{said}");
+    packages_flat_as_it_is(&mut s, &dir);
 
     let torus = include_str!("../../../tests/step-regressions/torus_patch_and_rest.step");
-    let mut s = inserted(&dir, &edited(torus, &[("ADVANCED_FACE('',(#76),#70,.T.)", "ADVANCED_FACE('',(#76),#70,.F.)")]));
-    assert!(measure(&s.model.state().bodies[0].body).is_err(), "the kernel cannot measure the torus");
-    packages_flat_as_it_is(&mut s, &dir, "needs repair");
+    let (mut s, said) = inserted(&dir, &edited(torus, &[("ADVANCED_FACE('',(#76),#70,.T.)", "ADVANCED_FACE('',(#76),#70,.F.)")]));
+    assert!(s.model.state().bodies[0].body.is_surface(), "the torus bounds no solid");
+    assert!(said.contains("imported as surfaces: faces #77 and #66 lie on one side of an edge they share"), "{said}");
+    packages_flat_as_it_is(&mut s, &dir);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

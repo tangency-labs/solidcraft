@@ -85,7 +85,7 @@ impl<'a> Faces<'a> {
     /// Whether every item asked for so far was given, and the work was not stopped meanwhile
     /// (a pick cancelled mid-way, #30729 review): false once the kernel gave no answer for one.
     fn complete(&self) -> bool {
-        !self.missing.get() && !crate::watch::cancelled()
+        !self.missing.get() && !crate::watch::stopped()
     }
 
     fn face_count(&self) -> usize {

@@ -1155,6 +1155,7 @@ mod planar_tests {
 mod section_measure_tests {
     use super::*;
     use crate::{box_solid, cylinder};
+    use solidcraft_math::det::DetMath as _;
     use solidcraft_values::Vec3;
     use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -1175,7 +1176,7 @@ mod section_measure_tests {
         assert!((cut[0].perimeter - (200.0 + 16.0 * PI)).abs() < 1e-9 && cut[0].perimeter_bound < 1e-6, "{cut:?}");
         let c = cut[0].centroid;
         let (x, y) = ((2400.0 * 30.0 - hole * 20.0) / area, (2400.0 * 20.0 - hole * 15.0) / area);
-        assert!((c.x - x).hypot(c.y - y) < 1e-9 && (c.z - 10.0).abs() < 1e-9 && cut[0].centroid_bound < 1e-6, "{cut:?}");
+        assert!((c.x - x).det_hypot(c.y - y) < 1e-9 && (c.z - 10.0).abs() < 1e-9 && cut[0].centroid_bound < 1e-6, "{cut:?}");
         assert!(section_measure(&body, &at(30.0), 1e-6).unwrap().is_empty());
         assert!(section_measure(&body, &at(10.0), 0.0).is_err());
     }

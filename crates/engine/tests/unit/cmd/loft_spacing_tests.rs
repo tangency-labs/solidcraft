@@ -489,6 +489,13 @@ fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
 /// ellipses (radii and heights in mm) neither gives one. The new one's has no volume, which its
 /// measure says, and it stays: walls straight between the sections hold 29917 mm3, while what
 /// 0.69.0 made measured 5615 mm3 and had the middle of no inner section inside it.
+///
+/// Test change (r45): decision 131. The new spacing's loft is refused by name instead of kept with no
+/// volume, because its wall passes through itself. Drawn along x and along y as natural cubic
+/// splines through the sections' half axes, spaced by their distances (the mean of the two), the
+/// wall climbs over the fourth section's rim, comes back down below its plane and has to cross
+/// its own way up to reach the last section: at radius 19.70, height 25.89 along x and at radius
+/// 16.26, height 26.15 along y.
 #[test]
 fn a_solid_that_misses_its_sections_is_not_taken_instead() {
     let mut s = crate::session();
@@ -508,14 +515,17 @@ fn a_solid_that_misses_its_sections_is_not_taken_instead() {
         run(&mut s, "sketch.finish", json!({}));
         picked.push(json!({"sketch": name}));
     }
-    run(&mut s, "solid.loft", json!({"sections": picked, "body_name": "Pinched"}));
-    let measured = solidcraft_kernel::measure(&s.world_state().unwrap().body("Pinched").unwrap().body).map(|m| m.volume);
-    assert!(measured.is_err(), "{measured:?}");
+    let made = s.execute("solid.loft", &json!({"sections": picked, "body_name": "Pinched"}));
+    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("wall would come back through")), "{made:?}");
+    assert!(s.world_state().unwrap().body("Pinched").is_none(), "nothing is made");
 }
 
 /// Nor is a solid taken whose walls pass through each other: between these three arcs closed by
 /// their chords (heights in mm) 0.69.0 made one of 660.78 mm3 whose halves, cut at its middle
 /// height, did not add up to it. The new spacing refuses it because its walls cross.
+///
+/// Test change (r45): decision 131. The loft is still refused and no other solid is taken, in
+/// decision 131's words for a segment whose arc and chord run into each other.
 #[test]
 fn a_solid_that_passes_through_itself_is_not_taken_instead() {
     let mut s = crate::session();
@@ -534,7 +544,8 @@ fn a_solid_that_passes_through_itself_is_not_taken_instead() {
         picked.push(json!({"sketch": name}));
     }
     let made = s.execute("solid.loft", &json!({"sections": picked, "body_name": "Crossed"}));
-    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("loft walls cross")), "{made:?}");
+    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("the loft would thin to nothing between its sections")), "{made:?}");
+    assert!(s.world_state().unwrap().body("Crossed").is_none(), "nothing is made");
 }
 
 /// Nor where the wall that passes through the others is nearly flat: through these five circles on

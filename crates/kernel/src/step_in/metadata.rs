@@ -77,6 +77,11 @@ impl Properties {
             if name.trim().eq_ignore_ascii_case("material property") {
                 continue;
             }
+            // What a file states to check its tolerances and datums by (their counts), which scx's
+            // writer states with them: read with the PMI, never a property of a part.
+            if name.trim().eq_ignore_ascii_case("pmi validation property") {
+                continue;
+            }
             let Some(representation) = reps.get(&property).copied() else { continue };
             let shown = if name.is_empty() { description.clone() } else { name.clone() };
             let Some(value) = property_value(ex, representation) else {

@@ -1264,6 +1264,9 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
     line.stations(count, start, backwards)
 }
 
+/// The most stations a blend between two chains is fitted through ([`blend_between`]).
+const MOST_STATIONS: usize = 401;
+
 /// A blend surface between two picked edge chains of two bodies: the surfaces the blend leaves
 /// and arrives at are the faces the chains bound (along each edge, the best-facing one), and each
 /// side repeats that surface up to its requested continuity. Each side leaves its face square to
@@ -1274,7 +1277,8 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
 /// `align` sets the direction each side leaves in instead (points in world space, projected into
 /// the face); `crown` how full each side is; `stitch` sews the blend to its two bodies where their
 /// boundaries meet. The reply's `gap`, if any, is the largest sampled distance from the blend
-/// boundaries to the input chains.
+/// boundaries to the input chains. A blend to be stitched takes more stations than `samples` where
+/// its boundaries lie further from the chains than the stitch joins.
 #[allow(clippy::too_many_arguments)]
 pub fn blend_between(
     a: &Body,
@@ -1290,7 +1294,7 @@ pub fn blend_between(
 ) -> Result<(Body, f64)> {
     a.require_brep("blend")?;
     b.require_brep("blend")?;
-    if !(5..=401).contains(&samples) {
+    if !(5..=MOST_STATIONS).contains(&samples) {
         return Err(KernelError::Invalid("a blend needs 5 to 401 stations".into()));
     }
     if align.iter().chain(&seam).flatten().any(|p| !p.is_finite()) {
@@ -1316,13 +1320,32 @@ pub fn blend_between(
     let faces_a = support_faces(a, &chain_a, leave_a, a.size())?;
     let faces_b = support_faces(b, &chain_b, leave_b, b.size())?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
-    let stations_a = line_a.stations(samples, start_a, backwards_a)?;
-    let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
-    let frames_a = frames_on(a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
-    let frames_b = frames_on(b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
-    let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
-    let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
+    let through = |samples: usize| -> Result<(Body, f64)> {
+        let stations_a = line_a.stations(samples, start_a, backwards_a)?;
+        let stations_b = pair_with(&stations_a, &line_b, seam.map(|[_, q]| q))?;
+        let frames_a = frames_on(a, &faces_a, &stations_a, &line_a, leave(leave_a))?;
+        let frames_b = frames_on(b, &faces_b, &stations_b, &line_b, leave(leave_b))?;
+        let made = bridge_round(&frames_a, &frames_b, orders, crown, line_a.closed)?;
+        let gap = boundary_gap(&made, &line_a, false)?.max(boundary_gap(&made, &line_b, true)?);
+        Ok((made, gap))
+    };
+    let (mut made, mut gap) = through(samples)?;
+    if stitch {
+        // The stitch joins edges within the bodies' resolution. A cubic through stations a step h
+        // apart leaves a rim of radius R by up to R h^4 / 384, so twice the stations bring it 16
+        // times nearer; where they don't bring it nearer the gap is no fit's, and stays open.
+        let near = a.tolerance().min(b.tolerance()) / 2.0;
+        let mut stations = samples;
+        while gap > near && stations < MOST_STATIONS {
+            stations = (2 * stations - 1).min(MOST_STATIONS);
+            let finer = through(stations)?;
+            if finer.1 > gap / 2.0 {
+                break;
+            }
+            (made, gap) = finer;
+        }
+    }
     // The blend's face is new to the operation over `[a, b]`.
     let blend = crate::surfaces::all_new(made, &[a, b])?;
     if !stitch {

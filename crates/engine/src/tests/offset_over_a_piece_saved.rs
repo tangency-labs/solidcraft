@@ -180,6 +180,10 @@ fn a_piece_moved_part_way_into_another_is_not_dropped() {
 /// A 60 x 50 x 20 block with a pocket and a closed hollow lies in the hollow of a box around it.
 /// Its side is moved 36 in, past both. The pocket's walls would come out turned over, so the
 /// block does not count as swallowed: the move is refused and the block stays.
+///
+/// Test change (r45, behaviour decision 172): the move is made and says which faces it used up. The
+/// side at y = 0 comes to y = 36, past the pocket (y to 28) and the hollow (y to 18), so what is left
+/// of the block is whole: 60 x 14 x 20 beside the box around it. The block is still not dropped.
 #[test]
 fn a_block_turned_over_by_its_move_is_not_dropped() {
     let mut s = Session::default();
@@ -198,7 +202,9 @@ fn a_block_turned_over_by_its_move_is_not_dropped() {
     let want = 120.0 * 110.0 * 80.0 - 80.0 * 70.0 * 40.0 + 60_000.0 - 14.0 * 18.0 * 6.0 - 27.0;
     assert!(rel(volume(&mut s), want) < 1e-9);
     let moved = s.execute("solid.offset_face", &json!({"faces": [[1, 0, 1]], "distance": -36, "body": "P"}));
-    assert!(moved.is_err(), "{moved:?}");
+    let said = moved.expect("the move is made")["warning"].to_string();
+    assert!(said.contains("The move used up face"), "{said}");
+    let want = 120.0 * 110.0 * 80.0 - 80.0 * 70.0 * 40.0 + 60.0 * 14.0 * 20.0;
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-9, "{got} not {want}");
 }

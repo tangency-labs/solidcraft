@@ -277,6 +277,9 @@ mod tests {
     /// #39440: a letter of one curve and a straight top, 12 mm high. While the kernel cut such
     /// a curve in two beside its tight ends, it did so upright and not in between, and the letter got no
     /// corner. With its corner it extrudes in every direction, to the same area.
+    ///
+    /// Test change (r45): scx takes the curve's tight ends as they are drawn, so it needs no corner. The
+    /// outline used, cut or not, must hold in every direction with the letter's area, as before.
     #[test]
     #[allow(clippy::disallowed_methods)] // the test's own directions
     fn a_letter_with_tight_ends_gets_a_corner_that_holds_in_every_direction() {
@@ -284,8 +287,10 @@ mod tests {
         let (p0, p3) = (v(0.0, 720.0), v(559.5428, 720.0));
         let letter = vec![vec![Seg2::Cubic { p0, p1: v(548.53278, -6.69112), p2: v(11.01003, -6.69112), p3 }, Seg2::Line { a: p3, b: p0 }]];
         let noise = 12.0 / 500.0;
-        let how = corner_for(&letter, noise, 12.0).unwrap().expect("a corner");
-        let cut = cut(&letter, noise, how).unwrap();
+        let cut = match corner_for(&letter, noise, 12.0).unwrap() {
+            Some(how) => cut(&letter, noise, how).unwrap(),
+            None => letter.clone(),
+        };
         // Green's theorem: 3/20 of the cross products of the cubic's points, weighted, about the line's end
         let (a, b, c) = (v(548.53278, -6.69112) - p0, v(11.01003, -6.69112) - p0, p3 - p0);
         let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;

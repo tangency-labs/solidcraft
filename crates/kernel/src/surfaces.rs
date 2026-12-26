@@ -3071,10 +3071,7 @@ fn lofted_sheet_space(
             }
         }
         let counts: Vec<usize> = curves.iter().map(Vec::len).collect();
-        let sides = match sections.first() {
-            Some(SpaceLoftSection::Planar { plane, segs }) if face => Some(first_section_sides(plane, segs, false)),
-            _ => None,
-        };
+        let sides = space_loft_sides(sections, face)?;
         // Open sections are paired and turned as the pin's app does (`open_space_sections`, the
         // twin of sc-911 G7 [71]'s planar route); with a closed section, every section is
         // lofted as drawn (1e-6, the sketch's closing tolerance, as `loft_section_closed`).
@@ -3090,11 +3087,40 @@ fn lofted_sheet_space(
     }
     let (given, counts) = open_space_sections(sections, joins.filter(|j| !j.is_empty()))?;
     let made = with_cx(|cx| scx_make::loft::loft_open_space(&given, cx)).map_err(|e| space_loft_error(e, sections.len()))?;
-    let sides = match sections.first() {
-        Some(SpaceLoftSection::Planar { plane, segs }) if face => Some(first_section_sides(plane, segs, false)),
-        _ => None,
-    };
+    let sides = space_loft_sides(sections, face)?;
     open_sheet(made, &section_bases(counts), sides.as_deref())
+}
+
+/// The sides the walls of a loft through 3D sketch curves face. With `face`, a planar first section
+/// gives them as in a planar loft ([`first_section_sides`]). Otherwise they are the pin's skin
+/// normals, as in [`legacy_loft_sides`]: the way across from the first section to the next crossed
+/// with the way the first one runs. scx's own faces look the other way, so Thicken and Offset
+/// Surface went to the other side of such a loft than in the design the release saved. `None`, scx's
+/// own sides, where a section is closed.
+fn space_loft_sides(sections: &[SpaceLoftSection], face: bool) -> Result<Option<Vec<Side>>> {
+    if let (true, Some(SpaceLoftSection::Planar { plane, segs })) = (face, sections.first()) {
+        return Ok(Some(first_section_sides(plane, segs, false)));
+    }
+    if sections.iter().any(space_loft_section_closed) {
+        return Ok(None);
+    }
+    // Each segment of a section at its middle, with its direction there.
+    let middles = |sec: &SpaceLoftSection| -> Result<Vec<Option<(Vec3, Vec3)>>> {
+        Ok(match sec {
+            SpaceLoftSection::Planar { plane, segs } => {
+                segs.iter().map(|s| Some((plane.to_world(s.point_at(0.5)), plane.dir_to_world(s.derivative(0.5))))).collect()
+            }
+            SpaceLoftSection::Space(path) => path.segs_by_piece()?.iter().map(|(s, _)| s.along(0.5)).collect(),
+        })
+    };
+    let centre = |m: &[Option<(Vec3, Vec3)>]| {
+        let n = m.iter().flatten().count().max(1) as f64;
+        m.iter().flatten().fold(Vec3::ZERO, |sum, (p, _)| sum + *p) * (1.0 / n)
+    };
+    let (Some(first), Some(next)) = (sections.first(), sections.get(1)) else { return Ok(None) };
+    let lead = middles(first)?;
+    let across = centre(&middles(next)?) - centre(&lead);
+    Ok(Some(lead.iter().enumerate().filter_map(|(i, m)| m.map(|(p, t)| (i, p, across.cross(t)))).collect()))
 }
 
 /// Open loft sections, planar or in space, as scx's open sections, with each one's curve
@@ -3744,7 +3770,7 @@ mod tests {
     /// and each rim's ends, joined only through the seam, apart (2 + 2 = 4 vertices). The area
     /// stays 2π × 10 × 20.
     #[test]
-    #[ignore = "scx gap: opening a face along its own seam is refused by name"]
+    #[ignore = "scx PF9936: opening a face along its own seam is refused by name"]
     fn a_whole_turn_opened_along_its_seam_stays_one_sheet() {
         let circle = vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::TAU }];
         let tube = extrude_sheet(&Plane::XY, &[circle], 0.0, 20.0).unwrap();

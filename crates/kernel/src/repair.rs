@@ -703,6 +703,8 @@ mod tests {
     /// Main's: patches that only double a loose flat sheet are refused, the part unchanged, whether the
     /// sheet stands alone or beside a box whose volume would hide it. The sheet is named as the part
     /// numbers it. Without it the box closes round its 6000 mm³.
+    ///
+    /// Test change (r45): the port's errors of an operation begin with "the operation failed".
     #[test]
     fn patching_a_loose_lid_cannot_hide_behind_the_volume_of_the_box() {
         let faces = box_faces();
@@ -715,7 +717,10 @@ mod tests {
             let err = repair(input, &opts).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                format!("Patch holes would double a loose sheet (face {} before patching). It encloses no volume. The part is unchanged.", loose + 1)
+                format!(
+                    "the operation failed: Patch holes would double a loose sheet (face {} before patching). It encloses no volume. The part is unchanged.",
+                    loose + 1
+                )
             );
             assert!(matches!(&err, KernelError::Repair(RepairRefusal::LooseFaces { faces }) if *faces == [loose]), "{err:?}");
         }

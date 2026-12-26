@@ -103,10 +103,13 @@ fn a_small_angle_chamfer_on_a_cone_saved_by_0_69_0_says_it_came_out_differently(
 /// the chord 1 from the edge, a turn `a = 2 asin(1 / (2 rho))`, so it takes the triangle of the edge
 /// and the two feet, `sin(a) rho / 2`, and the circle's segment, `rho^2 (a - sin a) / 2`, along the
 /// edge's 30. (Along the edge, radius 12 to 11.9, that changes by 1e-5 of itself about its middle.)
+///
+/// Test change (r45): a chamfer's distance is measured along the face (behaviour decision 99), so the
+/// foot on the cone is an arc of 1 from the edge, not a chord: the turn `a` is `1 / rho`.
 #[test]
 fn a_chamfer_between_a_cone_and_a_flat_saved_by_0_69_0_says_it_came_out_differently() {
     let rho = 11.95_f64;
-    let a = 2.0 * solidcraft_math::det::asin(0.5 / rho);
+    let a = 1.0 / rho;
     let sin = solidcraft_math::det::sin(a);
     let taken = 30.0 * (0.5 * rho * sin + 0.5 * rho * rho * (a - sin));
     let rebuilt = std::f64::consts::PI * 5.0 * (144.0 + 12.0 * 11.9 + 11.9 * 11.9) - taken;

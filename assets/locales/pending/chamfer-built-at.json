@@ -20,6 +20,9 @@
   "de": {
     "diagnostic.chamfer_built_at": "Fase bei {edge}: mit {built} statt {asked} erzeugt, da keine Fase der gewünschten Größe auf die gekrümmten Flächen dort passt"
   },
+  "el": {
+    "diagnostic.chamfer_built_at": "Λοξότμηση στο {edge}: κατασκευάστηκε με {built} αντί για {asked}, επειδή καμία λοξότμηση του ζητούμενου μεγέθους δεν χωρά στις καμπύλες έδρες εκεί"
+  },
   "en": {
     "diagnostic.chamfer_built_at": "Chamfer at {edge}: built at {built} instead of {asked}, as no chamfer of the asked size fits the curved faces there"
   },

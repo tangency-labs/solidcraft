@@ -90,6 +90,10 @@ fn a_blend_beside_a_hole_leaves_another_hole_open() {
 /// chamfer or round, as another hole in the floor does. A bore that ends inside the tube is covered
 /// with it, but stays open where the tube stands out of the chamfer. A pin with a rounded foot is
 /// covered as one with a sharp foot.
+///
+/// Test change (r45, behaviour decision 170): a chamfer covers what stands under it and only a bore
+/// stays open, one that ends inside the tube too. It then takes its circle from the blind end at 10.5
+/// up to the chamfer's flat at 10 + 4 - 1.1 over the bore's axis.
 #[test]
 fn a_blend_beside_a_hole_keeps_a_tube_s_bore_open() {
     let bore = |s: &mut Session, from: f64| {
@@ -101,7 +105,8 @@ fn a_blend_beside_a_hole_keeps_a_tube_s_bore_open() {
     let covered = before(0.0) + 320.0 - 3.0 * 0.2 * 0.2 / 2.0;
     // the chamfer's flat stands 4 - 1.1 over the floor at the bore's axis
     let open = covered - PI * 0.0625 * (10.0 + 4.0 - 1.1);
-    for (what, from, want) in [("a bore through the part", -1.0, open), ("a bore that ends in the tube", 10.5, covered)] {
+    let blind = covered - PI * 0.0625 * (10.0 + 4.0 - 1.1 - 10.5);
+    for (what, from, want) in [("a bore through the part", -1.0, open), ("a bore that ends in the tube", 10.5, blind)] {
         let mut s = Session::default();
         step(&mut s, 0.0, "S", 1.5, true);
         bore(&mut s, from);

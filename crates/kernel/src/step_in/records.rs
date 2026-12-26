@@ -186,9 +186,10 @@ pub struct RecordBody {
     pub placement: Option<M4>,
     /// A body solidcore saved, as its JSON record, in its own coordinates: read by
     /// `scx_import_sc`. Only designs saved before scx hold one; none for a copy
-    /// ([`RecordBody::copy_of`]).
+    /// ([`RecordBody::copy_of`]). Kept as it was written, so that the records' digest stays the one
+    /// the design's sketches know its faces by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub brep: Option<serde_json::Value>,
+    pub brep: Option<super::kept_json::KeptJson>,
     /// The body as scx's text record ([`scx_record::write_text`], [`scx_record_text`]), in its
     /// own coordinates; none for a copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]

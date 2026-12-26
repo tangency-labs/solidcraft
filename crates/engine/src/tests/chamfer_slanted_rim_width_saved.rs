@@ -190,6 +190,11 @@ fn a_chamfer_on_a_notched_square_rim_keeps_its_size() {
 /// rebuilt part is 44159.38534 + 2 x 11.03872 = 44181.46278. As saved, the two rims add 14.5929
 /// instead of 22.0774.
 ///
+/// Test change (r45): a chamfer's distance is measured along each face in the plane square to the
+/// edge (behaviour decision 99): from each point of the rim an arc of 0.827 on the bar and one on the
+/// pin. The volume between the lines that join them, the bar and the pin, integrated along the rim,
+/// is 10.89944, so the rebuilt part is 44159.38534 + 2 x 10.89944 = 44181.18423.
+///
 /// The design opens as saved, the note says P came out differently, and Undo shows the new chamfers.
 #[test]
 fn chamfers_0_70_0_made_too_small_on_two_pin_rims_get_their_size() {
@@ -203,7 +208,7 @@ fn chamfers_0_70_0_made_too_small_on_two_pin_rims_get_their_size() {
     holds(&mut s, "kept as saved", &saved);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", &[("P", 44181.46278, 9)]);
+    holds(&mut s, "rebuilt", &[("P", 44181.18423, 9)]);
 }
 
 /// #37799: [`notched_post`] with a slope of 0.4, chamfered here: 2.7828 comes off 581.882213.

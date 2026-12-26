@@ -55,6 +55,9 @@ pub enum CurveSource<'a> {
     Sketch { plane: Plane, segs: Vec<Seg2> },
     /// A 3D sketch curve's points: followed smoothly through them (a cubic spline).
     Points(Vec<Vec3>),
+    /// A 3D sketch path: followed smoothly through its points ([`crate::PointPath::points`]), and
+    /// held to the straight lines drawn in it ([`near_its_lines`]).
+    Path(&'a crate::PointPath),
     /// A chain of a body's edges, each picked by a point on it.
     Edges { body: &'a Body, at: Vec<Vec3> },
     /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
@@ -167,6 +170,49 @@ fn edge_chain(body: &Body, at: &[Vec3]) -> Result<(crate::surfaces::Chain, bool)
     }
 }
 
+/// The furthest a surface may stray from a straight line drawn in one of its curves, mm (main's
+/// limit: half the largest edge tolerance a body takes).
+const MAX_STRAY: f64 = 0.5;
+
+/// Refuses the curve `c` where `made` strays more than [`MAX_STRAY`] from a straight line drawn in
+/// it (main's #39729). A drawn path is followed as the smooth curve through its points; a line has
+/// only its two ends, so beside a curve that smooth curve can bow off it by millimetres. The
+/// line's ends are on the surface, so a line no longer than twice the limit cannot stray past it.
+/// The message says what helps: with a condition on a curve of the network (`conditioned`) another
+/// one, else a point between the line's ends.
+fn near_its_lines(c: &BoundaryCurve, made: &Body, conditioned: bool) -> Result<()> {
+    let CurveSource::Path(path) = &c.source else { return Ok(()) };
+    let mut stray = 0.0_f64;
+    for seg in path.segs()? {
+        let crate::PathSeg::Line { a, b } = seg else { continue };
+        let length = a.dist(b);
+        if length <= 2.0 * MAX_STRAY {
+            continue;
+        }
+        for share in [0.25, 0.5, 0.75] {
+            let p = a + (b - a) * share;
+            if !made.faces_within(p, MAX_STRAY)?.is_empty() {
+                continue;
+            }
+            // An end of the line is on the surface, so the surface is within the line's length.
+            let away = made.faces_within(p, length)?.into_iter().map(|(_, d)| d).fold(length, f64::min);
+            stray = stray.max(away);
+        }
+    }
+    if stray <= MAX_STRAY {
+        return Ok(());
+    }
+    let advice = if conditioned {
+        "Try another continuity on a side (Position, Tangent or Curvature)"
+    } else {
+        "Where a straight line in it runs into a curve, draw the line as a spline with a point between its ends"
+    };
+    Err(KernelError::Invalid(format!(
+        "boundary surface: {}: the surface can't be built closely enough along it (it would miss the curve by {stray:.3} mm, past the kernel's limit of {MAX_STRAY} mm). {advice}",
+        c.label
+    )))
+}
+
 /// One B-spline face through curves `u` (two or more; or one with a continuity condition, crossed
 /// by `v`) and `v` (none: a loft through `u`; two each way: a Coons patch; more: a Gordon surface
 /// through the network). A surface body; its history has no operands (the face and its edges are
@@ -202,6 +248,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                 ScxSource::Side(sketch_side(&c.label, plane, segs, doc)?)
             }
             CurveSource::Points(pts) => ScxSource::Points(pts.iter().map(|p| point3(*p)).collect()),
+            CurveSource::Path(path) => ScxSource::Points(path.points().into_iter().map(point3).collect()),
             CurveSource::Point(p) => {
                 if !p.is_finite() {
                     return Err(KernelError::Invalid(format!("{} is not a finite point", c.label)));
@@ -232,7 +279,12 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         let nv: Vec<ScxCurve> = v.iter().map(|c| to_net(c, &doc)).collect::<Result<_>>()?;
         scx_surfacing::bridge::boundary_surface(&nu, &nv, cx).map_err(|e| describe(e, u, v))
     })?;
-    Ok(Body::of_scx(ScxBody::hold(made.body)))
+    let made = Body::of_scx(ScxBody::hold(made.body));
+    let conditioned = u.iter().chain(v).any(|c| c.continuity != Continuity::G0);
+    for c in u.iter().chain(v) {
+        near_its_lines(c, &made, conditioned)?;
+    }
+    Ok(made)
 }
 
 /// `made` (a boundary surface) sewn into `target` along the edges they share: one body, a solid

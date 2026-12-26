@@ -227,7 +227,7 @@ impl NotRebuilt {
 pub(super) fn one_solid(name: &str, stored: &solidcraft_kernel::ImportRecords) -> Result<(), String> {
     match stored.bodies.as_slice() {
         [] => Err(format!("{name}: its stored shape could not be read")),
-        [shape] if shape.brep.is_some() && !shape.is_open() => Ok(()),
+        [shape] if (shape.scx.is_some() || shape.brep.is_some()) && !shape.is_open() => Ok(()),
         [_] => Err(format!("{name}: a copied shape that is not a solid is not rebuilt yet")),
         more => Err(format!("{name}: a copied shape of {} bodies is not rebuilt yet", more.len())),
     }

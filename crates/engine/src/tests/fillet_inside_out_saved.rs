@@ -5,6 +5,18 @@ fn refusal(s: &Session, name: &str) -> Option<String> {
     s.model.results.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no {name}")).error.clone()
 }
 
+/// What two rounds of `r` on the opposite uprights (40, 0) and (0, 30) of a 40 x 30 x 20 block leave
+/// of it, for `r` of 40 or more. The rounds' axes are at (40 - r, r) and (r, 30 - r), and each round
+/// then takes all of the block outside its own circle, so what is left is what the two circles share.
+/// Their axes are `d` apart, `d² = (2r - 40)² + (2r - 30)²`, and two circles that far apart share
+/// `2r² acos(d / 2r) - d/2 √(4r² - d²)`, here 20 high. It lies in the block, as the first circle
+/// touches y = 0 and x = 40 and the second one x = 0 and y = 30. Nothing is left from
+/// `r = 35 + √600` = 59.495 on, where d is 2r.
+fn left_by_both_rounds(r: f64) -> f64 {
+    let d = (2.0 * r - 40.0).det_hypot(2.0 * r - 30.0);
+    20.0 * (2.0 * r * r * (d / (2.0 * r)).det_acos() - 0.5 * d * (4.0 * r * r - d * d).sqrt())
+}
+
 /// #33882: `fillet-inside-out-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 40 x 30 x 20 block with a
 /// fillet of radius 50 (Rounds) on two upright edges that share no face, (40, 0) and (0, 30). 0.69.0
 /// made it without a word, and the body it saved is turned inside out: it has no positive volume, so
@@ -13,8 +25,11 @@ fn refusal(s: &Session, name: &str) -> Option<String> {
 /// Test change (c28, scx's ruling): the measure says why in scx's true reason, that the body is turned
 /// inside out; main's words were "nonpositive mass or volume".
 ///
-/// The design opens as saved, the note says Block came out differently, and Undo shows the plain block,
-/// `40 * 30 * 20` with 6 faces, and the fillet refused as too large.
+/// The design opens as saved, the note says Block came out differently, and Undo shows what the two
+/// rounds leave.
+///
+/// Test change (r45, rule B, PF3326): main refuses the fillet and shows the plain block. Two rounds
+/// that run into each other meet in a ridge, which leaves [`left_by_both_rounds`], 4062.799 mm³.
 #[test]
 fn a_fillet_0_69_0_turned_inside_out_is_refused_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-inside-out-0.69.0.sc");
@@ -30,20 +45,23 @@ fn a_fillet_0_69_0_turned_inside_out_is_refused_when_its_design_is_opened() {
     assert!(said.contains("Block came out differently"), "{said}");
     inside_out(&mut s, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
-    let why = refusal(&s, "Rounds").unwrap_or_default();
-    assert!(why.contains("the rounds are too large for the body: they would turn it inside out"), "{why}");
+    assert_eq!(refusal(&s, "Rounds"), None);
     let m = run(&mut s, "inspect.measure", json!({}));
     let block = &m["bodies"][0];
-    assert!(m["bodies"].as_array().unwrap().len() == 1 && block["name"] == "Block" && block["faces"] == 6, "{m}");
-    assert!(rel(block["volume_mm3"].as_f64().unwrap(), 40.0 * 30.0 * 20.0) < 1e-12, "{m}");
+    assert!(m["bodies"].as_array().unwrap().len() == 1 && block["name"] == "Block" && block["closed"] == true, "{m}");
+    let (got, want) = (block["volume_mm3"].as_f64().unwrap(), left_by_both_rounds(50.0));
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
 
 /// #36665: `fillet-rounds-run-together-0.69.0.sc`, saved by SolidCraft 0.69.0, is the same block and
 /// edges at radius 58. Past (55 + √525) / 2 = 38.956 the two rounds run into each other, and 0.69.0
 /// saved a body of 1576.71 mm³ that is not what they leave.
 ///
-/// The design opens as saved, the note says Block came out differently, and Undo shows the plain
-/// block and the fillet refused as too large.
+/// The design opens as saved, the note says Block came out differently, and Undo shows what the two
+/// rounds leave.
+///
+/// Test change (r45, rule B, PF3326): main refuses the fillet and shows the plain block. The two
+/// rounds meet in a ridge, which leaves [`left_by_both_rounds`], 276.822 mm³.
 #[test]
 fn a_fillet_0_69_0_ran_through_itself_is_refused_when_its_design_is_opened() {
     let saved_volume = 1576.7138665500725;
@@ -55,9 +73,11 @@ fn a_fillet_0_69_0_ran_through_itself_is_refused_when_its_design_is_opened() {
     assert!(said.contains("Block came out differently"), "{said}");
     assert!((volume(&mut s) - saved_volume).abs() < 1e-6, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
-    let why = refusal(&s, "Rounds").unwrap_or_default();
-    assert!(why.contains("they would run into each other"), "{why}");
-    assert!(rel(volume(&mut s), 40.0 * 30.0 * 20.0) < 1e-12, "{}", volume(&mut s));
+    assert_eq!(refusal(&s, "Rounds"), None);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert!(m["bodies"].as_array().unwrap().len() == 1 && m["bodies"][0]["closed"] == true, "{m}");
+    let (got, want) = (volume(&mut s), left_by_both_rounds(58.0));
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
 
 /// #39115: a 40 x 30 x 20 block with a line across its top and one down its side, both at y = 15, so

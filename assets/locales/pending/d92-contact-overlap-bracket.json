@@ -1,41 +1,41 @@
 {
   "en": {
-    "ui.contact_overlap_bracket": "Overlap confirmed, penetration ≤ {upper} mm, threshold unresolved",
+    "ui.contact_overlap_bracket": "Overlap confirmed, penetration ≤ {upper}, threshold unresolved",
     "ui.contact_overlap_depth_unavailable": "Overlap confirmed, depth unavailable",
     "ui.contact_unchecked_depth_unresolved": "Depth unresolved: {body} in {occurrence} overlaps another body, but how deep is not resolved against the contact tolerance."
   },
   "de": {
-    "ui.contact_overlap_bracket": "Überschneidung bestätigt, Eindringtiefe ≤ {upper} mm, Schwelle nicht entschieden",
+    "ui.contact_overlap_bracket": "Überschneidung bestätigt, Eindringtiefe ≤ {upper}, Schwelle nicht entschieden",
     "ui.contact_overlap_depth_unavailable": "Überschneidung bestätigt, Tiefe nicht verfügbar",
     "ui.contact_unchecked_depth_unresolved": "Tiefe nicht entschieden: {body} in {occurrence} überschneidet einen anderen Körper, aber wie tief, ist gegenüber der Kontakttoleranz nicht entschieden."
   },
   "ar": {
-    "ui.contact_overlap_bracket": "تم تأكيد التداخل، الاختراق ≤ {upper} مم، العتبة غير محسومة",
+    "ui.contact_overlap_bracket": "تم تأكيد التداخل، الاختراق ≤ {upper}، العتبة غير محسومة",
     "ui.contact_overlap_depth_unavailable": "تم تأكيد التداخل، العمق غير متاح",
     "ui.contact_unchecked_depth_unresolved": "العمق غير محسوم: {body} في {occurrence} يتداخل مع جسم آخر، لكن مدى عمقه غير محسوم مقارنةً بتفاوت التلامس."
   },
   "he": {
-    "ui.contact_overlap_bracket": "חפיפה אושרה, חדירה ≤ {upper} מ\"מ, הסף לא הוכרע",
+    "ui.contact_overlap_bracket": "חפיפה אושרה, חדירה ≤ {upper}, הסף לא הוכרע",
     "ui.contact_overlap_depth_unavailable": "חפיפה אושרה, העומק אינו זמין",
     "ui.contact_unchecked_depth_unresolved": "העומק לא הוכרע: {body} ב-{occurrence} חופף לגוף אחר, אך עומק החפיפה לא הוכרע מול סבולת המגע."
   },
   "ja": {
-    "ui.contact_overlap_bracket": "重なりを確認、貫通 ≤ {upper} mm、しきい値は未確定",
+    "ui.contact_overlap_bracket": "重なりを確認、貫通 ≤ {upper}、しきい値は未確定",
     "ui.contact_overlap_depth_unavailable": "重なりを確認、深さは不明",
     "ui.contact_unchecked_depth_unresolved": "深さ未確定: {occurrence} の {body} は別のボディと重なっていますが、接触許容差に対する深さは確定していません。"
   },
   "ko": {
-    "ui.contact_overlap_bracket": "겹침 확인됨, 관통 ≤ {upper} mm, 임계값 미결정",
+    "ui.contact_overlap_bracket": "겹침 확인됨, 관통 ≤ {upper}, 임계값 미결정",
     "ui.contact_overlap_depth_unavailable": "겹침 확인됨, 깊이 알 수 없음",
     "ui.contact_unchecked_depth_unresolved": "깊이 미결정: {occurrence}의 {body}이(가) 다른 바디와 겹치지만, 접촉 공차에 대한 깊이는 결정되지 않았습니다."
   },
   "vi": {
-    "ui.contact_overlap_bracket": "Đã xác nhận chồng lấn, độ xuyên ≤ {upper} mm, ngưỡng chưa xác định",
+    "ui.contact_overlap_bracket": "Đã xác nhận chồng lấn, độ xuyên ≤ {upper}, ngưỡng chưa xác định",
     "ui.contact_overlap_depth_unavailable": "Đã xác nhận chồng lấn, không có độ sâu",
     "ui.contact_unchecked_depth_unresolved": "Chưa xác định độ sâu: {body} trong {occurrence} chồng lấn với một vật thể khác, nhưng độ sâu chưa được xác định so với dung sai tiếp xúc."
   },
   "zh": {
-    "ui.contact_overlap_bracket": "已确认重叠，穿透 ≤ {upper} mm，阈值未定",
+    "ui.contact_overlap_bracket": "已确认重叠，穿透 ≤ {upper}，阈值未定",
     "ui.contact_overlap_depth_unavailable": "已确认重叠，深度不可用",
     "ui.contact_unchecked_depth_unresolved": "深度未定：{occurrence} 中的 {body} 与另一实体重叠，但相对接触公差的深度未定。"
   }

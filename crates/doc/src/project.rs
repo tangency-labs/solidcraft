@@ -1787,11 +1787,19 @@ fn past_face_wires(
     }
     let mut curves = Vec::new();
     let mut cut = false;
+    // Spans of a curve wholly past the face's edges: each goes on from a continuation that is kept.
+    let mut beyond: Vec<(scx_curve::Curve, [f64; 2])> = Vec::new();
+    let mut open_ends: Vec<Vec3> = Vec::new();
+    let ends = |(c, [a, b]): &(scx_curve::Curve, [f64; 2])| [*a, *b].map(|t| crate::scx_values::sp(c.point(t)));
     // The pieces on the face come cut at the face's outline already, each part of a curve that
     // turns behind it on its own, so each is judged as it is and what is kept compares with what
     // was made.
     for piece in crate::kernel::project_past_face(&target.body, at, &ss.plane, segs, toward)? {
         let made = piece.on_face.len();
+        if made == 0 {
+            beyond.extend(piece.whole);
+            continue;
+        }
         let mut kept = Vec::with_capacity(made);
         for c in first_hits(target, face, uncut(piece.on_face, smooth), toward, &ss.plane, true)? {
             let hidden = hidden_behind(target, face, &c, toward, &ss.plane)?;
@@ -1804,6 +1812,7 @@ fn past_face_wires(
         }
         match piece.whole {
             Some(whole) if kept.len() == made => {
+                open_ends.extend(ends(&whole));
                 curves.push(smooth(whole));
                 cut |= piece.cut;
             }
@@ -1818,6 +1827,11 @@ fn past_face_wires(
                 cut |= piece.cut;
             }
         }
+    }
+    while let Some(i) = beyond.iter().position(|b| ends(b).iter().any(|p| open_ends.iter().any(|e| e.dist(*p) <= size * 1e-6))) {
+        let next = beyond.remove(i);
+        open_ends.extend(ends(&next));
+        curves.push(smooth(next));
     }
     let (wires, exact) = joined_wires(curves, size * 1e-6)?;
     Ok((wires, exact, cut))

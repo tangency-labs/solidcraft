@@ -2996,12 +2996,15 @@ mod tests {
         }
     }
 
-    /// #39455: a STEP model of two boxes, 10 x 10 x 5 and 10 x 10 x 7, 3 apart. With the first one's
-    /// faces turned round it reads as 700 - 500 mm³, every face, edge and corner where it was.
+    /// #39455: a STEP model of two boxes, 10 x 10 x 5 and 10 x 10 x 7, 3 apart, and the same with the
+    /// first one's faces turned round. Its shell bounds no other shell, so its material can only be
+    /// inside it: both files are the two boxes, 500 + 700 mm³.
     ///
-    /// Test change (scx port, decision 97): the volumes are said after what was found, not alone.
+    /// Test change (scx port, decision 191): main read the turned one as 700 - 500 mm³ and this test
+    /// held the words for the changed volume. scx turns such a shell right as it reads the file, so
+    /// the two are one shape and nothing has changed.
     #[test]
-    fn a_shell_turned_inside_out_is_said_by_the_volume() {
+    fn a_shell_written_inside_out_is_read_the_right_way_out() {
         let whole = include_str!("../tests/fixtures/step-two-boxes-one-model.step");
         let first = whole.find("=CLOSED_SHELL").expect("a shell");
         let turned: String = whole
@@ -3024,12 +3027,13 @@ mod tests {
         let [whole, again, turned] = [&whole, &again, &turned].map(|state| &state.bodies[0]);
         assert_eq!(whole.body.shell_count(), 2);
         assert_eq!(difference(whole, Some(again)), None);
-        for (saved, rebuilt, volumes) in
-            [(turned, whole, "volume 200.000 mm³ saved, 1200.000 mm³ rebuilt"), (whole, turned, "volume 1200.000 mm³ saved, 200.000 mm³ rebuilt")]
-        {
-            let found = difference(saved, Some(rebuilt));
-            assert!(matches!(&found, Some(Differs::Changed(why)) if why.contains(volumes)), "{found:?}");
+        for body in [whole, turned] {
+            let volume = body.body.volume_at(1e-9).unwrap();
+            assert!((volume - 1200.0).abs() < 880.0 * solidcraft_geom::LINEAR_TOL, "{volume}");
         }
+        assert_eq!(turned.body.shell_count(), 2);
+        assert_eq!(difference(turned, Some(whole)), None, "the same shape");
+        assert_eq!(difference(whole, Some(turned)), None, "the same shape");
     }
 
     /// A block 8 x 4 x 10 whose top side is a straight line, or a control point spline along it whose

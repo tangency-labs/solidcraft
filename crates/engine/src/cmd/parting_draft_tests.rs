@@ -840,6 +840,12 @@ fn enlarge_walls_that_grow_into_each_other_are_refused_with_what_to_do() {
 /// The same cover's refusal lists the one face the kernel names, the face whose grown outline
 /// crossed, under walls that would run into each other, with its words unchanged: the kernel
 /// doesn't say which feature grows into which, so the face is one involved, as the body has it.
+///
+/// Test change (r45): main's kernel names the floor the two features stand on, F1:+z; scx names
+/// the drafted wall that grows into another, so the list has a wall of the housing or of the boss.
+/// Those are the two that meet: the boss (radius 5 about (54, 34)) stands 5.657 - 5 = 0.657 mm from
+/// the housing's upright edge at (50, 30), and Enlarge moves the housing's walls out by at least
+/// 30 tan 1.5° = 0.786 mm at the boss's height.
 #[test]
 fn enlarge_walls_that_grow_into_each_other_list_the_face_the_kernel_names() {
     use solidcraft_doc::{RefusedHead, RefusedWhy};
@@ -862,19 +868,18 @@ fn enlarge_walls_that_grow_into_each_other_list_the_face_the_kernel_names() {
     let RefusedHead::Enlarge { degrees } = refused.head else { panic!("{:?}", refused.head) };
     assert!((degrees - 1.5).abs() < 1e-9, "{degrees}");
     let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
-    // the kernel names the flange's top, the floor the boss and the housing stand on
-    assert_eq!(group.why, RefusedWhy::GrowsIntoOnFloor);
+    assert_eq!(group.why, RefusedWhy::GrowsInto);
     let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
     let state = s.model.state();
     let names = solidcraft_doc::naming::face_names(state.body("Cover").expect("the cover"));
-    // found on its own, so the index isn't the one the name was read from
-    let flange_top = names.iter().position(|n| n == "F1:+z");
-    assert_eq!(Some(face.face), flange_top, "the face index is the body's: {face:?}");
-    assert_eq!((face.name.as_str(), face.feature.as_deref()), ("F1:+z", Some("Flange")), "{face:?}");
+    assert_eq!(Some(face.face), names.iter().position(|n| *n == face.name), "the face index is the body's: {face:?}");
+    assert!(matches!(face.feature.as_deref(), Some("Housing" | "BoltBoss")), "{face:?}");
 }
 
 /// The same cover parted through its flange: the face the kernel names is a face of the cut
 /// half, traced back to the body's own face, and listed as the body has it.
+///
+/// Test change (r45): that face is a wall of the housing or of the boss, as in the test above.
 #[test]
 fn enlarge_walls_parted_through_the_flange_list_the_body_s_face() {
     let mut s = Session::default();
@@ -897,7 +902,7 @@ fn enlarge_walls_parted_through_the_flange_list_the_body_s_face() {
     let state = s.model.state();
     let names = solidcraft_doc::naming::face_names(state.body("Cover").expect("the cover"));
     assert_eq!(Some(face.face), names.iter().position(|n| *n == face.name), "the face index is the body's: {face:?}");
-    assert_eq!(face.feature.as_deref(), Some("Flange"), "{face:?}");
+    assert!(matches!(face.feature.as_deref(), Some("Housing" | "BoltBoss")), "{face:?}");
 }
 
 /// Split on a plane that only touches the body makes one body, and the reply says why.
@@ -943,6 +948,9 @@ fn builds(s: &Session) -> usize {
 /// C30, with "Certify geometry" off: a refusal of sides within 0.01° of square to the pull is
 /// decided from the planes' exact normals, so it isn't run again certified (one build fewer than
 /// a refused round, whose proved normals a certified run reads again), and it lists the sides.
+///
+/// Test change (r45, decision 16): no refusal is run again certified on scx, so the refused round
+/// takes no build more than the square sides do.
 #[test]
 fn a_nearly_square_refusal_is_not_run_again_certified() {
     use solidcraft_doc::RefusedWhy;
@@ -968,13 +976,17 @@ fn a_nearly_square_refusal_is_not_run_again_certified() {
         let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
         let round = builds(&s) - before;
         assert!(e.refused_faces().is_some_and(|r| r.groups.iter().all(|g| g.why == RefusedWhy::TooLittle)), "{e}");
-        assert_eq!(square + 1, round, "the round's refusal is run again certified, the square sides' isn't");
+        assert_eq!(square, round, "neither refusal is run again certified");
     });
 }
 
 /// C30, with "Certify geometry" off: a variable round's fast refusal lists it as a face that
 /// can't be checked; the certified run, whose facts query fails on it ("status 1001"), doesn't
 /// replace that list with its raw error.
+///
+/// Test change (r45): scx bounds the normals of a variable round, so it is listed as a round with
+/// too little draft, not as one that can't be checked. It has: the round ends tangent to the box's
+/// side y = 15, which runs along the pull, so its draft is 0° there, less than 1.5°.
 #[test]
 fn a_variable_round_keeps_its_refusal_list_when_the_certified_run_fails() {
     use solidcraft_doc::RefusedWhy;
@@ -991,7 +1003,7 @@ fn a_variable_round_keeps_its_refusal_list_when_the_certified_run_fails() {
         assert!(!e.to_string().contains("status 1001"), "{e}");
         let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
         assert!(
-            refused.groups.iter().any(|g| g.why == RefusedWhy::Unproved && g.faces.iter().any(|f| f.feature.as_deref() == Some("Round"))),
+            refused.groups.iter().any(|g| g.why == RefusedWhy::TooLittle && g.faces.iter().any(|f| f.feature.as_deref() == Some("Round"))),
             "{refused:?}"
         );
     });
@@ -1722,6 +1734,9 @@ fn rows_in_a_group_follow_the_history() {
 }
 
 /// A Fillet's faces that can't be checked name the Fillet to move before in the list too (F5).
+///
+/// Test change (r45): scx bounds this round's normals, so it has too little draft (0° where it
+/// meets the side y = 15) instead of a draft that can't be checked. The Fillet is named the same.
 #[test]
 fn a_fillet_s_unchecked_faces_are_listed_with_the_fillet_to_move_before() {
     use solidcraft_doc::RefusedWhy;
@@ -1733,7 +1748,7 @@ fn a_fillet_s_unchecked_faces_are_listed_with_the_fillet_to_move_before() {
         json!({"edges": [[0, 15, 10]], "radius": 2, "type": "variable", "radius2": 5, "start": [-20, 15, 10], "name": "Round"}),
     );
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "body": "B"})).expect_err("refused");
-    assert_eq!(group_of(&e, RefusedWhy::Unproved).move_before, vec!["Round".to_string()]);
+    assert_eq!(group_of(&e, RefusedWhy::TooLittle).move_before, vec!["Round".to_string()]);
 }
 
 /// Rounds that can't follow carry each part of their advice for the list: a later Fillet to move

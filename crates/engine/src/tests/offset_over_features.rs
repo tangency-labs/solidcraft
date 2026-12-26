@@ -603,25 +603,38 @@ fn a_round_run_past_a_slot_keeps_a_shallow_hole_in_the_tube_it_covers_open() {
 /// would fill the hole. It is refused by naming the hole, never made on another face instead: that
 /// one ends elsewhere and came out 0.0732 larger than the same round with the boss and the hole made
 /// after it, with no message (#38840).
+///
+/// Test change (r45, behaviour decision 170): the round is made, covers the boss and leaves the hole
+/// open. It is then the round made first with the boss and the hole after it, which is what is asked
+/// of it here in place of the refusal: the same volume, not one 0.0732 larger.
 #[test]
 fn a_round_refused_for_a_hole_is_not_made_on_another_face_instead() {
-    let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
-    let outline = json!([[-15, -5], [1.394, -5], [1.394, 0], [0, 0], [-2.0876, 2.8137], [-15, 2.8137]]);
-    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "A"}));
-    run(
-        &mut s,
-        "solid.cylinder",
-        json!({"base": [0.588, 0, -1], "axis": "Z", "radius": 0.506, "height": 1.0271, "operation": "join", "targets": ["A"]}),
-    );
-    run(
-        &mut s,
-        "solid.cylinder",
-        json!({"base": [0.588, 0, -2.205], "axis": "Z", "radius": 0.29, "height": 62.205, "operation": "cut", "targets": ["A"]}),
-    );
-    let e = s.execute("solid.fillet", &json!({"edges": [[0, 17, 0]], "radius": 2.943})).unwrap_err().to_string();
-    assert!(e.contains("would remove the hole inside its band at (0.588, 0.000, 0.000)"), "{e}");
+    let [after, first] = [false, true].map(|round_first| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        let outline = json!([[-15, -5], [1.394, -5], [1.394, 0], [0, 0], [-2.0876, 2.8137], [-15, 2.8137]]);
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "A"}));
+        let round = json!({"edges": [[0, 17, 0]], "radius": 2.943});
+        if round_first {
+            run(&mut s, "solid.fillet", round.clone());
+        }
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0.588, 0, -1], "axis": "Z", "radius": 0.506, "height": 1.0271, "operation": "join", "targets": ["A"]}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0.588, 0, -2.205], "axis": "Z", "radius": 0.29, "height": 62.205, "operation": "cut", "targets": ["A"]}),
+        );
+        if !round_first {
+            run(&mut s, "solid.fillet", round);
+        }
+        volume_of(&mut s, "A")
+    });
+    assert!((after - first).abs() < 1e-6, "{after} against {first}");
 }
 
 /// The same pins and holes beside the bend of a sheet 3 thick and 20 wide: its upright leg's inner
@@ -662,21 +675,29 @@ fn a_bend_that_follows_its_leg_over_a_pin_or_a_hole_keeps_it() {
 /// block 40 x 40 x 20, that edge rounded 2, the block's top moved in; and one on the top, the edge
 /// facing the side rounded 1.5, that side moved in. A round adds 10 r^2 (1 - pi/4), the move takes
 /// the block's 40 x 40 or 40 x 20 by its distance.
+///
+/// Test change (r45, behaviour decision 172): the round fills the corner between the boss and the
+/// block. Moved 3 in, the block's side still stands there up to 17, over the round's edge at 16. Moved
+/// 7 in it ends at 13, and the block's side moved 4 in ends at 36, short of the boss's at 37: no corner
+/// is left to fill, so the round is used up, which is said, and adds nothing.
 #[test]
 fn a_square_boss_keeps_its_rounded_edge_past_the_moved_face() {
-    for (corner, edge, r, face, d, area) in [
-        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -3.0, 1600.0),
-        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -7.0, 1600.0),
-        ([27, 15, 20], [37, 20, 20], 1.5, [40, 5, 5], -4.0, 800.0),
+    for (corner, edge, r, face, d, area, left) in [
+        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -3.0, 1600.0, true),
+        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -7.0, 1600.0, false),
+        ([27, 15, 20], [37, 20, 20], 1.5, [40, 5, 5], -4.0, 800.0, false),
     ] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "P"}));
         run(&mut s, "solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 8, "operation": "join"}));
         run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": r}));
         run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": d}));
-        let want = 32000.0 + 800.0 + 10.0 * r * r * (1.0 - PI / 4.0) + area * d;
+        let round = if left { 10.0 * r * r * (1.0 - PI / 4.0) } else { 0.0 };
+        let want = 32000.0 + 800.0 + round + area * d;
         let got = volume(&mut s);
         assert!((got - want).abs() < 1e-5, "{face:?} by {d}: {got} against {want}");
+        let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(said.contains("used up"), !left, "{face:?} by {d}: {said}");
     }
 }
 

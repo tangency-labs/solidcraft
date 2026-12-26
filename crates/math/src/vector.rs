@@ -6,7 +6,8 @@ use crate::det::DetMath as _;
 #[must_use]
 #[inline]
 pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    let d = scx_num::vector3d::Vec3::from(a) - b.into();
+    [d.x, d.y, d.z]
 }
 
 /// The dot product, summed x, y, z in that order.
@@ -53,7 +54,8 @@ pub fn max_dimension(v: [f64; 3]) -> f64 {
 #[must_use]
 #[inline]
 pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    let sum = scx_num::vector3d::Vec3::from(a) + b.into();
+    [sum.x, sum.y, sum.z]
 }
 
 /// The cross product `a × b`.

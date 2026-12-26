@@ -689,15 +689,23 @@ fn rounds_rolled_past(b: &Body, moved: &Body) -> Vec<String> {
         let of = history.faces.get(f).map(|made| made.origins.as_slice()).unwrap_or_default();
         of.iter().filter_map(|o| if let FaceOrigin::Face { operand: 0, face } = o { Some(*face) } else { None }).collect()
     };
+    // A round rolled again on another face is a new face to the history: it is known by its radius.
+    let radius = |b: &Body, f: usize| match crate::surface_kind::face_surface(b, f) {
+        Some(crate::FaceSurface::Cylinder { radius, .. } | crate::FaceSurface::Sphere { radius, .. }) => Some(radius),
+        Some(crate::FaceSurface::Torus { minor, .. }) => Some(minor),
+        _ => None,
+    };
     let mut said = Vec::new();
     for round in kept {
+        let mut again: Vec<usize> = (0..moved.face_count()).filter(|&f| origins(f).contains(&round)).collect();
+        if again.is_empty()
+            && let Some(r) = radius(b, round)
+        {
+            again = (0..moved.face_count()).filter(|&f| origins(f).is_empty() && radius(moved, f).is_some_and(|s| (s - r).abs() < 1e-9)).collect();
+        }
         let was: BTreeSet<usize> = crate::surface_kind::face_neighbours(b, round).into_iter().collect();
-        let now: BTreeSet<usize> = (0..moved.face_count())
-            .filter(|&f| origins(f).contains(&round))
-            .flat_map(|f| crate::surface_kind::face_neighbours(moved, f))
-            .flat_map(origins)
-            .filter(|&f| f != round)
-            .collect();
+        let now: BTreeSet<usize> =
+            again.into_iter().flat_map(|f| crate::surface_kind::face_neighbours(moved, f)).flat_map(origins).filter(|&f| f != round).collect();
         if !now.is_empty() && now != was {
             said.push(format!(
                 "offset faces: the round on face {} was made keeping the edges beside it; the move rolled it past one, as rounds can't keep such an edge through a move yet",
@@ -932,7 +940,18 @@ fn used_up(b: &Body, warnings: &[scx_brep::op::Warning]) -> Vec<crate::FeatureNo
 /// ([`crate::offset_cause`]): of several faces it names, one of those moved first.
 fn moved_place(b: &Body, moved: &[FaceId], e: &scx_local::LocalError) -> crate::failure::location::Placed {
     use crate::OffsetCause as Cause;
-    use scx_local::{LocalError, LocalRefusal, ReplaceRefusal as R};
+    use scx_local::{DraftRefusal, LocalError, LocalRefusal, ReplaceRefusal as R};
+    // Two drafted walls that grow into each other: neither had a corner or an edge in common with
+    // the other before. A wall that breaks into a face left as it was is another matter (a hole's
+    // or a pocket's wall), and has no cause here.
+    if let LocalError::Refused(LocalRefusal::Draft(DraftRefusal::BreaksThrough { face, hole, .. })) = e
+        && moved.contains(face)
+        && moved.contains(hole)
+    {
+        let face = b.face_index(*face);
+        let site = crate::failure::location::Site { face, body: Some(b.clone()), ..Default::default() };
+        return crate::failure::location::Placed { cause: face.map(|_| Cause::LoopsCross), ..site.into() };
+    }
     let LocalError::Refused(LocalRefusal::Replace(why)) = e else { return Default::default() };
     let one_of = |faces: &[FaceId]| faces.iter().find(|&f| moved.contains(f)).or(faces.first()).and_then(|&f| b.face_index(f));
     let (face, cause) = match why {

@@ -1403,14 +1403,18 @@ mod tests {
         assert_eq!(bytes, std::fs::read(direct).unwrap());
     }
 
-    /// Flat faces: Compact saves each flat face from its outline alone, so a 2 × 3 × 4 box is its 12
+    /// Flat faces: Compact saves each flat face from its outline alone, so a 2 × 3 × 8 box is its 12
     /// triangles; Shaped, the default, meshes the faces into more. A solid converted from a mesh is
     /// all flat faces, and Shaped saved one of 93,924 triangles as 931,224. The choice is kept for
     /// the next Save As Mesh, and sending to a slicer has no such row.
+    ///
+    /// Test change (r45): the box was 2 × 3 × 4. Its faces cut corner to corner have no angle under
+    /// `atan(2 / 4)` = 26.6°, so scx's shaped mesh, which divides a face only for angles under 25°, is
+    /// those 12 triangles too. 8 high, `atan(2 / 8)` = 14°, it divides them.
     #[test]
     fn compact_flat_faces_save_a_box_as_twelve_triangles_and_are_remembered() {
         let mut h = crate::scenario::Harness::new();
-        h.app.run("solid.box", json!({"length":2,"width":3,"height":4,"body_name":"Base"})).unwrap();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":8,"body_name":"Base"})).unwrap();
         let Some((Kind::SaveMesh(mut k), inputs)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
         assert_eq!(k.flat_faces, 0, "Shaped is the default");
         let facets = |h: &mut crate::scenario::Harness, k: &SaveMesh, name: &str| {

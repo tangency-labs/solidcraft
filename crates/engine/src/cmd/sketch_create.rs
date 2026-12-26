@@ -1305,48 +1305,51 @@ fn number_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<f64>> {
 }
 
 /// A refusal of the knots or weights of a spline given its own, in the command's words: the
-/// parameter, what it holds, and what the points and degree need. The check that refuses them is
-/// solidcore's, and its text (an operation's name, then a reason) is not shown as it is; a reason
-/// that is not one of the known ones is shown after the parameters it is about.
+/// parameter, what it holds, and what the points and degree need. The kernel decides what is
+/// refused; what is wrong is read off the values themselves, never off the kernel's words, which
+/// name indices and counts of its own. A reason that is none of these is shown after the
+/// parameters it is about.
 fn knots_refused(cmd: &str, refusal: &str, degree: u8, points: usize, nurbs: &solidcraft_sketch::Nurbs) -> EngineError {
     let (d, n) = (usize::from(degree), points);
     let (knots, weights) = (&nurbs.knots, &nurbs.weights);
-    let known = |reason: &str| refusal.contains(reason);
-    let msg = if known("more controls than its degree") {
+    let k = d.saturating_add(1);
+    let wanted = n.saturating_add(k);
+    let start: Vec<f64> = knots.iter().copied().take(k).collect();
+    let end: Vec<f64> = knots.iter().rev().copied().take(k).rev().collect();
+    let one_value = |ends: &[f64]| ends.windows(2).all(|w| matches!(w, [a, b] if a == b));
+    let clamped = one_value(&start) && one_value(&end) && matches!((start.first(), end.first()), (Some(a), Some(b)) if a < b);
+    // Of knots that do not decrease, equal ones stand together: a value fills `k` places in a row
+    // where it repeats more than `degree` times, or where an inner knot equals an end's.
+    let crowded = || {
+        let inner = knots.get(k..knots.len().saturating_sub(k)).unwrap_or_default();
+        inner.windows(k).any(one_value) || inner.first() == start.first() || inner.last().is_some_and(|x| Some(x) == end.last())
+    };
+    let falls = knots.windows(2).find_map(|w| match w {
+        [a, b] if b < a => Some((*a, *b)),
+        _ => None,
+    });
+    let not_above_zero = weights.iter().position(|w| !(w.is_finite() && *w > 0.0));
+    let (min, max) = weights.iter().fold((f64::INFINITY, 0.0_f64), |(a, b), w| (a.min(*w), b.max(*w)));
+    let msg = if n <= d || n > solidcraft_sketch::MAX_SPLINE_POINTS {
         format!(
             "`points` must hold more than `degree` ({d}) points and at most {} for a spline with its own knots; {n} were given",
             solidcraft_sketch::MAX_SPLINE_POINTS
         )
-    } else if known("invalid clamped knot count or order") {
-        let wanted = n.saturating_add(d).saturating_add(1);
-        match knots.windows(2).find_map(|w| match w {
-            [a, b] if b < a => Some((*a, *b)),
-            _ => None,
-        }) {
-            _ if knots.len() != wanted => {
-                format!("`knots` has {} values, but {n} points at degree {d} need {wanted} (points + degree + 1)", knots.len())
-            }
-            Some((a, b)) => format!("`knots` must not decrease, but {b} follows {a}"),
-            None => format!("`knots` ({} values) do not fit {n} points at degree {d}", knots.len()),
-        }
-    } else if known("must clamp a finite nonempty domain") {
-        let k = d + 1;
-        let start: Vec<f64> = knots.iter().copied().take(k).collect();
-        let end: Vec<f64> = knots.iter().rev().copied().take(k).rev().collect();
+    } else if knots.len() != wanted {
+        format!("`knots` has {} values, but {n} points at degree {d} need {wanted} (points + degree + 1)", knots.len())
+    } else if let Some((a, b)) = falls {
+        format!("`knots` must not decrease, but {b} follows {a}")
+    } else if !clamped {
         format!(
             "`knots` must start with {k} equal values and end with {k} equal values, the last larger than the first; it starts {start:?} and ends {end:?}"
         )
-    } else if known("an interior knot repeats too often") {
+    } else if crowded() {
         format!("`knots` has an inner value that repeats more than `degree` ({d}) times, or equals the first or last value")
-    } else if known("one finite positive weight is needed per control") {
-        match weights.iter().position(|w| !(w.is_finite() && *w > 0.0)) {
-            Some(i) if weights.len() == n => {
-                format!("`weights` must all be above zero, but `weights[{i}]` is {}", weights.get(i).copied().unwrap_or(0.0))
-            }
-            _ => format!("`weights` has {} values, but one for each of the {n} points is needed", weights.len()),
-        }
-    } else if known("the control weights differ too much") {
-        let (min, max) = weights.iter().fold((f64::INFINITY, 0.0_f64), |(a, b), w| (a.min(*w), b.max(*w)));
+    } else if !weights.is_empty() && weights.len() != n {
+        format!("`weights` has {} values, but one for each of the {n} points is needed", weights.len())
+    } else if let Some(i) = not_above_zero {
+        format!("`weights` must all be above zero, but `weights[{i}]` is {}", weights.get(i).copied().unwrap_or(0.0))
+    } else if max > min * 1e12 {
         format!("`weights` differ too much: the largest ({max}) is more than 1e12 times the smallest ({min})")
     } else {
         let reason = refusal.rsplit(": ").next().unwrap_or(refusal);

@@ -690,6 +690,9 @@ fn different_piece_counts_and_arc_weights_with_three_rails() {
 /// Two regions share a divider which disappears from each merged outline. The third
 /// guide ends on that divider, 4/sqrt(2) mm from the outer straight sides.
 /// Different arc weights require the exact common-denominator covering path.
+///
+/// Test change (r45): the refusal says how far off (#36713), here too. The rail ends at (0, 8) and the
+/// nearest outline is the side from (0, 12) to (-12, 0), 4 / sqrt(2) = 2.828 mm away.
 #[test]
 fn an_internal_divider_rail_is_refused_before_covering_within_budget() {
     let mut s = Session::default();
@@ -717,7 +720,7 @@ fn an_internal_divider_rail_is_refused_before_covering_within_budget() {
     });
     assert!(!spent, "rail admission exhausted the operation budget");
     let error = answer.unwrap_err().to_string();
-    assert!(error.contains("a guide rail crosses a section's plane away from its curves: a rail has to pass through every section"), "{error}");
+    assert!(error.contains("guide rail 3 crosses section 1's plane 2.828 mm from its curves"), "{error}");
 }
 
 /// The half nose of #7746, as reported: six sections on XZ (y = 0 to 128), each a line along the

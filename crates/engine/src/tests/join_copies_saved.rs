@@ -952,6 +952,9 @@ fn a_wheel_0_71_0_saved_again_without_asking_names_the_step_to_check() {
 /// `pattern-splits-two-0.71.0.sc`, made in 0.71.0: a pattern splits two bodies at once, which that build
 /// stores no record for, and B is moved 30 up after it. It stores one for the joins before the pattern, so the
 /// pattern is its own, and nothing is to be checked: B is the post at 110 that moved, as saved.
+///
+/// Test change (r45): the port says of any design saved on solidcore that it is rebuilt on scx, which is
+/// left out here. Nothing else may be said.
 #[test]
 fn a_pattern_0_71_0_split_two_bodies_with_opens_with_nothing_to_check() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-splits-two-0.71.0.sc");
@@ -960,7 +963,9 @@ fn a_pattern_0_71_0_split_two_bodies_with_opens_with_nothing_to_check() {
         if window {
             s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         }
-        assert!(run(&mut s, "doc.open", json!({"path": path})).get("warnings").is_none(), "window {window}");
+        let reply = run(&mut s, "doc.open", json!({"path": path}));
+        let said: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(said.iter().all(|w| w.starts_with("This design was built on the kernel route")), "window {window}: {said:?}");
         assert_eq!(s.settle_recheck(true), Vec::<String>::new(), "window {window}");
         let pattern = s.doc.features.iter().find(|f| f.name == "Pat").unwrap();
         let before: Vec<bool> =

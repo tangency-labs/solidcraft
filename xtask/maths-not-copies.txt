@@ -9,6 +9,7 @@ crates/doc/src/forms/support.rs:BoundarySupport::at a point and tangent of the k
 crates/dynamics/src/loads.rs:unit a vector made unit, or itself where it has no direction (main, c28); scx-surface extend uniform unit encloses a vector over its length in intervals and is private: different maths
 crates/engine/src/cmd/construct.rs:plane_square_to_line the command handler over plane_of_picks, not the datum maths (audit c13 2.10)
 crates/engine/src/cmd/section.rs:arr a vector as a reply gives it, a negative zero made plain (main, c28); scx-surface spine_skin arr is a private type conversion
+crates/engine/src/version_compare.rs:key a point's three numbers as bits, a map key with -0 and +0 made one (main, c33); scx-algo loop_flatten Places::key is a private index of a place: different
 crates/feature-forms/src/mirror_plane.rs:SymmetryMap::distance name-only: a point's distance from a symmetry's mirror plane or circular axis (main #32327); scx-surface blend exact SpindleRound::distance is a point's distance from a spindle round's tube circle (scx coordinator ruling 2026-12-20, solidcorex agreed: different maths, no row needed)
 crates/feature-route/src/lean_wall.rs:GuideProfile::clearance a cable's clearance from its guide's profile, three pieces of wall asked in turn (main, c30); scx-surface drop_fit Foot::clearance is a fitted drop's own: different maths
 crates/feature-route/src/lean_wall.rs:GuideProfile::point a point along a guide's profile, a line, a quarter turn and a line by one length (main, c30); scx-curve Circle::point is a circle's point at an angle: different maths
@@ -24,11 +25,16 @@ crates/geom/src/drawing_break.rs:BreakMap::normal a getter: the cut's unit norma
 crates/geom/src/paper/cubic_pieces.rs:cubic_pieces a conic or high Bezier as cubics with a proved bound; scx_curve::cubic::cubic_pieces is a cubic's chord standing (audit c13 2.36)
 crates/io/src/formats/osd.rs:vec3 a file's three single-precision numbers as a point (a type conversion, no maths; main, c30); scx-nurbs proportion vec3 is another private conversion
 crates/kernel/src/cage_profile.rs:turn the angle between two directions of any length, by atan2 (main's cad-geom cage_profile, c25); scx-nurbs-surface constants::turn is private and reads unit vectors by acos: no public scx item to call (row to ask)
+crates/math/src/affine.rs:distance_along hands main's argument order to vector::distance_along (main, c33): no maths of its own
+crates/math/src/analytic.rs:unit a normal's unit vector, z where the point is on the axis or centre (main, c33); scx-surface extend uniform unit encloses a vector over its length in intervals and is private: different maths
+crates/math/src/arc_bands.rs:ArcBand::holds whether a point lies between a band's two arcs (main, c33); scx-surface seeded Cell::holds is a private search cell's: different maths
 crates/math/src/label_place.rs:segments_meet whether two drawn label lines cross or touch (main's cad-geom label_place, c28), parallel lines apart told by their ends; scx-planar cell_grid segments_meet is private and counts collinear segments apart as meeting: no public scx item to call (row to ask)
 crates/math/src/narrow_bump.rs:FlatSide::off a point's signed distance off a flat side's plane (main #36536, c30); scx-surface rail ValleyLune::off is a ball's miss of a fold line: different maths
 crates/math/src/plane_geom.rs:FlatOutline::centre name-only: a flat outline's box centre; scx-forms-model Cell::centre is a subdivision cell's limit point (scx coordinator ruling 2026-12-19: different maths, no row needed)
 crates/math/src/symmetry.rs:MirrorPlane::normal the plane's stored unit normal (an accessor; the plane is made by scx_num Affine::reflection and length_and_unit); scx_nurbs_surface collapse PoleNormalRead::normal reads a surface's normal at a pole (PF5430 in r1051)
 crates/math/src/text_corner.rs:TextHullPoint::mid the middles of a point's two enclosing intervals (main, c30); scx-num Extent2d::mid is a box's middle: other types
+crates/math/src/vec.rs:Vec3::unit hands a vector to UnitVec3::new, a type's constructor (main, c33); scx-algo datum_system Way::unit is a private way of a datum
+crates/render/src/glass_model.rs:direction checks a ray direction with unit_direction and gives the glass model's own error (main, c33): no maths of its own
 crates/ui-egui/src/failure_marker.rs:v3 builds a solidcraft_values::Vec3 from a FailureLocation's [f64; 3] (a type conversion, no maths); scx_surface nurbs_hits v3 turns an interval vector into an array (failure marker, r1051)
 crates/ui-egui/src/sketch_move_ui.rs:Pose::at name-only: a sketch-move pose's pivot plus translation; scx-forms-model cage::pull Walk::at is a pull walk's current point (scx coordinator ruling 2026-12-19: different maths, no row needed)
 crates/weld-curved/src/lib.rs:Hull::holds whether a point may lie in a part's box or round (main #35311, c23); scx-algo Ball::holds is a ball's rounding-aware containment: different maths

@@ -829,6 +829,24 @@ fn names_at(bodies: &[&ModelBody], r: &Follow<'_>, at: Vec3, edge: bool, exactly
     Some(on)
 }
 
+/// The piece of an edge that the pick `r`, saved on solidcore, is of, where its number gives another
+/// one (`now`) that its point is not on (decision 192): the one edge the point is on, if that is a
+/// piece of the same edge. `None` where the point agrees with the number, or tells nothing.
+fn sibling_at_point(states: &States<'_>, r: &Follow<'_>, now: &Now) -> Option<String> {
+    let given = match now {
+        Now::Kept => r.name,
+        Now::Named(given) => given,
+        Now::PickAgain | Now::Wait => return None,
+    };
+    let owners: Vec<&ModelBody> = states.own.bodies.iter().filter(|b| (r.owner)(b)).collect();
+    if owners.is_empty() || owners.iter().any(|b| b.body.is_mesh()) || states.spoilt(r) {
+        return None;
+    }
+    let mut on = names_at(&owners, r, r.at?, true, false)?.into_iter();
+    let (at_point, None) = (on.next()?, on.next()) else { return None };
+    (at_point != given && strip_edge_piece(&at_point) == strip_edge_piece(given)).then_some(at_point)
+}
+
 /// Whether the edge or face called `now`, that the point of `r` is on, may be what the last of the
 /// features `wanted` made: no later one made it, and that one did, or it was not there before (a
 /// dome's faces are pieces of the wall it stands on here, and its own on solidcore).
@@ -1442,11 +1460,14 @@ fn rewrite(
         // The names the feature has from before format 52 of the caps of two-sided extrudes: the
         // number of one says which cap it is, the lower first ([`crate::old_cap_names`]).
         let old_caps: Vec<String> = doc.features.get(index).map(|f| f.old_cap_names.clone()).unwrap_or_default();
+        // An extrude that is suppressed has its caps with everything switched on.
+        let two_caps = |part: &str| {
+            let in_state = |st: &ModelState| st.bodies.iter().any(|b| shares_cap_name(b, part));
+            in_state(&state) || others().iter().any(|st| in_state(st))
+        };
         let names_old_cap = |name: &str| {
             !old_caps.is_empty()
-                && split_top_level_bars(strip_edge_number(name))
-                    .into_iter()
-                    .any(|part| old_caps.iter().any(|old| old == part) && state.bodies.iter().any(|b| shares_cap_name(b, part)))
+                && split_top_level_bars(strip_edge_number(name)).into_iter().any(|part| old_caps.iter().any(|old| old == part) && two_caps(part))
         };
         // The names with a number first: a pick of the wall's own name is a seam's piece beside one.
         let beside = std::cell::Cell::new(false);
@@ -1504,6 +1525,9 @@ fn rewrite(
             {
                 seams.found.borrow_mut().insert(strip_edge_piece(&bare));
             }
+            // The kernels number the pieces of an edge differently: the point says which was picked.
+            let sibling = || pick.at.filter(|_| set == 0 && !certified && !told_face(&bare)).and_then(|_| sibling_at_point(&states, &pick, &now));
+            let now = sibling().map_or_else(|| now.clone(), Now::Named);
             // A face whose number says nothing is still the one its point is on.
             let place = set == 0 && !certified && told_face(&bare) && (by_place(&bare) || (asks_where && piece_of_a_blend(&bare)));
             let now = if now == Now::PickAgain && place { under_point(&states, &pick, &places, false) } else { now };

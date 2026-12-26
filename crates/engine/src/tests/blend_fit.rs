@@ -3274,6 +3274,12 @@ fn a_pin_left_floating_by_a_round_saved_by_0_69_0_is_said_and_rebuilds_joined() 
 /// the round takes off a bare step, `(int_0^0.6 + 0.4 x 0.2) x 10` where `int` is of the drop
 /// `1 - sqrt(1 - u^2)`: 4018.867506. The notch was the triangle past the wall between the floor's
 /// 0.05 clearance and the line at 45 degrees out 0.1 from the foot, and up: 0.007678 more.
+///
+/// Test change (r45, behaviour decision 125): the round leaves a peg that stands through it whole. The
+/// peg is 1 wide along the edge and 0.1 high, 0.05 to 0.15 over the floor, and is bare from the round
+/// to the wall. At the height `h` over the floor the round is `1 - sqrt(1 - t^2)` with `t = 0.8 + h`
+/// in from the wall, so the peg shows `1 - sqrt(1 - t^2)` of itself there: over its height, 0.1 less
+/// the integral of `sqrt(1 - t^2)` from 0.85 to 0.95.
 #[test]
 fn a_round_saved_by_0_70_0_that_notched_a_peg_is_said_and_rebuilds_whole() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-past-step-peg-0.70.0.sc");
@@ -3286,7 +3292,8 @@ fn a_round_saved_by_0_70_0_that_notched_a_peg_is_said_and_rebuilds_whole() {
     assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     run(&mut opened, "edit.undo", json!({}));
     let dropped = |u: f64| u - 0.5 * (u * (1.0 - u * u).sqrt() + u.det_asin());
-    let want = 4020.05 - 10.0 * (dropped(0.6) + 0.4 * 0.2);
+    let shown = dropped(0.95) - dropped(0.85);
+    let want = 4020.05 - 10.0 * (dropped(0.6) + 0.4 * 0.2) + shown;
     let got = volume(&mut opened);
     assert!((got - want).abs() < 1e-6, "{got}, not {want}");
 }

@@ -1568,6 +1568,16 @@ Each entry says:
 - **Decided:** Tangent as the default, Follow as an option that fails where it can't, and no automatic choice: Brett, 2026-12-23 (chat, D120). That a saved round without the choice follows, and so do rounds without a Fillet: the coordinators of scx and of this port, 2026-12-25, not Brett.
 - **Tests:** engine `a_round_over_a_log_ends_on_its_tangent_plane_or_follows_it_as_asked`, `a_round_over_a_cone_says_that_it_follows_it`; kernel `map_on_threads_carries_the_round_end_scope`; UI `a_fillets_curved_end_row_maps_to_curved_end`.
 
+### 184. The search for a smaller size stops when the size isn't the cause (APP-106)
+- **The case:** a chamfer or round is refused, and SolidCraft builds up to 22 smaller ones to name a size that works, or to use it with "Reduce".
+- **Before:** where every size failed for the same reason, all 22 were built. One design took over 200 s to show its error.
+- **Now:** if nothing has been built and eight sizes in a row fail for the same reason, and that reason isn't "too large", the search ends. The message says how many sizes were tried and the smallest.
+- **The price:** the eighth size is about an eleventh of the one asked. A smaller one that would build is no longer found after eight such failures.
+- **Not changed:** refusals as too large are searched as before, and no clock is read, so the result is the same on every computer.
+- **Also:** Fillet's "Reduce" now searches after a refusal that names no size too, so some rounds that failed are built smaller, with the note that says so.
+- **Decided:** this port, 2026-12-26.
+- **Tests:** kernel `failures_for_one_cause_that_is_not_the_size_end_the_search`, `a_band_of_sizes_that_build_between_failures_is_found`.
+
 ### 185. What main's newer features need from scx and scx doesn't have yet is refused by name
 - **Numbers:** 183 is APP-104 and 184 is APP-106; their entries come with their own branches.
 - **The case:** SolidCraft main d917cbe37f has features whose maths is new in solidcore and not in scx yet. Their commands, dialogs and saved form are in this port.
@@ -1615,3 +1625,27 @@ Each entry says:
 - **Not taken:** another copy's edge that lies under the saved point after the copies were moved apart, and a face that is no copy (a patterned hole's rim on its plate).
 - **Decided:** this port, 2026-12-26 (picks carry the user's intent).
 - **Tests:** engine `an_edge_of_a_stacked_copy_saved_with_the_lower_copys_wall_is_found_at_its_point`, `a_patterned_holes_edge_saved_on_a_piece_of_its_wall_is_found_when_the_wall_is_whole`.
+
+### 190. Two rounds on a step lower than both: the top edge's round keeps its place (scx PF9073, Brett's D165)
+- **The case:** one fillet of both long edges of a step whose height is less than the two radii together.
+- **Before (main):** with equal radii the pair moved together, each a little, to meet on the step's wall. Unequal radii were refused.
+- **Now:** the round on the top edge stands where it would alone, and the foot's round moves in to touch it, whatever the order of the picks. Where the floor is too narrow for the foot's round there, the foot's keeps its place and the top one moves, as before, with a notice.
+- **Example:** radii 1 and 1, a step 0.5 high whose tread is 0.97 wide: 272.257234 mm³, was 275.642780.
+- **Saved designs:** one saved with the pair option can come out differently. It then opens with its saved body kept and says so.
+- **Not covered:** a step that ends where another picked edge meets it at an angle. That is refused as before, nearly always.
+- **Decided:** Brett, 2026-12-25 (D165).
+- **Tests:** engine `riser_rounds_on_a_narrow_tread_build_after_the_ordinary_path_refuses`, `riser_rounds_reduced_by_0_69_0_stay_reduced`, `riser_rounds_on_planar_treads_consume_the_riser`.
+
+### 191. A STEP shell whose faces all point into the material is turned right as the file is read
+- **The case:** a solid in a STEP file whose outer shell has every face turned round. It bounds no other shell, so its material can only be inside it.
+- **Before (main):** the shell kept its direction and counted as negative volume. Two boxes of 500 and 700 mm³ in one solid, the first turned round, read as 200 mm³.
+- **Now:** the shell is turned, and the two boxes are 1200 mm³. The import doesn't mention it, because many files write a hollow's shell in either direction and mean the same.
+- **Decided:** scx's coordinator, 2026-12-26.
+- **Tests:** engine `a_shell_written_inside_out_is_read_the_right_way_out`.
+
+### 192. A pick on one piece of a parted edge, saved on solidcore, goes by its point where the number disagrees
+- **The case:** later features part one edge into several pieces: three small bosses cut a big boss's foot into arcs. solidcore and scx number the pieces differently, so the saved number can name another piece here.
+- **Before:** the number won. A round picked on three arcs came to two, and the third stayed sharp (136546.169 mm³ for 136550.050). The opened design said it came out differently.
+- **Now:** as the design opens, a pick whose saved point is not on the piece its number gives, but on exactly one other piece of the same edge, is given that piece's name. If the point is on no piece, or on two, nothing changes. Designs saved on scx keep their names.
+- **Decided:** this port, 2026-12-26 (picks carry the user's intent).
+- **Tests:** engine `a_reduced_round_of_part_of_a_foot_saved_by_0_70_0_is_still_reduced_when_edited`.

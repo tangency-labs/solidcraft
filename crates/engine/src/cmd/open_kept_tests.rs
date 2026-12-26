@@ -2037,9 +2037,6 @@ fn a_configuration_that_leaves_an_older_versions_copy_out_still_does() {
 
 /// Two designs made in 0.70.0 with a Form feature, which 0.69.2 can't read, opened, changed (the
 /// body moved up 5 mm; the body renamed) and saved in 0.69.2.
-///
-/// Test change (scx port, decision 180): the copy is left out only where the rebuilt body is proved the
-/// same. This expects the comparison to leave the Form body undecided: the kept one stays, with its features.
 #[test]
 fn a_design_that_went_through_0_69_2_has_its_form_body_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -2055,12 +2052,12 @@ fn a_design_that_went_through_0_69_2_has_its_form_body_once() {
             assert!(now.len() == 1 && now[0].0 == name && (now[0].1 - 6282.547).abs() < 0.01, "{now:?}: {said}");
             let low = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
             assert!((low - bottom).abs() < 1e-6, "{file}: {low}");
-            assert!(s.doc.find_feature("Body1 Saved Model").is_some() && s.kept_as_saved().iter().all(|k| k.remove.is_some()), "{said}");
+            assert!(s.doc.find_feature("Body1 Saved Model").is_none() && said.contains(&format!("Form1 builds {name} again")), "{said}");
             // Saved and opened again: still one, with nothing more to say.
             let again = dir.path().join(format!("again-{file}"));
             s.execute("file.save", &json!({"path": again})).unwrap();
             for (other, said) in opened_both_ways(&again) {
-                assert!(volumes(&other).len() == 1 && !said.contains("builds again now"), "{said}");
+                assert!(volumes(&other).len() == 1 && !said.contains("again, which"), "{said}");
             }
         }
     }

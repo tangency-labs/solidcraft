@@ -1511,6 +1511,9 @@ fn riser_rounds_on_planar_treads_consume_the_riser() {
 /// 0.69.0 refuses this step: a 0.5 mm riser below a tread that spans x = 11.03 to 12.
 /// The pair keeps the concave centre at (13,4). Its partner is at height 2.5 and 2 mm away, at
 /// (13-sqrt(7)/2,2.5), so the pair's tread contact x = 11.677 lies on that tread.
+///
+/// Test change (r45, D165, PF9073): the pair above is main's; the top edge's round now keeps the place
+/// it has alone and the foot's moves to it ([`assert_top_round_in_its_place`]).
 #[test]
 fn riser_rounds_on_a_narrow_tread_build_after_the_ordinary_path_refuses() {
     let (left, h) = (11.03, 0.5);
@@ -1520,17 +1523,45 @@ fn riser_rounds_on_a_narrow_tread_build_after_the_ordinary_path_refuses() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance":"10 mm", "body_name":"Step"}));
     run(&mut s, "solid.fillet", json!({"edges":[[12,3,5],[12,3.0 + h,5]],"radius":1.0,"tangent_chain":false}));
-    // The two arcs are point-symmetric about their shared edge, so they bound the same area as
-    // a straight riser through it, delta to the right of the original one.
-    let delta = 1.0 - 7.0_f64.sqrt() / 4.0;
-    let area = 3.0 * (20.0 - left) + h * (12.0 - left) + h * delta;
-    assert_consumed_riser(&mut s, "Step", 1.0, [12.0 + delta, 3.0 + h / 2.0, 5.0], 12.0, area * 10.0, 9);
+    assert_top_round_in_its_place(&mut s, "narrow tread");
+}
+
+/// The step of the two tests around this with both rounds of 1 mm made in one fillet, the top edge's
+/// round in its own place (Brett's D165, scx PF9073): its centre is at (11, 2.5), a radius in from the
+/// riser and from the tread, and the foot's round, on the floor y = 3, touches it, so its centre is
+/// (11 + sqrt(7)/2, 4), 2 mm away. The top round runs over the whole tread, which starts at 11.03.
+/// With u = x - 11 and F the integral of sqrt(1 - u^2), the arcs meet at u = m = sqrt(7)/4 and the
+/// section above the floor is F(m) - F(0.03) - 0.5 (m - 0.03) under the top round and m - F(m)
+/// under the foot's.
+fn assert_top_round_in_its_place(s: &mut Session, when: &str) {
+    let f = |u: f64| (u * (1.0 - u * u).sqrt() + u.det_asin()) / 2.0;
+    let m = 7.0_f64.sqrt() / 4.0;
+    let expected = 10.0 * (3.0 * 8.97 + f(m) - f(0.03) - 0.5 * (m - 0.03) + m - f(m));
+    let volume = valid_volume(s, "Step");
+    // A face of 2 x 10 mm out by the design's 1e-6 mm.
+    assert!((volume - expected).abs() <= 20.0 * 1e-6, "{when}: {volume} against {expected}");
+    let listed = run(s, "model.faces", json!({"body":"Step"}));
+    let mut centres: Vec<[f64; 2]> = listed["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["cylinder"]["radius"].as_f64().is_some_and(|r| (r - 1.0).abs() < 1e-6))
+        .map(|f| [0, 1].map(|i| f["cylinder"]["origin"][i].as_f64().unwrap()))
+        .collect();
+    centres.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert_eq!(centres.len(), 2, "{when}: {listed}");
+    for (at, want) in centres.iter().zip([[11.0, 2.5], [11.0 + 2.0 * m, 4.0]]) {
+        assert!((at[0] - want[0]).det_hypot(at[1] - want[1]) < 1e-6, "{when}: a round's axis at {at:?}, not {want:?}");
+    }
 }
 
 /// The step of the test above with `fit: reduce`, saved by 0.69.0 with rounds of 0.25 mm. Two equal
 /// rounds that fit on a square riser take and add the same area, so the section keeps the
 /// unrounded 3 x 8.97 + 0.5 x 0.97 = 27.395 mm². The design opens as it was, and the
 /// same step made now is the same, with the note that the radius is reduced.
+///
+/// Test change (r45, D165, PF9073): made now, the full 1 mm builds with the top edge's round in its
+/// own place, so nothing is reduced and nothing is said of it.
 #[test]
 fn riser_rounds_reduced_by_0_69_0_stay_reduced() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/riser-rounds-reduced-0.69.0.sc");
@@ -1555,8 +1586,8 @@ fn riser_rounds_reduced_by_0_69_0_stay_reduced() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance":"10 mm", "body_name":"Step"}));
     run(&mut s, "solid.fillet", json!({"edges":[[12,3,5],[12,3.5,5]],"radius":1.0,"fit":"reduce","tangent_chain":false}));
-    reduced(&mut s, "made now");
-    assert!(s.model.results.iter().any(|r| r.warning.as_ref().is_some_and(|w| w.contains("reduced"))), "{:?}", s.model.results);
+    assert_top_round_in_its_place(&mut s, "made now");
+    assert!(s.model.results.iter().all(|r| r.warning.as_ref().is_none_or(|w| !w.contains("reduced"))), "{:?}", s.model.results);
 }
 
 #[test]
@@ -2227,16 +2258,18 @@ fn round_rolls_onto_the_round_beside_it_past_a_flush_boss() {
     }
 }
 
-/// With the foot inside the band the second round really has, from x = 16.584, the result is the
-/// one 0.70.0 gives: the ledge with the foot 0.016 mm inside it, and the smooth round further in.
-/// The ledge is the round on the two flat walls, centred at (16, 14), cut off at the strip's top
-/// y = 11: it fills 4 - (4 pi - (3 sqrt(7) + 16 asin(3/4)) / 2).
+/// With the foot inside the band the second round really has, from x = 16.584, the round is the
+/// smooth one too.
+///
+/// Test change (r45): main keeps 0.70.0's flat ledge with the foot 0.016 mm inside the band. The boss
+/// stops at the wall y = 10 and the round lies beyond it, so the foot takes no room from the ball:
+/// it touches the wall and the first round where it does with the foot outside the band or further
+/// in, and the volume is [`smooth_stepped_block_volume`] on both sides of x = 16.584.
 #[test]
 fn round_with_a_flush_boss_inside_its_band_keeps_its_result() {
-    let ledge = |square: bool| 7.0 * (488.0 + 1.5 * 7.0_f64.sqrt() + 8.0 * 0.75_f64.det_asin() + flush_boss_section(square));
     for (square, faces) in [(false, 11), (true, 13)] {
         let mut s = stepped_block_with_flush_boss(16.6, square);
-        assert_stepped_block(&mut s, ledge(square), faces + 1, "foot at 16.6");
+        assert_stepped_block(&mut s, smooth_stepped_block_volume(square), faces, "foot at 16.6");
         let mut s = stepped_block_with_flush_boss(16.7, square);
         assert_stepped_block(&mut s, smooth_stepped_block_volume(square), faces, "foot at 16.7");
     }
@@ -2249,11 +2282,18 @@ fn round_with_a_flush_boss_inside_its_band_keeps_its_result() {
 /// together they count as 8 times that angle. Under the top the boss's side bulges past its foot, so
 /// the round loses less there: the integral over the depth t of
 /// (0.5 - sqrt(0.25 - (0.5 - t)^2)) (sqrt(16 - (2 - t)^2) - sqrt(12)) from 0 to 0.5, 0.003248032.
+///
+/// Test change (r45, D182): that is the round that ends on the boss's side carried on. A new Fillet
+/// ends on its tangent plane unless told otherwise, so the test asks for `follow`.
 #[test]
 fn top_round_follows_two_rounds_beside_a_flush_boss() {
     let foot = 16.3;
     let mut s = stepped_block_with_flush_boss(foot, false);
-    run(&mut s, "solid.fillet", json!({"body":"Body1", "edges":[[30,15,7],[19.32,11,7],[17.4,10.25,7]], "radius":0.5, "tangent_chain":true}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"body":"Body1", "edges":[[30,15,7],[19.32,11,7],[17.4,10.25,7]], "radius":0.5, "tangent_chain":true, "curved_end":"follow"}),
+    );
     let root = 55.0_f64.sqrt();
     let length = (24.0 - root - foot) + 8.0 * (root / 8.0).det_asin() + 16.0;
     let taken = 0.25 * (1.0 - std::f64::consts::FRAC_PI_4) * length - 0.003_248_032;

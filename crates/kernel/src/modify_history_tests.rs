@@ -489,20 +489,19 @@ fn transform_face_tracks_the_retrimmed_cap_and_the_stationary_floor() {
 }
 
 /// DM-1.1 (tangency-labs/solidcraft#16449): the top of the 40 x 30 x 20 block moved down 25 is
-/// refused, and the words say where: the 20 long side edges close at 20 / 25 = 80 % of the
-/// move, 20 mm of the 25 mm, at a corner of the block halfway up (z = 10).
+/// refused.
+///
+/// Test change (r45): main names the edge that closes first and how far the move gets (20 mm of the
+/// 25). scx says that the face moves past the far side and leaves nothing, as it does for Offset
+/// Face ([`a_face_moved_past_the_far_side_is_refused_unless_another_lump_is_left`]). 19.999 is taken.
 #[test]
-fn transform_face_refusal_names_the_edge_that_closes_and_how_far_the_move_gets() {
+fn transform_face_past_the_far_side_says_that_nothing_would_be_left() {
     let b = cube();
     let top = Vec3::new(20.0, 15.0, 20.0);
     let e = crate::transform_face(&b, top, Vec3::Z * -25.0, top, Vec3::Z, 0.0).unwrap_err().to_string();
-    // the enclosure's low end is within 25 * 1e-9 below 20, so the bound reads 19.999999 or 20
-    assert!(
-        e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 19.999999 mm keeps it)")
-            || e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 20 mm keeps it)"),
-        "{e}"
-    );
-    assert!(e.contains(", 10), between faces "), "{e}");
+    assert!(e.contains("the face moves onto or past the far side, so nothing of the body would be left"), "{e}");
+    let thin = crate::transform_face(&b, top, Vec3::Z * -19.999, top, Vec3::Z, 0.0).unwrap();
+    assert!((thin.measured_volume().unwrap() - 40.0 * 30.0 * 0.001).abs() < 1e-6);
 }
 
 #[test]
@@ -838,8 +837,15 @@ fn a_drafted_or_turned_floor_through_the_underside_is_refused() {
 /// drafted walls is refused; the same moves with nothing under the floor build. A closed hollow
 /// (a ball of radius 1.5) that the floor passes whole is part of the pocket then, and gone: the
 /// floor 4.5 lower at z 0.5 leaves 60000 - 14 x 10 x 19.5 (#37378).
+///
+/// Test change (r45): main refuses the two moves past the bore. scx builds them, and what they leave
+/// is plain: the floor ends wholly under the bore (z 1.5 to 3.5), so the pocket goes down to it and
+/// the bore opens into the pocket on both sides, `π` in section over the length outside the pocket.
+/// Turned 2 degrees about its middle line at z 0.8, the floor takes `14 x 10 x 19.2`, and 46 of the
+/// bore's 60 are left. Drafted 6 degrees about z 20, the pocket is `w(z) = 14 - 2 (20 - z) tan 6`
+/// wide: to z 0.5 it takes `10 x 19.5 x (14 - 19.5 tan 6)`, and `60 - w(2.5)` of the bore is left.
 #[test]
-fn a_floor_turned_or_drafted_past_a_bore_is_refused_and_past_a_hollow_opens_it() {
+fn a_floor_turned_or_drafted_past_a_bore_or_a_hollow_opens_it() {
     let walls = [Vec3::new(17.0, 25.0, 12.0), Vec3::new(31.0, 25.0, 12.0)];
     let bore = cylinder(Vec3::new(-1.0, 25.0, 2.5), Vec3::X, 1.0, 62.0).unwrap();
     let bored = boolean(&pocketed(), &bore, BoolOp::Cut).unwrap().unwrap();
@@ -848,9 +854,13 @@ fn a_floor_turned_or_drafted_past_a_bore_is_refused_and_past_a_hollow_opens_it()
     let hollow = boolean(&pocketed(), &ball, BoolOp::Cut).unwrap().unwrap();
     let floor = Vec3::new(24.0, 25.0, 5.0);
     let moved = |b: &Body, by: f64, turn: f64| crate::transform_face(b, floor, Vec3::Z * by, floor, Vec3::Y, turn.to_radians());
-    for (b, by, turn) in [(&bored, -4.2, 2.0), (&draft(&bored), -4.5, 0.0)] {
-        let e = moved(b, by, turn).map(|r| r.measured_volume()).unwrap_err().to_string();
-        assert!(e.contains("the face would pass through another face of the body"), "{by} {turn}: {e}");
+    let lean = 6_f64.to_radians().det_tan();
+    let drafted = 60000.0 - 10.0 * 19.5 * (14.0 - 19.5 * lean) - std::f64::consts::PI * (60.0 - (14.0 - 35.0 * lean));
+    for (b, by, turn, want) in [(&bored, -4.2, 2.0, 60000.0 - 14.0 * 10.0 * 19.2 - std::f64::consts::PI * 46.0), (&draft(&bored), -4.5, 0.0, drafted)]
+    {
+        let opened = moved(b, by, turn).unwrap();
+        assert!(opened.validity().is_empty(), "{by} {turn}: {:?}", opened.validity());
+        assert!((volume(&opened) - want).abs() < 1e-6, "{by} {turn}: {} not {want}", volume(&opened));
     }
     let past = volume(&moved(&hollow, -4.5, 0.0).unwrap());
     let want = 60000.0 - 14.0 * 10.0 * 19.5;

@@ -5338,15 +5338,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A window's cut that the check refuses is tried again beside the window, not by the frame
-    /// that settles the check: that frame evaluates nothing, and a later one takes what was made.
+    /// A window's cut that the check refuses is refused at the first settle, by one evaluation: it is
+    /// not built a second time, neither here nor beside the window.
     ///
-    /// Test change (scx port, docs/scx-behaviour-decisions.md "A STEP part whose gaps exceed the
-    /// file's stated accuracy imports as a usable solid"): the part is the block `[0, 10]^3` with a
-    /// slit in its top, which the check still fails once imported, and the cut is at its far corner,
-    /// away from the slit; main's block reads valid here, so nothing refused its cut.
+    /// Test change (scx port, decision 16): main builds a refused feature again certified, and beside
+    /// a window it does so on another thread, which this test followed. scx's proofs that pick a
+    /// branch run either way, so a second build could only be refused again, and none is made. The
+    /// part is the block `[0, 10]^3` with a slit in its top, which the check fails once imported, and
+    /// the cut is at its far corner, away from the slit; main's block reads valid here, so nothing
+    /// refused its cut.
     #[test]
-    fn a_windows_refused_cut_is_tried_again_beside_the_session() {
+    fn a_windows_refused_cut_is_refused_without_a_second_try() {
         let dir = std::env::temp_dir().join(format!("solidcraft-retry-beside-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("block.step");
@@ -5355,9 +5357,7 @@ mod tests {
             let mut s = Session::default();
             assert!(!s.doc.certify_geometry);
             let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
-            let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
             let block = r["created_bodies"][0].clone();
-            s.model.result(id).and_then(|f| f.import_report.clone()).expect("the import's check").settled().expect("the check ends");
             s.set_background_checks(true);
             run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [5, 5, 5], "operation": "cut", "targets": [block]}));
             if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
@@ -5366,18 +5366,10 @@ mod tests {
             assert!(s.model.checking_features(), "the cut's check runs beside the window");
             assert!(s.model.settle_feature_checks(true), "it refuses the cut");
             let before = s.evaluations;
-            assert!(!s.settle_feature_checks(false), "this frame only starts the second try");
-            let began = std::time::Instant::now();
-            loop {
-                assert!(s.evaluations == before && s.model.checking_features(), "nothing is evaluated here while it runs");
-                if s.settle_feature_checks(false) {
-                    break;
-                }
-                assert!(began.elapsed().as_secs() < 300);
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            assert!(!s.model.checking_features() && !s.settle_feature_checks(false), "it is not tried without end");
-            let error = s.model.results.last().and_then(|r| r.error.clone()).expect("the certified try is refused too");
+            assert!(s.settle_feature_checks(false), "this frame shows the refusal");
+            assert_eq!(s.evaluations, before + 1, "by one evaluation");
+            assert!(!s.model.checking_features() && !s.settle_feature_checks(false), "it is not tried again");
+            let error = s.model.results.last().and_then(|r| r.error.clone()).expect("the cut is refused");
             assert!(error.contains("check refuses the result"), "{error}");
         });
         let _ = std::fs::remove_dir_all(&dir);

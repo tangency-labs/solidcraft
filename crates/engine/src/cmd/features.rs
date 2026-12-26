@@ -11754,6 +11754,10 @@ mod corner_tests {
     /// half a turn build the body the same fillet asked directly at the moved corners builds,
     /// both for a Setback picked under Auto and for an Auto picked under Setback (which differ:
     /// the pick is not lost on the copy).
+    ///
+    /// Test change (r45, D162, PF8801): the set-back patch is fitted, so the copy turned half a turn and
+    /// the one made there may differ within the design's 1e-6 mm: over a patch no larger than 10 x 10 mm,
+    /// 1e-4 mm³. A lost style changes the body by more than 3 mm³.
     #[test]
     fn pattern_copies_move_their_corner_styles_with_their_edges() {
         let corner = [15.0, 15.0, 15.0];
@@ -11795,9 +11799,9 @@ mod corner_tests {
                 p["corner_styles"] = json!([{"vertex": corner, "corner": local}]);
                 run(&mut lost, "solid.fillet", &p);
                 let (m, want, other) = (built(&s, "B").0, built(&direct, "B").0, built(&lost, "B").0);
-                assert!((m.volume - want.volume).abs() < 1e-9 * want.volume, "{command} {global:?}/{local}: {} vs {}", m.volume, want.volume);
-                assert!((m.area - want.area).abs() < 1e-9 * want.area, "{command} {global:?}/{local}: {} vs {}", m.area, want.area);
-                let shows = (other.area - want.area).abs() > 1e-9 * want.area || (other.volume - want.volume).abs() > 1e-9 * want.volume;
+                assert!((m.volume - want.volume).abs() < 1e-4, "{command} {global:?}/{local}: {} vs {}", m.volume, want.volume);
+                assert!((m.area - want.area).abs() < 1e-4, "{command} {global:?}/{local}: {} vs {}", m.area, want.area);
+                let shows = (other.area - want.area).abs() > 1.0 && (other.volume - want.volume).abs() > 1.0;
                 assert!(shows, "{command} {global:?}/{local}: the copy's own style shows: {other:?} vs {want:?}");
             }
         }

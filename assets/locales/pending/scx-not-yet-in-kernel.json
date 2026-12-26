@@ -1,13 +1,4 @@
 {
-  "en": {
-    "diagnostic.face_points_driven": "not supported yet: moving a face's control points by an expression",
-    "diagnostic.sweep_turn_axis_inside": "not supported yet: turning a round body about an axis that runs through it. Move the axis clear of the body.",
-    "diagnostic.sweep_turn_corner": "a tool with a corner on the axis is not turned about it yet; move the axis or the tool so that no corner lies on it",
-    "diagnostic.sweep_turn_gap": "the turn ends so close to its start that the gap between them is too thin to build. Choose a whole turn or a smaller angle.",
-    "diagnostic.sweep_turn_tilted": "not supported yet: a whole turn of a body with a face tilted to the axis. Turn it less than a whole turn.",
-    "diagnostic.tspline_sheets": "not supported yet: T-splines with star points, changed point weights, squares split in two, attached sides, a filled opening or a replaced face",
-    "diagnostic.wire_blend_order": "not supported yet: a 3D blend curve smoother than Tangent. Choose Tangent."
-  },
   "ar": {
     "diagnostic.face_points_driven": "غير مدعوم بعد: تحريك نقاط التحكم في وجه بواسطة تعبير",
     "diagnostic.sweep_turn_axis_inside": "غير مدعوم بعد: تدوير جسم مستدير حول محور يمر عبره. انقل المحور بعيدًا عن الجسم.",
@@ -70,6 +61,24 @@
     "diagnostic.sweep_turn_tilted": "noch nicht unterstützt: eine volle Umdrehung eines Körpers mit einer zur Achse geneigten Fläche. Drehen Sie ihn um weniger als eine volle Umdrehung.",
     "diagnostic.tspline_sheets": "noch nicht unterstützt: T-Splines mit Sternpunkten, geänderten Punktgewichten, in zwei geteilten Quadraten, angebundenen Seiten, einer gefüllten Öffnung oder einer ersetzten Fläche",
     "diagnostic.wire_blend_order": "noch nicht unterstützt: eine 3D-Übergangskurve, die glatter als Tangential ist. Wählen Sie Tangential."
+  },
+  "el": {
+    "diagnostic.face_points_driven": "δεν υποστηρίζεται ακόμη: η μετακίνηση των σημείων ελέγχου μιας έδρας με παράσταση",
+    "diagnostic.sweep_turn_axis_inside": "δεν υποστηρίζεται ακόμη: η περιστροφή ενός στρογγυλού σώματος γύρω από άξονα που το διαπερνά. Μετακινήστε τον άξονα έξω από το σώμα.",
+    "diagnostic.sweep_turn_corner": "ένα εργαλείο με γωνία πάνω στον άξονα δεν περιστρέφεται ακόμη γύρω από αυτόν· μετακινήστε τον άξονα ή το εργαλείο ώστε καμία γωνία να μη βρίσκεται πάνω του",
+    "diagnostic.sweep_turn_gap": "η περιστροφή τελειώνει τόσο κοντά στην αρχή της, που το κενό ανάμεσά τους είναι πολύ λεπτό για να κατασκευαστεί. Επιλέξτε πλήρη περιστροφή ή μικρότερη γωνία.",
+    "diagnostic.sweep_turn_tilted": "δεν υποστηρίζεται ακόμη: η πλήρης περιστροφή ενός σώματος με έδρα κεκλιμένη ως προς τον άξονα. Περιστρέψτε το λιγότερο από μία πλήρη περιστροφή.",
+    "diagnostic.tspline_sheets": "δεν υποστηρίζεται ακόμη: T-splines με αστεροειδή σημεία, αλλαγμένα βάρη σημείων, τετράγωνα χωρισμένα στα δύο, προσαρτημένες πλευρές, γεμισμένο άνοιγμα ή αντικατεστημένη έδρα",
+    "diagnostic.wire_blend_order": "δεν υποστηρίζεται ακόμη: καμπύλη 3D συναρμογής πιο ομαλή από Εφαπτόμενη. Επιλέξτε Εφαπτόμενη."
+  },
+  "en": {
+    "diagnostic.face_points_driven": "not supported yet: moving a face's control points by an expression",
+    "diagnostic.sweep_turn_axis_inside": "not supported yet: turning a round body about an axis that runs through it. Move the axis clear of the body.",
+    "diagnostic.sweep_turn_corner": "a tool with a corner on the axis is not turned about it yet; move the axis or the tool so that no corner lies on it",
+    "diagnostic.sweep_turn_gap": "the turn ends so close to its start that the gap between them is too thin to build. Choose a whole turn or a smaller angle.",
+    "diagnostic.sweep_turn_tilted": "not supported yet: a whole turn of a body with a face tilted to the axis. Turn it less than a whole turn.",
+    "diagnostic.tspline_sheets": "not supported yet: T-splines with star points, changed point weights, squares split in two, attached sides, a filled opening or a replaced face",
+    "diagnostic.wire_blend_order": "not supported yet: a 3D blend curve smoother than Tangent. Choose Tangent."
   },
   "en-GB": {
     "diagnostic.face_points_driven": "not supported yet: moving a face's control points by an expression",

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use scx_brep::FaceId;
 
+use super::kept_json::KeptJson;
 use super::{IDENTITY, M4};
 use crate::body::Body;
 use crate::scx::ScxBody;
@@ -65,7 +66,7 @@ pub(crate) fn closed(brep: &scx_brep::Brep) -> bool {
 
 /// The part of a body solidcore saved as its JSON record (`face_origin`: the file face of each
 /// record face), opened by `scx_import_sc`, healed where its recorded raises allow.
-pub(super) fn legacy_part(record: &serde_json::Value, face_origin: &[u64], sheet: bool) -> Result<Part, String> {
+pub(super) fn legacy_part(record: &KeptJson, face_origin: &[u64], sheet: bool) -> Result<Part, String> {
     let value = tree_of(record, 0).ok_or("the record is not a body record")?;
     let brep = scx_import_sc::record::Brep::from_value(&value).map_err(|e| format!("the record is invalid: {e}"))?;
     brep.validate().map_err(|e| format!("the record is invalid: {e}"))?;
@@ -104,22 +105,22 @@ const MAX_DEPTH: usize = 128;
 
 /// A record's JSON as the value tree `scx_import_sc` reads: objects' keys in ascending order,
 /// integers as integers and every other number a float, as solidcore wrote them.
-fn tree_of(v: &serde_json::Value, depth: usize) -> Option<scx_import_sc::Value> {
+fn tree_of(v: &KeptJson, depth: usize) -> Option<scx_import_sc::Value> {
     use scx_import_sc::Value as V;
     if depth > MAX_DEPTH {
         return None;
     }
     Some(match v {
-        serde_json::Value::Null => V::Null,
-        serde_json::Value::Bool(b) => V::Bool(*b),
-        serde_json::Value::Number(n) => match (n.as_u64(), n.as_i64()) {
+        KeptJson::Null => V::Null,
+        KeptJson::Bool(b) => V::Bool(*b),
+        KeptJson::Number(n) => match (n.as_u64(), n.as_i64()) {
             (Some(u), _) => V::Unsigned(u),
             (None, Some(i)) => V::Negative(i),
             (None, None) => V::Float(n.as_f64().filter(|x| x.is_finite())?),
         },
-        serde_json::Value::String(s) => V::Text(s.clone()),
-        serde_json::Value::Array(a) => V::Array(a.iter().map(|x| tree_of(x, depth + 1)).collect::<Option<_>>()?),
-        serde_json::Value::Object(o) => {
+        KeptJson::Text(s) => V::Text(s.clone()),
+        KeptJson::Array(a) => V::Array(a.iter().map(|x| tree_of(x, depth + 1)).collect::<Option<_>>()?),
+        KeptJson::Object(o) => {
             let mut entries: Vec<(String, V)> = o.iter().map(|(k, x)| Some((k.clone(), tree_of(x, depth + 1)?))).collect::<Option<_>>()?;
             entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             V::Object(scx_import_sc::Object::new(entries)?)

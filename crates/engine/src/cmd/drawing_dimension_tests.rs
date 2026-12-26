@@ -8584,14 +8584,16 @@ fn stop_edge(s: &Session, on: impl Fn(Vec3) -> bool) -> usize {
 /// bottom edge to the half-round top the centre reads 30 and the far side 30 + 20 = 50, and the near
 /// side, z = 10, isn't on the arc. To the hole the near side reads 30 - 5 = 25, the centre 30 and the
 /// far side 30 + 5 = 35; with `R` changed to 8 they read 22, 30 and 38.
+///
+/// Test change (r45): on main the half-round top is two edges, met where the cylinder's wall starts and
+/// ends, and the test picks the right one. scx keeps no such line: the arc is one edge from (0, 30) to
+/// (40, 30).
 #[test]
 fn a_round_edges_near_and_far_sides_are_dimensioned_to() {
     let (mut s, front) = doorstop();
     let up = Vec2::new(0.0, 1.0);
     let from_top_centre = |p: Vec3, radius: f64| (p.dist(Vec3::new(20.0, 0.0, 30.0)) - radius).abs() < 1e-6;
-    // The half-round top is two edges, met where the cylinder's halves join, at (3.6, 41.5) from
-    // the front: the one to the right of there is the one that reaches the top, x = 20.
-    let arc = stop_edge(&s, |p| from_top_centre(p, 20.0) && p.z > 30.0 - 1e-9 && p.x > 3.0);
+    let arc = stop_edge(&s, |p| from_top_centre(p, 20.0) && p.z > 30.0 - 1e-9);
     let hole = stop_edge(&s, |p| from_top_centre(p, 5.0));
     let bottom = stop_edge(&s, |p| p.z.abs() < 1e-9);
     let side = |s: &Session, edge: usize, high: bool| picked_extreme(s, front, "Stop", edge, &[], up, high);
@@ -8646,9 +8648,12 @@ fn x_range(s: &Session, edge: usize) -> [f64; 2] {
 
 /// A half-round top the model splits into two edges is one arc in the drawing, so its far side is
 /// found from either piece (#35223). A block 2 `T` = 40 wide and `H` = 30 high with a round top of
-/// radius `T` = 20 made by joining a cylinder: the arc is split where the cylinder's wall starts and
-/// ends, left of the top. From the bottom edge the far side reads `H` + `T`: 30 + 20 = 50 from each
-/// piece, 35 + 20 = 55 with `H` at 35, and 35 + 25 = 60 with `T` at 25 too.
+/// radius `T` = 20 made by joining a cylinder: the arc is split left of the top. From the bottom
+/// edge the far side reads `H` + `T`: 30 + 20 = 50 from each piece, 35 + 20 = 55 with `H` at 35, and
+/// 35 + 25 = 60 with `T` at 25 too.
+///
+/// Test change (r45): on scx the join leaves the arc whole, so the test splits the round wall itself, at
+/// x = 4. That is left of the top, x = `T`, for both values of `T`.
 #[test]
 fn a_split_arcs_far_side_is_dimensioned_to_from_either_piece() {
     let mut s = Session::default();
@@ -8658,6 +8663,7 @@ fn a_split_arcs_far_side_is_dimensioned_to_from_either_piece() {
     run(&mut s, "solid.box", json!({"length": "2*T", "width": 10, "height": "H", "body_name": "Stop"}));
     let top = json!({"radius": "T", "height": 10, "base": ["T", 0, "H"], "axis": "Y", "operation": "join", "targets": ["Stop"]});
     run(&mut s, "solid.cylinder", top);
+    run(&mut s, "solid.split_face", json!({"body": "Stop", "faces": [[20, 5, 50]], "plane": {"origin": [4, 0, 0], "normal": [1, 0, 0]}}));
     let (mut s, front) = drawn_from_the_front(s);
 
     let arcs = top_arcs(&s);

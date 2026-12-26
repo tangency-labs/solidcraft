@@ -181,13 +181,18 @@ fn hole_drilled() -> f64 {
 /// points make the chamfer's face. These are the volumes between it and the two faces, below the
 /// top at `z = 15`, integrated round the hole from that alone, not read from a build. The rim runs
 /// on past the slanted face's edge until the chamfer is above the top.
-const TAKEN_1_444: f64 = 25.834;
-const TAKEN_1_0: f64 = 11.773;
-const TAKEN_0_6: f64 = 4.038;
+///
+/// Test change (r45): a chamfer's distance is measured along each face in the plane square to the
+/// edge (behaviour decision 99), so on the wall it is an arc of that length, not the ball's touching
+/// point. The same volumes under that rule, integrated along the rim from the hole and the slanted
+/// face alone, are 24.01373, 11.18396 and 3.91324 where the ball's are 25.834, 11.773 and 4.038.
+const TAKEN_1_444: f64 = 24.0137;
+const TAKEN_1_0: f64 = 11.1840;
+const TAKEN_0_6: f64 = 3.9132;
 
 /// #38020: `turn` moves the hole's seam round the rim. At turns of 0, 20, and 80 it lies on the
 /// top face's rim under the chamfer's end, and at 180, 240, 280, and 320 it splits the slanted rim
-/// into two long pieces: the chamfer took from 8.153 to 19.234 there, where it takes 25.834. At 40
+/// into two long pieces: the chamfer took from 8.153 to 19.234 there, where it takes 24.0137. At 40
 /// and 340 it was right. The chamfer is one face, beside the eight of the drilled block, or two
 /// where the seam cuts the slanted rim.
 ///

@@ -1428,7 +1428,18 @@ impl Body {
     /// Exact current planar surface for an explicitly fixed snapshot, without source lineage: the
     /// face's plane as the face faces (out of the material in a closed shell). A plane surface,
     /// or a face of another kind scx finds flat (`scx_bodyq::face_sketch_plane`, #14346).
+    ///
+    /// A body another kernel holds is asked itself ([`HeldBody::face_plane`]) when it answers, as
+    /// main asks it; scx reads it otherwise.
     pub fn planar_face(&self, index: usize) -> Option<solidcraft_values::Plane> {
+        if self.held_elsewhere()
+            && let Some(held) = self.held_body()
+            && let Some(Ok(topology)) = held.topology()
+            && let Some(given) = topology.faces.get(index).and_then(|f| held.face_plane(f.id))
+        {
+            let p = given.ok().flatten()?;
+            return solidcraft_values::Plane::new(p.origin.into(), p.x.into(), p.y.into());
+        }
         let b = self.scx().ok()?;
         let id = self.face_id(index).ok()?;
         let face = b.face(id)?;
@@ -2218,7 +2229,9 @@ impl Body {
             return None;
         }
         let display_of = self.display_of.as_deref().map(|(shared, t)| std::sync::Arc::new((shared.clone(), then(t, &matrix))));
-        let mut out = Body::of_scx(crate::scx::ScxBody::hold(moved));
+        let mut moved = crate::scx::ScxBody::hold(moved);
+        crate::scx::queries::keep_folds(held, &mut moved, &a);
+        let mut out = Body::of_scx(moved);
         out.size = self.size;
         out.volume = self.volume.clone();
         out.topo = self.topo.clone();

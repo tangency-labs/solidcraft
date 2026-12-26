@@ -116,9 +116,6 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
-    /// Bodies whose edges a pass over a blend's edge picks sampled to find the edge nearest each
-    /// pick ([`super::PickLines`]).
-    pub pick_samplings: usize,
     /// Pairs of face surfaces compared to tell whether a cut left a body unchanged
     /// ([`super::has_a_new_surface`]).
     pub surface_compares: usize,
@@ -183,7 +180,6 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
-            pick_samplings: 0,
             surface_compares: 0,
             pick_edge_measures: 0,
         })
@@ -393,7 +389,6 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
-        pick_samplings,
         surface_compares,
         pick_edge_measures,
     } = delta;
@@ -451,7 +446,6 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
-        c.pick_samplings += pick_samplings;
         c.surface_compares += surface_compares;
         c.pick_edge_measures += pick_edge_measures;
     });
@@ -6188,7 +6182,10 @@ fn plate_cut_by_made(make: impl FnOnce(&mut Document) -> Vec<FeatureKind>, limit
     super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
     // A tool may be a Join that keeps two pieces apart, which says so; the cut says nothing.
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
-    assert!(model.result(drill).is_some_and(|r| r.warning.is_none()), "{:?}", model.result(drill));
+    // One case leaves the plate touching itself at one point, and only that is said.
+    let touches = "the result touches itself at a single point near (106, 106, 2)";
+    let quiet = |r: &FeatureResult| r.warning.as_deref().is_none_or(|w| w.starts_with(touches));
+    assert!(model.result(drill).is_some_and(quiet), "{:?}", model.result(drill));
     let st = model.state();
     assert_eq!(st.bodies.len(), 1);
     let mut names = crate::naming::face_names(&st.bodies[0]).to_vec();
@@ -6278,6 +6275,9 @@ fn tools_that_overlap_or_touch_are_cut_one_by_one() {
 /// as apart: with the twelve diagonal tools that meet nothing, each kind of contact between two
 /// tools, or between a tool and the plate, leaves the plate as cuts one tool at a time leave it,
 /// its volume, faces and face names (#23696 reported a line contact read as apart losing a face).
+///
+/// Test change (r45, D175): two boxes that meet in one vertex, one below z 2 and one above it, leave
+/// the plate touching itself at (106, 106, 2), and the cut says so.
 #[test]
 fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
     let b = |x: f64, y: f64, z: f64, sx: f64, sy: f64, sz: f64| box_tool(Vec3::new(x, y, z), (sx, sy, sz));
@@ -6693,41 +6693,15 @@ fn plate_rounded_by_picks(per_edge: usize) -> (Model, Counts) {
     (model, work)
 }
 
-/// #28834: the bodies a fillet's picks are found on sample their edges once per pass over the
-/// picks, not once per pick: 4 and 32 picks sample as many bodies. The edge and distance each
-/// pick reads from them are `Body::nearest_edge`'s to the bit, at random points (fixed seed) and
-/// at the limits (a corner, a repeated point, NaN, infinite, 1e300), at several chords in turn.
+/// #28834: main samples the edges of the bodies a fillet's picks are found on once per pass over the
+/// picks. Test change (r45): scx's edge distance is measured on the exact curves, nearest box first,
+/// so no pass samples an edge, and 8 picks along each edge give the solid one pick there gives.
 #[test]
-fn blend_picks_sample_each_body_once_and_find_the_edges_nearest_edge_finds() {
-    let (_, few) = plate_rounded_by_picks(1);
-    let (model, many) = plate_rounded_by_picks(8);
-    assert!(few.pick_samplings > 0 && few.pick_samplings == many.pick_samplings, "{few:?} {many:?}");
-    assert!(many.pick_samplings < 32, "{many:?}");
-
-    let st = model.state();
-    let mut seed = 28834u64;
-    let mut next = move || {
-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (seed >> 40) as f64 / f64::from(1u32 << 24)
-    };
-    let mut points: Vec<Vec3> = (0..30).map(|_| Vec3::new(next() * 90.0 - 10.0, next() * 60.0 - 10.0, next() * 20.0 - 5.0)).collect();
-    points.extend([
-        points[0],
-        Vec3::new(40.0, 40.0, 0.0),
-        Vec3::new(f64::NAN, 0.0, 0.0),
-        Vec3::new(f64::INFINITY, 1.0, 0.0),
-        Vec3::new(1e300, 1e300, 1e300),
-    ]);
-    let mut lines = super::PickLines::default();
-    for tol in [0.05, 1e-3, 2.0, f64::NAN, 0.05] {
-        for (i, b) in st.bodies.iter().enumerate() {
-            for &p in &points {
-                let kept = lines.nearest(i, &b.body, p, tol).map(|(e, d)| (e, d.to_bits()));
-                let each = b.body.nearest_edge(p, tol).ok().flatten().map(|(e, d)| (e, d.to_bits()));
-                assert_eq!(kept, each, "body {i}, {p:?} at {tol}");
-            }
-        }
-    }
+fn blend_picks_on_one_edge_give_one_round_however_many_they_are() {
+    let volume = |m: &Model| m.state().bodies.iter().map(|b| kernel::measure_mass(&b.body).unwrap().volume).sum::<f64>();
+    let ((one, _), (many, _)) = (plate_rounded_by_picks(1), plate_rounded_by_picks(8));
+    let (a, b) = (volume(&one), volume(&many));
+    assert!((a - b).abs() < 1e-9 * a, "{a} {b}");
 }
 
 /// A hole as deep as its plate, after `others` boxes 300 mm and more away and, with `under`, a

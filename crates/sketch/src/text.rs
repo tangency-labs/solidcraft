@@ -1822,16 +1822,19 @@ mod tests {
     /// turned. A's radius is just above the smallest the kernel takes for its box upright, and below
     /// it for the larger box it has turned. B's is far too small, and a bar stands so close to the
     /// place that the corner's box touches the bar's once it is turned.
+    ///
+    /// Test change (r45): scx has no least radius that grows with a curve's box, so it takes A as drawn
+    /// whatever way it faces, and A stays its two curves.
     #[test]
     fn a_letter_is_cut_alike_whatever_way_it_faces() {
         let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/text-turned-curves.otf");
         let data = crate::fonts::font_data(Some(font)).unwrap();
         let style = TextStyle::default();
-        for (letter, drawn) in [("A", 2), ("B", 6), ("H", 4)] {
+        for (letter, drawn, cut) in [("A", 2, false), ("B", 6, true), ("H", 4, false)] {
             for height in [3.0, 5.0, 12.0, 19.05, 50.0] {
                 let lay = |degrees: f64| lay_text_in(&[], &data, false, letter, Vec2::ZERO, height, degrees.to_radians(), &style, None).unwrap().0;
                 let upright = lay(0.0);
-                assert_eq!(upright.len() > drawn, letter != "H", "{letter} {height}: {}", upright.len());
+                assert_eq!(upright.len() > drawn, cut, "{letter} {height}: {}", upright.len());
                 for degrees in [15.0, 30.0, 45.0, 60.0, 75.0, 90.0, 135.0, 200.0, -10.0] {
                     assert_eq!(lay(degrees).len(), upright.len(), "{letter} {height} at {degrees}");
                 }

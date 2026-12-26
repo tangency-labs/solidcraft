@@ -468,6 +468,27 @@ pub(crate) fn topology(b: &ScxBody) -> Result<HeldTopology, BackendError> {
     Ok(HeldTopology { regions, faces, edges })
 }
 
+/// `moved`, the body `b` placed by `a`, marked as the sweep that folds through itself where `b` is
+/// one, its bends placed too: without the mark a Boolean would take the moved one as sound.
+pub(crate) fn keep_folds(b: &ScxBody, moved: &mut ScxBody, a: &scx_num::math::Affine) {
+    let Some(tool) = &b.folded else { return };
+    let mut tool = (**tool).clone();
+    tool.body = (*moved.body).clone();
+    let rigid = a.is_rigid(1e-9);
+    for fold in &mut tool.faces.folds {
+        fold.at = a.apply(fold.at);
+        let toward = fold.toward.map(|t| a.apply_vec(t));
+        // Scaled, the bend's radius and the profile's reach grow alike.
+        if !rigid {
+            let grown = toward.unwrap_or_else(|| a.apply_vec(XVec3::new(1.0, 0.0, 0.0))).length();
+            fold.radius *= grown;
+            fold.reach *= grown;
+        }
+        fold.toward = if rigid { toward } else { toward.and_then(|t| t.normalized()).map(|t| t.as_vec()) };
+    }
+    moved.folded = Some(Arc::new(tool));
+}
+
 pub(crate) fn moved(b: &ScxBody, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
     let m = matrix;
     if m.iter().flatten().any(|v| !v.is_finite()) || m[0][3] != 0.0 || m[1][3] != 0.0 || m[2][3] != 0.0 || m[3][3] != 1.0 {
@@ -484,16 +505,7 @@ pub(crate) fn moved(b: &ScxBody, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn
         draft.transform(&a, &doc).map_err(|e| failed("move", e))?;
         let (body, _) = draft.finish(&doc).map_err(|e| failed("move", e))?;
         let mut moved = ScxBody::hold(body);
-        // A sweep that folds through itself stays marked, or a Boolean would take the moved one as sound.
-        if let Some(tool) = &b.folded {
-            let mut tool = (**tool).clone();
-            tool.body = (*moved.body).clone();
-            for fold in &mut tool.faces.folds {
-                fold.at = a.apply(fold.at);
-                fold.toward = fold.toward.map(|t| a.apply_vec(t));
-            }
-            moved.folded = Some(Arc::new(tool));
-        }
+        keep_folds(b, &mut moved, &a);
         // Numbered as before, or the move's history would not be the identity.
         if moved.ids().faces != b.ids().faces || moved.ids().edges != b.ids().edges || moved.ids().vertices != b.ids().vertices {
             return Err(unported(Gap::Queries, "the moved body's ids are not the body's"));

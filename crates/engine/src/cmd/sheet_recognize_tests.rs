@@ -1259,6 +1259,10 @@ fn the_fold_a_refusal_names_can_be_skipped_and_the_thickness_still_read() {
 ///
 /// The floor is 50 x 30 x 2, the walls above the bends 15 x 2 on a length of 2 (50 + 30), and the
 /// bends π/4 (5² - 3²) on the same length: 3000 + 4800 + 640π. The corners are 4 · π/6 (5³ - 3³).
+///
+/// Test change (r45): main's ball comes as a torus face and is called a hem or fold that follows a bend.
+/// scx's is a sphere (every point of it is 5 mm from one centre), which the message calls a face not
+/// accounted for. That all four are named, and how to go on, is asked as before.
 #[test]
 fn a_drawn_box_names_all_its_corners_at_once() {
     let mut s = Session::default();
@@ -1283,7 +1287,8 @@ fn a_drawn_box_names_all_its_corners_at_once() {
     for (skip, others) in [(&corners[..0], 3), (&corners[..1], 2)] {
         let error = s.execute("sheet.recognize", &json!({"body": "Box", "rule": "Two", "skip": skip})).unwrap_err().to_string();
         let (first, rest) = error.split_once(" The same goes for: ").unwrap_or_else(|| panic!("{error}"));
-        assert!(first.contains("Cannot recognise sheet metal: a hem or fold follows a bend at face `"), "{error}");
+        assert!(first.contains("Cannot recognise sheet metal: face `"), "{error}");
+        assert!(first.contains("is not accounted for by a panel, bend, roll or sheet edge"), "{error}");
         assert_eq!(rest.matches("` (").count(), others, "{error}");
         assert!(rest.ends_with("Pick all of these faces in Skip Faces to leave them out."), "{error}");
         assert!((volume(&mut s) - whole).abs() < 1e-5, "{}", volume(&mut s));

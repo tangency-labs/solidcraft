@@ -10972,6 +10972,12 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
 /// is at y = 30.5, z = zc = 20 - 1 / 10.5 - l, `l` = sqrt(10.5^2 + 1), and it touches the plane
 /// at (30.5 + 10.5 / l, zc + 10.5^2 / l). The quadrilateral (20, zc), that contact, (29.5, 20),
 /// (20, 20) comes off.
+///
+/// Test change (r45, behaviour decision 179): a chamfer wider than its step ends at the step's foot, so
+/// nothing under z = 19 comes off. The chamfer's flat runs up at 45 degrees from (20, 9.5) and leaves
+/// the foot's height at (29.5, 19); it meets the first chamfer's plane where
+/// y - 10.5 = 20 - (y - 29.5) / 10.5, at y = (30.5 + 29.5 / 10.5) / (1 + 1 / 10.5) = 30.41304. So
+/// (20, 19), (29.5, 19), that point, (29.5, 20), (20, 20) comes off.
 #[test]
 fn a_second_chamfer_left_no_face_wide_enough_says_it_cut_past() {
     let mut s = Session::default();
@@ -10986,9 +10992,8 @@ fn a_second_chamfer_left_no_face_wide_enough_says_it_cut_past() {
     assert!(rel(volume(&mut s), 69_285.0) < 1e-6, "{}", volume(&mut s));
     assert_eq!(warning(&s), "");
     run(&mut s, "solid.chamfer", chamfer(20));
-    let l = 111.25_f64.sqrt();
-    let zc = 20.0 - 1.0 / 10.5 - l;
-    let section = [[20.0, zc], [30.5 + 10.5 / l, zc + 110.25 / l], [29.5, 20.0], [20.0, 20.0]];
+    let meets = (30.5 + 29.5 / 10.5) / (1.0 + 1.0 / 10.5);
+    let section = [[20.0, 19.0], [29.5, 19.0], [meets, meets - 10.5], [29.5, 20.0], [20.0, 20.0]];
     let twice: f64 = section.iter().zip(section.iter().cycle().skip(1)).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum();
     let want = 69_285.0 - 0.5 * twice * 60.0;
     assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));

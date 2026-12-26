@@ -859,11 +859,12 @@ fn focused_only_steps_a_drag_or_type_number_only_during_its_edit() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     let mut run = |length: &mut f64, events: Vec<Event>| {
         let mut field = None;
-        let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
             crate::params_dialog::publish(&mut app, ui.ctx());
             configure(ui.ctx(), true, true);
             field = Some(crate::ui_kit::length_field(ui, length, "mm", 2));
         });
+        out.textures_delta.clear();
         field.unwrap()
     };
     let mut length = 10.0;

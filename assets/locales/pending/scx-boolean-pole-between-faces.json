@@ -1,7 +1,4 @@
 {
-  "en": {
-    "diagnostic.boolean_pole_between_faces": "a sphere's pole lies between two faces of the other body and almost touches one of them, closer than the model's resolution; move one body a little so the pole clearly touches that face or clearly clears it"
-  },
   "ar": {
     "diagnostic.boolean_pole_between_faces": "يقع قطب كرة بين وجهين من الجسم الآخر ويكاد يلامس أحدهما، أقرب من دقة النموذج؛ حرّك أحد الجسمين قليلًا حتى يلامس القطب ذلك الوجه بوضوح أو يبتعد عنه بوضوح"
   },
@@ -22,6 +19,12 @@
   },
   "de": {
     "diagnostic.boolean_pole_between_faces": "der Pol einer Kugel liegt zwischen zwei Flächen des anderen Körpers und berührt eine davon fast, näher als die Auflösung des Modells; verschieben Sie einen Körper ein wenig, sodass der Pol diese Fläche deutlich berührt oder deutlich frei von ihr liegt"
+  },
+  "el": {
+    "diagnostic.boolean_pole_between_faces": "ο πόλος μιας σφαίρας βρίσκεται ανάμεσα σε δύο έδρες του άλλου σώματος και σχεδόν αγγίζει μία από αυτές, πιο κοντά από την ανάλυση του μοντέλου· μετακινήστε λίγο το ένα σώμα ώστε ο πόλος είτε να αγγίζει καθαρά αυτή την έδρα είτε να απέχει καθαρά από αυτήν"
+  },
+  "en": {
+    "diagnostic.boolean_pole_between_faces": "a sphere's pole lies between two faces of the other body and almost touches one of them, closer than the model's resolution; move one body a little so the pole clearly touches that face or clearly clears it"
   },
   "en-GB": {
     "diagnostic.boolean_pole_between_faces": "a sphere's pole lies between two faces of the other body and almost touches one of them, closer than the model's resolution; move one body a little so the pole clearly touches that face or clearly clears it"

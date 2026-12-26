@@ -147,9 +147,8 @@ crates/feature-mesh-fit/src/untessellator/deviation.rs:MAX_TOL tolerance
 crates/feature-mesh-fit/src/untessellator/fit.rs:MAX_TOL tolerance
 crates/feature-mesh-fit/src/untessellator/fit.rs:TOL tolerance
 crates/feature-mesh-fit/src/untessellator/freeform.rs:BSpline2::samples sampling
+crates/feature-mesh-fit/src/untessellator/refine.rs:STEPS_ROUND tolerance
 crates/feature-plastic/src/emboss.rs:Wrap::fitted sampling
-# main's plane_is_orthonormal (cad-geom plate_layout, #38287's merge): a unit-length check of an input plane; row to ask.
-crates/feature-route/src/lean_wall.rs:orthonormal::TOL tolerance
 # main's cable solver (141ea6571c): how much more length the clearance cap may take; a rule value of the solver.
 crates/feature-route/src/shape.rs:ARC_TOL tolerance
 crates/feature-sheet-metal/src/blank.rs:AREA_REL_TOL tolerance
@@ -219,6 +218,7 @@ crates/kernel/src/iges_in.rs:Tr::curve_parts sampling
 # main's solder mask openings joined at once (solidcore_ops::prism, c25); goes with the scx_planar row.
 crates/kernel/src/planar_openings.rs:TOLERANCE tolerance
 crates/kernel/src/prism.rs:PLANAR_FIT_TOL tolerance
+crates/kernel/src/services.rs:form_transform::MAX_STEPS tolerance
 crates/kernel/src/services/form_affine.rs:ANGLE_TOLERANCE tolerance
 crates/math/src/ellipse_distance.rs:TOLERANCE tolerance
 crates/math/src/lib.rs:EPS tolerance
@@ -229,6 +229,7 @@ crates/math/src/profile.rs:Seg2::polyline sampling
 crates/math/src/profile.rs:newton_closest sampling
 crates/math/src/rigid.rs:FRAME_TOL tolerance
 crates/math/src/sketch.rs:DIRECTION_EPS tolerance
+crates/math/src/tangent_draft.rs:EPS tolerance
 crates/mcp/src/batch_report.rs:MOVED_TOL tolerance
 crates/mcp/src/batch_report.rs:TENSOR_TOL tolerance
 # main c26 (#33332 Conjure, main's own): how far a STEP file read back may measure from the design it
@@ -277,6 +278,7 @@ crates/sketch/src/profiles.rs:freeform_on_carrier sampling
 crates/sketch/src/profiles.rs:local_param sampling
 crates/sketch/src/profiles.rs:refine_crossing sampling
 crates/sketch/src/profiles3d.rs:MERGE_TOL tolerance
+crates/sketch/src/profiles3d.rs:WHOLE_CURVE_TOL tolerance
 crates/sketch/src/solver.rs:CHORD_TOL tolerance
 crates/sketch/src/solver.rs:TOL tolerance
 crates/sketch/src/thin.rs:CROSS_TOL tolerance
@@ -292,6 +294,7 @@ crates/ui-egui/src/boundary_curves.rs:middle sampling
 crates/ui-egui/src/canvas.rs:radius_spline_handles sampling
 crates/ui-egui/src/dialogs.rs:VERTEX_TOLERANCE tolerance
 crates/ui-egui/src/dialogs.rs:object_target::TOLERANCE tolerance
+crates/ui-egui/src/dialogs_align/cumulative.rs:TOLERANCE_MM tolerance
 crates/ui-egui/src/dialogs_insert_drawing.rs:MIN_TOLERANCE_MM tolerance
 crates/ui-egui/src/dialogs_motion.rs:STEPS_PER_S tolerance
 crates/ui-egui/src/drawing_sheet_page.rs:PHASE_STEPS tolerance

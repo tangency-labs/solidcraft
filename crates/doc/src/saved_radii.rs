@@ -420,7 +420,13 @@ impl RecordedRound {
             }
             let Some(b) = body(b).filter(|b| !b.is_mesh()) else { continue };
             left.retain(|&(at, radius)| {
-                let found = rounded_shapes(&b, &[at], asked).ok().flatten().and_then(|mut s| s.pop()).filter(|(m, _)| m.dist(at) <= 1e-5);
+                // The saved point is on the edge it was saved for. It need not be the edge's middle here:
+                // a middle is taken by the curve's parameter, which the kernel that saved it had otherwise.
+                let on_edge = || {
+                    let edge = kernel::blend_edges(&b, &[at]).ok()?.first().copied()?;
+                    kernel::edge_distance(&b, edge, at).ok().flatten().filter(|away| *away <= IN_PLACE)
+                };
+                let found = on_edge().and_then(|_| rounded_shapes(&b, &[at], asked).ok().flatten()).and_then(|mut s| s.pop());
                 let Some((at, shape)) = found else { return true };
                 edges.push(SavedRound { radius, at: [at.x, at.y, at.z], shape });
                 false

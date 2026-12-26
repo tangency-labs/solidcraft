@@ -1949,14 +1949,25 @@ pub(crate) fn field_count(tool: &SplitTool) -> Result<usize> {
 
 /// The regions of a body cut by a tool: for each face (in face order), the region it lies in,
 /// and how many there are. Faces are in one region when they meet at an edge the tool does not
-/// run along; an edge along the tool (a split line) parts them.
+/// run along; an edge along the tool (a split line) parts them. An edge the cut made is along the
+/// tool when it lies within a five hundredth of the body's size of it. An edge the body had
+/// before the cut parts its faces only where it lies on the tool ([`crate::surface_trim::touch_of`]):
+/// a short join beside the cut, or ending on it, is near the tool on a large body without being cut
+/// (main #37428).
 pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split)?, resolution_of(split)?)?.iter().map(|g| ToolSide::of_group(g)).collect();
-    let tol = (split.size() * 2e-3).max(1e-4);
+    let near = (split.size() * 2e-3).max(1e-4);
+    let touch = crate::surface_trim::touch_of(split);
+    // Without a history no edge can be told from the cut's.
+    let had = |e: scx_brep::EdgeId| {
+        let k = split.ids().and_then(|ids| ids.edge_index(e));
+        k.and_then(|k| split.history()?.edges.get(k)).is_some_and(|p| p.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })))
+    };
     regions_where(split, |e, _| {
         let scx_brep::EdgeShape::Curve { curve, interval } = e.shape() else { return Ok(false) };
         let (t0, t1) = (interval.min(), interval.max());
         let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().map(|s| v3(curve.point(t0 + (t1 - t0) * s))).collect();
+        let tol = if had(e.id()) { touch } else { near };
         Ok(fields.iter().any(|g| at.iter().all(|p| g.at(*p).abs() <= tol)))
     })
 }

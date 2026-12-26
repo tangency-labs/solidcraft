@@ -1806,6 +1806,9 @@ pub struct FitSearch {
 /// time limit would make the size depend on how fast the computer is and how busy it is, and
 /// `fit: reduce` keeps that size in the model. A cancelled evaluation stops the search with an
 /// error, before its next candidate or as the candidate it stopped returns.
+///
+/// Before anything builds, [`SAME_FAILURES`] candidates in a row that fail for one cause, none of
+/// them as too large, end it: the cause is not the size (decision 184).
 fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     largest_that_fits_within(size, hint, blend, FIT_CANDIDATES)
 }
@@ -1813,6 +1816,16 @@ fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result
 /// The most candidates [`largest_that_fits`] builds: enough to bisect the grid of up to 10,000
 /// sizes (14), with room for the estimates and the exploration below a failed first midpoint.
 const FIT_CANDIDATES: usize = 22;
+
+/// How many candidates in a row may fail for one cause that is not the size before the search
+/// ends with nothing built. Eight reach from 0.71 of the size asked down to an eleventh.
+const SAME_FAILURES: usize = 8;
+
+/// The cause a refusal's words give, without the numbers in them: a size or a place that moves with
+/// it differs from one candidate to the next.
+fn cause_words(e: &KernelError) -> String {
+    e.to_string().chars().filter(|c| !matches!(c, '0'..='9' | '.' | '-')).collect()
+}
 
 /// The same search with a budget of `budget` candidates (blends built or refused).
 fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
@@ -1826,6 +1839,8 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
     let mut best: Option<Body> = None;
     let mut smallest_refused: Option<(f64, KernelError)> = None;
     let mut attempted = BTreeSet::new();
+    // The cause of the last failures that were not of size, and how many had it in a row.
+    let mut same_cause = (String::new(), 0);
     // The step on the grid at or below an estimate (a hair over, so 1.24 / 0.001 is 1240), for an
     // estimate that says where the largest size lies: one at least 1% below the size refused. An
     // estimate a margin below it (2.99 for 3: solidcore names the size less a margin where the
@@ -1920,9 +1935,16 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
                 climb = None;
                 if let KernelError::TooLarge(why) = e.peeled() {
                     next_hint = named_fit(why).and_then(|est| lead(est, n as f64 * q));
+                    same_cause.1 = 0;
+                } else {
+                    let cause = cause_words(&e);
+                    same_cause = if same_cause.0 == cause { (cause, same_cause.1 + 1) } else { (cause, 1) };
                 }
                 if smallest_refused.as_ref().is_none_or(|(at, _)| n as f64 * q < *at) {
                     smallest_refused = Some((n as f64 * q, e));
+                }
+                if best.is_none() && same_cause.1 >= SAME_FAILURES {
+                    break;
                 }
             }
             // Not a size the blend could not take: bad input, or the kernel's own fault.
@@ -4563,6 +4585,30 @@ mod tests {
         assert!(search.tried <= 22, "{} blends", search.tried);
     }
 
+    /// Eight failures in a row for one cause that is not the size end a search that has built nothing,
+    /// whatever sizes and places their words name. Refusals as too large never do, nor do failures
+    /// for different causes; a size at a tenth of the one asked is still found. Work counter:
+    /// `FitSearch::tried`.
+    #[test]
+    fn failures_for_one_cause_that_is_not_the_size_end_the_search() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let search = largest_that_fits(5.0, None, |r| Err(KernelError::Failed(format!("the corner at ({r}, -{r}, 0) is not traced")))).unwrap();
+        assert_eq!(search.tried, SAME_FAILURES);
+        let (at, _) = search.smallest_refused.expect("a refusal");
+        assert!(search.found.is_none() && at < 5.0 / 11.0, "{at}");
+        let too_large = largest_that_fits(5.0, None, |_| Err(KernelError::TooLarge("too large".into()))).unwrap();
+        assert!(too_large.tried > SAME_FAILURES, "{}", too_large.tried);
+        let calls = std::cell::Cell::new(0);
+        let changing = |_| {
+            calls.set(calls.get() + 1);
+            Err(KernelError::Failed(if calls.get() % 2 == 0 { "the check" } else { "the corner" }.into()))
+        };
+        assert!(largest_that_fits(5.0, None, changing).unwrap().tried > SAME_FAILURES);
+        let small =
+            largest_that_fits(5.0, None, |r| if r <= 0.5 { Ok(body.clone()) } else { Err(KernelError::Failed("not traced".into())) }).unwrap();
+        assert_eq!(small.found.map(|f| f.0), Some(500.0 * 0.001));
+    }
+
     /// A search that builds a candidate reports it and no refusal.
     #[test]
     fn a_search_that_builds_reports_what_it_built() {
@@ -4670,6 +4716,10 @@ mod tests {
     ///
     /// Test change: main also reads solidcore's estimate and counts its chamfers (at most 5), which
     /// is how solidcore finds the size.
+    ///
+    /// Test change (r45, D99): the distance is measured along the wall, so the two rims' chamfers meet
+    /// there at half the wall, `√96` = 9.79796, not at a quarter of it: 9.8 is asked, and 9.797 is the
+    /// last whole thousandth under that.
     #[test]
     fn the_largest_chamfer_of_a_bored_ball_s_rims_is_found() {
         let ball = crate::sphere(Vec3::ZERO, 25.0).unwrap();
@@ -4682,8 +4732,10 @@ mod tests {
             let y = (625.0 - x * x - z * z).sqrt();
             rims.extend([Vec3::new(x, y, z), Vec3::new(x, -y, z)]);
         }
-        let search = chamfer_max_why(&body, &rims, 5.0, None).unwrap();
-        assert_eq!(search.found.map(|f| f.0), Some(4898.0 * 0.001));
+        let search = chamfer_max_why(&body, &rims, 9.8, None).unwrap();
+        let (size, made) = search.found.unwrap();
+        assert!((size - 9.797).abs() < 1e-9 && size < 96_f64.sqrt(), "{size}");
+        crate::validation::check_kept(&made).unwrap();
     }
 
     /// #38749: a post of radius 2.06 whose top slants 45 degrees, a flat top cutting the slant's rim
@@ -4692,6 +4744,11 @@ mod tests {
     ///
     /// Test change: main expects 0.8106 itself, in two chamfers: the share of the bound solidcore
     /// tries, no limit of the shape. A larger one below the bound is as right.
+    ///
+    /// Test change (r45, D99): the first distance is measured along the slant, where the rim is an
+    /// ellipse of half axes `2.06 √2` and 2.06. Its foot there runs clean until the distance is the
+    /// ellipse's least radius, `2.06 / √2` = 1.45664, so 2 is asked and the last thousandth under that
+    /// is found.
     #[test]
     fn a_slanted_post_s_rim_is_chamfered_up_to_its_bound() {
         let (at, slant) = (Vec3::new(4.7944, 25.591, 0.0), 22.117 - 6.29);
@@ -4701,10 +4758,10 @@ mod tests {
         let body = crate::boolean(&block, &post, crate::BoolOp::Intersect).unwrap().unwrap();
         let (x, y) = (2.876477, 24.83922);
         let rim = [Vec3::new(x, y, slant + x)];
-        let bound = 2.06 * (2.0_f64.sqrt() - 1.0);
-        let search = chamfer_max_why(&body, &rim, 0.882, None).unwrap();
+        let bound = 2.06 * std::f64::consts::FRAC_1_SQRT_2;
+        let search = chamfer_max_why(&body, &rim, 2.0, None).unwrap();
         let (size, made) = search.found.unwrap();
-        assert!(size > 0.8106 - 1e-9 && size < bound, "{size} against {bound}");
+        assert!(size > 1.456 - 1e-9 && size < bound, "{size} against {bound}");
         crate::validation::check_kept(&made).unwrap();
         // two distances, 1 along the slant and 0.8 down the wall: they reach the axis at the scale
         // `2.06 cos 45 / (1 + 0.8 sin 45)` = 0.93035, and 0.95 of that is 0.883 in the search's

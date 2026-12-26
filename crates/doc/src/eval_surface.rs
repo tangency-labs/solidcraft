@@ -2095,7 +2095,7 @@ fn carries_on(a: &Seg2, b: &Seg2) -> bool {
 /// A network curve resolved in the feature's frame, owning what it is built from.
 enum NetSource {
     Sketch(solidcraft_values::Plane, Vec<Seg2>),
-    Points(Vec<Vec3>),
+    Path(kernel::PointPath),
     Edges(kernel::Body, Vec<Vec3>),
     Point(Vec3),
 }
@@ -2206,7 +2206,7 @@ fn network_sources(
             // 3D sketch curves are followed through their points; planar ones exactly.
             let mapped = path_in_frame(doc, raw, f.component)?;
             match path_points(&curves_in(mapped.as_ref(), &c.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
-                Some(path) => NetSource::Points(path.points()),
+                Some(path) => NetSource::Path(path),
                 None => {
                     let ss = sketch_in_feature_frame(doc, raw, f.component)?;
                     let mut chains = curve_chains(&ss, &c.curves)?.into_iter();
@@ -2234,7 +2234,7 @@ fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
             label: label.clone(),
             source: match src {
                 NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
-                NetSource::Points(pts) => kernel::CurveSource::Points(pts.clone()),
+                NetSource::Path(path) => kernel::CurveSource::Path(path),
                 NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
                 NetSource::Point(p) => kernel::CurveSource::Point(*p),
             },
@@ -3231,10 +3231,12 @@ fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[Stri
 /// open curves and no profile, it goes on to say that a surface can be built from those curves:
 /// they are taken only when they are picked.
 fn or_open_curves(ss: &SolvedSketch, e: DocError) -> DocError {
+    let hinted = |why: String| format!("{why}; to build the surface from the sketch's open curves, list their ids in `curves`");
     match e {
-        DocError::Invalid(why) if ss.profiles.is_empty() && !ss.ends.open.is_empty() => {
-            DocError::Invalid(format!("{why}; to build the surface from the sketch's open curves, list their ids in `curves`"))
-        }
+        e if !ss.profiles.is_empty() || ss.ends.open.is_empty() => e,
+        DocError::Invalid(why) => DocError::Invalid(hinted(why)),
+        // A sketch left without a profile is an input loss, and stays one.
+        DocError::InputsGone(why) => DocError::InputsGone(hinted(why)),
         e => e,
     }
 }

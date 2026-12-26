@@ -986,6 +986,9 @@ mod tests {
     /// A window's evaluation never builds a refused cut a second time itself: the second try runs
     /// beside it and counts as a running check, and the evaluation that takes its outcome builds
     /// nothing. It ends as the evaluation that waited. An edit made meanwhile stops the second try.
+    ///
+    /// Test change (r45, scx PF4969): the box is over a corner of the 10 mm slit block (`refused_join`),
+    /// not at (15, 25, 5), which is clear of it.
     #[test]
     fn a_windows_second_try_of_a_refused_cut_is_made_beside_it() {
         use super::super::Model;
@@ -993,7 +996,7 @@ mod tests {
             let mut doc = refused_join();
             doc.certify_geometry = false;
             let kind = |operation| crate::FeatureKind::Box {
-                corner: crate::point_expr(solidcraft_values::Vec3::new(15.0, 25.0, 5.0)),
+                corner: crate::point_expr(solidcraft_values::Vec3::new(5.0, 5.0, 5.0)),
                 length: "10".into(),
                 width: "10".into(),
                 height: "10".into(),
@@ -1046,6 +1049,9 @@ mod tests {
 
     /// A fast refusal must rebuild the cut exactly once at certified rigor. The
     /// rejected boolean must not satisfy that retry from the target's recipe cache.
+    ///
+    /// Test change (r45, scx PF4969): the box is over a corner of the 10 mm slit block (`refused_join`),
+    /// not at (15, 25, 5), which is clear of it.
     #[test]
     fn a_refused_cut_retries_once_and_still_refuses_the_bad_block() {
         use super::super::Model;
@@ -1055,7 +1061,7 @@ mod tests {
             let cut = doc
                 .add_feature(
                     crate::FeatureKind::Box {
-                        corner: crate::point_expr(solidcraft_values::Vec3::new(15.0, 25.0, 5.0)),
+                        corner: crate::point_expr(solidcraft_values::Vec3::new(5.0, 5.0, 5.0)),
                         length: "10".into(),
                         width: "10".into(),
                         height: "10".into(),

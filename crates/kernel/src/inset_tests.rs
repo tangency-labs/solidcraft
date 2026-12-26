@@ -63,7 +63,7 @@ fn a_plates_hole_grows_by_the_distance() {
 /// A quarter of the cylinder of radius 10 (from +x to +y) 20 high, inset 2 along it: unrolled,
 /// the 5π × 20 rectangle less 2 all round, (5π − 4) × 16; and every point still on the cylinder.
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn a_quarter_cylinder_insets_along_its_surface() {
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI / 2.0 };
     let body = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 20.0).unwrap();
@@ -152,7 +152,7 @@ fn a_rectangle_with_one_rounded_corner_insets_with_its_round_kept() {
 /// ways) inset 2 along it: the band from z 2 to z 18 all round, 2π · 10 · 16 = 320π. The seam is
 /// no edge to keep clear of: a keep point on it is taken.
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn a_full_tube_insets_to_the_shorter_tube_and_a_point_on_its_seam_is_kept() {
     let body = extrude_sheet(&Plane::XY, &[Loop2::circle(Vec2::ZERO, 10.0).segs], 0.0, 20.0).unwrap();
     assert_eq!(body.face_count(), 1);
@@ -191,7 +191,7 @@ fn a_sheet_of_two_faces_in_a_row_insets_across_both() {
 /// round, 20 high): unrolled, the (20 + 5π) × 20 rectangle; inset 2 along it,
 /// (20 + 5π − 4) × 16, the band's edge running from the flat face onto the round one.
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn a_flat_face_running_into_a_round_insets_along_both() {
     let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
     let arc = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
@@ -210,7 +210,7 @@ fn a_flat_face_running_into_a_round_insets_along_both() {
 /// (a hundredth of the distance, 0.01 at most): a line that close to the tube's own edge divided
 /// nothing until it was fitted with shorter spans.
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn tubes_inset_a_little_way_from_their_edges() {
     let h = 20.0;
     for r in [5.0, 10.0, 20.0, 50.0] {
@@ -229,7 +229,7 @@ fn tubes_inset_a_little_way_from_their_edges() {
 /// asks for: unrolled, the rectangle (R θ − 2 d) × (H − 2 d). At these distances the cut left a
 /// strip along an edge on until the offsets were fitted with shorter spans.
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn part_cylinder_walls_inset_a_little_way_from_their_edges() {
     let mut wrong = Vec::new();
     for (r, degrees, distances) in [
@@ -277,7 +277,7 @@ fn slanted_inset(r: f64, length: f64, mid: f64, slope: f64, d: f64) -> f64 {
 /// The 240 degree wall of radius 40 cut by slanting planes, inset by distances the cut left a strip
 /// on at, against [`slanted_inset`].
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn walls_cut_by_a_slanting_plane_inset_to_what_lies_the_distance_inside() {
     let (r, turn) = (40.0, 240.0f64.to_radians());
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: turn };
@@ -333,7 +333,7 @@ fn cylinder_l() -> (Body, Vec3) {
 /// sharp inner L (W − 4) · 6 + (s − 4) · 10, and at the re-entrant corner the geodesic circle's
 /// quarter about it, 4 − π more, crossing the bisector 2 along the surface from the corner.
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn an_l_on_a_cylinder_insets_round_its_re_entrant_corner_along_the_surface() {
     let (l, low) = cylinder_l();
     let t = PI / 4.0;
@@ -368,7 +368,7 @@ fn bent(legs: f64, turn: f64) -> (Body, Vec3) {
 /// line cut along one leg's end faces the other leg too, and is no cut of that; at 180 the legs
 /// face each other.
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn a_bent_sheet_insets_to_the_smaller_rectangle_however_far_it_bends() {
     let mut wrong = Vec::new();
     for degrees in [60.0f64, 85.0, 89.0, 91.0, 95.0, 120.0, 150.0, 180.0] {
@@ -496,6 +496,8 @@ fn a_notch_with_a_leaning_side_is_rounded_at_both_its_corners() {
 /// Past half the width nothing is left that far from the edges: refused, not a band kept.
 /// A point picked within the distance of an edge is refused too. So are a sheet of several
 /// faces, a distance that is not positive and no point to keep.
+///
+/// Test change (r45, PF9935): the refusal of a surface that is not flat is in the port's words.
 #[test]
 fn an_inset_that_would_reach_the_edges_and_bad_inputs_are_refused() {
     let body = sheet(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)], vec![]);
@@ -514,7 +516,7 @@ fn an_inset_that_would_reach_the_edges_and_bad_inputs_are_refused() {
     )
     .unwrap();
     let e = inset_face(&walls, 0, 1.0, &[Vec3::new(5.0, 0.0, 5.0)], TOL).unwrap_err();
-    assert!(e.to_string().contains("not supported yet"), "{e}");
+    assert!(e.to_string().contains("an inset of a surface that is not flat"), "{e}");
 }
 
 /// Small sheets with slanted edges, whose offsets run out of the plane's own box near the corners:
@@ -551,7 +553,7 @@ fn small_sheets_with_slanted_edges_inset_to_their_smaller_shape() {
 /// from its straight edge is clear of an inset of 2, though the edge is only 40 sin(0.050013) =
 /// 1.9997 away in space; a point 1.9995 along is not.
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn a_point_near_the_limit_is_measured_along_a_curved_face() {
     let tube = extrude_sheet(&Plane::XY, &[Loop2::circle(Vec2::ZERO, 100.0).segs], 0.0, 20.0).unwrap();
     let keep = [Vec3::new(100.0, 0.0, 10.0)];
@@ -580,7 +582,7 @@ fn a_point_near_the_limit_is_measured_along_a_curved_face() {
 /// re-entrant corner, so the offsets, the corner's arc, the cut and the checks are all under way
 /// at some of them.
 #[test]
-#[ignore = "scx gap: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
+#[ignore = "scx PF9935: an inset of a surface that is not flat (main offsets the outline along the face with solidcore's geodesics); it is refused by name, which `a_curved_or_bent_surface_is_refused_by_name` holds"]
 fn an_inset_cancelled_part_way_is_a_cancel() {
     let (body, on) = cylinder_l();
     let mut polls = 1u64;
@@ -600,6 +602,8 @@ fn an_inset_cancelled_part_way_is_a_cancel() {
 
 /// A curved sheet, a bent one, and a flat one with a spline in its outline: not supported yet, in
 /// words that say what, never a wrong body.
+///
+/// Test change (r45, PF9935): the refusal of a surface that is not flat is in the port's words.
 #[test]
 fn a_curved_or_bent_surface_is_refused_by_name() {
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI / 2.0 };
@@ -608,7 +612,7 @@ fn a_curved_or_bent_surface_is_refused_by_name() {
     let (folded, leg) = bent(30.0, PI / 3.0);
     for (body, keep) in [(&quarter, on), (&folded, leg)] {
         let e = inset_face(body, 0, 2.0, &[keep], TOL).unwrap_err().to_string();
-        assert!(e.contains("not supported yet") && e.contains("not flat"), "{e}");
+        assert!(e.contains("unported") && e.contains("an inset of a surface that is not flat"), "{e}");
     }
 }
 
