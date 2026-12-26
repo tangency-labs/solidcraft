@@ -2902,6 +2902,7 @@ mod shelled_ball_saved;
 mod shelled_disc_two_pockets_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
+mod slanted_hole_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;

@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/chamfer-over-a-hole-at-an-angle-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: two boxes joined to a step with two holes cut, one of them at an angle, and a chamfer at the foot, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/fillet-over-a-hole-at-an-angle-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: two boxes joined to a step with two holes cut, one of them at an angle, and a fillet at the foot, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

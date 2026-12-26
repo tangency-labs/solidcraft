@@ -103,7 +103,8 @@ pub trait CarryOnOps {
     /// The sheet of the asked body's face `c` and the faces it runs on into in its own plane
     /// ([`Raised::faces`]), whole over the feet of the pins and bosses that stand on them, as a
     /// round that covers one fills the space above it, and what stands there
-    /// ([`super::raised_ordered`]).
+    /// ([`super::raised_ordered`]). Whole too over the holes that run at an angle to the face and
+    /// whose way is known ([`Raised::slanted`]): those are cut along that way.
     ///
     /// # Errors
     /// The application's.
@@ -137,6 +138,16 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn volume(&self, b: &Self::Body) -> Result<f64, Self::Error>;
+    /// How far aside of the hole's own rim that of an opening straight over the mouth of `hole` lies
+    /// in `fill` ([`super::moved_aside`]); `None` where that can't be told.
+    ///
+    /// # Errors
+    /// The application's, for a cancellation.
+    fn moved_aside(
+        &self,
+        fill: &Self::Body,
+        hole: &super::LeaningRim,
+    ) -> Result<Option<f64>, Self::Error>;
     /// `b` where the blend leaves the solid closed, else the application's refusal.
     ///
     /// # Errors
@@ -290,6 +301,99 @@ fn without_plugs<O: CarryOnOps>(
         }
     }
     Ok(whole)
+}
+
+/// Whether `fill`, what the blend adds, lies over the mouth of `hole` (`over`: the columns over it).
+/// Where the hole's way is not known, only more than grazes it ([`super::Slanted::grazed`]) counts,
+/// and a step that fails does not: the hole stays open straight over its mouth. Where it is known, a
+/// step that fails counts: the blend only grazes the mouth there, and cutting the hole out along its
+/// way takes nothing where it does not reach it. Where only its rim's way is known
+/// ([`super::Slanted::rim`]), the opening straight over the mouth is measured against that
+/// ([`stands_for_own`]) before this is asked.
+fn lies_over<O: CarryOnOps>(
+    ops: &O,
+    fill: &O::Body,
+    hole: &super::Slanted,
+    over: &[O::Body],
+) -> bool {
+    let known = hole.bore.is_some();
+    over.iter().any(
+        |column| match ops.boolean(fill, column, CarryOnBool::Intersect) {
+            Ok(Some(_)) | Err(_) if known => true,
+            Ok(Some(both)) => ops.volume(&both).is_ok_and(|v| v > hole.grazed),
+            Ok(None) | Err(_) => false,
+        },
+    )
+}
+
+/// Whether the opening straight over the mouth of `hole`, which can't be cut along its own way, is
+/// as good as its own in `fill`, what the blend adds: nowhere further aside than
+/// [`solidcore::blend::carried_face::STRAIGHT_ENOUGH`]. `None` where that can't be told.
+fn stands_for_own<O: CarryOnOps>(
+    ops: &O,
+    fill: &O::Body,
+    hole: &super::Slanted,
+) -> Result<Option<bool>, O::Error> {
+    let Some(rim) = &hole.rim else {
+        return Ok(None);
+    };
+    let aside = ops.moved_aside(fill, rim)?;
+    Ok(aside.map(|aside| aside <= solidcore::blend::carried_face::STRAIGHT_ENOUGH))
+}
+
+/// `keep` (what is kept of the added material: over the face of `plane`, and past the edge's line)
+/// without the holes of `raised` that run at an angle to the face, each cut along its own way. Past
+/// the edge's line too: there a hole through a leaning wall runs on over the other face. Only those
+/// whose mouth, or the foot they run through, `fill` lies over: the blend leaves the others as they
+/// are. `room` as [`CarriedFace`]'s prism has it.
+///
+/// # Errors
+/// The application's, at the step; [`StepCause::Nothing`] where a hole that `fill` lies over can't be
+/// cut along its way, unless the opening straight over its mouth stands for it ([`stands_for_own`]).
+fn without_slanted<O: CarryOnOps>(
+    ops: &O,
+    keep: O::Body,
+    fill: &O::Body,
+    raised: &Raised,
+    plane: &Plane,
+    room: &solidcore::blend::carried_face::KeepRoom,
+) -> Result<O::Body, StepFailure<O::Error>> {
+    let what = "keeping the holes that run at an angle to the face open";
+    let mut kept = keep;
+    for hole in &raised.slanted {
+        match stands_for_own(ops, fill, hole).map_err(failed(what))? {
+            Some(true) => continue,
+            Some(false) => return Err(nothing(what)()),
+            None => {}
+        }
+        let over = std::slice::from_ref(&hole.mouth);
+        let over = ops
+            .extrude(plane, over, room.below, room.room)
+            .map_err(failed(what))?;
+        if !lies_over(ops, fill, hole, &over) {
+            continue;
+        }
+        let bore = hole.bore.as_ref().ok_or_else(nothing(what))?;
+        for solid in slanted_bore(ops, bore, &bore.outline, room.thickness).map_err(failed(what))? {
+            kept = ops
+                .boolean(&kept, &solid, CarryOnBool::Cut)
+                .map_err(failed(what))?
+                .ok_or_else(nothing(what))?;
+        }
+    }
+    Ok(kept)
+}
+
+/// The solids of `outline` (one of `bore`'s) along the way of `bore`, through everything within
+/// `room` of the face's plane.
+fn slanted_bore<O: CarryOnOps>(
+    ops: &O,
+    bore: &super::Bore,
+    outline: &Region2,
+    room: f64,
+) -> Result<Vec<O::Body>, O::Error> {
+    let [from, to] = bore.span(room);
+    ops.extrude(&bore.plane, std::slice::from_ref(outline), from, to)
 }
 
 /// Whether the material `added` to the body reaches behind `c`'s other face, where a blend adds none
@@ -656,6 +760,7 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(&prism, &beyond, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
+        let keep = without_slanted(ops, keep, &fill, &raised, &plane, &room)?;
         let joined_direct = ops
             .boolean(&fill, &keep, CarryOnBool::Intersect)
             .map_err(failed(
@@ -699,12 +804,16 @@ pub fn carry_on<O: CarryOnOps>(
             return Err(None);
         }
         if let Some(before) = filled.borrow().as_ref() {
-            let open = if raised.open_wider.is_empty() {
+            let what = "comparing the blends of the two faces";
+            let mut open = if raised.open_wider.is_empty() {
                 Vec::new()
             } else {
                 ops.extrude(&plane, &raised.open_wider, room.below, room.room)
-                    .map_err(failed("comparing the blends of the two faces"))?
+                    .map_err(failed(what))?
             };
+            for bore in raised.slanted.iter().filter_map(|hole| hole.bore.as_ref()) {
+                open.extend(slanted_bore(ops, bore, &bore.wider, room.room).map_err(failed(what))?);
+            }
             if lacks_blend_of(ops, before, &joined, &open) {
                 return Err(None);
             }

@@ -103,7 +103,8 @@ fn a_chamfer_over_a_hole_that_nicks_the_wall_is_built() {
 /// the floor, a bore of radius 0.25 from 5 below the floor up through the wall, and a chamfer of
 /// 3, which filled the bore under the floor with no error. Opened, it is shown as saved. The
 /// rebuild says it came out differently and keeps the saved one. Undo shows the rebuild: the
-/// chamfer refused, and the part as it was before it.
+/// chamfer with the bore open through it, below the floor too. (Up to 0.73.0 the rebuild refused the
+/// chamfer.)
 #[test]
 fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-filled-tube-bore-0.70.0.sc");
@@ -121,9 +122,25 @@ fn a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened() {
     assert!((volume(&mut s) - saved).abs() < 1e-9, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
     let errors: Vec<&String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
-    assert_eq!(errors.len(), 1, "the chamfer is refused: {errors:?}");
+    assert!(errors.is_empty(), "the chamfer is built: {errors:?}");
+    // the chamfer's triangle, 3 along the floor and 3 up the wall, over the tube and all; less the
+    // bore, in strips across it at `y` from the wall's foot: from 5 below the floor up to the wall
+    // or the chamfer, whichever is lower, and from the wall to the top
+    let up = 10_f64.sqrt();
+    let (px, pz) = (3.0 / up, 9.0 / up);
+    let strips = 200_000_u32;
+    let open: f64 = (0..strips)
+        .map(|i| {
+            let across = ((f64::from(i) + 0.5) / f64::from(strips) - 0.5) * 0.5;
+            let (y, wide) = (1.0 + across, 2.0 * (0.0625 - across * across).sqrt());
+            let wall = 3.0 * y;
+            let filled = if y < px { wall } else { pz * (3.0 - y) / (3.0 - px) };
+            wide * (5.0 + filled + 12.0 - wall) * 0.5 / f64::from(strips)
+        })
+        .sum();
+    let expected = 444.0 * 40.0 + 0.5 * 3.0 * pz * 40.0 - open;
     let rebuilt = volume(&mut s);
-    assert!((rebuilt - before).abs() < 1e-5, "{rebuilt} against {before}");
+    assert!((rebuilt - expected).abs() < 1e-5, "{rebuilt} against {expected}");
 }
 
 /// #38286: a G2 fillet of 1.656 along the foot of a leaning wall, beside a plain hole of radius

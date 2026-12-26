@@ -10855,8 +10855,8 @@ pub struct Raised {
     pub open: Vec<solidcore_record::Region2>,
     /// The outlines of those that lean a little, each in the plane square to its axis.
     pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
-    /// The outlines of `open`, each a little wider: what is cut with one has no side on the bore's
-    /// own wall.
+    /// The outlines of `open` and of the mouths in `slanted` whose rim is known ([`Slanted::rim`]),
+    /// each a little wider: what is cut with one has no side on the bore's own wall.
     pub open_wider: Vec<solidcore_record::Region2>,
     /// The mouths of every hole in the face, each a little wider than it is: a thin solid of this
     /// outline under the face closes the hole.
@@ -10867,6 +10867,86 @@ pub struct Raised {
     pub short: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
+    /// The holes that run at an angle to the face, on it or in a foot.
+    pub slanted: Vec<Slanted>,
+}
+
+/// A hole that runs at an angle to a carried face (the kernel's
+/// [`solidcore::blend::carried_face::Slanted`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slanted {
+    /// Its mouth on the face, or the foot it runs through, in the frame of the face's slab.
+    pub mouth: solidcore_record::Region2,
+    /// The most volume over the mouth with which a blend only grazes it.
+    pub grazed: f64,
+    /// The hole carried on along its own way; `None` where its walls do not all run one way.
+    pub bore: Option<Bore>,
+    /// Without a `bore`, the hole's rim and way, where its walls all run one way.
+    pub rim: Option<LeaningRim>,
+}
+
+/// The rim of a hole at an angle to a carried face and the way the hole runs (the kernel's
+/// [`solidcore::blend::carried_face::LeaningRim`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaningRim(solidcore::blend::carried_face::LeaningRim);
+
+/// How far aside of the hole's own rim that of an opening straight over the mouth of `hole` lies, at
+/// most, where the two come out of `fill`, what a blend adds over the face (the kernel's
+/// [`solidcore::blend::carried_face::moved_aside`]).
+///
+/// # Errors
+/// The kernel's.
+pub fn moved_aside(fill: &Body, hole: &LeaningRim) -> Result<f64> {
+    with_body("moved_aside", fill, |k, b| {
+        solidcore::blend::carried_face::moved_aside(k, b, &hole.0)
+    })
+}
+
+/// A hole's outline square to the way it runs (the kernel's
+/// [`solidcore::blend::carried_face::Bore`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bore {
+    /// The outline's plane, through the hole's mouth; its normal runs along the hole.
+    pub plane: solidcore_record::Plane,
+    /// The outline.
+    pub outline: solidcore_record::Region2,
+    /// The outline a little wider: what is cut with it has no side on the hole's own wall.
+    pub wider: solidcore_record::Region2,
+    /// The cosine between the hole's way and the face's normal.
+    pub steep: f64,
+    /// How far the hole's mouth reaches from the plane's origin at most.
+    pub width: f64,
+}
+
+impl Bore {
+    /// Where the hole starts and ends along its way to pass through everything within `room` of the
+    /// face's plane (the kernel's [`solidcore::blend::carried_face::bore_span`]).
+    #[must_use]
+    pub fn span(&self, room: f64) -> [f64; 2] {
+        solidcore::blend::carried_face::bore_span(self.steep, self.width, room)
+    }
+}
+
+/// The kernel's `hole` for the application.
+fn slanted_record(hole: &solidcore::blend::carried_face::Slanted) -> Slanted {
+    let v = |a: Vec3| solidcore_record::Vec3::new(a.x, a.y, a.z);
+    let region = solidcore_convert::record_region2;
+    Slanted {
+        mouth: region(&hole.mouth),
+        grazed: hole.grazed,
+        bore: hole.bore.as_ref().map(|bore| Bore {
+            plane: solidcore_record::Plane {
+                origin: v(bore.origin),
+                x: v(bore.x),
+                y: v(bore.y),
+            },
+            outline: region(&bore.outline),
+            wider: region(&bore.wider),
+            steep: bore.steep,
+            width: bore.width,
+        }),
+        rim: hole.rim.clone().map(LeaningRim),
+    }
 }
 
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
@@ -10958,6 +11038,7 @@ pub fn raised_ordered(
                 lid_depth: raised.lid_depth,
                 short: raised.short,
                 ledge: raised.ledge,
+                slanted: raised.slanted.iter().map(slanted_record).collect(),
             })
             .ok_or(Error::Exception))
     })?
