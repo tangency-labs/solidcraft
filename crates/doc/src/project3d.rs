@@ -31,13 +31,14 @@ fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> crate::Result<Option<(&'
 /// can be from the face across an edge (#40364).
 ///
 /// A click saves a point of a display triangle. A flat face's triangles lie in it, so a point off
-/// every face, but no further than triangles stand off a curved one, was clicked on a curved face,
-/// even where the flat face across an edge is nearer. A point further off, on a model changed since,
+/// every face, but no further than its body's triangles stand off a curved one, was clicked on a
+/// curved face, even where the flat face across an edge is nearer. A point further off, on a model changed since,
 /// is on the nearest face of all; of faces as near, the first.
 pub(crate) fn picked_face<'a>(among: &[&'a crate::ModelBody], at: Vec3) -> crate::Result<Option<(&'a crate::ModelBody, usize)>> {
-    let reach = among.iter().map(|b| b.display_tol()).fold(0.0, f64::max);
     let mut hits: Vec<(u8, f64, &'a crate::ModelBody, usize)> = Vec::new();
     for &b in among {
+        // Each body by its own triangles: a large one elsewhere says nothing about this one's.
+        let reach = b.display_tol();
         // A body the kernel can't measure in one pass is measured face by face below.
         for (face, distance) in b.body.faces_within(at, reach).unwrap_or_default() {
             let rank = if distance <= b.body.tolerance() { 0 } else { 1 + u8::from(b.body.planar_face(face).is_some()) };
