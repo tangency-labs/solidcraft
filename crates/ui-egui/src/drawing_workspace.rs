@@ -5255,6 +5255,71 @@ mod tests {
         assert!(matches!(projected.place, ViewPlace::Aligned(_)), "projected view stays aligned to rotated base view");
     }
 
+    /// The Base View panel's Saved view list places a view along one of the design's named views. An
+    /// Orientation button takes over from it again, before the view is placed and after.
+    #[test]
+    fn base_view_placement_offers_the_designs_named_views() {
+        use cad_geom::det::DetMath;
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        use solidcraft_engine::doc::drawing_view::ViewDirection;
+        use solidcraft_engine::geom::drawing_view::NamedView;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        let camera = json!({"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.3, "distance": 100});
+        h.app.run("view.save", json!({"name": "Detail", "camera": camera})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        h.step(&json!({"click":{"handle":"button:drawing.view.base.planned"}})).unwrap();
+        h.frames(6);
+        let asked = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            h.app.drawing_workspace.placement.as_ref().unwrap().request(drawing).unwrap()["view"].clone()
+        };
+        let click = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+        let choose = |h: &mut Harness| {
+            h.step(&json!({"click":{"handle":"drawing:placement:saved_view"}})).unwrap();
+            h.frames(3);
+            h.step(&json!({"widget":"Detail"})).unwrap();
+            h.frames(3);
+        };
+        choose(&mut h);
+        assert_eq!(asked(&h), json!({"saved": "Detail"}));
+        assert!(crate::scenario::rect_of("drawing:placement:angle:90").is_none(), "a named view has no angle to give");
+        click(&mut h, "drawing:placement:orientation:top");
+        assert_eq!(asked(&h), json!("top"), "an Orientation button replaces the named view");
+        choose(&mut h);
+
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let at = [paper.left() + paper.width() * 0.35, paper.center().y];
+        h.step(&json!({"move":at})).unwrap();
+        h.step(&json!({"click":at})).unwrap();
+        h.frames(4);
+        let placed = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            assert_eq!(drawing.views.len(), 1);
+            let ViewKind::Base { view, .. } = drawing.views[0].kind else { panic!("a base view") };
+            view
+        };
+        let ViewDirection::Looking(looking) = placed(&h) else { panic!("the named view's own direction") };
+        // Yaw 0.5, pitch 0.3: the line of sight, from the orbit camera's definition.
+        let sight = [0.5_f64.det_sin() * 0.3_f64.det_cos(), 0.5_f64.det_cos() * 0.3_f64.det_cos(), -0.3_f64.det_sin()];
+        assert!(looking.direction.iter().zip(sight).all(|(a, b)| (a - b).abs() < 1e-9), "{looking:?}");
+        h.app.run("view.delete", json!({"view": "Detail"})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("drawing:placement:angle:90").is_none(), "the placed view keeps its own direction");
+        assert_eq!(placed(&h), ViewDirection::Looking(looking));
+        click(&mut h, "drawing:placement:orientation:top");
+        assert_eq!(placed(&h), ViewDirection::Named(NamedView::Top), "the button turns the view just placed");
+    }
+
     /// Sheet Settings sets the scale the sheet's views follow. Edit View shows a view that follows it
     /// with an empty Scale field: typing gives it its own scale, and emptying the field follows again.
     #[test]

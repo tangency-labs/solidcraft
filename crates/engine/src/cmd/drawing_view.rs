@@ -101,7 +101,7 @@ use crate::schema::drawing_view::{
     OverlaysResult, PathSegResult, PictureResult, PieceResult, PlaceParam, PoseParam, PoseResult, PositionResult, ProjectedParams,
     ProjectionForParams, ProjectionForResult, ScaleResult, SceneResult, SectionParams, SettingResult, SettingsResult, SnapshotParams, SnapshotResult,
     SourceResult, StandardParams, StandardResult, StudyPoseParam, StudyStepResult, ThreadPieceResult, ThreadResult, ToSheetResult, ViewBodyResult,
-    ViewLineParam, ViewMoveParams, ViewMoveResult, ViewResult, ViewSet,
+    ViewLineParam, ViewMoveParams, ViewMoveResult, ViewParam, ViewResult, ViewSet,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -157,6 +157,9 @@ const MAX_GAP_RATIO: f64 = 2.0;
 /// How far a new projected view's boundary is from its parent's, in paper millimetres, until a
 /// drawing style gives it; and how far apart the standard views go on a sheet with no room for dimensions.
 const DEFAULT_GAP_MM: f64 = 20.0;
+/// Two views' unit axes no further apart than this are the same axes ([`seen_by`]): twice the 1e-6 rad by which
+/// the camera's Top and Bottom stop short of straight down and up (`Camera::set_view`).
+const SAME_AXES: f64 = 2e-6;
 /// Why an axonometry is refused on a view that isn't pictorial.
 const ONLY_PICTORIAL: &str = "only a pictorial view has an axonometry";
 /// Why a region or a border is refused on a view that isn't a detail.
@@ -168,7 +171,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
     .contract(&CONTRACT)
     .output(output_schema_for::<SnapshotResult>)
     .params(concat!(
-        "view?: front (default), back, top, bottom, left, right, iso (= iso_front_right), iso_front_left, iso_back_right, iso_back_left, or {direction, up, origin?}; ",
+        "view?: front (default), back, top, bottom, left, right, iso (= iso_front_right), iso_front_left, iso_back_right, iso_back_left, {direction, up, origin?}, or {saved: name}, the way the design's named view of that name (view.list) looks now, without its zoom or perspective; ",
         "scale?: \"paper:model\" such as \"1:2\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border); ",
         "position_mm?: [x, y] for the view's centre on the sheet (default the sheet's centre); ",
         "sheet?: {size: {standard: a3} or {custom: {sides_mm: [w, h]}}, orientation?: landscape|portrait, dpi?: 25..2400} (default A3 landscape, 300 dpi); ",
@@ -206,7 +209,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .output(output_schema_for::<EditResult>)
         .params(concat!(
             "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); ",
-            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
+            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction, as drawing.view.snapshot's; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
             "no model is evaluated, but to check a new source, hide or hide_bodies, a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged. ",
             "Use set.hatch_thin_faces (boolean, default false) to hatch thin faces of a section view. Offset sections keep solid fill.",
@@ -373,7 +376,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
 
 fn snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     let request: SnapshotParams = crate::schema::read(CMD, p)?;
-    let settings = request.settings();
+    let settings = request.settings(direction_of(s, &request.view, CMD)?);
     let basis = settings.validate().map_err(|e| bad(CMD, e.to_string()))?;
     if !(request.sheet.dpi.is_finite() && DPI_RANGE.contains(&request.sheet.dpi)) {
         return Err(bad(CMD, format!("sheet.dpi is a number from {} to {}", DPI_RANGE.start(), DPI_RANGE.end())));
@@ -915,6 +918,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let found = Found {
+        view: set.view.as_ref().map(|view| direction_of(s, view, EDIT)).transpose()?,
         boundary,
         exploded: set.exploded.as_ref().map(|chosen| chosen.as_ref().map(|chosen| exploded_of(s, chosen, EDIT)).transpose()).transpose()?,
         pose: set.pose.as_ref().map(|chosen| chosen.as_ref().map(|chosen| pose_of(s, chosen, EDIT)).transpose()).transpose()?,
@@ -999,11 +1003,13 @@ fn find<'a>(d: &'a Drawing, id: u64, cmd: &str) -> Result<&'a View> {
     d.view(id).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(id))))
 }
 
-/// What an edit's choices name in the design, found there before it changes anything: its exploded
-/// view ([`exploded_of`]), its position ([`pose_of`]), its overlays ([`overlays_of`]) and its
-/// configuration ([`configuration_of`]), each `None` when the edit leaves it.
+/// What an edit's choices name in the design, found there before it changes anything: a base view's
+/// direction ([`direction_of`]), its exploded view ([`exploded_of`]), its position ([`pose_of`]), its
+/// overlays ([`overlays_of`]) and its configuration ([`configuration_of`]), each `None` when the
+/// edit leaves it.
 #[derive(Default)]
 struct Found {
+    view: Option<ViewDirection>,
     /// A detail's region, on its parent's plane ([`detail_region`]).
     boundary: Option<DetailBoundary>,
     exploded: Option<Option<Exploded>>,
@@ -1094,9 +1100,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     if let Some(name) = &set.name {
         view.name = name.trim().to_string();
     }
-    if let Some(direction) = set.view {
+    if let Some(direction) = found.view {
         let ViewKind::Base { view: looking, .. } = &mut view.kind else { return Err(bad(EDIT, own_direction)) };
-        *looking = direction.0;
+        *looking = direction;
     }
     if let Some(line) = &set.line {
         let what = before.kind.name();
@@ -1842,7 +1848,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     s.drawn(&record, source).map_err(|why| bad(BASE, why.to_string()))?;
     let chosen = request.source.as_ref().map(|chosen| chosen.occurrences.as_slice());
     check_paths(s, chosen, request.hide.as_deref().unwrap_or_default(), &[], BASE)?;
-    let direction = request.view.unwrap_or_default().0;
+    let direction = direction_of(s, &request.view.unwrap_or_default(), BASE)?;
     let mut position = request.position_mm.map_or(middle, |p| p.0);
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(BASE, e.to_string()))?;
     let settings = ViewOverrides {
@@ -2267,7 +2273,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
     }
     let (sheet, middle) = sheet_named(record, &request.sheet, STANDARD)?;
     let source = record.sources.first().map(|source| source.id).ok_or_else(|| bad(STANDARD, "the drawing draws no design"))?;
-    let direction = request.view.unwrap_or_default().0;
+    let direction = direction_of(s, &request.view.unwrap_or_default(), STANDARD)?;
     let with_iso = request.iso.unwrap_or(true);
     let (top_side, right_side) = match record.projection {
         Projection::Third => (ProjectedSide::Above, ProjectedSide::Right),
@@ -3136,6 +3142,33 @@ fn to_sheet_answer(view: u64, sheet: u64, views: &[u64], outside: Vec<(u64, OnSh
 /// The named view that is exactly `basis`, if one is.
 fn named(basis: &Plane) -> Option<NamedView> {
     NamedView::ALL.iter().copied().find(|v| v.basis() == *basis)
+}
+
+/// The direction a command's `view` gives. A named view is read as it is now: the drawing keeps the
+/// direction, so a later change to the named view leaves the drawing as it is.
+fn direction_of(s: &Session, view: &ViewParam, cmd: &str) -> Result<ViewDirection> {
+    match view {
+        ViewParam::Toward(direction) => Ok(*direction),
+        ViewParam::Saved(name) => {
+            let saved = s.doc.named_views.iter().find(|v| v.name == *name).ok_or_else(|| bad(cmd, format!("no named view `{name}`")))?;
+            seen_by(&super::browser::camera_of(saved)).map_err(|e| bad(cmd, format!("named view `{name}`: {e}")))
+        }
+    }
+}
+
+/// The direction `camera` looks along, its roll included. One within [`SAME_AXES`] of a named
+/// direction, turned or not, is that direction exactly: a camera's angles round and stop just short
+/// of the poles, and a view drawn that far off its axes would not be the standard view it was saved
+/// from.
+fn seen_by(camera: &solidcraft_viewport::Camera) -> std::result::Result<ViewDirection, Invalid> {
+    use cad_geom::loop_flatten::within;
+
+    let (_, up, back) = camera.basis();
+    let seen = ViewDirection::Looking(Looking { direction: (back * -1.0).into(), up: up.into(), origin: [0.0; 3] });
+    let basis = seen.basis()?;
+    let same = |b: Plane| within(b.x, basis.x, SAME_AXES) && within(b.y, basis.y, SAME_AXES);
+    let named = seen.named_and_angle().map(|(view, degrees)| ViewDirection::rotated(view, degrees));
+    Ok(named.filter(|named| named.basis().is_ok_and(same)).unwrap_or(seen))
 }
 
 /// `basis` as a base view saves it: by name when it is exactly a named view's, so nothing rounds;

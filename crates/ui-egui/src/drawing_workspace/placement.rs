@@ -141,6 +141,8 @@ pub(super) struct Placement {
     owner: (u64, u64, u64),
     orientation: NamedView,
     angle: String,
+    /// The design's named view a base view looks along, by name, in place of `orientation` and `angle`.
+    saved: Option<String>,
     scale: usize,
     /// The scale typed in, used when `scale` is the entry after [`SCALES`].
     typed_scale: String,
@@ -166,6 +168,7 @@ impl Placement {
             owner: (app.session.uid, app.session.drawing("drawing.view.base").ok()?.id, super::active_sheet(app)?),
             orientation: NamedView::Front,
             angle: "0".into(),
+            saved: None,
             scale: FULL_SIZE,
             typed_scale: String::new(),
             as_sheet: true,
@@ -222,9 +225,13 @@ impl Placement {
         Some(placement)
     }
 
-    fn direction(&self) -> Option<ViewDirection> {
+    /// The `view` the commands take: the named view chosen, or the orientation at its angle.
+    fn direction(&self) -> Option<Value> {
+        if let Some(name) = &self.saved {
+            return Some(json!({"saved": name}));
+        }
         let degrees = parse_angle_deg(&self.angle)?;
-        Some(ViewDirection::rotated(self.orientation, degrees))
+        Some(json!(ViewDirection::rotated(self.orientation, degrees)))
     }
 
     /// The scale of the sheet it places on.
@@ -297,6 +304,25 @@ impl Placement {
         }
     }
 
+    /// The Saved view choice: none, or one of the design's named views. With none saved there is
+    /// nothing to choose. Until the view is placed, one deleted or renamed since it was chosen is no
+    /// longer chosen.
+    fn saved_field(&mut self, ui: &mut egui::Ui, doc: &Document) {
+        let names = doc.named_views.iter().map(|view| view.name.as_str());
+        let labels: Vec<&str> = std::iter::once(tr!("ui.drawing_panel.none")).chain(names).collect();
+        let mut chosen = self.saved.as_ref().and_then(|name| doc.named_views.iter().position(|view| view.name == *name)).map_or(0, |at| at + 1);
+        let row = ui
+            .add_enabled_ui(labels.len() > 1, |ui| {
+                ui_kit::choice_row(ui, tr!("ui.drawing_panel.saved_view"), "base_view_saved", &mut chosen, &labels)
+            })
+            .inner;
+        crate::scenario::publish_handle("drawing:placement:saved_view", row.rect.right_center() - vec2(12.0, 0.0));
+        // A placed view keeps the direction it copied, whatever becomes of the named view.
+        if self.parent.is_none() {
+            self.saved = chosen.checked_sub(1).and_then(|at| doc.named_views.get(at)).map(|view| view.name.clone());
+        }
+    }
+
     fn style(&self) -> VisualStyle {
         STYLES.get(self.style).copied().unwrap_or_default()
     }
@@ -342,15 +368,15 @@ impl Placement {
         if self.parent.is_none() {
             ui_kit::text(ui, tr!("ui.drawing_panel.face_pick"), ui_kit::Text::Note("base_view_face_pick"));
         }
-        let mut selected = Some(self.orientation);
+        // A named view looks its own way: no button shows as chosen, and there is no angle to give.
+        let mut selected = self.saved.is_none().then_some(self.orientation);
         let pick = ui.add_enabled_ui(self.orientable, |ui| orientation_picker(ui, "drawing:placement", &mut selected, &mut self.angle)).inner;
         if let Some(chosen) = selected {
             self.orientation = chosen;
+            self.saved = None;
         }
         ui.add_enabled_ui(self.parent.is_none(), |ui| {
-            ui.add_enabled_ui(false, |ui| {
-                ui_kit::choice_row(ui, tr!("ui.drawing_panel.saved_view"), "base_view_saved", &mut 0, &[tr!("ui.drawing_panel.none")]);
-            });
+            self.saved_field(ui, doc);
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.view"));
             let choices = sources(doc);
             let mut chosen = choices.iter().position(|(_, path)| *path == self.source).unwrap_or(0);
