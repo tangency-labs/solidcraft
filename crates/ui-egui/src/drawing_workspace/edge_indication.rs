@@ -193,7 +193,8 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     let picked = draft.edge.as_ref().map(|edge| edge.picked.body.as_str()).or(placed.as_ref().map(|placed| placed.edge.body.as_str()));
     let step = match (&placed, draft.edge.is_some()) {
         (None, false) => Some("ui.drawing_edge_indication.pick"),
-        (None, true) => Some("ui.drawing_edge_indication.place"),
+        // While the fields are refused a click places nothing: the card says why instead.
+        (None, true) => refused.is_none().then_some("ui.drawing_edge_indication.place"),
         (Some(_), _) => draft.repick.then_some("ui.drawing_edge_indication.pick_again"),
     };
     let rows = Rows { edge: picked, picking: draft.picking(), lost: lost.as_deref(), fields: &mut draft.fields, refused: refused.as_deref(), step };

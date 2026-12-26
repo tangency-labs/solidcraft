@@ -5658,6 +5658,7 @@ fn edge_indication_tool_points_at_the_edge_clicked_and_stays_in_hand() {
     for (bad, why) in [("0", "ui.drawing_edge_indication.out_of_range"), ("a", "ui.drawing_parts_list.number")] {
         retype(&mut h, "drawing:edge_indication:size", bad);
         assert!(says(&h, solidcraft_ui_text::tr_by_id(why)), "{bad}: the card says why");
+        assert!(!says(&h, tr!("ui.drawing_edge_indication.place")), "{bad}: and not that a click places it");
         h.frames(30);
         click_paper(&mut h, 100.0, 120.0);
         assert_eq!((edge_indications(&h).len(), status(&h)), (1, None), "{bad}");
@@ -5668,6 +5669,17 @@ fn edge_indication_tool_points_at_the_edge_clicked_and_stays_in_hand() {
     h.frames(4);
     assert!(says(&h, tr!("ui.drawing_edge_indication.rounds_to_zero")));
 
+    // Esc closes a list open in the card and nothing else.
+    retype(&mut h, "drawing:edge_indication:size", "0.5");
+    h.step(&json!({"click": {"handle": "drawing:edge_indication:direction"}})).unwrap();
+    h.frames(2);
+    assert!(egui::Popup::is_any_open(&h.ctx) || crate::ui_kit::Menu::any_open(&h.ctx), "the list is open");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(4);
+    assert!(!(egui::Popup::is_any_open(&h.ctx) || crate::ui_kit::Menu::any_open(&h.ctx)), "Esc closed it");
+    assert!(edge_indication::open(&h.app) && says(&h, tr!("ui.drawing_edge_indication.place")), "the tool and its pick stay");
+
+    retype(&mut h, "drawing:edge_indication:size", "0.4");
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
     assert!(edge_indication::open(&h.app) && says(&h, tr!("ui.drawing_edge_indication.pick")), "the first Esc drops the pick, typed in a field too");

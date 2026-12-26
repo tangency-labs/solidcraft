@@ -85,9 +85,10 @@ pub(crate) fn show(
     let placing = card.actions.accept.is_none();
     let host = ToolHost::new(panel, header, card.actions, card.key, moved, docked);
     // An Esc the sheet already used this frame (the first Esc, which drops a tool's picks) is not
-    // Cancel as well, though the card's buttons read every Esc as Cancel.
+    // Cancel as well, though the card's buttons read every Esc as Cancel. Nor is one that closes a list
+    // open in the card, as in a dialog.
     let esc = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-    let esc_used = esc && app.esc_handled;
+    let esc_used = esc && (app.esc_handled || egui::Popup::is_any_open(ctx) || ui_kit::Menu::any_open(ctx));
     let mut answer = None;
     let mut finished = false;
     let mut painted = false;
