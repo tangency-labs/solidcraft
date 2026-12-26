@@ -74,6 +74,14 @@ use crate::{DocError, ModelBody, Result};
 /// Normals closer than this (radians) meet smoothly: the sheet runs on across their edge.
 const SMOOTH: f64 = 1e-6;
 
+/// The widest angle (radians) between the normals of a modelled bend and a face it runs into that
+/// can still be a hair's miss (see `tangent` in [`read_surfaces`]).
+const HAIR_TURN: f64 = 1e-2;
+
+/// A picked roll that meets a face at less than this (radians), but not smoothly, was meant to run
+/// into it: refused, as the face would otherwise be left out of the sheet.
+const NEARLY: f64 = 0.1;
+
 /// The rule's values Convert works with.
 #[derive(Clone, Copy, Debug)]
 pub struct ConvertRule {
@@ -1872,22 +1880,37 @@ fn read_surfaces(
     let modelled_t = own.unwrap_or(t);
     let shapes: Vec<std::result::Result<Shape, &'static str>> = (0..count).map(|f| Shape::of(b, &q, f, outward && sheet.is_none(), tol)).collect();
     let shape = |f: usize| shapes.get(f).copied().unwrap_or(Err("a face the body does not have"));
-    // Whether two unit normals point the same way.
-    let meet = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos() <= SMOOTH;
+    // The angle between two unit normals, and whether they point the same way.
+    let between = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos();
+    let meet = |a: Vec3, b: Vec3| between(a, b) <= SMOOTH;
     // Whether faces of shapes `x` and `y` meet smoothly at edge `e`: their normals at its middle.
     // Two planes need no point, a plane's normal being the same all over it. Any other two faces
     // at an edge with no middle can't be read: not smooth, and the body is refused (`no_middle`)
     // before anything read from it is given, as no seam is told from a rip there.
     let no_middle = std::cell::Cell::new(false);
-    let smooth = |e: usize, x: &Shape, y: &Shape| -> bool {
+    let turn = |e: usize, x: &Shape, y: &Shape| -> Option<f64> {
         match (middle_of(e), x, y) {
-            (Some(m), ..) => meet(x.out(m), y.out(m)),
-            (None, Shape::Plane { out: a, .. }, Shape::Plane { out: b, .. }) => meet(*a, *b),
+            (Some(m), ..) => Some(between(x.out(m), y.out(m))),
+            (None, Shape::Plane { out: a, .. }, Shape::Plane { out: b, .. }) => Some(between(*a, *b)),
             (None, ..) => {
                 no_middle.set(true);
-                false
+                None
             }
         }
+    };
+    let smooth = |e: usize, x: &Shape, y: &Shape| turn(e, x, y).is_some_and(|a| a <= SMOOTH);
+    // Whether a cylinder runs into a plane at edge `e`, as a bend modelled with its radius does:
+    // smoothly, or a hair off it, as in a section drawn with rounded coordinates (#9644). The line
+    // the cylinder would touch the plane at is then within ten tolerances of the edge.
+    let tangent = |e: usize, x: &Shape, y: &Shape| -> bool {
+        let Some(a) = turn(e, x, y) else { return false };
+        a <= SMOOTH
+            || match (x, y) {
+                (Shape::Cylinder { radius, .. }, Shape::Plane { .. }) | (Shape::Plane { .. }, Shape::Cylinder { radius, .. }) => {
+                    a <= HAIR_TURN && a * radius <= tol * 10.0
+                }
+                _ => false,
+            }
     };
     let refuse_unread = || -> Result<()> {
         if no_middle.get() { err("not supported yet: an edge between two faces of the body has no middle to read it at") } else { Ok(()) }
@@ -2012,7 +2035,7 @@ fn read_surfaces(
                             !rim && !other_side
                                 && !rims.contains(&g)
                                 && !recessed(f, g)
-                                && (smooth(e, &sf, &sg) || matches!((sf, sg), (Shape::Plane { .. }, Shape::Plane { .. })))
+                                && (tangent(e, &sf, &sg) || matches!((sf, sg), (Shape::Plane { .. }, Shape::Plane { .. })))
                         }
                         _ => false,
                     }
@@ -2222,7 +2245,7 @@ fn read_surfaces(
     for e in (0..edge_count).filter(|e| picked(bends, *e)) {
         let Some((x, y)) = pair(e) else { continue };
         match (shape(x), shape(y)) {
-            (Ok(sx), Ok(sy)) if x != y && smooth(e, &sx, &sy) => rolled.extend([x, y].into_iter().filter(|g| is_roll(*g)).filter_map(on_side)),
+            (Ok(sx), Ok(sy)) if x != y && tangent(e, &sx, &sy) => rolled.extend([x, y].into_iter().filter(|g| is_roll(*g)).filter_map(on_side)),
             _ => bent.extend(on_side_edge(e)),
         }
     }
@@ -2237,7 +2260,7 @@ fn read_surfaces(
                     return None;
                 }
                 let sh = shape(h).ok()?;
-                (matches!(sh, Shape::Plane { .. }) && smooth(e, &sg, &sh)).then_some(h)
+                (matches!(sh, Shape::Plane { .. }) && tangent(e, &sg, &sh)).then_some(h)
             })
             .collect()
     };
@@ -2257,7 +2280,7 @@ fn read_surfaces(
         edges_of(g)
             .iter()
             .copied()
-            .filter_map(|(e, h)| (h != g && side.contains(&h) && shape(h).is_ok_and(|sh| smooth(e, &sg, &sh))).then_some(h))
+            .filter_map(|(e, h)| (h != g && side.contains(&h) && shape(h).is_ok_and(|sh| tangent(e, &sg, &sh))).then_some(h))
             .collect()
     };
     // A modelled bend picked on its roll across the thickness from the faces picked: its outside
@@ -2333,7 +2356,7 @@ fn read_surfaces(
                 for &(e, h) in edges_of(g) {
                     if let (Ok(sg), Ok(sh)) = (shape(g), shape(h))
                         && side.contains(&h)
-                        && smooth(e, &sg, &sh)
+                        && tangent(e, &sg, &sh)
                     {
                         faces.insert(h);
                     }
@@ -2480,7 +2503,7 @@ fn read_surfaces(
             let Some([t0, t1]) = q.edge_interval(e) else { continue };
             let (Some((p0, _)), Some((p1, _))) = (q.edge_at(e, t0), q.edge_at(e, t1)) else { continue };
             let along = (p1 - p0).normalized().is_some_and(|d| d.cross(axis).len() <= 1e-6);
-            if along && smooth(e, sf, sg) && !sides.iter().any(|(h, _)| *h == g) {
+            if along && tangent(e, sf, sg) && !sides.iter().any(|(h, _)| *h == g) {
                 sides.push((g, e));
             }
         }
@@ -2494,13 +2517,19 @@ fn read_surfaces(
         // Each plane's tangent line is the axis's foot on it; it runs on square across that line
         // to where the other plane crosses it, the sharp, as far as the cylinder runs along its
         // axis.
-        let run_on = |plane: &Plane, n: Vec3, m: Vec3, o: Vec3| -> Option<(f64, Vec3)> {
-            let foot = origin - n * (origin - plane.origin).dot(n);
+        // Where the cylinder meets the plane a hair off smoothly, the panel ends at the edge
+        // itself, so it runs on from there.
+        let hair_off = |g: usize, e: usize| shaped.get(&g).filter(|s| !smooth(e, sf, s)).and_then(|_| middle_of(e));
+        let run_on = |plane: &Plane, n: Vec3, m: Vec3, o: Vec3, edge: Option<Vec3>| -> Option<(f64, Vec3)> {
+            let foot = edge.unwrap_or_else(|| origin - n * (origin - plane.origin).dot(n));
             let w = n.cross(axis).normalized()?;
             let by = (o - foot).dot(m) / w.dot(m);
             by.is_finite().then(|| (by.abs(), foot + w * by))
         };
-        let (Some((sa, on)), Some((sb, _))) = (run_on(pa, *na, *nb, pb.origin), run_on(pb, *nb, *na, pa.origin)) else { continue };
+        let (Some((sa, on)), Some((sb, _))) = (run_on(pa, *na, *nb, pb.origin, hair_off(a, ea)), run_on(pb, *nb, *na, pa.origin, hair_off(bb, eb)))
+        else {
+            continue;
+        };
         let along: Vec<f64> = [ea, eb].iter().filter_map(|e| q.edge_points(*e, sag)).flatten().map(|(_, p)| (p - origin).dot(axis)).collect();
         let (lo, hi) = along.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(*x), h.max(*x)));
         if !(hi > lo) {
@@ -2524,6 +2553,19 @@ fn read_surfaces(
         for g in &m.rolls {
             shaped.remove(g);
             sheet_faces.remove(g);
+        }
+    }
+    // A roll picked as a bend that is none, as it only nearly runs into a face beside it: that face
+    // would be left out of the sheet, or cut off from it, without a word (#9644).
+    for (&g, sg) in shaped.iter().filter(|(g, s)| rolled.contains(g) && matches!(s, Shape::Cylinder { .. })) {
+        for &(e, h) in edges_of(g).iter().filter(|(_, h)| side.contains(h) && !skipped.contains(h) && !engraved.contains(h)) {
+            let Ok(sh @ Shape::Plane { .. }) = shape(h) else { continue };
+            if let Some(a) = turn(e, sg, &sh).filter(|a| *a > SMOOTH && *a <= NEARLY) {
+                let (p, by) = (at(middle_of(e).unwrap_or_default()), a.to_degrees());
+                return err(format!(
+                    "the bend's round meets the face beside it at {p} at an angle of {by:.4}°, not smoothly: make the round tangent to the face"
+                ));
+            }
         }
     }
     refuse_unread()?;
@@ -3038,7 +3080,12 @@ fn read_surfaces(
                 (!pts.is_empty()).then(|| pts.iter().map(|c| c.y).sum::<f64>() / pts.len() as f64)
             };
             let (Some(va), Some(vb)) = (angle(ea), angle(eb)) else { continue };
-            let turn = if vb >= va { 1.0 } else { -1.0 };
+            // The face runs from plane to plane. A hair off smooth (see `tangent`), it turns a hair
+            // more or less than the bend: spread over the bend's angle, it leaves no sliver of the
+            // zone uncovered, which would cut the wall off the bend.
+            let swept = vb - va;
+            let spread = swept.abs() > SMOOTH && (SMOOTH..=2.0 * HAIR_TURN).contains(&(swept.abs() - bend.angle).abs());
+            let turn = if spread { bend.angle / swept } else { 1.0_f64.copysign(swept) };
             let (base, rate) = ((origin - o3).dot(d3), axis.dot(d3));
             let map = |c: Vec2| lay(base + rate * c.x, -setback + turn * (c.y - va) * neutral);
             let laid = |l: &Loop2| -> Option<Loop2> {
