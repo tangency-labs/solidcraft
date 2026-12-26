@@ -26680,3 +26680,155 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// The clamped uniform cubic B-spline of `points` (radius, height) in the xz plane.
+fn turned_profile(points: &[[f64; 2]]) -> crate::sweep::Curve {
+    let spans = points.len() - 3;
+    let mut knots = vec![0.0; 3];
+    knots.extend((0..=spans).map(|i| i as f64 / spans as f64));
+    knots.extend([1.0; 3]);
+    crate::sweep::Curve::Nurbs {
+        degree: 3,
+        points: points.iter().map(|p| [p[0], 0.0, p[1], 1.0]).collect(),
+        knots,
+    }
+}
+
+/// The solid turned once about z from the spline `profile` closed by the lines through `rest`,
+/// from the profile's last point back to its first.
+fn turned_solid(profile: &[[f64; 2]], rest: &[[f64; 2]]) -> Body {
+    let mut section = vec![turned_profile(profile)];
+    let mut from = *profile.last().unwrap();
+    for &to in rest.iter().chain(&profile[..1]) {
+        section.push(crate::sweep::Curve::Line {
+            start: [from[0], 0.0, from[1]],
+            end: [to[0], 0.0, to[1]],
+        });
+        from = to;
+    }
+    crate::sweep::revolve(&section, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+}
+
+/// The largest wall a refusal for a fold names.
+fn largest_wall_named(refused: Result<(), Error>, what: &str) -> f64 {
+    match refused {
+        Err(Error::WallFolds {
+            largest: Some(largest),
+            ..
+        }) => largest,
+        other => panic!("{what}: expected a fold naming the largest wall, got {other:?}"),
+    }
+}
+
+/// solidcraft#33972: a bore turned from one spline with a bulge in its middle, thickened as a sheet
+/// and grown or shrunk as the bore of a ring, past the profile's tightest radius on the side it
+/// moves to. The offset of a turned face is a turned face again, so the fold test of the other
+/// spline faces never saw it, and a folded body came back as built.
+///
+/// The radii: at the middle knot of the uniform cubic with the points (2.5, -0.4), (x, 0),
+/// (2.5, 0.4) about it and knots 0.25 apart, `C' = (0, 0.8 / 0.5)` and
+/// `C'' = ((5 - 2 x) / 0.0625, 0)`, so the radius there is `2.56 / |80 - 32 x|`: 4 / 45 for
+/// x = 3.4 and 4 / 65 for x = 1.2. On the other side the tightest bends are beside the bulge, by
+/// `|C'|^3 / |C' x C''|` on 20,000 points of the curve 0.500651 and 0.461954.
+#[test]
+fn a_turned_spline_wall_past_its_profiles_tightest_radius_is_refused_naming_it() {
+    all_fixes();
+    // the bulge, and the largest offset towards the axis and away from it
+    for (x, inwards, outwards) in [(3.4, 4.0 / 45.0, 0.500_651), (1.2, 0.461_954, 4.0 / 65.0)] {
+        let bore = [
+            [2.5, -3.0],
+            [2.5, -1.0],
+            [2.5, -0.4],
+            [x, 0.0],
+            [2.5, 0.4],
+            [2.5, 1.0],
+            [2.5, 3.0],
+        ];
+        let band = || {
+            crate::sweep::revolve(
+                &[turned_profile(&bore)],
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                2.0 * PI,
+                false,
+            )
+            .unwrap()
+        };
+        let ring = || turned_solid(&bore, &[[6.0, 3.0], [6.0, -3.0]]);
+        // the solid grows into its bore, towards the axis; the sheet's normal points away from it
+        for (limit, grow) in [(inwards, 1.0), (outwards, -1.0)] {
+            for past in [1.02, 1.2] {
+                let d = grow * limit * past;
+                let sheet = band();
+                let named = largest_wall_named(thicken(&sheet, -d, false), "sheet");
+                assert!((named - limit).abs() < 1e-5, "x {x}, {d}: {named}");
+                let solid = ring();
+                let before = volume(&solid);
+                let named = largest_wall_named(offset_solid(&solid, d, false), "solid");
+                assert!((named - limit).abs() < 1e-5, "x {x}, {d}: {named}");
+                assert!(
+                    rel(volume(&solid), before) < 1e-12,
+                    "the body as it came in"
+                );
+            }
+            // short of the radius both build
+            let d = grow * limit * 0.9;
+            let sheet = band();
+            thicken(&sheet, -d, false).unwrap_or_else(|e| panic!("x {x}, sheet {d}: {e:?}"));
+            let report = sheet.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "x {x}, sheet {d}: {}", report.text);
+            let solid = ring();
+            offset_solid(&solid, d, false).unwrap_or_else(|e| panic!("x {x}, solid {d}: {e:?}"));
+            let report = solid.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "x {x}, solid {d}: {}", report.text);
+        }
+    }
+}
+
+/// solidcraft#33972: a turned dome whose profile bends tightest, radius 0.6315, 0.117 above the
+/// floor. With the floor left open that bend is in the shell's wall: a wall of 0.64 folds and is
+/// refused, naming the radius. Closed, the floor's own wall is thicker than that and takes the
+/// fold away with it, so a wall of 0.7 builds: 130.09, the volume of the points of the solid
+/// within 0.7 of its boundary, summed over a grid of 0.025 in its section (good to about 0.05 %).
+#[test]
+fn a_turned_walls_fold_that_the_floors_wall_takes_away_is_not_refused() {
+    all_fixes();
+    let dome = || {
+        turned_solid(
+            &[[6.0, 0.0], [6.0, 0.6], [5.2, 1.2], [2.0, 2.0]],
+            &[[0.0, 2.0], [0.0, 0.0]],
+        )
+    };
+    let open = dome();
+    let o = order(&open);
+    let floor = open.face_at(&o, [1.0, 0.0, 0.0], 1e-6).unwrap().unwrap();
+    let named = largest_wall_named(shell(&open, &o, &[floor], -0.64), "open floor");
+    assert!((named - 0.631_495).abs() < 1e-5, "{named}");
+
+    let closed = dome();
+    shell(&closed, &order(&closed), &[], -0.7).unwrap();
+    let report = closed.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(
+        rel(volume(&closed), 130.09) < 1e-3,
+        "volume {}",
+        volume(&closed)
+    );
+}
+
+/// solidcraft#33972: the circles of a turned face set no limit. An hourglass with a waist of
+/// radius 2.25, shelled 2.3 thick: the wall's offset passes the axis at the waist and is cut there,
+/// and the two hollows above and below it are left. 501.39 is the volume of the points of the solid
+/// within 2.3 of its boundary, summed over a grid of 0.05 in its section.
+#[test]
+fn a_turned_wall_thicker_than_its_waist_still_builds() {
+    all_fixes();
+    let b = turned_solid(
+        &[[5.0, -6.0], [4.0, -3.0], [0.5, 0.0], [4.0, 3.0], [5.0, 6.0]],
+        &[[0.0, 6.0], [0.0, -6.0]],
+    );
+    shell(&b, &order(&b), &[], -2.3).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(rel(volume(&b), 501.39) < 1e-3, "volume {}", volume(&b));
+}

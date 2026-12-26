@@ -2113,6 +2113,27 @@ fn sheet_status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>
     }
 }
 
+/// A solid offset's kernel error as the operation's ([`status`]). The kernel keeps a face's own
+/// refusal as the cause of a generic failure here too ([`sheet_status`]); a fold in the chain of
+/// causes is the answer, since it names the largest distance that works (solidcraft#33972).
+fn solid_status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Error {
+    let fold = core::iter::successors(Some(&e), |c| c.cause())
+        .filter_map(|c| typed(c, index))
+        .find(|r| {
+            matches!(
+                r,
+                Error::WallFolds {
+                    largest: Some(_),
+                    ..
+                }
+            )
+        });
+    match fold {
+        Some(r) => crate::session::noted(&e, r),
+        None => status(e, index),
+    }
+}
+
 /// The closed solid `body` grown by `distance` along its faces' outward normals (negative:
 /// shrunk): the convex edges extended until the moved faces meet, or (`round`) rounded with
 /// `distance` as the radius, which leaves every point of the result's surface `distance` from
@@ -2184,7 +2205,7 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
                 }
                 replace_closed(k, b, made, Expect::SOLID)
             }
-            Err(e) => Ok(Err(status(e, &in_list(b)))),
+            Err(e) => Ok(Err(solid_status(e, &in_list(b)))),
         }
     })?
 }

@@ -922,6 +922,142 @@ fn face_fold(
     )
 }
 
+/// Not upstream (solidcraft#33972): the fold of the offset by `displacement` (along the surface's
+/// normal) of `face`, a face on a surface of revolution whose profile is a curve: the least radius
+/// of the profile on that side and the point where it is; `None` where no fold is proved that is
+/// there in the offset, or the face is on no such surface. Its offset is a surface of revolution
+/// again, not an `OffsetSurface`, so [`refuse_singular_or_folding_offset`] never sees it.
+///
+/// The fold is proved on the profile's own curvature
+/// ([`crate::offset::construction::sheets::profile_folds`]), and past the axis there is none: the
+/// offset is cut there and builds. A fold also does no harm where the offsets of the faces beside
+/// the face cut it off (a shell whose floor is thicker than the tight bend at the wall's foot is
+/// high), so one is refused only where its offset point stays ([`offset_point_stays`]).
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank; those of the face's surface, trims and Bezier decomposition.
+fn turned_face_fold(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    displacement: f64,
+    unmoved: &[FaceId],
+) -> Result<FaceFold> {
+    use crate::curve::curve::CurveKind;
+    use crate::offset::construction::sheets::{profile_folds, FaceRegion};
+    let Some(surface) = face::surface(original, face)? else {
+        return Ok(None);
+    };
+    let crate::surface::surface::SurfaceKind::SurfOfRevolution(turned) = surface.kind() else {
+        return Ok(None);
+    };
+    // a straight profile has no curvature to fold on
+    if turned
+        .gen_curve()
+        .is_none_or(|profile| matches!(profile.kind(), CurveKind::Line(_)))
+    {
+        return Ok(None);
+    }
+    let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, surface)? else {
+        return Ok(None);
+    };
+    let Some(base) = nurb.gw_nurb() else {
+        return Ok(None);
+    };
+    let domain = crate::topology::face::p2::uv_domain(original, face)?;
+    let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+    let folds_on = |region: Option<&dyn FaceRegion>| {
+        profile_folds(
+            kernel,
+            base,
+            !turned.swap_uv(),
+            displacement,
+            Some(uv_box),
+            region,
+        )
+    };
+    // over the whole box first: a face without a fold there needs no trims
+    if folds_on(None)?.is_empty() {
+        return Ok(None);
+    }
+    let trimmed = TrimmedFace::of(kernel, original, face, uv_box)?;
+    let folds = folds_on(trimmed.as_ref().map(|t| t as &dyn FaceRegion))?;
+    let Some(least) = folds.first() else {
+        return Ok(None);
+    };
+    for fold in &folds {
+        if offset_point_stays(
+            kernel,
+            original,
+            face,
+            [fold.at.into(), fold.offset.into()],
+            displacement.abs(),
+            unmoved,
+        )? {
+            return Ok(Some((least.radius, Some(least.at))));
+        }
+    }
+    Ok(None)
+}
+
+/// The sign [`crate::offset::offset_geometry_creation::OffsetGeometryCreation`] offsets the surface
+/// of `faceuse`'s face with, along the surface's normal.
+fn offset_sense(original: &Brep, faceuse: FaceuseId) -> Result<f64> {
+    Ok(
+        if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
+            -1.0
+        } else {
+            1.0
+        },
+    )
+}
+
+/// Not upstream (solidcraft#33972): whether the offset `to` of the point `from` of `face` is
+/// proved to be cut off by no other face of `original` offset by `distance`: it is at least that
+/// far from each of them, or, for a plane of `unmoved` (the faces a shell leaves open), on the
+/// side of it `from` is on. `false` says nothing more.
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank; those of the B-rep's faces.
+fn offset_point_stays(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    [from, to]: [Vec3; 2],
+    distance: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    use crate::query::distance_bound::face_distance_lower_bound;
+    let tolerance = original.tolerance();
+    for other in bp1::faces(original, None)? {
+        if other == face {
+            continue;
+        }
+        let plane = if unmoved.contains(&other) {
+            face::surface(original, other)?.and_then(plane_equation)
+        } else {
+            None
+        };
+        let clear = if let Some((at, normal)) = plane {
+            let (before, after) = (normal.dot(from - at), normal.dot(to - at));
+            before * after > 0.0 && after.abs() > tolerance
+        } else {
+            // (a hair more is asked for than is needed: the bound's own rounding is taken off)
+            match face_distance_lower_bound(kernel, original, other, to, distance * (1.0 + 1e-9)) {
+                Ok(bound) => bound >= distance,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => false,
+            }
+        };
+        if !clear {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream (#18239): refuses an inset of `wall` of the closed solid `original` (its
 /// faces `open` left open) where two of its planar faces face each other across material
 /// exactly twice the wall apart, so that their offsets meet on one plane (a square boss
@@ -4716,6 +4852,7 @@ impl OffsetExecutive {
         );
         let inset = self.inset();
         let unmoved = self.shell_faces();
+        let reach = self.offset_distance();
         let faces = bp1::faces(original, None)?;
         let after = faces.iter().position(|&f| f == id).map_or(0, |i| i + 1);
         let rest: Vec<FaceId> = faces
@@ -4737,12 +4874,17 @@ impl OffsetExecutive {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Err(_) => return Ok(None),
             };
-            let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
-                surface.as_ref().map(crate::surface::surface::Surface::kind)
-            else {
-                return Ok(None);
+            let found = match surface.as_ref().map(crate::surface::surface::Surface::kind) {
+                Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) => {
+                    face_fold(k, original, f, offset)
+                }
+                Some(crate::surface::surface::SurfaceKind::SurfOfRevolution(_)) => {
+                    offset_sense(original, faceuse)
+                        .and_then(|sense| turned_face_fold(k, original, f, sense * reach, unmoved))
+                }
+                _ => return Ok(None),
             };
-            match face_fold(k, original, f, offset) {
+            match found {
                 Ok(found) => Ok(found),
                 Err(e) if e.is_unported_or_cancelled() => Err(e),
                 Err(_) => Ok(None),
@@ -4900,19 +5042,40 @@ impl OffsetExecutive {
                     return Err(self.least_fold_of_faces(kernel, original, id, extended, e)?);
                 }
             }
+            // Not upstream (solidcraft#33972): so is a turned face whose offset folds along its
+            // profile, which is no `OffsetSurface` but a turned face again
+            if let Some(crate::surface::surface::SurfaceKind::SurfOfRevolution(_)) =
+                surface.as_ref().map(crate::surface::surface::Surface::kind)
+            {
+                let displacement = offset_sense(original, faceuse)? * self.offset_distance();
+                let fold = turned_face_fold(kernel, original, id, displacement, self.shell_faces());
+                let fold = match fold {
+                    Ok(fold) => fold,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // a face that cannot be tested is built, and left to the body check
+                    Err(_) => None,
+                };
+                if let Some((largest, at)) = fold {
+                    let refused = Failure::new(
+                        operation,
+                        OffsetFailure::Folds {
+                            face: id,
+                            distance: displacement,
+                            largest,
+                            at,
+                        },
+                    )
+                    .into_error();
+                    return Err(self.least_fold_of_faces(kernel, original, id, extended, refused)?);
+                }
+            }
         }
         // Not upstream (WR-346, tangency-labs/solidcore#397): an inset face whose offset
         // collapses (a convex round thinner than the wall) gets no offset face; the faces
         // beside it are mated across it in `do_extended_offset`, as at a sharp edge.
         if extended && surface.is_none() && self.inset() && self.extend_convex_edges() {
             self.collapsed_faces.push(id);
-            // the sign `OffsetGeometryCreation` offsets the surface with
-            let sense = if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
-                -1.0
-            } else {
-                1.0
-            };
-            let displacement = sense * self.offset_distance();
+            let displacement = offset_sense(original, faceuse)? * self.offset_distance();
             // Not upstream (solidcraft#13704): a sheet's collapsed face with an open edge (a
             // bend thickened to its axis or past it, a half sphere to its centre) has no
             // offset edge to rule that edge's side wall to: the wall closes on the point the
