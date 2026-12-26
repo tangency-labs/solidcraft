@@ -21,7 +21,8 @@
 //!    small an angle that rounding fixes its course along them no better than several tolerances,
 //!    the smooth fits of 3 may lie as far from the old curve as that angle leaves open
 //!    (`crossing_reach`). Every other certificate of 3 holds: on both faces, at both vertices and
-//!    for the UV trims.
+//!    for the UV trims. Only [`heal_crossing_cusps`] does this, for crossings that a boolean has
+//!    just traced: an edge that came with a body keeps its course.
 //!
 //! ## 2D UV trim curves (`SmBSplineCurve::Test #13`)
 //! When a 2D UV trim fails `Test #13` (for example due to a spurious drop spike, micro-oscillation,
@@ -181,8 +182,39 @@ pub fn heal_curve_cusps(
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
+    heal_cusps(k, b, Refit::NearTheCurve, env)
+}
+
+/// [`heal_curve_cusps`] for the result of a boolean: a curve between two faces that all but run
+/// together may also move along them as far as their angle leaves open (strategy 4 of the module).
+///
+/// # Errors
+/// As [`heal_curve_cusps`].
+pub fn heal_crossing_cusps(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+) -> Result<CurveCuspHealed> {
+    heal_cusps(k, b, Refit::AlongTheFaces, env)
+}
+
+/// How far a refitted 3D curve may lie from the curve it replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refit {
+    /// Half the edge's tolerance.
+    NearTheCurve,
+    /// That, or as far as the angle between the edge's faces leaves open ([`crossing_reach`]).
+    AlongTheFaces,
+}
+
+fn heal_cusps(
+    k: &mut Kernel,
+    b: &mut Brep,
+    refit: Refit,
+    env: &mut NotifyEnv<'_>,
+) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
-    heal_3d_edge_cusps(k, b, env, &mut out)?;
+    heal_3d_edge_cusps(k, b, refit, env, &mut out)?;
     heal_2d_uv_trim_cusps(k, b, env, &mut out)?;
     Ok(out)
 }
@@ -953,6 +985,7 @@ fn try_reparameterize_edge_cusp(
 fn heal_3d_edge_cusps(
     k: &mut Kernel,
     b: &mut Brep,
+    refit: Refit,
     env: &mut NotifyEnv<'_>,
     out: &mut CurveCuspHealed,
 ) -> Result<()> {
@@ -1018,9 +1051,18 @@ fn heal_3d_edge_cusps(
         }
 
         // Strategy 14.3: tolerance-bounded smooth cubic refit (excising hooks or refitting within tol).
-        if let Some(gap) =
-            try_refit_3d_cusp_edge(k, b, e, orig_bs, &orig_curve, ivl, &t_fails, edge_tol, env)?
-        {
+        if let Some(gap) = try_refit_3d_cusp_edge(
+            k,
+            b,
+            e,
+            orig_bs,
+            &orig_curve,
+            ivl,
+            &t_fails,
+            edge_tol,
+            refit,
+            env,
+        )? {
             out.refit_edges.push(RefitCuspEdge {
                 edge: e,
                 certified_gap: gap,
@@ -2012,6 +2054,7 @@ fn try_refit_3d_cusp_edge(
     ivl: Extent1d,
     t_fails: &[f64],
     edge_tol: f64,
+    refit: Refit,
     env: &mut NotifyEnv<'_>,
 ) -> Result<Option<f64>> {
     let Some(source_bs) = orig_bs.trimmed(k, ivl.min(), ivl.max())? else {
@@ -2090,6 +2133,9 @@ fn try_refit_3d_cusp_edge(
 
     // 4. The same fits, where the two faces all but run together along the edge: how far the
     //    curve moves along them says nothing there, only how far it is off them.
+    if refit == Refit::NearTheCurve {
+        return Ok(None);
+    }
     let Some(reach) = crossing_reach(k, b, e, ivl, allowed_shift, edge_tol)? else {
         return Ok(None);
     };
