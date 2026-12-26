@@ -93,3 +93,36 @@ fn designs_with_spline_cuts_saved_by_0_70_0_open_unchanged() {
         });
     }
 }
+
+/// A plate cut along a closed spline and chamfered by 0.933, saved by 0.73.0, whose cuts leave one
+/// edge and whose chamfer there is 0.013 mm³ too large. It opens as it was saved and says that the
+/// plate came out differently; Undo shows the plate as it is built now, and Redo the saved one.
+///
+/// Worked out as above, from the periodic spline through the sketch's points: the cut's area
+/// 592.731021 times 3.07, less L c²/2 - π c³/3 for its length L = 90.757610 and c = 0.933, the strips
+/// L d - π d² between the cut and its parallel curves added up over d from 0 to c.
+#[test]
+fn a_chamfer_round_a_spline_cut_saved_by_0_73_0_stays_as_saved_until_undo() {
+    const SAVED: f64 = 1_781.046_381;
+    const EXACT: f64 = 1_781.032_981;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/one-edge-spline-cut-chamfer-0.73.0.sc");
+    both_ways(|| {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let holds = |s: &mut Session, volume: f64, when: &str| {
+            let bodies = run(s, "inspect.measure", json!({}));
+            let plates: Vec<&Value> = bodies["bodies"].as_array().into_iter().flatten().filter(|b| b["name"] == "P").collect();
+            assert_eq!(plates.len(), 1, "{when}: {bodies}");
+            let got = plates[0]["volume_mm3"].as_f64().expect("a volume");
+            assert!((got - volume).abs() < 1e-4, "{when}: {got}, not {volume}");
+        };
+        holds(&mut s, SAVED, "opened");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("P came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        holds(&mut s, SAVED, "rebuilt");
+        run(&mut s, "edit.undo", json!({}));
+        holds(&mut s, EXACT, "undone");
+        run(&mut s, "edit.redo", json!({}));
+        holds(&mut s, SAVED, "redone");
+    });
+}
