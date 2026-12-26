@@ -1,0 +1,1 @@
+offset: Move and Offset Faces put their rounds back with the same fillet code, which now refuses a round that cuts underneath a protruding boss on a trimmed face (#33638)
