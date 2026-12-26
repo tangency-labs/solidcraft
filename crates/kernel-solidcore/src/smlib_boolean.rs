@@ -9,7 +9,7 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -157,10 +157,12 @@ mod smlib {
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
-    /// a spherical face still fails, up to three times more with its sphere read another way
-    /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
+    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), where a curve ends
+    /// beside a pole with its end put on it ([`solidcore_ops::session::settling_poles`],
+    /// #29854), and where a body with a spherical face still fails, up to three times more with its
+    /// sphere read another way ([`settled`]). A union of a body with a spherical face that holds
+    /// less than one of its pieces is tried again too, and refused where no try holds them
+    /// ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
@@ -172,10 +174,13 @@ mod smlib {
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
         };
+        let passes = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
+        let integrates = |r: &Result<Option<Body>>| passes(r) && r.as_ref().map_or(true, |made| made.as_ref().is_none_or(integrates));
+        let attempt = || solidcore_ops::session::settling_poles(contacts, integrates);
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the second way now
-            let made = contacts();
+            let made = attempt();
             match &made {
                 Ok(Some(body)) => {
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
@@ -191,7 +196,7 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
+        let made = settled(&[a, b], attempt, passes);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -320,7 +325,14 @@ mod smlib {
     /// measures 0. Its volume is integrated, and kept with the body, only where the cheap answer
     /// does not settle it. `true` for stopped work, which is not to be tried again.
     fn measures(body: &Body) -> bool {
-        crate::blend::clearly_encloses_volume(body) || body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
+        crate::blend::clearly_encloses_volume(body) || integrates(body)
+    }
+
+    /// Whether the volume of `body` integrates. Beside a pole a trim within its tolerance can
+    /// still sweep far round it, and a body that passes the check then has no measure (#29854).
+    /// `true` for stopped work, which is not to be tried again.
+    fn integrates(body: &Body) -> bool {
+        body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
     }
 
     /// Whether `made` is in no more pieces than `of`, the body it was made from (or is no body).
@@ -354,7 +366,7 @@ mod smlib {
     }
 
     /// [`boolean`] with the contacts read as this thread's calls read them.
-    fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    pub(crate) fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         #[cfg(test)]
         TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;
@@ -486,7 +498,9 @@ mod smlib {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
-        let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
+        let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
+        let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
+        let made = settled(bodies, || solidcore_ops::session::settling_poles(contacts, integrates), passes);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
@@ -562,7 +576,9 @@ mod smlib {
         };
         // Each operand may be its body's own form, shared (`crate::native::smlib_operand_ordered`).
         let checks: Vec<_> = operands.iter().map(|s| crate::validation::operand_check(crate::validation::Judged::Open(s), &detail)).collect();
-        if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies) {
+        if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies)
+            || cut.is_some() && crate::validation::cut_keeps_untouched_fold(body, &detail, &checks)
+        {
             return Ok(());
         }
         let face = cut.and_then(|(a, b)| {

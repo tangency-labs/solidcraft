@@ -51,7 +51,9 @@ use solidcore::offset::offset_executive::p2::{
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
-use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
+use solidcore::offset::offset_faces::{
+    outward_move, FollowedBlendMark, OffsetFacesExecutive, OffsetFacesRefusal, MARK_KEEP_EDGES,
+};
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
@@ -731,6 +733,27 @@ fn replace_keeping(
     }))
 }
 
+/// [`replace_closed`] of a wall, after the certified heal of fitted curves
+/// (`heal_fitted_curves`): the curve where two offsets of a fitted sheet meet is itself fitted, and
+/// it can kink or draw a turn far smaller than its edge's tolerance, which the check refuses
+/// (tangency-labs/solidcraft#39087). The heal draws such a curve again within that tolerance and
+/// raises none; a wall without one stays as it was made.
+fn replace_wall(
+    k: &mut Kernel,
+    b: &mut Brep,
+    mut made: Brep,
+    expect: Expect,
+) -> solidcore::Result<Result<()>> {
+    // (a failed heal is no change)
+    match solidcore::topology::brep::p3::edit_brep(k, &mut made, |k, b, scope| {
+        solidcore::heal::curve_cusps::heal_fitted_curves(k, b, scope.env)
+    }) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        _ => {}
+    }
+    replace_closed(k, b, made, expect)
+}
+
 /// Puts `made` in `b`'s place once it meets `expect` under the plain call's contract
 /// ([`finish_closed`]: the topology test alone): the proof's volume sign cannot be taken over
 /// an offset surface with no NURBS form (it errors), so a valid result with one is not refused
@@ -960,14 +983,33 @@ pub fn offset_faces_with(
     distance: f64,
     contract: Contract,
 ) -> Result<Vec<RoundAxis>> {
+    offset_faces_keeping(body, order, faces, &[], distance, contract)
+}
+
+/// [`offset_faces_with`], the faces `rounds` (indices as `faces` are) being rounds made keeping
+/// the far edges of the faces they are bigger than: one that follows the move, or is picked for
+/// another radius, is put back keeping them where it can be, and rolls past where it cannot, as
+/// every other round does ([`MARK_KEEP_EDGES`]).
+///
+/// # Errors
+/// Those of [`offset_faces_with`]; [`Error::Argument`] for `rounds` naming a face past the
+/// faces, twice, or one the body does not have.
+pub fn offset_faces_keeping(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    rounds: &[usize],
+    distance: f64,
+    contract: Contract,
+) -> Result<Vec<RoundAxis>> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
     let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
-        let picked = match faces_of(b, order, faces) {
-            Ok(f) => f,
-            Err(e) => return Ok(Err(e)),
+        let (picked, rounds) = match (faces_of(b, order, faces), faces_of(b, order, rounds)) {
+            (Ok(f), Ok(r)) => (f, r),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
         // (the input's proof taken where the body holds one that stands; Closed: the topology)
         let expect = Expect::under(k, b, proof, contract)?;
@@ -1064,6 +1106,10 @@ pub fn offset_faces_with(
             // (the general move leaves its B-rep unspecified where it fails: the retries below
             // start from this copy of the body as it was)
             let before = b.clone_standing_for_self()?;
+            // (marked after that copy, so the retries start from a body without marks)
+            for &f in &rounds {
+                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_KEEP_EDGES)?;
+            }
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
@@ -1118,6 +1164,9 @@ pub fn offset_faces_with(
                     .iter()
                     .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
             );
+            if !rounds.is_empty() {
+                FollowedBlendMark::remove_from_topology(b)?;
+            }
         }
         let moved = std::mem::take(b);
         match contract {
@@ -1153,7 +1202,9 @@ fn carry_face_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> solidcore::Res
 
 /// Rotate one face's supporting surface about `axis` through `origin` by `angle` radians,
 /// then translate it. Lengths are in mm. The remaining faces stay on their supports and
-/// extend or trim to meet it. Returns `false` without rebuilding for an invariant support.
+/// extend or trim to meet it, except the fillets in the inside corners of a flat face moved
+/// straight out: they follow it at their sizes, as in [`offset_faces`]. Returns `false` without
+/// rebuilding for an invariant support.
 ///
 /// # Errors
 /// [`Error::Argument`] for an invalid record face, a body that is not an outward solid,
@@ -1319,6 +1370,19 @@ fn transform_face_once(
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         };
+        // (solidcraft#37981) a flat face moved straight out takes the fillets in its inside
+        // corners along: left where they were, they stood in a pit as deep as the move, which
+        // nobody modelled. A fillet that cannot be taken along leaves the move as without this,
+        // and so does any other move, whose result designs already hold.
+        if angle == 0.0 && matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            let by = Vec3::from_array(translate);
+            match moved_out_with_fillets(k, b, picked, by, &surface, contract, expect, kept) {
+                Ok(Ok(false)) => {}
+                Ok(stop) => return Ok(stop),
+                Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
+                Err(_) => {}
+            }
+        }
         if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
             return Ok(Err(status(e, &in_order(order))));
         }
@@ -1329,6 +1393,51 @@ fn transform_face_once(
         }
         .map(|()| true))
     })?
+}
+
+/// Moves the flat face `picked` of `b`, which `by` takes out of the body, onto `surface` with the
+/// fillets in its inside corners following ([`OffsetFacesExecutive::inside_corners`]): taken off,
+/// the face moved, put back at their sizes. `false`, with `b` as it came in, where the move does
+/// not go out, no such fillet is beside the face, or the body made does not meet `expect` under
+/// `contract`; the operation's error only where the check of the body made was cancelled or ran
+/// out of fuel.
+///
+/// # Errors
+/// The kernel's, from finding the fillets, the move or the proof; `b` is then as it came in.
+#[allow(clippy::too_many_arguments)] // the call's own state, handed on
+fn moved_out_with_fillets(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: FaceId,
+    by: Vec3,
+    surface: &Surface,
+    contract: Contract,
+    expect: Expect,
+    kept: &mut Proof,
+) -> solidcore::Result<Result<bool>> {
+    if outward_move(k, b, picked, by)? <= b.tolerance() {
+        return Ok(Ok(false));
+    }
+    b.with_rollback(
+        |b| {
+            let mut exec = OffsetFacesExecutive::inside_corners();
+            let tol = b.tolerance();
+            if exec.collect(k, b, &[picked], tol)?.is_empty() {
+                return Ok(Ok(false));
+            }
+            exec.move_onto(k, b, &[picked], vec![surface.copy(k)?])?;
+            let moved = std::mem::take(b);
+            let made = match contract {
+                Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
+                Contract::Closed => replace_closed(k, b, moved, expect)?,
+            };
+            Ok(match made {
+                Ok(()) => Ok(true),
+                Err(e) => ring_failed(e).map_or(Ok(false), Err),
+            })
+        },
+        |r| matches!(r, Ok(Ok(true))),
+    )
 }
 
 /// The topology events that moving the record faces `faces` by `motion` causes, and how much of
@@ -1737,7 +1846,7 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
             }
         }
         match shell_brep_full(k, b, thickness, &[]) {
-            Ok(made) => match replace_closed(k, b, made, expect)? {
+            Ok(made) => match replace_wall(k, b, made, expect)? {
                 Err(refused) if !symmetric => {
                     if thicken_back_from_moved(k, b, thickness, expect)? {
                         Ok(Ok(()))
@@ -1759,7 +1868,7 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
                 )]
                 let against = -thickness;
                 match shell_brep_full(k, b, against, &[]) {
-                    Ok(made) => replace_closed(k, b, made, expect),
+                    Ok(made) => replace_wall(k, b, made, expect),
                     Err(again) if again.is_cancelled() => Err(again),
                     Err(_) => {
                         turn_over_sheet(k, b)?;
@@ -1808,7 +1917,7 @@ fn thicken_back_from_moved(
             // (the moved sheet's edges are new and carry nothing of `b`'s, so without this
             // the walls would not be known by the edges they stand on)
             carry_edge_attributes(k, b, &mut made)?;
-            Ok(replace_closed(k, b, made, expect)?.is_ok())
+            Ok(replace_wall(k, b, made, expect)?.is_ok())
         }
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -1878,7 +1987,7 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
             shell_brep_simple(k, &work, options, &[])
         };
         match made {
-            Ok(hollow) => replace_closed(k, b, hollow, expect),
+            Ok(hollow) => replace_wall(k, b, hollow, expect),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
