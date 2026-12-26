@@ -30,10 +30,12 @@ pub(super) struct Fold {
 }
 
 impl FilletSession<'_> {
-    /// Refuse the chamfers held at every station of `held`'s edges where one folds at the size
+    /// Refuse the chamfers held at every station of `held`'s edges (by one distance or two; an
+    /// angle's is `two_offsets::held_strip_folds`' to refuse) where one folds at the size
     /// asked, before the trace, which may follow a fold back over itself; `edges` are all the
     /// edges blended. One that folds a little above it (it is over [`NAMED`] of that size) is
-    /// remembered, to be refused so should it not build.
+    /// remembered, to be refused so should it not build; in a search of sizes it is refused at
+    /// once ([`super::with_sizes_searched`]).
     ///
     /// # Errors
     ///
@@ -57,7 +59,10 @@ impl FilletSession<'_> {
             return Ok(());
         };
         let fold = self.fold(k, edges, id, solver, factor)?;
-        if factor < 1.0 {
+        // the size a refusal names is itself tried, and builds: not that one
+        let searched =
+            super::sizes_searched() && fold.fits.is_some() && factor * NAMED < 1.0 - 1.0e-6;
+        if factor < 1.0 || searched {
             return self.refuse_fold(fold);
         }
         self.objects.near_fold = fold.fits.is_some().then_some(fold);
