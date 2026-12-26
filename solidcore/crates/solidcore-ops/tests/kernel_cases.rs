@@ -751,7 +751,7 @@ fn call_with_copy(
             };
             let proved = solidcore_ops::Contract::Proved;
             let r =
-                offset::offset_faces_keeping(&s.body, &order, &picked, &[], &fillets, d, proved)
+                offset::offset_faces_beside_fillets(&s.body, &order, &picked, &fillets, d, proved)
                     .map(|_| ());
             in_place(Slot { order: None, ..s }, r)
         }

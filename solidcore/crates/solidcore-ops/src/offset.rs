@@ -52,7 +52,7 @@ use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{
     outward_move, slide_out_with_fillets, FollowedBlendMark, OffsetFacesExecutive,
-    OffsetFacesRefusal, MARK_FILLET, MARK_KEEP_EDGES,
+    OffsetFacesRefusal, MARK_FILLET,
 };
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
@@ -982,28 +982,23 @@ pub fn offset_faces_with(
     distance: f64,
     contract: Contract,
 ) -> Result<Vec<RoundAxis>> {
-    offset_faces_keeping(body, order, faces, &[], &[], distance, contract)
+    offset_faces_beside_fillets(body, order, faces, &[], distance, contract)
 }
 
-/// [`offset_faces_with`], the faces `rounds` (indices as `faces` are) being rounds made keeping
-/// the far edges of the faces they are bigger than: one that follows the move, or is picked for
-/// another radius, is put back keeping them where it can be, and rolls past where it cannot, as
-/// every other round does ([`MARK_KEEP_EDGES`]).
-///
-/// The faces `fillets` are those the caller knows a fillet made. The shape does not tell a fillet's
-/// round from the same arc drawn in a profile, and the two part where the edge of a moved face
-/// passes them (solidcraft#39445): a rib drawn with a curved foot stays whole, while the filleted
-/// foot of a square boss is refused, as it would hang past the edge and thin to nothing. With none
-/// named every round is taken as drawn ([`MARK_FILLET`]).
+/// [`offset_faces_with`], the faces `fillets` (indices as `faces` are) being those the caller knows a
+/// fillet made. The shape does not tell a fillet's round from the same arc drawn in a profile, and
+/// the two part where the edge of a moved face passes them (solidcraft#39445): a rib drawn with a
+/// curved foot stays whole, while the filleted foot of a square boss is refused, as it would hang
+/// past the edge and thin to nothing. With none named every round is taken as drawn
+/// ([`MARK_FILLET`]).
 ///
 /// # Errors
-/// Those of [`offset_faces_with`]; [`Error::Argument`] for `rounds` or `fillets` naming a face past
-/// the faces, twice, or one the body does not have.
-pub fn offset_faces_keeping(
+/// Those of [`offset_faces_with`]; [`Error::Argument`] for `fillets` naming a face past the faces,
+/// twice, or one the body does not have.
+pub fn offset_faces_beside_fillets(
     body: &Body,
     order: &Order,
     faces: &[usize],
-    rounds: &[usize],
     fillets: &[usize],
     distance: f64,
     contract: Contract,
@@ -1013,9 +1008,9 @@ pub fn offset_faces_keeping(
     }
     let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
-        let (picked, rounds) = match (faces_of(b, order, faces), faces_of(b, order, rounds)) {
-            (Ok(f), Ok(r)) => (f, r),
-            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+        let picked = match faces_of(b, order, faces) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
         };
         let filleted = match faces_of(b, order, fillets) {
             Ok(f) => f,
@@ -1117,9 +1112,6 @@ pub fn offset_faces_keeping(
             // start from this copy of the body as it was)
             let before = b.clone_standing_for_self()?;
             // (marked after that copy, so the retries start from a body without marks)
-            for &f in &rounds {
-                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_KEEP_EDGES)?;
-            }
             for &f in &filleted {
                 FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_FILLET)?;
             }
@@ -1177,7 +1169,7 @@ pub fn offset_faces_keeping(
                     .iter()
                     .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
             );
-            if !(rounds.is_empty() && filleted.is_empty()) {
+            if !filleted.is_empty() {
                 FollowedBlendMark::remove_from_topology(b)?;
             }
         }
@@ -1281,7 +1273,7 @@ pub fn transform_face_with(
 
 /// [`transform_face_with`] of a body whose faces `fillets` the caller knows a fillet made: past
 /// the edge of the moved face such a round at a square boss's foot is refused, where the same arc
-/// drawn in a rib's profile stays whole, as in [`offset_faces_keeping`] (solidcraft#41279).
+/// drawn in a rib's profile stays whole, as in [`offset_faces_beside_fillets`] (solidcraft#41279).
 ///
 /// # Errors
 /// Those of [`transform_face_with`]; [`Error::Argument`] for `fillets` naming a face past the
