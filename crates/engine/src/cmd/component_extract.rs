@@ -1859,6 +1859,9 @@ pub(crate) fn unlinked(s: &Session) -> Result<Unlinked> {
     let mut t = s.scratch();
     // The links read their files from the design's folder.
     t.path = s.path.clone();
+    // The copy holds its drawings itself: saving it must not rewrite the design's drawing files
+    // to draw the package.
+    t.drawing_files.clear();
     let (mut brought_in, mut not_included, mut notices, mut warnings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Break Link needs the whole timeline built; the marker comes back once every link is broken.
     let mut marker = t.doc.marker.filter(|m| *m < t.doc.features.len());

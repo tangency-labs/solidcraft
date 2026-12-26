@@ -264,7 +264,10 @@ messages go as one prompt, in order, when the turn ends normally.
   short note that the agent's previous step was interrupted. What the interrupted message changed
   undoes as one step, like any other message.
 - **Stop** (the square next to the input, or **Esc** in the input) stops the agent and keeps
-  the queue: the bubbles wait for **Send**. If an external ACP agent does not finish its cancelled
+  the queue: the bubbles wait for **Send**. With an AI provider (an API connection), a script or
+  batch that is running ends too and its steps are undone, which the chat says ("Stopped, 3 steps
+  undone"). If you changed the design in the meantime, the steps stay, and the chat says that. A step
+  already computing finishes first; after 30 seconds the message ends without waiting for it. If an external ACP agent does not finish its cancelled
   prompt within five seconds, SolidCraft disconnects it and stops its process in the background.
   Completed design changes stay undoable, and the queue stays put. Reconnect to start a new agent session.
 - **New chat** (the header button, **Ctrl+Shift+L** / **Cmd+Shift+L** with the chat focused)
@@ -692,7 +695,17 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
 - **No crash reports,** whatever the permissions. Crash reports can hold other designs and file
   paths.
 - **Not the rest of the app.** It can't click the interface, change settings, quit, or drive the
-  chat itself.
+  chat itself, whatever the permissions. So it can't save, switch, rename, import or delete a
+  settings profile or a saved layout, reset the toolbar or the app bar, or set the defaults of new
+  windows; it can list them. Nor can it use the commands that set a preference: the graphics
+  preset, ambient occlusion, the shadow's style, the scale bar, the view angles, quick
+  measurement, dimensions on a click, the origin axes across the view, how isolated-away parts
+  show, the view navigator, the floating or compact layout, the ribbon as tabs only, where the
+  history sits, and projecting a face's edges into a new sketch. It can change what the window
+  shows, as you can with one click: the camera, the grid, the visual style, the shadow on or off,
+  perspective, the navigation bar, which parts are isolated or hidden, which panels, views and
+  windows are open and where, and what a click selects. SolidCraft starts the next time with much
+  of this as it was left, whoever changed it.
 - **Its own tools stay off where we can turn them off.** SolidCraft declares no file system and
   no terminal to the agent, runs it in an empty working folder of its own, and asks the Claude
   Code adapter for a session with none of its own tools but the one that ends plan mode, its read

@@ -1039,6 +1039,112 @@ fn parametric_plate_reevaluates() {
     assert!(rel(measure(&m.state().bodies[0].body).unwrap().volume, 50.0 * 30.0 * 10.0) < 1e-9);
 }
 
+/// #40159. The overlapping arc starts just below the tangent. In 0.72.0 a pick at the origin
+/// followed one walk around the disc and the plate. The small corner below the disc stayed out.
+fn plate_with_saved_pick_at_a_touch() -> Document {
+    let mut doc = Document::new("Disc and plate");
+    let mut sk = Sketch::new();
+    sk.add_circle(Vec2::ZERO, 5., None, Some("c1")).unwrap();
+    sk.add_arc(Vec2::ZERO, Vec2::new(5., -0.002), Vec2::new(-5., 0.), [None; 3], Some("a1")).unwrap();
+    sk.add_line(Vec2::new(5., -10.), Vec2::new(5., 0.), None, None, Some("l1")).unwrap();
+    let [a, b, c, d] = [(0., -5.), (20., -5.), (20., 5.), (0., 5.)].map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+    sk.add_line_pts(a, b, Some("l2")).unwrap();
+    sk.add_line_pts(b, c, Some("l3")).unwrap();
+    sk.add_line_pts(c, d, Some("l4")).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"];
+    add_in(
+        &mut doc,
+        0,
+        "Extrude1",
+        serde_json::json!({"type": "extrude", "sketch": id, "profiles": {"type": "curves", "loops": [saved]},
+            "extent": {"convention": "total_distance", "direction": "positive", "distance": "5"}, "operation": "new_body"}),
+    );
+    Document::from_json(&doc.to_json()).unwrap()
+}
+
+#[test]
+fn a_saved_pick_split_at_a_touch_keeps_the_disc_and_plate() {
+    let mut model = Model::new();
+    model.evaluate(&plate_with_saved_pick_at_a_touch());
+    let state = model.state();
+    assert_eq!(state.sketches[0].profiles.len(), 3);
+    assert_eq!(state.bodies.len(), 1);
+    // The 15 x 10 rectangle plus a 5 x 5 square less a quarter disc, plus the disc.
+    let disc = 25. * std::f64::consts::PI;
+    let plate = 175. - disc / 4.;
+    let volume = measure(&state.bodies[0].body).unwrap().volume;
+    assert!((volume - 5. * (plate + disc)).abs() < 1e-4, "{volume}");
+
+    // Earlier designs (#9964, #9596) recorded the walk before removing zero-area lobes.
+    let whole = ["c1", "c1", "c1", "c1", "l1", "c1", "l1", "l2", "l3", "l4", "c1", "l1", "c1"];
+    let pick = ProfileSel::Curves { loops: vec![whole.map(String::from).to_vec()], sides: Vec::new() };
+    let ss = &state.sketches[0];
+    let (pieces, notes) = profile_selection_indices_lenient(ss, &pick).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(pieces.len(), 2);
+    assert!((pieces.iter().map(|&i| ss.profiles[i].area).sum::<f64>() - (plate + disc)).abs() < 1e-5);
+}
+
+#[test]
+fn a_new_pick_at_a_touch_keeps_just_the_piece_picked() {
+    let doc = plate_with_saved_pick_at_a_touch();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let ss = &state.sketches[0];
+    for point in [Vec2::ZERO, Vec2::new(10., 0.)] {
+        let index = solidcraft_sketch::profile_at_point(&ss.profiles, point).unwrap();
+        let pick = capture_profile_selection(ss, &[index]).unwrap();
+        assert_eq!(profile_selection_indices_lenient(ss, &pick).unwrap().0, [index]);
+    }
+    // A command names the plate by the set alone. Even the same counts in a different
+    // order are not evidence of the old walk.
+    let plate = solidcraft_sketch::profile_at_point(&ss.profiles, Vec2::new(10., 0.)).unwrap();
+    let FeatureKind::Extrude { profiles, .. } = &doc.features[1].kind else { panic!() };
+    assert_eq!(profile_selection_indices(ss, profiles).unwrap(), [plate]);
+    let mut pick = profiles.clone();
+    let ProfileSel::Curves { loops, .. } = &mut pick else { panic!() };
+    loops[0].sort();
+    assert_eq!(profile_selection_indices_lenient(ss, &pick).unwrap().0, [plate]);
+}
+
+#[test]
+fn a_saved_coil_pick_split_at_a_touch_merges_the_disc_and_plate() {
+    let mut doc = Document::new("Coil disc and plate");
+    let mut sk = Sketch::new();
+    sk.add_circle(Vec2::new(20., 0.), 5., None, Some("c1")).unwrap();
+    sk.add_arc(Vec2::new(20., 0.), Vec2::new(25., -0.002), Vec2::new(15., 0.), [None; 3], Some("a1")).unwrap();
+    sk.add_line(Vec2::new(25., -10.), Vec2::new(25., 0.), None, None, Some("l1")).unwrap();
+    let [a, b, c, d] = [(20., -5.), (40., -5.), (40., 5.), (20., 5.)].map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+    sk.add_line_pts(a, b, Some("l2")).unwrap();
+    sk.add_line_pts(b, c, Some("l3")).unwrap();
+    sk.add_line_pts(c, d, Some("l4")).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, None).unwrap();
+    let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"];
+    add_in(
+        &mut doc,
+        0,
+        "Coil1",
+        serde_json::json!({
+            "type": "coil",
+            "sketch": id,
+            "profiles": {"type": "curves", "loops": [saved]},
+            "base": ["0", "0", "0"],
+            "pitch": "25",
+            "turns": "1",
+            "operation": "new_body"
+        }),
+    );
+    let doc = Document::from_json(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    no_errors(&model);
+    assert_eq!(model.state().bodies.len(), 1);
+    let volume = measure(&model.state().bodies[0].body).unwrap().volume;
+    assert!(volume > 10000.0, "{volume}");
+}
+
 /// #14256: an end plate whose 25 mm arc meets two lines tangentially, each joint held by two
 /// "point on curve" constraints instead of a shared point. The solver leaves the arc's ends on
 /// the lines only to its 1e-9 mm residual, so along the tangent they lie up to 2.25e-4 mm from
@@ -6047,7 +6153,16 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
     )
     .unwrap();
     let conversion = doc
-        .add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false }, None)
+        .add_feature(
+            FeatureKind::MeshConvert {
+                body: "Mesh".into(),
+                tolerance: "0.01 mm".into(),
+                method: Default::default(),
+                repair: false,
+                parts_apart: false,
+            },
+            None,
+        )
         .unwrap();
     let mut expected = None;
     for obsolete in [

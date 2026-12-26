@@ -409,7 +409,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the hole drilled at the thread's minor diameter (the middle of thread_class's limits, else the basic one), its drill point where the tap drill's is (a taper thread's hole stays at its drill), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
-            "body?: body name (the body `position` was picked on, read in that body's frame; with no `targets` or `participants` it is the only body drilled; a list of them that leaves it out is refused); ",
+            "body?: body name (the body `position` was picked on, read in that body's frame; with no `targets`, `target_features` or `participants` it is the only body drilled; when those given leave it out it is refused); ",
             "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
             "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
             feature_common_doc!(),
@@ -954,7 +954,8 @@ pub(crate) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
 /// Profiles picked by index or point are stored by the curve ids of each profile's outer loop
 /// as the sketch is now solved, so they follow the geometry when parameters move it. A pick
 /// whose curves would not find that same profile again (two profiles bounded by the same
-/// curves) stays as given: by its points, or by its indices. Curve picks are checked: one that names no profile, or several, is
+/// curves) is stored by the side of each of those curves it lies on, when that tells it from the
+/// others, and otherwise stays as given: by its points, or by its indices. Curve picks are checked: one that names no profile, or several, is
 /// refused now rather than failing later.
 ///
 /// `exact` keeps each index or point pick to the region it names. Otherwise a pick on a drawn
@@ -978,8 +979,9 @@ pub(super) fn stable_patch_loops(s: &Session, kind: &mut FeatureKind) {
 }
 
 /// [`stable_profiles`] for one selection of one sketch. A mixed list keeps each entry as that
-/// entry's own form is kept when it is alone in a list: an index by the curves around its region,
-/// a point by the point, a curve pick by its curves.
+/// entry's own form is kept when it is alone in a list: an index or a point by the curves around
+/// its region (and their sides, for twins), a point the sides can't name by the point, a curve pick
+/// by its curves.
 fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: &mut ProfileSel, exact: bool) -> Result<()> {
     use solidcraft_doc::sketch::profile_at_point;
     if matches!(sel, ProfileSel::Mixed { .. }) {
@@ -1084,10 +1086,12 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
     // Twins (regions the curves around them can't tell apart, such as the halves of a lens a
     // line cuts) are captured by the sides of those curves they lie on (#22548), or else by
     // their numbers, which name other regions or none once a parameter changes the sketch's
-    // regions. A pick by points keeps its points instead: each finds the region it lies in
-    // (#22390).
+    // regions. A pick by points whose twins the sides can't tell apart keeps its points instead:
+    // each finds the region it lies in (#22390). One the sides name is saved by them, as an index
+    // pick is: a saved point stays where it was while the curves move, so a parameter that moves
+    // a curve past it would silently take the region now under it (#35324).
     let captured = match (captured, given_points) {
-        (ProfileSel::Indices { .. } | ProfileSel::SidedCurves { .. }, Some(points)) if picked == indices => ProfileSel::Points { points },
+        (ProfileSel::Indices { .. }, Some(points)) if picked == indices => ProfileSel::Points { points },
         (captured, _) => captured,
     };
     *sel = match captured {
@@ -1708,10 +1712,15 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
     );
+    let participant_feature_cmd = primitive || matches!(kind, FeatureKind::Hole { .. });
+    let participant_features = if participant_feature_cmd { feature_body_refs(s, p, "target_features", UNKNOWN_COMMAND)? } else { Vec::new() };
     let (participants, key) = match string_list(UNKNOWN_COMMAND, p, "participants")? {
         v if v.is_empty() && primitive => (string_list(UNKNOWN_COMMAND, p, "targets")?, "targets"),
         v => (v, "participants"),
     };
+    if !participant_features.is_empty() && participants.iter().any(|b| b == "*") {
+        return Err(EngineError::Other("cannot combine `\"*\"` with `target_features`".into()));
+    }
     let part_scope = matches!(participants.as_slice(), [one] if one.starts_with(solidcraft_doc::PART_SCOPE));
     if participants.len() > 10_000 || (!part_scope && participants.iter().any(|b| b != "*" && s.model.state().body(b).is_none())) {
         return Err(EngineError::Other(format!("`{key}` must list existing bodies")));
@@ -1725,6 +1734,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let participants = if participants.is_empty()
         && !primitive
         && kind.target_features().is_empty()
+        && participant_features.is_empty()
         && (matches!(str_(p, "operation").and_then(Operation::parse), Some(Operation::Cut | Operation::Intersect))
             || matches!(&kind, FeatureKind::Extrude { operation: Operation::Cut | Operation::Intersect, .. } | FeatureKind::Hole { .. }))
         && s.cut_takes_every_body(&s.model.state())
@@ -1762,14 +1772,18 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
+    // A picked sheet of a Midsurface keeps the walls it is between (#39192).
+    let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
+        f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
         // A cut or a join made now gives a body's name to its largest piece (#29302, #37253).
         f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
         f.participants = participants;
+        f.participant_features = participant_features;
         f.touching = touching;
         f.keep_removed = keep_removed;
         f.edge_refs = refs;
@@ -1971,8 +1985,9 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // A warning (a reference found again elsewhere, a reduced radius) is part of
     // the reply: a script or an agent sees it without asking the timeline (#616).
     // A large Cell Grid says here, once, that it takes a while to cut: not on its timeline row
-    // (#32143).
-    let warning = [r.as_ref().and_then(|r| r.warning.clone()), r.as_ref().and_then(solidcraft_doc::FeatureResult::slow_cut_note)]
+    // (#32143). A blind hole deeper than its body says here that it goes right through, likewise.
+    let past_body = r.as_ref().and_then(|r| r.hole_past_body_note()).map(str::to_string);
+    let warning = [r.as_ref().and_then(|r| r.warning.clone()), r.as_ref().and_then(solidcraft_doc::FeatureResult::slow_cut_note), past_body]
         .into_iter()
         .flatten()
         .reduce(|a, b| format!("{a}; {b}"));
@@ -3723,6 +3738,21 @@ fn standing_references(
 pub(super) struct EdgePicks {
     pub(super) points: Vec<Vec3>,
     pub(super) body: Option<String>,
+    /// The picks stored on their edge rather than where they were given ([`MovedPick`]).
+    pub(super) moved: Vec<MovedPick>,
+}
+
+/// A pick outside its body's box, which [`edge_points`] stores on the edge it took. The stored
+/// point reads as on the edge, so what the caller gave is kept here for the reply.
+pub(super) struct MovedPick {
+    /// Its place in `points`.
+    at: usize,
+    /// The point given, in the world.
+    pick: Vec3,
+    /// How far it was from the edge it took.
+    distance: f64,
+    /// The body's size, to judge the distance against.
+    size: f64,
 }
 
 /// A body as a pick is looked up on: the model body, the name it is shown by, and the frame it
@@ -3857,6 +3887,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
     };
     let mut out = Vec::new();
+    let mut moved = Vec::new();
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
     let mut seen: Vec<Vec3> = Vec::new();
@@ -4088,10 +4119,14 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             .unwrap_or(hit.q);
         // The ghost window comes from the cursor distance, so test that same cursor.
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
+        if point != hit.q {
+            let size = st.bodies.get(row.body).map_or(0.0, |b| b.body.size());
+            moved.push(MovedPick { at: out.len(), pick: shown, distance: hit.d, size });
+        }
         out.push(point);
     }
     if given.is_some() {
-        return Ok(EdgePicks { points: out, body: given.map(str::to_string) });
+        return Ok(EdgePicks { points: out, body: given.map(str::to_string), moved });
     }
     let mut bodies: Vec<(usize, String)> = Vec::new();
     for (i, name, ..) in &found {
@@ -4143,7 +4178,35 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             None
         }
     };
-    Ok(EdgePicks { points: out, body })
+    Ok(EdgePicks { points: out, body, moved })
+}
+
+/// Put back into a new fillet's or chamfer's reply what the stored points no longer say of the
+/// picks [`edge_points`] moved onto their edge: where each was given, how far off it was, and the
+/// warning of one that far from its edge ([`off_edge_warning`]). Without it, a point given well
+/// outside its body takes the nearest edge and the reply reads as if it had been on it.
+fn tell_moved_picks(reply: &mut Value, moved: &[MovedPick], picked: usize) {
+    let mut far = Vec::new();
+    // The reply lists the picks in the order stored; one short of them could not be matched.
+    let Some(list) = reply.get_mut("picks").and_then(Value::as_array_mut).filter(|l| l.len() == picked) else { return };
+    for m in moved {
+        let Some(entry) = list.get_mut(m.at).and_then(Value::as_object_mut) else { continue };
+        entry.insert("pick".into(), serde_json::json!([m.pick.x, m.pick.y, m.pick.z]));
+        entry.insert("distance".into(), serde_json::json!(m.distance));
+        far.push(solidcraft_doc::BlendPick {
+            pick: m.pick,
+            body: entry.get("body").and_then(Value::as_str).unwrap_or_default().to_string(),
+            edge: entry.get("edge").and_then(Value::as_str).unwrap_or_default().to_string(),
+            index: entry.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).unwrap_or_default(),
+            distance: Some(m.distance),
+            size: m.size,
+        });
+    }
+    let Some(note) = off_edge_warning(&far) else { return };
+    let warning = reply.get("warning").and_then(Value::as_str).map_or_else(|| note.clone(), |w| format!("{w} {note}"));
+    if let Some(reply) = reply.as_object_mut() {
+        reply.insert("warning".into(), Value::String(warning));
+    }
 }
 
 /// Whether edges `meeting` of `b`, which meet at `at`, all lie on one tangent chain, the one a
@@ -4436,7 +4499,7 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     if points.is_empty() {
         return Err(bad(cmd, "the two faces must share an edge"));
     }
-    Ok(EdgePicks { points, body: Some(b.name.clone()) })
+    Ok(EdgePicks { points, body: Some(b.name.clone()), moved: Vec::new() })
 }
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4459,7 +4522,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let picks = if between {
         between_face_edges(s, p, cmd)?
     } else if let Some(picked) = &face_picked {
-        EdgePicks { points: Vec::new(), body: picked.body.clone() }
+        EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() }
     } else {
         edge_points(s, p, cmd)?
     };
@@ -4614,6 +4677,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
+    let picked_edges = picks.points.len();
     let kind = FeatureKind::Fillet {
         faces: faces.into_iter().map(FacePick).collect(),
         edges: picks.points.into_iter().map(Position).collect(),
@@ -4633,6 +4697,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
         None => add_feature(s, p, kind)?,
     };
+    tell_moved_picks(&mut out, &picks.moved, picked_edges);
     // The radii the fillet chose for a full round or a reduced fit.
     if let Some(id) = out.get("feature").and_then(Value::as_u64)
         && let Some(state) = s.model.result(id).map(|res| &res.state)
@@ -4684,7 +4749,8 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
-    add_feature(
+    let picked_edges = picks.points.len();
+    let mut out = add_feature(
         s,
         p,
         FeatureKind::Chamfer {
@@ -4699,7 +4765,9 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             corner,
             overflow,
         },
-    )
+    )?;
+    tell_moved_picks(&mut out, &picks.moved, picked_edges);
+    Ok(out)
 }
 
 /// Parse upstream feature references (`body_features`, `tool_features`, `target_features`) by id
@@ -8879,10 +8947,19 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                         v => v,
                     },
                 };
-                let scope: &[String] = match (named.iter().any(|b| b == "*"), &picked) {
-                    (true, _) => &[],
-                    (false, Some(under)) if named.is_empty() => under,
-                    _ => &named,
+                let target_features = feature_body_refs(s, p, "target_features", cmd)?;
+                let resolved_scope =
+                    (!named.iter().any(|b| b == "*") && !target_features.is_empty()).then(|| resolved_body_names(s, &named, &target_features));
+                let scope: &[String] = if named.iter().any(|b| b == "*") {
+                    &[]
+                } else if let Some(resolved) = resolved_scope.as_deref() {
+                    resolved
+                } else if named.is_empty()
+                    && let Some(under) = &picked
+                {
+                    under
+                } else {
+                    &named
                 };
                 let st = s.model.state();
                 let d = solidcraft_doc::hole_direction_at(&st, position, scope).ok_or_else(|| {
@@ -9083,11 +9160,15 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     };
     let mut p = p.clone();
     let targets = string_list(cmd, &p, "targets")?;
+    let target_features = feature_body_refs(s, &p, "target_features", cmd)?;
     // The bodies to drill, as `hole_body` checks them: `participants`, else `targets` (like an
     // extrude's), else `body`, an empty or null `participants` naming none (#36994).
     if string_list(cmd, &p, "participants")?.is_empty() {
         if !targets.is_empty() {
             p["participants"] = json!(targets);
+        } else if !target_features.is_empty() {
+            // Upstream features alone: the bodies they make are looked up at each rebuild, and no
+            // other body is drilled.
         } else if let Some(body) = &body {
             p["participants"] = json!([body]);
         } else if p.get("participants").is_none() {
@@ -9201,8 +9282,8 @@ pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str
 }
 
 /// A hole's `body` (#36994): the body its position was picked on, and the one it drills when
-/// neither `participants` nor `targets` names any. A name that no body has, or one that the
-/// bodies named leave out, is refused.
+/// none of `participants`, `targets` and `target_features` names any. A name that no body has, or
+/// one that the bodies named, those the `target_features` make among them, leave out, is refused.
 fn hole_body(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
     let Some(body) = str_(p, "body").filter(|b| !b.trim().is_empty()) else { return Ok(None) };
     if s.model.state().body(body).is_none() {
@@ -9212,7 +9293,10 @@ fn hole_body(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
         v if v.is_empty() => (string_list(cmd, p, "targets")?, "targets"),
         v => (v, "participants"),
     };
-    if !named.is_empty() && !named.iter().any(|b| b == "*" || b == body) {
+    let features = feature_body_refs(s, p, "target_features", cmd)?;
+    let given = !named.is_empty() || !features.is_empty();
+    if given && !named.iter().any(|b| b == "*" || b == body) && !resolved_body_names(s, &[], &features).iter().any(|b| b == body) {
+        let key = if named.is_empty() { "target_features" } else { key };
         return Err(bad(cmd, format!("`body` is `{}`, which `{key}` leaves out: name the bodies to drill in `{key}` alone", brief(body))));
     }
     Ok(Some(body.to_string()))

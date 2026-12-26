@@ -3340,6 +3340,7 @@ impl OffsetExecutive {
             // MakeManifold exists in p5, but its remaining metadata/topology
             // adapters must still propagate Unported even though native ignores
             // ordinary errors. Do not turn that partial path into empty success.
+            let left_out = self.dropped_pieces(kernel, &mut result)?;
             let manifold_ok = if has_winding {
                 // On the breakthrough winding path, propagate every `make_manifold` error
                 // (empty material selection as `NoRegionsToKeepGiven`, or any extraction
@@ -3398,29 +3399,94 @@ impl OffsetExecutive {
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
             // the sliver, and the difference gave the body back unhollowed.
-            if (self.rebuilt_with_seam
-                || (self.inset()
+            //
+            // A pocket the merge did not close leaves its pieces with one region on both sides,
+            // and they are dropped: any shell that drops a piece looks behind it.
+            let along_walls = self.rebuilt_with_seam
+                || self.outer_loop_cut
+                || self.inset()
                     && (!self.round_ends.faces.is_empty()
-                        || super::cavity::has_ball_zone(original)?)))
-                && manifold_ok
+                        || super::cavity::has_ball_zone(original)?);
+            if manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
+                && (along_walls || !left_out.is_empty())
                 && brep_is_manifold_solid(original)?
-                && super::cavity::solid_where_hollow(
-                    kernel,
-                    original,
-                    self.shell_faces(),
-                    self.offset_distance().abs(),
-                    self.approximation_tol_3d(),
-                    &result,
-                )?
-                .is_some()
             {
-                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
-                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
+                let wall = self.offset_distance().abs();
+                let open = self.shell_faces();
+                let behind = crate::offset::wall_room::behind_dropped_pieces(
+                    kernel, original, &left_out, open, wall,
+                )?;
+                let fit = self.approximation_tol_3d();
+                let mut lost = false;
+                // a cut outer loop can also cost a pocket beside an opening, too small for the
+                // walls' points to meet, of which no piece is left to look behind
+                let under = if self.outer_loop_cut {
+                    super::cavity::points_under_openings(kernel, original, open, wall)?
+                } else {
+                    Vec::new()
+                };
+                for tried in [Some(behind), Some(under), None] {
+                    let look = tried
+                        .as_ref()
+                        .map_or(along_walls, |points| !points.is_empty());
+                    lost = lost
+                        || look
+                            && super::cavity::solid_where_hollow(
+                                kernel, original, open, wall, fit, &result, tried,
+                            )?
+                            .is_some();
+                }
+                // the cut can also leave a bit of the hollow too many, inside the wall
+                lost = lost
+                    || self.outer_loop_cut
+                        && !crate::offset::wall_room::wall_kept(
+                            kernel, original, &result, open, wall,
+                        )?;
+                if lost {
+                    let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                    return Err(
+                        Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error()
+                    );
+                }
             }
             let _ = self.take_offset_brep();
             Ok(result)
         })?
+    }
+
+    /// (not upstream, solidcraft#32440) Points of the faces of an inset's merged offset `merged`
+    /// that have one region on both sides, which `make_manifold` drops
+    /// ([`crate::offset::wall_room::piece_points`]). None for another operation.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology and of the points.
+    fn dropped_pieces(
+        &self,
+        kernel: &Kernel,
+        merged: &mut Brep,
+    ) -> Result<Vec<crate::math::Point3>> {
+        let mut points = Vec::new();
+        if !(self.inset() && self.operation() == OffsetOperation::SolidOffset) {
+            return Ok(points);
+        }
+        for f in bp1::faces(merged, None)? {
+            let (Some(one), Some(other)) = crate::topology::face::p2::faceuses(merged, f)? else {
+                continue;
+            };
+            let region = |u: FaceuseId| -> Result<Option<RegionId>> {
+                let shell = merged.faceuse(u)?.shell;
+                Ok(shell
+                    .map(|s| merged.shell(s))
+                    .transpose()?
+                    .and_then(|s| s.region))
+            };
+            if region(one)? == region(other)? {
+                points.extend(crate::offset::wall_room::piece_points(kernel, merged, f)?);
+            }
+        }
+        Ok(points)
     }
 
     /// WR-667 (tangency-labs/smlib@37af643): the finite regions of an inset's merged offset
@@ -3999,7 +4065,7 @@ impl OffsetExecutive {
         }
         let surfaces = &self.local_surfaces;
         let faces = &self.local_faces;
-        let round = self.carries_round;
+        let round = &self.carries_round;
         let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
             let Some(surface) = faces
                 .iter()
@@ -6005,6 +6071,10 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#35983) An inward shell refused after a face through the end of a
+/// ball's zone was taken as only touching it is made again with that face cut
+/// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6014,20 +6084,37 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
-    kernel.short_walls.leave_alone(false);
-    let first = shell_cutting_again(kernel, original, options, faces);
-    let met = kernel.short_walls.leave_alone(false);
+    kernel.zone_crossings.set_cut(false);
+    let first = shell_leaving_short_walls(kernel, original, options, faces);
+    let met = kernel.zone_crossings.set_cut(false);
     let refused = match first {
         Err(e) if met && !e.is_cancelled() => e,
         r => return r,
     };
-    kernel.short_walls.leave_alone(true);
-    let again = shell_trying_splits(kernel, original, options, faces);
-    kernel.short_walls.leave_alone(false);
+    kernel.zone_crossings.set_cut(true);
+    let again = shell_leaving_short_walls(kernel, original, options, faces);
+    kernel.zone_crossings.set_cut(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// The shell `again`, a second try at one that was `refused`, where it lost no hollow and its
+/// wall is nowhere thinner than asked; else that refusal.
+///
+/// # Errors
+///
+/// `refused`; a cancellation.
+fn whole_or_refused(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    again: Result<SimpleShell>,
+    refused: SolidError,
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
         let shell = &made.shell;
@@ -6040,6 +6127,27 @@ pub fn shell_brep_simple_reporting(
         Err(e) if e.is_cancelled() => Err(e),
         _ => Err(refused),
     }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the faces through the end of a ball's zone
+/// taken as the kernel says: with the short walls of its inset taken out, then left alone.
+fn shell_leaving_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    kernel.short_walls.leave_alone(false);
+    let first = shell_cutting_again(kernel, original, options, faces);
+    let met = kernel.short_walls.leave_alone(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.short_walls.leave_alone(true);
+    let again = shell_trying_splits(kernel, original, options, faces);
+    kernel.short_walls.leave_alone(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with the short walls of its inset taken as the

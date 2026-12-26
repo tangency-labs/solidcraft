@@ -2075,6 +2075,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             }
             self.ed_mut(ed)?.set_final_edge(1, new_e1);
+            if let Some(e) = new_e1 {
+                self.note_imprinted_edge(1, e);
+            }
             if type2 == PointClassType::Edge {
                 if let Some(target) = new_e1 {
                     constructed_target = Some((1, target));
@@ -2160,6 +2163,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             };
             self.ed_mut(ed)?.set_final_edge(2, new_e2);
+            if let Some(e) = new_e2 {
+                self.note_imprinted_edge(2, e);
+            }
             if type1 == PointClassType::Edge {
                 if let Some(target) = new_e2 {
                     constructed_target = Some((2, target));
@@ -4350,6 +4356,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 TopologyFailure::OldEdgeNotAmongSplit,
             ));
         };
+        if self.is_imprinted_edge(which, old_edge) {
+            self.note_imprinted_edge(which, new_edge);
+        }
         let unknown = || dangling("edge handle is unknown");
         let old_ivl = brep.edge_interval(old_edge).ok_or_else(unknown)?;
         let new_ivl = brep.edge_interval(new_edge).ok_or_else(unknown)?;
