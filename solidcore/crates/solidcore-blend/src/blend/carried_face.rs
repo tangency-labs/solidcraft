@@ -578,7 +578,8 @@ pub struct Raised {
     /// The bores that open on the face itself, clear of its feet, and run square into it, in that
     /// frame: a blend that covers one is open over its outline.
     pub open: Vec<Region2>,
-    /// The outlines of `open`, each [`OPEN_WIDER`] wider where that holds it whole.
+    /// The outlines of `open`, and the mouths of those of `slanted` with a [`Slanted::rim`], each
+    /// [`OPEN_WIDER`] wider where that holds it whole.
     pub open_wider: Vec<Region2>,
     /// The holes that run at an angle to the face, on the face itself or in a foot. The rims of
     /// those with a [`Slanted::bore`] are among `rims`.
@@ -1113,7 +1114,7 @@ fn box_of(outline: &Loop2) -> [[f64; 2]; 2] {
 /// inside it (0.12 %).
 const OPEN_WIDER: f64 = 0.02;
 
-/// `outline` as a polygon through [`FOOT_SAMPLES`] points of each piece, [`OPEN_WIDER`] wider about
+/// `outline` as a polygon through [`FOOT_SAMPLES`] points of each curved piece, [`OPEN_WIDER`] wider about
 /// its middle. An outline that this does not hold whole (an H: its bars' inner sides move into the
 /// opening) stays as it is.
 fn widened(outline: &Loop2) -> Loop2 {
@@ -1123,16 +1124,21 @@ fn widened(outline: &Loop2) -> Loop2 {
         Point2::new(at.x + (p.x - at.x) * wider, at.y + (p.y - at.y) * wider)
     };
     #[allow(clippy::cast_precision_loss)]
-    let share = |i: usize| i as f64 / FOOT_SAMPLES as f64;
+    let share = |i: usize, pieces: usize| i as f64 / pieces as f64;
     let mut segs = Vec::new();
     let mut sides = Vec::new();
     for seg in &outline.segs {
-        for i in 0..FOOT_SAMPLES {
-            let (from, to) = (seg.point_at(share(i)), seg.point_at(share(i + 1)));
-            let between = seg.point_at(0.5 * (share(i) + share(i + 1)));
+        let straight = matches!(seg, Seg2::Line { .. });
+        let pieces = if straight { 1 } else { FOOT_SAMPLES };
+        for i in 0..pieces {
+            let (from, to) = (
+                seg.point_at(share(i, pieces)),
+                seg.point_at(share(i + 1, pieces)),
+            );
+            let between = seg.point_at(0.5 * (share(i, pieces) + share(i + 1, pieces)));
             let (a, b) = (wide(from), wide(to));
             sides.extend(
-                [from, between].map(|p| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)),
+                [from, between, to].map(|p| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)),
             );
             segs.push(Seg2::Line { a, b });
         }
@@ -1203,7 +1209,9 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         ..Raised::default()
     };
     let mut feet: Vec<Loop2> = Vec::new();
-    let mut mouths: Vec<(Loop2, Vec<(EdgeId, OrientType)>)> = Vec::new();
+    let mut mouths: Vec<Loop2> = Vec::new();
+    // the middles and the ways of the holes at an angle told by their walls
+    let mut told: Vec<(Point2, Vec3)> = Vec::new();
     for &face in &faces {
         let loops = face_get_boundary_loops(b, face)?;
         let mut uses = loops.edges.into_iter().zip(loops.orientations);
@@ -1232,15 +1240,28 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             let mouth = foot_outline(k, b, c, &rim)?;
             match hole_way(k, b, c, &faces, &rim)? {
                 Some((d, bore)) if !is_square(d, up) => {
+                    told.push((middle(&mouth), d));
                     let known = if bore.is_some() {
                         out.rims.extend(rim.into_iter().map(|(e, _)| e));
                         None
                     } else {
                         leaning_rim(k, b, c, &faces, &rim)?
                     };
+                    if known.is_some() {
+                        out.open_wider.push(outer_region(widened(&mouth))?);
+                    }
                     out.slanted.push(slanted(mouth, bore, known)?);
                 }
-                _ => mouths.push((mouth, rim)),
+                // walls of no plain form can run one way all the same: an oval hole's
+                None => match leaning_rim(k, b, c, &faces, &rim)? {
+                    Some(known) if known.way.cross(up).length() > READ_ONE_WAY => {
+                        told.push((middle(&mouth), known.way));
+                        out.open_wider.push(outer_region(widened(&mouth))?);
+                        out.slanted.push(slanted(mouth, None, Some(known))?);
+                    }
+                    _ => mouths.push(mouth),
+                },
+                Some(_) => mouths.push(mouth),
             }
         }
     }
@@ -1295,6 +1316,38 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             near && as_wide(0) == Some(true) && as_wide(1) == Some(true)
         })
     };
+    // The mouth on the face of such a hole, which may have moved clear of it this far down: as wide
+    // as the hole, and near enough for one that leans.
+    let mouth_of = |hole: &Loop2| {
+        let ([lo, hi], at) = (box_of(hole), middle(hole));
+        let as_wide = |m: &Loop2| {
+            let [mlo, mhi] = box_of(m);
+            let sides = lo.iter().zip(&hi).zip(mlo.iter().zip(&mhi));
+            let within = 2.0 * BORE_ASIDE * depth;
+            sides
+                .map(|((a, z), (ma, mz))| (z - a) - (mz - ma))
+                .all(|d| d.abs() <= within)
+        };
+        let off = |m: &Loop2| {
+            let m = middle(m);
+            crate::math::det::hypot(at.x - m.x, at.y - m.y)
+        };
+        mouths
+            .iter()
+            .filter(|m| m.holds(at) == Some(true) || (as_wide(m) && off(m) <= depth / LEAST_STEEP))
+            .min_by(|a, b| off(a).total_cmp(&off(b)))
+    };
+    // Whether its way leads back to the mouth of a hole told by its walls.
+    let is_told = |hole: &Loop2| {
+        let ([lo, hi], at) = (box_of(hole), middle(hole));
+        let size = crate::math::det::hypot(hi[0] - lo[0], hi[1] - lo[1]);
+        told.iter().any(|(m, d)| {
+            let back = depth / d.dot(up);
+            let x = at.x + d.dot(c.along) * back - m.x;
+            let y = at.y + d.dot(c.across) * back - m.y;
+            crate::math::det::hypot(x, y) <= 0.1 * size
+        })
+    };
     for hole in deep {
         if let Some(foot) = foot_of(&hole) {
             let way = round_bore(k, b, c, &hole, depth, tol)?;
@@ -1328,11 +1381,10 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 }
             }
         }
-        let mouth = mouths.iter().find(|(m, _)| m.holds(at) == Some(true));
-        let Some((_, rim)) = mouth else {
-            continue;
-        };
         if square(&hole) {
+            if !mouths.iter().any(|m| m.holds(at) == Some(true)) {
+                continue;
+            }
             let outer = hole.reversed();
             out.open_wider.push(Region2 {
                 outer: widened(&outer),
@@ -1342,9 +1394,10 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 outer,
                 holes: Vec::new(),
             });
-        } else if moves_whole(&hole) {
-            let known = leaning_rim(k, b, c, &faces, rim)?;
-            out.slanted.push(slanted(hole, None, known)?);
+        } else if moves_whole(&hole) && !is_told(&hole) {
+            if let Some(mouth) = mouth_of(&hole) {
+                out.slanted.push(slanted(mouth.clone(), None, None)?);
+            }
         }
     }
     for foot in feet {

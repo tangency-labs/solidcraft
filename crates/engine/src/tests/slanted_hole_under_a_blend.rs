@@ -281,3 +281,42 @@ fn an_oval_hole_at_an_angle_is_refused_only_past_a_hundredth_aside() {
         assert!((added - want).abs() < 1e-5, "{high} {aside}: {added} against {want}");
     }
 }
+
+/// An oval hole at an angle whose mouth ends 0.05 short of a chamfer, on a part 100 and 200 long: the
+/// chamfer does not touch it, however far aside the hole has moved further down in a longer part.
+#[test]
+fn a_chamfer_clear_of_an_oval_hole_at_an_angle_builds_on_a_long_part() {
+    for length in [100, 200] {
+        let chamfer = json!({"edges": [[3, -10, 10]], "distance": 2.5});
+        let made = [false, true].map(|chamfer_first| {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, -30, 0], "length": length, "width": 30, "height": 10, "operation": "new", "body_name": "S"}),
+            );
+            run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": length, "width": 10, "height": 12, "operation": "join"}));
+            if chamfer_first {
+                run(&mut s, "solid.chamfer", chamfer.clone());
+            }
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [30.6449, -13.9742, 7.5558], "length": 2.9592, "width": 2.0009, "height": 40, "operation": "cut"}),
+            );
+            run(
+                &mut s,
+                "sketch.create",
+                json!({"plane": {"origin": [19.4435, -0.137925, -20], "x_dir": [1, 0, 0], "y_dir": [0, 0.920198, 0.391452]}, "name": "Q"}),
+            );
+            run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [0.3693, 0], "minor_radius": 0.322}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 90, "operation": "cut"}));
+            if !chamfer_first {
+                run(&mut s, "solid.chamfer", chamfer.clone());
+            }
+            volume(&mut s)
+        });
+        assert!((made[0] - made[1]).abs() < 1e-5, "{length}: {made:?}");
+    }
+}

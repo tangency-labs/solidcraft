@@ -10802,8 +10802,8 @@ pub struct Raised {
     pub bores: Vec<solidcore_record::Region2>,
     /// The outlines of the bores that open on the face itself and run square into it.
     pub open: Vec<solidcore_record::Region2>,
-    /// The outlines of `open`, each a little wider: what is cut with one has no side on the bore's
-    /// own wall.
+    /// The outlines of `open` and of the mouths in `slanted` whose rim is known ([`Slanted::rim`]),
+    /// each a little wider: what is cut with one has no side on the bore's own wall.
     pub open_wider: Vec<solidcore_record::Region2>,
     /// The holes that run at an angle to the face, on it or in a foot.
     pub slanted: Vec<Slanted>,
