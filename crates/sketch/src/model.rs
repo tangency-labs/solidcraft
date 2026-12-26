@@ -1107,9 +1107,19 @@ impl PartialEq for SketchFrame {
 
 /// A sketch array shared by unchanged document and undo snapshots.
 /// Mutable access detaches the array, preserving independent sketch edits.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(test), derive(Clone))]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+/// Counted in this crate's tests: a copy of a sketch is two of these (its points and its curves).
+#[cfg(test)]
+impl<T: Clone> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        crate::tests::count_array_copy();
+        Self(self.0.clone())
+    }
+}
 
 impl<T: PartialEq> PartialEq<SharedVec<T>> for [T] {
     fn eq(&self, other: &SharedVec<T>) -> bool {
@@ -2788,6 +2798,26 @@ impl Sketch {
             Some(segs) => segs,
             None => self.segs(ci),
         }
+    }
+
+    /// The unit direction from the corner point `point` into the corner that curves `sides` make
+    /// there: halfway between the ways the two leave the point, on their exact tangents. `None`
+    /// where they run straight on into each other, or where one does not end at the point.
+    pub fn corner_bisector(&self, point: usize, sides: (usize, usize)) -> Option<Vec2> {
+        let leaving = |ci: usize| {
+            let (a, b) = self.curves.get(ci)?.kind.ends()?;
+            let pieces = self.exact_pieces(ci);
+            if a == point {
+                Some(pieces.first()?.start_tangent())
+            } else if b == point {
+                Some(-pieces.last()?.end_tangent())
+            } else {
+                None
+            }
+        };
+        let way = leaving(sides.0)? + leaving(sides.1)?;
+        let [x, y, _] = (way.len() > 1e-6).then(|| cad_geom::vector::direction_between([0.0; 3], [way.x, way.y, 0.0])).flatten()?;
+        Some(Vec2::new(x, y))
     }
 
     /// Polyline of a free-form curve (ellipse, spline, conic); other curves: their segments'

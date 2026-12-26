@@ -58,6 +58,7 @@ pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, lo
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
+pub use offset_backend::{KeptRounds, kept_rounds_scope};
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
@@ -301,6 +302,7 @@ pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
+pub use blend::blend_edges_along;
 pub use blend::blend_too_large;
 pub use blend::built_fit_note;
 pub use blend::chamfer_max;
@@ -888,6 +890,7 @@ pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
 pub use surfaces::loft_sheet_planar_g1;
+pub use surfaces::loft_sheet_relimited;
 pub use surfaces::loft_sheet_shaped;
 pub use surfaces::loft_sheet_space_connected;
 pub use surfaces::loft_sheet_space_with_rails;
