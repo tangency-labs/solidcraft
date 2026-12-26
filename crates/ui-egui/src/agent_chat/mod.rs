@@ -2978,12 +2978,12 @@ pub fn refresh_gone(app: &mut SolveApp) {
     let pills = app.agent_chat.pills.iter().map(|p| p.context.items.iter().any(|e| context::is_gone(&app.session, e, &mut names))).collect();
     let messages = app.agent_chat.items.iter().filter_map(|item| if let Item::User { context, .. } = item { Some(context) } else { None });
     let entries = messages.chain(app.agent_chat.pills.iter().map(|p| &p.context)).flat_map(|c| &c.items);
-    let cuts = entries.filter(|e| matches!(e.sels.first(), Some(solidcraft_engine::Sel::CutFace { .. })));
+    let cuts = entries.filter(|e| e.sels.first().is_some_and(|x| x.cut().is_some()));
     let cuts = cuts.map(|e| (e.clone(), context::cut_is_gone(&app.session, e))).collect();
     app.agent_chat.gone = Gone { key: Some(key), sent, pills, cuts };
 }
 
-/// The cut faces the open chat's chips name, as far as they are not known to be gone.
+/// What the open chat's chips name of a section's cut, as far as it is not known to be gone.
 pub(crate) fn chip_cuts(app: &SolveApp) -> impl Iterator<Item = &solidcraft_engine::Sel> {
     let cuts = if app.agent_chat.open { &app.agent_chat.gone.cuts[..] } else { &[] };
     cuts.iter().filter(|(_, gone)| !gone).filter_map(|(e, _)| e.sels.first())

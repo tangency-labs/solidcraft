@@ -691,6 +691,31 @@ fn a_point_measures_to_the_exact_faces_of_a_whole_body() {
     assert!(close(&r["distance_mm"], 20.0, 0.05) && r["closest_exact"] == false, "{r}");
 }
 
+/// An edge or a face and a whole body measure to the body's exact faces too, and so do those of a
+/// section's cut (#6620). The block's edge and face nearest the ball come nearest it at the corner
+/// (20, 10, 20), 30 from its centre, so 20 from it; cut at X = 20.5, at (20.5, 10, 20).
+#[test]
+fn an_edge_or_a_face_measures_to_the_exact_faces_of_a_whole_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 20.5}));
+    let cut = |kind: &str, point: [f64; 3]| json!({"type": kind, "body": "Block", "plane": 1, "point": point});
+    let ball = json!({"type": "body", "name": "Ball"});
+    let of_cut = Vec3::new(20.5, 10.0, 20.0).len() - 10.0;
+    for (item, want) in [
+        (json!({"type": "edge", "body": "Block", "point": [20, 10.5, 20]}), 20.0),
+        (json!({"type": "face", "body": "Block", "point": [20, 10.5, 20.5]}), 20.0),
+        (cut("cut_edge", [20.5, 10.5, 20.0]), of_cut),
+        (cut("cut_face", [20.5, 10.5, 20.5]), of_cut),
+    ] {
+        for items in [vec![item.clone(), ball.clone()], vec![ball.clone(), item.clone()]] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["distance_mm"], want, 1e-9) && r.get("closest_exact").is_none(), "{r}");
+        }
+    }
+}
+
 /// A mesh body's triangles are its geometry, so a point measures to them: the corner (20, 10, 20)
 /// comes nearest a 10 mm cube inserted from an STL at its corner (10, 10, 10), √(10² + 10²) away
 /// (#34560).

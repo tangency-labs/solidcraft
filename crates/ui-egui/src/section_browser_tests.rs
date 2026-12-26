@@ -1459,6 +1459,12 @@ fn wait(h: &mut Harness, what: &str, done: impl Fn(&Harness) -> bool) {
     panic!("{what}: {:?}", h.app.session.selection);
 }
 
+/// Whether the Measure window shows the distance of a pair.
+fn measured(h: &Harness) -> bool {
+    let kind = h.app.dialog.as_ref().map(|d| &d.kind);
+    matches!(kind, Some(crate::dialogs::Kind::Measure { result: Some(r), .. }) if r["distance_mm"].is_number())
+}
+
 fn cut_faces(h: &Harness) -> Vec<cad_values::Vec3> {
     let point = |s: &solidcraft_engine::Sel| match s {
         solidcraft_engine::Sel::CutFace { body, plane: 1, point } if body == "Block" => Some(*point),
@@ -1508,10 +1514,6 @@ fn a_cut_face_is_measured_but_is_no_face_of_the_body() {
     h.frames(2);
     h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
     h.step(&json!({"click": {"world": [55, 20, 5]}})).unwrap();
-    let measured = |h: &Harness| {
-        let kind = h.app.dialog.as_ref().map(|d| &d.kind);
-        matches!(kind, Some(crate::dialogs::Kind::Measure { result: Some(r), .. }) if r["distance_mm"].is_number())
-    };
     wait(&mut h, "both cut faces are found, then measured", measured);
     let d = h.app.dialog.as_ref().expect("Measure");
     assert!(
@@ -1542,6 +1544,50 @@ fn a_cut_face_is_measured_but_is_no_face_of_the_body() {
     h.frames(3);
     assert_eq!(refused(&h), Some("cut_face.no_model_face"));
     assert!(crate::scenario::rect_of("dialog:pick_refused").is_some(), "it is read under the form, though the thickness has the keyboard");
+}
+
+/// Once the pointer was on a cut face, its edges and corners are clicked as a body's are, and
+/// Measure gives the distance between two (#6620): the hole through the block is 16 mm wide.
+#[test]
+fn the_edges_and_corners_of_a_cut_are_clicked_and_measured() {
+    use solidcraft_engine::Sel;
+    let mut h = block_cut_through_its_hole();
+    let borders = |h: &Harness| h.app.cut_faces.offered();
+    for (n, x) in [(1, 11), (2, 49)] {
+        h.step(&json!({"move": {"world": [x, 20, 12]}})).unwrap();
+        wait(&mut h, "the cut face offers its border", |h| borders(h) == n);
+    }
+    h.step(&json!({"click": {"world": [22, 20, 0]}})).unwrap();
+    assert!(matches!(h.app.session.selection[..], [Sel::CutVertex { point, .. }] if point.dist(cad_values::Vec3::new(22.0, 20.0, 0.0)) < 1e-6));
+    h.step(&json!({"click": {"world": [22, 20, 8]}})).unwrap();
+    assert!(matches!(h.app.session.selection[..], [Sel::CutEdge { .. }]), "{:?}", h.app.session.selection);
+    wait(&mut h, "its length shows", |h| !h.app.quick_measure.lines(&h.app).is_empty());
+    let length = |h: &Harness, mm: f64| h.app.quick_measure.lines(&h.app) == vec![("Length".to_string(), crate::prefs::show_mm(&h.app, mm, 1))];
+    assert!(length(&h, 25.0), "{:?}", h.app.quick_measure.lines(&h.app));
+    // Another plane that shortens it and leaves the picked place is measured too.
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 20, "add": true})).unwrap();
+    wait(&mut h, "its length up to that plane", |h| length(h, 20.0));
+    h.app.run("inspect.section", json!({"remove": 2})).unwrap();
+    wait(&mut h, "its whole length again", |h| length(h, 25.0));
+
+    // It is no edge of the body.
+    h.app.start("solid.fillet");
+    h.frames(3);
+    let d = h.app.dialog.as_ref().expect("Fillet");
+    assert_eq!((d.pick_refused, d.inputs[0].items.len()), (Some("cut_edge.no_model_edge"), 0));
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection.clear();
+    h.frames(2);
+
+    h.app.start("inspect.measure");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [22, 20, 8]}})).unwrap();
+    h.step(&json!({"click": {"world": [38, 20, 0]}})).unwrap();
+    wait(&mut h, "an edge and a corner of the cut are measured", measured);
+    let d = h.app.dialog.as_ref().expect("Measure");
+    assert!(matches!(d.inputs[0].items[..], [Sel::CutEdge { .. }, Sel::CutVertex { .. }]), "{:?}", d.inputs[0].items);
+    let crate::dialogs::Kind::Measure { result: Some(result), .. } = &d.kind else { panic!("a measurement: {:?}", d.kind) };
+    assert!((result["distance_mm"].as_f64().unwrap_or(f64::NAN) - 16.0).abs() < 1e-6, "{result}");
 }
 
 /// What is measured of a cut face follows the section (#6620): another plane that takes a part of
@@ -1575,6 +1621,66 @@ fn a_measured_cut_face_follows_the_sections_other_planes() {
     wait(&mut h, "Measure has the whole face", |h| measured(h, 550.0));
     h.app.run("inspect.section", at_x).unwrap();
     wait(&mut h, "Measure has the smaller face", |h| measured(h, 250.0));
+}
+
+/// The place a picked edge of a cut is kept at lies on that edge, also where the lines it is drawn
+/// with run further off it than the other rim is away (#6620): a ⌀100 mm tube, its wall 0.01 mm.
+#[test]
+fn a_picked_edge_of_a_thin_ring_is_kept_on_its_own_rim() {
+    let mut h = harness();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 50, "height": 20, "body_name": "Tube"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 49.99, "height": 20, "operation": "cut", "targets": ["Tube"]})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 10})).unwrap();
+    let on = solidcraft_engine::Sel::CutEdge { body: "Tube".into(), plane: 1, point: cad_values::Vec3::new(50.0, 0.0, 10.0) };
+    let face = h.app.session.cut_face(&on).expect("the ring");
+    let mesh = face.sheet().expect("its sheet").mesh();
+    assert!(mesh.edges.len() >= 2, "both rims");
+    for i in 0..mesh.edges.len() {
+        let (found, off) = face.edge_at(crate::cut_face::middle(&mesh, i)).expect("an edge");
+        assert!(off < 1e-6 && (found == i || mesh.circular_rim(i).contains(&found)), "{i}: {found}, {off} mm off");
+    }
+}
+
+/// A click between the two rims of a thin ring takes the one under the pointer (#40194): half-way
+/// along a drawn line, which runs further off its rim than the wall of the same tube is thick.
+#[test]
+fn a_click_on_a_thin_rings_rim_takes_that_rim() {
+    use cad_geom::det::DetMath;
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 50, "height": 20, "body_name": "Tube"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 49.99, "height": 20, "operation": "cut", "targets": ["Tube"]})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 10})).unwrap();
+    // Aslant from the front: there the tube's lower rims lie well below the cut on screen.
+    h.app.cam = h.app.cam.looking_from(cad_values::Vec3::new(0.0, -1.0, 1.0));
+    (h.app.cam.target, h.app.cam.distance, h.app.cam.fov) = (cad_values::Vec3::new(0.0, 0.0, 10.0), 200.0, 0.0);
+    h.frames(3);
+    // In the wall where the drawn lines of both rims have a corner, the frontmost: between their
+    // corners the lines are off the wall.
+    let radius = |p: cad_values::Vec3| p.x.det_hypot(p.y);
+    let body = h.app.session.world_state().unwrap().bodies[0].mesh();
+    let outer = body.positions.iter().copied().filter(|p| (radius(*p) - 50.0).abs() < 1e-9);
+    let corner = outer.min_by(|a, b| a.y.total_cmp(&b.y)).expect("the outer wall");
+    let on = |p: cad_values::Vec3, r: f64| [p.x * r / radius(p), p.y * r / radius(p), 10.0];
+    h.step(&json!({"move": {"world": on(corner, 49.995)}})).unwrap();
+    wait(&mut h, "the ring offers its rims", |h| h.app.cut_faces.offered() == 1);
+    let picked = Sel::CutEdge { body: "Tube".into(), plane: 1, point: on(corner, 50.0).into() };
+    let mesh = h.app.session.cut_face(&picked).expect("the ring").sheet().expect("its sheet").mesh();
+    let front = |ends: &&[cad_values::Vec3]| ends[0].y < -40.0 && ends[1].y < -40.0;
+    let outer = mesh.edges.iter().filter(|line| radius(line[0]) > 49.995);
+    let halves: Vec<_> = outer.flat_map(|line| line.windows(2)).filter(front).map(|ends| (ends[0] + ends[1]) * 0.5).collect();
+    let runs_off = halves.iter().map(|half| 50.0 - radius(*half)).fold(0.0, f64::max);
+    assert!(halves.len() >= 10 && runs_off > 0.01, "the drawn lines run {runs_off} mm off their rim, less than the wall is thick");
+    // One rim after the other: two clicks in one place would be a double-click.
+    for r in [50.0, 49.99] {
+        for half in &halves {
+            let at = on(*half, r);
+            h.step(&json!({"click": {"world": at}})).unwrap();
+            let [Sel::CutEdge { point, .. }] = &h.app.session.selection[..] else { panic!("{at:?}: {:?}", h.app.session.selection) };
+            assert!((radius(*point) - r).abs() < 1e-6, "at {at:?}: the rim of radius {}", radius(*point));
+        }
+    }
 }
 
 /// While a preview shows a part somewhere else, its cut face is measured there (#6620), by the
@@ -1622,6 +1728,27 @@ fn a_cut_face_is_measured_where_a_preview_shows_its_part() {
     wait(&mut h, "Measure has the face where the part is", |h| measured(h, 550.0));
     show_at(&mut h, 12.0);
     wait(&mut h, "Measure has the face where the part shows", |h| measured(h, 1500.0));
+}
+
+/// A cut face is its own body's, however many walls of another body stand in front of it
+/// (#40181): 35 ribs of a comb, then the block that is cut.
+#[test]
+fn a_cut_face_behind_many_ribs_is_the_bodys_that_is_cut() {
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length": 60, "width": 70, "height": 2, "corner": [0, 0, 0], "body_name": "Comb"})).unwrap();
+    for i in 0..35 {
+        let rib = json!({"length": 60, "width": 1, "height": 25, "corner": [0, 2 * i, 0], "operation": "join", "targets": ["Comb"]});
+        h.app.run("solid.box", rib).unwrap();
+    }
+    h.app.run("solid.box", json!({"length": 60, "width": 20, "height": 25, "corner": [0, 90, 0], "body_name": "Block"})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 100, "flip": true})).unwrap();
+    // Straight along the ribs' normals, so the pointer's ray goes through every one of them.
+    h.app.cam = h.app.cam.looking_from(-cad_values::Vec3::Y);
+    (h.app.cam.target, h.app.cam.distance, h.app.cam.fov) = (cad_values::Vec3::new(30.0, 100.0, 12.0), 300.0, 0.0);
+    h.frames(3);
+    h.step(&json!({"click": {"world": [30, 100, 12]}})).unwrap();
+    assert!(matches!(&h.app.session.selection[..], [Sel::CutFace { body, .. }] if body == "Block"), "{:?}", h.app.session.selection);
 }
 
 /// However many cut faces are picked, each stays found (#6620): looking for one never forgets

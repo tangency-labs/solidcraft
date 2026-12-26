@@ -503,6 +503,18 @@ pub enum Sel {
         plane: u64,
         point: Vec3,
     },
+    /// An edge around such a cut face, by a point on it.
+    CutEdge {
+        body: String,
+        plane: u64,
+        point: Vec3,
+    },
+    /// A corner of such a cut face, at `point`.
+    CutVertex {
+        body: String,
+        plane: u64,
+        point: Vec3,
+    },
 }
 
 impl Sel {
@@ -530,7 +542,18 @@ impl Sel {
         match self {
             Sel::Body { name } => Some(name),
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } if !body.is_empty() => Some(body),
-            Sel::CutFace { body, .. } => Some(body),
+            Sel::CutFace { body, .. } | Sel::CutEdge { body, .. } | Sel::CutVertex { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
+    /// What a Section Analysis cuts, for a cut face, an edge or a corner of one: the body, the
+    /// section's plane by its id, and the picked point.
+    pub fn cut(&self) -> Option<(&str, u64, Vec3)> {
+        match self {
+            Sel::CutFace { body, plane, point } | Sel::CutEdge { body, plane, point } | Sel::CutVertex { body, plane, point } => {
+                Some((body, *plane, *point))
+            }
             _ => None,
         }
     }

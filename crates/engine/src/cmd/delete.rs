@@ -590,7 +590,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Sel::Vertex { .. } => skip("a vertex can't be deleted on its own: select a face beside it, or its body, and delete that instead".into()),
             Sel::PointCloudPoint { .. } => skip("points belong to their point cloud".into()),
-            Sel::CutFace { .. } => skip("a cut face belongs to the Section Analysis, not to its body: hide or delete the section instead".into()),
+            Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => {
+                skip("a cut face belongs to the Section Analysis, not to its body: hide or delete the section instead".into());
+            }
             // In the sketch being edited, a profile stands for the curves around it, but not those it
             // shares with another region (#7107, #29415);
             // its holes are shapes of their own and stay. A letter's outline stands for its

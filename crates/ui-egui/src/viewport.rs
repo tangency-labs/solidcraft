@@ -810,6 +810,19 @@ pub enum Hit {
         #[serde(skip)]
         face: Option<usize>,
     },
+    /// An edge around such a cut face: its middle, and its point under the pointer.
+    CutEdge {
+        body: String,
+        plane: u64,
+        mid: Vec3,
+        point: Vec3,
+    },
+    /// A corner of such a cut face.
+    CutVertex {
+        body: String,
+        plane: u64,
+        point: Vec3,
+    },
     /// An origin plane (XY, XZ, YZ) or a construction plane (by name, and its `feature` id).
     Plane {
         name: String,
@@ -7792,6 +7805,13 @@ fn picks_with(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) 
     Some(hits)
 }
 
+impl Hit {
+    /// Whether it is a section's cut face, or an edge or a corner of one.
+    pub(crate) fn is_cut(&self) -> bool {
+        matches!(self, Hit::CutFace { .. } | Hit::CutEdge { .. } | Hit::CutVertex { .. })
+    }
+}
+
 /// The same thing picked twice (one row per target in [`pick_all`]).
 pub fn same_target(a: &Hit, b: &Hit) -> bool {
     match (a, b) {
@@ -7807,6 +7827,8 @@ pub fn same_target(a: &Hit, b: &Hit) -> bool {
         | (Hit::Face { body: a, index: i, .. }, Hit::Face { body: b, index: j, .. }) => a == b && i == j,
         (Hit::Profile { sketch: s, index: i }, Hit::Profile { sketch: t, index: j }) => s == t && i == j,
         (Hit::CutFace { body: a, plane: p, face: f, .. }, Hit::CutFace { body: b, plane: q, face: g, .. }) => a == b && p == q && f == g,
+        (Hit::CutEdge { body: a, plane: p, mid: m, .. }, Hit::CutEdge { body: b, plane: q, mid: n, .. })
+        | (Hit::CutVertex { body: a, plane: p, point: m }, Hit::CutVertex { body: b, plane: q, point: n }) => a == b && p == q && m == n,
         (Hit::Plane { name: a, feature: f, .. }, Hit::Plane { name: b, feature: g, .. })
         | (Hit::Axis { name: a, feature: f }, Hit::Axis { name: b, feature: g })
         | (Hit::ConstructionPoint { name: a, feature: f }, Hit::ConstructionPoint { name: b, feature: g }) => a == b && f == g,
@@ -8619,6 +8641,16 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             let hidden = hidden_edges && kept(point) && cap.is_none_or(|t| (point - o).dot(d) <= t + body_slack);
             if dd < edge_reach && beste.wants(key) && (seen || hidden) {
                 beste.offer(key, Hit::Edge { body: b.name.clone(), index: ei, mid: at(polyline_mid(e)), point });
+            }
+        }
+    }
+    // The edges and corners of a section's cut faces, after the model's own as near.
+    if options.cut_faces {
+        for (dd, hit) in crate::cut_face::borders(app, proj, pos, edge_reach) {
+            match hit {
+                Hit::CutVertex { point, .. } if dd < 7.0 && bestv.wants(dd) && visible(point, slack) => bestv.offer(dd, hit),
+                Hit::CutEdge { point, .. } if beste.wants((dd, false)) && visible(point, slack) => beste.offer((dd, false), hit),
+                _ => {}
             }
         }
     }
@@ -9886,6 +9918,8 @@ pub fn hit_sel(h: &Hit) -> Option<Sel> {
         Hit::Profile { sketch, index } => Sel::Profile { sketch: *sketch, index: *index },
         Hit::Face { body, index, point } => Sel::Face { body: body.clone(), index: *index, point: *point },
         Hit::CutFace { body, plane, point, .. } => Sel::CutFace { body: body.clone(), plane: *plane, point: *point },
+        Hit::CutEdge { body, plane, mid, .. } => Sel::CutEdge { body: body.clone(), plane: *plane, point: *mid },
+        Hit::CutVertex { body, plane, point } => Sel::CutVertex { body: body.clone(), plane: *plane, point: *point },
         Hit::Plane { name, feature, .. } => Sel::Plane { name: name.clone(), feature: *feature },
         Hit::Axis { name, feature } => Sel::Axis { name: name.clone(), feature: *feature },
         Hit::ConstructionPoint { name, feature } => Sel::ConstructionPoint { name: name.clone(), feature: *feature },
@@ -9919,6 +9953,8 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
             let face = Some(crate::cut_face::lit(app, sel)).filter(|f| *f != 0);
             Hit::CutFace { body: body.clone(), plane: *plane, point: *point, face }
         }
+        Sel::CutEdge { body, plane, point } => Hit::CutEdge { body: body.clone(), plane: *plane, mid: *point, point: *point },
+        Sel::CutVertex { body, plane, point } => Hit::CutVertex { body: body.clone(), plane: *plane, point: *point },
         Sel::Vertex { body, point } => Hit::Vertex { body: body.clone(), point: *point },
         Sel::Profile { sketch, index } => Hit::Profile { sketch: *sketch, index: *index },
         Sel::Plane { name, feature } => Hit::Plane { name: name.clone(), point: Vec3::ZERO, feature: *feature },
@@ -10988,6 +11024,7 @@ pub(crate) fn hover_drawn(hover: &Option<Hit>) -> String {
     match hover {
         Some(Hit::Face { body, index, .. }) => format!("face {body:?} {index}"),
         Some(Hit::CutFace { body, plane, face, .. }) => format!("cut face {body:?} {plane} {face:?}"),
+        Some(Hit::CutEdge { body, plane, mid, .. }) => format!("cut edge {body:?} {plane} {mid:?}"),
         Some(Hit::Plane { name, .. }) => format!("plane {name:?}"),
         Some(Hit::Edge { body, index, mid, .. }) => format!("edge {body:?} {index} {mid:?}"),
         Some(Hit::SketchCurve { sketch, id, straight, ink_frame: Some(placement), .. }) => format!("ink {sketch} {id:?} {straight} {placement:?}"),
@@ -11130,8 +11167,13 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
             19u8.hash(h);
             name.hash(h);
         }
-        Sel::CutFace { body, plane, point } => {
-            20u8.hash(h);
+        Sel::CutFace { body, plane, point } | Sel::CutEdge { body, plane, point } | Sel::CutVertex { body, plane, point } => {
+            match sel {
+                Sel::CutFace { .. } => 20u8,
+                Sel::CutEdge { .. } => 21,
+                _ => 22,
+            }
+            .hash(h);
             body.hash(h);
             plane.hash(h);
             hash_vec3(*point, h);
@@ -11167,7 +11209,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     selected.len().hash(&mut h);
     for item in selected {
         hash_sel(item, &mut h);
-        if matches!(item, Sel::CutFace { .. }) {
+        if item.cut().is_some() {
             crate::cut_face::lit(app, item).hash(&mut h);
         }
     }
@@ -12258,8 +12300,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         .hover_feature
         .filter(|id| crate::sketch_view::active_sketch(app) != Some(*id) && !sketches.contains(id) && st.sketch(*id).is_some());
     let projected = sel.iter().any(|s| matches!(s, Sel::Profile { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
-        || matches!(hover, Some(Hit::Profile { .. } | Hit::CutFace { .. }))
-        || sel.iter().any(|s| matches!(s, Sel::CutFace { .. }))
+        || matches!(hover, Some(Hit::Profile { .. } | Hit::CutFace { .. } | Hit::CutEdge { .. }))
+        || sel.iter().any(|s| s.cut().is_some())
         || !sketches.is_empty()
         || hover_sketch.is_some()
         || app.viewport.ink_move.is_some();
@@ -12444,6 +12486,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             Sel::CutFace { body, .. } if crate::viewport::body_shown(app, body) && !replaced(body) => {
                 crate::cut_face::light(&mut feedback, app, x, t.sel_profile, t.sel_profile_edge);
+            }
+            Sel::CutEdge { body, .. } if crate::viewport::body_shown(app, body) && !replaced(body) => {
+                crate::cut_face::light(&mut feedback, app, x, t.sel_edge, t.sel_edge);
             }
             Sel::Body { name } => {
                 let moved = move_outlined.contains(name);
@@ -12999,6 +13044,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         Some(hit @ Hit::CutFace { body, .. }) if !replaced(body) => {
             if let Some(x) = hit_sel(hit).filter(|x| !sel.iter().any(|s| app.session.same_cut_face(s, x))) {
                 crate::cut_face::light(&mut feedback, app, &x, t.hover_profile, t.hover_profile_edge);
+            }
+        }
+        Some(hit @ Hit::CutEdge { body, .. }) if !replaced(body) => {
+            if let Some(x) = hit_sel(hit).filter(|x| !sel.contains(x)) {
+                crate::cut_face::light(&mut feedback, app, &x, t.hover_edge, t.hover_edge);
             }
         }
         // While a dimension's value is typed the sketch is drawn at it: the design's profile
@@ -16916,7 +16966,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         || app.dialog.is_some()
         || app.viewport.text_drag.is_some()
         || !crate::agent_chat::hovered_chip(app).is_empty()
-        || app.session.selection.iter().any(|x| matches!(x, Sel::Vertex { .. } | Sel::PointCloudPoint { .. }));
+        || app.session.selection.iter().any(|x| matches!(x, Sel::Vertex { .. } | Sel::CutVertex { .. } | Sel::PointCloudPoint { .. }));
     let highlighted = needs_highlighted.then(|| highlighted_cow(app));
     if !points.is_empty() {
         // The feature names the loop below asks for, cached per document Arc (#7313 review).
@@ -16968,7 +17018,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         });
         for x in items {
             let point = match x {
-                Sel::Vertex { body, point } if app.display_opacity(body) > 0.0 => Some(*point),
+                Sel::Vertex { body, point } | Sel::CutVertex { body, point, .. } if app.display_opacity(body) > 0.0 => Some(*point),
                 Sel::PointCloudPoint { cloud, index, point } => match &preview_cloud {
                     Some(c) if c.id == *cloud => c.world_point(*index),
                     _ => Some(*point),
@@ -16980,7 +17030,7 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
             }
         }
     }
-    if let Some(hit @ (Hit::Vertex { point, .. } | Hit::PointCloudPoint { point, .. })) = &app.viewport.hover
+    if let Some(hit @ (Hit::Vertex { point, .. } | Hit::CutVertex { point, .. } | Hit::PointCloudPoint { point, .. })) = &app.viewport.hover
         && !matches!(hit, Hit::Vertex { body, .. } if app.display_opacity(body) <= 0.0)
         && let Some(p) = proj.to_screen(*point)
     {

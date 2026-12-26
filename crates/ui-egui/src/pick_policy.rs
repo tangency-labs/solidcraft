@@ -37,6 +37,8 @@ pub(crate) const EVERYTHING: Accept = selection::PROFILES
     | selection::CONSTRUCTION_POINTS
     | selection::CLOUD_POINTS
     | selection::CUT_FACES
+    | selection::CUT_EDGES
+    | selection::CUT_VERTICES
     | HANDLES;
 
 /// The kind of `hit`: one bit of [`EVERYTHING`]. A sketch point is [`selection::SKETCH_POINTS`]
@@ -50,6 +52,8 @@ pub(crate) fn kind_of(hit: &Hit) -> Accept {
         Hit::Edge { .. } => selection::EDGES,
         Hit::Face { .. } => selection::FACES,
         Hit::CutFace { .. } => selection::CUT_FACES,
+        Hit::CutEdge { .. } => selection::CUT_EDGES,
+        Hit::CutVertex { .. } => selection::CUT_VERTICES,
         Hit::Plane { .. } => selection::PLANES,
         Hit::Axis { .. } => selection::AXES,
         Hit::ConstructionPoint { .. } => selection::CONSTRUCTION_POINTS,
@@ -120,6 +124,9 @@ mod tests {
             Hit::Face { body: "B".into(), index: 0, point: Vec3::ZERO },
             Hit::Edge { body: "B".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO },
             Hit::Vertex { body: "B".into(), point: Vec3::ZERO },
+            Hit::CutFace { body: "B".into(), plane: 1, point: Vec3::ZERO, face: None },
+            Hit::CutEdge { body: "B".into(), plane: 1, mid: Vec3::ZERO, point: Vec3::ZERO },
+            Hit::CutVertex { body: "B".into(), plane: 1, point: Vec3::ZERO },
             Hit::Profile { sketch: 1, index: 0 },
             Hit::Plane { name: "XY".into(), point: Vec3::ZERO, feature: None },
             Hit::Axis { name: "X".into(), feature: None },

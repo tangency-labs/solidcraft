@@ -87,7 +87,7 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
             .collect(),
     };
     if items.is_empty() {
-        let cut = p.get("items").is_none() && s.selection.iter().any(|x| matches!(x, Sel::CutFace { .. }));
+        let cut = p.get("items").is_none() && s.selection.iter().any(|x| x.cut().is_some());
         return Err(bad(cmd, if cut { CUT_NOT_KEPT } else { "nothing to keep: select something first, or give `items`" }));
     }
     if items.len() > MAX_ITEMS {
@@ -121,7 +121,7 @@ fn selectable(s: &Session, item: &Value) -> std::result::Result<(), String> {
         // Only an object of the drawing open is one `select.set` takes.
         Sel::Drawing { drawing, object } if s.selectable_in_drawing(drawing, object) => Ok(()),
         Sel::Drawing { .. } => Err("an object of a drawing that is not open, or one that drawing does not have".to_string()),
-        Sel::CutFace { .. } => Err(CUT_NOT_KEPT.to_string()),
+        Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => Err(CUT_NOT_KEPT.to_string()),
         other => match other.body_name() {
             Some(name) if s.world_state().map_err(|e| e.to_string())?.body(name).is_none() => Err(format!("no body `{name}`")),
             _ => Ok(()),

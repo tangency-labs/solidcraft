@@ -6379,6 +6379,121 @@ fn a_cut_face_is_picked_and_measured() {
     assert!(Arc::ptr_eq(&doc, &s.doc));
 }
 
+/// The edges and corners of a cut face are measured as a body's are (#6620). Cut at Z = 10 the
+/// block shows one face with a round hole, 16π round and 12 mm from the front edge; cut at Y = 20
+/// its two faces have edges 22 mm and 25 mm long, and their inner corners are 16 mm apart.
+#[test]
+fn the_edges_and_corners_of_a_cut_face_are_measured() {
+    use std::f64::consts::PI;
+    let mut s = holed_block();
+    let near = |v: &Value, want: f64| assert!((v.as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "{v} is not {want}");
+    let on = |kind: &str, point: [f64; 3]| serde_json::from_value::<Sel>(json!({"type": kind, "body": "Block", "plane": 1, "point": point})).unwrap();
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10}));
+    let rim = on("cut_edge", [38.0, 20.0, 10.0]);
+    let r = s.measure_items(std::slice::from_ref(&rim));
+    near(&r["radius"], 8.0);
+    near(&r["circumference"], 16.0 * PI);
+    near(&s.measure_items(&[rim.clone(), on("cut_edge", [20.0, 0.0, 10.0])])["distance_mm"], 12.0);
+    // A round border has no corner, and the middle of the face no edge.
+    for wrong in [on("cut_vertex", [38.0, 20.0, 10.0]), on("cut_edge", [10.0, 20.0, 10.0])] {
+        assert!(s.measure_items(std::slice::from_ref(&wrong)).get("error").is_some(), "{wrong:?}");
+        assert!(s.execute("select.set", &json!({"items": [wrong]})).is_err() && s.selection.is_empty(), "{wrong:?}");
+    }
+
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    for (at, length) in [([11.0, 20.0, 0.0], 22.0), ([22.0, 20.0, 12.0], 25.0)] {
+        near(&s.measure_items(&[on("cut_edge", at)])["items"][0]["length_mm"], length);
+    }
+    let corners = [on("cut_vertex", [22.0, 20.0, 0.0]), on("cut_vertex", [38.0, 20.0, 0.0])];
+    near(&s.measure_items(&corners)["distance_mm"], 16.0);
+    let r = s.measure_items(&[on("cut_edge", [22.0, 20.0, 12.0]), on("cut_edge", [38.0, 20.0, 12.0])]);
+    near(&r["distance_mm"], 16.0);
+    // With a corner of the body itself.
+    near(&s.measure_items(&[corners[0].clone(), Sel::Vertex { body: "Block".into(), point: Vec3::new(22.0, 0.0, 0.0) }])["distance_mm"], 20.0);
+
+    // They are selected and let go as cut faces are, and are no edge of the body.
+    run(&mut s, "select.set", json!({"items": [on("cut_edge", [11.0, 20.0, 0.0]), corners[0]]}));
+    assert_eq!(s.selection.len(), 2);
+    let e = s.execute("selection.delete", &json!({"items": s.selection})).unwrap_err().to_string();
+    assert!(e.contains("belongs to the Section Analysis"), "{e}");
+    run(&mut s, "inspect.section", json!({"hide": 1}));
+    assert!(s.selection.is_empty(), "{:?}", s.selection);
+}
+
+/// The two rims of a thin ring keep apart (#6620). A ⌀100 mm tube with a 0.01 mm wall, cut across:
+/// its display lines run further off the circles than the wall is thick, so by them a point on one
+/// rim can be nearest to the other. The rim picked is measured all the same.
+#[test]
+fn a_thin_rings_cut_edges_are_not_mixed_up() {
+    let mut s = Session::default();
+    let round =
+        |radius: f64, operation: &str| json!({"base": [0, 0, 0], "radius": radius, "height": 20, "operation": operation, "body_name": "Tube"});
+    run(&mut s, "solid.cylinder", round(50.0, "new"));
+    let mut bore = round(49.99, "cut");
+    bore["targets"] = json!(["Tube"]);
+    run(&mut s, "solid.cylinder", bore);
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10}));
+    let on = |radius: f64, i: u32| {
+        let (sin, cos) = (f64::from(i) * 0.17 + 0.05).det_sin_cos();
+        Vec3::new(radius * cos, radius * sin, 10.0)
+    };
+    let pick = |point: Vec3| Sel::CutEdge { body: "Tube".into(), plane: 1, point };
+    let face = s.cut_face(&pick(on(50.0, 0))).expect("the ring");
+    let mesh = face.sheet().expect("its sheet").mesh();
+    let drawn = |at: Vec3| {
+        let off = |line: &[Vec3]| line.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        let line = mesh.edges.iter().min_by(|a, b| off(a).total_cmp(&off(b))).expect("a line");
+        line[0].x.det_hypot(line[0].y)
+    };
+    let mut mixed_up = 0;
+    for i in 0..36 {
+        for radius in [50.0, 49.99] {
+            let at = on(radius, i);
+            mixed_up += usize::from((drawn(at) - radius).abs() > 1e-3);
+            let r = s.measure_items(&[pick(at)]);
+            let measured = r["radius"].as_f64().unwrap_or(f64::NAN);
+            assert!((measured - radius).abs() < 1e-6, "at {at:?}: {r}");
+        }
+    }
+    assert!(mixed_up > 0, "the display lines tell the rims apart here: a poor test");
+}
+
+/// Two placements of a part in the very same place have a cut face each (#40181): both are picked,
+/// and measured as two faces that touch, not as one.
+#[test]
+fn the_cut_faces_of_two_placements_in_one_place_are_two() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part"}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let [one, two] = &names[..] else { panic!("two placements: {names:?}") };
+    let cut = |body: &str, x: f64| json!({"type": "cut_face", "body": body, "plane": 1, "point": [x, 20.0, 5.0]});
+    run(&mut s, "select.set", json!({"items": [cut(one, 5.0), cut(two, 5.0), cut(two, 15.0)]}));
+    assert_eq!(json!(s.selection), json!([cut(one, 5.0), cut(two, 5.0)]));
+    let r = s.measure_items(&s.selection);
+    assert_eq!((r["items"].as_array().map(Vec::len), r["distance_mm"].as_f64()), (Some(2), Some(0.0)), "{r}");
+}
+
+/// More bodies' cut faces picked at once than the cuts that are kept (24): each is listed once, also
+/// the first, whose cut was let go of by the time another point of it comes (#6620).
+#[test]
+fn many_cut_faces_picked_at_once_are_each_listed_once() {
+    let mut s = Session::default();
+    let name = |i: usize| format!("Bar {i}");
+    let cut = |i: usize, z: f64| json!({"type": "cut_face", "body": name(i), "plane": 1, "point": [i * 10 + 2, 5, z]});
+    for i in 0..26 {
+        run(&mut s, "solid.box", json!({"body_name": name(i), "corner": [i * 10, 0, 0], "length": 5, "width": 10, "height": 10}));
+    }
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 5}));
+    let items: Vec<Value> = (0..26).map(|i| cut(i, 2.0)).chain([cut(0, 7.0), cut(25, 7.0)]).collect();
+    run(&mut s, "select.set", json!({"items": items}));
+    assert_eq!(s.selection.len(), 26, "{:?}", s.selection);
+    run(&mut s, "select.set", json!({"items": [cut(0, 8.0), cut(12, 8.0)], "add": true}));
+    assert_eq!(s.selection.len(), 26, "{:?}", s.selection);
+}
+
 /// A cancelled request that asks for a cut face, an agent's say, leaves no error in its place
 /// (#6620): the next one to ask gets the face.
 #[test]
@@ -6498,7 +6613,8 @@ fn a_picked_cut_face_goes_with_its_section() {
 }
 
 /// A cut face described for the chat stands for the cut of that plane alone (#6620): it is gone
-/// once another plane, through the same point, has the plane's place, and while it is hidden.
+/// once another plane, through the same point or a hair beside it, has the plane's place, and while
+/// it is hidden.
 #[test]
 fn a_described_cut_face_stands_for_its_own_plane() {
     use crate::selection_context::{NameCache, describe, is_gone};
@@ -6512,6 +6628,10 @@ fn a_described_cut_face_stands_for_its_own_plane() {
     assert!(gone(&s), "hidden");
     run(&mut s, "inspect.section", json!({"show": 1}));
     assert!(!gone(&s), "shown again");
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20.004, "replace": 1}));
+    assert!(gone(&s) && s.cut_face(&sel).is_ok(), "moved by less than a pick may be off its plane");
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20, "replace": 1}));
+    assert!(!gone(&s), "moved back");
     run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 55, "replace": 1}));
     assert!(gone(&s) && s.cut_face(&sel).is_ok(), "another plane's cut is at the point");
 }
