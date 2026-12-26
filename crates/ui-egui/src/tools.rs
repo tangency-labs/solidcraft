@@ -924,7 +924,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             }
         }
     }
-    if !tool.finished && !crate::sketch_text::editing(app) && !crate::sketch_tools::image_placement_finished(&tool) {
+    let text_placed = crate::sketch_text::editing(app) && !crate::sketch_text::waiting(app);
+    if !tool.finished && !text_placed && !crate::sketch_tools::image_placement_finished(&tool) {
         app.tool = Some(tool);
     }
 }
@@ -950,8 +951,9 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
     crate::sketch_line_arc::rejoin(app, &mut tool);
     if tool.kind == Kind::Ext {
         crate::sketch_tools::place_point(app, &mut tool, p);
-        // A placed text opens Edit Text, which ends the tool.
-        if !crate::sketch_text::editing(app) {
+        // A placed text opens Edit Text, which ends the tool. One that could not be placed after
+        // Apply leaves the dialog waiting for another click.
+        if !crate::sketch_text::editing(app) || crate::sketch_text::waiting(app) {
             app.tool = Some(tool);
         }
         return;
