@@ -1,0 +1,1 @@
+exchange: Convert Mesh with Repair takes strips of zero-area triangles out before it looks for open edges, where it could cut a notch into a closed box (#38834)

@@ -861,6 +861,58 @@ fn repair_mesh_first_keeps_the_shape_of_meshes_whose_facets_have_no_area_or_fold
     }
 }
 
+/// #38834: a closed box whose one edge has a strip of seven facets of no area, both sides of which
+/// split the edge at one corner, 45 % of the way along it. The repair kept two of the strip's
+/// facets there and took off the two facets with area, and the notch that left (the tetrahedron
+/// of that stretch and the middles of the two faces, 1/6 x 0.4523 x 1/2 x 1/2 of the box) became
+/// part of the solid without a word: 19,601.95 mm3 on 25 faces. The box's edges at its corner 11,
+/// to corners 1, 3 and 8, are 34.8616, 15.9576 and 35.9126 mm long and square to each other:
+/// 19,978.47 mm3 on six planes.
+#[test]
+fn repair_mesh_first_keeps_a_box_whole_whose_edge_has_a_strip_of_facets_of_no_area() {
+    // To single precision, as the STL file is read.
+    let positions: [[f32; 3]; 20] = [
+        [17.297134, -77.86099, -28.220675],
+        [2.1712427, -64.94761, 1.6819359],
+        [1.0495499, -59.63162, -22.746403],
+        [-3.1042662, -31.127905, -15.591592],
+        [14.265011, -54.673264, 3.362475],
+        [13.143317, -49.357277, -21.065865],
+        [1.8792796, -64.55183, 1.3633338],
+        [-0.46651173, -48.037754, -6.9548283],
+        [-0.0721429, -54.315628, -47.17474],
+        [29.390902, -67.58665, -26.540134],
+        [15.781073, -66.26713, -12.4291],
+        [-15.198034, -41.402245, -17.272131],
+        [-4.850392, -55.429253, -5.9803596],
+        [-5.816552, -54.11955, -7.0346737],
+        [-7.341621, -52.052204, -8.698891],
+        [1.0805141, -63.46904, 0.4916881],
+        [1.556433, -64.11418, 1.0110303],
+        [14.659379, -60.95114, -36.857437],
+        [12.021625, -44.04129, -45.4942],
+        [-1.5882045, -42.721767, -31.383167],
+    ];
+    let triangles = vec![
+        0, 1, 2, 3, 4, 5, 6, 1, 7, 8, 0, 2, 9, 4, 10, 4, 1, 10, 1, 0, 10, 11, 12, 13, 0, 9, 10, 4, 9, 5, 11, 13, 14, 14, 1, 11, 14, 13, 7, 12, 15, 7,
+        11, 16, 15, 11, 6, 16, 16, 6, 7, 4, 3, 7, 9, 0, 17, 9, 18, 5, 18, 9, 17, 8, 11, 19, 11, 14, 7, 3, 11, 7, 14, 11, 2, 18, 3, 5, 11, 8, 2, 11,
+        15, 12, 8, 18, 17, 11, 3, 19, 3, 18, 19, 0, 8, 17, 1, 14, 2, 13, 12, 7, 11, 1, 6, 18, 8, 19, 1, 4, 7, 15, 16, 7,
+    ];
+    let mut s = cube_mesh(|p, t| {
+        *p = positions.iter().flatten().map(|c| f64::from(*c)).collect();
+        t.clone_from(&triangles);
+    });
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    let state = s.model.state();
+    let solid = &state.body("Mesh").unwrap().body;
+    assert!(!solid.is_mesh());
+    assert!(solid.validity().is_empty());
+    assert_eq!(solid.faces(0.01).unwrap().len(), 6);
+    drop(state);
+    let v = volume(&mut s);
+    assert!((v - 19_978.47).abs() < 0.01, "{v}");
+}
+
 #[test]
 fn a_convert_without_repair_saves_no_repair_field() {
     let mut s = imported_box();
