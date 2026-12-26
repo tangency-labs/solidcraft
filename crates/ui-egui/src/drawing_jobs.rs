@@ -17,7 +17,14 @@ pub struct Drawing {
     asked: web_time::Instant,
     /// How far the worker has got through the stage it is in (#33179).
     progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
+    /// The highest [`percent`] shown for this view.
+    shown: std::cell::Cell<usize>,
 }
+
+/// The stages a view goes through, in their order, and where each ends in percent of the view: the
+/// exact lines' bodies, then, for bodies drawn from their mesh, the meshes, their index, their
+/// projection and what they hide.
+const STAGES: [(&str, usize); 5] = [("hidden_lines", 50), ("dxf_meshes", 65), ("dxf_index", 75), ("dxf_projection", 80), ("dxf_occlusion", 100)];
 
 /// One line in the log for each view drawn: how long its lines took to work out, how long they
 /// then waited for the window to take them, and the two together. A view that takes long says
@@ -33,11 +40,20 @@ fn log_view(view: u64, worked: std::time::Duration, total: std::time::Duration) 
     );
 }
 
-/// How far the view being drawn on a worker has got through its current stage, in percent: none
-/// while no stage has reported (#33179).
+/// How far the view being drawn on a worker has got, in percent of the whole view: none while no
+/// stage has reported (#33179). It never goes back, though some views go through a stage again.
 pub fn percent(app: &SolveApp) -> Option<usize> {
-    let (_, done, total) = app.drawing_job.as_ref()?.progress.work()?;
-    Some(done.saturating_mul(100) / total.max(1))
+    let job = app.drawing_job.as_ref()?;
+    if let Some((name, done, total)) = job.progress.work()
+        && let Some(at) = STAGES.iter().position(|(stage, _)| *stage == name)
+    {
+        let from = at.checked_sub(1).and_then(|before| STAGES.get(before)).map_or(0, |(_, end)| *end);
+        let to = STAGES.get(at).map_or(from, |(_, end)| *end);
+        let now = from + (to - from).saturating_mul(done) / total.max(1);
+        job.shown.set(job.shown.get().max(now));
+        return Some(job.shown.get());
+    }
+    Some(job.shown.get()).filter(|shown| *shown > 0)
 }
 
 /// Whether no drawing view is being drawn on a worker thread.
@@ -78,7 +94,7 @@ pub fn tick(app: &mut SolveApp) -> bool {
             let _ = tx.send((done, began.elapsed()));
         });
         if worker.is_ok() {
-            app.drawing_job = Some(Drawing { done: rx, view, asked, progress });
+            app.drawing_job = Some(Drawing { done: rx, view, asked, progress, shown: Default::default() });
             return true;
         }
         // No thread to draw on: draw here, as before.
@@ -148,18 +164,31 @@ mod tests {
         assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, undo));
     }
 
-    /// The sheet's hint says how far the view on the worker has got through its stage, as the
-    /// worker's watch reports it, and nothing before a stage has reported (#33179).
+    /// The sheet's hint says how far the view on the worker has got, as the worker's watch reports
+    /// its stages, and nothing before a stage has reported. It only goes up, also where the view
+    /// goes through an earlier stage again (#33179).
     #[test]
     fn the_view_being_drawn_says_how_far_it_has_got() {
         let mut h = crate::scenario::Harness::new();
         let (_tx, rx) = std::sync::mpsc::channel();
         let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
-        h.app.drawing_job = Some(super::Drawing { done: rx, view: None, asked: web_time::Instant::now(), progress: progress.clone() });
+        let (view, asked, shown) = (None, web_time::Instant::now(), Default::default());
+        h.app.drawing_job = Some(super::Drawing { done: rx, view, asked, progress: progress.clone(), shown });
         assert_eq!(super::percent(&h.app), None);
+        let stages = [
+            (("hidden_lines", 1, 2), 25),
+            (("dxf_meshes", 0, 3), 50),
+            (("dxf_index", 1, 2), 70),
+            (("dxf_occlusion", 64, 128), 90),
+            (("dxf_meshes", 1, 3), 90),
+            (("another", 1, 3), 90),
+            (("dxf_occlusion", 128, 128), 100),
+        ];
         solidcraft_engine::doc::progress::watch(progress, || {
-            solidcraft_engine::kernel::watch::current().unwrap().progress("dxf_occlusion", 64, 128);
+            for ((name, done, total), want) in stages {
+                solidcraft_engine::kernel::watch::current().unwrap().progress(name, done, total);
+                assert_eq!(super::percent(&h.app), Some(want), "{name} {done}/{total}");
+            }
         });
-        assert_eq!(super::percent(&h.app), Some(50));
     }
 }

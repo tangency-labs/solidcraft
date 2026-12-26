@@ -4,6 +4,7 @@
 //! subsequent nodes and instances, including the entire query once coverage is complete.
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
+use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use web_time::Instant;
@@ -27,6 +28,34 @@ const WORK_PER_SEGMENT: usize = 400;
 /// The cosine under which a surface normal (or a facet's) counts as square to the view: well above
 /// the rounding of an exactly side-on view and the lean a mesh's chord error gives a thin facet.
 const EDGE_ON: f64 = 1e-3;
+/// A scene whose meshes hold at most this many triangles is indexed whatever memory is free, as it
+/// always was (#33179).
+const ALWAYS_INDEXED: usize = 2_000_000;
+/// What an index may take where the free memory can't be read.
+const INDEX_BYTES: usize = 1 << 30;
+
+/// The memory a scene's index may take while it is built: three quarters of what the computer has
+/// free now, its meshes already held. The rest is for the view's projection.
+fn index_budget() -> usize {
+    solidcraft_kernel::available_memory_bytes().map_or(INDEX_BYTES, |free| usize::try_from(free / 4 * 3).unwrap_or(usize::MAX))
+}
+
+/// The memory one mesh's index may take. An allocation that fails ends the program, so what a step
+/// needs is asked for here first.
+#[derive(Clone, Copy)]
+struct Room(usize);
+impl Room {
+    fn check(self, bytes: usize) -> Result<(), Refused> {
+        if bytes > self.0 { Err(Refused::IndexMemory(bytes.div_ceil(1 << 20))) } else { Ok(()) }
+    }
+}
+
+/// An empty list with room for exactly `n`: a refusal, not a crash, where the computer has none.
+fn list<T>(n: usize) -> Result<Vec<T>, Refused> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(n).map_err(|_| Refused::IndexMemory(n.saturating_mul(size_of::<T>()).div_ceil(1 << 20)))?;
+    Ok(list)
+}
 
 fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, Refused> + Sync) -> Result<Vec<R>, Refused> {
     solidcraft_kernel::map_on_threads(items, every_core(), f).into_iter().map(|r| r.ok_or("export worker failed")?).collect()
@@ -44,11 +73,19 @@ struct Bvh {
 }
 impl Bvh {
     fn new(boxes: &[Aabb3], flat: bool) -> Self {
-        let mut tree = Self { nodes: Vec::new(), ids: (0..boxes.len()).collect() };
+        let mut tree = Self { nodes: Vec::with_capacity(Self::nodes_of(boxes.len())), ids: (0..boxes.len()).collect() };
         if !boxes.is_empty() {
             tree.build(boxes, 0, boxes.len(), flat);
         }
         tree
+    }
+    /// How many nodes the tree of `n` boxes has.
+    fn nodes_of(n: usize) -> usize {
+        if n > 8 { 1 + Self::nodes_of(n / 2) + Self::nodes_of(n - n / 2) } else { n.min(1) }
+    }
+    /// The heap the tree of `n` boxes holds.
+    fn bytes_of(n: usize) -> usize {
+        Self::nodes_of(n).saturating_mul(size_of::<Node>()).saturating_add(n.saturating_mul(size_of::<usize>()))
     }
     fn build(&mut self, boxes: &[Aabb3], start: usize, end: usize, flat: bool) -> usize {
         let b = self.ids.get(start..end).into_iter().flatten().filter_map(|i| boxes.get(*i)).fold(Aabb3::EMPTY, |b, t| b.union(t));
@@ -107,19 +144,49 @@ struct Shared {
 impl Shared {
     /// The heap it holds: its mesh's buffers, its tree and its edges' triangles.
     fn heap_bytes(&self) -> usize {
-        use std::mem::size_of;
-        super::meshes::kept_buffer_bytes(&self.mesh)
-            + self.tree.nodes.capacity() * size_of::<Node>()
+        super::meshes::kept_buffer_bytes(&self.mesh) + self.index_bytes()
+    }
+
+    /// The heap it holds beside its mesh's.
+    fn index_bytes(&self) -> usize {
+        self.tree.nodes.capacity() * size_of::<Node>()
             + self.tree.ids.capacity() * size_of::<usize>()
             + self.edges.capacity() * size_of::<Edge>()
             + self.incident.capacity() * size_of::<u32>()
     }
 
-    fn new(mesh: &Arc<Mesh>, eps: f64, progress: &Stage) -> Result<Self, Refused> {
-        let Welded { cells, points: welded } = weld(&mesh.positions, eps, progress)?;
+    /// The most memory making it of `mesh` takes at once, `cells` being the welded points there is
+    /// room for: the points, the sides and the tree, with either the triangles' boxes or the edges
+    /// and their triangles (at most one edge for each side).
+    fn sorting_bytes(mesh: &Mesh, cells: usize) -> usize {
+        let triangles = mesh.triangles.len();
+        let sides = triangles.saturating_mul(3);
+        let edges = sides.saturating_mul(size_of::<Edge>() + size_of::<u32>());
+        [
+            mesh.positions.len().saturating_mul(size_of::<u32>()),
+            cells.saturating_mul(size_of::<[i64; 3]>()),
+            sides.saturating_mul(size_of::<Side>()),
+            Bvh::bytes_of(triangles),
+            edges.max(triangles.saturating_mul(size_of::<Aabb3>())),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
+    /// The most memory making it of `mesh` can take, were no two of its positions the same point.
+    fn most_bytes(mesh: &Mesh) -> usize {
+        let positions = mesh.positions.len();
+        welding_bytes(positions, positions, positions).max(Self::sorting_bytes(mesh, positions))
+    }
+
+    fn new(mesh: &Arc<Mesh>, eps: f64, room: Room, progress: &Stage) -> Result<Self, Refused> {
+        // Refused before any work where even one point for all positions would not do.
+        room.check(Self::sorting_bytes(mesh, 0))?;
+        let Welded { cells, points: welded } = weld(&mesh.positions, eps, room, progress)?;
+        room.check(Self::sorting_bytes(mesh, cells.capacity()))?;
         let cell = |k: u32| cells.get(k as usize).copied().unwrap_or([i64::MAX; 3]);
-        let mut boxes = Vec::with_capacity(mesh.triangles.len());
-        let mut sides = Vec::new();
+        let mut boxes = list(mesh.triangles.len())?;
+        let mut sides = list(mesh.triangles.len().saturating_mul(3))?;
         for (i, indices) in mesh.triangles.iter().enumerate() {
             if i.is_multiple_of(1024) {
                 progress.check()?;
@@ -145,11 +212,13 @@ impl Shared {
             }
         }
         let tree = Bvh::new(&boxes, false);
+        drop(boxes);
         // In the order of the ends' rounding cells, as when the sides held the cells themselves.
         let order = |side: &Side| (cell(side.key[0]), cell(side.key[1]), side.triangle);
         sides.sort_unstable_by(|a, b| if a.key == b.key { a.triangle.cmp(&b.triangle) } else { order(a).cmp(&order(b)) });
-        let mut edges: Vec<Edge> = Vec::new();
-        let mut incident = Vec::with_capacity(sides.len());
+        let ends = sides.windows(2).filter(|pair| matches!(pair, [a, b] if a.key != b.key)).count();
+        let mut edges: Vec<Edge> = list(ends + 1)?;
+        let mut incident = list(sides.len())?;
         let mut previous = None;
         for side in sides {
             if previous != Some(side.key) {
@@ -171,14 +240,47 @@ struct Welded {
     points: Vec<u32>,
 }
 
+/// The memory [`weld`] holds while its table for `from` points grows to hold `to`: both tables, both
+/// lists of cells, and each position's point.
+fn welding_bytes(positions: usize, from: usize, to: usize) -> usize {
+    // The standard table: a power of two of slots, at most seven in eight taken, a byte beside each.
+    let table = |points: usize| {
+        let slots = (points.saturating_mul(8) / 7 + 1).checked_next_power_of_two().unwrap_or(usize::MAX);
+        slots.saturating_mul(size_of::<([i64; 3], (Vec3, u32))>() + 1)
+    };
+    let cells = from.saturating_add(to).saturating_mul(size_of::<[i64; 3]>());
+    [table(from), table(to), cells, positions.saturating_mul(size_of::<u32>())].into_iter().fold(0, usize::saturating_add)
+}
+
+/// How many of the first meshes, of the memory `needs` each, are indexed together in `left`: as many
+/// as fit, and one at least.
+fn together(needs: impl Iterator<Item = usize>, left: usize) -> usize {
+    let mut sum = 0usize;
+    let fit = needs.take_while(|need| {
+        sum = sum.saturating_add(*need);
+        sum <= left
+    });
+    fit.count().max(1)
+}
+
 /// Each position's welded point. Positions within `eps` of one another are one point: a position
 /// takes the point of the first one near it, in its own rounding cell or a neighbouring one, so two
 /// copies of a vertex either side of a cell boundary still meet.
-fn weld(positions: &[Vec3], eps: f64, progress: &Stage) -> Result<Welded, Refused> {
-    let mut first: HashMap<[i64; 3], (Vec3, u32)> = HashMap::with_capacity(positions.len());
+///
+/// The table starts with room for one point in six positions, what a closed mesh whose triangles
+/// each hold their own corners (an STL's) welds to, and doubles from there, within `room` (#33179).
+fn weld(positions: &[Vec3], eps: f64, room: Room, progress: &Stage) -> Result<Welded, Refused> {
+    let mut first: HashMap<[i64; 3], (Vec3, u32)> = HashMap::new();
     // Each welded point's rounding cell.
     let mut found = Vec::new();
-    let mut keys = Vec::with_capacity(positions.len());
+    let grow = |first: &mut HashMap<[i64; 3], (Vec3, u32)>, found: &mut Vec<[i64; 3]>, points: usize| {
+        let bytes = welding_bytes(positions.len(), first.capacity(), points);
+        room.check(bytes)?;
+        let more = points.saturating_sub(first.len());
+        first.try_reserve(more).and_then(|()| found.try_reserve_exact(more)).map_err(|_| Refused::IndexMemory(bytes.div_ceil(1 << 20)))
+    };
+    grow(&mut first, &mut found, (positions.len() / 6 + 1).min(positions.len()))?;
+    let mut keys = list(positions.len())?;
     for (i, p) in positions.iter().enumerate() {
         if i.is_multiple_of(1 << 16) {
             progress.check()?;
@@ -197,6 +299,10 @@ fn weld(positions: &[Vec3], eps: f64, progress: &Stage) -> Result<Welded, Refuse
             Some((_, point)) => *point,
             None => {
                 let point = u32::try_from(found.len()).map_err(|_| Refused::Invalid("too many export positions"))?;
+                if first.len() == first.capacity() {
+                    let points = first.capacity().saturating_mul(2).min(positions.len());
+                    grow(&mut first, &mut found, points)?;
+                }
                 first.insert(own, (*p, point));
                 found.push(own);
                 point
@@ -624,6 +730,11 @@ pub(crate) fn index(scene: &Scene, sketch: &[Part]) -> Result<Index, Refused> {
 /// [`index`], taking what `kept` holds of a mesh the same as one of the scene's, and keeping what it
 /// made there in place of the rest.
 pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -> Result<Index, Refused> {
+    index_limited(scene, sketch, kept, ALWAYS_INDEXED)
+}
+
+/// [`index_kept`], refusing no scene of at most `always` triangles for the memory its index takes.
+fn index_limited(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex, always: usize) -> Result<Index, Refused> {
     let scale = scene
         .placements
         .iter()
@@ -636,20 +747,31 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
         return Err(Refused::Invalid("the model contains invalid coordinates"));
     }
     let eps = scale * 1e-8;
-    // No count of triangles refuses a view (#33179): what the index keeps grows with the meshes'
-    // own buffers, which the scene has already bounded, and the sides sorted while it is built take
-    // 60 bytes a triangle ([`Side`]).
+    // No count of triangles refuses a view (#33179): the memory its index needs does. Meshes are
+    // indexed side by side as far as they are sure to fit together, and one that may not fit on
+    // its own is indexed alone, each step refused once it needs more than is left.
+    let triangles = scene.meshes.iter().map(|m| m.triangles.len()).fold(0usize, usize::saturating_add);
+    let budget = index_budget();
+    let mut held = 0usize;
+    let mut shared: Vec<Arc<Shared>> = Vec::with_capacity(scene.meshes.len());
     let progress = Stage::new("dxf_index", scene.meshes.len());
     let found: &KeptIndex = kept;
-    let shared = parallel(&scene.meshes, |m| {
-        progress.check()?;
-        let shared = match found.find(m, eps) {
-            Some(shared) => shared,
-            None => Arc::new(Shared::new(m, eps, &progress)?),
-        };
-        progress.advance(1)?;
-        Ok(shared)
-    })?;
+    while let Some(rest) = scene.meshes.get(shared.len()..).filter(|rest| !rest.is_empty()) {
+        let left = budget.saturating_sub(held);
+        let room = Room(if triangles <= always { usize::MAX } else { left });
+        let count = together(rest.iter().map(|m| Shared::most_bytes(m)), left);
+        let made = parallel(rest.get(..count).unwrap_or(rest), |m| {
+            progress.check()?;
+            let shared = match found.find(m, eps) {
+                Some(shared) => shared,
+                None => Arc::new(Shared::new(m, eps, room, &progress)?),
+            };
+            progress.advance(1)?;
+            Ok(shared)
+        })?;
+        held = made.iter().map(|s| s.index_bytes()).fold(held, usize::saturating_add);
+        shared.extend(made);
+    }
     // Each placement's projected tree bounds: half what the meshes may take ([`mesh_budget`]).
     let nodes_bytes = mesh_budget() / 2;
     let count = scene.placements.iter().try_fold(0usize, |n, p| n.checked_add(shared.get(p.mesh)?.tree.nodes.len()));
@@ -1036,6 +1158,106 @@ mod tests {
         assert!((length(false, -1.0..1001.0) - 4000.).abs() < 1e-6, "{}", length(false, -1.0..1001.0));
         assert!((length(false, 1099.0..1109.0) - 28.).abs() < 1e-6, "{}", length(false, 1099.0..1109.0));
         assert_eq!(std::mem::size_of::<Side>(), 20);
+    }
+
+    /// `side` x `side` squares of 1 mm, two triangles each, every triangle with its own three
+    /// corners as an STL has them; `apart` moves each square off its neighbours, so few corners meet.
+    fn loose_sheet(side: u32, apart: f64) -> Mesh {
+        let corners = |x: u32, y: u32| {
+            let at = |dx: f64, dy: f64| Vec3::new(f64::from(x) * (1. + apart) + dx, f64::from(y) * (1. + apart) + dy, 0.);
+            [at(0., 0.), at(1., 0.), at(1., 1.), at(0., 0.), at(1., 1.), at(0., 1.)]
+        };
+        Mesh {
+            positions: (0..side).flat_map(|y| (0..side).flat_map(move |x| corners(x, y))).collect(),
+            triangles: (0..side * side * 2).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn sheets(meshes: Vec<Mesh>) -> Scene {
+        let place = |mesh: usize| Placement {
+            mesh,
+            transform: solidcraft_doc::rigid(Vec3::new(1000. * mesh as f64, 0., 0.), Vec3::ZERO, Vec3::Z, 0.),
+            visibility: Vec::new(),
+            edge_clips: Default::default(),
+            silhouette_clips: Vec::new(),
+            tangent: Vec::new(),
+            joins: Vec::new(),
+            reference: false,
+        };
+        Scene {
+            placements: (0..meshes.len()).map(place).collect(),
+            triangles: meshes.iter().map(|m| m.triangles.len()).sum(),
+            meshes: meshes.into_iter().map(Arc::new).collect(),
+            bytes: 0,
+            sources: false,
+            reference_hides_model: true,
+        }
+    }
+
+    /// A mesh the scene has room for but whose index the free memory has none for is refused, saying
+    /// so, before the memory is taken; with more memory free it draws. A view of no more triangles
+    /// than were always drawn is never refused for it (#33179).
+    #[test]
+    fn an_index_the_free_memory_has_no_room_for_is_refused() {
+        let with = |free: u64, scene: &Scene, always: usize| {
+            solidcraft_kernel::with_available_memory_for_test(Some(free), || {
+                assert!(scene.meshes.iter().map(|m| super::super::meshes::kept_buffer_bytes(m)).sum::<usize>() <= mesh_budget());
+                index_limited(scene, &[], &mut KeptIndex::default(), always)
+            })
+        };
+        // 80,000 triangles on 40,401 points: the sides alone take 4.8 MB.
+        let sheet = sheets(vec![loose_sheet(200, 0.)]);
+        assert!(matches!(with(4 << 20, &sheet, 0), Err(Refused::IndexMemory(_))));
+        let index = with(1 << 30, &sheet, 0).unwrap();
+        assert_eq!(index.shared[0].edges.len(), 2 * 200 * 201 + 200 * 200);
+        let view = View::orthographic(&cad_values::Plane::XY);
+        let length = |scene: &Scene, index: &Index| -> f64 {
+            let (drawing, _) = drawing_from(scene, index, &[], &view, true, false).unwrap();
+            drawing.lines.iter().map(|l| l.a.dist(l.b)).sum()
+        };
+        assert!((length(&sheet, &index) - 800.).abs() < 1e-6);
+        assert!((length(&sheet, &with(4 << 20, &sheet, 80_000).unwrap()) - 800.).abs() < 1e-6);
+
+        // Squares apart: 40,000 points of 60,000 positions, so the table of the points outgrows what
+        // the sides need, and that is what is refused.
+        let apart = loose_sheet(100, 0.5);
+        let free = 8 << 20;
+        let budget = solidcraft_kernel::with_available_memory_for_test(Some(free), index_budget);
+        assert!(Shared::sorting_bytes(&apart, 0) < budget && welding_bytes(60_000, 20_000, 40_000) > budget);
+        assert!(matches!(with(free, &sheets(vec![apart]), 0), Err(Refused::IndexMemory(_))));
+    }
+
+    /// Bodies whose indexes don't fit in memory side by side are indexed a few at a time, and give
+    /// the same lines; the index already made of the first ones counts (#33179).
+    #[test]
+    fn bodies_are_indexed_as_many_at_a_time_as_fit() {
+        assert_eq!(together([5, 5, 5].into_iter(), 10), 2);
+        assert_eq!(together([20, 1].into_iter(), 10), 1);
+        assert_eq!(together([1, 2].into_iter(), 10), 2);
+        let scene = sheets((0..4).map(|_| loose_sheet(60, 0.)).collect());
+        let most = Shared::most_bytes(&scene.meshes[0]);
+        let made = |free: usize| {
+            solidcraft_kernel::with_available_memory_for_test(Some(free as u64), || index_limited(&scene, &[], &mut KeptIndex::default(), 0))
+        };
+        let (all, few) = (made(1 << 30).unwrap(), made(most * 2).unwrap());
+        let budget = most * 2 / 4 * 3;
+        assert!(together(scene.meshes.iter().map(|m| Shared::most_bytes(m)), budget) < 4);
+        let held = few.shared[0].index_bytes();
+        assert!(held > 0 && made(held * 4).is_err());
+        let view = View::orthographic(&cad_values::Plane::XY);
+        let lines = |index: &Index| canonical(drawing_from(&scene, index, &[], &view, true, false).unwrap().0.lines);
+        assert!(!lines(&all).is_empty());
+        assert_eq!(lines(&all), lines(&few));
+    }
+
+    /// The tree has as many nodes as it asked room for.
+    #[test]
+    fn a_tree_takes_the_room_it_asked_for() {
+        for n in [0, 1, 8, 9, 17, 1000, 4097] {
+            let boxes = vec![Aabb3::EMPTY; n];
+            assert_eq!(Bvh::new(&boxes, false).nodes.len(), Bvh::nodes_of(n), "{n}");
+        }
     }
 
     fn box_mesh() -> Mesh {

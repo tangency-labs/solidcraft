@@ -55,6 +55,9 @@ pub(crate) enum Refused {
     Pieces { most: usize, hidden: usize },
     #[error("the mesh buffers exceed the {0} MiB limit")]
     MeshBuffers(usize),
+    /// What finds the lines of the view's meshes needs this many MiB at least.
+    #[error("finding the view's lines needs at least {0} MiB of memory, more than this computer has free for it")]
+    IndexMemory(usize),
     #[error("the projected mesh index exceeds the {0} MiB limit")]
     ViewNodes(usize),
     #[error("the shown sketches contain more than {0} sampled points")]
