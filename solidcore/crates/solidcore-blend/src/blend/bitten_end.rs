@@ -104,7 +104,7 @@ impl Side {
 /// A hole's mouth on the face: its sides in turn, and a point the hole holds.
 struct Mouth {
     sides: Vec<Side>,
-    inside: Point2,
+    inside: Point3,
     /// Whether it cuts the end of the face: its first side starts there and its last ends there.
     open: bool,
     /// Whether it lies across the line between the face and the round of its end: its edges on that
@@ -367,6 +367,28 @@ impl Reading<'_> {
         }))
     }
 
+    /// The line and the round's face where `side` is a piece of the face's end that runs into a round.
+    fn round_beyond(&self, k: &Kernel, b: &mut Brep, side: &Side) -> Result<Option<(End, FaceId)>> {
+        let run = side.end() - side.start();
+        let len = length(run);
+        if !side.straight || len <= self.tol {
+            return Ok(None);
+        }
+        let dir = run * (1.0 / len);
+        if dir.x.abs() < FACING {
+            return Ok(None);
+        }
+        let Some(Beyond::Round(_, _, radius)) = self.beyond(k, b, side, dir)? else {
+            return Ok(None);
+        };
+        let end = End {
+            at: side.end(),
+            dir,
+            past: Past::Round(radius),
+        };
+        Ok(self.wall(b, side)?.map(|round| (end, round)))
+    }
+
     /// The rim of a hole on the round beyond a face's end: the sides of the round's loop between
     /// `next` and `side`, the two pieces of that end beside the hole. `None` where they don't lie on
     /// one loop of one face.
@@ -405,8 +427,8 @@ impl Reading<'_> {
     }
 
     /// The plug of `mouth`, which lies across the line `end` between the face and a round of
-    /// `radius`: a strip under both, from half way between the hole and the edge to past the hole's
-    /// far rim. `None` where it would stand out beside either face, `outline` being the first one's.
+    /// `radius`, or on the round alone: a strip under both, from half way between the hole and the
+    /// edge (or the line) to past the hole's far rim. `None` where it would stand out beside either face, `outline` being the first one's.
     fn plug_round(
         &self,
         k: &Kernel,
@@ -430,19 +452,22 @@ impl Reading<'_> {
         let Some(round) = mouth.sides.last().map(|s| s.face) else {
             return Ok(None);
         };
-        let (mut run, mut low, mut turn) = ([f64::INFINITY, f64::NEG_INFINITY], 0.0_f64, 0.0_f64);
+        let (mut run, mut low) = ([f64::INFINITY, f64::NEG_INFINITY], 0.0_f64);
+        let mut turns = [f64::INFINITY, 0.0_f64];
         for p in mouth.sides.iter().flat_map(|s| s.space.iter()) {
             let d = *p - at;
             let (s, u) = (d.dot(out), d.dot(self.up));
             run = [run[0].min(d.dot(dir)), run[1].max(d.dot(dir))];
             low = low.min(s);
-            if s > 0.0 {
-                turn = turn.max(crate::math::det::atan2(s, u + radius));
-            }
+            let turn = crate::math::det::atan2(s, u + radius).max(0.0);
+            turns = [turns[0].min(turn), turns[1].max(turn)];
         }
         let past = (run[1] - run[0]) * BESIDE;
         let run = [run[0] - past, run[1] + past];
-        let turn = turn * (1.0 + BESIDE);
+        // from the line on, or from half way between it and the hole
+        let from = if low < -self.tol { 0.0 } else { 0.5 * turns[0] };
+        let turn = turns[1] + BESIDE * (turns[1] - turns[0]);
+        let across = from <= 0.0;
         // half way from the hole to the edge
         let nearest = self.off_edge(end.at) + low * steep;
         let low = low - 0.5 * nearest / steep.max(FACING);
@@ -453,11 +478,11 @@ impl Reading<'_> {
         };
         for x in run {
             let foot = self.flat(at + dir * x + out * low);
-            if outline.holds(foot) != Some(true) {
+            if across && outline.holds(foot) != Some(true) {
                 return Ok(None);
             }
             for share in [0.5, 1.0] {
-                let p = at + dir * x + on_round(turn * share);
+                let p = at + dir * x + on_round(from + (turn - from) * share);
                 if point_on_face(k, b, round, p, self.tol)?.is_none() {
                     return Ok(None);
                 }
@@ -472,20 +497,23 @@ impl Reading<'_> {
         };
         let quarter = TAU / 4.0;
         let inner = radius - thick;
-        let spoke = |r: f64| {
+        let spoke = |r: f64, turn: f64| {
             let (sin, cos) = (crate::math::det::sin(turn), crate::math::det::cos(turn));
             Point2::new(r * sin, r * cos - radius)
         };
         let line = |a: Point2, b: Point2| Seg2::Line { a, b };
-        let (top, under) = (Point2::new(low, 0.0), Point2::new(low, -thick));
-        let segs = vec![
-            line(under, top),
-            line(top, Point2::new(0.0, 0.0)),
-            arc(radius, quarter, -turn),
-            line(spoke(radius), spoke(inner)),
-            arc(inner, quarter - turn, turn),
-            line(Point2::new(0.0, -thick), under),
+        let mut segs = vec![
+            arc(radius, quarter - from, from - turn),
+            line(spoke(radius, turn), spoke(inner, turn)),
+            arc(inner, quarter - turn, turn - from),
         ];
+        let (rim, under) = (spoke(radius, from), spoke(inner, from));
+        if across {
+            let (top, foot) = (Point2::new(low, 0.0), Point2::new(low, -thick));
+            segs.extend([line(under, foot), line(foot, top), line(top, rim)]);
+        } else {
+            segs.push(line(under, rim));
+        }
         // `out` × `up` is `dir` or against it
         let ahead = out.cross(self.up).dot(dir) > 0.0;
         Ok(Some(vec![Prism {
@@ -568,7 +596,7 @@ impl Reading<'_> {
     /// neither a plane nor a cylinder, or where the walls have more or less in common than the
     /// mouth holds.
     fn corner_of_walls(&self, k: &Kernel, b: &Brep, mouth: &Mouth) -> Result<Option<Vec<Prism>>> {
-        let inside = self.point(mouth.inside);
+        let inside = mouth.inside;
         let rim = || mouth.sides.iter().flat_map(|s| s.space.iter());
         let mut walls: Vec<FaceId> = Vec::new();
         let mut out = Vec::new();
@@ -706,14 +734,19 @@ impl Reading<'_> {
 }
 
 /// A face's loops, the outer one first, each in its own order. `None` where an edge has no curve.
-fn rims_of(k: &Kernel, b: &mut Brep, reading: &Reading<'_>) -> Result<Option<Vec<Vec<Side>>>> {
-    let loops = face_get_boundary_loops(b, reading.c.face)?;
+fn rims_of(
+    k: &Kernel,
+    b: &mut Brep,
+    reading: &Reading<'_>,
+    face: FaceId,
+) -> Result<Option<Vec<Vec<Side>>>> {
+    let loops = face_get_boundary_loops(b, face)?;
     let mut uses = loops.edges.into_iter().zip(loops.orientations);
     let mut rims: Vec<Vec<Side>> = Vec::new();
     for &count in &loops.edge_counts {
         let mut rim = Vec::new();
         for (e, way) in uses.by_ref().take(count) {
-            let Some(side) = reading.side(k, b, reading.c.face, e, way)? else {
+            let Some(side) = reading.side(k, b, face, e, way)? else {
                 return Ok(None);
             };
             rim.push(side);
@@ -743,14 +776,16 @@ fn whole_mouths(
                 return Ok(None);
             }
         }
-        let (sum, count) = points().fold((Point2::new(0.0, 0.0), 0.0), |(sum, count), p| {
-            (sum + *p, count + 1.0)
+        let from = reading.c.origin;
+        let space = rim.iter().flat_map(|s| s.space.iter().skip(1));
+        let (sum, count) = space.fold((Vec3::new(0.0, 0.0, 0.0), 0.0), |(sum, count), p| {
+            (sum + (*p - from), count + 1.0)
         });
         out.push(Mouth {
             sides: rim.clone(),
-            inside: sum * (1.0 / count),
+            inside: from + sum * (1.0 / count),
             open: false,
-            on_round: false,
+            on_round: rim.first().is_some_and(|s| s.face != reading.c.face),
         });
     }
     Ok(Some(out))
@@ -826,7 +861,7 @@ pub fn covered_holes(
         return Ok(None);
     };
     let reading = reading_of(b, c);
-    let Some(rims) = rims_of(k, b, &reading)? else {
+    let Some(rims) = rims_of(k, b, &reading, c.face)? else {
         return Ok(None);
     };
     let Some((outer, inner)) = rims.split_first() else {
@@ -863,7 +898,7 @@ pub fn bitten_end(
         return Ok(None);
     };
     let reading = reading_of(b, c);
-    let Some(rims) = rims_of(k, b, &reading)? else {
+    let Some(rims) = rims_of(k, b, &reading, c.face)? else {
         return Ok(None);
     };
     // the first loop is the face's outer one
@@ -888,6 +923,7 @@ pub fn bitten_end(
 
     let mut mouths: Vec<Mouth> = Vec::new();
     let mut end: Option<End> = None;
+    let mut rounds: Vec<FaceId> = Vec::new();
     let mut at = 0;
     while let Some(side) = around.get(at) {
         at += 1;
@@ -915,7 +951,7 @@ pub fn bitten_end(
             if !short || bite.clone().any(|p| depth(p) < -reading.tol) {
                 break;
             }
-            let inside = (side.end() + next.start()) * 0.5;
+            let inside = reading.point((side.end() + next.start()) * 0.5);
             let on_round = match line.past {
                 Past::Plane(_) => Vec::new(),
                 Past::Round(_) => match reading.rim_on_round(k, b, side, next)? {
@@ -936,7 +972,38 @@ pub fn bitten_end(
             break;
         }
     }
-    let Some(end) = end else {
+    // holes in the round alone, past the line the face runs into it on
+    for side in &around {
+        let (Some((line, round)), true) = (
+            reading.round_beyond(k, b, side)?,
+            reading
+                .off_edge(side.start())
+                .max(reading.off_edge(side.end()))
+                < contact * (1.0 - HOLDS),
+        ) else {
+            continue;
+        };
+        if end
+            .as_ref()
+            .is_some_and(|end| matches!(end.past, Past::Plane(_)))
+        {
+            return Ok(None);
+        }
+        end.get_or_insert(line);
+        if rounds.contains(&round) {
+            continue;
+        }
+        rounds.push(round);
+        let Some(rims) = rims_of(k, b, &reading, round)? else {
+            return Ok(None);
+        };
+        let inner = rims.get(1..).unwrap_or_default();
+        let Some(whole) = whole_mouths(k, b, &reading, inner, f64::INFINITY)? else {
+            return Ok(None);
+        };
+        mouths.extend(whole);
+    }
+    let Some(end) = end.filter(|_| !mouths.is_empty()) else {
         return Ok(None);
     };
     let Some(whole) = whole_mouths(k, b, &reading, inner, f64::INFINITY)? else {
