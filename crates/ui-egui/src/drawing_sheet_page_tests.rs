@@ -6830,7 +6830,9 @@ fn each_kind_of_line_is_painted_in_its_colour() {
     let lit = frame_on(&ctx, egui::RawInput::default(), |ui| {
         marks.paint_lit(ui.painter(), &at, visible, 1.0, &PictureTextures::default(), &[], &[1, 2], accent)
     });
-    assert!(painted_colours(&lit.shapes).iter().all(|c| *c == accent), "what is lit is all accent");
+    // The arrowhead's smooth edge fades to clear at its outer points.
+    let lit = painted_colours(&lit.shapes);
+    assert!(lit.contains(&accent) && lit.iter().all(|c| [accent, Color32::TRANSPARENT].contains(c)), "what is lit is all accent: {lit:?}");
 }
 
 fn square(at: Vec2, side: f64) -> Loop2 {
