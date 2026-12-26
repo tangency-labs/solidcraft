@@ -257,12 +257,23 @@ struct Rail {
 /// (`crate::build::loft_reversed`), so that a rail that misses a section names it by its number as
 /// given (#36713).
 pub(crate) fn railed(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Vec<Vec<CurveN<4>>>> {
-    railed_ending(sections, closed, reversed, rails, fit, false).map(|(rows, _)| rows)
+    railed_spaced(sections, closed, reversed, rails, fit).map(|(rows, _)| rows)
+}
+
+/// [`railed`], and whether the sections were spaced by their middles (#40111).
+pub(crate) fn railed_spaced(
+    sections: &[Section],
+    closed: bool,
+    reversed: bool,
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+) -> Result<(Vec<Vec<CurveN<4>>>, bool)> {
+    railed_ending(sections, closed, reversed, rails, fit, false).map(|(rows, _, by_middles)| (rows, by_middles))
 }
 
 /// The rows of a loft to a point following rails ([`railed_to_point`]): the base and the
 /// stations, and where each lies along the loft, the apex's 1 last (one more than the rows).
-pub(crate) type ToPoint = (Vec<Vec<CurveN<4>>>, Vec<f64>);
+pub(crate) type ToPoint = (Vec<Vec<CurveN<4>>>, Vec<f64>, bool);
 
 /// [`railed`] for a loft from the closed section `base` to the point `apex` (#20985): the base and
 /// the stations, in loft order, without the apex, and where each lies along the loft (0 at the
@@ -296,9 +307,9 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
     };
     let mut all = sections.to_vec();
     all.push(tip);
-    let (mut rows, along) = railed_ending(&all, true, false, rails, fit, true)?;
+    let (mut rows, along, by_middles) = railed_ending(&all, true, false, rails, fit, true)?;
     rows.pop();
-    Ok((rows, along))
+    Ok((rows, along, by_middles))
 }
 
 /// [`railed`]; `to_point` says that the last section is a point (every control point the same):
@@ -312,7 +323,7 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
 /// it (#40111). Where the middles are used, stations that fold back are refused.
 fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
     if rails.is_empty() {
-        return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new()));
+        return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new(), false));
     }
     // Three or more rails between sections are solidcore's loft (`smlib_sweeps::railed_skin`);
     // to a point they warp the stations made here (#20985).
@@ -627,7 +638,7 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
     }
     out.push(sections.last().map(|s| s.curves.clone()).ok_or_else(|| fail("sections"))?);
     out_along.push(along.last().copied().ok_or_else(|| fail("sections"))?);
-    Ok((out, out_along))
+    Ok((out, out_along, by_middles.is_some()))
 }
 
 /// The stations of the span between the sections `ends` (their normals `normals`), as `turned`

@@ -550,9 +550,10 @@ fn on_arc(deg: f64, d: f64) -> (Plane, Loop2) {
 /// change sharply along it (#40111): an arc of radius 40 from 0° to 120°, with circles of
 /// diameter 28, 16, 28 and 3 at 0°, 15°, 105° and 120° touching it from the inside. Spaced by
 /// their vertices (opposite the rail), the plain loft through the four swings back past the
-/// small circle at 120°; spaced by their middles and faced along the rail it runs on. The rail
-/// lies on the loft, and the loft stays between its end sections' planes (z = 0 at 0°, x = -20 at
-/// 120° on the rail) and inside the rail (x ≤ 40, z ≤ 40), given in either order.
+/// small circle at 120°; spaced by their middles and faced along the rail it runs on. The
+/// finished middle-spaced loft passes through itself: planes between the 0° and 15° sections
+/// cut its wall in two loops. It is refused, or it builds sound with the rail on the loft and
+/// the loft between its end sections' planes, given in either order.
 #[test]
 fn a_rail_along_sections_of_very_different_sizes_takes_the_loft() {
     let arc: Vec<Vec3> = (0..=240).map(|i| f64::from(i) * PI / 360.0).map(|a| Vec3::new(40.0 * a.det_cos(), 0.0, 40.0 * a.det_sin())).collect();
@@ -560,12 +561,23 @@ fn a_rail_along_sections_of_very_different_sizes_takes_the_loft() {
     let mut reversed = sections.clone();
     reversed.reverse();
     for sections in [sections, reversed] {
-        let b = loft_with_rails(&sections, std::slice::from_ref(&arc), RailFit::Scale).unwrap();
-        let worst = arc.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
-        assert!(worst < 1e-2, "the rail is {worst} mm off the loft");
-        let m = measure(&b).unwrap();
-        let (lo, hi) = (m.bbox.min, m.bbox.max);
-        assert!(lo.z > -1e-6 && lo.x > -20.0 - 1e-6 && hi.x < 40.0 + 1e-6 && hi.z < 40.0 + 1e-3, "{:?}", m.bbox);
+        match loft_with_rails(&sections, std::slice::from_ref(&arc), RailFit::Scale) {
+            Err(e) => {
+                assert!(e.to_string().contains("fold back"), "{e}");
+            }
+            Ok(b) => {
+                let worst = arc.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+                assert!(worst < 1e-2, "the rail is {worst} mm off the loft");
+                let m = measure(&b).unwrap();
+                let (lo, hi) = (m.bbox.min, m.bbox.max);
+                assert!(lo.z > -1e-6 && lo.x > -20.0 - 1e-6 && hi.x < 40.0 + 1e-6 && hi.z < 40.0 + 1e-3, "{:?}", m.bbox);
+                assert!(m.volume > 0.0, "volume {}", m.volume);
+                assert!(!b.is_inside_out(), "the loft is inside out");
+                assert!(matches!(crate::validity::crossing(&b), Ok(None)), "an edge runs through a face");
+                let planes: Vec<Plane> = sections.iter().map(|(p, _)| *p).collect();
+                assert_eq!(crate::validity::crosses_between(&b, &planes, 24), Ok(false), "the walls cross");
+            }
+        }
     }
 }
 
@@ -699,6 +711,48 @@ fn a_loft_of_rectangles_main_builds_keeps_its_volume() {
     let b = loft_with_rails(&sections, std::slice::from_ref(&rail), RailFit::Scale).unwrap();
     let v = measure(&b).unwrap().volume;
     assert!(close(v, 120_067.61, 1e-4), "volume {v} vs 120,067.61");
+}
+
+/// Two lofts main refuses for a rail turning back, from the 2026-12-26 review of #40168.
+/// Spaced by the middles, the first built with no volume that could be measured, and the
+/// third built at 1,018,260 mm³ with its walls overlapping. Each is refused, or builds sound.
+#[test]
+fn a_middle_spaced_loft_the_review_found_crossing_is_refused_or_sound() {
+    let cases = [
+        (
+            vec![
+                circle_on(Vec3::new(55.39, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), 14.685),
+                circle_on(Vec3::new(38.805469244391055, 0.0, 39.52451968996739), Vec3::new(-0.7005861932549386, 0.0, -0.7135677864229535), 19.415),
+                circle_on(Vec3::new(31.7093633863652, 0.0, 45.41550807413083), Vec3::new(-0.5724745150093014, 0.0, -0.8199225144273483), 5.24),
+                circle_on(Vec3::new(22.47218333473038, 0.0, 50.62660443057846), Vec3::new(-0.405708310791305, 0.0, -0.9140026075208243), 17.245),
+                circle_on(Vec3::new(-7.0938228318900345, 0.0, 54.93386730997332), Vec3::new(0.1280704609476446, 0.0, -0.9917650714925677), 12.715),
+                circle_on(Vec3::new(-31.21370785065208, 0.0, 45.75758453212036), Vec3::new(0.5635260489375714, 0.0, -0.8260982944957639), 2.81),
+            ],
+            xz_arc([55.39, 0.0], [25.875904062973156, 48.97437788194772], [-31.21370785065208, 45.75758453212036]),
+        ),
+        (
+            vec![
+                circle_on(Vec3::new(121.44, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), 22.375),
+                circle_on(Vec3::new(115.65237757289785, 0.0, 37.04323368357405), Vec3::new(-0.9523417125568004, 0.0, -0.3050332154444504), 51.085),
+                circle_on(Vec3::new(-5.8708772867648085, 0.0, 121.29800657835952), Vec3::new(0.04834385117559954, 0.0, -0.9988307524568472), 28.74),
+                circle_on(Vec3::new(-40.7572051799207, 0.0, 114.3963453346384), Vec3::new(0.3356159846831415, 0.0, -0.9419988910955073), 43.255),
+            ],
+            xz_arc([121.44, 0.0], [69.99328040230158, 99.24018489767532], [-40.7572051799207, 114.3963453346384]),
+        ),
+    ];
+    for (sections, rail) in cases {
+        match loft_with_rails(&sections, std::slice::from_ref(&rail), RailFit::Scale) {
+            Err(e) => assert!(e.to_string().contains("fold back"), "{e}"),
+            Ok(b) => {
+                let v = measure(&b).unwrap_or_else(|e| panic!("a built loft has a volume: {e}")).volume;
+                assert!(v > 0.0, "volume {v}");
+                assert!(!b.is_inside_out(), "the loft is inside out");
+                assert!(matches!(crate::validity::crossing(&b), Ok(None)), "an edge runs through a face");
+                let planes: Vec<Plane> = sections.iter().map(|(p, _)| *p).collect();
+                assert_eq!(crate::validity::crosses_between(&b, &planes, 24), Ok(false), "the walls cross");
+            }
+        }
+    }
 }
 
 /// A section on the plane through the origin with axes `x` and `y` (normal x × y), with no curves:

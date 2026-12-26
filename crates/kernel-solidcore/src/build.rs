@@ -1459,16 +1459,24 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
     let runs = joins.is_some();
     let mut pieces = loft_pieces_of(&loops);
-    let mut all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
+    let (mut all, mut by_middles) = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
     if all.iter().map(Vec::len).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES {
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
-        all = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
+        (all, by_middles) = crate::smlib_sweeps::rail_curves(&pieces, reversed, rails, fit, runs)?;
     }
     // Ends above g0 leave their sections square (or along the walls' draft), as without rails:
     // solidcore conditions them on the skin through the sections and the rails' stations, so
     // the loft follows the rails from the first station in (#7830).
     let ends = loft_shape::ends(shape, first != 0)?;
-    crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty(), ends, shape.homogeneous_spacing)
+    let body = crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty(), ends, shape.homogeneous_spacing)?;
+    // Stations spaced by the middles can tip through a neighbour, or the skin can cross
+    // between stations, while each station still stands off the rail (#40168). The finished
+    // loft is refused when it has no positive volume or passes through itself. Lofts main
+    // builds do not take this spacing, so they are not checked here.
+    if by_middles && !crate::smlib_sweeps::middle_spaced_loft_is_sound(&body, &pieces) {
+        return Err(KernelError::Invalid("the loft stations fold back".into()));
+    }
+    Ok(body)
 }
 
 /// The end frames of the loft [`loft_with_rails_shaped`] builds through `sections` without rails
