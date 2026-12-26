@@ -1473,7 +1473,13 @@ fn clear_order(cs: &[(usize, Vec3, f64)]) -> Option<Vec<usize>> {
     if (0..3).any(|k| k != widest && sides[widest] - sides[k] <= 4.0 * reach) {
         return None;
     }
-    // And no two pieces can change places along it, or share a step of `along_axis`'s grid.
+    // Far enough out, `along_axis`'s grid numbers end at the largest whole number they are held in:
+    // pieces there share it, and keep the order they came in. (`grid`: the finest it can be.)
+    let grid = (sides[widest] - 2.0 * reach).max(1.0) * 1e-9;
+    if !cs.iter().all(|&(_, c, r)| [c.x, c.y, c.z][widest].abs() + r < 9e18 * grid) {
+        return None;
+    }
+    // And no two pieces can change places along it, or share a step of that grid.
     let mut along: Vec<(usize, f64)> = cs.iter().map(|&(i, c, _)| (i, [c.x, c.y, c.z][widest])).collect();
     along.sort_by(|a, b| a.1.total_cmp(&b.1));
     let step = (sides[widest] + 2.0 * reach).max(1.0) * 1e-9;
@@ -2421,6 +2427,24 @@ mod tests {
             }
         }
         assert!(clear > 300, "only {clear} were clear");
+    }
+
+    /// Pieces so far out that the numbers of [`along_axis`]'s grid run out keep the order they came
+    /// in: that is left to it, and a little nearer, where the numbers still tell them apart, is not.
+    #[test]
+    fn pieces_past_the_grids_numbers_are_left_to_the_mesh() {
+        for (far, clear) in [(1e12, false), (-1e12, false), (1e10, false), (8.9e9, true), (-8.9e9, true)] {
+            for step in [Vec3::X, Vec3::Y, Vec3::Z] {
+                let balls = [(0, step * far, 0.1), (1, step * (far - 1.0), 0.1)];
+                let old = along_spread(balls.iter().map(|&(i, c, _)| (i, c)).collect());
+                assert_eq!(clear_order(&balls), clear.then(|| vec![1, 0]), "{far} along {step}");
+                assert!(!clear || old == [1, 0], "{far} along {step}: {old:?}");
+            }
+        }
+        // 100 mm apart, as reported: the two numbers are one.
+        let at = [(0, Vec3::X * 1e12), (1, Vec3::X * (1e12 - 100.0))];
+        assert_eq!(along_spread(at.to_vec()), [0, 1]);
+        assert_eq!(clear_order(&at.map(|(i, c)| (i, c, 1.0))), None);
     }
 
     /// A curve id may hold a character outside ASCII (`F2:side:曲`), and the name of a blend face
