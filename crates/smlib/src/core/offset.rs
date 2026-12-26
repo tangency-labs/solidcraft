@@ -240,6 +240,17 @@ pub(crate) fn has_rim_joints(body: &Body) -> Result<bool> {
     ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::has_rim_joints(body))
 }
 
+/// [`thicken`] with the sheet's trims lifted onto its planes exactly, for a sheet it refuses.
+pub(crate) fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_lifting_exactly";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_lifting_exactly(&w, thickness, symmetric))?;
+    Ok(w)
+}
+
 /// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
 /// faces' normals (negative: against them), or half each way when `symmetric`.
 pub(crate) fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
