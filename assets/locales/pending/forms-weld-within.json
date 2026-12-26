@@ -1,0 +1,92 @@
+{
+  "en": {
+    "forms.weld.by": "Weld by",
+    "forms.weld.by_distance": "Distance",
+    "forms.weld.by_openings": "Openings",
+    "forms.weld.opening_required": "Weld needs a Form with an opening.",
+    "forms.weld.this_form": "This Form",
+    "forms.weld.with": "Weld with",
+    "forms.weld.within_help": "Points on open rims that lie at most this far apart join midway between them, and points that chain through such pairs join as one. Points inside the surface and two points of one face never join. With This Form, points selected before Weld opened limit it to them.",
+    "forms.weld.within_report": "Welds {points} points into {into}."
+  },
+  "de": {
+    "forms.weld.by": "Verschweißen nach",
+    "forms.weld.by_distance": "Abstand",
+    "forms.weld.by_openings": "Öffnungen",
+    "forms.weld.opening_required": "Verschweißen braucht eine Form mit einer Öffnung.",
+    "forms.weld.this_form": "Diese Form",
+    "forms.weld.with": "Verschweißen mit",
+    "forms.weld.within_help": "Punkte auf offenen Rändern, die höchstens so weit auseinanderliegen, treffen sich in ihrer Mitte, und Punkte, die über solche Paare zusammenhängen, werden zu einem. Punkte im Inneren der Oberfläche und zwei Punkte derselben Fläche werden nie verbunden. Bei „Diese Form“ beschränken vor dem Öffnen von „Verschweißen“ ausgewählte Punkte es auf diese.",
+    "forms.weld.within_report": "Verschweißt {points} Punkte zu {into}."
+  },
+  "ko": {
+    "forms.weld.by": "접합 기준",
+    "forms.weld.by_distance": "거리",
+    "forms.weld.by_openings": "개구부",
+    "forms.weld.opening_required": "접합하려면 개구부가 있는 자유형 형상이 필요합니다.",
+    "forms.weld.this_form": "이 자유형 형상",
+    "forms.weld.with": "접합 대상",
+    "forms.weld.within_help": "열린 가장자리에서 이 거리 이내에 있는 점들은 그 중간에서 합쳐지고, 이런 쌍으로 이어진 점들은 하나로 합쳐집니다. 표면 안쪽의 점과 같은 면에 있는 두 점은 합쳐지지 않습니다. 이 자유형 형상과 접합할 때, 접합을 열기 전에 점을 선택했다면 그 점들만 대상이 됩니다.",
+    "forms.weld.within_report": "점 {points}개를 {into}개로 접합합니다."
+  },
+  "ar": {
+    "forms.weld.by": "الدمج حسب",
+    "forms.weld.by_distance": "المسافة",
+    "forms.weld.by_openings": "الفتحات",
+    "forms.weld.opening_required": "يحتاج الدمج إلى شكل حر فيه فتحة.",
+    "forms.weld.this_form": "هذا الشكل الحر",
+    "forms.weld.with": "الدمج مع",
+    "forms.weld.within_help": "تلتقي النقاط الواقعة على الحواف المفتوحة التي لا تزيد المسافة بينها عن هذه القيمة في منتصف المسافة بينها، وتندمج النقاط المتصلة عبر مثل هذه الأزواج في نقطة واحدة. لا تندمج أبدًا النقاط الواقعة داخل السطح ولا نقطتان من الوجه نفسه. مع «هذا الشكل الحر»، إذا حُددت نقاط قبل فتح الدمج فلا يشمل إلا تلك النقاط.",
+    "forms.weld.within_report": "يدمج {points} نقطة في {into}."
+  },
+  "he": {
+    "forms.weld.by": "איחוי לפי",
+    "forms.weld.by_distance": "מרחק",
+    "forms.weld.by_openings": "פתחים",
+    "forms.weld.opening_required": "איחוי דורש צורה חופשית עם פתח.",
+    "forms.weld.this_form": "הצורה החופשית הזאת",
+    "forms.weld.with": "איחוי עם",
+    "forms.weld.within_help": "נקודות על שוליים פתוחים שהמרחק ביניהן אינו עולה על ערך זה מתאחדות באמצע הדרך ביניהן, ונקודות שמחוברות דרך זוגות כאלה מתאחדות לנקודה אחת. נקודות בתוך המשטח ושתי נקודות של אותה פאה אינן מתאחדות לעולם. עם „הצורה החופשית הזאת”, נקודות שנבחרו לפני פתיחת האיחוי מגבילות אותו אליהן.",
+    "forms.weld.within_report": "מאחה {points} נקודות ל־{into}."
+  },
+  "ja": {
+    "forms.weld.by": "結合方法",
+    "forms.weld.by_distance": "距離",
+    "forms.weld.by_openings": "開口部",
+    "forms.weld.opening_required": "結合には開口部のあるフォームが必要です。",
+    "forms.weld.this_form": "このフォーム",
+    "forms.weld.with": "結合相手",
+    "forms.weld.within_help": "開いた縁の上でこの距離以内にある点どうしはその中間で結合し、そうした組でつながる点は 1 つに結合します。サーフェス内部の点と、同じ面の 2 点は結合しません。「このフォーム」では、結合を開く前に点を選択していた場合、その点だけが対象になります。",
+    "forms.weld.within_report": "{points} 個の点を {into} 個に結合します。"
+  },
+  "vi": {
+    "forms.weld.by": "Hàn theo",
+    "forms.weld.by_distance": "Khoảng cách",
+    "forms.weld.by_openings": "Miệng hở",
+    "forms.weld.opening_required": "Hàn cần một hình có miệng hở.",
+    "forms.weld.this_form": "Hình này",
+    "forms.weld.with": "Hàn với",
+    "forms.weld.within_help": "Các điểm trên mép hở cách nhau không quá khoảng này được nối tại điểm giữa, và các điểm liên kết qua những cặp như vậy được nối thành một. Điểm nằm bên trong bề mặt và hai điểm của cùng một mặt không bao giờ được nối. Với Hình này, nếu đã chọn điểm trước khi mở Hàn, chỉ những điểm đó được nối.",
+    "forms.weld.within_report": "Hàn {points} điểm thành {into}."
+  },
+  "zh": {
+    "forms.weld.by": "焊接方式",
+    "forms.weld.by_distance": "距离",
+    "forms.weld.by_openings": "开口",
+    "forms.weld.opening_required": "焊接需要一个带开口的造型。",
+    "forms.weld.this_form": "此造型",
+    "forms.weld.with": "焊接对象",
+    "forms.weld.within_help": "开放边缘上相距不超过此距离的点在其中间处连接，通过这样的点对相连的点合并为一个。曲面内部的点和同一个面上的两个点永远不会连接。对于“此造型”，若在打开焊接前已选择点，则只连接这些点。",
+    "forms.weld.within_report": "将 {points} 个点焊接为 {into} 个。"
+  },
+  "fr": {
+    "forms.weld.by": "Joindre par",
+    "forms.weld.by_distance": "Distance",
+    "forms.weld.by_openings": "Ouvertures",
+    "forms.weld.opening_required": "Joindre nécessite une forme avec une ouverture.",
+    "forms.weld.this_form": "Cette forme",
+    "forms.weld.with": "Joindre avec",
+    "forms.weld.within_help": "Les points des bords ouverts distants d’au plus cette valeur se rejoignent à mi-chemin, et les points reliés par de telles paires n’en font plus qu’un. Les points à l’intérieur de la surface et deux points d’une même face ne se rejoignent jamais. Avec Cette forme, des points sélectionnés avant d’ouvrir l’outil le limitent à eux.",
+    "forms.weld.within_report": "Joint {points} points en {into}."
+  }
+}

@@ -537,6 +537,28 @@ When autosave is enabled, recovery can reopen an unfinished Form with its
 accepted edits, staged companion Forms and Finish settings. Apply a tool's
 preview before relying on recovery to retain that change.
 
+**Weld** joins rims of base cages. **Weld by → Openings** joins one opening of
+this Form with an equal opening of another standalone Form. **Weld by →
+Distance** joins every two points on open rims that lie at most the given
+distance apart, at the point midway between them; points that chain through
+such pairs join as one, at their centre. **Weld with** chooses the partners:
+**This Form** welds the Form's own rims to each other, for example two pieces
+that an Unweld kept in one Form or a seam that was pulled shut by hand; another
+Form welds its rim points to this Form's rim points only. Points inside a
+surface never join, and two points of one face never join each other. With
+**This Form**, points selected before Weld opened limit it to those. The panel
+tells how many points the preview welds into how many. Weld refuses, and leaves
+the Form as it was, when no two points are that close, when a chain of close
+points would join two points of one face or put a point where another point of
+one of its faces already lies (set a smaller distance), and when the result
+would not be a valid cage, as when two pieces would touch at a single point or
+their faces run opposite ways round. Keep the distance smaller than the
+spacing of the points along the rims; for a wider gap use Openings or Bridge.
+Apply is one Undo step. For scripts, the
+`within` parameter of `form.prototype.topology` (tool `weld`) and of
+`form.prototype.weld` does the same, and the reply's `weld` gives `points` and
+`into`.
+
 To join two saved refined Forms, choose **Surface → Forms → Weld Refined
 Forms**. Pick both bodies in the active component. Each must have one
 coincident original opening. The preview checks the entire joined rim.

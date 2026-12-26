@@ -117,6 +117,12 @@ pub(super) struct State {
     match_tolerances: [String; 3],
     other_forms: Vec<OtherForm>,
     other: usize,
+    /// Weld by distance instead of by openings.
+    weld_within: bool,
+    /// Weld by distance: the distance, and what joins, 0 this Form's own rims, else the other
+    /// Form one before it in `other_forms`.
+    weld_distance: String,
+    weld_with: usize,
     first_openings: Vec<Vec<usize>>,
     first_opening: usize,
     second_opening: usize,
@@ -488,8 +494,9 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
                 });
             }
         }
-        if first_openings.is_empty() || other_forms.is_empty() {
-            app.set_status(tr!(app, "forms.prototype.weld_openings_required").to_owned(), true);
+        // Weld by distance joins this Form's own rims too, so it needs only an opening here.
+        if first_openings.is_empty() {
+            app.set_status(tr!(app, "forms.weld.opening_required").to_owned(), true);
             return;
         }
     }
@@ -518,6 +525,9 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         },
         match_wire: mode.curve_source(),
         match_tolerances: ["0.001 mm".into(), "0.1".into(), "0.01".into()],
+        weld_within: other_forms.is_empty(),
+        weld_distance: "0.01".into(),
+        weld_with: 0,
         other_forms,
         other: 0,
         first_openings,
@@ -647,6 +657,16 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     if state.mode == Mode::Unweld {
         return Ok(json!({"unweld":{"edges":state.edges,"separate":state.separate,"name":app.tr_by_id("forms.prototype.unwelded_name")}}));
     }
+    if state.mode == Mode::Weld && state.weld_within {
+        // The engine names what is wrong with a distance it refuses; here only text that is no number.
+        let distance = controls::number(app, &state.weld_distance, solidcraft_engine::doc::expr::Kind::Length)
+            .ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
+        let Some(other) = state.weld_with.checked_sub(1) else {
+            return Ok(json!({"topology":{"tool":"weld","vertices":state.vertices,"within":distance}}));
+        };
+        let other = state.other_forms.get(other).ok_or_else(|| tr!(app, "forms.prototype.weld_openings_required").to_owned())?;
+        return Ok(json!({"weld":{"other":form_object(other.target),"within":distance}}));
+    }
     if state.mode == Mode::Weld {
         let other = state.other_forms.get(state.other).ok_or_else(|| tr!(app, "forms.prototype.weld_openings_required").to_owned())?;
         let a = state
@@ -659,11 +679,7 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
             .get(state.second_opening)
             .filter(|l| l.len() > 1)
             .ok_or_else(|| tr!(app, "forms.prototype.weld_openings_required").to_owned())?;
-        let target = match other.target {
-            solidcraft_engine::schema::forms_prototype::FormObject::Draft { part } => json!({"kind":"draft","part":part}),
-            solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => json!({"kind":"feature","feature":feature}),
-        };
-        return Ok(json!({"weld":{"other":target,"first_edge":[a[0],a[1]],"second_edge":[b[0],b[1]]}}));
+        return Ok(json!({"weld":{"other":form_object(other.target),"first_edge":[a[0],a[1]],"second_edge":[b[0],b[1]]}}));
     }
     if matches!(state.mode, Mode::Flatten | Mode::Straighten) {
         let direction = match state.direction {
@@ -716,6 +732,13 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
         topology["blend"] = json!(blend);
     }
     Ok(json!({"topology":topology}))
+}
+/// The other Form of a Weld, as `form.prototype.weld` takes it.
+fn form_object(target: solidcraft_engine::schema::forms_prototype::FormObject) -> serde_json::Value {
+    match target {
+        solidcraft_engine::schema::forms_prototype::FormObject::Draft { part } => json!({"kind":"draft","part":part}),
+        solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => json!({"kind":"feature","feature":feature}),
+    }
 }
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut state = app.forms_prototype.tool_panel.take();
@@ -772,6 +795,76 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Weld: by openings, or by distance with this Form's own rims or with another Form's.
+fn show_weld(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
+    let by = [tr!(app, "forms.weld.by_openings").to_owned(), tr!(app, "forms.weld.by_distance").to_owned()];
+    let mut within = usize::from(state.weld_within);
+    let r =
+        crate::ui_kit::choice_row(ui, tr!(app, "forms.weld.by"), "forms_weld_by", &mut within, &by.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::scenario::publish_handle("forms_weld_by", r.rect.center());
+    state.weld_within = within == 1;
+    if state.weld_within {
+        let labels: Vec<_> =
+            std::iter::once(tr!(app, "forms.weld.this_form").to_owned()).chain(state.other_forms.iter().map(|f| f.label.clone())).collect();
+        let r = crate::ui_kit::choice_row(
+            ui,
+            tr!(app, "forms.weld.with"),
+            "forms_weld_with",
+            &mut state.weld_with,
+            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        crate::scenario::publish_handle("forms_weld_with", r.rect.center());
+        let label = tr!(app, "forms.prototype.distance").to_owned();
+        crate::ui_kit::row(ui, &label, |ui| {
+            let response = ui.scope(|ui| crate::ui_kit::field(ui, &mut state.weld_distance));
+            crate::scenario::publish_handle("forms_weld_distance", response.response.rect.center());
+        });
+        app.forms_prototype.other_preview = state.weld_with.checked_sub(1).and_then(|i| state.other_forms.get(i)).and_then(|f| match f.target {
+            solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
+            _ => None,
+        });
+        if let Some(count) = weld_report(state) {
+            ui.add(egui::Label::new(count).wrap());
+        }
+        show_symmetry_off(app, ui);
+        ui.add(egui::Label::new(tr!(app, "forms.weld.within_help")).wrap());
+        return;
+    }
+    let labels: Vec<_> = state.other_forms.iter().map(|f| f.label.clone()).collect();
+    let previous = state.other;
+    let r = crate::ui_kit::choice_row(
+        ui,
+        tr!(app, "forms.prototype.other_form"),
+        "forms_weld_other",
+        &mut state.other,
+        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    crate::scenario::publish_handle("forms_weld_other", r.rect.center());
+    if previous != state.other {
+        state.second_opening = 0;
+    }
+    let first = opening_choices(&state.first_openings);
+    let second = state.other_forms.get(state.other).map(|f| opening_choices(&f.openings)).unwrap_or_default();
+    for (label, id, value, options) in [
+        ("forms.prototype.first_opening", "forms_weld_first_opening", &mut state.first_opening, first),
+        ("forms.prototype.second_opening", "forms_weld_second_opening", &mut state.second_opening, second),
+    ] {
+        let r = crate::ui_kit::choice_row(ui, app.tr_by_id(label), id, value, &options.iter().map(String::as_str).collect::<Vec<_>>());
+        crate::scenario::publish_handle(id, r.rect.center());
+    }
+    app.forms_prototype.other_preview = state.other_forms.get(state.other).and_then(|f| match f.target {
+        solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
+        _ => None,
+    });
+    show_symmetry_off(app, ui);
+    ui.add(egui::Label::new(tr!(app, "forms.prototype.weld_help")).wrap());
+}
+/// What the applied Weld by distance joins, for the panel: "Welds 16 points into 8."
+fn weld_report(state: &State) -> Option<String> {
+    let report = state.report.as_ref().filter(|_| can_apply(state))?;
+    let [points, into] = ["points", "into"].map(|key| report.get(key).and_then(serde_json::Value::as_u64).map(|n| n.to_string()));
+    Some(tr!("forms.weld.within_report", points = &points?, into = &into?))
+}
 fn turns_symmetry_off(app: &SolveApp) -> bool {
     app.session.forms_prototype.as_ref().is_some_and(|form| form.symmetry_off)
 }
@@ -969,34 +1062,7 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         }
     }
     if state.mode == Mode::Weld {
-        let labels: Vec<_> = state.other_forms.iter().map(|f| f.label.clone()).collect();
-        let previous = state.other;
-        let r = crate::ui_kit::choice_row(
-            ui,
-            tr!(app, "forms.prototype.other_form"),
-            "forms_weld_other",
-            &mut state.other,
-            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
-        crate::scenario::publish_handle("forms_weld_other", r.rect.center());
-        if previous != state.other {
-            state.second_opening = 0;
-        }
-        let first = opening_choices(&state.first_openings);
-        let second = state.other_forms.get(state.other).map(|f| opening_choices(&f.openings)).unwrap_or_default();
-        for (label, id, value, options) in [
-            ("forms.prototype.first_opening", "forms_weld_first_opening", &mut state.first_opening, first),
-            ("forms.prototype.second_opening", "forms_weld_second_opening", &mut state.second_opening, second),
-        ] {
-            let r = crate::ui_kit::choice_row(ui, app.tr_by_id(label), id, value, &options.iter().map(String::as_str).collect::<Vec<_>>());
-            crate::scenario::publish_handle(id, r.rect.center());
-        }
-        app.forms_prototype.other_preview = state.other_forms.get(state.other).and_then(|f| match f.target {
-            solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
-            _ => None,
-        });
-        show_symmetry_off(app, ui);
-        ui.add(egui::Label::new(tr!(app, "forms.prototype.weld_help")).wrap());
+        show_weld(app, ui, state);
     }
     if state.mode == Mode::Thicken {
         let label = tr!(app, "forms.prototype.thickness").to_owned();
@@ -1241,7 +1307,7 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
 /// What a preview's reply tells about the tool's result, for the tools that show it: Pull and
 /// Interpolate.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
-    ["pull", "interpolate"].into_iter().find_map(|key| reply.get(key).cloned())
+    ["pull", "interpolate", "weld"].into_iter().find_map(|key| reply.get(key).cloned())
 }
 /// The report of the preview on screen; none while its inputs are not the panel's.
 fn shown_report(state: &State) -> Option<&serde_json::Value> {
@@ -1519,6 +1585,72 @@ mod tests {
         assert!(active(&app));
         cancel(&mut app);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source);
+    }
+    /// A 10 mm box of one segment cut around its first face and kept in one Form: two rims of four
+    /// points at the same places, and no other Form to weld to.
+    #[test]
+    fn weld_by_distance_joins_this_forms_own_rims_and_tells_how_many_points() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        // A closed Form has nothing to weld.
+        start(&mut app, Mode::Weld);
+        assert!(!active(&app));
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Weld needs a Form with an opening."));
+        let face = app.session.forms_prototype.as_ref().unwrap().cage.faces[0].clone();
+        let seam: Vec<_> = face.iter().zip(face.iter().cycle().skip(1)).map(|(&a, &b)| [a, b]).collect();
+        app.run("form.prototype.unweld", json!({"edges":seam,"separate":false})).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().cage.points.len(), 12);
+        start(&mut app, Mode::Weld);
+        assert!(active(&app), "Weld opens for a Form's own rims even with no other Form");
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert!(state.weld_within);
+        assert_eq!(state.weld_with, 0);
+        state.weld_distance = "x".into();
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.invalid_number"));
+        // A number out of range goes to the preview, which says what is wrong with it.
+        for bad in ["0", "-1", "20000"] {
+            state.weld_distance = bad.into();
+            let given = params(&app, &state).unwrap();
+            compute_sync(&mut app, &mut state, given);
+            let error = state.error.clone().unwrap_or_default();
+            assert!(error.contains("the weld distance must be greater than 0 and at most 10000 mm"), "{bad}: {error}");
+        }
+        state.weld_distance = "0.01".into();
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given, json!({"topology":{"tool":"weld","vertices":[],"within":0.01}}));
+        update_request(&mut state, Ok(given.clone()), 0.0);
+        assert_eq!(weld_report(&state), None, "nothing is reported before the preview");
+        compute_sync(&mut app, &mut state, given);
+        assert!(can_apply(&state));
+        assert_eq!(weld_report(&state).as_deref(), Some("Welds 8 points into 4."));
+        // By openings there is no other Form to choose.
+        state.weld_within = false;
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.weld_openings_required"));
+        app.forms_prototype.tool_panel = Some(state);
+        app.session.execute("form.prototype.tool.apply", &json!({})).unwrap();
+        let f = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!((f.cage.points.len(), f.cage.faces.len()), (8, 6));
+        assert!(f.cage.boundary_loops().unwrap().is_empty());
+    }
+    #[test]
+    fn weld_by_distance_with_another_form_names_it() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        let face = app.session.forms_prototype.as_ref().unwrap().cage.faces[0].clone();
+        let seam: Vec<_> = face.iter().zip(face.iter().cycle().skip(1)).map(|(&a, &b)| [a, b]).collect();
+        app.run("form.prototype.unweld", json!({"edges":seam})).unwrap();
+        let part = *app.session.forms_prototype.as_ref().unwrap().parts.keys().next().unwrap();
+        start(&mut app, Mode::Weld);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        // With another Form it opens by openings, as before.
+        assert!(!state.weld_within);
+        (state.weld_within, state.weld_with) = (true, 1);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given, json!({"weld":{"other":{"kind":"draft","part":part},"within":0.01}}));
+        compute_sync(&mut app, &mut state, given);
+        assert_eq!(state.report, Some(json!({"points":8,"into":4})));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
