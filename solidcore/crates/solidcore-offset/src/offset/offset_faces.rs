@@ -6859,12 +6859,13 @@ impl OffsetFacesExecutive {
         let again = blends.clone();
         let first = match b.with_rollback(|b| self.follow(k, b, blends, how), Result::is_ok) {
             Err(e) if loops_crossed(&e) && !e.is_unported_or_cancelled() => e,
+            // (with the corners left where they are, a cut blend is refused at once: taken off with
+            // a boss's foot round it would build, and the plate's corner stay behind)
             Err(e)
-                if (self.hung_over
-                    || matches!(
-                        self.refusal,
-                        OffsetFacesRefusal::NotExact | OffsetFacesRefusal::Unsupported
-                    ))
+                if (self.refusal == OffsetFacesRefusal::NotExact
+                    || (self.trimmed != TrimmedRounds::Stay
+                        && (self.hung_over
+                            || self.refusal == OffsetFacesRefusal::Unsupported)))
                     && !e.is_unported_or_cancelled() =>
             {
                 return self.follow_with_rounds_over_ends(k, b, again, faces, how, tol, e);

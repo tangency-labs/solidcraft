@@ -210,6 +210,25 @@ fn a_side_moved_in_under_two_foot_chamfers_cuts_them() {
     assert!((got - 26_002.4928).abs() < 1e-3, "{got}");
 }
 
+/// #41009: a foot round at one corner and a bore with a chamfered edge that cuts the other. Neither
+/// corner comes off, and the one at the foot stayed behind: 5817.854 for 5787.573. Refused as in
+/// 0.73.0, the part as it was.
+#[test]
+fn a_side_between_a_foot_round_and_a_chamfered_bore_is_refused() {
+    let (l, w, t) = (36.224, 37.917, 4.687);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": 10.296, "edges": [[l, 0, t / 2.0], [l, w, t / 2.0]]}));
+    Boss { b: 2.659, h: 5.517, f: 1.391, x: 27.5237, y: 3.2151, chamfer: false }.on_plate(&mut s, t);
+    let (x, y, r) = (28.3198, 31.0279, 5.065);
+    run(&mut s, "solid.cylinder", json!({"base": [x, y, -1], "radius": r, "height": t + 2.0, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.chamfer", json!({"body": "P", "distance": 1.538, "edges": [[x - r, y, t]]}));
+    let before = volume(&mut s);
+    let moved = s.execute("solid.offset_face", &json!({"body": "P", "faces": [[l, w / 2.0, t / 2.0]], "distance": -0.8436}));
+    assert!(moved.is_err(), "{moved:?}: {}", volume(&mut s));
+    assert!(rel(volume(&mut s), before) < 1e-9);
+}
+
 /// The issue's first plate made at its moved size: the foot round runs over the corner by 0.09 and
 /// by 0.02 mm, where its line on the corner's wall rises 0.003 and 0.0002 mm over the plate's top.
 /// 0.72.0 refused both as larger than the faces allow.
