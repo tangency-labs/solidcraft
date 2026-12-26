@@ -543,6 +543,142 @@ fn a_strip_between_faces_joined_within_their_tolerance_heals() {
     assert!((grown - 0.037402).abs() < 1e-4, "{grown}");
 }
 
+/// The cylinder faces of `body` with radius `r` that stand upright: their points.
+fn upright_rounds(s: &mut Session, body: &str, r: f64) -> Vec<Value> {
+    let listed = run(s, "model.faces", json!({"body": body}));
+    let upright = |f: &&Value| {
+        let of = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+        (of(&f["cylinder"]["radius"]) - r).abs() < 1e-6 && of(&f["cylinder"]["axis"][2]).abs() > 1.0 - 1e-9
+    };
+    listed["faces"].as_array().into_iter().flatten().filter(upright).map(|f| f["point"].clone()).collect()
+}
+
+/// `Part` is closed, of `volume` and with `count` faces.
+fn is_part(s: &mut Session, volume: f64, count: usize, what: &str) {
+    let measured = run(s, "inspect.measure", json!({"bodies": ["Part"]}));
+    assert_eq!(measured["bodies"][0]["closed"], json!(true), "{what}: {measured}");
+    let got = measured["bodies"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!((got - volume).abs() < 1e-6 * volume, "{what}: {got}, want {volume}");
+    assert_eq!(faces(s, "Part"), count, "{what}");
+}
+
+/// What rounds of radius `r` add along inner edges of `length` in all (take off along outer ones),
+/// meeting in `corners` sharp square corners: the section (1 - pi/4) r^2 along each edge, less
+/// what the two rounds of a corner share there, the integral of the lower of their heights:
+/// (5/3 - pi/2) r^3.
+fn rounds(r: f64, length: f64, corners: f64) -> f64 {
+    use std::f64::consts::PI;
+    (1.0 - PI / 4.0) * r * r * length - corners * (5.0 / 3.0 - PI / 2.0) * r * r * r
+}
+
+/// #38572: two walls in a T on a plate, a round in each corner between them and later rounds along
+/// the floor that run through both. The two corner rounds go in one step and leave what the part
+/// is without them: plate, walls and floor rounds that meet at the sharp corners. One corner kept
+/// a 3 mm ridge with the old round on its back. The report's sizes and those of its first comment.
+#[test]
+fn the_corner_rounds_on_both_sides_of_a_wall_come_off_in_one_step() {
+    // plate length, width and thickness, wall thickness and height, corner and floor rounds
+    for [x, y, p, t, h, corner, floor] in [[100.0, 80.0, 3.0, 2.0, 20.0, 6.0, 3.0], [120.0, 90.0, 4.0, 3.0, 25.0, 8.0, 2.5]] {
+        let mut s = crate::session();
+        let w = t / 2.0;
+        run(&mut s, "solid.box", json!({"length": x, "width": y, "height": p, "corner": [-x / 2.0, -y / 2.0, -p], "body_name": "Part"}));
+        for (length, width, corner) in [(x, t, [-x / 2.0, -t, 0.0]), (t, y / 2.0, [-w, 0.0, 0.0])] {
+            let wall = json!({"length": length, "width": width, "height": h, "corner": corner, "operation": "join", "targets": ["Part"]});
+            run(&mut s, "solid.box", wall);
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[w, 0, h / 2.0], [-w, 0, h / 2.0]], "radius": corner, "body": "Part"}));
+        let edges = [[w, y / 4.0, 0.0], [x / 4.0, 0.0, 0.0], [-w, y / 4.0, 0.0], [-x / 4.0, 0.0, 0.0]];
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": floor, "body": "Part"}));
+        let picks = upright_rounds(&mut s, "Part", corner);
+        assert_eq!(picks.len(), 2);
+        run(&mut s, "face.delete", json!({"body": "Part", "faces": picks}));
+        let sharp = x * y * p + x * t * h + t * (y / 2.0) * h + rounds(floor, x - t + y, 2.0);
+        is_part(&mut s, sharp, 18, &format!("corner rounds {corner}"));
+    }
+}
+
+/// The same (#38572) for the corner rounds of a pocket 60 x 40 x 20 in a block 80 x 60 x 30 whose
+/// floor has a later R3 round, and of a boss 60 x 40 x 20 on a plate 80 x 60 x 10 whose top has a
+/// later R2 round. Two opposite corners: the pocket kept a ridge, the boss was refused. One corner,
+/// and all four, came off before and still do. Each leaves the sharp part with its later round.
+#[test]
+fn some_or_all_corner_rounds_of_a_pocket_or_boss_come_off_before_a_later_round() {
+    let corners = [[10, 10, 20], [70, 50, 20], [70, 10, 20], [10, 50, 20]];
+    for boss in [false, true] {
+        for n in [1, 2, 4] {
+            let mut s = crate::session();
+            let (height, z, op) = if boss { (10, 10, "join") } else { (30, 10, "cut") };
+            run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": height, "corner": [0, 0, 0], "body_name": "Part"}));
+            let feature = json!({"length": 60, "width": 40, "height": 20, "corner": [10, 10, z], "operation": op, "targets": ["Part"]});
+            run(&mut s, "solid.box", feature);
+            run(&mut s, "solid.fillet", json!({"edges": corners[..n].to_vec(), "radius": 6, "body": "Part"}));
+            let (r, at) = if boss { (2.0, 30) } else { (3.0, 10) };
+            run(&mut s, "solid.fillet", json!({"edges": [[40, 10, at], [40, 50, at], [10, 30, at], [70, 30, at]], "radius": r, "body": "Part"}));
+            let picks = upright_rounds(&mut s, "Part", 6.0);
+            assert_eq!(picks.len(), n);
+            run(&mut s, "face.delete", json!({"body": "Part", "faces": picks}));
+            let later = rounds(r, 200.0, 4.0);
+            let sharp = if boss { 80.0 * 60.0 * 10.0 + 60.0 * 40.0 * 20.0 - later } else { 80.0 * 60.0 * 30.0 - 60.0 * 40.0 * 20.0 + later };
+            is_part(&mut s, sharp, 15, &format!("boss {boss}, {n} corners"));
+        }
+    }
+}
+
+/// One corner round between two walls 6 thick and 20 high on a 100 x 80 x 3 plate, with a later R3
+/// round along the floor and another, R2, along the top edges of both walls (the pick follows the
+/// chain round the corner), both ending in it. It came off with a ridge of the old round left in
+/// the corner (#38572), and extending the neighbours leaves its top 2 mm. It is refused, or leaves
+/// the part as it is without it: never a body that still holds part of the round. Along the top
+/// the edges, 47 and 40 long, turn an inner corner of the walls, where the two rounds run on past
+/// each other's edge into the wall: what they share there is taken off once more, not once less.
+#[test]
+fn a_round_two_later_rounds_end_in_leaves_no_part_of_itself() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 3, "corner": [-50, -40, -3], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 6, "height": 20, "corner": [-50, -6, 0], "operation": "join", "targets": ["Part"]}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 40, "height": 20, "corner": [-3, 0, 0], "operation": "join", "targets": ["Part"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 10]], "radius": 6, "body": "Part"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 20, 0], [25, 0, 0]], "radius": 3, "body": "Part"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[25, 0, 20]], "radius": 2, "body": "Part"}));
+    let picks = upright_rounds(&mut s, "Part", 6.0);
+    assert_eq!(picks.len(), 1);
+    match s.execute("face.delete", &json!({"body": "Part", "faces": picks})) {
+        Ok(_) => {
+            let sharp = 100.0 * 80.0 * 3.0 + 100.0 * 6.0 * 20.0 + 6.0 * 40.0 * 20.0 + rounds(3.0, 87.0, 1.0) - rounds(2.0, 87.0, -1.0);
+            is_part(&mut s, sharp, 18, "healed");
+        }
+        Err(e) => assert!(e.to_string().contains("the corner of a round made after it"), "{e}"),
+    }
+}
+
+/// The corner rounds (R5) on both sides of a wall, walls 6 thick and 20 high on a 100 x 80 x 4
+/// plate, before a floor round (R2.5) and a round along the top (R2) on one side, and there a cut
+/// 4 x 3 x 8 that opens only in the corner round. With the rounds gone its faces ran on to meet
+/// each other: a closed skin of a whole box through both walls, 48574.2948 mm3 in all, that checks
+/// valid (#38572). It is refused, or the cut takes just what of the box lies in the walls: all but
+/// the 3.5 x 0.75 past both.
+#[test]
+fn a_cut_that_opens_only_in_a_corner_round_is_not_closed_into_a_box() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 4, "corner": [-50, -40, -4], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 6, "height": 20, "corner": [-50, -3, 0], "operation": "join", "targets": ["Part"]}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 40, "height": 20, "corner": [-3, 0, 0], "operation": "join", "targets": ["Part"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 3, 10], [-3, 3, 10]], "radius": 5, "body": "Part"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 25, 0], [25, 3, 0]], "radius": 2.5, "body": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 3, "height": 8, "corner": [2.5, 0.75, 6], "operation": "cut", "targets": ["Part"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[25, 3, 20]], "radius": 2, "body": "Part"}));
+    let picks = upright_rounds(&mut s, "Part", 5.0);
+    assert_eq!(picks.len(), 2);
+    match s.execute("face.delete", &json!({"body": "Part", "faces": picks})) {
+        Ok(_) => {
+            let walls = 100.0 * 80.0 * 4.0 + 100.0 * 6.0 * 20.0 + 6.0 * 37.0 * 20.0;
+            let sharp = walls + rounds(2.5, 84.0, 1.0) - rounds(2.0, 84.0, -1.0) - (4.0 * 3.0 - 3.5 * 0.75) * 8.0;
+            is_part(&mut s, sharp, 24, "healed");
+        }
+        Err(e) => assert!(e.to_string().contains("the corner of a round made after it"), "{e}"),
+    }
+}
+
 #[test]
 fn a_pick_that_heals_alone_adds_no_faces() {
     let mut s = crate::session();
