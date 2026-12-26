@@ -13678,11 +13678,11 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
 /// cylinder, 10 π 5² = 250π. On: each circle keeps its start, the point at angle θ below is ruled
 /// to θ + 90° above, R √((1-t)² + t²) from the axis at height fraction t, so the volume is
 /// 10 π R² ∫₀¹ ((1-t)² + t²) dt = 500π/3. The choice is saved only when on, and a redefine that
-/// does not name it keeps it.
+/// does not name it keeps it. Every call here passes the strict parameter check.
 #[test]
 fn a_loft_between_turned_circles_keeps_their_start_points_when_asked() {
     use std::f64::consts::PI;
-    let mut s = Session::default();
+    let mut s = crate::schema::tests::session_at(crate::schema::ParamCheck::Strict);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Low"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
     run(&mut s, "sketch.finish", json!({}));
