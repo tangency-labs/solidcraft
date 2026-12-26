@@ -1389,6 +1389,53 @@ fn export_pmi(s: &mut Session, mut params: Value) -> (Value, String) {
     (reply["pmi"].clone(), text)
 }
 
+/// #39234: a STEP export without `pmi` says how many annotations it leaves out, those on the bodies it
+/// writes, and that the option is why. With `pmi` the reply's own `pmi` says it, and a file without
+/// annotations says nothing.
+#[test]
+fn step_export_without_pmi_counts_the_annotations_it_leaves_out() {
+    let (mut s, planes) = two_part_fixture();
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-off-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Parts.step").to_string_lossy().into_owned();
+    let lost = |s: &mut Session, command: &str, mut params: Value| {
+        params["path"] = json!(path);
+        run(s, command, params).get("not_in_file").cloned()
+    };
+    assert_eq!(lost(&mut s, "file.export_step", json!({})), None, "no annotation yet, and two empty planes");
+    // Three tolerances on PartA; a datum, and a diameter with a datum of its own, on PartB.
+    for at in [[0, 5, 5], [40, 5, 5], [5, 5, 10]] {
+        let frame = json!({"plane": planes[0], "controls": {"face": at}, "at": [5, 45], "characteristic": "flatness", "tolerance_mm": 0.1});
+        run(&mut s, "annotation.frame.add", frame);
+    }
+    run(&mut s, "annotation.datum.add", json!({"plane": planes[1], "controls": {"face": [105, 5, 0]}, "at": [105, -5]}));
+    let edge = json!([{"edge": [126, 20, 10], "body": "BodyB"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": planes[1], "entities": edge, "type": "diameter", "text_at": [130, 50]}));
+    let sketch = &s.doc.annotations.plane(planes[1]).unwrap().sketch;
+    let size = sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    run(&mut s, "annotation.datum.add", json!({"plane": planes[1], "controls": {"dimension": size}, "at": [130, 60]}));
+    let off = |n: u64| Some(json!({"annotations": n, "reasons": {"annotations": "option_off"}}));
+    for (command, params, n) in [
+        ("file.export_step", json!({}), 6),
+        ("file.export_step", json!({"pmi": false, "structure": "products"}), 6),
+        ("file.export_step", json!({"bodies": ["BodyA"]}), 3),
+        ("file.export_step", json!({"bodies": ["BodyB"]}), 3),
+        ("file.export", json!({}), 6),
+        ("file.export", json!({"bodies": ["BodyA"], "writer": "cadmpeg"}), 3),
+    ] {
+        assert_eq!(lost(&mut s, command, params.clone()), off(n), "{command} {params}");
+    }
+    assert_eq!(lost(&mut s, "file.export_step", json!({"bodies": ["BodyA"], "pmi": true})), None);
+
+    // A part placed a second time: its annotations go with either placement, and count once.
+    let part = s.doc.occurrences.iter().find(|o| s.doc.components.iter().any(|c| c.id == o.component && c.name == "PartA")).unwrap().id;
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": part, "translate": [0, 100, 0]}))["occurrence"].as_u64().unwrap();
+    let bodies = s.occurrence_bodies(&[copy], true).unwrap();
+    assert_eq!(lost(&mut s, "file.export_step", json!({"bodies": bodies})), off(3));
+    assert_eq!(lost(&mut s, "file.export_step", json!({})), off(6));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Each parallelism tolerance of a STEP file: its name, the body its toleranced face is on, and
 /// the body and surface of each face of the datum it names. Followed through the records: the
 /// tolerance's datum system, its compartment, the datum, the datum feature, the face it

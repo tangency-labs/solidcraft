@@ -279,7 +279,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same); pmi?: bool (default false; true: write the model annotations' datums, geometric tolerances and dimensions as semantic PMI in a flat file, and list in the reply's pmi.not_written what could not be) → {path, bytes, format, ap242_edition?, warnings?, skipped?, pmi?, not_in_file?: {moving_joints?, cable_routes? between the written parts, annotations? on them when pmi is off, hidden_bodies? left out by visible_only, reasons?: {annotations?: option_off, hidden_bodies?: option_on}; a count without a reason is of something a STEP export can't write yet}, hidden_in_file?: hidden bodies the file holds, visible to its reader}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -5429,6 +5429,122 @@ fn write_export_reply(
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// Adds to a STEP export's `reply` the parts of the design the file does not hold, and how many hidden
+/// bodies it does hold (#39234). `p` are the export's parameters and `bodies` the bodies it wrote, every
+/// one when empty. Nothing is added when there is nothing to say.
+fn say_not_in_step_file(s: &Session, p: &Value, bodies: &[String], reply: &mut Value) -> Result<()> {
+    use crate::schema::file::{LossReason, NotInFile};
+    let mut lost = not_in_step_file(s, bodies)?;
+    let chosen: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let written = |name: &str| chosen.is_empty() || chosen.contains(name);
+    let world = s.world_state()?;
+    // A mesh body is in no STEP file, hidden or not; the reply's warnings name it.
+    let hidden = |b: &&solidcraft_doc::ModelBody| !b.body.is_mesh() && !s.body_visible(&b.name);
+    let hidden_in_file = world.bodies.iter().filter(hidden).filter(|b| written(&b.name)).count();
+    if p.get("visible_only").and_then(Value::as_bool) == Some(true) {
+        lost.hidden_bodies = world.bodies.iter().filter(hidden).filter(|b| !written(&b.name)).count();
+        if lost.hidden_bodies > 0 {
+            lost.reasons.insert("hidden_bodies".into(), LossReason::OptionOn);
+        }
+    }
+    // With `pmi` the reply's own `pmi` says what was written and what was not.
+    if reply.get("pmi").is_none() && s.doc.annotations.has_pmi() {
+        // An annotation names its body as its component has it, the file as it is placed.
+        let mut names: std::collections::HashSet<String> =
+            world.bodies.iter().filter(|b| !b.body.is_mesh() && written(&b.name)).map(|b| b.name.clone()).collect();
+        if !s.doc.occurrences.is_empty() {
+            let frames = s.placed_document().body_frames_with_source(&s.model.state());
+            let own: Vec<String> = frames.into_iter().filter(|(placed, ..)| names.contains(placed)).map(|(_, own, ..)| own).collect();
+            names.extend(own);
+        }
+        lost.annotations = super::annotation::count_on_bodies(&s.doc.annotations, &names);
+        if lost.annotations > 0 {
+            lost.reasons.insert("annotations".into(), LossReason::OptionOff);
+        }
+    }
+    if lost != NotInFile::default() {
+        reply["not_in_file"] = serde_json::to_value(lost).map_err(|e| EngineError::Other(e.to_string()))?;
+    }
+    if hidden_in_file > 0 {
+        reply["hidden_in_file"] = json!(hidden_in_file);
+    }
+    Ok(())
+}
+
+/// The moving joints and the cable routes between parts that are both written. A rigid joint is
+/// not counted, as the file places its parts where it holds them, nor a route whose cable is a
+/// body of the design. A joint inside a component placed more than once is one joint, counted when
+/// any of the placements is written. The joints inside linked designs are not looked at.
+fn not_in_step_file(s: &Session, bodies: &[String]) -> Result<crate::schema::file::NotInFile> {
+    let mut lost = crate::schema::file::NotInFile::default();
+    let joints: Vec<_> = s.doc.assembly.joints.iter().filter(|j| !j.suppressed && j.kind != solidcraft_doc::joints::JointKind::Rigid).collect();
+    if joints.is_empty() && s.doc.cable_routes.is_empty() {
+        return Ok(lost);
+    }
+    let chosen: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let (world, state) = (s.world_state()?, s.model.state());
+    // The bodies in the file: a mesh body is not written to STEP.
+    let in_file: std::collections::HashSet<&str> = world
+        .bodies
+        .iter()
+        .filter(|b| !b.body.is_mesh() && (chosen.is_empty() || chosen.contains(b.name.as_str())))
+        .map(|b| b.name.as_str())
+        .collect();
+    let own: Vec<&str> = state.bodies.iter().filter(|b| s.doc.model_body_component(b) == 0).map(|b| b.name.as_str()).collect();
+    // Whether the file holds a body of the placement `path`; the empty path is the design itself.
+    let mut known = std::collections::HashMap::<Vec<u64>, bool>::new();
+    let mut written = |path: Vec<u64>| -> bool {
+        if let Some(&answer) = known.get(&path) {
+            return answer;
+        }
+        let answer = if path.is_empty() {
+            own.iter().any(|name| in_file.contains(name))
+        } else {
+            // A placement that is not there now (its pattern is suppressed) has no bodies.
+            s.occurrence_bodies_shared(&path, true).is_ok_and(|names| names.iter().any(|name| in_file.contains(name.as_str())))
+        };
+        known.insert(path, answer);
+        answer
+    };
+    // Whether the file holds both ends. An end on the design itself is a place, not a part, where
+    // the design has no body of its own: a hinge to the ground is lost with the part it holds.
+    let mut both = |a: Vec<u64>, b: Vec<u64>| -> bool {
+        let place = |end: &Vec<u64>| end.is_empty() && (chosen.is_empty() || own.is_empty());
+        let (place_a, place_b) = (place(&a), place(&b));
+        let (part_a, part_b) = (written(a), written(b));
+        (part_a || place_a) && (part_b || place_b) && (part_a || part_b || chosen.is_empty())
+    };
+    for joint in joints {
+        let (a, b) = joint.side_paths(&s.doc);
+        // The placements above both sides' occurrences lead to the component the joint is in, by
+        // its first placement: the joint is in each of the others too.
+        let above = |side: &solidcraft_doc::joints::JointOrigin| {
+            s.doc.occurrences.iter().find(|o| o.id == side.occurrence).map(|o| s.doc.first_path(o.parent)).unwrap_or_default()
+        };
+        let shared = above(&joint.a).iter().zip(&above(&joint.b)).take_while(|(x, y)| x == y).count();
+        let top = a.get(..shared).unwrap_or_default();
+        let owner = top.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or(0, |o| o.component);
+        let placements = s.doc.component_placement_paths(owner).unwrap_or_else(|| vec![top.to_vec()]);
+        let below = |placement: &[u64], side: &[u64]| -> Vec<u64> { placement.iter().chain(side.iter().skip(shared)).copied().collect() };
+        if placements.iter().any(|placement| both(below(placement, &a), below(placement, &b))) {
+            lost.moving_joints += 1;
+        }
+    }
+    for route in &s.doc.cable_routes {
+        let has_body = s.doc.features.iter().any(|f| {
+            matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route: id, .. } if id == route.id)
+                && state.bodies.iter().any(|b| b.feature == f.id)
+        });
+        if !has_body
+            && let (Some(first), Some(last)) = (route.anchors.first(), route.anchors.last())
+            && both(first.occurrence.clone(), last.occurrence.clone())
+        {
+            lost.cable_routes += 1;
+        }
+    }
+    Ok(lost)
+}
+
 /// The folder `path` is written into, made when it is missing: an export to `out/new/part.step`
 /// makes `out/new` instead of failing with "No such file or directory" (#31724). It is
 /// authorized as a new destination ([`solidcraft_io::vfs::create_new_dir_all`]), so a folder
@@ -5923,15 +6039,20 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if writer == Some(crate::schema::file::ExportWriter::Cadmpeg) {
         mesh_parts(s, p, cmd, format)?;
-        return export_cadmpeg(
+        let bodies = export_bodies(s, cmd, p)?;
+        let mut reply = export_cadmpeg(
             s,
             cmd,
             path,
-            &export_bodies(s, cmd, p)?,
+            &bodies,
             mesh_quality(p, cmd)?,
             format,
             CadmpegChoices { omit_instance_suffix: !instance_suffix, ..CadmpegChoices::default() },
-        );
+        )?;
+        if format == Format::STEP {
+            say_not_in_step_file(s, p, &bodies, &mut reply)?;
+        }
+        return Ok(reply);
     }
     if format == Format::URDF {
         if !string_list(cmd, p, "bodies")?.is_empty() {
@@ -5972,7 +6093,11 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
             CadmpegChoices { physics, setup, images, meshes_only, viewer: distribution, omit_instance_suffix: !instance_suffix },
         );
     }
-    export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)
+    let mut reply = export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)?;
+    if format == Format::STEP {
+        say_not_in_step_file(s, p, &bodies, &mut reply)?;
+    }
+    Ok(reply)
 }
 
 /// What `file.export` says of a path with no file extension (a folder, `part`, `part.`): the
@@ -6043,6 +6168,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(edition) = asked {
         reply["ap242_edition"] = json!(edition.number());
     }
+    say_not_in_step_file(s, p, &export_bodies(s, cmd, p)?, &mut reply)?;
     Ok(reply)
 }
 
@@ -9527,6 +9653,38 @@ Shape { geometry Box { size 2 2 2 } }",
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #39234: a STEP export says how many hidden bodies are in its file, where the reader sees them, or
+    /// how many `visible_only` left out. With nothing hidden, and for another format, it says neither.
+    #[test]
+    fn a_step_export_says_where_the_hidden_bodies_are() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-export-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        for (name, x) in [("Shown", 0), ("Hidden", 30)] {
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+                .unwrap();
+        }
+        let said = |s: &mut Session, command: &str, file: &str, mut params: Value| {
+            params["path"] = json!(dir.join(file).to_string_lossy());
+            let reply = s.execute(command, &params).unwrap();
+            (reply.get("hidden_in_file").cloned(), reply.get("not_in_file").cloned())
+        };
+        for params in [json!({}), json!({"visible_only": true})] {
+            assert_eq!(said(&mut s, "file.export_step", "a.step", params), (None, None), "nothing is hidden");
+        }
+        s.execute("browser.visibility", &json!({"visible": false, "items": ["Hidden"]})).unwrap();
+        let left_out = json!({"hidden_bodies": 1, "reasons": {"hidden_bodies": "option_on"}});
+        for command in ["file.export_step", "file.export"] {
+            assert_eq!(said(&mut s, command, "b.step", json!({})), (Some(json!(1)), None), "{command}");
+            assert_eq!(said(&mut s, command, "c.step", json!({"visible_only": true})), (None, Some(left_out.clone())), "{command}");
+            assert_eq!(said(&mut s, command, "d.step", json!({"bodies": ["Shown"]})), (None, None), "{command}: only the shown one was asked for");
+            assert_eq!(said(&mut s, command, "e.step", json!({"bodies": ["Hidden"]})), (Some(json!(1)), None), "{command}");
+        }
+        assert_eq!(said(&mut s, "file.export", "f.stl", json!({})), (None, None), "STEP only");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #26619: `visible_only` writes only the bodies the view shows, through `file.export` and the
