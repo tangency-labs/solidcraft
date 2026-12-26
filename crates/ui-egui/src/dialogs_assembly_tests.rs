@@ -3209,10 +3209,11 @@ fn as_built_takes_a_component_with_a_sub_component_as_one() {
         let want = if outer_first { (json!(outer), json!(inner)) } else { (json!(inner), json!(outer)) };
         assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), want, "Outer with no body (Outer first {outer_first})");
         if outer_first {
-            // Position is active, so Other's row is not a third component, and picks no position.
+            // Position is active, so Other's row is not a third component: its origin is the position.
             click_row(&mut h, other);
             let d = h.app.dialog.as_ref().unwrap();
-            assert_eq!((d.inputs[0].items.len(), d.active, d.inputs[1].items.len()), (1, 1, 0), "Other's row changes nothing");
+            assert_eq!((d.inputs[0].items.len(), d.active), (1, 1), "Other's row leaves Components alone");
+            assert_eq!(d.inputs[1].items, vec![Sel::Occurrence { path: vec![other] }], "Other's origin is the position");
             let c = apply_commands(&h.app, d).unwrap();
             assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(inner)), "Other's row leaves the two components");
         }
@@ -5779,11 +5780,11 @@ fn joint_sides_refuse_sketch_curves() {
 
     app.start("joint.create");
     let mut d = app.dialog.clone().unwrap();
-    assert_eq!(d.inputs[0].accept, crate::dialogs_assembly::SNAPS);
+    assert!(d.inputs[0].is_frame());
 
     let sketch_sel = Sel::SketchCurve { id: "l1".into(), sketch: None };
     d.pick(&app.session, sketch_sel);
-    assert!(d.inputs[0].items.is_empty(), "straight sketch curve must be rejected by SNAPS input");
+    assert!(d.inputs[0].items.is_empty(), "straight sketch curve must be rejected by a joint's side");
 }
 
 /// Measure's items take more than the joint-origin kinds (sketch curves among them), so the
@@ -7582,6 +7583,11 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
     h.step(&json!({"key": "v"})).unwrap();
     h.frames(2);
     assert!(!h.app.session.occurrence_hidden(&[occ_a]), "V must show A:1 again");
+    // The row also went into Component 1 (#39314): empty it for the pick in the view.
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![occ_a] }]);
+    d.inputs[0].items.clear();
+    d.active = 0;
 
     // 2. Pick Component 1 in the 3D view (Component 2 still missing): Angle must still not steal focus.
     h.app.preferences.value_boxes_in_view = true;
@@ -7635,4 +7641,169 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.at.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-6, "at={:?}", snap.at);
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
+}
+
+/// `two_boxes` with B turned a quarter about X and moved by (50, 20, 10), and the joint origin
+/// `Seat` set on it at (33, 4, 5) while it was still unmoved. That move carries (x, y, z) to
+/// (x + 50, 20 - z, y + 10): B's own origin is at (50, 20, 10), `Seat` at (83, 15, 14), and the Z of
+/// both points along -Y.
+fn turned_b() -> (SolveApp, u64) {
+    let mut app = two_boxes();
+    let b = occ(&app, "B");
+    app.run("joint.origin", json!({"name":"Seat","occurrence":b,"frame":{"origin":[33,4,5],"x":[1,0,0],"z":[0,0,1]}})).unwrap();
+    app.run("occurrence.move", json!({"occurrence":b,"axis":[1,0,0],"angle":"90 deg","origin":[0,0,0]})).unwrap();
+    app.run("occurrence.move", json!({"occurrence":b,"translate":[50,20,10]})).unwrap();
+    (app, b)
+}
+
+/// Align and a joint's side take the same picks for a position with a direction: each one goes
+/// into the field, and is a frame at the same place for both (#39314).
+#[test]
+fn a_joint_side_takes_the_frames_align_takes() {
+    let (mut app, b) = turned_b();
+    app.run("construct.point.vertex", json!({"point": {"vertex": [20, 20, 10]}, "name": "Mark"})).unwrap();
+    let feature = app.session.doc.features.iter().find(|f| f.name == "Mark").map(|f| f.id);
+    let key = |item: &str| solidcraft_engine::origins::key(&[b], item);
+    let face = face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let edge = edge_sel(&app.session, Vec3::new(10.0, 0.0, 10.0)).unwrap();
+    let vertex = Sel::Vertex { body: body_of(&edge).unwrap().into(), point: Vec3::new(20.0, 0.0, 10.0) };
+    let turned = Vec3::new(0.0, -1.0, 0.0);
+    app.start("solid.align");
+    let mut align = app.dialog.take().unwrap();
+    crate::dialogs_align::frames::configure(&mut align, true);
+    if let Kind::Align { components, .. } = &mut align.kind {
+        *components = true;
+    }
+    crate::dialogs_align::frames::configure(&mut align, true);
+    align.active = 1;
+    app.start("joint.create");
+    let joint = app.dialog.take().unwrap();
+    for (what, pick, at, z) in [
+        ("a component", Sel::Occurrence { path: vec![b] }, Vec3::new(50.0, 20.0, 10.0), Some(turned)),
+        ("a named joint origin", Sel::JointOrigin { name: "Seat".into() }, Vec3::new(83.0, 15.0, 14.0), Some(turned)),
+        ("a component's origin", Sel::ConstructionPoint { name: key("O"), feature: None }, Vec3::new(50.0, 20.0, 10.0), Some(turned)),
+        ("the design's origin", Sel::Vertex { body: String::new(), point: Vec3::ZERO }, Vec3::ZERO, Some(Vec3::Z)),
+        ("an origin plane", Sel::Plane { name: "XZ".into(), feature: None }, Vec3::ZERO, None),
+        ("a component's plane", Sel::Plane { name: key("XY"), feature: None }, Vec3::new(50.0, 20.0, 10.0), Some(turned)),
+        ("an origin axis", Sel::Axis { name: "X".into(), feature: None }, Vec3::ZERO, Some(Vec3::X)),
+        ("a construction point", Sel::ConstructionPoint { name: "Mark".into(), feature }, Vec3::new(20.0, 20.0, 10.0), Some(Vec3::Z)),
+        ("a face", face, Vec3::new(10.0, 10.0, 10.0), Some(Vec3::Z)),
+        ("an edge", edge, Vec3::new(10.0, 0.0, 10.0), None),
+        ("a vertex", vertex, Vec3::new(20.0, 0.0, 10.0), Some(Vec3::Z)),
+    ] {
+        for (tool, mut d, side) in [("Align", align.clone(), 1), ("Joint", joint.clone(), 0)] {
+            d.pick(&app.session, pick.clone());
+            assert_eq!(d.inputs[side].items, vec![pick.clone()], "{tool} takes {what}");
+            let input = &d.inputs[side];
+            assert!(input.is_frame(), "{tool}");
+            let param = if tool == "Align" {
+                crate::pick_frame::reference(&app, input, &pick).unwrap()
+            } else {
+                let snap = snap_in(&app, input, &pick).unwrap_or_else(|| panic!("{tool} has a frame for {what}"));
+                assert!(snap.at.dist(at) < 1e-9, "{what} is drawn at {:?}", snap.at);
+                snap.param
+            };
+            let s = &app.session;
+            let origin = s.joint_origin_for_alignment(&param).unwrap_or_else(|e| panic!("{tool}, {what}: {e}: {param}"));
+            let m = solidcraft_engine::doc::joints::resolve_for_align(&s.placed_document(), &s.model.state(), &origin, true).unwrap();
+            assert!(Vec3::new(m[3][0], m[3][1], m[3][2]).dist(at) < 1e-6, "{tool}, {what}: {m:?}");
+            if let Some(z) = z {
+                assert!(Vec3::new(m[2][0], m[2][1], m[2][2]).dist(z) < 1e-6, "{tool}, {what}: {m:?}");
+            }
+        }
+    }
+}
+
+/// A joint between a component and a named joint origin on another one: the parts meet at the two
+/// origins with their Z opposite, and both sides on one component are refused, also when one of
+/// them is said by its name alone (#34435).
+#[test]
+fn a_joint_joins_a_component_to_a_named_joint_origin() {
+    let (mut app, b) = turned_b();
+    let a = occ(&app, "A");
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    d.pick(&app.session, Sel::Occurrence { path: vec![b] });
+    assert_eq!(d.active, 1, "on to Component 2");
+    d.pick(&app.session, Sel::JointOrigin { name: "Seat".into() });
+    assert!(apply_commands(&app, &d).unwrap_err().contains("same component"));
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![a] }];
+    let commands = apply_commands(&app, &d).unwrap();
+    let sent = [&commands[0].1["a"], &commands[0].1["b"]];
+    assert!(sent.contains(&&json!("Seat")), "{commands:?}");
+    assert!(sent.iter().any(|p| p["occurrence"] == a && p["frame"]["origin"] == json!([0.0, 0.0, 0.0])), "{commands:?}");
+    for (command, params) in commands {
+        app.run(&command, params).unwrap();
+    }
+    let seat = origins_world(&app.session).into_iter().find(|(name, _)| name == "Seat").unwrap().1;
+    let v = |[x, y, z, _]: [f64; 4]| Vec3::new(x, y, z);
+    assert!(v(seat[3]).len() < 1e-6, "Seat is on A's origin: {seat:?}");
+    assert!(v(seat[2]).dist(-Vec3::Z) < 1e-6, "its Z against A's: {seat:?}");
+}
+
+/// As-built Joint's Position takes them too, and Edit Joint takes a component where the side
+/// already shows it: the side then sits on the component's own origin.
+#[test]
+fn as_built_and_edit_joint_take_a_component_and_a_joint_origin() {
+    let (mut app, b) = turned_b();
+    let a = occ(&app, "A");
+    app.start("joint.as_built");
+    let mut d = app.dialog.take().unwrap();
+    d.inputs[0].items = ["A", "B"].map(|name| Sel::Body { name: name.into() }).into();
+    d.active = 1;
+    d.pick(&app.session, Sel::JointOrigin { name: "Seat".into() });
+    assert_eq!(d.inputs[1].items, vec![Sel::JointOrigin { name: "Seat".into() }]);
+
+    let sides = json!({"type":"rigid","a":{"occurrence":a,"point":[20,0,10]},"b":{"occurrence":b,"point":[50,20,10]}});
+    let id = app.run("joint.create", sides).unwrap()["joint"].as_u64().unwrap();
+    let mut d = edit_joint(&app, id).unwrap();
+    let shown = Sel::Occurrence { path: vec![a] };
+    assert_eq!(d.inputs[0].items, vec![shown.clone()], "a side on a point shows its component");
+    let kept = apply_commands(&app, &d).unwrap();
+    assert!(kept[0].1.get("a").is_none(), "left as it was: {kept:?}");
+    d.active = 0;
+    d.pick(&app.session, shown);
+    let sent = apply_commands(&app, &d).unwrap();
+    assert_eq!(sent[0].1["a"]["frame"]["origin"], json!([0.0, 0.0, 0.0]), "{sent:?}");
+}
+
+/// With the mouse: the triad of a named joint origin in the view, and the rows of a component and
+/// of a joint origin in the Browser, go into Joint's fields (#34435).
+#[test]
+fn joint_takes_a_clicked_triad_and_browser_rows() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    // Above B, away from its faces, edges and corners.
+    h.app.run("joint.origin", json!({"name":"Seat","occurrence":b,"frame":{"origin":[40,10,30],"x":[1,0,0],"z":[0,0,1]}})).unwrap();
+    h.app.preferences.browser_components_open = true;
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+    h.step(&json!({"click": {"world": [40, 10, 30]}})).unwrap();
+    h.frames(2);
+    assert!(!h.app.session.selection.contains(&Sel::JointOrigin { name: "Seat".into() }), "without such a field a click takes no triad");
+    h.app.session.selection.clear();
+
+    h.step(&json!({"start": "joint.create"})).unwrap();
+    h.frames(4);
+    click_row(&mut h, a);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![a] }], "the component's row");
+    assert_eq!(d.active, 1);
+    h.step(&json!({"click": {"world": [40, 10, 30]}})).unwrap();
+    h.frames(4);
+    let seat = Sel::JointOrigin { name: "Seat".into() };
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![seat.clone()], "the triad in the view");
+
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items.clear();
+    d.active = 1;
+    h.app.tree.search.show();
+    h.app.tree.search.text = "Seat".into();
+    h.frames(4);
+    h.step(&json!({"click": {"browser": "Seat"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![seat], "the joint origin's row");
 }

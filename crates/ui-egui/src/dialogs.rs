@@ -299,7 +299,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             tangent: bool = false => *tangent,
         } => if *tangent { json!({"angle": angle, "tangent": true}) } else { json!({"angle": angle}) };
         // A point picked as well puts the plane through it instead of at the distance.
-        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), ("Through point", selection::VERTICES | selection::POINTS | selection::SNAP_POINTS, false)],
+        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), (SelInput::point("Through point"))],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { distance, .. } }) {
             offset: String = "0 mm".into() => shown_expr(distance, ValueKind::Length),
         } => json!({"offset": offset});
@@ -1537,7 +1537,8 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchPoint { .. } => a & selection::EXTERNAL_POINTS != 0,
         // A point on another copy of a part: a joint's origin there.
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
+        Sel::JointOrigin { .. } => a & selection::JOINT_ORIGINS != 0,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } => false,
     }
 }
 
@@ -3919,8 +3920,9 @@ impl Dialog {
             let keep = inp.items.split_off(inp.items.len() - 1);
             inp.items = keep;
         }
+        crate::dialogs_assembly::component_picked(self, &sel);
         let picked_at = self.active;
-        if !inp.multi && !inp.items.is_empty() && self.active + 1 < count {
+        if self.active_input().is_some_and(|inp| !inp.multi && !inp.items.is_empty()) && self.active + 1 < count {
             self.advance();
         }
         // Move by points or about an axis: once a body is in, go on to the empty From, Point or
@@ -6114,7 +6116,7 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     let matching = crate::dialogs_align::frames::enabled(d);
     if matching
         && paths.is_empty()
-        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::pick_frame::owner(s, pick))
         && !path.is_empty()
     {
         paths.push(path);
@@ -6131,7 +6133,7 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
     if matching
-        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::pick_frame::owner(s, pick))
         && paths.iter().any(|m| path.starts_with(m))
     {
         return Err(tr!("ui.align_faces_same_part").into());
@@ -6313,6 +6315,10 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
         return Some("base");
+    }
+    // So does its saved pivot, once another point is picked.
+    if matches!(d.kind, Kind::AnglePlane { .. }) && d.inputs.get(index).is_some_and(|i| i.label == "Pivot") {
+        return Some("pivot");
     }
     if let Kind::Construct {
         command:
@@ -13020,7 +13026,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             }
             if *direction_only && let Some(pivot) = angle_pivot(d) {
-                p["pivot"] = construct_ref(app, pivot)?;
+                // An edited plane's saved pivot, until another is picked.
+                p["pivot"] = match d.extra.get("pivot") {
+                    Some(saved) => saved.clone(),
+                    None => construct_ref(app, pivot)?,
+                };
             }
             ("construct.plane.at_angle", p)
         }
@@ -13896,6 +13906,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
             if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
+                continue;
+            }
+            // An edited Plane at Angle's saved pivot goes with its pick (above), or not at all.
+            if matches!(d.kind, Kind::AnglePlane { .. }) && k == "pivot" {
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
@@ -15254,6 +15268,11 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
         return None;
     }
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
+}
+
+/// Show Plane at Angle's Pivot row, or put it away with its pick.
+pub(crate) fn show_angle_pivot(d: &mut Dialog, on: bool) {
+    d.mode_drafts.pick_as(&mut d.inputs, &mut d.active, "Pivot", || SelInput::point("Pivot").follows_control(), on);
 }
 
 /// The direction the Plane at Angle dialog turns about for the sketch line `sel`, drawn along
@@ -17443,10 +17462,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             if *direction_only {
-                const PIVOT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
-                set_object_accepting(&mut d.inputs, &mut d.active, "Pivot", PIVOT, true);
+                show_angle_pivot(&mut d, true);
                 if let Some(inp) = d.inputs.iter_mut().find(|i| i.label == "Pivot") {
                     inp.items = pivot.as_deref().and_then(|g| point_sel(s, g)).into_iter().collect();
+                    // The pick only shows where the pivot was: a middle or a centre sent as that
+                    // place would become the nearest vertex. The saved reference is sent until
+                    // another point is picked, in the component's own frame, as the base is.
+                    if !inp.items.is_empty() {
+                        d.extra.insert("pivot".into(), serde_json::to_value(pivot).ok()?);
+                    }
                 }
             }
             d

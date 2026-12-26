@@ -1,41 +1,14 @@
 //! Align's optional oriented pair. The two extra picks only set U, so a complete
 //! frame from a component or datum needs no more clicks than ordinary Align.
-use super::{Dialog, Kind, Mat, Sel, SolveApp, Value, Vec3, construct_ref, json, pt, sels};
+use super::{Dialog, Kind, Mat, Sel, SolveApp, Value, Vec3, json, sels};
 use crate::dialogs_assembly as assembly;
-use crate::selection::{AXES, CONSTRUCTION_POINTS, EDGES, OCCURRENCES, SKETCH_LINES, SelInput};
+use crate::selection::{AXES, CONSTRUCTION_POINTS, EDGES, JOINT_ORIGINS, OCCURRENCES, SKETCH_LINES, SelInput};
 use crate::viewport::Proj;
 use cad_geom::vec_geom::Vec2Geom as _;
 use solidcraft_theme::Tokens;
 
 pub(crate) fn enabled(d: &Dialog) -> bool {
     d.extra.contains_key("match_axes")
-}
-
-/// The Browser can supply a complete frame in either primary pick slot.
-pub(crate) fn picking(d: &Dialog) -> bool {
-    matches!(&d.kind, Kind::Align { .. }) && matches!(d.active, 1 | 2) && enabled(d)
-}
-
-/// Keep the ownership of a Browser pick until after the moving paths
-/// have been determined. Converting a frame to world coordinates loses it.
-pub(crate) fn owner(app: &SolveApp, pick: &Sel) -> Option<Vec<u64>> {
-    let s = &app.session;
-    match pick {
-        Sel::Occurrence { path } => Some(path.clone()),
-        Sel::JointOrigin { name } => {
-            let origin = s.joint_origin_for_alignment(&json!(name)).ok()?;
-            let mut path = s.doc.occurrence_path(origin.occurrence)?;
-            path.extend(origin.inside);
-            Some(path)
-        }
-        Sel::ConstructionPoint { name, feature: None } | Sel::Axis { name, feature: None } | Sel::Plane { name, feature: None } => {
-            solidcraft_engine::origins::datum(name).map(|d| d.path)
-        }
-        Sel::ConstructionPoint { feature: Some(id), .. } | Sel::Axis { feature: Some(id), .. } | Sel::Plane { feature: Some(id), .. } => {
-            Some(s.feature_path(s.doc.feature(*id)?.component))
-        }
-        _ => None,
-    }
 }
 
 pub(crate) fn axes(d: &Dialog) -> [bool; 6] {
@@ -53,48 +26,31 @@ pub(crate) fn configure(d: &mut Dialog, on: bool) {
         d.active = d.active.min(2);
         d.extra.remove("match_axes");
     }
+    // The kinds only an oriented side takes. Bodies follow a frame on their own component, so
+    // they take no component.
+    let components = matches!(d.kind, Kind::Align { components: true, .. });
+    let oriented = AXES | CONSTRUCTION_POINTS | JOINT_ORIGINS | if components { OCCURRENCES } else { 0 };
     for i in d.inputs.iter_mut().skip(1).take(2) {
-        i.accept &= !(OCCURRENCES | AXES | CONSTRUCTION_POINTS);
+        let plain = i.accept & !(AXES | CONSTRUCTION_POINTS | JOINT_ORIGINS | OCCURRENCES);
+        if on != i.is_frame() {
+            let side = if on { SelInput::frame(i.label) } else { SelInput::new(i.label, plain, false) };
+            *i = SelInput { items: std::mem::take(&mut i.items), from_face: std::mem::take(&mut i.from_face), ..side };
+        }
+        i.accept = plain;
         if on {
-            i.accept |= AXES | CONSTRUCTION_POINTS;
-            if matches!(d.kind, Kind::Align { components: true, .. }) {
-                i.accept |= OCCURRENCES;
-            }
+            i.accept |= oriented;
+            // The hint names components, which only the Components mode takes.
+            i.tip = SelInput::frame(i.label).tip.filter(|_| components);
         }
     }
 }
 
-fn placement(m: Mat) -> Value {
-    let v = |[x, y, z, _]: [f64; 4]| [x, y, z];
-    json!({"occurrence":0,"frame":{"origin":v(m[3]),"x":v(m[0]),"z":v(m[2])}})
-}
-
+/// One side's frame, with the direction its own U pick gives it.
 fn reference(app: &SolveApp, d: &Dialog, i: usize) -> Result<Value, String> {
     let s = &app.session;
-    let pick = sels(d, i).first().ok_or(tr!("align.frame_pick"))?;
-    let placed = |path: &[u64]| s.occurrence_placement(path).map(|p| placement(p.world)).map_err(|e| e.to_string());
-    let mut origin = match pick {
-        Sel::Occurrence { path } => placed(path)?,
-        Sel::JointOrigin { name } => json!(name),
-        Sel::ConstructionPoint { name, .. } if s.origin_point(name).is_some() => {
-            let (path, _) = solidcraft_engine::origins::item(name).ok_or(tr!("align.frame_pick"))?;
-            placed(&path)?
-        }
-        Sel::Vertex { body, point } if body.is_empty() => json!({"occurrence":0,"frame":{"origin":pt(*point),"x":[1,0,0],"z":[0,0,1]}}),
-        Sel::SketchPoint { .. } | Sel::SketchCurve { .. } => construct_ref(app, pick)?,
-        // Let the exact joint resolver decide the edge's middle or circle center.
-        Sel::Edge { body, index, point } => {
-            let path = assembly::placement_of_body(s, body).ok_or(tr!("align.frame_pick"))?;
-            let key = if super::is_circle(s, body, *index) { "circle" } else { "edge" };
-            let mut value = json!({"occurrence":path.last().copied().unwrap_or(0)});
-            value[key] = pt(*point);
-            if !path.is_empty() {
-                value["path"] = json!(path);
-            }
-            value
-        }
-        _ => assembly::snap_in(app, d.inputs.get(i).ok_or(tr!("align.frame_pick"))?, pick).ok_or(tr!("align.frame_pick"))?.param,
-    };
+    let input = d.inputs.get(i).ok_or(tr!("align.frame_pick"))?;
+    let pick = input.items.first().ok_or(tr!("align.frame_pick"))?;
+    let mut origin = crate::pick_frame::reference(app, input, pick)?;
     if let Some(extra) = sels(d, i + 2).first() {
         if !["face", "circle", "plane", "axis"].iter().any(|k| origin.get(k).is_some()) {
             return Err(tr!("align.u_tip").into());
