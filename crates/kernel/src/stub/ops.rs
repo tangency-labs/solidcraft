@@ -714,6 +714,14 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
     refused("stitch")
 }
 
+/// A copy of what the Stitch command sewed, as a pattern of it makes.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_copy(_bodies: &[&Body], _tol: f64, _stays_surface: bool) -> Result<Body> {
+    refused("stitch")
+}
+
 /// Surface bodies sewn into one that stays a surface where its shells close.
 ///
 /// # Errors

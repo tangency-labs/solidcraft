@@ -26,6 +26,20 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch`] for a copy of what [`Brep::stitch_at_requested_tolerance`] sewed: solids
+    /// whose faces lie on each other are each sewn alone, as they were there.
+    pub fn stitch_copy(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_copy(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_copy", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
+    /// Where a solid of this sewn body cuts into another
+    /// ([`solidcore_ops::stitch::solids_that_cross`]).
+    pub fn solids_that_cross(&self) -> Result<Option<[f64; 3]>> {
+        core::merge::solids_that_cross(self.core())
+    }
+
     /// [`Brep::stitch`] without raising the body's tolerance to cover the widest sewn item: the
     /// result keeps the tolerances SMLib's own stitch gives it.
     pub fn stitch_uncovered(&self, tolerance: f64) -> Result<(Brep, bool)> {

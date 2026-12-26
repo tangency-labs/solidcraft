@@ -1948,6 +1948,13 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     stitch_using(bodies, tol, Sew::Requested, false, None)
 }
 
+/// A copy of what [`stitch_at_requested_tolerance`] sewed (with `stays_surface`,
+/// [`stitch_as_surface`]), as a pattern of the Stitch makes: sewn as [`stitch`] sews, but solids
+/// whose faces lie on each other are each sewn alone, as they were there.
+pub fn stitch_copy(bodies: &[&Body], tol: f64, stays_surface: bool) -> Result<Body> {
+    stitch_using(bodies, tol, Sew::Copy, stays_surface, None)
+}
+
 /// [`stitch`] of the faces a file's import read one by one: in a part with very long edges, the long
 /// ones are sewn by the sampled distance of their trims, which a proof takes minutes for each. The result is checked as any
 /// stitch's.
@@ -1962,6 +1969,8 @@ enum Sew {
     Plain,
     /// Explicit Sew: at the gap limit given.
     Requested,
+    /// [`Sew::Plain`] for a copy of what [`Sew::Requested`] sewed.
+    Copy,
     /// [`Sew::Plain`] for the faces a file's import read.
     Imported,
 }
@@ -5212,6 +5221,21 @@ mod imp {
         sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))
     }
 
+    /// The refusal of a body the Stitch command (`sew`) sewed, where its `check` finds shells that
+    /// don't lie in each other (test 12) because two of its solids cut into each other: the check's
+    /// own words say neither what is wrong nor where.
+    fn refuse_solids_that_cross(made: &SmBrep, sew: Sew, check: &solidcraft_smlib::CheckReport) -> Result<()> {
+        if !matches!(sew, Sew::Requested | Sew::Copy) || !check.failed_tests().contains(&12) {
+            return Ok(());
+        }
+        match made.solids_that_cross().map_err(sm("stitch"))? {
+            Some([x, y, z]) => Err(failed(format!(
+                "stitch: two of the solids cut into each other at ({x:.3}, {y:.3}, {z:.3}). Move one of them until they only touch, or stitch the faces of each on their own"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// The record `r` sewn by SMLib at `tol`, its check (`Brep::check_stitched`, on the result as
     /// the stitch made it) run here: a result it passes is kept as checked
     /// ([`kept_as_checked`]); one it refuses is left to the evaluation's check of the body the
@@ -5222,6 +5246,7 @@ mod imp {
         let mut passed = None;
         let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, true, sew, rank, |_, made, _| {
             let check = made.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
+            refuse_solids_that_cross(made, sew, &check)?;
             passed = check.is_valid().then_some(check);
             Ok(())
         })?;
@@ -5241,6 +5266,7 @@ mod imp {
                 passed = Some(check);
                 return Ok(());
             }
+            refuse_solids_that_cross(sewn, sew, &check)?;
             checked_stitched(input, sewn, "stitch", h).map(|_| ())
         })?;
         Ok((kept_as_checked(body, passed), h))
@@ -5375,6 +5401,7 @@ mod imp {
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
         let (sewn, _closed) = match sew {
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
+            Sew::Copy => tagged.stitch_copy(tol),
             Sew::Imported => tagged.stitch_imported(tol),
             Sew::Plain if cover => tagged.stitch(tol),
             Sew::Plain => tagged.stitch_uncovered(tol),
@@ -7503,6 +7530,41 @@ mod tests {
         assert!(extrude_sheet(&Plane::XY, &[gap], 0.0, 1.0).is_err());
         let nan = vec![Seg2::Line { a: Vec2::new(0.0, f64::NAN), b: Vec2::new(1.0, 0.0) }];
         assert!(extrude_sheet(&Plane::XY, &[nan], 0.0, 1.0).is_err());
+    }
+
+    /// Boxes where one wall lies against walls of two others, or of three round a corner, taken
+    /// apart and sewn in both orders (#40899): the T-junctions give each side the same edges, but
+    /// no two of the walls there are the same. Every box keeps its faces and its volume.
+    #[test]
+    fn boxes_with_a_wall_against_two_smaller_ones_keep_their_volume() {
+        let bx = |a: [f64; 3], b: [f64; 3]| crate::box_solid(Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2])).unwrap();
+        let cases = [
+            vec![bx([8., 0., 0.], [27., 11., 10.]), bx([8., 0., 10.], [27., 11., 16.]), bx([0.; 3], [8., 11., 16.])],
+            vec![
+                bx([0.; 3], [27., 24., 8.]),
+                bx([0., 0., 8.], [11., 24., 17.]),
+                bx([11., 0., 8.], [27., 13., 17.]),
+                bx([11., 13., 8.], [27., 24., 17.]),
+            ],
+            vec![
+                bx([0.; 3], [12., 16., 11.]),
+                bx([0., 0., 11.], [12., 16., 22.]),
+                bx([12., 0., 0.], [15., 16., 22.]),
+                bx([15., 0., 0.], [24., 16., 9.]),
+            ],
+        ];
+        for (case, boxes) in cases.iter().enumerate() {
+            let volume: f64 = boxes.iter().map(|b| crate::measure(b).unwrap().volume).sum();
+            let mut faces: Vec<Body> = boxes.iter().flat_map(|b| unstitch(b, &[]).unwrap().0).collect();
+            for order in ["first to last", "last to first"] {
+                let sewn =
+                    stitch_at_requested_tolerance(&faces.iter().collect::<Vec<_>>(), 0.0).unwrap_or_else(|e| panic!("case {case}, {order}: {e}"));
+                let m = crate::measure(&sewn).unwrap();
+                assert!((m.volume - volume).abs() < 1e-6 * volume, "case {case}, {order}: {} of {volume}", m.volume);
+                assert_eq!((m.faces, m.shells, sewn.is_surface()), (faces.len(), boxes.len(), false), "case {case}, {order}");
+                faces.reverse();
+            }
+        }
     }
 
     /// A box taken apart into its six faces (each a 10 × 10 surface) and stitched back into

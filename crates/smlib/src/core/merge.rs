@@ -30,6 +30,12 @@ pub(crate) fn stitch_at_requested_tolerance(body: &Body, tolerance: f64) -> Resu
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_at_requested_tolerance)
 }
 
+/// [`stitch`] for a copy of what [`stitch_at_requested_tolerance`] sewed
+/// ([`solidcore_ops::stitch::stitch_copy`]).
+pub(crate) fn stitch_copy(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, solidcore_ops::stitch::stitch_copy)
+}
+
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
 /// ([`solidcore_ops::stitch::stitch_uncovered`]): the tolerances stay SMLib's own.
 pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
@@ -39,6 +45,11 @@ pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, boo
 /// [`stitch`] of the faces a file's import read ([`solidcore_ops::stitch::stitch_imported`]).
 pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_imported)
+}
+
+/// Where a solid of the sewn `body` cuts into another ([`solidcore_ops::stitch::solids_that_cross`]).
+pub(crate) fn solids_that_cross(body: &Body) -> Result<Option<[f64; 3]>> {
+    ops_as("stitch::solids_that_cross", &[("brep", body)], super::blend::refused, || solidcore_ops::stitch::solids_that_cross(body))
 }
 
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.

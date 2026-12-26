@@ -98,6 +98,13 @@ pub enum Error {
         /// The operand's vertex on the lost piece.
         at: [f64; 3],
     },
+    /// Faces of several solids that lie on each other and don't say which is whose: sewn, two
+    /// pieces of the result's material would take the same space at the edge point `at`
+    /// (tangency-labs/solidcraft#40899).
+    FilledTwice {
+        /// The point of an edge where they would.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -903,6 +910,7 @@ impl Error {
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
             Error::PieceLost { .. } => "PieceLost",
+            Error::FilledTwice { .. } => "FilledTwice",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -2228,6 +2236,10 @@ impl std::fmt::Display for Error {
             Error::PieceLost { at: [x, y, z] } => write!(
                 f,
                 "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Turn one of the bodies very slightly and try again"
+            ),
+            Error::FilledTwice { at: [x, y, z] } => write!(
+                f,
+                "two solids would take the same space at ({x:.3}, {y:.3}, {z:.3}): the faces that lie on each other there don't say which solid each is of. Stitch the faces of each solid on their own"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
@@ -3897,6 +3909,8 @@ mod remedy_tests {
             (Error::ToolMissed { at: p }, REPORT),
             // a piece was marked as void: the kernel's fault
             (Error::PieceLost { at: p }, REPORT),
+            // other faces to sew at once, the caller's choice
+            (Error::FilledTwice { at: p }, None),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike

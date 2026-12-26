@@ -248,6 +248,23 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
 }
 
+/// A copy of what the Stitch command sewed, as a pattern of it makes
+/// ([`adapter::surfaces::stitch_copy`]).
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_copy(bodies: &[&Body], tol: f64, stays_surface: bool) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    // another kernel's stitch has no closed surface to keep: it makes the solid
+    if !stays_surface {
+        if let Some(made) = held_as(bodies, "stitch", || Ok(()), |k, held| k.stitch(held, tol), |made| adopt::made_of(made, bodies)) {
+            return made;
+        }
+    }
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_copy(bodies, tol, stays_surface))
+}
+
 /// Surface bodies sewn as [`stitch`] sews them (with `requested`, as
 /// [`stitch_at_requested_tolerance`]), a result whose shells close staying a surface with nothing
 /// inside ([`adapter::surfaces::stitch_as_surface`]).

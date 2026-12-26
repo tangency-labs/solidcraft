@@ -6188,6 +6188,76 @@ mod tests {
         assert_eq!(edge_count(&s, "A"), 7, "the rebuilt sheet, sewn where B is shown");
     }
 
+    /// Boxes of 10 x 10 mm, 5 and 7 mm high, the one on the other, every face of both a body of its
+    /// own: their names.
+    fn boxes_taken_apart(s: &mut Session) -> Vec<Value> {
+        let mut faces = Vec::new();
+        for (name, z, height) in [("Low", 0, 5), ("High", 5, 7)] {
+            run(
+                s,
+                "solid.box",
+                json!({"length": "10 mm", "width": "10 mm", "height": format!("{height} mm"), "corner": [0, 0, z], "body_name": name}),
+            );
+            let made = run(s, "surface.unstitch", json!({"body": name}));
+            faces.extend(made["created_bodies"].as_array().unwrap().iter().cloned());
+        }
+        assert_eq!(faces.len(), 12);
+        faces
+    }
+
+    /// Two boxes that share a whole wall, sewn from their loose faces, keep the sum of their
+    /// volumes (#40899), in either order of the faces and in an inch design: 0.73.0 made one closed
+    /// solid of 700 - 500 = 200 mm3. The result is a body like any other: a hole of 2 x 2 mm
+    /// through both boxes takes 4 x 12 = 48 mm3.
+    #[test]
+    fn boxes_that_share_a_wall_stitch_to_the_sum_of_their_volumes() {
+        for (units, last_first) in [("mm", false), ("mm", true), ("in", false)] {
+            let mut s = Session::default();
+            run(&mut s, "document.units", json!({"units": units}));
+            let mut faces = boxes_taken_apart(&mut s);
+            if last_first {
+                faces.reverse();
+            }
+            run(&mut s, "surface.stitch", json!({"bodies": faces, "body_name": "Stack"}));
+            assert!((volume(&s, "Stack") - 1200.0).abs() < 1e-6, "{units}, {last_first}: {}", volume(&s, "Stack"));
+            assert!(!s.world_state().unwrap().body("Stack").unwrap().body.is_surface());
+            let hole = json!({"length": "2 mm", "width": "2 mm", "height": "20 mm", "corner": [4, 4, -4], "operation": "cut", "targets": ["Stack"]});
+            run(&mut s, "solid.box", hole);
+            assert!((volume(&s, "Stack") - 1152.0).abs() < 1e-6, "{units}, {last_first}: {}", volume(&s, "Stack"));
+        }
+    }
+
+    /// A pattern of that Stitch sews its copies the same way: a post of 2 x 2 x 2 mm and the two
+    /// boxes are 1208 mm3, and a copy of the boxes 30 mm along x makes 2408 (0.73.0: 208 and 408).
+    #[test]
+    fn a_pattern_of_a_stitch_keeps_boxes_that_share_a_wall() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-9, 0, 0], "body_name": "Post"}));
+        let mut bodies = vec![json!("Post")];
+        bodies.extend(boxes_taken_apart(&mut s));
+        run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+        assert!((volume(&s, "Post") - 1208.0).abs() < 1e-6, "{}", volume(&s, "Post"));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Stitch1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        assert!((volume(&s, "Post") - 2408.0).abs() < 1e-6, "{}", volume(&s, "Post"));
+    }
+
+    /// `stitch-boxes-sharing-a-wall-0.73.0.sc`: the two boxes of
+    /// `boxes_that_share_a_wall_stitch_to_the_sum_of_their_volumes`, stitched and saved by
+    /// SolidCraft 0.73.0 as one solid of 200 mm3. It opens showing what it saved, the rebuild
+    /// beside the window says that Stack came out differently, and Undo shows the 1200 mm3.
+    #[test]
+    fn a_stitch_saved_by_0_73_with_a_shared_wall_opens_as_saved_and_says_so() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-boxes-sharing-a-wall-0.73.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((volume(&s, "Stack") - 200.0).abs() < 1e-6, "shown as saved: {}", volume(&s, "Stack"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Stack came out differently"), "{said}");
+        assert!((volume(&s, "Stack") - 200.0).abs() < 1e-6, "kept as saved: {}", volume(&s, "Stack"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&s, "Stack") - 1200.0).abs() < 1e-6, "the rebuilt solid: {}", volume(&s, "Stack"));
+    }
+
     /// The faces of `body` as (area, unit normal), from `model.faces`.
     fn flat_faces(s: &mut Session, body: &str) -> Vec<(f64, [f64; 3])> {
         let listed = run(s, "model.faces", json!({"body": body}));
