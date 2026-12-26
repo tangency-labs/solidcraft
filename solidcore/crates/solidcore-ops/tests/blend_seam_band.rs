@@ -1622,3 +1622,36 @@ fn a_seam_turned_off_a_chain_keeps_its_quarter_lines_off_the_chain_s_knots() {
         "the seam {clear} is off the foot"
     );
 }
+
+/// solidcraft#40918: the seam is turned on from the gap's middle only where no other face lies on
+/// the cylinder as it would be turned, as the blend finds the turned faces again by that surface.
+#[test]
+fn a_seam_turned_off_a_chain_stays_in_the_middle_where_another_face_has_its_place() {
+    use solidcore::blend::chain_seams::seam_turns_off_chain_knots;
+    use solidcore::surface::surface::SurfaceKind;
+    all_fixes();
+    let b = blade_on_hub(16.0, HUB_SEAM, 1.0);
+    let i = edge_within(&b, [16.0, 0.0, 2.5], 1e-5);
+    let (k, mut brep) = kernel_copy(&b);
+    let foot = brep.edge_list()[i];
+    let place = |s: &solidcore::surface::surface::Surface| {
+        let SurfaceKind::Cone(c) = s.kind() else {
+            panic!("the hub is a cylinder");
+        };
+        *c.rev().position()
+    };
+    let middle = seam_turns_off_chain(&k, &mut brep, &[foot]).unwrap();
+    let on = seam_turns_off_chain_knots(&k, &mut brep, &[foot]).unwrap();
+    assert_ne!(place(&on[0].1.turned), place(&middle[0].1.turned));
+    // a face away from the foot, given the surface the hub would be turned onto
+    let beside = edge::faces(&brep, foot, None).unwrap();
+    let other = *brep
+        .face_list()
+        .iter()
+        .find(|f| !beside.contains(f))
+        .unwrap();
+    brep.face_mut(other).unwrap().surface = Some(on[0].1.turned.clone());
+    let kept = seam_turns_off_chain_knots(&k, &mut brep, &[foot]).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(place(&kept[0].1.turned), place(&middle[0].1.turned));
+}
