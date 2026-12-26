@@ -41,6 +41,13 @@ pub const MAX_PROFILE_SIZE: f64 = 10_000.0;
 pub fn within_profile_size(v: f64) -> bool {
     v.is_finite() && v.abs() <= MAX_PROFILE_SIZE
 }
+
+/// Is `v` an offset from a member's anchor the engine takes: from an anchor on one side of the largest
+/// profile to a point past its other side.
+pub fn within_offset(v: f64) -> bool {
+    v.is_finite() && v.abs() <= 2.0 * MAX_PROFILE_SIZE
+}
+
 /// The smallest profile dimension (mm): walls and sides thinner than this are refused, and so
 /// are radii smaller than this but not 0.
 pub const MIN_PROFILE_DIMENSION: f64 = 0.01;
@@ -361,8 +368,8 @@ impl crate::walk::Walk for ProfileSpec {
 
 pub use crate::eval::frame_member::{
     LaterPieces, SectionView, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing, is_member_line,
-    is_member_wire, is_straight_curve, located_point, member_line_ids, member_names, member_of_body, member_parts, member_segments, member_turns,
-    members_cross, members_of_bodies, overlap_parent, section_view,
+    is_member_wire, is_straight_curve, located_point, member_line_ids, member_moves, member_names, member_of_body, member_parts, member_segments,
+    member_turns, members_cross, members_of_bodies, overlap_parent, section_view,
 };
 pub use crate::frame_corners::{CornerOverride, CornerType, MAX_GAP, MemberRef, checked_gap, read_coped};
 pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, plate_region};
@@ -1152,6 +1159,10 @@ pub struct MemberGroup {
     /// ([`Profile::origin`]). Some: takes precedence over `anchor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locate: Option<[f64; 2]>,
+    /// How far the profile is moved from its `anchor`, [a, b] along its own axes as drawn.
+    /// `locate` goes before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f64; 2]>,
     /// How far the profile turns about each line (see [`member_axes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(angle = "Rotation")]
@@ -1171,10 +1182,11 @@ pub struct MemberGroup {
 pub fn member_groups(kind: &crate::FeatureKind) -> Vec<MemberGroup> {
     match kind {
         crate::FeatureKind::FrameMember { groups, .. } if !groups.is_empty() => groups.clone(),
-        crate::FeatureKind::FrameMember { lines, anchor, locate, angle, mirror, body_name, .. } => vec![MemberGroup {
+        crate::FeatureKind::FrameMember { lines, anchor, locate, offset, angle, mirror, body_name, .. } => vec![MemberGroup {
             lines: lines.clone(),
             anchor: *anchor,
             locate: *locate,
+            offset: *offset,
             angle: angle.clone(),
             mirror: *mirror,
             body_name: body_name.clone(),
@@ -1202,6 +1214,7 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
         lines,
         anchor,
         locate,
+        offset,
         angle,
         mirror,
         body_name,
@@ -1236,7 +1249,7 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
     if !joined && (*flip || *fit_ends || *coped || gap.is_some()) {
         return Err(invalid("frame member groups take flip, fit_ends, coped and gap only with a corner type or corner overrides"));
     }
-    if !lines.is_empty() || !anchor.is_origin() || locate.is_some() || angle.is_some() || *mirror || body_name.is_some() {
+    if !lines.is_empty() || !anchor.is_origin() || locate.is_some() || offset.is_some() || angle.is_some() || *mirror || body_name.is_some() {
         return Err(invalid("frame member groups keep lines and placement inside each group, not beside groups"));
     }
     let total = groups.iter().fold(0usize, |n, g| n.saturating_add(g.lines.len()));
@@ -1280,11 +1293,12 @@ pub(crate) fn group_features(f: &crate::Feature) -> crate::Result<Option<Vec<cra
             .iter()
             .map(|group| {
                 let mut flat = f.clone();
-                if let crate::FeatureKind::FrameMember { groups, lines, anchor, locate, angle, mirror, body_name, .. } = &mut flat.kind {
+                if let crate::FeatureKind::FrameMember { groups, lines, anchor, locate, offset, angle, mirror, body_name, .. } = &mut flat.kind {
                     groups.clear();
                     lines.clone_from(&group.lines);
                     *anchor = group.anchor;
                     *locate = group.locate;
+                    *offset = group.offset;
                     angle.clone_from(&group.angle);
                     *mirror = group.mirror;
                     body_name.clone_from(&group.body_name);

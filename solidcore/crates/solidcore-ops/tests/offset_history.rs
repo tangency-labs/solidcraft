@@ -359,3 +359,355 @@ fn a_block_with_a_half_ball_dimple_in_a_side_shells_closed() {
         );
     }
 }
+
+/// The prism shell route propagates `ids::USER_1+` and `ids::OPS_HISTORY` attributes from every
+/// source edge and vertex onto its offset copy (inner walls, inner floor, and rim), skips
+/// non-propagating `Behavior::Temp` attributes, and matches `shell_brep_simple` on boxes (top and
+/// bottom opened), rounded-corner prisms, and two-arc cylinders.
+#[test]
+fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
+    use solidcore::geom::attribute::{ids, Attribute, Behavior};
+    use solidcore::offset::offset_executive::p2::{shell_brep_simple, OffsetOptions, ShellOptions};
+    use solidcore::prism::shell::routes_taken;
+    use solidcore::topology::{edge, vertex};
+    use solidcore::{Brep, EntityRef, Kernel};
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use std::collections::BTreeMap;
+    type EdgeKey = ([i64; 3], [i64; 3], [i64; 3]);
+
+    all_fixes();
+    let tag_id = ids::USER_1 + 9001;
+    let temp_id = ids::USER_1 + 9002;
+    let ref_id = ids::USER_1 + 9003;
+
+    let q3 = |x: f64, y: f64, z: f64| -> [i64; 3] {
+        [
+            (x * 1e4).round() as i64,
+            (y * 1e4).round() as i64,
+            (z * 1e4).round() as i64,
+        ]
+    };
+
+    let tag_entries = |b: &Brep, er: EntityRef, id: u64| -> Vec<(i64, Behavior)> {
+        let mut vals: Vec<(i64, Behavior)> = b
+            .entity_attributes(er)
+            .into_iter()
+            .filter_map(|(_, a)| {
+                (a.attribute_id() == id)
+                    .then(|| a.long_value().map(|v| (v, a.behavior())))
+                    .flatten()
+            })
+            .collect();
+        vals.sort_unstable();
+        vals
+    };
+
+    let edge_tags_by_geom =
+        |k: &Kernel, b: &Brep, id: u64| -> BTreeMap<EdgeKey, Vec<(i64, Behavior)>> {
+            let mut out = BTreeMap::new();
+            for &e in b.edge_list() {
+                let v0 = edge::start_vertex(b, e).unwrap().unwrap();
+                let v1 = edge::other_vertex(b, e, Some(v0)).unwrap().unwrap();
+                let p0 = vertex::point(b, v0).unwrap();
+                let p1 = vertex::point(b, v1).unwrap();
+                let ed = b.edge(e).unwrap();
+                let t_mid = 0.5 * (ed.interval.min() + ed.interval.max());
+                let pm = ed.curve.as_ref().unwrap().evaluate_point(k, t_mid).unwrap();
+                let a = q3(p0.x, p0.y, p0.z);
+                let bpt = q3(p1.x, p1.y, p1.z);
+                let m = q3(pm.x, pm.y, pm.z);
+                let key = if a <= bpt { (a, m, bpt) } else { (bpt, m, a) };
+                assert!(
+                    out.insert(key, tag_entries(b, EntityRef::Edge(e), id))
+                        .is_none(),
+                    "duplicate geometric edge key {key:?}"
+                );
+            }
+            out
+        };
+
+    let vert_tags_by_geom = |b: &Brep, id: u64| -> BTreeMap<[i64; 3], Vec<(i64, Behavior)>> {
+        let mut out = BTreeMap::new();
+        for (v, _) in b.vertices().iter() {
+            let p = vertex::point(b, v).unwrap();
+            out.insert(q3(p.x, p.y, p.z), tag_entries(b, EntityRef::Vertex(v), id));
+        }
+        out
+    };
+
+    let check_case = |label: &str,
+                      body: Body,
+                      open_at: [f64; 3],
+                      wall: f64,
+                      want_f: usize,
+                      want_e: usize,
+                      want_v: usize| {
+        let (_, order) = body.to_record().unwrap();
+        let open_idx = face_at(&body, &order, open_at);
+        let open_fid = order.faces[open_idx];
+        {
+            let mut g = body.lock();
+            for (i, &f) in order.faces.iter().enumerate() {
+                g.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::long(tag_id, i as i64, Behavior::Copy),
+                )
+                .unwrap();
+                g.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::long(temp_id, i as i64, Behavior::Temp),
+                )
+                .unwrap();
+                g.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::long(ref_id, i as i64, Behavior::Reference),
+                )
+                .unwrap();
+            }
+            for (i, &e) in order.edges.iter().enumerate() {
+                g.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::long(tag_id, 100 + i as i64, Behavior::Copy),
+                )
+                .unwrap();
+                g.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::long(temp_id, 100 + i as i64, Behavior::Temp),
+                )
+                .unwrap();
+                g.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::long(ref_id, 100 + i as i64, Behavior::Reference),
+                )
+                .unwrap();
+            }
+            for (i, &v) in order.vertices.iter().enumerate() {
+                g.add_attribute(
+                    EntityRef::Vertex(v),
+                    Attribute::long(tag_id, 200 + i as i64, Behavior::Copy),
+                )
+                .unwrap();
+                g.add_attribute(
+                    EntityRef::Vertex(v),
+                    Attribute::long(temp_id, 200 + i as i64, Behavior::Temp),
+                )
+                .unwrap();
+                g.add_attribute(
+                    EntityRef::Vertex(v),
+                    Attribute::long(ref_id, 200 + i as i64, Behavior::Reference),
+                )
+                .unwrap();
+            }
+        }
+
+        // Reference: general shell on an identical copy.
+        let mut k = Kernel::default();
+        k.fixes.linear_sweep_arc_is_cylinder = true;
+        let opts = ShellOptions {
+            offset: OffsetOptions {
+                distance: -wall,
+                extend_convex_edges: true,
+                merge_results: true,
+            },
+            create_offset_solid: true,
+            merge_sheet_side_walls: true,
+        };
+        let general = shell_brep_simple(&mut k, &body.lock(), opts, &[open_fid]).unwrap();
+
+        // Prism route through ops::shell + ops::history::recorded.
+        let before_routes = routes_taken();
+        let hist = recorded(&body, &order, Made::Offset, || {
+            shell(&body, &order, &[open_idx], -wall)
+        })
+        .unwrap();
+        assert_eq!(
+            routes_taken(),
+            before_routes + 1,
+            "{label}: expected prism_shell route to be taken"
+        );
+
+        let g = body.lock();
+        assert_eq!(g.face_list().len(), want_f, "{label}: face count");
+        assert_eq!(g.edge_list().len(), want_e, "{label}: edge count");
+        assert_eq!(g.vertices().iter().count(), want_v, "{label}: vertex count");
+
+        // Every face, edge, and vertex must carry the exact same copied USER_1+ tag as general.
+        assert_eq!(
+            g.face_list()
+                .iter()
+                .filter(|&&f| !tag_entries(&g, EntityRef::Face(f), tag_id).is_empty())
+                .count(),
+            want_f,
+            "{label}: all faces tagged"
+        );
+        assert_eq!(
+            g.face_list()
+                .iter()
+                .filter(|&&f| {
+                    tag_entries(&g, EntityRef::Face(f), ref_id)
+                        .iter()
+                        .any(|&(_, beh)| beh == Behavior::Reference)
+                })
+                .count(),
+            want_f,
+            "{label}: all faces keep Behavior::Reference"
+        );
+        assert_eq!(
+            g.edge_list()
+                .iter()
+                .filter(|&&e| !tag_entries(&g, EntityRef::Edge(e), tag_id).is_empty())
+                .count(),
+            want_e,
+            "{label}: all edges tagged"
+        );
+        assert_eq!(
+            g.vertices()
+                .iter()
+                .filter(|&(v, _)| !tag_entries(&g, EntityRef::Vertex(v), tag_id).is_empty())
+                .count(),
+            want_v,
+            "{label}: all vertices tagged"
+        );
+        assert_eq!(
+            edge_tags_by_geom(&k, &g, tag_id),
+            edge_tags_by_geom(&k, &general, tag_id),
+            "{label}: edge USER_1+ tags must match general shell"
+        );
+        assert_eq!(
+            vert_tags_by_geom(&g, tag_id),
+            vert_tags_by_geom(&general, tag_id),
+            "{label}: vertex USER_1+ tags must match general shell"
+        );
+        assert_eq!(
+            edge_tags_by_geom(&k, &g, ref_id),
+            edge_tags_by_geom(&k, &general, ref_id),
+            "{label}: edge Behavior::Reference tags must match general shell"
+        );
+        assert_eq!(
+            vert_tags_by_geom(&g, ref_id),
+            vert_tags_by_geom(&general, ref_id),
+            "{label}: vertex Behavior::Reference tags must match general shell"
+        );
+
+        // Behavior::Temp attributes must never propagate onto inner entities (matches general).
+        assert_eq!(
+            edge_tags_by_geom(&k, &g, temp_id),
+            edge_tags_by_geom(&k, &general, temp_id),
+            "{label}: Behavior::Temp edge tags must match general shell"
+        );
+        assert_eq!(
+            vert_tags_by_geom(&g, temp_id),
+            vert_tags_by_geom(&general, temp_id),
+            "{label}: Behavior::Temp vertex tags must match general shell"
+        );
+
+        // ops::history::recorded must report non-empty edge origins on every result edge (both
+        // outer and inner/rim), with every source edge appearing twice.
+        assert_eq!(hist.edges.len(), want_e, "{label}: history edge count");
+        assert!(
+            hist.edges.iter().all(|e| !e.is_empty()),
+            "{label}: every result edge must carry OPS_HISTORY origin: {:?}",
+            hist.edges
+        );
+    };
+
+    // 1. Box opened at top (z = 20) and at bottom (z = 0).
+    check_case(
+        "box_top",
+        make_box([0.0; 3], [20.0; 3]).unwrap(),
+        [10.0, 10.0, 20.0],
+        2.0,
+        11,
+        24,
+        16,
+    );
+    check_case(
+        "box_bottom",
+        make_box([0.0; 3], [20.0; 3]).unwrap(),
+        [10.0, 10.0, 0.0],
+        2.0,
+        11,
+        24,
+        16,
+    );
+
+    // 2. Rounded-corner prism (8 side faces).
+    let (w, d, h, r) = (95.0, 66.0, 24.0, 6.0);
+    let v = Vec2::new;
+    let arc = |c: Vec2, start: f64| Seg2::Arc {
+        center: c,
+        radius: r,
+        start,
+        sweep: PI / 2.0,
+    };
+    let rounded = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: v(r, 0.0),
+                    b: v(w - r, 0.0),
+                },
+                arc(v(w - r, r), -PI / 2.0),
+                Seg2::Line {
+                    a: v(w, r),
+                    b: v(w, d - r),
+                },
+                arc(v(w - r, d - r), 0.0),
+                Seg2::Line {
+                    a: v(w - r, d),
+                    b: v(r, d),
+                },
+                arc(v(r, d - r), PI / 2.0),
+                Seg2::Line {
+                    a: v(0.0, d - r),
+                    b: v(0.0, r),
+                },
+                arc(v(r, r), PI),
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let rounded_body =
+        solidcore_ops::prism::extrude_planar_regions(&Plane::XY, &[rounded], 0.0, h).unwrap();
+    check_case(
+        "rounded_prism",
+        rounded_body,
+        [w / 2.0, d / 2.0, h],
+        2.0,
+        19,
+        48,
+        32,
+    );
+
+    // 3. Two-arc cylinder (n = 2): exercises 2-candidate vertical edge / corner disambiguation.
+    let two_arc = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: v(0.0, 0.0),
+                    radius: 10.0,
+                    start: 0.0,
+                    sweep: PI,
+                },
+                Seg2::Arc {
+                    center: v(0.0, 0.0),
+                    radius: 10.0,
+                    start: PI,
+                    sweep: PI,
+                },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let cyl_body =
+        solidcore_ops::prism::extrude_planar_regions(&Plane::XY, &[two_arc], 0.0, 20.0).unwrap();
+    check_case(
+        "two_arc_cylinder",
+        cyl_body,
+        [0.0, 0.0, 20.0],
+        2.0,
+        7,
+        12,
+        8,
+    );
+}

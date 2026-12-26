@@ -7,7 +7,9 @@
 
 use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_feature_sheet_metal::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
+use solidcraft_feature_sheet_metal::{
+    Development, Zone, crossings, join_stretches, overlap_across, shared_edge_ways, shared_sides, zone_middle, zones_cross,
+};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 use solidcraft_kernel::BoolOp;
@@ -275,7 +277,18 @@ pub(crate) fn compose_regions(
 const CLEAR: f64 = 1e-6;
 
 /// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it.
-const ON_LINE: f64 = 1e-7;
+/// Matches the kernel's planar boolean vertex-merge reach (`2e-5` mm): a cut corner within kernel
+/// vertex tolerance of a tangent line can pull the shared endpoint off the exact line by more than
+/// `1e-7` mm while the piece still runs along the bend (#35449).
+pub(crate) const ON_LINE: f64 = 2e-5;
+
+/// The grid (mm) the pieces are laid on (see [`on_grid`]): a corner this near a line is on it.
+const ON_GRID: f64 = 1e-9;
+
+/// Shortest edge (mm) along a zone's tangent line that still counts as running along it.
+/// Kept separate from [`ON_LINE`] at the pre-#35449 `1e-7` mm threshold so short exact contacts
+/// between `1e-7` and `2e-5` mm are still sorted as running along the line.
+const MIN_ALONG_EDGE: f64 = 1e-7;
 
 /// A development's pieces before they are joined: each placed panel less its trims, and the
 /// zones less what their panels leave out under them, all less what the development cuts from the
@@ -355,7 +368,13 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
     // A cut clear inside one piece is a hole of it as it is, its curves kept; the rest are cut
     // from every piece they reach. A cut that came clear of the pieces but meets what the others
     // cut from them is cut the same way, after them.
-    let cuts: Vec<Region2> = dev.cuts.iter().map(on_grid).collect();
+    // A cut's corner a hair off a bend's line goes onto it first: the planar booleans would draw
+    // each piece's corner there part of the way to it, the panel's and the zone's to two places,
+    // and the folded pieces would not meet (#37952).
+    let lines: Vec<[Vec2; 2]> = dev.zones.iter().flat_map(|z| [z.near, z.far]).collect();
+    let onto = |l: &Loop2| Loop2 { segs: cad_geom::sketch::loop_corners_onto_lines(&l.segs, &lines, ON_LINE, ON_GRID) };
+    let cuts: Vec<Region2> =
+        dev.cuts.iter().map(|c| on_grid(&Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })).collect();
     let (inside, across): (Vec<&Region2>, Vec<&Region2>) = cuts.iter().partition(|c| pieces.geometry.iter().any(|(_, r)| holds_clear(r, c)));
     let mut out = cut_from(pieces, &across, work)?;
     let mut late = Vec::new();
@@ -626,7 +645,7 @@ pub(crate) fn along(region: &Region2, [a, b]: [Vec2; 2]) -> bool {
     let l = a.dist(b);
     let Some(u) = (b - a).normalized() else { return false };
     let on = |p: Vec2| (p - a).cross(u).abs() <= ON_LINE && (-ON_LINE..=l + ON_LINE).contains(&(p - a).dot(u));
-    region.outer.segs.iter().any(|s| matches!(s, Seg2::Line { .. }) && s.length() > ON_LINE && on(s.start()) && on(s.end()))
+    region.outer.segs.iter().any(|s| matches!(s, Seg2::Line { .. }) && s.length() > MIN_ALONG_EDGE && on(s.start()) && on(s.end()))
 }
 
 /// A development's pieces (see [`pieces`]) joined into its flat.
@@ -678,8 +697,8 @@ enum Meets {
     /// It ends on an edge of the other piece that runs along its bend: its tip on the hole's far
     /// edge.
     Tip,
-    /// Its sides lie along edges of the other piece that run across its bend: no relief parts it
-    /// from the hole's sides.
+    /// Its sides, and nothing else of it, lie along edges of the other piece that run across its
+    /// bend: no relief parts it from the hole's sides.
     Sides,
     /// It shares an edge with the other piece otherwise.
     Edge,
@@ -689,9 +708,11 @@ enum Meets {
 /// clear in the hole when laid flat. Such a flange's bend zone, or the flange, lies in a hole of
 /// its panel's piece, and the flange, with all that bends from it, is laid out in the hole, held
 /// to the rest of the sheet by that bend alone. Where any of it runs past the hole's edge into
-/// the sheet, ends on that edge, or lies along the hole's sides with no relief between, the flat
-/// would join it to the sheet where it bends away: that is refused, saying which. Two such flanges that run into
-/// each other in one hole (at its corner, or from opposite edges) are refused alike. Only these
+/// the sheet or ends on that edge, the flat would join it to the sheet where it bends away: that
+/// is refused, saying which. Where only a flange's sides lie along the hole's, with no relief
+/// between, the blank is cut there with no width: those cuts are returned, from the bend's tangent
+/// line out to the flange's far end, for [`SurfaceSheet::slits`]. A hem that lies so is refused.
+/// Two such flanges that run into each other in one hole (at its corner, or from opposite edges) are refused alike. Only these
 /// flanges are looked at: elsewhere a sheet's pieces overlap where its bends meet (zones at an
 /// outline's corner, flanges at a concave corner), and a flange in a notch of the outline with no
 /// relief builds, with a note. Joined pieces (a zone and its panels, a tab and the panel it rides
@@ -708,7 +729,7 @@ pub(crate) fn refuse_overlaps(
     dev: &Development,
     pieces: &[(Piece, Region2)],
     work: &mut FlatWork,
-) -> Result<()> {
+) -> Result<Vec<[Vec2; 2]>> {
     use solidcraft_feature_sheet_metal::JointKind;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -755,7 +776,7 @@ pub(crate) fn refuse_overlaps(
         }
     }
     if tongues.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let zone_of = |j: usize| dev.zones.iter().position(|z| z.joint == j);
     // Each panel's joints that hold it to another (bends and seams: a rip holds nothing): the
@@ -828,6 +849,8 @@ pub(crate) fn refuse_overlaps(
         matches!(dev.zones.get(w).and_then(|zone| sheet.joints.get(zone.joint)).map(|j| &j.kind),
             Some(JointKind::Bend(b)) if b.angle >= std::f64::consts::PI - 1e-6)
     };
+    // The cuts with no width along the sides of the flanges that lie along their hole's.
+    let mut cuts = Vec::new();
     for (z, j, parent, ride) in &laid {
         // The pieces of the bends that butt this one at a junction of a split edge.
         let mut beside = BTreeSet::new();
@@ -843,6 +866,9 @@ pub(crate) fn refuse_overlaps(
             let Some(ck) = dev.zones.get(zk).and_then(|zone| zone.panels.iter().copied().find(|p| p != parent)) else { continue };
             beside.extend(riding(&beyond(k, ck, zk), zk).into_keys());
         }
+        // Whether this flange's sides lie along the hole's, and all it shares across a bend.
+        let mut cut = false;
+        let mut sides = Vec::new();
         for (&ka, &from) in ride {
             let (Some((xa, ra)), Some(bend)) = (pieces.get(ka), dev.zones.get(from)) else { continue };
             // A bend's tabs are compared with nothing (see above).
@@ -856,14 +882,22 @@ pub(crate) fn refuse_overlaps(
                 }
                 // A piece of a bend beside this one at a junction: joined to it there.
                 let near = beside.contains(&kb);
+                if !near {
+                    sides.extend(shared_sides(ra, rb, bend));
+                }
                 let Some(meets) = meeting(ra, rb, bend, near || joined(*xa, *xb), work)? else { continue };
                 if near {
                     return Err(DocError::Invalid(
                         "flanges on two stretches of a hole's split edge run into each other when laid flat: their flats must lie side by side in the hole, so shorten or narrow the one that reaches across".into(),
                     ));
                 }
-                return Err(DocError::Invalid(match laid.iter().find(|(w, _, _, r)| w != z && r.contains_key(&kb) && !r.contains_key(&ka)) {
-                    // Another flange laid out in the hole, whose pieces hold `kb` and not `ka`.
+                // Another flange laid out in the hole, whose pieces hold `kb` and not `ka`.
+                let other = laid.iter().find(|(w, _, _, r)| w != z && r.contains_key(&kb) && !r.contains_key(&ka));
+                if other.is_none() && meets == Meets::Sides && !hem(from) {
+                    cut = true;
+                    continue;
+                }
+                return Err(DocError::Invalid(match other {
                     Some((w, _, w_parent, _)) if dev.zones.get(*w).is_some_and(|other| zones_cross(other, bend)) => {
                         // Closed at the corner: a rip between the two flanges, as Convert opens a
                         // ring of walls round a hole (a collar).
@@ -897,10 +931,7 @@ pub(crate) fn refuse_overlaps(
                             Meets::Tip => format!(
                                 "{subject} ends on the hole's edge when laid flat, and its tip would stay joined to the sheet there: shorten it, or make the hole longer"
                             ),
-                            Meets::Sides if from == *z && !hem(from) => format!(
-                                "{subject} has no bend relief: laid flat, its sides lie along the hole's and would stay joined to the sheet; give the sheet's rule a relief width, or make the hole wider than the flange"
-                            ),
-                            // A hem, or a flange on another: no bend relief runs along it.
+                            // A hem (a flange's sides are cut free, above).
                             Meets::Sides => format!(
                                 "{subject} lies along the hole's sides when laid flat, with no relief between, and would stay joined to the sheet there: make the hole wider than it"
                             ),
@@ -910,8 +941,11 @@ pub(crate) fn refuse_overlaps(
                 }));
             }
         }
+        if cut {
+            cuts.extend(sides);
+        }
     }
-    Ok(())
+    Ok(join_stretches(cuts))
 }
 
 /// How region `a`, a flange's piece hanging from the bend whose zone is `zone`, meets region `b`
@@ -953,10 +987,10 @@ fn meeting(a: &Region2, b: &Region2, zone: &Zone, joined: bool, work: &mut FlatW
     }
     // Which way the edges they share run: along the bend (a tip), or across it (the sides).
     let Some((tip, sides)) = shared_edge_ways(a, b, zone) else { return Ok(None) };
-    Ok(Some(if sides > 0.5 * shared {
-        Meets::Sides
-    } else if tip > 0.5 * shared {
+    Ok(Some(if tip > SHARED && (tip > 0.5 * shared || sides > 0.5 * shared) {
         Meets::Tip
+    } else if sides > 0.5 * shared && sides + SHARED >= shared {
+        Meets::Sides
     } else {
         Meets::Edge
     }))
@@ -1156,11 +1190,15 @@ pub(crate) fn planar_boolean(
         |rs: &[Region2]| rs.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).fold(0usize, |n, l| n.saturating_add(l.segs.len()));
     let n = edges(a).saturating_add(edges(b));
     work.charge(n.saturating_mul(n).saturating_mul(16))?;
+    #[cfg(test)]
+    crate::eval::cost_tests::count_flat_boolean();
     Ok(compose_regions(solidcraft_kernel::planar_regions_boolean_with_history(a, b, op, CLOSE)?, a_origins, b_origins, work))
 }
 
 /// The union of `regions` ([`planar_boolean`]), in balanced rounds: many pieces side by side do
-/// not each meet a growing union one at a time.
+/// not each meet a growing union one at a time. Regions whose boxes keep clear of each other (see
+/// [`loop_box`]) have nothing to join: a sheet's panels lie apart in its flat, and so do its bend
+/// zones, and the two trims of a panel between two bends. They go on side by side as they are.
 pub(crate) fn planar_union(mut regions: Regions, work: &mut FlatWork) -> Result<Regions> {
     if !charge_sources(work, regions.origins.iter().flat_map(|r| r.outer.iter().chain(r.holes.iter().flatten())), 1, false) {
         regions.origins = vec![RegionOrigins::default(); regions.geometry.len()];
@@ -1179,6 +1217,10 @@ pub(crate) fn planar_union(mut regions: Regions, work: &mut FlatWork) -> Result<
         let mut iter = groups.into_iter();
         while let Some(a) = iter.next() {
             match iter.next() {
+                Some(b) if apart(&a.geometry, &b.geometry) => next.push(Regions {
+                    geometry: a.geometry.into_iter().chain(b.geometry).collect(),
+                    origins: a.origins.into_iter().chain(b.origins).collect(),
+                }),
                 Some(b) => next.push(planar_boolean(&a.geometry, &b.geometry, BoolOp::Union, &a.origins, &b.origins, work)?),
                 None => next.push(a),
             }
@@ -1186,6 +1228,13 @@ pub(crate) fn planar_union(mut regions: Regions, work: &mut FlatWork) -> Result<
         groups = next;
     }
     Ok(groups.pop().unwrap_or_else(|| Regions::unknown(Vec::new())))
+}
+
+/// Whether every region of `a` keeps clear of every region of `b`: the boxes of their outlines
+/// apart (see [`loop_box`]).
+fn apart(a: &[Region2], b: &[Region2]) -> bool {
+    let of: Vec<Aabb2> = b.iter().map(|r| loop_box(&r.outer)).collect();
+    a.iter().all(|r| boxes_clear(&loop_box(&r.outer), &of))
 }
 
 /// A region with its points on a nanometer grid. Until the kernel's planar booleans weld edges
@@ -1221,6 +1270,33 @@ mod tests {
 
     fn rect_loop(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop2 {
         Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)])
+    }
+
+    /// A contour's flat of 16 bends, its panels first and then its zones, as a development gives
+    /// them: panels lie apart and so do zones, so only the rounds that bring a zone to its panels
+    /// run a boolean, 2 where each of the 32 joins ran one. The flat is the one plain rectangle.
+    #[test]
+    fn pieces_that_lie_apart_are_joined_without_a_boolean() {
+        let piece = |x0: f64, x1: f64| Region2 { outer: rect_loop(x0, 0.0, x1, 100.0), holes: Vec::new() };
+        let panels = (0..17).map(|i| 12.0 * i as f64).map(|x| piece(x, x + 10.0));
+        let zones = (0..16).map(|i| 12.0 * i as f64).map(|x| piece(x + 10.0, x + 12.0));
+        let pieces: Vec<Region2> = panels.chain(zones).collect();
+        let mut flat = Vec::new();
+        let ran = crate::eval::cost_tests::counted(|| flat = planar_union(Regions::unknown(pieces.clone()), &mut FlatWork::new()).unwrap().geometry);
+        assert_eq!(ran.flat_booleans, 2);
+        let [flat] = &flat[..] else { panic!("one flat: {flat:?}") };
+        assert_eq!((flat.outer.segs.len(), flat.holes.len()), (4, 0), "{flat:?}");
+        assert!((flat.outer.signed_area().abs() - 202.0 * 100.0).abs() < 1e-9);
+        // Joined by booleans alone, the same flat.
+        let all = pieces[1..].iter().fold(pieces[..1].to_vec(), |sum, p| {
+            planar_boolean(&sum, std::slice::from_ref(p), BoolOp::Union, &[], &[], &mut FlatWork::new()).unwrap().geometry
+        });
+        assert_eq!(all.len(), 1);
+        assert!((all[0].outer.signed_area() - flat.outer.signed_area()).abs() < 1e-9);
+        // Two that touch are not apart, nor are two nearer than the sew joins points.
+        assert!(!apart(&[piece(0.0, 10.0)], &[piece(10.0, 12.0)]));
+        assert!(!apart(&[piece(0.0, 10.0)], &[piece(10.0 + 0.5 * CLEAR, 12.0)]));
+        assert!(apart(&[piece(0.0, 10.0)], &[piece(10.0 + 3.0 * CLEAR, 12.0)]));
     }
 
     #[test]

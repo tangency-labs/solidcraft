@@ -181,7 +181,7 @@ fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BrowserOrderParams>(), &["component", "folder", "order"]);
     assert_keys(
         input_schema_for::<BrowserVisibilityParams>(),
-        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "unisolate", "visible"],
+        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "routes", "tree_folders", "unisolate", "visible"],
     );
     assert_keys(input_schema_for::<BrowserFoldParams>(), &["component", "folder", "group", "path"]);
 }
@@ -350,10 +350,12 @@ fn the_visibility_reply_type_matches_the_design_s() {
         hidden_occurrences: vec![vec![1, 2]],
         hidden_origin: vec!["X".into()],
         hidden_sketches: vec![4],
+        hidden_sketch_copies: [(5, [vec![3, 4]].into())].into(),
         shown_sketches: vec![5],
         hidden_joints: vec![6],
         hidden_weld_symbols: vec![10],
         hidden_joint_origins: vec!["Mount".into()],
+        hidden_routes: vec![9],
         origin_hidden: Some(true),
         shown_component_origins: vec![vec![3]],
         hidden_profiles: vec![7],
@@ -646,7 +648,7 @@ fn the_check_reads_each_key_as_the_handler_does() {
     for fov in [-1.0, std::f64::consts::PI, 4.0] {
         assert_eq!(
             issues("view.apply", json!({"camera": cam(json!({ "fov": fov }))})),
-            ["camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"],
+            [format!("camera `fov` is {fov}, but must be a number from 0 up to, but not including, π radians (0 is orthographic)")],
             "fov {fov}"
         );
     }

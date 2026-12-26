@@ -920,6 +920,8 @@ fn extrude_join_preview_follows_the_target_dropdown() {
         let replaced = h.app.preview.effective_replaced();
         assert!(replaced.iter().any(|b| b == "Base"), "{mode:?}: {replaced:?}");
         assert_eq!(replaced.iter().any(|b| b == "Target"), mode != Some("Visible Bodies Only"), "{mode:?}: {replaced:?}");
+        let note = crate::dialogs::targets::hidden_joined_note(&h.app, crate::op_auto::JOIN);
+        assert_eq!(note.is_some(), mode != Some("Visible Bodies Only"), "{mode:?}: {note:?}");
     }
 }
 

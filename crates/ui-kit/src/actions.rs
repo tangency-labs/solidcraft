@@ -459,7 +459,8 @@ pub(super) fn draw_footer(
 ) -> Action {
     let Footer { apply: apply_label, status, selected, danger, confirm, corners, secondary_left, nothing_to_apply, no_rule } = options;
     let t = Tokens::get();
-    let ok_enabled = ok_enabled && !ok_label.is_empty();
+    let valid = ok_enabled;
+    let ok_enabled = valid && !ok_label.is_empty();
     // The footer is a full-width band (the card has no margin of its own): its own fill, a rule
     // on top, and the buttons right-aligned with 10 pt above/below and 12 pt at the sides.
     let height = stacked_height.unwrap_or(t.form_footer_height) + if confirm { t.space_4 } else { 0.0 };
@@ -481,7 +482,7 @@ pub(super) fn draw_footer(
     let inner = band.shrink2(vec2(inset, t.space_10));
     solidcraft_ui_registry::publish_rect("dialog:footer:actions", inner);
     let mut action = if ui.is_enabled() { keyboard(ui.ctx(), ok_enabled) } else { Action::None };
-    let look = ActionLook::new(ok_enabled, !nothing_to_apply, selected, danger);
+    let look = ActionLook::new(ok_enabled, valid && !nothing_to_apply, selected, danger);
     if apply_label.is_some() {
         let live = if confirm { !nothing_to_apply } else { look.live(Action::Apply) };
         solidcraft_ui_registry::publish_count("dialog:apply:enabled", f64::from(live && ui.is_enabled()));
@@ -565,11 +566,12 @@ impl ActionLook {
         Self { ok_enabled, apply_enabled, selected, danger }
     }
 
-    /// Cancel always works; OK and Apply need valid inputs, and Apply also something to apply.
+    /// Cancel always works; OK needs valid inputs and an OK button; Apply needs valid inputs and
+    /// something to apply (even on a placing card with no OK button, #35481).
     fn live(&self, kind: Action) -> bool {
         match kind {
             Action::Cancel => true,
-            Action::Apply => self.ok_enabled && self.apply_enabled,
+            Action::Apply => self.apply_enabled,
             Action::Ok | Action::None => self.ok_enabled,
         }
     }
@@ -690,10 +692,14 @@ impl<'a> HeaderActions<'a> {
 
     /// Draws the buttons; returns what was clicked, or what Enter and Esc ask for.
     pub fn show(&self, ui: &mut Ui, ok_enabled: bool) -> Action {
-        let ok_enabled = ok_enabled && self.rect(Action::Ok).is_some();
+        let valid = ok_enabled;
+        let ok_enabled = valid && self.rect(Action::Ok).is_some();
         solidcraft_ui_registry::publish_count("dialog:ok:enabled", f64::from(ok_enabled && ui.is_enabled()));
+        if self.rect(Action::Apply).is_some() {
+            solidcraft_ui_registry::publish_count("dialog:apply:enabled", f64::from(valid && ui.is_enabled()));
+        }
         let mut action = if ui.is_enabled() { keyboard(ui.ctx(), ok_enabled) } else { Action::None };
-        let look = ActionLook::new(ok_enabled, true, None, false);
+        let look = ActionLook::new(ok_enabled, valid, None, false);
         let padding = Tokens::get().space_8;
         for (kind, label, rect) in &self.slots {
             let builder = egui::UiBuilder::new()
@@ -790,7 +796,8 @@ fn button_row_surface<const N: usize>(ui: &mut Ui, key: &str, states: [bool; N],
 }
 
 /// Shared button variants preserve native sizing and enabled-button translation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Button {
     DangerOutlined,
     Normal,
@@ -854,6 +861,8 @@ fn button_widget(label: egui::WidgetText, options: Button) -> impl egui::Widget 
     }
 }
 
+/// A push button in one of the kit's variants. Runs `on_press` when pressed.
+#[crate::plugin]
 pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) -> Response {
     let label = label.into();
     let key = label.text().to_owned();

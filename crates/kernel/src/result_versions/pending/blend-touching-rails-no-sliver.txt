@@ -1,1 +1,0 @@
-blend: rails that touch near a rail end are no longer split into a piece shorter than the stitch keeps (#35676)

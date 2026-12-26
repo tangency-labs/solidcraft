@@ -81,6 +81,9 @@ impl Binomials {
     }
 }
 
+/// The rows [`Bernstein2::values_on`] keeps on hand for a low degree.
+const LOW_ROWS: usize = 8;
+
 /// A tensor-product Bernstein polynomial on `[0, 1]^2`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bernstein2 {
@@ -459,8 +462,23 @@ impl Bernstein2 {
         if bu.len() != self.du + 1 || bv.len() != self.dv + 1 {
             return None;
         }
+        // a low degree's rows in a small array: clearing one for the highest degree the forms
+        // take cost more than the product itself
+        if self.du < LOW_ROWS {
+            self.values_by_rows::<N, LOW_ROWS>(bu, bv)
+        } else {
+            self.values_by_rows::<N, { MAX_DEGREE + 1 }>(bu, bv)
+        }
+    }
+
+    /// [`Self::values_on`] with room for `ROWS` rows of coefficients, at least `du + 1`.
+    fn values_by_rows<const N: usize, const ROWS: usize>(
+        &self,
+        bu: &[[f64; N]],
+        bv: &[[f64; N]],
+    ) -> Option<[[f64; N]; N]> {
         // along v first: row k of the coefficients at every vs[j]
-        let mut along_v = [[0.0; N]; MAX_DEGREE + 1];
+        let mut along_v = [[0.0; N]; ROWS];
         for (row, out) in self.rows().zip(along_v.iter_mut()) {
             for (&cj, b) in row.iter().zip(bv) {
                 for (o, &bj) in out.iter_mut().zip(b) {

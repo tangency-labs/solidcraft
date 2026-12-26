@@ -39,8 +39,8 @@ use crate::prism::profile::Seg2;
 
 mod space;
 pub use space::{
-    match_open_space_loft_sections, space_curve_point, space_section_point_nearest, SpaceLoftMatch,
-    SpaceMatchedSection, SpaceSection,
+    match_open_space_loft_sections, space_curve_fraction, space_curve_point, space_paired_points,
+    space_section_point_nearest, SpaceLoftMatch, SpaceMatchedSection, SpaceSection,
 };
 
 /// A piece of an open section, as the match cuts, halves, turns and measures it: a planar
@@ -177,17 +177,12 @@ fn off(connector: usize, section: usize) -> SolidError {
 }
 
 /// The section's pieces with the longest (the last of equal ones) cut in half until there are
-/// `most`.
-fn halve_pieces<S: OpenSeg>(pieces: &mut Vec<Piece<S>>, most: usize) {
+/// `most`. `by_rounding` as [`super::runs::loft_runs`].
+fn halve_pieces<S: OpenSeg>(pieces: &mut Vec<Piece<S>>, most: usize, by_rounding: bool) {
     let mut guard = 0usize;
     while pieces.len() < most && guard < most {
         guard += 1;
-        let Some(i) = pieces
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1 .0.length().total_cmp(&b.1 .0.length()))
-            .map(|(i, _)| i)
-        else {
+        let Some(i) = runs::longest(pieces.iter().map(|(s, _)| s.length()), by_rounding) else {
             break;
         };
         let Some(&(s, n)) = pieces.get(i) else { break };
@@ -370,19 +365,15 @@ fn strip_runs<S: OpenSeg>(pieces: &[Piece<S>], joined: &[bool]) -> Vec<Vec<Piece
     out
 }
 
-/// `runs` with the longest cut in half until there are `most`: a run of several pieces at the
-/// joint between them nearest half its length, a run of one piece into its two halves.
-fn halve_runs<S: OpenSeg>(runs: &mut Vec<Vec<Piece<S>>>, most: usize) {
+/// `runs` with the longest (the last of equal ones) cut in half until there are `most`: a run of
+/// several pieces at the joint between them nearest half its length (the first of equally near
+/// ones), a run of one piece into its two halves. `by_rounding` as [`super::runs::loft_runs`].
+fn halve_runs<S: OpenSeg>(runs: &mut Vec<Vec<Piece<S>>>, most: usize, by_rounding: bool) {
     let total = |run: &[Piece<S>]| run.iter().map(|(s, _)| s.length()).sum::<f64>();
     let mut guard = 0usize;
     while runs.len() < most && guard < most {
         guard += 1;
-        let Some(i) = runs
-            .iter()
-            .enumerate()
-            .max_by(|a, b| total(a.1).total_cmp(&total(b.1)))
-            .map(|(i, _)| i)
-        else {
+        let Some(i) = runs::longest(runs.iter().map(|r| total(r)), by_rounding) else {
             break;
         };
         let Some(run) = runs.get(i).cloned() else {
@@ -392,9 +383,14 @@ fn halve_runs<S: OpenSeg>(runs: &mut Vec<Vec<Piece<S>>>, most: usize) {
             let half = total(&run) / 2.0;
             let mut before = 0.0;
             let mut best = (1usize, f64::INFINITY);
+            let same = if by_rounding {
+                0.0
+            } else {
+                runs::SAME_LENGTH * half
+            };
             for (m, (s, _)) in run.iter().enumerate().take(run.len() - 1) {
                 before += s.length();
-                if (before - half).abs() < best.1 {
+                if (before - half).abs() < best.1 - same {
                     best = (m + 1, (before - half).abs());
                 }
             }
@@ -445,13 +441,16 @@ fn given_point<C: OpenSection>(s: &C, piece: &Piece<C::Seg>, start: bool) -> Opt
 /// its section (or not one a section), [`SweepFailure::LoftConnectorsCoincide`] for connectors
 /// that meet on a section but not on all (or leave no piece between them on one section where
 /// others have some), [`SweepFailure::LoftConnectorsCross`] for connectors in another order.
+///
+/// `by_rounding` as [`super::runs::loft_runs`].
 pub fn match_open_loft_sections(
     sections: &[LoftSection],
     joins: &[Vec<bool>],
     connectors: &[Vec<SectionPoint>],
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<LoftMatch> {
-    let (matched, shown) = matched_open(sections, joins, connectors, max_segments)?;
+    let (matched, shown) = matched_open(sections, joins, connectors, max_segments, by_rounding)?;
     Ok(LoftMatch {
         sections: matched
             .into_iter()
@@ -468,6 +467,7 @@ fn matched_open<C: OpenSection>(
     joins: &[Vec<bool>],
     connectors: &[Vec<SectionPoint>],
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<OpenMatch<C::Seg>> {
     let invalid = |reason: &'static str| SolidError::InvalidInput {
         operation: OP,
@@ -504,7 +504,7 @@ fn matched_open<C: OpenSection>(
         let mut o = if connectors.is_empty() {
             let mut pieces: Vec<Piece<C::Seg>> = s.segs().iter().copied().zip(0..).collect();
             if pieces_are_runs {
-                halve_pieces(&mut pieces, most);
+                halve_pieces(&mut pieces, most, by_rounding);
             }
             let joined = (0..pieces.len())
                 .map(|i| i > 0 && flags.and_then(|f| f.get(i)).copied().unwrap_or(false))
@@ -593,7 +593,7 @@ fn matched_open<C: OpenSection>(
             .unwrap_or(0);
         for section in &mut strips {
             if let Some(runs) = section.get_mut(j) {
-                halve_runs(runs, most);
+                halve_runs(runs, most, by_rounding);
             }
         }
     }
@@ -613,7 +613,7 @@ fn matched_open<C: OpenSection>(
             }
             for run in section.iter().flatten() {
                 if let Some(first) = run.first() {
-                    at_joint.push((*first, true));
+                    at_joint.push((*first, false));
                 }
             }
         } else {

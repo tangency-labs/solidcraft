@@ -5,6 +5,7 @@
 
 use crate::p21::{Exchange, Param};
 use crate::read::Units;
+use std::collections::HashSet;
 
 /// What a representation context says about its numbers.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -223,6 +224,108 @@ pub fn length_unit_note(ex: &Exchange, id: u64) -> Option<String> {
         .then(|| format!("length unit #{unit} has no size this reader can read, so lengths are read as {} mm per unit", c.units.len))
 }
 
+/// Whether plane angle unit `#id` states its size: an `SI_UNIT` of the radian with no prefix or one
+/// STEP defines, or a conversion based unit, readable by [`unit_factor`], of such a unit.
+fn angle_stated(ex: &Exchange, id: u64, depth: usize) -> bool {
+    let Some(e) = ex.get(id).filter(|_| depth <= 4) else {
+        return false;
+    };
+    if let Some(si) = e.record("SI_UNIT") {
+        return si.get(1).and_then(Param::as_enum) == Some("RADIAN") && si.first().is_none_or(|p| matches!(p, Param::Null) || is_si_prefix(p));
+    }
+    let base = e
+        .record("CONVERSION_BASED_UNIT")
+        .and_then(|cb| cb.get(1))
+        .and_then(Param::as_ref_id)
+        .and_then(|m| ex.get(m))
+        .and_then(|m| m.params().get(1))
+        .and_then(Param::as_ref_id);
+    unit_factor(ex, id).is_some() && base.is_some_and(|b| angle_stated(ex, b, depth + 1))
+}
+
+/// As [`length_unit_note`], for the plane angle unit of the representation context `id`: `None`
+/// when the context names one whose size is stated, and for a context that is missing (which
+/// [`length_unit_note`] says). Only worth saying where an angle is read ([`reads_angle`]).
+pub fn angle_unit_note(ex: &Exchange, id: u64) -> Option<String> {
+    let e = ex.get(id)?;
+    let ang = context(ex, id).units.ang;
+    let read_as = if ang.to_bits() == 1f64.to_bits() { "radians".to_string() } else { format!("{ang} radians per unit") };
+    // The last plane angle unit the context lists.
+    let unit = e
+        .record("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+        .and_then(|r| r.first())
+        .and_then(Param::as_list)
+        .and_then(|l| l.iter().rev().filter_map(Param::as_ref_id).find(|u| ex.get(*u).is_some_and(|e| e.has("PLANE_ANGLE_UNIT"))));
+    match unit {
+        None => Some(format!("it names no plane angle unit, so angles are read as {read_as}")),
+        Some(u) if !angle_stated(ex, u, 0) => {
+            Some(format!("plane angle unit #{u} has no size this reader can read, so angles are read as {read_as}"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// The curve an edge on geometry `id` is read on, as the topology reader takes it: the 3D curve
+/// of a surface curve (never its pcurves), the basis of a trimmed curve (the edge's vertices
+/// bound it, not its trims) and the parent of a curve replica.
+fn edge_basis(ex: &Exchange, mut id: u64) -> Option<u64> {
+    for _ in 0..32 {
+        let e = ex.get(id)?;
+        let wraps =
+            matches!(e.name(), "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_SURFACE_CURVE" | "TRIMMED_CURVE" | "CURVE_REPLICA");
+        if e.is_complex() || !wraps {
+            return Some(id);
+        }
+        id = e.params().get(1)?.as_ref_id()?;
+    }
+    None
+}
+
+/// Whether reading the representation items `items` reads a number as an angle: a cone's semi
+/// angle, or the parameters that trim a circle or an ellipse where the curve is not an edge's (a
+/// swept profile). An edge is followed to its 3D curve only, and a PCURVE not at all, as neither
+/// its trims nor its pcurves are used. Nor are the bounds of a RECTANGULAR_TRIMMED_SURFACE, which
+/// is read by its basis. A mapped item is not followed: its representation has its own context.
+/// `seen` holds the entities already looked at, and is not looked at again.
+pub fn reads_angle(ex: &Exchange, items: &[u64], seen: &mut HashSet<u64>) -> bool {
+    fn refs(p: &Param, out: &mut Vec<u64>, depth: usize) {
+        match p {
+            Param::Ref(r) => out.push(*r),
+            Param::List(v) | Param::Typed(_, v) if depth < 4 => v.iter().for_each(|x| refs(x, out, depth + 1)),
+            _ => {}
+        }
+    }
+    let named = |p: Option<&Param>, names: &[&str]| p.and_then(Param::as_ref_id).and_then(|id| ex.get(id)).is_some_and(|e| names.contains(&e.name()));
+    // A swept profile's range is read where both trims give a parameter, whichever of
+    // parameters and points the curve prefers.
+    let parameter = |p: Option<&Param>| p.and_then(Param::as_list).is_some_and(|trim| trim.iter().any(|t| !matches!(t, Param::Ref(_))));
+    let mut queue = items.to_vec();
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(e) = ex.get(id) else { continue };
+        let p = e.params();
+        let angle = match e.name() {
+            "MAPPED_ITEM" | "PCURVE" => continue,
+            "EDGE_CURVE" => {
+                queue.extend(p.get(3).and_then(Param::as_ref_id).and_then(|c| edge_basis(ex, c)));
+                continue;
+            }
+            "CONICAL_SURFACE" => true,
+            "TRIMMED_CURVE" => named(p.get(1), &["CIRCLE", "ELLIPSE"]) && parameter(p.get(2)) && parameter(p.get(3)),
+            _ => false,
+        };
+        if angle {
+            return true;
+        }
+        for p in e.records.iter().flat_map(|r| &r.params) {
+            refs(p, &mut queue, 0);
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +400,105 @@ mod tests {
         assert_eq!(read_context("#21,#22").uncertainty, None);
         assert_eq!(read_context("#21,#20").uncertainty, Some(1e-4));
         assert_eq!(read_context("#20,#23,#22").uncertainty, Some(2e-4));
+    }
+
+    /// A context and its unit written with Part 21 short names (#36579) read as the long ones: a
+    /// file in metres is read in metres, with no note that it names no length unit.
+    #[test]
+    fn a_length_unit_written_with_short_names_is_read() {
+        let ex = crate::p21::parse(
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));ENDSEC;DATA;
+             #1=(LNGUNT()NMDUNT(*)SUNT($,.METRE.));
+             #9=(GMRPCN(3)GUAC((#1))RPRCNT('',''));
+             ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        assert_eq!(context(&ex, 9).units.len, 1000.0);
+        assert_eq!(length_unit_note(&ex, 9), None);
+    }
+
+    /// A context says when its angle unit is missing or cannot be sized; radians and degrees say
+    /// nothing.
+    #[test]
+    fn an_angle_unit_the_file_leaves_unreadable_is_noted() {
+        let note = |unit: &str| {
+            let ex = crate::p21::parse(&format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+                 #1={unit};
+                 #2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+                 #3=PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.0174532925),#2);
+                 #9=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));
+                 ENDSEC;END-ISO-10303-21;"
+            ))
+            .unwrap();
+            angle_unit_note(&ex, 9)
+        };
+        assert_eq!(note("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))"), None);
+        assert_eq!(note("(CONVERSION_BASED_UNIT('DEGREE',#3)NAMED_UNIT(*)PLANE_ANGLE_UNIT())"), None);
+        let none = note("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))").unwrap();
+        assert!(none.contains("names no plane angle unit") && none.ends_with("read as radians"), "{none}");
+        let unsized_unit = note("(CONTEXT_DEPENDENT_UNIT('DEGREE')NAMED_UNIT(*)PLANE_ANGLE_UNIT())").unwrap();
+        assert!(unsized_unit.contains("plane angle unit #1") && unsized_unit.ends_with("read as radians"), "{unsized_unit}");
+    }
+
+    /// Angles are read for a cone and for a circle that is not an edge's and is trimmed by two
+    /// parameters, preferred or not; not for a plane, a circle with a trim that is a point only,
+    /// the bounds of a trimmed cylinder, or a mapped item's representation.
+    #[test]
+    fn only_angle_entities_read_an_angle() {
+        let ex = crate::p21::parse(
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+             #1=CONICAL_SURFACE('',$,1.,0.5);
+             #2=ADVANCED_FACE('',(),#1,.T.);
+             #3=PLANE('',$);
+             #4=CIRCLE('',$,1.);
+             #5=TRIMMED_CURVE('',#4,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.);
+             #6=TRIMMED_CURVE('',#4,(#8,PARAMETER_VALUE(0.)),(#8,PARAMETER_VALUE(1.)),.T.,.CARTESIAN.);
+             #7=MAPPED_ITEM('',#2,#3);
+             #8=CARTESIAN_POINT('',(1.,0.,0.));
+             #9=TRIMMED_CURVE('',#4,(#8),(PARAMETER_VALUE(1.)),.T.,.CARTESIAN.);
+             #10=CYLINDRICAL_SURFACE('',$,1.);
+             #11=RECTANGULAR_TRIMMED_SURFACE('',#10,0.,1.,0.,1.,.T.,.T.);
+             #12=RECTANGULAR_TRIMMED_SURFACE('',#1,0.,1.,0.,1.,.T.,.T.);
+             ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        let reads = |item: u64| reads_angle(&ex, &[item], &mut HashSet::new());
+        assert!(reads(2));
+        assert!(reads(5));
+        assert!(!reads(3));
+        assert!(reads(6));
+        assert!(!reads(7));
+        assert!(!reads(9));
+        assert!(!reads(11));
+        assert!(reads(12));
+    }
+
+    /// An edge is read on its 3D curve: neither the trims around it nor its pcurves, listed by
+    /// the surface curve or by a SEAM_EDGE, read an angle.
+    #[test]
+    fn an_edge_reads_no_angle_from_its_trims_or_pcurves() {
+        let ex = crate::p21::parse(
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+             #1=CIRCLE('',$,1.);
+             #2=TRIMMED_CURVE('',#1,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.);
+             #3=DEFINITIONAL_REPRESENTATION('',(#2),$);
+             #4=PCURVE('',$,#3);
+             #5=SURFACE_CURVE('',#2,(#4),.CURVE_3D.);
+             #6=EDGE_CURVE('',$,$,#5,.T.);
+             #7=SEAM_EDGE('',*,*,#6,.T.,#4);
+             #8=SEAM_CURVE('',#2,(#4,#4),.CURVE_3D.);
+             #9=EDGE_CURVE('',$,$,#8,.T.);
+             #10=INTERSECTION_CURVE('',#2,(#4,#4),.CURVE_3D.);
+             #11=EDGE_CURVE('',$,$,#10,.T.);
+             ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        let reads = |item: u64| reads_angle(&ex, &[item], &mut HashSet::new());
+        assert!(reads(2));
+        for item in [6, 7, 9, 11] {
+            assert!(!reads(item), "#{item}");
+        }
     }
 
     /// A context whose length unit is missing or cannot be sized says what its lengths are read

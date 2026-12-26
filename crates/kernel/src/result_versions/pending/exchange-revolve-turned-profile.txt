@@ -1,1 +1,0 @@
-exchange: an imported offset surface whose base is a surface of revolution offsets as its profile's offset turned, the general net built where that construction fails; evaluated at a boundary its base collapses to one point, it reads the exact limits of its normal there, also where that normal turns along it (#28775, #28776)

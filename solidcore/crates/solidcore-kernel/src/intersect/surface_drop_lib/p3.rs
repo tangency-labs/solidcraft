@@ -45,9 +45,9 @@
 //!   errors propagate (UB-129).
 //! - **`bDegenSurfV`** tests the domain's `YLength`; upstream tests its `XLength`
 //!   again, so a domain degenerate only in V is not caught (WR-100).
-//! - **Exact UV curve on a cylinder.** A curve lying on a cylinder (a plane section)
-//!   gets its exact rational UV curve in its own parameter
-//!   (`surface_drop_lib::cylinder_section`, WR-680) once the domain checks pass, before
+//! - **Exact UV curve on a cylinder or cone.** A curve lying on a cylinder or a cone (a
+//!   plane section) gets its exact rational UV curve in its own parameter
+//!   (`surface_drop_lib::cylinder_section`, WR-680, #34987) once the domain checks pass, before
 //!   the start point is dropped, where upstream traces and fits a cubic to it; the
 //!   outputs and the record are those of a successful drop of that one curve. A curve
 //!   it does not apply to is traced as upstream.
@@ -172,6 +172,7 @@ use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::topology::DropStop;
 use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
+use crate::geom::assert_array::ObjectKey;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_point_distance;
@@ -182,7 +183,7 @@ use crate::geom::tol::{approx_tol3d, scaled_zero_of_curve, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_intersector::sphere_span;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, PoleReading};
 use crate::math::{max2, min2, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -190,7 +191,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::plane::PlaneDropCurve;
 use crate::surface::surface::p1::{map_to_2d_dir, zone_tol_3d, SurfaceSolveContext};
 use crate::surface::surface::p2::{
-    CreateUvTrimCurvePathType, DropCurveFailArgs, DropOutcome, SurfaceKind, UNSURE,
+    CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, DropOutcome, SurfaceKind, UNSURE,
 };
 use crate::surface::surface::p4::FaceTest;
 use crate::surface::surface::p5::within_a_pole;
@@ -203,7 +204,7 @@ use super::clamped_sliver::{
     gap_bound, is_clamped_sliver, is_knot_line_pole_sliver, restored_pole, Span,
 };
 use super::knot_lines::{derivative_jumps, KnotLine, KnotLines};
-use super::p1::{remove_duplicate_drop_point_solutions, DropFailRecord, DropPt};
+use super::p1::{remove_duplicate_drop_point_solutions, DropFailRecord, DropPt, IsoDrop};
 use super::p2::{
     add_span_with_policy, add_to_curve_with_policy, flush_curve_with_policy, near_pole_polygon,
     seam_uv_tols, BoundaryPolicy, DropOffset, PointOutcome, SS_NONE,
@@ -1259,6 +1260,19 @@ fn crossing_leaves_a_sliver(start: &DropPt, end: &DropPt, crossing: &DropPt) -> 
         .any(|pt| at_crossing.distance(pt.uv_pd[0]) <= pole_tol)
 }
 
+/// Not upstream: whether the span from `start` to `end`, the drop points of two knots of the
+/// dropped curve, is so short that the two knots are one but for rounding: a tenth of the pole
+/// tolerance of `SmBSplineCurve::Test #15`, which refuses it as `Bad Repeated CPts` as it does
+/// the pieces of [`crossing_leaves_a_sliver`]. A round's contact line has such knots, 2e-9 to
+/// 7e-9 apart, where the net it is made on has them.
+///
+/// Two knots about the pole tolerance apart stay (solidcraft#39078): on the rim of a plate cut
+/// by an ellipse and chamfered all round, two lie 0.99999e-6 apart, and with a span over both
+/// the chamfer is refused as not a closed solid, where it builds with them kept.
+fn knots_leave_a_sliver(start: &DropPt, end: &DropPt) -> bool {
+    end.uv_pd[0].distance(start.uv_pd[0]) <= ZONE_TOL_3D / 100.0
+}
+
 /// Not upstream: whether `end`, the drop point of a curve knot reached from `start`, lies
 /// beside a `C0` knot line of the surface, within `reach` of it (in u for a `u = knot` line,
 /// in v for a `v = knot` line) but not on it (farther than the parameter zero): past the
@@ -1431,7 +1445,7 @@ fn add_copy<O: SolutionObject>(sols: &mut SolutionArray<O>, i: usize) -> Result<
 /// # Errors
 ///
 /// Those of the surface evaluation: [`SolidError::Unported`] and cancellation.
-fn start_at_a_pole(
+pub(super) fn start_at_a_pole(
     k: &Kernel,
     surface: &Surface,
     uv: Point2,
@@ -2126,8 +2140,98 @@ impl Surface {
 
     /// [`Surface::drop_curve_base`] whose start point drop's trim test is `face_test`
     /// (`None`: the surface's own, as [`Surface::global_point_solve`]).
+    ///
+    /// Not upstream (#29854): a point beside a pole keeps its place there
+    /// ([`PoleReading::ByDistance`]). A curve passing a large sphere's pole that closely turns
+    /// through up to half the period in the trim over a few times its distance from the pole,
+    /// and a cubic trim's rounding there can bend more sharply on the surface than a trim may.
+    /// Where such a trim fails the trim checks on this surface, the drop is the one with the
+    /// trim's end put at the pole's tangent longitude ([`PoleReading::ByDerivatives`], as
+    /// upstream), unless a trim of that one fails them as well. That drop may hold no trim (they
+    /// are out of tolerance) or fail: the callers then try the curve reversed, or a wider
+    /// tolerance.
     #[allow(clippy::too_many_arguments)]
     fn drop_curve_base_in<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        keep_all_drop_curves: bool,
+        mut record: Option<DropFailRecord<'_, O>>,
+        mut face_test: Option<FaceTest<'_>>,
+        mut context: Option<DropSolveContext<'_, O>>,
+        split_at_seams: bool,
+    ) -> Result<DropCurveOut> {
+        let reading = k.contact_readings().poles().reading();
+        let (out, beside_pole) = self.drop_curve_base_read(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            record.as_mut().map(|r| DropFailRecord {
+                fail: &mut *r.fail,
+                surface: r.surface,
+                curve: r.curve,
+            }),
+            face_test
+                .as_mut()
+                .map(|test| test.as_mut().map(|f| &mut **f as _)),
+            context.as_mut().map(|c| DropSolveContext {
+                solver: &mut *c.solver,
+                handle: c.handle,
+            }),
+            split_at_seams,
+            reading,
+        )?;
+        if beside_pole {
+            k.contact_readings().poles().note_beside();
+        }
+        if !beside_pole || trims_pass(k, self, &out.uv_curves)? {
+            return Ok(out);
+        }
+        // its own record: the caller's keeps the drop that is returned
+        let mut fail = DropCurveFail::default();
+        let (surface, curve_handle) = record
+            .as_ref()
+            .map_or((None, None), |r| (r.surface, r.curve));
+        let at_pole = self.drop_curve_base_read(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            Some(DropFailRecord {
+                fail: &mut fail,
+                surface,
+                curve: curve_handle,
+            }),
+            face_test,
+            context,
+            split_at_seams,
+            PoleReading::ByDerivatives,
+        );
+        if let Ok((at_pole, _)) = &at_pole {
+            if !trims_pass(k, self, &at_pole.uv_curves)? {
+                return Ok(out);
+            }
+        }
+        if let Some(r) = record {
+            // the B-rep is the caller's
+            fail.brep = r.fail.brep;
+            *r.fail = fail;
+        }
+        Ok(at_pole?.0)
+    }
+
+    /// [`Surface::drop_curve_base_in`] with the points near a pole read by `reading`, and
+    /// whether one the singularity test reads as singular was taken as off the pole.
+    #[allow(clippy::too_many_arguments)]
+    fn drop_curve_base_read<O: SolutionObject>(
         &self,
         k: &Kernel,
         uv_domain: &Extent2d,
@@ -2139,7 +2243,8 @@ impl Surface {
         face_test: Option<FaceTest<'_>>,
         context: Option<DropSolveContext<'_, O>>,
         split_at_seams: bool,
-    ) -> Result<DropCurveOut> {
+        reading: PoleReading,
+    ) -> Result<(DropCurveOut, bool)> {
         // `SmApproxTol3d sApproxTol3d`: the constructor maps SM_USE_DEFAULT to zone/2
         // and stores fabs (SmTol.cpp:109, SmTol.h:167-168), so upstream runs with |tol|.
         let approx_tol_3d = approx_tol3d(k, approx_tol_3d);
@@ -2260,6 +2365,7 @@ impl Surface {
 
         // to reduce tolerances - define an offset surface
         let mut offset = DropOffset::new(1.0, singularities);
+        offset.set_pole_reading(reading);
         // not upstream: the surface's C0 knot lines, which the spans below end on
         offset.set_knot_lines(KnotLines::of(this, &s_uv_domain)?);
 
@@ -2311,12 +2417,17 @@ impl Surface {
         fs.singularities = u64::from(singularities);
         fs.approx_singularities = u64::from(sings.approx_singular);
 
-        // WR-680: a curve lying on a cylinder (a plane section) gets its exact rational
-        // UV curve in its own parameter instead of the traced fit; one that does not
-        // check out is traced below as upstream.
-        if let Some(uv_curve) =
-            super::cylinder_section::exact_uv_curve(k, this, &s_uv_domain, curve, &s_interval)?
-        {
+        // WR-680, #34987: a curve lying on a cylinder or a cone (a plane section) gets its
+        // exact rational UV curve in its own parameter instead of the traced fit; one that
+        // does not check out is traced below as upstream.
+        if let Some(uv_curve) = super::cylinder_section::exact_uv_curve(
+            k,
+            this,
+            &s_uv_domain,
+            curve,
+            &s_interval,
+            approx_tol_3d,
+        )? {
             let (drop_to_surf, approx_dev) =
                 uv_curve_gap(k, this, &uv_curve, curve, approx_tol_3d)?;
             out.max_drop_to_surf = drop_to_surf;
@@ -2339,7 +2450,7 @@ impl Surface {
                 },
             );
             default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
-            return Ok(out);
+            return Ok((out, offset.passed_beside_pole()));
         }
 
         // set sStart's Curve Start Point, 1stDeriv, and 2nd Deriv
@@ -2420,7 +2531,7 @@ impl Surface {
                 CreateUvTrimCurvePathType::FirstDropUncontainedFail,
                 &early,
             );
-            return Ok(out);
+            return Ok((out, offset.passed_beside_pole()));
         }
 
         // remove duplicate solutions
@@ -2496,7 +2607,7 @@ impl Surface {
                 out.uv_curves.push(uv_trim_curve);
                 out.max_drop_to_surf = start.drop_to_surf;
                 out.max_approx_dev = start.approx_dev;
-                return Ok(out);
+                return Ok((out, offset.passed_beside_pole()));
             }
 
             // Drop NonDegen Curve to Pole
@@ -2703,15 +2814,21 @@ impl Surface {
                 continue;
             }
 
-            // try the iso curve shortcut
-            let iso = this.drop_iso_curve(
+            // try the iso curve shortcut. Not upstream: a curve it cannot judge is no iso curve
+            // (one that starts along the surface's normal has no direction in the surface to
+            // compare, "zero-length vector"), and the trace below drops it like any other.
+            let iso = match this.drop_iso_curve(
                 k,
                 &s_uv_domain,
                 curve,
                 &s_interval,
                 start.uv_pd[0],
                 approx_tol_3d,
-            )?;
+            ) {
+                Ok(iso) => iso,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => IsoDrop::none(),
+            };
             start.drop_to_surf = iso.max_drop_to_surf;
             start.approx_dev = iso.max_approx_dev;
             if iso.successful {
@@ -2901,13 +3018,20 @@ impl Surface {
                     let uneven = uneven_widening(uv_tol_x, uv_tol_y)
                         .or_else(|| uneven_widening(uv_tol_y, uv_tol_x))
                         .is_some();
-                    if uneven && !seam_wrap.any() {
+                    // Two knots of the curve all but on one another leave a sliver between
+                    // themselves, on any surface (`knots_leave_a_sliver`): the walk runs on
+                    // past the second the same way. Not at the start of the trace, whose
+                    // slivers `clamped_sliver` leaves out.
+                    let inside = !knots.is_empty();
+                    if (uneven || inside) && !seam_wrap.any() {
                         let reach = [KNOT_FOLD_SHARE * uv_tol_x, KNOT_FOLD_SHARE * uv_tol_y];
                         while raw_status == PointOutcome::Success
                             && last_jj + 1 < span_count
                             && span_max_t < s_interval.max()
                             && end.on_boundary != Some(true)
-                            && knot_beside_line(offset.knot_lines(), &start, &end, reach)
+                            && ((uneven
+                                && knot_beside_line(offset.knot_lines(), &start, &end, reach))
+                                || (inside && knots_leave_a_sliver(&start, &end)))
                         {
                             let behind = curve.evaluate(k, span_max_t, 1, false, true)?;
                             let ahead = curve.evaluate(k, span_max_t, 1, true, true)?;
@@ -3225,6 +3349,8 @@ impl Surface {
                         end.uv_pd = saved_end.uv_pd;
                         // (not upstream: with the knot lines and seam-exit state of its UV point)
                         end.on_knot_line = saved_end.on_knot_line;
+                        // (not upstream: nor may a midpoint's reading beside a pole stay on it)
+                        end.beside_pole = saved_end.beside_pole;
                         if seam_wrap.any() {
                             end.on_boundary = saved_end.on_boundary;
                             end.on_seam = saved_end.on_seam;
@@ -4094,7 +4220,7 @@ impl Surface {
 
         // no curves (no record, as upstream)
         if out.uv_curves.is_empty() {
-            return Ok(out);
+            return Ok((out, offset.passed_beside_pole()));
         }
 
         // set output
@@ -4124,7 +4250,8 @@ impl Surface {
             let mut better = Vec::new();
             let mut drop_to_surf = 0.0;
             let mut approx_dev = 0.0;
-            for ((c, &dist), &dev) in out.uv_curves.drain(..).zip(&distances).zip(&deviations) {
+            let trims = std::mem::take(&mut out.uv_curves);
+            for ((c, &dist), &dev) in trims.into_iter().zip(&distances).zip(&deviations) {
                 if dist < approx_tol_3d {
                     better.push(c);
                     if drop_to_surf < dist {
@@ -4158,8 +4285,20 @@ impl Surface {
             },
         );
         default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
-        Ok(out)
+        Ok((out, offset.passed_beside_pole()))
     }
+}
+
+/// Not upstream (#29854): whether every one of a drop's UV trims passes the trim checks on
+/// `surface`, among them that it bends nowhere more sharply than a trim may.
+fn trims_pass(k: &Kernel, surface: &Surface, trims: &[BSplineCurve]) -> Result<bool> {
+    for trim in trims {
+        let checked = trim.assert_valid_on(k, None, true, ObjectKey(0), Some(surface));
+        if ignored(checked)? == Some(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -5739,6 +5878,70 @@ mod tests {
             "least u' {least} (the fold's is -1/3), {worst} off the exact UV curve"
         );
         assert_eq!(uv.knots(&k, None).unwrap().0, vec![0.0, 0.2, 1.2]);
+    }
+
+    /// Two knots of the dropped curve all but on one another, inside it: the parabola
+    /// `u = t`, `v = t^2 / 8` on [`bilinear_plane`], in pieces with knots at `1` and `1 + gap`.
+    /// A span between them has its four control points within `gap`, which
+    /// `SmBSplineCurve::Test #15` refuses under its pole tolerance of `1e-6`: where the two are
+    /// one but for rounding, a tenth of that, the walk runs on past the second knot. Farther
+    /// apart both knots stay, also just inside the pole tolerance (solidcraft#39078), and so do
+    /// two close ones where the curve changes speed at the second.
+    #[test]
+    fn two_curve_knots_all_but_on_one_another_leave_no_sliver_span() {
+        let k = Kernel::default();
+        let surface = bilinear_plane();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 3.0, 1.0);
+        let interval = Extent1d::from_min_max(0.0, 2.0);
+        let trim = |gap: f64, end: f64| {
+            // `t^2` over `[a, b]` has the Bernstein coefficients `a^2`, `a b`, `b^2`
+            let at = |x: f64, a: f64, b: f64| Point3::new(x, a * b / 8.0, 0.0);
+            let near = 1.0 + gap;
+            let points = [
+                at(0.0, 0.0, 0.0),
+                at(0.5, 0.0, 1.0),
+                at(1.0, 1.0, 1.0),
+                at(1.0 + gap / 2.0, 1.0, near),
+                at(near, near, near),
+                at((near + end) / 2.0, near, 2.0),
+                at(end, 2.0, 2.0),
+            ];
+            let curve = bezier_pieces(2, &points, &[0.0, 1.0, near, 2.0]);
+            let dropped = surface
+                .drop_curve::<NoObject>(&k, &domain, &curve, &interval, 1e-5, true, None, true)
+                .unwrap();
+            assert_eq!(dropped.uv_curves.len(), 1, "{dropped:?}");
+            let uv = &dropped.uv_curves[0];
+            let worst = (0..=2000)
+                .map(|i| {
+                    let t = f64::from(i) * 1e-3;
+                    let u = if t <= near {
+                        t
+                    } else {
+                        end - (end - near) * (2.0 - t) / (2.0 - near)
+                    };
+                    let p = uv.evaluate_point(&k, t).unwrap();
+                    (p.x - u).abs().max((p.y - t * t / 8.0).abs())
+                })
+                .fold(0.0_f64, f64::max);
+            assert!(worst < 1e-6, "{worst} off the exact UV curve");
+            uv.knots(&k, None).unwrap().0
+        };
+        for gap in [4e-9, 5e-8] {
+            let knots = trim(gap, 2.0);
+            assert!(knots.contains(&1.0), "{gap}: {knots:?}");
+            assert!(
+                knots.windows(2).all(|w| w[1] - w[0] > 1e-6),
+                "{gap}: {knots:?}"
+            );
+        }
+        for (gap, end) in [(1e-3, 2.0), (9.7e-7, 2.0), (5e-7, 2.0), (5e-8, 3.0)] {
+            let knots = trim(gap, end);
+            assert!(
+                knots.contains(&1.0) && knots.contains(&(1.0 + gap)),
+                "{gap}: {knots:?}"
+            );
+        }
     }
 
     /// Guards the start's boundary state, which stays the walk's: a full re-drop of the start

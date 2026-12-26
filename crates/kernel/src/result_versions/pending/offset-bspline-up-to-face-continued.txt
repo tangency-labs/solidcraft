@@ -1,1 +1,0 @@
-offset: Extend up to a B-spline face continues that face past the edges the extension overruns (#32917)

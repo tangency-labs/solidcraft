@@ -78,6 +78,43 @@ pub fn loop_crosses(segs: &[Seg2], group: &[usize], tol: f64) -> bool {
     false
 }
 
+/// Whether two separate bounded loops meet, including tangency. Unlike
+/// `loop_crosses`, they have no prescribed joins to discard. The same analytic
+/// line/arc intersections classify both checks; callers supply their input bound.
+#[must_use]
+pub fn loops_meet(a: &[Seg2], b: &[Seg2], tol: f64) -> bool {
+    a.iter().any(|a| {
+        b.iter().any(|b| {
+            // A proper crossing is independent of angle and tolerance. In particular,
+            // do not lose long, shallow crossings to line_line's parallel cutoff or
+            // to rounding when its intersection point is projected back onto a side.
+            if let (Seg2::Line { a: p, b: q }, Seg2::Line { a: r, b: s }) = (*a, *b) {
+                let orient = |a: Point2, b: Point2, c: Point2| {
+                    crate::geom::expansion::orient2d_sign([a.x, a.y], [b.x, b.y], [c.x, c.y])
+                };
+                let opposite = |a, b| {
+                    matches!(
+                        (a, b),
+                        (
+                            Some(std::cmp::Ordering::Less),
+                            Some(std::cmp::Ordering::Greater)
+                        ) | (
+                            Some(std::cmp::Ordering::Greater),
+                            Some(std::cmp::Ordering::Less)
+                        )
+                    )
+                };
+                if opposite(orient(p, q, r), orient(p, q, s))
+                    && opposite(orient(r, s, p), orient(r, s, q))
+                {
+                    return true;
+                }
+            }
+            !meets(a, b, &[], tol).is_empty()
+        })
+    })
+}
+
 /// Where two lines or arcs meet (where they overlap, the ends of the overlap), and their ends
 /// within `tol` of the other. Where both end at one of `joins`, that join is one meeting and
 /// the other comes from it.
@@ -250,4 +287,41 @@ fn circle_circle_from(c1: Point2, c2: Point2, join: Point2) -> Vec<Point2> {
     let w = join - c1;
     let foot = c1 + d * (w.dot(d) / len2);
     vec![join, foot * 2.0 - join]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_shallow_loop_crossings_are_not_parallel() {
+        let rectangle = |points: [Point2; 4]| {
+            points
+                .iter()
+                .zip(points.iter().cycle().skip(1))
+                .map(|(&a, &b)| Seg2::Line { a, b })
+                .collect::<Vec<_>>()
+        };
+        let a = rectangle([
+            Point2::new(0.0, 0.0),
+            Point2::new(1e14, 0.0),
+            Point2::new(1e14, 0.02),
+            Point2::new(0.0, 0.02),
+        ]);
+        for shift in [0.0, 0.5] {
+            let b = rectangle([
+                Point2::new(0.0, -0.2 + shift),
+                Point2::new(1e14, 0.2 + shift),
+                Point2::new(1e14, 0.22 + shift),
+                Point2::new(0.0, -0.18 + shift),
+            ]);
+            // Both sloping sides cross y=0 and y=0.02 inside 0<x<1e14.
+            // Shifting by 0.5 puts every point at y>=0.3, above A's y<=0.02.
+            for (left, right) in [(&a, &b), (&b, &a)] {
+                assert_eq!(loops_meet(left, right, 0.001), shift == 0.0);
+                let reversed: Vec<_> = right.iter().rev().map(Seg2::reversed).collect();
+                assert_eq!(loops_meet(left, &reversed, 0.001), shift == 0.0);
+            }
+        }
+    }
 }

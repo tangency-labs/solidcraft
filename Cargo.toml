@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.69.0"
+version = "0.73.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.98"
@@ -95,6 +95,7 @@ solidcraft-color = { path = "crates/color" }
 solidcraft-display-units = { path = "crates/display-units" }
 solidcraft-ui-text = { path = "crates/ui-text" }
 solidcraft-ui-text-macros = { path = "crates/ui-text-macros" }
+solidcraft-ui-kit-macros = { path = "crates/ui-kit-macros" }
 solidcraft-theme = { path = "crates/theme" }
 solidcraft-viewport = { path = "crates/viewport" }
 solidcraft-views = { path = "crates/views" }
@@ -403,6 +404,13 @@ opt-level = 2
 # No line tables for dependencies: they were over a third of the test archive every CI shard
 # downloads. Our own crates keep theirs, so a backtrace still names file:line in them.
 debug = false
+
+# The engine without optimisation: it and what waits for it are the end of the build. In five pairs
+# of runs a merge batch's build took 15.6 min instead of 19.5. All tests together need about 13 %
+# more processor time, so build and tests end about 2 min sooner. The app (solidcraft-ui-egui) stays
+# at 1: its own tests would take about 40 % longer.
+[profile.ci.package.solidcraft-engine]
+opt-level = 0
 
 # The `ci` profile inherits dev's per-crate settings; CI keeps cadmpeg at opt-level 2, as before.
 [profile.ci.package.cadmpeg-ir]

@@ -56,6 +56,45 @@ pub(super) struct Cylinder {
     x_axis: Option<Vec3>,
 }
 
+impl Cylinder {
+    /// Its radius.
+    pub(super) fn radius(&self) -> f64 {
+        self.radius
+    }
+
+    /// How far along the axis `p` is from the origin.
+    pub(super) fn along(&self, p: Vec3) -> f64 {
+        (p - self.origin).dot(self.axis)
+    }
+
+    /// How far `p` is from the axis.
+    pub(super) fn off_axis(&self, p: Vec3) -> f64 {
+        let off = p - self.origin;
+        (off - self.axis * off.dot(self.axis)).length()
+    }
+
+    /// Whether a plane with the unit normal `normal` is square to the axis.
+    pub(super) fn is_square_to(&self, normal: Vec3) -> bool {
+        parallel(self.axis, normal)
+    }
+
+    /// The frame of a drill that starts `along` the axis from the origin, its x axis the wall's
+    /// own where it has one.
+    pub(super) fn frame_at(&self, along: f64) -> Option<Axis2Placement> {
+        let axis = self.axis;
+        let x = match self.x_axis {
+            Some(x) => x,
+            None if axis.x.abs() < 0.9 => axis.normal_in_plane(Vec3::new(1.0, 0.0, 0.0)),
+            None => axis.normal_in_plane(Vec3::new(0.0, 1.0, 0.0)),
+        };
+        let mut frame = Axis2Placement::default();
+        frame
+            .set_canonical(self.origin + axis * along, x, axis.cross(x))
+            .ok()?;
+        Some(frame)
+    }
+}
+
 /// The cylinder face `f` lies on, exactly ([`analytic_of`]: its own surface, or a NURBS or
 /// sweep proved to be one, as an extruded circle is), or `None` for a face on another
 /// surface.
@@ -103,7 +142,7 @@ fn parallel(a: Vec3, b: Vec3) -> bool {
 
 /// Whether `p` and `q` are one cylinder: parallel axes, each origin within `tol` of the
 /// other's axis, and radii within `tol`.
-fn same_cylinder(p: &Cylinder, q: &Cylinder, tol: f64) -> bool {
+pub(super) fn same_cylinder(p: &Cylinder, q: &Cylinder, tol: f64) -> bool {
     if !parallel(p.axis, q.axis) || (p.radius - q.radius).abs() > tol {
         return false;
     }
@@ -431,7 +470,7 @@ impl OffsetFacesExecutive {
         self.move_faces(k, b, distance, tol)?;
         if !blends.is_empty() {
             self.reblend(k, b, &blends)?;
-            Self::restore(b, &blends)?;
+            Self::restore(k, b, &blends)?;
         }
         FollowedBlendMark::remove_from_topology(b)?;
 

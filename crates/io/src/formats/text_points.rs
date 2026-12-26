@@ -8,6 +8,7 @@ pub static XYZ: FormatSpec = FormatSpec {
     label: "XYZ point cloud",
     extensions: &["xyz"],
     role: Role::Artifact,
+    writes: &[],
     import: Some(ImportSpec {
         target: ImportTarget::PointCloud,
         options: &[],
@@ -24,6 +25,7 @@ pub static PTS: FormatSpec = FormatSpec {
     label: "PTS point cloud",
     extensions: &["pts"],
     role: Role::Artifact,
+    writes: &[],
     import: Some(ImportSpec {
         target: ImportTarget::PointCloud,
         options: &[],
@@ -41,6 +43,7 @@ pub static ASC: FormatSpec = FormatSpec {
     label: "ASC point cloud",
     extensions: &["asc"],
     role: Role::Artifact,
+    writes: &[],
     import: Some(ImportSpec {
         target: ImportTarget::PointCloud,
         options: &[],

@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.drawing_auto_mark.hide_mark": "Hide Center Mark",
+    "ui.drawing_auto_mark.hide_line": "Hide Center Line",
+    "ui.drawing_auto_mark.show_hidden": "Show Hidden Center Marks"
+  },
+  "en-GB": {
+    "ui.drawing_auto_mark.hide_mark": "Hide Centre Mark",
+    "ui.drawing_auto_mark.hide_line": "Hide Centre Line",
+    "ui.drawing_auto_mark.show_hidden": "Show Hidden Centre Marks"
+  },
+  "ar": {
+    "ui.drawing_auto_mark.hide_mark": "إخفاء علامة المركز",
+    "ui.drawing_auto_mark.hide_line": "إخفاء خط المركز",
+    "ui.drawing_auto_mark.show_hidden": "إظهار علامات المركز المخفية"
+  },
+  "de": {
+    "ui.drawing_auto_mark.hide_mark": "Mittelpunktmarkierung ausblenden",
+    "ui.drawing_auto_mark.hide_line": "Mittellinie ausblenden",
+    "ui.drawing_auto_mark.show_hidden": "Ausgeblendete Mittelpunktmarkierungen einblenden"
+  },
+  "he": {
+    "ui.drawing_auto_mark.hide_mark": "הסתרת סימון מרכז",
+    "ui.drawing_auto_mark.hide_line": "הסתרת קו מרכז",
+    "ui.drawing_auto_mark.show_hidden": "הצגת סימוני מרכז מוסתרים"
+  },
+  "ja": {
+    "ui.drawing_auto_mark.hide_mark": "中心マークを非表示",
+    "ui.drawing_auto_mark.hide_line": "中心線を非表示",
+    "ui.drawing_auto_mark.show_hidden": "非表示の中心マークを表示"
+  },
+  "ko": {
+    "ui.drawing_auto_mark.hide_mark": "중심 표시 숨기기",
+    "ui.drawing_auto_mark.hide_line": "중심선 숨기기",
+    "ui.drawing_auto_mark.show_hidden": "숨긴 중심 표시 보이기"
+  },
+  "vi": {
+    "ui.drawing_auto_mark.hide_mark": "Ẩn dấu tâm",
+    "ui.drawing_auto_mark.hide_line": "Ẩn đường tâm",
+    "ui.drawing_auto_mark.show_hidden": "Hiện các dấu tâm đã ẩn"
+  },
+  "zh": {
+    "ui.drawing_auto_mark.hide_mark": "隐藏中心标记",
+    "ui.drawing_auto_mark.hide_line": "隐藏中心线",
+    "ui.drawing_auto_mark.show_hidden": "显示已隐藏的中心标记"
+  }
+}

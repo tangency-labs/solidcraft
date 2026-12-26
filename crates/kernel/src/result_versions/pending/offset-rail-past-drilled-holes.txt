@@ -1,1 +1,0 @@
-offset: a round that Move and Offset Faces put back, running past its face's end, checks a circle or another conic on the way on its exact spline form, so a drilled hole there no longer refuses it (#22150)

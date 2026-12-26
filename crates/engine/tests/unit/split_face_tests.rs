@@ -57,7 +57,7 @@ fn split_a_face_by_sketch_curves() {
     assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
 }
 
-/// A spline splits the top along its exact shape, one edge per span, not along the polyline it is
+/// A spline splits the top along its exact shape, in one edge, not along the polyline it is
 /// drawn with. A split saved before that (`drawn_polylines`) rebuilds along the polyline still.
 #[test]
 fn split_a_face_by_a_spline_along_its_exact_shape() {
@@ -70,9 +70,9 @@ fn split_a_face_by_a_spline_along_its_exact_shape() {
     let (f, v) = faces_volume(&mut s, "B");
     assert_eq!(f, 7, "one spline makes two pieces of the top");
     assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
-    // The box's 12 edges, the two sides the spline crosses cut in two, and one edge for each of
-    // the spline's 4 spans across the top.
-    assert_eq!(edges(&mut s), 18);
+    // The box's 12 edges, the two sides the spline crosses cut in two, and one edge for the
+    // spline across the top, its 4 spans being one smooth curve: 12 + 2 + 1.
+    assert_eq!(edges(&mut s), 15);
     // The same design with the split as one saved before: it splits along the drawn polyline's
     // many short lines, as it was saved.
     let mut doc: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
@@ -81,6 +81,257 @@ fn split_a_face_by_a_spline_along_its_exact_shape() {
     let mut old = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
     assert!(edges(&mut old) > 40, "{}", edges(&mut old));
     assert_eq!(faces_volume(&mut old, "B").0, 7);
+}
+
+/// The document the 0.69.0 release CLI saved for the split above, which it built with one edge per
+/// span of the spline (`…~1` to `…~4`, 18 edges in all). It keeps them, opened here and edited,
+/// so the name and point a later feature holds for a span's edge (the second's, at its middle)
+/// find that edge.
+#[test]
+fn a_split_saved_by_0_69_0_keeps_an_edge_for_each_span() {
+    const SAVED: &str = r#"{"features":[{"body_names":["B"],"corner":[0.0,0.0,0.0],"height":"20","id":1,"length":"40","name":"Box1","operation":"new_body","param_names":["d1","d2","d3"],"requested_body_names":["B"],"suppressed":false,"type":"box","width":"30"},{"id":2,"name":"Wave","plane":{"name":"XY","type":"origin"},"sketch":{"constraints":[],"counters":{"p":5,"s":1},"curves":[{"construction":false,"degree":3,"id":"s1","pts":[1,2,3,4,5],"type":"spline"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"p1","pos":[-5.0,10.0]},{"fixed":false,"id":"p2","pos":[10.0,20.0]},{"fixed":false,"id":"p3","pos":[20.0,8.0]},{"fixed":false,"id":"p4","pos":[30.0,22.0]},{"fixed":false,"id":"p5","pos":[45.0,15.0]}]},"suppressed":false,"type":"sketch"},{"body":"B","face_names":["F1:+z"],"faces":[[20.0,2.0,20.0]],"id":3,"name":"SplitFace1","plane":{"name":"XY","type":"origin"},"sketch":2,"suppressed":false,"type":"split_face"}],"format":"solidcraft/98","name":"split","next_component_color_index":0,"next_id":4,"params":[],"units":"mm"}"#;
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(SAVED).unwrap());
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let edges = |s: &mut crate::Session| run(s, "model.edges", json!({"body": "B"}))["edges"].as_array().map_or(0, Vec::len);
+    // 12 box edges, two of them cut in two, and an edge for each of the spline's 4 spans.
+    assert_eq!(edges(&mut s), 18);
+    let params = json!({"faces": [[20, 2, 20]], "body": "B", "sketch": 2});
+    run(&mut s, "timeline.redefine", json!({"feature": 3, "command": "solid.split_face", "params": params}));
+    assert_eq!(edges(&mut s), 18);
+    let st = s.model.state();
+    let body = st.body("B").unwrap();
+    let near = solidcraft_kernel::api::record::Vec3::new(14.925431679043005, 13.845744704265002, 20.0);
+    let name = "F1:+z#[F3:split:left]|F1:+z#[F3:split:right]~2";
+    let hit = solidcraft_doc::naming::locate_edge(body, name, near).unwrap();
+    assert!(hit.on_point);
+}
+
+/// A sheet trimmed by a spline of many spans has one edge along the cut, so it thickens to the
+/// six faces of a slab. The sheet is 100 × 100 in XY (x from 0 to 100, y from -50 to 50) and
+/// the spline crosses both its x sides; the piece kept below it has four edges, and thickening
+/// it makes two caps and a wall for each: 6.
+#[test]
+fn a_sheet_trimmed_by_a_spline_thickens_to_six_faces() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Sheet"}));
+    run(&mut s, "sketch.line", json!({"points": [[-50, 0], [50, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Sheet", "curves": ["l1"], "distance": 100, "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [15, 5], [45, 8], [80, 6], [110, 1]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.trim", json!({"body": "Sheet", "curves": {"sketch": "K"}, "keep": [50, -30, 0]}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 3, "body_name": "P"}));
+    assert_eq!(faces_volume(&mut s, "P").0, 6);
+}
+
+/// A wavy trim: ruled between the cut's edge and its offset, the side wall turned sharply at a
+/// span's end and was refused. The sheet is flat, so the wall is the edge moved straight along the
+/// thickness, one face, and the slab's volume is exactly its area, measured before Thicken, times
+/// the thickness.
+#[test]
+fn a_wavy_trim_of_a_flat_sheet_thickens_with_one_wall_along_the_cut() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+    run(&mut s, "sketch.line", json!({"points": [[-25.35, 0], [25.35, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["l1"], "distance": 44.9, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+    run(
+        &mut s,
+        "sketch.spline.fit_point",
+        json!({"points": [
+            [-11.224999999999998, 4.8150494446801195], [-6.7349999999999985, -5.072239710585022],
+            [-2.244999999999999, 5.302064123846322], [2.245000000000001, -9.896183117545023],
+            [6.734999999999999, 8.139828502227772], [11.225000000000001, -7.720101262163249],
+            [15.715, 12.586114728440714], [20.205, -3.6549983376162443],
+            [24.694999999999997, 3.1583327365652827], [29.185, 8.785120374597309],
+            [33.675, 11.722034371926052], [38.16499999999999, 6.156078375356027],
+            [42.655, 0.19846467884392938], [47.144999999999996, 2.272594533283052],
+            [51.63499999999999, -5.258687418167569], [56.125, 10.552899768392383]
+        ]}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [22.45, -22.815, 0]}));
+    let area = run(&mut s, "model.faces", json!({"body": "B"}))["faces"][0]["area"].as_f64().unwrap();
+    run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": 2.47, "body_name": "P"}));
+    let (faces, volume) = faces_volume(&mut s, "P");
+    // Two caps, the sheet's three straight sides and the cut's one wall.
+    assert_eq!(faces, 6);
+    assert!((volume - area * 2.47).abs() < 1e-6 * volume, "{volume} {area}");
+}
+
+/// A curved sheet trimmed by a wavy spline is cut span by span, so it thickens. The sheet is a spline extruded straight, so it has
+/// no Gaussian curvature: thickened by `t` to one side, a sheet of area `A` gives `A t` less
+/// `t² / 2` times the integral over it of the sum of its principal curvatures, and to the other
+/// side `A t` plus that. So the symmetric volume is `A t`, and the two sides' volumes add to `2 A t`.
+#[test]
+fn a_wavy_trim_of_a_curved_sheet_thickens() {
+    let volume = |thickness: f64, symmetric: bool| {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"points": [[-25.25, 0], [-10.1, 2.5250000000000004], [10.1, -2.5250000000000004], [25.25, 0]]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["s1"], "distance": 42.5, "body_name": "B"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"points": [
+                [-10.625, -8.108951656036849], [-3.541666666666667, 4.916450996326867],
+                [3.541666666666666, 11.710878189363216], [10.625, -10.603290275471808],
+                [17.708333333333332, -1.6389788905882816], [24.791666666666664, -1.5616135012093926],
+                [31.875, 4.917468355352592], [38.958333333333336, 7.3515180923559456],
+                [46.041666666666664, -2.4648495241019965], [53.125, -1.5375833477961411]
+            ]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [21.25, -22.725, 0]}));
+        let area = run(&mut s, "model.faces", json!({"body": "B"}))["faces"][0]["area"].as_f64().unwrap();
+        run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": thickness, "symmetric": symmetric, "body_name": "P"}));
+        (faces_volume(&mut s, "P").1, area * thickness.abs())
+    };
+    for t in [0.52, 0.13] {
+        let (both, slab) = volume(t, true);
+        assert!((both - slab).abs() < 2e-4 * slab, "{both} {slab}");
+        let (one, slab) = volume(t, false);
+        let (other, _) = volume(-t, false);
+        assert!((one + other - 2.0 * slab).abs() < 4e-4 * slab, "{one} {other} {slab}");
+    }
+}
+
+/// An ellipse cuts span by span, so a thickened sheet trimmed by it takes a round along the
+/// cut. The sheet is 58.104 x 49.074 with an elliptical hole, a = 13 and b = 7.458, thickened by
+/// t = 2.095, and one top edge of the hole (its tangent chain is the whole rim) is rounded with
+/// r = 0.4. The round takes off a section of area r² (1 - π/4) whose centroid lies
+/// d = r (10 - 3π) / (3 (4 - π)) out from the hole's wall, so by Pappus it takes
+/// r² (1 - π/4) P + 2π r³ (10 - 3π) / 12, with P the ellipse's perimeter, 65.455_337_534
+/// (Ramanujan: π (a + b) (1 + 3h / (10 + √(4 - 3h))), h = ((a - b) / (a + b))²).
+#[test]
+fn a_thickened_sheet_trimmed_by_an_ellipse_takes_a_round() {
+    use std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+    run(&mut s, "sketch.line", json!({"points": [[-24.537, 0], [24.537, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["l1"], "distance": 58.104, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [29.052, 0], "major": [42.052, 0], "minor_radius": 7.458}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [29.052, -23.31015, 0]}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": 2.095, "body_name": "P"}));
+    let edge = [37.023_724_194_556_76, 5.891_225_505_406_696, 0.0];
+    run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 0.4, "body": "P"}));
+    let r: f64 = 0.4;
+    let round = r * r * (1.0 - PI / 4.0) * 65.455_337_534 + 2.0 * PI * r * r * r * (10.0 - 3.0 * PI) / 12.0;
+    let exact = 2.095 * (58.104 * 49.074 - PI * 13.0 * 7.458) - round;
+    let volume = faces_volume(&mut s, "P").1;
+    assert!((volume - exact).abs() < 1e-6 * exact, "{volume} {exact}");
+}
+
+/// A control point spline that crosses itself between its two spans, drawn about x = `0` on the
+/// plane through `origin`. It is the cubic x = 5 (s³ − 3s), y = 5 s² for s in −3…3, its spans
+/// meeting at s = 0 (the control points are its blossoms at the knots). x(s) = x(−s) and x = 0
+/// give the crossing at s = ±√3, (0, 15). The loop between has area ∫ x dy =
+/// 50 ∫ (s⁴ − 3s²) ds over −√3…√3, in size 120 √3.
+///
+/// Returns the areas of the loop, of the region below the curve and outside the loop for
+/// x in ±40.625 (where s = ±2.5) and y from −10, and of the rest up to y = 50. Under one arm,
+/// from the crossing to s = 2.5, the area is ∫ (5s² + 10) (15s² − 15) ds = 75 ∫ (s⁴ + s² − 2) ds
+/// = 1480.468_75 − 60 √3; both arms give 2960.9375 − 120 √3, the loop included.
+fn looped_spline(s: &mut Session, origin: [f64; 3]) -> [f64; 3] {
+    run(s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+    run(s, "sketch.spline.control_point", json!({"points": [[-90, 45], [30, 15], [0, -15], [-30, 15], [90, 45]]}));
+    run(s, "sketch.finish", json!({}));
+    let lp = 120.0 * 3.0_f64.sqrt();
+    let below = 2960.9375 - 2.0 * lp;
+    [lp, below, 81.25 * 60.0 - below - lp]
+}
+
+fn face_areas(s: &mut Session, body: &str) -> Vec<f64> {
+    let faces = run(s, "model.faces", json!({"body": body}))["faces"].as_array().cloned().unwrap_or_default();
+    faces.iter().map(|f| f["area"].as_f64().unwrap_or(f64::NAN)).collect()
+}
+
+#[test]
+fn a_split_by_a_spline_that_crosses_itself_gives_the_loop_its_own_face() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-40.625, -10, 0], "length": 81.25, "width": 60, "height": 5, "body_name": "B"}));
+    let expected = looped_spline(&mut s, [0.0, 0.0, 0.0]);
+    run(&mut s, "solid.split_face", json!({"faces": [[0, -5, 5]], "body": "B", "sketch": "K"}));
+    let areas = face_areas(&mut s, "B");
+    assert_eq!(areas.len(), 8, "{areas:?}");
+    for want in expected {
+        assert!(areas.iter().any(|a| (a - want).abs() < 1e-3 * want), "{want} {areas:?}");
+    }
+}
+
+#[test]
+fn a_trim_by_a_spline_that_crosses_itself_keeps_the_loop_once() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [50, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["l1"], "distance": 81.25, "body_name": "B"}));
+    let [lp, below, _] = looped_spline(&mut s, [40.625, 0.0, 8.0]);
+    run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [78.625, 5, 0]}));
+    // The point is right of the arm running up to the right, so the loop, which the curve runs
+    // round the other way, is kept with the region below: two faces.
+    let areas = face_areas(&mut s, "B");
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    let kept: f64 = areas.iter().sum();
+    assert!((kept - below - lp).abs() < 1e-3 * kept, "{below} {lp} {areas:?}");
+}
+
+/// A cylinder's side split by two splines is cut span by span, and the offset of one piece adds
+/// exactly its area × (d + d² / 2R): d = 0.64 out from radius R = 18.2.
+#[test]
+fn a_cylinder_split_by_splines_offsets_a_piece_by_its_exact_volume() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [-13.8, 0, 0], "axis": "X", "radius": 18.2, "height": 27.6, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 23.2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+    run(
+        &mut s,
+        "sketch.spline.fit_point",
+        json!({"points": [
+            [-20.700000000000003, -5.748423290266235], [-17.94, -9.140549381793253],
+            [-15.180000000000003, 1.6021795152851515], [-12.420000000000002, -1.8692385528568307],
+            [-9.660000000000002, -7.095635908616796], [-6.9, -2.876598646016048],
+            [-4.140000000000001, -4.47563048967604], [-1.379999999999999, -10.184297426815172],
+            [1.379999999999999, -9.05143998795131], [4.139999999999997, -7.901410109496323],
+            [6.900000000000002, 3.1560892150970896], [9.660000000000004, 1.3245716618799919],
+            [12.420000000000002, -8.322212495069182], [15.18, 1.2827769805401599],
+            [17.940000000000005, -3.6422301539522928], [20.700000000000003, -4.518483644582165]
+        ]}),
+    );
+    run(
+        &mut s,
+        "sketch.spline.fit_point",
+        json!({"points": [
+            [-20.700000000000003, 9.393976709733767], [-17.94, 6.001850618206748],
+            [-15.180000000000003, 16.744579515285153], [-12.420000000000002, 13.27316144714317],
+            [-9.660000000000002, 8.046764091383206], [-6.9, 12.265801353983953],
+            [-4.140000000000001, 10.666769510323961], [-1.379999999999999, 4.958102573184829],
+            [1.379999999999999, 6.090960012048692], [4.139999999999997, 7.240989890503678],
+            [6.900000000000002, 18.298489215097092], [9.660000000000004, 16.466971661879995],
+            [12.420000000000002, 6.82018750493082], [15.18, 16.42517698054016],
+            [17.940000000000005, 11.500169846047708], [20.700000000000003, 10.623916355417837]
+        ]}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    let at = json!([0, -13.104000000000001, 12.630327945069357]);
+    run(&mut s, "solid.split_face", json!({"faces": [at], "body": "B", "sketch": "K"}));
+    let areas = face_areas(&mut s, "B");
+    let before = faces_volume(&mut s, "B").1;
+    run(&mut s, "solid.offset_face", json!({"body": "B", "faces": [at], "distance": 0.64}));
+    let added = faces_volume(&mut s, "B").1 - before;
+    let per_area = 0.64 + 0.64 * 0.64 / 36.4;
+    assert!(areas.iter().any(|a| (a * per_area - added).abs() < 2e-4 * added), "{added} {areas:?}");
 }
 
 /// A triangle of three lines on the top: by default each side is extended across the face; with
@@ -278,12 +529,18 @@ fn a_design_saved_before_finds_split_pieces_by_their_former_names() {
     let top = solidcraft_doc::naming::strip_piece(&name).to_string();
     let k = s.doc.features.iter().position(|f| f.name == "Raise").unwrap();
     // As an older build saved the Offset Face's pick: the disc by the top's bare name, in a file
-    // without the change that lets Offset Faces save a face's own name for all its pieces.
+    // without the change that lets Offset Faces save a face's own name for all its pieces: not named
+    // among its pending changes or, once format 99 has taken the change in, saved as format 98.
     let mut old: solidcraft_doc::Document = (*s.doc).clone();
     old.features[k].face_names = vec![top.clone()];
     let mut file: serde_json::Value = serde_json::from_str(&old.to_json()).unwrap();
-    if let Some(pending) = file.get_mut("format_pending").and_then(serde_json::Value::as_array_mut) {
-        pending.retain(|p| p != "offset-faces-whole-split-face");
+    let change = "offset-faces-whole-split-face";
+    match file.get_mut("format_pending").and_then(serde_json::Value::as_array_mut) {
+        Some(pending) if pending.iter().any(|p| p == change) => pending.retain(|p| p != change),
+        _ => {
+            file["format"] = json!(solidcraft_doc::format::format_string(98));
+            file.as_object_mut().unwrap().remove("format_pending");
+        }
     }
     let mut t = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
     t.refresh();
@@ -668,6 +925,26 @@ fn a_split_face_on_a_moved_part_saved_by_0_62_0_says_it_came_out_differently() {
     assert!(a.len() == 7 && close(a[5], 2400.0) && close(a[6], 3600.0), "{a:?}");
 }
 
+/// `split-face-3d-arc-short-end-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// sheet above split by its cross-section at z = 15, drawn as a 3D arc stopping 0.005 mm short of
+/// each straight edge, which left a 0.005 mm edge at each end (#37174). Rebuilt, the cut is one
+/// edge of 29 · 2 asin(20/29) = 44.139 mm: with the two straight edges cut in two and the two end
+/// arcs, 7 edges, none shorter than the 15 mm half of a side.
+#[test]
+fn a_3d_split_curve_saved_just_short_by_0_69_0_rebuilds_without_slivers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-face-3d-arc-short-end-0.69.0.sc");
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let mut rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    rebuilt.refresh();
+    let edges = run(&mut rebuilt, "model.edges", json!({"body": "Sheet"}))["edges"].as_array().cloned().unwrap_or_default();
+    let lengths: Vec<f64> = edges.iter().filter_map(|e| e["length"].as_f64()).collect();
+    assert_eq!(lengths.len(), 7, "{lengths:?}");
+    assert!(lengths.iter().all(|l| *l > 14.9), "{lengths:?}");
+    let cut = R * 2.0 * half();
+    assert_eq!(lengths.iter().filter(|l| close(**l, cut)).count(), 3, "{lengths:?}");
+}
+
 /// The areas of body `b`'s faces, smallest first.
 fn body_faces(s: &mut Session, b: &str) -> Vec<f64> {
     let f = run(s, "model.faces", json!({"body": b}));
@@ -846,4 +1123,55 @@ fn split_a_face_by_a_line_sketched_on_it() {
     let expected = 60.0 * 10.0 * 40.0;
     let volume = body["volume_mm3"].as_f64().unwrap();
     assert!((volume - expected).abs() < 1e-6 * expected, "{volume}");
+}
+
+/// A circle projected onto the front of a cylinder (radius 40, height 100) and used to split its
+/// side cuts the patch it lies on, ∫ 2 sqrt(15² − y²) · 40 / sqrt(1600 − y²) dy = 719.99 mm², and
+/// leaves the back whole (#37175). A direction given sweeps it through the back too, and so does
+/// a split saved before that (`swept_through`).
+#[test]
+fn a_projected_circle_splits_only_the_side_of_a_cylinder_it_lies_on() {
+    let split = |direction: Value| {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 40, "height": 100, "body_name": "Cyl"}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "L"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 50], "radius": 15}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        let onto = json!({"curves": [{"sketch": "L", "curve": "c1"}], "face": [-40, 0, 50], "body": "Cyl", "direction": "curve"});
+        run(&mut s, "sketch.project_to_surface", onto);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_face", json!({"faces": [[-40, 0, 50]], "body": "Cyl", "sketch": "P", "direction": direction}));
+        s
+    };
+    let patches = |s: &mut Session| -> Vec<f64> {
+        let f = run(s, "model.faces", json!({"body": "Cyl"}));
+        let small = |a: &f64| (a - 719.99).abs() < 1.0;
+        f["faces"].as_array().unwrap().iter().filter_map(|x| x["area"].as_f64()).filter(small).collect()
+    };
+    let mut s = split(Value::Null);
+    assert_eq!((faces_volume(&mut s, "Cyl").0, patches(&mut s).len()), (4, 1));
+    assert!(face_at(&s, "Cyl", [-40., 0., 50.]).1.ends_with(":split:in]"));
+    assert!(face_at(&s, "Cyl", [40., 0., 50.]).1.ends_with(":split:out]"));
+    let mut through = split(json!([1, 0, 0]));
+    assert_eq!((faces_volume(&mut through, "Cyl").0, patches(&mut through).len()), (5, 2));
+
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    doc["features"].as_array_mut().unwrap().iter_mut().rev().find(|f| f["type"] == "split_face").unwrap()["swept_through"] = Value::Bool(true);
+    let mut old = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    assert_eq!(patches(&mut old).len(), 2, "a split saved before keeps both patches");
+    // Edited it still does, until the edit gives it a direction and takes that away again.
+    let redefine = |s: &mut Session, direction: Value| {
+        let f = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let params = json!({"faces": [[-40, 0, 50]], "body": "Cyl", "sketch": "P", "direction": direction});
+        run(s, "timeline.redefine", json!({"feature": f, "command": "solid.split_face", "params": params}));
+    };
+    redefine(&mut old, Value::Null);
+    assert_eq!(patches(&mut old).len(), 2, "an edited old split keeps both patches");
+    redefine(&mut old, json!([1, 0, 0]));
+    assert_eq!(patches(&mut old).len(), 2);
+    redefine(&mut old, Value::Null);
+    assert_eq!(patches(&mut old).len(), 1);
+    redefine(&mut s, Value::Null);
+    assert_eq!(patches(&mut s).len(), 1, "a new split stays on its side");
 }

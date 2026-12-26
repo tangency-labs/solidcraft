@@ -1,0 +1,132 @@
+{
+  "case": "11377-offset-spring-outer-wall-3mm",
+  "area": "shell",
+  "sources": [
+    "tangency-labs/solidcraft#11377"
+  ],
+  "what": "One right-handed turn of square-section spring, r=9..11, z=-1..1 at +X, pitch 8. Offset the outer wall outwards by 3 mm. V = 2*pi*((11+d)^2 - 9^2): integrate the 2 mm high radial section over one turn, independently of pitch. The record lists the faces as: inner wall 0 and 1, start cap 2, upper flank 3 and 4, end cap 5, lower flank 6 and 7, outer wall 8 and 9. Both cylindrical half-turn faces are selected explicitly; the adapter regression picks this wall at their shared seam. Boundary area <2000 mm^2 times the existing 8e-4 mm construction certificate permits 1.6 mm^3; the original outer 2 mm case retains its tighter 0.8 mm^3 bound.",
+  "bodies": {},
+  "calls": [
+    {
+      "op": "screw_sweep",
+      "inputs": [],
+      "params": {
+        "profile": [
+          {
+            "line": {
+              "start": [
+                9,
+                0,
+                -1
+              ],
+              "end": [
+                11,
+                0,
+                -1
+              ]
+            }
+          },
+          {
+            "line": {
+              "start": [
+                11,
+                0,
+                -1
+              ],
+              "end": [
+                11,
+                0,
+                1
+              ]
+            }
+          },
+          {
+            "line": {
+              "start": [
+                11,
+                0,
+                1
+              ],
+              "end": [
+                9,
+                0,
+                1
+              ]
+            }
+          },
+          {
+            "line": {
+              "start": [
+                9,
+                0,
+                1
+              ],
+              "end": [
+                9,
+                0,
+                -1
+              ]
+            }
+          }
+        ],
+        "origin": [
+          0,
+          0,
+          0
+        ],
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "pitch": 8,
+        "turns": 1,
+        "tolerance": 0.0008
+      },
+      "outputs": [
+        "b1"
+      ]
+    },
+    {
+      "op": "offset_faces",
+      "inputs": [
+        "b1"
+      ],
+      "params": {
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "index": 8
+            },
+            {
+              "index": 9
+            }
+          ]
+        },
+        "distance": 3
+      },
+      "outputs": [
+        "b2"
+      ]
+    }
+  ],
+  "result": [
+    {
+      "body": "Spring",
+      "made": "b2"
+    }
+  ],
+  "expected": {
+    "source": "analytic",
+    "body_count": 1,
+    "volume_mm3": 722.5663103256525,
+    "tolerance": {
+      "abs_mm": 1.6
+    }
+  },
+  "operation_expressible": true,
+  "expressible": true,
+  "why_not": [],
+  "ungraded": []
+}

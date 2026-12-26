@@ -2,7 +2,8 @@
 
 use super::{
     BrepRead, ExportScope, ExportSpec, FormatReader, FormatSpec, ImportSpec, ImportTarget, Imported, MeshRead, ReadOptions, Role, SourceFile,
-    USD_GEOMETRY,
+    USD_GEOMETRY, WriteKind,
+    write::{Cadmpeg, FromDesign},
 };
 use crate::Result;
 
@@ -15,6 +16,7 @@ pub static FORMAT: FormatSpec = FormatSpec {
     label: "OpenUSD",
     extensions: &["usd", "usda", "usdc", "usdz"],
     role: Role::Artifact,
+    writes: &[&KIND],
     import: Some(ImportSpec {
         target: ImportTarget::Mesh,
         options: &[USD_GEOMETRY],
@@ -24,6 +26,30 @@ pub static FORMAT: FormatSpec = FormatSpec {
         reader: Some(&Reader),
     }),
     export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
+};
+
+pub(super) static KIND: WriteKind = WriteKind {
+    names: &["usd", "usda", "usdc", "usdz"],
+    reply: "Usd",
+    label: "OpenUSD",
+    extension: "usd",
+    takes: &[
+        "couplings",
+        "exact_brep",
+        "floating_base",
+        "follower_margin",
+        "images",
+        "link_names",
+        "name",
+        "physics",
+        "physics_scene",
+        "purpose",
+        "render_setup",
+        "visible_only",
+    ],
+    thumbnail: false,
+    writer: &FromDesign("usd (the file's extension picks its encoding; use file.export)"),
+    cadmpeg: Some(Cadmpeg::As(solidcraft_cadmpeg::Format::Usd)),
 };
 
 struct Reader;

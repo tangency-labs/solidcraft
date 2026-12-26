@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use solidcraft_doc::config::Column;
 use solidcraft_doc::expr::Kind;
+use solidcraft_doc::text_params::{self, TextParam};
 use solidcraft_doc::{Document, Feature, FeatureKind, Param, expr};
 
 use super::CommandSpec;
@@ -49,7 +50,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
          coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
          features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
-         design does not have. Also listed in omitted, having no step: drawings, notes, model annotations, welds, \
+         design does not have. Also listed in omitted, having no step: identification colours, drawings, notes, design notes, model annotations, welds, \
+         weld standard and symbol appearance, bodies excluded from mass, component mass overrides, joint dynamics, \
+         BOM types of placed parts, saved BOM item numbers, intended contacts, links from mirrored parts to their sources, \
          named selections, spur gear settings, collision shapes, edge display of bodies, construction plane sizes, \
          the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies",
     ),
@@ -341,6 +344,8 @@ fn has_edge_picks(kind: &FeatureKind) -> bool {
         | FeatureKind::Dogbone { edges, .. }
         | FeatureKind::SheetHem { edges, .. } => !edges.is_empty(),
         FeatureKind::SheetFlange { edges, .. } => !edges.is_empty(),
+        FeatureKind::SheetPath { .. } => true,
+        kind if kind.edge_path().is_some() => true,
         FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => {
             !references.is_empty()
         }
@@ -382,6 +387,12 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
                     }
                 }
             }
+            kind if need_edge_names && kind.edge_path().is_some() => {
+                let names = solidcraft_doc::edge_path_names(&s.doc, &st, f.component, kind);
+                if !names.is_empty() {
+                    f.edge_names = names;
+                }
+            }
             FeatureKind::SheetFlange { edges, body, .. } if need_edge_names => {
                 let points: Vec<_> = edges.iter().map(|e| e.point).collect();
                 let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(&points));
@@ -391,6 +402,12 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
             }
             FeatureKind::SheetHem { edges, body, .. } if need_edge_names => {
                 let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(edges));
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::SheetPath { edge, body, .. } if need_edge_names => {
+                let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, std::slice::from_ref(&edge.0));
                 if names.iter().any(|n| !n.is_empty()) {
                     f.edge_names = names;
                 }
@@ -449,6 +466,8 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
         if let Some(names) = names
             && names.iter().any(|n| !n.is_empty())
         {
+            f.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&st, &f.kind, &names);
+            f.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &st, &f.kind, &names, f.component);
             f.face_names = names;
         }
     }
@@ -596,8 +615,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         return Err(not_supported("bodies moved between components"));
     }
     let mut required_ns: BTreeSet<u64> = BTreeSet::new();
-    for p in doc.params.iter().filter(|p| !p.model) {
-        let Some(mut gid) = doc.user_parameter_groups.membership(&p.name) else { continue };
+    let numbers = doc.params.iter().filter(|p| !p.model).map(|p| &p.name);
+    for name in numbers.chain(doc.text_params.iter().map(|p| &p.name)) {
+        let Some(mut gid) = doc.user_parameter_groups.membership(name) else { continue };
         while let Ok(g) = doc.user_parameter_groups.group(gid) {
             if !g.namespace || !required_ns.insert(g.id) {
                 break;
@@ -607,6 +627,73 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         }
     }
     timeline_steps(doc, has_body, own, &required_ns, true)
+}
+
+// A new field must be reviewed here (#39404). "handled" includes fields used by
+// the header, steps or refusal checks, even when only partly reproduced. "reported"
+// has an omission check. "other" has no separate step or report.
+macro_rules! script_fields {
+    ($record:path,
+        handled: [$($handled:ident),* $(,)?],
+        reported: [$($reported:ident),* $(,)?],
+        other: [$($other:ident),* $(,)?],
+    ) => {
+        const _: fn(&$record) = |record| {
+            let $record { $($handled: _,)* $($reported: _,)* $($other: _,)* } = record;
+        };
+    };
+}
+
+script_fields! {
+    Document,
+    handled: [
+        name, format, format_pending, units, certify_geometry, metadata, params, text_params, user_parameter_groups,
+        features, marker, components, occurrences, assembly, sheet, plastic, parts, links, configs, favorites, param_comments,
+        materials, user_materials, body_components, body_offsets,
+    ],
+    reported: [
+        appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
+        browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
+        welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes,
+        edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, render,
+        bend_notes, plugin_screens, file_materials,
+    ],
+    other: [
+        // File, load, naming and allocation state.
+        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, kept_faces, joins_saved_as_one, body_name_log,
+        newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
+        // Additional weld and review records.
+        weld_bodies, weld_sequence, markup_images,
+    ],
+}
+script_fields! {
+    solidcraft_doc::joints::Assembly,
+    handled: [joints, origins, links],
+    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, studies, traces, exploded, item_numbers, mirrors],
+    other: [
+        // Grouped STEP imports and their clones contain nested components, which script export
+        // refuses before collecting omissions.
+        rigid_groups, poses,
+    ],
+}
+script_fields! {
+    solidcraft_doc::Component,
+    handled: [id, name, parent, metadata, properties, name_split],
+    reported: [identification_color, identification_color_index, physical_override],
+    other: [history_hidden],
+}
+script_fields! {
+    solidcraft_doc::Occurrence,
+    handled: [id, component, parent, name, transform, grounded],
+    reported: [bom_type],
+    other: [base_transform, expressed_moves],
+}
+script_fields! {
+    solidcraft_doc::joints::Joint,
+    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint],
+    reported: [captured, dynamics],
+    other: [base_values, base_exprs, starts_at, center_faces],
 }
 
 fn timeline_steps(
@@ -623,6 +710,7 @@ fn timeline_steps(
     let mut omitted = Vec::new();
     for (empty, what) in [
         (doc.appearances.is_empty(), "appearances (colours of bodies and faces)"),
+        (doc.identification.is_empty(), "identification colours (appearance.identification_color)"),
         (doc.canvases.is_empty(), "canvases (reference images)"),
         (doc.point_clouds.is_empty(), "point clouds"),
         (doc.print_faces.is_empty(), "print-face assignments (body.print_face)"),
@@ -633,11 +721,21 @@ fn timeline_steps(
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),
-        (doc.visibility.is_empty(), "hidden items and display opacity"),
+        (doc.visibility.is_empty() && doc.hidden_sketch_copies.is_empty(), "hidden items and display opacity"),
         (doc.drawings.is_empty(), "drawings"),
         (doc.notes.is_empty(), "notes (note.add)"),
+        (doc.design_notes.is_empty(), "design notes (design_notes.record)"),
         (doc.annotations.is_empty(), "model annotations"),
         (doc.welds.is_empty() && doc.weld_execution_class.is_none(), "welds"),
+        (doc.weld_standard.is_none(), "weld standard (weld.standard)"),
+        (doc.weld_symbol_look.is_none(), "weld symbol appearance (weld.symbol.look)"),
+        (doc.massless_bodies.is_empty(), "bodies excluded from mass (body.mass)"),
+        (doc.components.iter().all(|c| c.physical_override.is_none()), "component mass overrides (component.physical_override)"),
+        (doc.assembly.joints.iter().all(|j| j.dynamics.iter().all(Option::is_none)), "joint dynamics (joint.dynamics)"),
+        (doc.occurrences.iter().all(|o| o.bom_type.is_none()), "BOM types of placed parts (occurrence.bom_type)"),
+        (doc.assembly.item_numbers.is_empty(), "saved BOM item numbers (assembly.bom.item.set)"),
+        (doc.assembly.intended_contacts.is_empty(), "intended contacts (assembly.intended_contact.add)"),
+        (doc.assembly.mirrors.is_empty(), "links from mirrored parts to their sources (component.mirror)"),
         (doc.named_selections.is_empty(), "named selections"),
         (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
         (doc.collision_shapes.is_empty(), "collision shapes"),
@@ -828,6 +926,9 @@ fn timeline_steps(
     for (user, dep) in doc.param_graph() {
         dep_edges.entry(user).or_default().push(dep);
     }
+    for p in doc.text_params.iter().filter(|p| p.built) {
+        dep_edges.entry(p.name.clone()).or_default().extend(text_params::references(&p.text));
+    }
     let mut earliest_needed: BTreeMap<u64, usize> = BTreeMap::new();
     for (idx, (_, event)) in events.iter().enumerate() {
         let Event::Feature(f) = event else { continue };
@@ -879,10 +980,12 @@ fn timeline_steps(
         if !late.is_empty() {
             let mut staged = doc.clone();
             let mut restore = Vec::new();
-            for p in doc.params.iter().filter(|p| !p.model && doc.user_parameter_groups.membership(&p.name).is_some_and(|id| late.contains(&id))) {
+            let numbers = doc.params.iter().filter(|p| !p.model).map(|p| &p.name);
+            let names = numbers.chain(doc.text_params.iter().map(|p| &p.name));
+            for name in names.filter(|n| doc.user_parameter_groups.membership(n).is_some_and(|id| late.contains(&id))) {
                 let alias = staged.free_param_name(&format!("_p{}", restore.len()));
-                staged.rename_param(&p.name, &alias)?;
-                restore.push(step("parameters.rename", json!({"name":alias,"new_name":p.name})));
+                staged.rename_param(name, &alias)?;
+                restore.push(step("parameters.rename", json!({"name":alias,"new_name":name})));
             }
             let (mut steps, omissions) = timeline_steps(&staged, has_body, own, required_ns, false)?;
             steps.extend(restore);
@@ -895,26 +998,41 @@ fn timeline_steps(
     // has to let each one evaluate).
     let mut known: BTreeSet<String> = BTreeSet::new();
     let mut pending: Vec<&Param> = doc.params.iter().filter(|p| !p.model).collect();
-    let flush = |pending: &mut Vec<&Param>, known: &mut BTreeSet<String>, namespace_ids: &BTreeMap<u64, u64>, out: &mut Vec<Value>| {
-        while let Some(i) = pending.iter().position(|p| {
-            let ns_ready = doc
-                .user_parameter_groups
-                .membership(&p.name)
-                .filter(|gid| required_ns.contains(gid))
-                .is_none_or(|gid| namespace_ids.contains_key(&gid));
-            ns_ready && expr::references(&p.expr).iter().all(|r| known.contains(r))
-        }) {
-            let p = pending.remove(i);
-            let mut params = json!({"name": p.name, "expression": p.expr, "unit": p.unit});
-            if let Some(o) = params.as_object_mut() {
-                if !p.comment.is_empty() {
-                    o.insert("comment".into(), json!(p.comment));
-                }
-                if doc.favorites.contains(&p.name) {
-                    o.insert("favorite".into(), json!(true));
-                }
+    let mut texts: Vec<&TextParam> = doc.text_params.iter().collect();
+    let ns_ready = |name: &str, namespace_ids: &BTreeMap<u64, u64>| {
+        doc.user_parameter_groups.membership(name).filter(|gid| required_ns.contains(gid)).is_none_or(|gid| namespace_ids.contains_key(&gid))
+    };
+    let add = |name: &str, expression: &str, unit: &str, comment: &str| {
+        let mut params = json!({"name": name, "expression": expression, "unit": unit});
+        if let Some(o) = params.as_object_mut() {
+            if !comment.is_empty() {
+                o.insert("comment".into(), json!(comment));
             }
-            out.push(step("parameters.add", params));
+            if doc.favorites.contains(name) {
+                o.insert("favorite".into(), json!(true));
+            }
+        }
+        step("parameters.add", params)
+    };
+    let flush = |pending: &mut Vec<&Param>,
+                 texts: &mut Vec<&TextParam>,
+                 known: &mut BTreeSet<String>,
+                 namespace_ids: &BTreeMap<u64, u64>,
+                 out: &mut Vec<Value>| {
+        while let Some(i) =
+            pending.iter().position(|p| ns_ready(&p.name, namespace_ids) && expr::references(&p.expr).iter().all(|r| known.contains(r)))
+        {
+            let p = pending.remove(i);
+            out.push(add(&p.name, &p.expr, &p.unit, &p.comment));
+            known.insert(p.name.clone());
+        }
+        // Text parameters read numbers and each other, never the other way round.
+        while let Some(i) = texts
+            .iter()
+            .position(|p| ns_ready(&p.name, namespace_ids) && (!p.built || text_params::references(&p.text).iter().all(|r| known.contains(r))))
+        {
+            let p = texts.remove(i);
+            out.push(add(&p.name, &text_params::exported(&p.text, p.built), text_params::TEXT_UNIT, &p.comment));
             known.insert(p.name.clone());
         }
     };
@@ -985,7 +1103,7 @@ fn timeline_steps(
         match event {
             Event::Feature(f) => {
                 sim_next = sim_next.max(f.id.saturating_add(1));
-                flush(&mut pending, &mut known, &namespace_ids, &mut out);
+                flush(&mut pending, &mut texts, &mut known, &namespace_ids, &mut out);
                 // The feature keeps its id; its references follow the items to
                 // the ids the replay gives them.
                 let mut feature = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -1157,12 +1275,17 @@ fn timeline_steps(
     for g in &req_tree {
         emit_namespace(g, &mut sim_next, &mut namespace_ids, &mut used_ns_ids, &mut out);
     }
-    flush(&mut pending, &mut known, &namespace_ids, &mut out);
+    flush(&mut pending, &mut texts, &mut known, &namespace_ids, &mut out);
     if let Some(p) = pending.first() {
         return Err(EngineError::Other(format!(
             "parameter `{}` refers to a parameter this design does not define (or to itself): fix it before exporting a script",
             p.name
         )));
+    }
+
+    if !texts.is_empty() {
+        let names: Vec<&str> = texts.iter().map(|p| p.name.as_str()).collect();
+        omitted.push(format!("text parameters built from a parameter the script does not create ({})", names.join(", ")));
     }
 
     // ---- assembly: named origins, joints, motion links ----
@@ -1308,7 +1431,11 @@ fn timeline_steps(
                 let angle_b = jb.kind.is_angle(link.ib);
                 let scale = unit(angle_b) / unit(angle_a);
                 o.insert("ratio".into(), json!(link.ratio / scale));
-                if link.offset != 0.0 {
+                // An offset typed as an expression travels as it was typed, whatever it comes to
+                // now, so the replayed link follows its parameters too.
+                if let Some(e) = &link.offset_expr {
+                    o.insert("offset".into(), json!(e));
+                } else if link.offset != 0.0 {
                     if angle_b {
                         o.insert("offset".into(), json!(link.offset.to_degrees()));
                     } else {
@@ -1343,7 +1470,8 @@ fn timeline_steps(
     for (name, comment) in &doc.param_comments {
         out.push(step("parameters.comment", json!({"name": name, "comment": comment})));
     }
-    let users: BTreeSet<&str> = doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+    let users: BTreeSet<&str> =
+        doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).chain(doc.text_params.iter().map(|p| p.name.as_str())).collect();
     for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str())) {
         out.push(step("parameters.favorite", json!({"name": name, "favorite": true})));
     }
@@ -1371,7 +1499,10 @@ fn timeline_steps(
 
     // The configuration table, once the features, parameters and bodies its columns name exist.
     if !doc.configs.is_empty() {
-        match config_steps(doc, has_body, &mut omitted) {
+        // A text parameter the script left out (it reads a parameter the script does not create)
+        // is no column for a replay to configure.
+        let left_out: Vec<&str> = texts.iter().map(|p| p.name.as_str()).collect();
+        match config_steps(doc, has_body, &left_out, &mut omitted) {
             Ok(steps) => out.extend(steps),
             Err(why) => omitted.push(format!("configurations ({why})")),
         }
@@ -1387,16 +1518,22 @@ fn timeline_steps(
 /// active row. Row ids are not kept (a row is found by its name). `Err` says why the table
 /// can't be written, and then none of it is: a replay that stops at one of its steps is worse
 /// than a table listed as left out.
-fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut Vec<String>) -> std::result::Result<Vec<Value>, String> {
+fn config_steps(
+    doc: &Document,
+    has_body: &dyn Fn(&str) -> bool,
+    left_out_texts: &[&str],
+    omitted: &mut Vec<String>,
+) -> std::result::Result<Vec<Value>, String> {
     let table = &doc.configs;
     let mut out = Vec::new();
-    // The parameters the script creates: the design's own and the inputs the features name. Text
-    // parameters are not among them.
+    // The parameters the script creates: the design's own, the inputs the features name, and the
+    // text parameters.
     let known = doc.all_param_exprs();
     for column in &table.columns {
         let params = match column {
             Column::Param(name) => {
-                if !known.iter().any(|(known, _, _)| known == name) {
+                let text = doc.text_param(name).is_some() && !left_out_texts.contains(&name.as_str());
+                if !known.iter().any(|(known, _, _)| known == name) && !text {
                     return Err(format!("a column for parameter `{name}`, which the script does not create"));
                 }
                 json!({"param": name})
@@ -1427,6 +1564,7 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
             Column::ComponentAppearance(_) | Column::FaceAppearance(_) => return Err("component or face appearance columns".into()),
             Column::SuppressOccurrence(_) => return Err("occurrence suppression columns".into()),
             Column::SuppressFolder(_) => return Err("timeline folder suppression columns".into()),
+            Column::SuppressWeld(_) => return Err("weld suppression columns".into()),
         };
         out.push(step("config.column", params));
     }

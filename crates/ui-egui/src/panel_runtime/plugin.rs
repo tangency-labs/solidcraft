@@ -21,6 +21,8 @@ pub(super) const MAX_DEFAULT_HEIGHT: f32 = 1200.0;
 struct Snapshot {
     panels: BTreeMap<String, PanelSnapshot>,
     images: BTreeMap<String, BTreeMap<String, String>>,
+    /// Each plugin's package folder, for the pictures its kit controls show.
+    folders: BTreeMap<String, String>,
     actions: VecDeque<QueuedAction>,
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
@@ -198,6 +200,7 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         snapshot.run_failures.clone_from(&app.session.plugin_state.run_failures);
         snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
         snapshot.images.clear();
+        snapshot.folders.clone_from(&app.session.plugin_state.packages);
         for plugin in app.plugin_menu.listed.iter().chain(crate::plugin_slots::discovered_plugins(app)) {
             if !plugin.images.is_empty() && snapshot.panels.values().any(|panel| panel.plugin == plugin.id) {
                 snapshot.images.insert(plugin.id.clone(), plugin.images.clone());
@@ -444,6 +447,8 @@ impl PanelController for PluginController {
         }
         let units = panel.units.as_str();
         let images = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.images.get(&panel.plugin).cloned());
+        let folder = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.folders.get(&panel.plugin).cloned());
+        ui.ctx().data_mut(|data| data.insert_temp(folder_id(&panel.plugin), folder));
         let mut events = Vec::new();
         ui.push_id((&context.workspace.0, &self.id), |ui| {
             draw_with_images(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0);
@@ -758,9 +763,15 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
     use crate::ui_kit::plugin_ui;
     let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
     let data = |path: &str| panel.data.get(path).map(ui_value_json);
-    let host = plugin_ui::Host { prefix: &prefix, data: &data };
+    let pictures = ui.ctx().data(|data| data.get_temp::<Option<String>>(folder_id(&panel.plugin))).flatten().map(|folder| {
+        let folder = std::path::PathBuf::from(folder);
+        let approval = panel.approval.clone();
+        let read = move |ctx: &egui::Context, path: &str| crate::plugin_images::panel_picture(ctx, &folder, &approval, path);
+        std::sync::Arc::new(read) as plugin_ui::Pictures
+    });
+    let host = plugin_ui::Host { prefix: &prefix, data: &data, pictures };
     // Every `on_*` prop was checked against the manifest's command entries at install.
-    match plugin_ui::draw(ui, &controls.root, &host, &|_| true) {
+    match plugin_ui::draw(ui, &controls.root, panel.ui_version, &host, &|_| true) {
         Ok(fired) => {
             for fired in fired {
                 let (kind, row) = match fired.kind {
@@ -783,6 +794,10 @@ fn kit_controls(ui: &mut egui::Ui, panel: &PanelSnapshot, controls: &model::Cont
             ui.label(tr!("ui.plugin_panel_newer"));
         }
     }
+}
+
+fn folder_id(plugin: &str) -> egui::Id {
+    egui::Id::unique(("plugin-folder", plugin))
 }
 
 fn ui_value_json(value: &model::UiValue) -> serde_json::Value {

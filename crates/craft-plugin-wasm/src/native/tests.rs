@@ -20,6 +20,8 @@ struct App {
     no_design: bool,
     fail_commit: bool,
     unchanged_at_commit: Option<PathBuf>,
+    /// Each path `hidden_beside_import` was asked about.
+    hidden_asked: std::cell::RefCell<Vec<PathBuf>>,
     /// The sensitive group `app.write` is in, and the groups the user granted.
     write_group: Option<String>,
     groups: BTreeSet<String>,
@@ -47,6 +49,10 @@ struct App {
     reply_bytes: usize,
 }
 impl PluginHost for App {
+    fn hidden_beside_import(&self, _: &Path, relative: &Path) -> bool {
+        self.hidden_asked.borrow_mut().push(relative.to_path_buf());
+        relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    }
     fn time_limit_clock_stopped(&self) -> bool {
         !self.real_clock
     }
@@ -885,6 +891,42 @@ fn dialog_hook_loops_traps_and_edit_attempts_stop_without_changing_the_host() {
         assert_eq!(serde_json::to_value(&error).unwrap()["kind"], expected, "{error}");
         assert_eq!(host.value, 0);
     }
+}
+
+/// #31381: a dialog hook's fuel is the fuel its entry asks for, within the host ceiling, and not
+/// a fixed 10,000,000 that no setting reaches. A stop then names a budget that Max plugin fuel or
+/// an approved request can raise, as the stop's own message says.
+#[test]
+fn dialog_hook_fuel_follows_its_request_and_the_ceiling() {
+    let bytes = dialog_component("0.2.0", "(loop $forever br $forever)", "{}");
+    let mut manifest = hook_manifest();
+    manifest.runtime.as_mut().unwrap().limits.fuel = 12_000_000;
+    let (_, result) = crate::dialog_fields(App::default(), &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "fuel".into(), allowed: 12_000_000 });
+    // The ceiling still holds it: 12,000,000 asked, 77 allowed by the host.
+    let (_, result) = crate::dialog_fields(
+        App::default(),
+        &manifest,
+        &bytes,
+        "make",
+        &json!({}),
+        craft_plugin::HostLimits { max_fuel: 77, ..craft_plugin::HostLimits::default() },
+    );
+    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "fuel".into(), allowed: 77 });
+}
+
+#[test]
+fn a_job_entrys_dialog_hook_stops_at_the_dialog_deadline() {
+    let bytes = dialog_component("0.2.0", "(loop $forever br $forever)", "{}");
+    let mut manifest = hook_manifest();
+    manifest.runtime.as_mut().unwrap().entries[0].job = true;
+    manifest.runtime.as_mut().unwrap().limits.deadline_ms = 5000;
+    manifest.runtime.as_mut().unwrap().limits.fuel = u64::MAX / 2;
+    // A job entry alone runs up to the job deadline (600 s by default); its dialog hook must
+    // still stop at the dialog deadline of 250 ms.
+    let (_, result) =
+        crate::dialog_fields(App { real_clock: true, ..App::default() }, &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "deadline_ms".into(), allowed: 250 });
 }
 
 #[test]
@@ -1912,6 +1954,55 @@ fn a_write_into_a_missing_sub_folder_makes_it_and_a_discarded_run_removes_it_aga
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// #40445: a file written to a granted folder on a network share is put in place, in a new
+/// sub-folder and over an older file too, and a run that doesn't publish leaves nothing there.
+/// The share is this computer's own `\\localhost\C$`, which only an administrator can open: where
+/// it can't be opened there is nothing to test.
+#[test]
+#[cfg(windows)]
+fn a_file_written_to_a_network_share_is_published() {
+    use files::Host;
+    let local = std::env::temp_dir().join(format!("craft-plugin-share-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&local).unwrap();
+    let share = PathBuf::from(format!(r"\\localhost\{}", local.to_string_lossy().replacen(':', "$", 1)));
+    if !share.is_dir() {
+        std::fs::remove_dir_all(local).unwrap();
+        return;
+    }
+    let granted = || {
+        let mut host = state(App::default());
+        let dir = Dir::open_ambient_dir(&share, cap_std::ambient_authority()).unwrap();
+        host.folders.insert("exports".into(), Folder { dir, path: share.clone(), read: true, write: true });
+        host
+    };
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(&local).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    for text in [b"first".to_vec(), b"second".to_vec()] {
+        let mut host = granted();
+        for path in ["part.3mf", "New/Deeper/part.3mf"] {
+            host.write_file("exports".into(), path.into(), b"replaced before it is published".to_vec()).unwrap();
+            host.write_file("exports".into(), path.into(), text.clone()).unwrap();
+        }
+        host.publish_writes().unwrap();
+        host.discard_writes();
+        for path in ["part.3mf", "New/Deeper/part.3mf"] {
+            assert_eq!(std::fs::read(local.join(path)).unwrap(), text, "{path}");
+        }
+        assert_eq!(std::fs::read_dir(local.join("New/Deeper")).unwrap().count(), 1, "no temporary file is left");
+        assert_eq!(names(), ["New", "part.3mf"], "no temporary file is left");
+    }
+    let mut host = granted();
+    host.write_file("exports".into(), "Other/part.3mf".into(), b"dropped".to_vec()).unwrap();
+    assert_eq!(names(), ["New", "Other", "part.3mf"]);
+    host.discard_writes();
+    assert_eq!(names(), ["New", "part.3mf"]);
+    drop(host);
+    std::fs::remove_dir_all(local).unwrap();
+}
+
 #[test]
 #[cfg(unix)]
 fn a_link_in_the_middle_of_a_new_folder_path_is_refused_before_anything_is_made() {
@@ -2752,6 +2843,7 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     let mut importing = make();
     importing.import = Some(ImportState {
         dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+        folder: root.clone(),
         dialog: None,
         name: "Part.BIN".into(),
         input_folder: true,
@@ -2783,6 +2875,17 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     {
         std::os::unix::fs::symlink(root.join("Part.BIN"), root.join("linked")).unwrap();
         assert!(make().read("library".into(), "linked".into(), 0, 1).is_err());
+        // A link beside the import is refused before the host, which may follow it, sees the path.
+        std::os::unix::fs::symlink(root.join("parts"), root.join("linked-parts")).unwrap();
+        source::Host::size(&mut importing, "parts/sub.bin".into()).unwrap();
+        assert_eq!(importing.host.hidden_asked.borrow().last().unwrap(), Path::new("parts/sub.bin"));
+        importing.host.hidden_asked.borrow_mut().clear();
+        for path in ["linked", "linked-parts/sub.bin"] {
+            importing.failed = None;
+            let refused = source::Host::size(&mut importing, path.into()).unwrap_err();
+            assert!(format!("{refused:?}").contains("links are not followed"), "{path}: {refused:?}");
+        }
+        assert!(importing.host.hidden_asked.borrow().is_empty());
     }
     // Each state keeps the folder open, and Windows refuses to delete an open folder (os error 32).
     drop((allowed, edge, importing, exhausted, cancelled));

@@ -256,6 +256,9 @@ fn b_spline_of(curve: Curve) -> Result<BSplineCurve> {
     }
 }
 
+/// A trim's control point: its parameters and its weight (1 for a non-rational trim).
+type TrimPoint = ([f64; 2], f64);
+
 /// Not upstream (Forms QA's join: a Form's corner patch collapsed to a point at `u = 0`, its
 /// rim edge along `v = 1`): a drop of an edge that ends on a singular side of its surface
 /// gives that end a parameter along the side that is free, since every point of the side is
@@ -264,14 +267,35 @@ fn b_spline_of(curve: Curve) -> Result<BSplineCurve> {
 /// edge's own `v = 1`: a trim whose first two control points coincide, with a cusp, which the
 /// check refuses (`SmBSplineCurve` tests 3 and 13) though its image on the face is the edge.
 ///
-/// At each end of `uv` that lies on a singular side, the control points on that side are put
-/// on the straight line from the side, at the free parameter of the first control point off
-/// it, to that control point, evenly: the trim runs straight into the pole, along the
-/// direction it leaves it in, as `eval::pcurve` takes a pole's parameter from the nearest
-/// point where it is defined. The control points off the side are left as they are. The
-/// straightened trim is kept only where its image on the face is proved within `accept` of
-/// the edge curve `curve` over `edge` ([`trim_distance_bound`]); otherwise, and for any trim
-/// that ends on no singular side, `uv` is returned unchanged.
+/// Each end of `uv` that lies on a singular side is given one new course into the pole, chosen
+/// from the trim's shape there, before anything is measured:
+///
+/// 1. **The meridian's.** The trim's own point at the end of its end span and every control point
+///    after it lie on one iso-line that runs into the pole, and the end span strays from it: the
+///    edge is that meridian, and the end span takes its parameter ([`meridian_strayed_from`]). The
+///    first control point off the side is no guide here. A vertex whose stored point is a rounding
+///    off the pole has an arbitrary parameter there, and so has the fit's tangent from it: far
+///    from the origin that took a corner ball's trim from `u = -0.5` at the pole through a control
+///    point at `u = 41.9`, out of a surface that ends at `u = 3.05`, where the edge is the meridian
+///    `u = 0`, and another's from `u = 0` through a control point at `u = 0.02`, inside the surface
+///    but 2e-5 off a 0.028 arc (solidcraft#32235).
+/// 2. **A straight one**, of an end with no such meridian: the control points on the side are put
+///    on the straight line from the side, at the free parameter of the first control point off it,
+///    to that control point, evenly. So the trim runs straight into the pole, along the direction
+///    it leaves it in, as `eval::pcurve` takes a pole's parameter from the nearest point where it
+///    is defined.
+///
+/// The control points off the side, and off the end span, are left as they are. The first course
+/// is taken at a side collapsed within the surface's tolerance as at an exactly singular one: the
+/// pole's stored points are a rounding apart there, 3e-11 at 2e5. The second is taken at such a
+/// side only where the trim's first two control points coincide on it, since the check refuses
+/// that trim whatever its image is (solidcraft#32235, one that ran down `u = 1` to 5e-4 off the pole
+/// and jumped to `u = 0`).
+///
+/// The new trim is kept only where its image on the face is proved within `accept` of the edge
+/// curve `curve` over `edge` ([`trim_distance_bound`]). Where that is not proved, whether the trim
+/// is off the edge or the proof ran out of its budget, and for a trim that ends on no such side,
+/// `uv` is returned unchanged.
 ///
 /// [`trim_distance_bound`]: crate::query::curve_surface_gap::polynomial_pieces::trim_distance_bound
 ///
@@ -289,7 +313,9 @@ fn straighten_pole_ends(
 ) -> Result<Curve> {
     use crate::nurbs::math::NOW;
     use crate::surface::surface::p5::{SS_UMAX, SS_UMIN, SS_UNKNOWN, SS_VMAX, SS_VMIN};
-    let sides = u64::from(surface.get_singularities(k, false, false)?.singular);
+    let found = surface.get_singularities(k, false, false)?;
+    let exact = u64::from(found.singular);
+    let sides = exact | u64::from(found.approx_singular);
     if sides == 0 || sides & SS_UNKNOWN != 0 {
         return Ok(uv);
     }
@@ -310,20 +336,23 @@ fn straighten_pole_ends(
         1e-9 * (1.0 + u.length().abs()),
         1e-9 * (1.0 + v.length().abs()),
     ];
-    // each singular side: the parameter it fixes (0 = u, 1 = v) and its value
-    let singular: Vec<(usize, f64)> = [
-        (SS_UMIN, 0, u.min()),
-        (SS_UMAX, 0, u.max()),
-        (SS_VMIN, 1, v.min()),
-        (SS_VMAX, 1, v.max()),
-    ]
-    .into_iter()
-    .filter(|&(bit, _, _)| sides & bit != 0)
-    .map(|(_, axis, at)| (axis, at))
-    .collect();
+    // each side of a set: the parameter it fixes (0 = u, 1 = v) and its value
+    let of = |set: u64| -> Vec<(usize, f64)> {
+        [
+            (SS_UMIN, 0, u.min()),
+            (SS_UMAX, 0, u.max()),
+            (SS_VMIN, 1, v.min()),
+            (SS_VMAX, 1, v.max()),
+        ]
+        .into_iter()
+        .filter(|&(bit, _, _)| set & bit != 0)
+        .map(|(_, axis, at)| (axis, at))
+        .collect()
+    };
+    let (singular, collapsed) = (of(exact), of(sides));
     let cpts = trim.control_points()?;
     // each control point's parameters and weight (1 for a non-rational trim)
-    let mut points: Vec<([f64; 2], f64)> = Vec::new();
+    let mut points: Vec<TrimPoint> = Vec::new();
     for c in cpts {
         let (w, scale) = if c.w == NOW { (1.0, 1.0) } else { (c.w, c.w) };
         points.push(([c.x / scale, c.y / scale], w));
@@ -332,6 +361,10 @@ fn straighten_pole_ends(
     if n < 2 {
         return Ok(uv);
     }
+    // a distance the proof below does not resolve
+    let floor = accept / 100.0;
+    let degree = trim.degree()?;
+    let ranges = [[u.min(), u.max()], [v.min(), v.max()]];
     let mut moved = points.clone();
     let mut changed = false;
     for from_start in [true, false] {
@@ -339,7 +372,26 @@ fn straighten_pole_ends(
         let Some(&(first, _)) = points.get(index(0)) else {
             return Ok(uv);
         };
-        let Some(&(axis, at)) = singular.iter().find(|&&(axis, at)| {
+        let stacked = points.get(index(1)).is_some_and(|(second, _)| {
+            let apart = first.iter().zip(second).map(|(a, b)| (a - b).abs());
+            apart.zip(eps).all(|(d, e)| d <= e)
+        });
+        if !stacked {
+            let meridian = meridian_strayed_from(
+                k, surface, trim, &points, &collapsed, ranges, eps, floor, from_start,
+            )?;
+            if let Some((free, at)) = meridian {
+                for i in 0..degree {
+                    if let Some(x) = moved.get_mut(index(i)).and_then(|p| p.0.get_mut(free)) {
+                        *x = at;
+                    }
+                }
+                changed = true;
+                continue;
+            }
+        }
+        let ends_on = if stacked { &collapsed } else { &singular };
+        let Some(&(axis, at)) = ends_on.iter().find(|&&(axis, at)| {
             first
                 .get(axis)
                 .zip(eps.get(axis))
@@ -397,8 +449,8 @@ fn straighten_pole_ends(
         return Ok(uv);
     }
     let rational = cpts.iter().any(|c| c.w != NOW);
-    let straightened = with_control_points(trim, &moved, rational)?;
     let own = uv.natural_interval();
+    let straightened = with_control_points(trim, &moved, rational)?;
     let gap = crate::query::curve_surface_gap::polynomial_pieces::trim_distance_bound(
         k,
         &edge_nurb,
@@ -406,14 +458,128 @@ fn straighten_pole_ends(
         &straightened,
         [own.min(), own.max()],
         surface,
-        accept / 100.0,
+        floor,
         accept,
     )?;
-    Ok(if gap.is_some_and(|g| g <= accept) {
-        Curve::from(straightened)
+    if gap.is_some_and(|g| g <= accept) {
+        Ok(Curve::from(straightened))
     } else {
-        uv
-    })
+        Ok(uv)
+    }
+}
+
+/// The meridian the trim `trim` (its control points `points`) runs into a pole along, at its
+/// start or its end (`from_start`), where its end span strays from it: the free parameter's index
+/// (0 = u, 1 = v) and its value, the one the trim has at the end of that span, the first point of
+/// it that is both on the curve and off the pole.
+///
+/// `singular` holds the collapsed sides, each the parameter it fixes and its value. The edge is
+/// taken for a meridian where that point and every control point after it (less the other end's
+/// span, if that ends on a collapsed side too), two at least, are on the surface within `within` of the
+/// iso-line at that value. The end span strays where one of its control points is out of the
+/// surface's domain (`ranges`), or lies more than `within` from the iso-line at the span's own
+/// end, where the iso-lines are farthest apart over the span. `None` where the end is on no
+/// collapsed side, where the span's other points are on the side as well, where the curve has no
+/// point of its own there (the knot is not full) or one outside the domain, and where the edge is
+/// no meridian or the span does not stray.
+///
+/// # Errors
+///
+/// Those of reading the trim's degree and knots and of evaluating the surface.
+#[allow(clippy::too_many_arguments)]
+fn meridian_strayed_from(
+    k: &Kernel,
+    surface: &Surface,
+    trim: &BSplineCurve,
+    points: &[TrimPoint],
+    singular: &[(usize, f64)],
+    ranges: [[f64; 2]; 2],
+    eps: [f64; 2],
+    within: f64,
+    from_start: bool,
+) -> Result<Option<(usize, f64)>> {
+    let degree = trim.degree()?;
+    let (_, multiplicities) = trim.knots(None)?;
+    let (n, knots) = (points.len(), multiplicities.len());
+    if n <= degree || knots < 3 {
+        return Ok(None);
+    }
+    let index = |i: usize| if from_start { i } else { n - 1 - i };
+    let full = multiplicities
+        .get(if from_start { 1 } else { knots - 2 })
+        .is_some_and(|&m| m >= degree);
+    let (Some(&(first, _)), Some(&(own, _)), Some(&(last, _))) = (
+        points.get(index(0)),
+        points.get(index(degree)),
+        points.get(index(n - 1)),
+    ) else {
+        return Ok(None);
+    };
+    let on = |p: [f64; 2], &(axis, at): &(usize, f64)| {
+        p.get(axis)
+            .zip(eps.get(axis))
+            .is_some_and(|(x, e)| (x - at).abs() <= *e)
+    };
+    let Some(side) = singular.iter().find(|side| on(first, side)) else {
+        return Ok(None);
+    };
+    let free = 1 - side.0;
+    let (Some(&at), Some(&[lo, hi]), Some(&tol)) = (own.get(free), ranges.get(free), eps.get(free))
+    else {
+        return Ok(None);
+    };
+    let outside = |x: f64| x < lo - tol || x > hi + tol;
+    // only the end itself is on the side: a span whose own point is there has no parameter
+    let apart = (1..=degree).all(|i| points.get(index(i)).is_some_and(|p| !on(p.0, side)));
+    if !full || !apart || outside(at) {
+        return Ok(None);
+    }
+    // whether the point at `p` is within `within` of the iso-line's at the same distance from
+    // the pole
+    let on_meridian = |p: [f64; 2]| -> Result<bool> {
+        let mut q = p;
+        if let Some(x) = q.get_mut(free) {
+            *x = at;
+        }
+        if q == p {
+            return Ok(true);
+        }
+        let there = |p: [f64; 2]| surface.evaluate_point(k, Point2::new(p[0], p[1]));
+        Ok((there(p)? - there(q)?).length() <= within)
+    };
+    let mut strays = false;
+    for i in 0..degree {
+        let (Some(&(p, _)), mut at_the_end) = (points.get(index(i)), own) else {
+            return Ok(None);
+        };
+        let Some(&x) = p.get(free) else {
+            return Ok(None);
+        };
+        if let Some(y) = at_the_end.get_mut(free) {
+            *y = x;
+        }
+        strays = strays || outside(x) || !on_meridian(at_the_end)?;
+    }
+    if !strays {
+        return Ok(None);
+    }
+    let other = if singular.iter().any(|side| on(last, side)) {
+        degree
+    } else {
+        0
+    };
+    if n < degree + other + 2 {
+        return Ok(None);
+    }
+    for i in degree..n - other {
+        let Some(&(p, _)) = points.get(index(i)) else {
+            return Ok(None);
+        };
+        if p.get(free).is_none_or(|&x| outside(x)) || !on_meridian(p)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((free, at)))
 }
 
 /// `trim` with its control points at `moved` (parameters and weight each, in order), for
@@ -822,6 +988,7 @@ fn uv_drop_key(
     d.f64(fit_tol);
     d.f64(accept);
     d.bool(want_deviation);
+    d.bool(k.contact_readings().poles().reading() == crate::kernel::PoleReading::ByDerivatives);
     surface.eval_content(&mut d)?;
     match face_zone_tol {
         Some(tol) => {
@@ -1258,6 +1425,8 @@ fn create_uv_trim_curve_fitted(
         }
         // whether the first `DropCurve` made one curve, the drop the memo keeps
         let mut one_first_drop = false;
+        // (a drop that read a point beside a pole is not kept: a hit would not count it)
+        let beside_poles = k.contact_readings().poles().beside();
 
         // (not upstream: the fit tolerance, [`fit_tolerance`], for the edge tolerance)
         let mut zone_tol = fit_tol;
@@ -1543,6 +1712,7 @@ fn create_uv_trim_curve_fitted(
                 // trim was proved at the tolerance its key names (the edge's, not raised since)
                 if let Some(key) = memo_key
                     .filter(|_| ii == 0 && one_first_drop && !attached && accept == memo_accept)
+                    .filter(|_| k.contact_readings().poles().beside() == beside_poles)
                 {
                     k.caches
                         .uv_drop_memo
@@ -2778,6 +2948,50 @@ fn refit_raising_trim(
     })
 }
 
+/// Not upstream: the knots an edge's curve may have before the proof of a new trim's distance from
+/// it ([`trim_raise_distance`]) is held to a budget of pieces.
+const LONG_EDGE_KNOTS: usize = 4_096;
+
+/// Not upstream: the knots an edge may have before its trims are sampled, not proved, where a
+/// file's import sews a part that [`has_very_long_edges`]. The import cuts a long edge where
+/// others end on it, so its pieces are shorter than [`LONG_EDGE_KNOTS`], and there are many.
+const SEWN_EDGE_KNOTS: usize = 256;
+
+/// Not upstream: the knots the edges longer than [`SEWN_EDGE_KNOTS`] may have between them before
+/// a part [`has_very_long_edges`].
+const SEWN_PART_KNOTS: usize = 16_384;
+
+/// Not upstream: how many knots edge `e`'s curve has, 0 for one that is no B-spline.
+fn edge_knots(b: &Brep, e: EdgeId) -> Result<usize> {
+    let Some(CurveKind::BSpline(rail)) = b.edge(e)?.curve.as_ref().map(Curve::kind) else {
+        return Ok(0);
+    };
+    Ok(rail.gw_nurb().map_or(0, |net| net.knots().len()))
+}
+
+/// Not upstream (tangency-labs/solidcraft#37409): whether `b` has an edge of more than 4,096 knots,
+/// or edges of more than 256 with more than 16,384 between them: proving how far each of their
+/// trims lies from them, each time a sewing asks, takes most of the time a file takes to open.
+///
+/// # Errors
+///
+/// A dangling edge id.
+pub fn has_very_long_edges(b: &Brep) -> Result<bool> {
+    let knots: Vec<usize> = b
+        .edge_list()
+        .iter()
+        .map(|&e| edge_knots(b, e))
+        .collect::<Result<_>>()?;
+    Ok(are_very_long(&knots))
+}
+
+/// Not upstream: [`has_very_long_edges`] of edges with these many knots.
+fn are_very_long(knots: &[usize]) -> bool {
+    let long = knots.iter().filter(|&&n| n > SEWN_EDGE_KNOTS);
+    knots.iter().any(|&n| n > LONG_EDGE_KNOTS)
+        || long.fold(0_usize, |sum, &n| sum.saturating_add(n)) > SEWN_PART_KNOTS
+}
+
 /// Not upstream (#18162, #18009): the distance `SetUVTrimCurve` raises an edge's tolerance to
 /// cover (to twice it) for the new trim `trim` of `eu`, given upstream's distance `upstream`
 /// (the drop's reported error, or what the caller passes): the trim's proved distance from
@@ -2847,10 +3061,17 @@ pub fn trim_raise_distance(
     if !raises || !k.caches.prove_lazy_trim_raise {
         return Ok(upstream);
     }
-    // "Certify geometry" off: the trim's distance is sampled, not proved
-    // ([`sampled_trim_raise_distance`]); proved as with the setting on where it is not sampled.
-    if k.uncertified() {
-        if let Some(distance) = sampled_trim_raise_distance(k, b, eu, e, trim, upstream)? {
+    let knots = edge_knots(b, e)?;
+    let long = knots > LONG_EDGE_KNOTS;
+    // "Certify geometry" off, or a long edge a file's import sews
+    // ([`Kernel::with_long_trims_sampled`]): the trim's distance is sampled, not proved
+    // ([`sampled_trim_raise_distance`]). Where it is not sampled, it is proved as with the
+    // setting on, but for the import, which takes upstream's raise there as it does everywhere
+    // else. Neither is a bound: the sewn body's check measures the edge's gaps at samples too.
+    let sewn_import = knots > SEWN_EDGE_KNOTS && k.caches.sample_long_trim_raise;
+    if sewn_import || k.uncertified() {
+        let sampled = sampled_trim_raise_distance(k, b, eu, e, trim, upstream)?;
+        if let Some(distance) = sampled.or_else(|| sewn_import.then_some(upstream)) {
             return Ok(distance);
         }
     }
@@ -2874,11 +3095,10 @@ pub fn trim_raise_distance(
     // lower the bound below: without one, each piece along the whole trim is cut until its
     // second-order term is a thousandth of the fit tolerance, about a second a trim for a
     // fillet bead's foot. A gap the pieces run out on while still possibly within `enough` is
-    // then not enclosed, so `upstream`. Elsewhere the bound is as before, to the last digit.)
-    let budget = k
-        .caches
-        .close_trim_proofs_at_largest_gap
-        .get()
+    // then not enclosed, so `upstream`. An edge of more than [`LONG_EDGE_KNOTS`] has that budget
+    // too: it is cut at each of its knots to begin with, and a thread's edge of 8,192 arcs took
+    // minutes a trim. Elsewhere the bound is as before, to the last digit.)
+    let budget = (long || k.caches.close_trim_proofs_at_largest_gap.get())
         .then_some(crate::query::curve_surface_gap::MAX_PIECES);
     let bound_at = |enough| match trim.kind() {
         CurveKind::Line(line) => line_trim_bound(k, b, eu, line, fit, [enough, over]),
@@ -2928,7 +3148,8 @@ pub fn trim_raise_distance(
 ///   holds no trim ([`sampled_other_trims_gap`]), as the proof lowers it only where the proved
 ///   distances are covered; otherwise upstream's raise, which covers `2 s`.
 /// - A raise past the record limit keeps a recordable edge's zone where `2 s` and the other
-///   uses' sampled distances are within it, as the proof keeps it.
+///   uses' sampled distances are within it, as the proof keeps it; elsewhere the proof decides
+///   (`None`): no edge is taken past the record limit on a sample.
 ///
 /// `None` where the trim is not sampled (an evaluation fails): the caller proves it.
 ///
@@ -2961,6 +3182,8 @@ fn sampled_trim_raise_distance(
         Ok(lowered_covers_rounding(b, e, need, zone)?
             && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| 2.0 * gap <= zone))
     };
+    // (but for rounding)
+    let doubles = seen < upstream && upstream >= tol * (1.0 - 1e-9);
     let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
     let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
     let distance = if seen > upstream {
@@ -2976,17 +3199,26 @@ fn sampled_trim_raise_distance(
         seen
     } else if seen < upstream && covers(tol.max(need))? {
         seen
+    } else if let Some(zone) = rounded_up_zone(b, e, need, tol)?.filter(|_| doubles) {
+        // (the tolerance an import gives an edge off its face is twice its gap, the same as
+        // `2 s` but for rounding: upstream's raise would double it, #38238. A smaller raise is
+        // taken, as for a stitched blend's edges: left narrower, they were raised by the sewn
+        // body's next import, past the tolerance the body has to cover them, #39099)
+        if covers(zone)? {
+            0.5 * zone
+        } else {
+            upstream
+        }
     } else {
         upstream
     };
     if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
         return Ok(Some(distance));
     }
-    Ok(Some(if need <= tol && covers(tol)? {
-        0.0
-    } else {
-        distance
-    }))
+    // (kept on the samples where they fit the zone twice over; else the proof decides, which
+    // keeps the zone where the trim's bound itself fits it: an edge read from a file with a
+    // tolerance between its gap and twice that was raised past what the record holds)
+    Ok((need <= tol && covers(tol)?).then_some(0.0))
 }
 
 /// Not upstream: [`other_trims_bound`] sampled, for [`sampled_trim_raise_distance`]: the
@@ -3395,20 +3627,45 @@ fn single_screw_wall_for_fit(k: &Kernel, b: &Brep, e: EdgeId, eu: EdgeuseId) -> 
 ///
 /// [`SolidError::NotFound`] for a dangling id.
 fn lowered_covers_rounding(b: &Brep, e: EdgeId, bound: f64, lowered: f64) -> Result<bool> {
+    Ok(with_curve_rounding(b, e, bound)?.is_some_and(|need| need <= lowered))
+}
+
+/// Not upstream (#38238): `need` with the edge curve's evaluation rounding added
+/// ([`with_curve_rounding`]), for an edge whose tolerance `tol` is `need` already but for
+/// rounding. `None` for any other edge.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn rounded_up_zone(b: &Brep, e: EdgeId, need: f64, tol: f64) -> Result<Option<f64>> {
+    const SAME: f64 = 1e-9;
+    if (tol - need).abs() > SAME * need {
+        return Ok(None);
+    }
+    Ok(with_curve_rounding(b, e, need)?.filter(|zone| *zone <= need * (1.0 + SAME)))
+}
+
+/// `bound` plus the evaluation rounding of `e`'s curve, rounded up; `None` without a curve or
+/// a bound of it, or where the sum is not finite.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn with_curve_rounding(b: &Brep, e: EdgeId, bound: f64) -> Result<Option<f64>> {
     let rec = b.edge(e)?;
     let Some(curve) = rec.curve.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Some(e0), Some(e1)) = (
         curve.point_error_bound(rec.interval.min()),
         curve.point_error_bound(rec.interval.max()),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     // (each of the sum's two roundings and the product's is at most one `EPSILON` relative:
     // `4 EPSILON` covers them, rounding the total up)
     let need = (bound + e0.max(e1) * 3.0_f64.sqrt()) * (1.0 + 4.0 * f64::EPSILON);
-    Ok(need.is_finite() && need <= lowered)
+    Ok(need.is_finite().then_some(need))
 }
 
 /// Not upstream (#19910): the UV trims of a B-rep's edges as they were before a rigid move
@@ -6748,6 +7005,38 @@ mod tests {
         assert!(k.caches.prove_lazy_trim_raise);
     }
 
+    /// One edge past 4,096 knots makes a part's edges very long, and so do the ones past 256 with
+    /// more than 16,384 between them. Edges of 256 or fewer never do, however many.
+    #[test]
+    fn a_part_has_very_long_edges_by_one_or_by_all_together() {
+        use super::are_very_long;
+        assert!(!are_very_long(&[]));
+        assert!(are_very_long(&[8, 4_097]));
+        assert!(!are_very_long(&[4_096; 4]));
+        assert!(are_very_long(&[4_096; 5]));
+        assert!(!are_very_long(&[257; 63]));
+        assert!(are_very_long(&[257; 64]));
+        assert!(!are_very_long(&[256; 1_000]));
+    }
+
+    /// While a file's import sews its faces, only long edges are raised by a sampled
+    /// distance: a sphere's edges are raised as the proof raises them, and the mode ends with
+    /// the call.
+    #[test]
+    fn sampling_long_trims_leaves_the_raise_of_other_edges_proved() {
+        let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
+        assert!(!edges.is_empty());
+        assert!(!has_very_long_edges(&b).unwrap());
+        for (e, eu, trim) in &edges {
+            assert!(edge_knots(&b, *e).unwrap() <= SEWN_EDGE_KNOTS);
+            let proved = trim_raise_distance(&k, &mut b, *eu, trim, 1.0).unwrap();
+            let sewn =
+                k.with_long_trims_sampled(|k| trim_raise_distance(k, &mut b, *eu, trim, 1.0));
+            assert_eq!(sewn.unwrap(), proved);
+        }
+        assert!(!k.caches.sample_long_trim_raise);
+    }
+
     /// #18166: a lowering must cover the evaluation's rounding where the edge lies. gen1157's
     /// proved bound `B = 7.392e-6`, lowered to `2 B`, covers it at the origin; 8e8 away the
     /// edge curves' evaluation rounding (`sqrt 3` times their point error bound there, about
@@ -8606,6 +8895,108 @@ mod tests {
             );
             let at = out.evaluate_point(0.0).unwrap();
             assert!((at.x - 0.25).abs() < 1e-12 && at.y.abs() < 1e-12, "{at:?}");
+        }
+    }
+
+    /// A trim into a pole whose end span strays off its meridian takes the parameter the trim has
+    /// at that span's end (solidcraft#32235). The patch is the flat triangle
+    /// `S(u, v) = v (1 - u, u, 0)`, its side `v = 0` the pole at the origin; the edge is the
+    /// meridian `u = 0`, from the pole to (1, 0, 0), so the exact trim is `(0, t)`. The trim is
+    /// two cubic spans of it meeting at `t = 1/8`, the pole's end thrown to `u = -0.5` and the
+    /// control point after it to `u = 40`: they go back to `u = 0`, at either end of the trim,
+    /// and nothing else moves. So do those of a trim thrown only inside the domain, at both
+    /// points or at the second alone. The exact trim comes back as it was, and so does one whose
+    /// control points past the end span are not on one meridian (`u = 0.3`, then 0): it has no
+    /// meridian to take, and the straight course into the pole, which an exact pole's end gets
+    /// then, is not proved. The same holds where the pole's two stored points are 3e-11 apart, a
+    /// rounding at 2e5: a side collapsed within the surface's tolerance and not exactly. A second
+    /// point 5e-7 off strays by 6e-8 at the span's end, below the 1e-7 the proof resolves, and
+    /// stays; one 1e-4 off goes back. A trim whose first two points coincide at the pole, at
+    /// `u = 1`, has them spread evenly along `u = 0`, on either patch.
+    #[test]
+    fn a_trim_thrown_off_the_surface_at_a_pole_takes_its_own_parameter() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        use crate::nurbs::srf_basic::Surface as Net;
+        let p = |x: f64, y: f64| CPoint::new(x, y, 0.0, NOW);
+        let k = Kernel::default();
+        let patch = |apart: f64| -> Surface {
+            let rows = vec![
+                vec![p(0.0, 0.0), p(1.0, 0.0)],
+                vec![p(0.0, apart), p(0.0, 1.0)],
+            ];
+            let ends = vec![0.0, 0.0, 1.0, 1.0];
+            let net = Net::new(rows, 1, 1, ends.clone(), ends).unwrap();
+            Surface::from(BSplineSurface::from_gw_nurb(&net))
+        };
+        let (exact, rounded) = (patch(0.0), patch(3e-11));
+        let sides = |s: &Surface| {
+            let found = s.get_singularities(&k, false, false).unwrap();
+            (found.singular != 0, found.approx_singular != 0)
+        };
+        assert_eq!((sides(&exact).0, sides(&rounded)), (true, (false, true)));
+        let edge = Extent1d::from_min_max(0.0, 1.0);
+        let vs = [
+            0.0,
+            1.0 / 24.0,
+            1.0 / 12.0,
+            0.125,
+            5.0 / 12.0,
+            17.0 / 24.0,
+            1.0,
+        ];
+        let run = |surface: &Surface, us: [f64; 7], second: f64, reversed: bool| {
+            let mut given = vs;
+            given[1] = second;
+            let mut uv: Vec<[f64; 2]> = us.iter().zip(given).map(|(&u, v)| [u, v]).collect();
+            let (mut knot, mut line) = (0.125, [Point3::ZERO, Point3::new(1.0, 0.0, 0.0)]);
+            if reversed {
+                uv.reverse();
+                knot = 0.875;
+                line.reverse();
+            }
+            let knots = [vec![0.0; 4], vec![knot; 3], vec![1.0; 4]].concat();
+            let points = uv.iter().map(|c| CPoint::new(c[0], c[1], NOZ, NOW));
+            let trim = Nurb::new(points.collect(), 3, knots).unwrap();
+            let trim = Curve::from(BSplineCurve::from_nurb(trim, 2, false));
+            let curve = BSplineCurve::create_line_segment(3, line[0], line[1]).unwrap();
+            let out =
+                straighten_pole_ends(&k, surface, &Curve::from(curve), &edge, trim, 1e-5).unwrap();
+            let points = out.b_spline_base().unwrap().control_points().unwrap();
+            let mut got: Vec<[f64; 2]> = points.iter().map(|c| [c.x, c.y]).collect();
+            if reversed {
+                got.reverse();
+            }
+            for (g, v) in got.iter().zip(vs) {
+                assert!((g[1] - v).abs() <= 1e-15, "{g:?}: v {v}");
+            }
+            got.iter().map(|g| g[0]).collect::<Vec<f64>>()
+        };
+        for (surface, reversed) in [
+            (&exact, false),
+            (&exact, true),
+            (&rounded, false),
+            (&rounded, true),
+        ] {
+            let us = |us: [f64; 7]| run(surface, us, vs[1], reversed);
+            let stacked = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            assert_eq!(run(surface, stacked, 0.0, reversed), [0.0; 7], "{reversed}");
+            let thrown = [-0.5, 40.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            assert_eq!(us(thrown), [0.0; 7], "{reversed}");
+            assert_eq!(us([0.0; 7]), [0.0; 7], "{reversed}");
+            let inside = [0.5, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0];
+            assert_eq!(us(inside), [0.0; 7], "{reversed}");
+            let bulged = [0.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0];
+            assert_eq!(us(bulged), [0.0; 7], "{reversed}");
+            let off = [-0.5, 40.0, 0.3, 0.3, 0.0, 0.0, 0.0];
+            assert_eq!(us(off), off, "{reversed}");
+            if !sides(surface).0 {
+                let slight = [0.0, 5e-7, 0.0, 0.0, 0.0, 0.0, 0.0];
+                assert_eq!(us(slight), slight, "{reversed}");
+                let within = [0.0, 1e-4, 0.0, 0.0, 0.0, 0.0, 0.0];
+                assert_eq!(us(within), [0.0; 7], "{reversed}");
+            }
         }
     }
 

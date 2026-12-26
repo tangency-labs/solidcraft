@@ -44,6 +44,13 @@ fn plane_paths(p: &mut PlaneRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize
     }
 }
 
+/// Whether plane `p` names a placement path `test` picks (a datum of a placement, or an edge on one).
+pub(in crate::cmd) fn reads_placements(p: &PlaneRef, mut test: impl FnMut(&[u64]) -> bool) -> bool {
+    let mut found = false;
+    plane_paths(&mut p.clone(), &mut |path| found |= test(path), 0);
+    found
+}
+
 /// [`plane_paths`] for a construct reference: an origin datum, a plane, an edge on a placement
 /// or a snap point of one of them.
 fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) -> bool {
@@ -81,7 +88,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving placements"));
+        return Err(bad(cmd, "finish timeline rollback before moving placements: move the timeline marker to the end first (timeline.roll_to_end)"));
     }
     if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
         return Err(bad(cmd, why));
@@ -342,6 +349,9 @@ pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u
         if let Some(moved) = rebased(hidden, old_path, new_path) {
             *hidden = moved;
         }
+    }
+    for paths in s.visibility.hidden_sketch_copies.values_mut() {
+        *paths = std::mem::take(paths).into_iter().map(|path| rebased(&path, old_path, new_path).unwrap_or(path)).collect();
     }
     let mut opacity = (*s.visibility.opacity).clone();
     opacity.move_placements(|path| rebased(path, old_path, new_path));

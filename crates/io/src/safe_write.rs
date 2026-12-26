@@ -842,6 +842,18 @@ pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
 /// `path`, just before it takes the name: an error from `still` leaves `path` as it is. For a
 /// change that must find the file as it was read, checked as late as the write allows.
 pub(crate) fn write_atomic_no_follow_if(path: &Path, bytes: &[u8], still: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    write_atomic_no_follow_mode(path, bytes, still, false)
+}
+
+/// [`write_atomic_no_follow`] for a file only its owner may read: on Unix the new file is created
+/// `0600` (the mode is given at creation, not set after the write, and the umask never widens it),
+/// whatever the file it replaces had. Elsewhere it is the same as [`write_atomic_no_follow`]. For
+/// the app's own caches of a user's designs.
+pub fn write_atomic_no_follow_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_no_follow_mode(path, bytes, || Ok(()), true)
+}
+
+fn write_atomic_no_follow_mode(path: &Path, bytes: &[u8], still: impl FnOnce() -> std::io::Result<()>, private: bool) -> std::io::Result<()> {
     if cfg!(target_arch = "wasm32") {
         still()?;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
@@ -853,6 +865,15 @@ pub(crate) fn write_atomic_no_follow_if(path: &Path, bytes: &[u8], still: impl F
     }
     let tmp = temp_beside(path, "new");
     let permissions = there.map(|m| m.permissions());
+    #[cfg(unix)]
+    let permissions = if private {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(0o600))
+    } else {
+        permissions
+    };
+    #[cfg(not(unix))]
+    let _ = private;
     if let Err(e) = write_synced(&tmp, bytes, false, permissions.as_ref()).map(drop).and_then(|_| keep_permissions(&permissions, &tmp)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -2050,6 +2071,23 @@ mod tests {
             let _ = fs::remove_dir_all(&d);
         }
 
+        /// A private write creates the file `0600` even when the umask is open and when it replaces a
+        /// world-readable file, and leaves no readable temporary copy behind.
+        #[test]
+        fn a_private_write_is_owner_only_new_or_replacing() {
+            let d = dir("privatemode");
+            let p = d.join("entry.json");
+            write_atomic_no_follow_private(&p, b"one").unwrap();
+            assert_eq!(mode(&p), 0o600, "new file");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            write_atomic_no_follow_private(&p, b"two").unwrap();
+            assert_eq!(mode(&p), 0o600, "replaced a 0644 file");
+            assert_eq!(fs::read(&p).unwrap(), b"two");
+            let left: Vec<_> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
+            let _ = fs::remove_dir_all(&d);
+        }
+
         #[test]
         fn a_save_through_a_link_keeps_the_targets_permissions() {
             let d = dir("linkmode");
@@ -2501,7 +2539,7 @@ mod rename_retry_tests {
     #[test]
     fn atomic_writers_refuse_a_read_only_folder() {
         let dir = |tag: &str| {
-            let d = std::env::temp_dir().join(format!("solidcraft-safe-write-{tag}-{}", std::process::id()));
+            let d = crate::vfs::temp_dir().join(format!("solidcraft-safe-write-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&d);
             fs::create_dir_all(&d).unwrap();
             d

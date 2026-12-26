@@ -94,7 +94,8 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
     }
 }
 
-fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
+/// The body a feature that edits one body at its picks names.
+pub(super) fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
     match kind {
         FeatureKind::Fillet { body, .. }
         | FeatureKind::Chamfer { body, .. }
@@ -854,6 +855,7 @@ pub(super) fn prepare_brought_feature(
     ) && !info.affected_bodies.is_empty()
     {
         f.participants = info.affected_bodies.clone();
+        f.participant_features.retain(|id| cloned_ids.contains(&id.0));
     }
     if let Some(delta) = info.frame_delta
         && !solidcraft_doc::is_identity(&delta)

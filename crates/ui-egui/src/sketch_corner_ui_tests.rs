@@ -561,6 +561,69 @@ fn escape_leaves_the_sketch_and_the_history_untouched() {
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
 }
 
+/// #38923: the first picked corner has a drag arrow into the corner, halfway between its sides,
+/// whether its point or its two lines were picked. Dragging it sets the one size that all picked
+/// corners take, and an edge that runs straight on has none.
+#[test]
+fn a_corners_arrow_points_into_it_and_drags_the_shared_size() {
+    for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,30]})).unwrap();
+        // The sketch left of the tool's window, which would cover the second corner.
+        h.step(&json!({"call":"ui.camera","params":{"target":[40,40,0],"distance":150}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"start":command})).unwrap();
+        h.frames(2);
+        // The arrow leaves the picked corner's point free: another click lets the corner go.
+        for left in [1, 0] {
+            h.step(&json!({"click":{"world":[0,0,0]}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), left, "{command}");
+        }
+        for corner in [[0, 0, 0], [20, 30, 0]] {
+            h.step(&json!({"click":{"world":corner}})).unwrap();
+            h.frames(2);
+        }
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2, "{command}: two corners");
+        set_size(&mut h.app, "3");
+        h.settle();
+        h.frames(3);
+        let (at, into) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
+        let into = into.expect("a direction");
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(at.dist(Vec3::ZERO) < 1e-6 && into.dist(Vec3::new(half, half, 0.0)) < 1e-6, "{command}: {at:?} {into:?}");
+        let to = into * 6.0;
+        h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+        let Some(crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { size, .. })) = h.app.dialog.as_ref().map(|d| &d.kind)
+        else {
+            panic!("the corner window")
+        };
+        let dragged = h.app.session.doc.eval(size, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        assert!((dragged - 6.0).abs() < 0.5, "{command}: dragged to {dragged}");
+        apply(&mut h);
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.status);
+        for at in [Vec2::new(dragged, 0.0), Vec2::new(20.0 - dragged, 30.0)] {
+            assert!(has_point(&h, at), "{command}: both corners took the size, no point at {at:?}");
+        }
+    }
+
+    // Two lines that meet are the corner between them; two that run straight on are none.
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0],[20,15],[20,40]],"ids":["a","b","c"]})).unwrap();
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    let handle = |h: &mut crate::scenario::Harness, ids: [&str; 2]| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = ids.map(|id| solidcraft_engine::Sel::SketchCurve { id: id.into(), sketch: None }).to_vec();
+        crate::sketch_modify_ui::corner_handle(&h.app, h.app.dialog.as_ref().unwrap())
+    };
+    let (at, into) = handle(&mut h, ["a", "b"]).expect("the corner of two lines");
+    assert!(at.dist(Vec3::new(20.0, 0.0, 0.0)) < 1e-6 && into.x < -0.7 && into.y > 0.7, "{at:?} {into:?}");
+    assert!(handle(&mut h, ["b", "c"]).is_none(), "lines that run straight on make no corner to point into");
+}
+
 /// #9316: the refusal of a size being typed (`4 m` on the way to `4 mm`) goes once the size fits.
 #[test]
 fn a_refused_size_gives_way_to_one_that_fits() {
@@ -711,7 +774,7 @@ fn fillet_window_rounds_the_corner_between_two_picked_lines() {
 }
 
 /// #35963: a radius that needs the whole of a 5 mm wall removes the wall, and the status line names
-/// it and what was held on it, with an Undo button. A radius that leaves a part of it says nothing.
+/// it and the constraint that went with it, with an Undo button. A point held on the wall stays held. A radius that leaves a part of it says nothing.
 #[test]
 fn fillet_window_says_which_line_its_radius_used_up() {
     for (radius, used_up) in [("4.9 mm", false), ("5 mm", true)] {
@@ -720,6 +783,8 @@ fn fillet_window_says_which_line_its_radius_used_up() {
         h.app.run("sketch.line", json!({"points":[[0,0],[30,0]],"ids":["floor"]})).unwrap();
         h.app.run("sketch.line", json!({"points":["floor.end",[30,5]],"ids":["wall"]})).unwrap();
         h.app.run("sketch.point", json!({"point":"on:wall:30,2"})).unwrap();
+        let beside = h.app.run("sketch.point", json!({"point":[26,3]})).unwrap()["point"].clone();
+        h.app.run("sketch.dimension", json!({"entities":[beside,"wall"],"value":4})).unwrap();
         h.settle();
         h.step(&json!({"start":"sketch.fillet"})).unwrap();
         {
@@ -739,7 +804,7 @@ fn fillet_window_says_which_line_its_radius_used_up() {
         assert_eq!(h.app.status_undo, used_up, "{radius}: {:?}", h.app.status);
         if used_up {
             let (msg, _, error) = h.app.status.clone().expect("the fillet says what it removed");
-            assert!(!error && msg.contains("line wall") && msg.contains("Coincident"), "{msg}");
+            assert!(!error && msg.contains("line wall") && msg.contains("Dimension") && !msg.contains("Coincident"), "{msg}");
         }
     }
 }

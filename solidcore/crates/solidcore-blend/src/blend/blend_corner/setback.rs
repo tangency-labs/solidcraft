@@ -3332,10 +3332,14 @@ fn overlap_or_past_rails(
 }
 
 /// Whether a second thread can take the growth's first trial beside the named fill
-/// ([`build_setback_fill`]): not on wasm, and with at least two threads. Either way the
-/// result is the same.
-fn beside_threads() -> bool {
+/// ([`build_setback_fill`]): not on wasm, with at least two threads, and without a token
+/// that counts or observes polls (an unjoined speculative trial would otherwise race on the
+/// shared fuel or poll total). Either way the result is the same.
+fn beside_threads(k: &Kernel) -> bool {
     !cfg!(target_arch = "wasm32")
+        && !k
+            .cancel_token()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
         && std::thread::available_parallelism().map_or(1, usize::from) >= 2
 }
 
@@ -3750,7 +3754,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     // refused from the setback named before the trial moved it, which ends the session (its
     // pseudo B-rep and solvers unread). One thread or wasm: in turn, as before.
     let mut early = None;
-    let first = if model_named.is_some() && !curved && order == 1 && beside_threads() {
+    let first = if model_named.is_some() && !curved && order == 1 && beside_threads(k) {
         match setback_growth(
             k,
             target,
@@ -4695,5 +4699,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn beside_threads_is_disabled_when_polls_are_counted() {
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        k.set_cancel_token(CancelToken::with_fuel(u64::MAX));
+        assert!(!beside_threads(&k));
+
+        k.set_cancel_token(CancelToken::after_polls(u64::MAX));
+        assert!(!beside_threads(&k));
+
+        let joined = CancelToken::new().either(&CancelToken::with_fuel(u64::MAX));
+        k.set_cancel_token(joined);
+        assert!(!beside_threads(&k));
+
+        // A plain cancel token counts no polls, so it does not suppress the worker.
+        k.set_cancel_token(CancelToken::new());
+        let expected = !cfg!(target_arch = "wasm32")
+            && std::thread::available_parallelism().map_or(1, usize::from) >= 2;
+        assert_eq!(beside_threads(&k), expected);
     }
 }

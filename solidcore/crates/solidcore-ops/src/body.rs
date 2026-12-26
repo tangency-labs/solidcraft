@@ -348,7 +348,7 @@ fn prove_naming(
 ///
 /// # Errors
 /// The kernel's cancellation and unported statuses.
-fn give_missing_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
+pub(crate) fn give_missing_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
     match create_missing_uv_trim_curves(k, b) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Ok(()) | Err(_) => Ok(()),
@@ -1162,6 +1162,22 @@ impl Body {
         self.with_record("brep::to_record", |_, record, order| Ok((record, order)))
     }
 
+    /// [`Body::to_record`] of a sheet made only to read a file's trims from
+    /// ([`crate::pcurve::KernelTrims`]): the trims it builds raise their edges' tolerances by a
+    /// sampled distance, not a proved one ([`Kernel::with_sampled_trim_raise`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::to_record`].
+    pub(crate) fn to_record_sampled(&self) -> Result<(Record, Order)> {
+        with_body("brep::to_record", self, |k, b| {
+            match k.with_sampled_trim_raise(|k| to_record(k, b)) {
+                Ok(made) => Ok(Ok(made)),
+                Err(Unsupported::Kernel(e)) => Err(e),
+                Err(e) => Ok(Err(refused(e))),
+            }
+        })?
+    }
+
     /// `f` on this body's kernel B-rep with its record and [`Order`] ([`Body::to_record`]), in
     /// one call under the body's lock, so the order is the one of the B-rep `f` reads. The body
     /// is edited as [`Body::to_record`] edits it.
@@ -1607,8 +1623,8 @@ impl std::fmt::Debug for FinishJudge {
 }
 
 /// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
-/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry".
-/// `None` where it cannot say or its thread panicked.
+/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry"
+/// ([`judged_apart`]). `None` where it cannot say or its thread panicked.
 ///
 /// # Errors
 /// The kernel's, from the copy; the blend's stop or its fuel running out
@@ -1616,9 +1632,43 @@ impl std::fmt::Debug for FinishJudge {
 fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Option<bool>> {
     let copy = Body::from_kernel(brep_copy(k, b)?);
     let stop = k.cancel.clone();
+    let verdict = judged_apart(copy, judge, stop, k.fixes, k.certify_geometry);
+    k.check_cancelled("blend finish judge")?;
+    Ok(verdict)
+}
+
+/// `judge`'s verdict on `body`, taken apart, asked between a blend's kernel calls: on a thread
+/// of its own whose calls run as this thread's do ([`judged_apart`]), so what this thread keeps
+/// of the blend's last failure (its code and words, [`crate::session::take_failure_code`]) stays
+/// the blend's. `None` where it cannot say or its thread panicked.
+///
+/// # Errors
+/// [`Error::Cancelled`] where this thread's calls were stopped meanwhile.
+pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Option<bool>> {
+    let verdict = judged_apart(
+        body,
+        judge,
+        crate::cancel::current(),
+        crate::session::current_fixes(),
+        crate::session::certifies(),
+    );
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(verdict)
+}
+
+/// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
+/// `fixes` and "Certify geometry" `certify`. `None` where it cannot say or its thread panicked.
+fn judged_apart(
+    copy: Body,
+    judge: FinishJudge,
+    stop: Option<solidcore::kernel::CancelToken>,
+    fixes: solidcore::kernel::UpstreamFixes,
+    certify: bool,
+) -> Option<bool> {
     let fuel = crate::fuel::current();
-    let (fixes, certify) = (k.fixes, k.certify_geometry);
-    let verdict = std::thread::scope(|s| {
+    std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
         // the result goes to the level-2 check, as before there was a judge.
         std::thread::Builder::new()
@@ -1639,9 +1689,7 @@ fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Opt
             .join()
             .ok()
             .flatten()
-    });
-    k.check_cancelled("blend finish judge")?;
-    Ok(verdict)
+    })
 }
 
 /// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
@@ -1669,6 +1717,9 @@ fn invalid_as_held(
     let Some(c) = level2(k, b)? else {
         return Ok(None);
     };
+    if !c.is_valid() {
+        crate::session::keep_findings(&c.lines());
+    }
     Ok(if c.is_valid() {
         None
     } else if !c.pointers.is_passed() || c.assert_valid.is_none() {
@@ -1818,6 +1869,20 @@ pub fn make_wedge(
     let o = point(origin)?;
     run("create_wedge", |k| {
         primitives::create_wedge(k, o, size, top_x, top_z)
+    })
+    .map(Body::new)
+}
+
+/// The tetrahedron with its corners at `corners`, in either order round.
+///
+/// # Errors
+/// [`Error::Argument`] for a corner that is not finite; [`Error::Refused`] for corners in one
+/// plane.
+pub fn make_tetrahedron(corners: [[f64; 3]; 4]) -> Result<Body> {
+    let [p, q, r, s] = corners;
+    let corners = [point(p)?, point(q)?, point(r)?, point(s)?];
+    run("create_tetrahedron", |k| {
+        primitives::create_tetrahedron(k, corners)
     })
     .map(Body::new)
 }

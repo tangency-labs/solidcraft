@@ -49,6 +49,18 @@ impl NavCaps {
     }
 }
 
+/// A flat dialog can be open over a drawing. Only the sheet itself remaps a middle orbit drag.
+pub(crate) enum NavCanvas {
+    View(NavCaps),
+    DrawingSheet,
+}
+
+impl From<NavCaps> for NavCanvas {
+    fn from(caps: NavCaps) -> Self {
+        Self::View(caps)
+    }
+}
+
 /// Supplies the scroll phases browsers omit, before the shared navigation sees input.
 pub struct WebWheelGestures {
     last_scroll: Option<f64>,
@@ -95,7 +107,7 @@ impl WebWheelGestures {
                     let point = *unit == MouseWheelUnit::Point;
                     let valid_delta = delta.is_finite() && *delta != Vec2::ZERO;
                     let always_zoom = mode == crate::prefs::BrowserScrollWheel::AlwaysZoom && *modifiers == Modifiers::NONE;
-                    let step = self.wheel_steps && delta.x == 0.0 && (delta.y.abs() >= WHEEL_STEP_MIN || always_zoom);
+                    let step = delta.x == 0.0 && (always_zoom || (self.wheel_steps && delta.y.abs() >= WHEEL_STEP_MIN));
                     let swipe = valid_time && point && valid_delta && !modifiers.ctrl && (self.last_scroll.is_some() || !step);
                     if swipe {
                         if self.last_scroll.is_none() {
@@ -137,6 +149,8 @@ pub(crate) struct RawWheel {
     modifier_zoom: f32,
     /// Modifier input was consumed, including horizontal-only or zero-sum scroll.
     modifier_scroll: bool,
+    /// Bracketed bare vertical scroll was routed to zoom under `Always zoom`.
+    bracketed_zoom: bool,
     /// Bracketed two-finger scroll in points (pans when panning is on).
     pan: egui::Vec2,
     shift_pan: egui::Vec2,
@@ -171,8 +185,11 @@ pub(crate) struct TrackpadCoast {
     keeps: Option<bool>,
     /// The coast's mode changed: the rest of its moves are dropped.
     stopped: bool,
-    /// When the last swipe of the fingers ended, and whether its last move orbited.
-    lifted: Option<(f64, bool)>,
+    /// The swipe has moved sideways or with a key held, so `Always zoom` leaves the rest of it,
+    /// exactly vertical moves too, to panning or orbiting.
+    pans: bool,
+    /// When the last swipe of the fingers ended, whether its last move orbited, and its `pans`.
+    lifted: Option<(f64, bool, bool)>,
 }
 
 impl TrackpadCoast {
@@ -180,12 +197,12 @@ impl TrackpadCoast {
     const GAP: f64 = 0.1;
 
     fn start(&mut self, now: f64) {
-        let lifted = self.lifted.take().filter(|(at, _)| !cfg!(target_arch = "wasm32") && now >= *at && now - *at <= Self::GAP);
-        *self = TrackpadCoast { keeps: lifted.map(|(_, orbit)| orbit), ..Default::default() };
+        let lifted = self.lifted.take().filter(|(at, ..)| !cfg!(target_arch = "wasm32") && now >= *at && now - *at <= Self::GAP);
+        *self = TrackpadCoast { keeps: lifted.map(|(_, orbit, _)| orbit), pans: lifted.is_some_and(|(.., pans)| pans), ..Default::default() };
     }
 
     fn end(&mut self, now: f64) {
-        let lifted = if self.keeps.is_none() { self.last_orbit.map(|orbit| (now, orbit)) } else { None };
+        let lifted = if self.keeps.is_none() { self.last_orbit.map(|orbit| (now, orbit, self.pans)) } else { None };
         *self = TrackpadCoast { lifted, ..Default::default() };
     }
 
@@ -216,12 +233,14 @@ pub(crate) fn immediate_wheel(
     scroll: crate::prefs::TrackpadScroll,
     zoom_modifier: Option<egui::Modifiers>,
     level_key: crate::prefs::FreeOrbitKey,
+    always_zoom: bool,
 ) -> RawWheel {
     let mut out = RawWheel {
         zoom: 0.0,
         point_zoom: 0.0,
         modifier_zoom: 0.0,
         modifier_scroll: false,
+        bracketed_zoom: false,
         pan: egui::Vec2::ZERO,
         shift_pan: egui::Vec2::ZERO,
         mouse_pan: egui::Vec2::ZERO,
@@ -294,7 +313,15 @@ pub(crate) fn immediate_wheel(
         if point && *gesture && !coast.moves(orbit) && scroll.modes_differ() {
             continue;
         }
+        // `Always zoom` routes bare vertical point moves to zoom even when the platform brackets
+        // them like a trackpad swipe, e.g. macOS smooth-scrolling wheels (#20825).
+        if always_zoom && point && *gesture && !coast.pans && *modifiers == egui::Modifiers::NONE && points.x == 0.0 {
+            out.zoom += route_wheel_vertical(points, *modifiers, options);
+            out.bracketed_zoom = true;
+            continue;
+        }
         if point && *gesture {
+            coast.pans = true;
             if shift {
                 if points.is_finite() {
                     out.shift_pan += points.clamp(vec2(-1e4, -1e4), vec2(1e4, 1e4));
@@ -671,7 +698,7 @@ fn view_keys_blocked(app: &SolveApp, ctx: &egui::Context, canvas: Option<egui::I
         || ctx.memory(|m| m.top_modal_layer().is_some())
         || (egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx))
         || app.viewport.context_menu.is_some()
-        || app.ui.palette_open
+        || crate::shortcut_box::open_here(app)
         || ctx.memory(|m| m.focused().is_some_and(|focused| Some(focused) != canvas))
         || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")).is_some())
 }
@@ -874,11 +901,11 @@ pub(crate) struct CameraInput {
 /// and orbit snapping. Every camera page calls this, so the mouse moves the camera the same way
 /// in every workspace (#1454). With `caps.pick` off nothing under the pointer is treated as
 /// selectable, so a press that would start a selection navigates as on empty space; with
-/// `caps.orbit` off, bindings that orbit do nothing and pan and zoom work as usual.
-pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
+/// `caps.orbit` off, orbit is suppressed. A drawing sheet uses the middle orbit drag to pan.
+pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: impl Into<NavCanvas>) -> CameraInput {
     remember_selection_pivot(app);
     consume_middle_paste(app, ui, rect, resp);
-    let input = handle_input(app, ui, rect, resp, caps);
+    let input = handle_input(app, ui, rect, resp, canvas.into());
     hold_perspective_distance(app);
     input
 }
@@ -913,6 +940,7 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ViewDrag {
     button_nav: Option<crate::viewport::ButtonNav>,
+    chord_origin: Option<Pos2>,
     primary_nav: Option<NavMode>,
     modifier_nav: Option<(NavMode, Pos2)>,
     right_drag: bool,
@@ -921,6 +949,7 @@ pub(crate) struct ViewDrag {
     orbit_from: Option<OrbitFrom>,
     orbit_flip: Option<bool>,
     orbit_roll: Option<bool>,
+    catia_entered: bool,
     orbit_pivot: Option<Vec3>,
     orbit_pivot_at: Option<Pos2>,
     orbit_mark: Option<Vec3>,
@@ -936,6 +965,7 @@ impl ViewDrag {
     pub(crate) fn swap(&mut self, app: &mut SolveApp) {
         let v = &mut app.viewport;
         std::mem::swap(&mut self.button_nav, &mut v.button_nav);
+        std::mem::swap(&mut self.chord_origin, &mut v.chord_origin);
         std::mem::swap(&mut self.primary_nav, &mut v.primary_nav);
         std::mem::swap(&mut self.modifier_nav, &mut v.modifier_nav);
         std::mem::swap(&mut self.right_drag, &mut v.right_drag);
@@ -944,6 +974,7 @@ impl ViewDrag {
         std::mem::swap(&mut self.orbit_from, &mut v.orbit_from);
         std::mem::swap(&mut self.orbit_flip, &mut v.orbit_flip);
         std::mem::swap(&mut self.orbit_roll, &mut v.orbit_roll);
+        std::mem::swap(&mut self.catia_entered, &mut v.catia_entered);
         std::mem::swap(&mut self.orbit_pivot, &mut v.orbit_pivot);
         std::mem::swap(&mut self.orbit_pivot_at, &mut v.orbit_pivot_at);
         std::mem::swap(&mut self.orbit_mark, &mut v.orbit_mark);
@@ -1014,7 +1045,48 @@ pub(crate) fn hold_perspective_distance(app: &mut SolveApp) {
     }
 }
 
-fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
+/// On the web a side tap under a held middle button can arrive as two pointer moves.
+/// Read the button masks directly. Synthesizing clicks at the final pointer position
+/// would also click any control the drag has crossed.
+fn middle_tap_in_moves(app: &SolveApp) -> bool {
+    use crate::input_sources::{Phase, PointerEvent, Source};
+    use crate::prefs::{NavButton, nav_chord};
+    let frame = app.pointers.frame();
+    if frame.lost || frame.dropped != 0 {
+        return false;
+    }
+    let mut mouse = frame.events.iter().rev().filter(|e| e.source == Source::Mouse);
+    let Some(last) = mouse.next() else { return false };
+    let held = |e: &PointerEvent| e.on_canvas && e.phase == Phase::Move && e.id == last.id && e.buttons & 4 != 0;
+    held(last)
+        && mouse.take_while(|e| held(e)).any(|e| {
+            let released = e.buttons & !last.buttons;
+            (released & 1 != 0 && nav_chord(app, NavButton::Left).is_some()) || (released & 2 != 0 && nav_chord(app, NavButton::Right).is_some())
+        })
+}
+
+/// A quick side click can arrive in the same frame as the middle press. egui's shared
+/// press origin is then gone. Read back only as far as this middle press, so an earlier
+/// click (or a previous drag) cannot put a fresh pan into zoom.
+fn middle_chord_start(app: &SolveApp, input: &egui::InputState) -> (Option<Pos2>, bool) {
+    use egui::PointerButton::{Middle, Primary, Secondary};
+    let mut tapped = middle_tap_in_moves(app);
+    for event in input.events.iter().rev() {
+        let egui::Event::PointerButton { pos, button, pressed: true, .. } = event else { continue };
+        match button {
+            Middle => return (Some(*pos), tapped),
+            Primary | Secondary => tapped |= crate::prefs::nav_chord(app, crate::prefs::NavButton::of_pointer(*button)).is_some(),
+            _ => {}
+        }
+    }
+    (None, tapped)
+}
+
+fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: NavCanvas) -> CameraInput {
+    let (caps, sheet) = match canvas {
+        NavCanvas::View(caps) => (caps, false),
+        NavCanvas::DrawingSheet => (NavCaps { orbit: false, pick: false }, true),
+    };
     // A framed Render image and its gray letterbox share input ownership, but
     // camera deltas and anchors use the exact image projection's pixel scale.
     let input_rect = rect;
@@ -1039,6 +1111,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // too, as their key still turns them off there; only the view's own input stops at them.
     let toggled_hover = hover.filter(|_| app.viewport.nav_toggle.is_some());
     let hover = hover.filter(|p| !crate::shell::covered(app, *p));
+    let release = crate::prefs::nav_chord_release(app).filter(|_| middle);
+    let (middle_press, tapped) = if release.is_some() { ui.input(|i| middle_chord_start(app, i)) } else { (None, false) };
     // A drag that starts this frame starts where its button went down: the pointer's motion before
     // it (frames skipped over a still view, #17104, bring it all in one) is not the drag's (#19477).
     // Only a start: a button pressed while another is already held keeps the running drag's motion.
@@ -1046,7 +1120,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         .input(|i| {
             let starts =
                 i.pointer.any_pressed() && egui::PointerButton::ALL.iter().all(|b| !i.pointer.button_down(*b) || i.pointer.button_pressed(*b));
-            starts.then(|| i.pointer.press_origin().zip(i.pointer.latest_pos()).map(|(from, to)| to - from)).flatten()
+            starts.then(|| middle_press.or_else(|| i.pointer.press_origin()).zip(i.pointer.latest_pos()).map(|(from, to)| to - from)).flatten()
         })
         .filter(|d| d.is_finite())
         .unwrap_or(delta);
@@ -1096,6 +1170,16 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // CATIA's middle click: the point under the pointer comes to the middle of the view, which is
     // also what the next orbit turns about. A double-click (Home or Fit) keeps its own meaning.
     middle_click_recentre(app, ui, inside, rect, middle_double);
+    // A release and a new press can share a frame. Only retire the old chord once its
+    // release has been classified, then arm the fresh press for a click or a drag.
+    if let Some(at) = middle_press {
+        app.viewport.chord_latched = false;
+        app.viewport.chord_press = true;
+        app.viewport.chord_origin = Some(at);
+        app.viewport.button_nav = None;
+    } else if release.is_none() {
+        app.viewport.chord_origin = None;
+    }
     // The 3D mouse's motion this frame, with what this page's camera may do.
     if !app.viewport.card {
         device(app, rect, caps);
@@ -1148,6 +1232,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let trackpad_orbit = scroll_mode.modes_differ();
     let zoom_modifier = app.preferences.trackpad_zoom_modifier.modifiers();
     let level_key = crate::prefs::level_key::active(app);
+    let always_zoom = app.preferences.browser_wheel_always_zooms();
     let viewport = &mut app.viewport;
     let raw = ui.input(|i| {
         immediate_wheel(
@@ -1160,10 +1245,12 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             scroll_mode,
             zoom_modifier,
             level_key.modifier(),
+            always_zoom,
         )
     });
-    if raw.modifier_scroll {
-        // Apply modifier scroll once, without egui's scroll smoothing or its tail.
+    if raw.modifier_scroll || raw.bracketed_zoom {
+        // Apply modifier or bracketed Always-zoom scroll once, without egui's scroll smoothing
+        // (which clears its accumulator when `End` shares the frame) or its tail (#20825).
         app.viewport.wheel_zoom_raw_until_idle = true;
     }
     if trackpad_pan && (raw.pan != egui::Vec2::ZERO || raw.shift_pan != egui::Vec2::ZERO) {
@@ -1425,8 +1512,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     };
     // The full canvas response can report a drag whose press belonged to a panel above it.
     // A camera drag that started in free space keeps its capture when it crosses a panel.
-    let press_in_view = ui
-        .input(|input| input.pointer.press_origin())
+    let press_in_view = middle_press
+        .or_else(|| ui.input(|input| input.pointer.press_origin()))
         .is_some_and(|at| input_rect.contains(at) && !on_control(at) && !crate::shell::covered(app, at));
     // A second button held during a middle drag switches it to the preset's chord while it is held
     // (NX: middle + right pans, middle + left zooms, #22063); letting go goes back to the middle
@@ -1444,12 +1531,6 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // with the middle button still down switches the rest of the drag to the preset's release mode
     // (zoom) instead of going back to the middle drag's own mode; pressing it again turns the view
     // again. The hand never lifts the middle button. Letting the middle button go ends it.
-    let release = crate::prefs::nav_chord_release(app).filter(|_| middle);
-    // A tap pressed and let go between two frames is never seen held, only pressed: it latches too.
-    let tapped = ui.input(|i| {
-        (i.pointer.secondary_pressed() && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some())
-            || (i.pointer.primary_pressed() && crate::prefs::nav_chord(app, crate::prefs::NavButton::Left).is_some())
-    });
     if release.is_none() {
         app.viewport.chord_latched = false;
     } else if chord.is_some() || tapped {
@@ -1499,7 +1580,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         && primary_down
         && !middle
         && dragging;
-    let button_mode = if left_right_pan {
+    // A sheet cannot turn. Use its otherwise idle middle orbit drag to move the page.
+    // Resolve the preset, modifiers and drag lock first, leaving chords, Zoom and Nothing intact.
+    let sheet_pan = sheet && middle && chord.is_none() && button_mode == Some(NavMode::Orbit);
+    let button_mode = if left_right_pan || sheet_pan {
         Some(NavMode::Pan)
     } else if left_right_tilt {
         Some(NavMode::Orbit)
@@ -1530,6 +1614,18 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         })
         .filter(|m| allowed(*m));
     let mode = if touch.active { touch.mode } else { mode };
+    let catia_turn = app.preferences.catia_edge_roll
+        && app.preferences.nav == "catia"
+        && chord == Some(NavMode::Orbit)
+        && mode == Some(NavMode::Orbit)
+        && !touch.active
+        && motion.is_none();
+    let delta = if catia_turn && let Some(now) = app.viewport.nav_pointer {
+        ui.input(|i| catia_step(i, rect, now, delta, &mut app.viewport.catia_entered))
+    } else {
+        app.viewport.catia_entered = false;
+        delta
+    };
     // A pen button set to Orbit turns the view while it's held and the pen moves (`pen_buttons`):
     // only the view the hold started on, as a mouse orbit does, and once a frame. It keeps turning
     // when the pen leaves the view, as a mouse orbit's drag does.
@@ -1636,7 +1732,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             let coords = app.cam.frame_coords(about);
             app.cam.roll_by(-f64::from(delta.x) * 0.01);
             app.cam.place(about, coords);
-        } else if app.viewport.orbit_roll == Some(true) {
+        } else if app.viewport.orbit_roll == Some(true) || (catia_turn && app.viewport.nav_pointer.is_some() && !app.viewport.catia_entered) {
             // A dial: the cursor isn't wrapped, which would jump it across the centre.
             let now = ui.input(|i| i.pointer.latest_pos());
             roll_drag(app, rect, press, now, delta);
@@ -1663,7 +1759,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 // Opt-in drag-zoom holds the press point (#7435). Following the moving pointer
                 // would slide the zoom away from what was pressed on.
                 Some(NavMode::Zoom) => {
-                    let press = ui.input(|i| i.pointer.press_origin());
+                    let press = app.viewport.chord_origin.or_else(|| ui.input(|i| i.pointer.press_origin()));
                     let anchor = model_zoom_anchor(app, rect, press.or(hover), caps.orbit);
                     let sign = if crate::prefs::nav_preset(&app.preferences.nav).reverse_drag_zoom { -1.0 } else { 1.0 };
                     let horizontal = app.preferences.nav == "maya"
@@ -2228,6 +2324,11 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, rect: Rect,
     }
     // egui pairs clicks of any buttons; the first click must have been the middle one too (or
     // both arrive in this frame).
+    // A chord release cannot be either half of a middle double-click.
+    if middle && app.viewport.chord_latched {
+        app.viewport.middle_clicked = false;
+        return false;
+    }
     let go = double && inside && !other && (app.viewport.middle_clicked || releases >= 2);
     app.viewport.middle_clicked = if other || dragging || go { false } else { middle || app.viewport.middle_clicked };
     if !go {
@@ -3067,6 +3168,43 @@ fn spare_orbit_key(app: &SolveApp, key: crate::prefs::FreeOrbitKey, button: Opti
     }
 }
 
+/// Walk back to the start of the current middle + side chord. A third
+/// button does not start a new turn. Check every segment, even when a
+/// trip through the circle ends at the starting pixel in the same frame.
+fn catia_step(input: &egui::InputState, rect: Rect, now: Pos2, delta: egui::Vec2, entered: &mut bool) -> egui::Vec2 {
+    use egui::PointerButton::{Middle, Primary, Secondary};
+    let mut left = input.pointer.button_down(Primary);
+    let mut right = input.pointer.button_down(Secondary);
+    let point = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
+    let radius = f64::from(rect.width().min(rect.height())) * 0.4;
+    let crosses = |a, b| solidcraft_viewport::dial_enters_circle(point(rect.center()), point(a), point(b), radius);
+    let mut end = now;
+    let mut inside = false;
+    for event in input.events.iter().rev() {
+        let start = match *event {
+            egui::Event::PointerMoved(pos) => pos,
+            egui::Event::PointerButton { pos, button, pressed, .. } => {
+                match button {
+                    Primary => left = !pressed,
+                    Secondary => right = !pressed,
+                    Middle if pressed => (left, right) = (false, false),
+                    _ => continue,
+                }
+                if !left && !right {
+                    *entered = inside || crosses(pos, end);
+                    return now - pos;
+                }
+                pos
+            }
+            _ => continue,
+        };
+        inside |= crosses(start, end);
+        end = start;
+    }
+    *entered |= inside || crosses(now - delta, end);
+    delta
+}
+
 /// Decides, as a mouse orbit drag starts, whether the `roll_key` held then makes it a roll
 /// ([`roll_drag`], #22691); the drag keeps that until it ends (every frame instead, with
 /// `nav_drag_keeps_mode` off). Like the free-orbit key, a key the binding needs for the orbit does
@@ -3297,6 +3435,7 @@ mod tests {
                 crate::prefs::TrackpadScroll::Pans,
                 Some(egui::Modifiers::COMMAND),
                 crate::prefs::FreeOrbitKey::Off,
+                false,
             ),
             events,
         )
@@ -3329,6 +3468,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(gesture && bracketed, "the pixel scroll opened a bracket");
         let mut input = egui::InputState::default();
@@ -3343,6 +3483,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(!gesture && !bracketed, "the wheel's notch closes it");
         assert_ne!(raw.zoom, 0.0, "and still zooms");
@@ -3376,6 +3517,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(gesture && bracketed, "the gesture starts inside its bracket");
 
@@ -3392,6 +3534,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(bracketed, "the bracket stays open between the moves");
 
@@ -3408,6 +3551,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(!gesture && !bracketed, "the End closes the gesture and its bracket");
     }
@@ -3441,6 +3585,7 @@ mod tests {
                 crate::prefs::TrackpadScroll::ShiftOrbits,
                 None,
                 crate::prefs::FreeOrbitKey::Off,
+                false,
             );
             assert!(gesture && bracketed);
             let raw = egui::RawInput {
@@ -3476,6 +3621,7 @@ mod tests {
                 crate::prefs::TrackpadScroll::ShiftOrbits,
                 None,
                 crate::prefs::FreeOrbitKey::Off,
+                false,
             );
             assert!(!gesture && !bracketed, "the End closes the gesture (claimed: {claimed})");
             assert_eq!(raw.pan, egui::Vec2::ZERO, "a claimed wheel moves nothing");
@@ -3520,6 +3666,7 @@ mod tests {
                             crate::prefs::TrackpadScroll::ShiftOrbits,
                             chosen,
                             crate::prefs::FreeOrbitKey::Off,
+                            false,
                         );
                         let expected = match chosen {
                             Some(m) if m == M::COMMAND => [M::COMMAND, M::CTRL | M::COMMAND, M::MAC_CMD | M::COMMAND].contains(&held),
@@ -3573,11 +3720,210 @@ mod tests {
                     crate::prefs::TrackpadScroll::Pans,
                     Some(Modifiers::COMMAND),
                     crate::prefs::FreeOrbitKey::Off,
+                    mode == crate::prefs::BrowserScrollWheel::AlwaysZoom,
                 );
                 assert_eq!(wheel.zoom != 0.0, zooms, "{mode:?} {modifiers:?}");
                 assert_eq!(gesture, !zooms, "{mode:?} {modifiers:?}");
             }
         }
+    }
+
+    #[test]
+    fn windows_and_bracketed_always_zoom_route_bare_vertical_steps_to_zoom() {
+        use egui::{Modifiers, MouseWheelUnit::Point, TouchPhase, vec2};
+        // Windows (`every_point_swipes`) honours AlwaysZoom for bare vertical steps (#20825).
+        for (mode, delta, modifiers, zooms) in [
+            (crate::prefs::BrowserScrollWheel::AlwaysZoom, vec2(0.0, 3.0), Modifiers::NONE, true),
+            (crate::prefs::BrowserScrollWheel::AlwaysZoom, vec2(3.0, 3.0), Modifiers::NONE, false),
+            (crate::prefs::BrowserScrollWheel::AlwaysZoom, vec2(0.0, 3.0), Modifiers::SHIFT, false),
+            (crate::prefs::BrowserScrollWheel::Automatic, vec2(0.0, 3.0), Modifiers::NONE, false),
+            (crate::prefs::BrowserScrollWheel::AlwaysPan, vec2(0.0, 3.0), Modifiers::NONE, false),
+        ] {
+            let mut state = super::WebWheelGestures::every_point_swipes();
+            let mut gesture = false;
+            let mut raw = egui::RawInput { time: Some(0.0), events: vec![web_wheel(Point, delta, modifiers)], ..Default::default() };
+            state.update(&mut raw, 0.0, mode);
+            let mut input = egui::InputState::default();
+            input.events = raw.events;
+            let wheel = super::immediate_wheel(
+                &input,
+                egui::InputOptions::default(),
+                600.0,
+                &mut gesture,
+                &mut false,
+                &mut Default::default(),
+                crate::prefs::TrackpadScroll::Pans,
+                Some(Modifiers::COMMAND),
+                crate::prefs::FreeOrbitKey::Off,
+                mode == crate::prefs::BrowserScrollWheel::AlwaysZoom,
+            );
+            assert_eq!(wheel.zoom != 0.0, zooms, "windows {mode:?} {delta:?} {modifiers:?}");
+            assert_eq!(gesture, !zooms, "windows {mode:?} {delta:?} {modifiers:?}");
+        }
+        // macOS bracketed point events honour AlwaysZoom for bare vertical steps (#20825).
+        for (always_zoom, delta, modifiers, zooms) in [
+            (true, vec2(0.0, 6.0), Modifiers::NONE, true),
+            (true, vec2(4.0, 6.0), Modifiers::NONE, false),
+            (true, vec2(0.0, 6.0), Modifiers::SHIFT, false),
+            (false, vec2(0.0, 6.0), Modifiers::NONE, false),
+        ] {
+            let event = |phase| egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: Point, delta, modifiers, phase };
+            let mut input = egui::InputState::default();
+            input.events = vec![event(TouchPhase::Start), event(TouchPhase::Move), event(TouchPhase::End)];
+            let wheel = super::immediate_wheel(
+                &input,
+                egui::InputOptions::default(),
+                600.0,
+                &mut false,
+                &mut false,
+                &mut Default::default(),
+                crate::prefs::TrackpadScroll::Pans,
+                Some(Modifiers::COMMAND),
+                crate::prefs::FreeOrbitKey::Off,
+                always_zoom,
+            );
+            assert_eq!(wheel.zoom != 0.0, zooms, "bracketed {always_zoom} {delta:?} {modifiers:?}");
+            assert_eq!(wheel.bracketed_zoom, zooms, "bracketed flag {always_zoom} {delta:?} {modifiers:?}");
+            assert_eq!(wheel.pan == egui::Vec2::ZERO && wheel.shift_pan == egui::Vec2::ZERO, zooms, "bracketed pan");
+        }
+        // Releasing Shift during an orbit coast stops the coast instead of zooming (#20825).
+        let mut coast = super::TrackpadCoast::default();
+        let mut gesture = false;
+        let mut bracketed = false;
+        let shift_ev = |phase| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Trackpad,
+            unit: Point,
+            delta: vec2(0.0, 6.0),
+            modifiers: Modifiers::SHIFT,
+            phase,
+        };
+        let bare_ev = |phase| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Momentum,
+            unit: Point,
+            delta: vec2(0.0, 6.0),
+            modifiers: Modifiers::NONE,
+            phase,
+        };
+        let mut input = egui::InputState::default();
+        input.time = 0.0;
+        input.events = vec![shift_ev(TouchPhase::Start), shift_ev(TouchPhase::Move), shift_ev(TouchPhase::End)];
+        let _ = super::immediate_wheel(
+            &input,
+            egui::InputOptions::default(),
+            600.0,
+            &mut gesture,
+            &mut bracketed,
+            &mut coast,
+            crate::prefs::TrackpadScroll::ShiftOrbits,
+            None,
+            crate::prefs::FreeOrbitKey::Off,
+            true,
+        );
+        let mut input = egui::InputState::default();
+        input.time = 0.02;
+        input.events = vec![bare_ev(TouchPhase::Start), bare_ev(TouchPhase::Move)];
+        let stopped = super::immediate_wheel(
+            &input,
+            egui::InputOptions::default(),
+            600.0,
+            &mut gesture,
+            &mut bracketed,
+            &mut coast,
+            crate::prefs::TrackpadScroll::ShiftOrbits,
+            None,
+            crate::prefs::FreeOrbitKey::Off,
+            true,
+        );
+        assert_eq!(stopped.zoom, 0.0, "releasing Shift during orbit coast must not zoom");
+        assert!(!stopped.bracketed_zoom);
+        assert_eq!(stopped.pan, egui::Vec2::ZERO);
+        assert_eq!(stopped.shift_pan, egui::Vec2::ZERO);
+        // Consumer check: `Move` + `End` in one frame still zooms with `smooth_wheel_zoom` on (#20825).
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        crate::prefs::set(&mut app, &serde_json::json!({"smooth_wheel_zoom": true, "zoom_to_cursor": false, "browser_scroll_wheel": "always_zoom"}))
+            .unwrap();
+        let ctx = crate::fonts::test_context();
+        let frame = |app: &mut crate::SolveApp, time, events| {
+            let raw = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let rect = ui.max_rect();
+                let resp = ui.interact(rect, ui.scope_id().with("always-zoom-end"), egui::Sense::click_and_drag());
+                super::handle(app, ui, rect, &resp, super::NavCaps::MODEL);
+            })
+            .textures_delta
+            .clear();
+        };
+        frame(&mut app, 0.0, vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))]);
+        let before_zoom = app.cam.half_height();
+        let before_target = app.cam.target;
+        frame(&mut app, 0.016, vec![bare_ev(TouchPhase::Start), bare_ev(TouchPhase::Move), bare_ev(TouchPhase::End)]);
+        assert!(app.cam.half_height() < before_zoom, "Move + End in one frame must still zoom: before={before_zoom} after={}", app.cam.half_height());
+        assert_eq!(app.cam.target, before_target, "bare vertical scroll must not pan");
+    }
+
+    /// Once a swipe has moved sideways it pans until it ends, coast included, though single moves
+    /// of it are exactly vertical. A new swipe chooses again (#20825).
+    #[test]
+    fn a_swipe_that_moved_sideways_keeps_panning_under_always_zoom() {
+        use egui::{Modifiers, MouseWheelSource, MouseWheelUnit::Point, TouchPhase, Vec2, vec2};
+        let wheel = |events: Vec<egui::Event>, time: f64, gesture: &mut bool, bracketed: &mut bool, coast: &mut super::TrackpadCoast| {
+            let mut input = egui::InputState::default();
+            input.time = time;
+            input.events = events;
+            super::immediate_wheel(
+                &input,
+                egui::InputOptions::default(),
+                600.0,
+                gesture,
+                bracketed,
+                coast,
+                crate::prefs::TrackpadScroll::Pans,
+                Some(Modifiers::COMMAND),
+                crate::prefs::FreeOrbitKey::Off,
+                true,
+            )
+        };
+        let swipe = [vec2(3.0, 1.0), vec2(0.0, 2.0), vec2(2.0, 0.0), vec2(0.0, 3.0)];
+        // The browser, then Windows: `update` brackets the swipe.
+        for mut state in [super::WebWheelGestures::default(), super::WebWheelGestures::every_point_swipes()] {
+            let (mut gesture, mut bracketed, mut coast) = (false, false, super::TrackpadCoast::default());
+            let mut frame = |time: f64, delta: Vec2| {
+                let mut raw = egui::RawInput { time: Some(time), events: vec![web_wheel(Point, delta, Modifiers::NONE)], ..Default::default() };
+                state.update(&mut raw, time, crate::prefs::BrowserScrollWheel::AlwaysZoom);
+                let out = wheel(raw.events, time, &mut gesture, &mut bracketed, &mut coast);
+                (out.pan, out.zoom)
+            };
+            for (index, delta) in (0u8..).zip(swipe) {
+                assert_eq!(frame(f64::from(index) * 0.016, delta), (delta, 0.0), "move {index}");
+            }
+            assert_eq!(frame(0.5, vec2(0.0, 3.0)), (Vec2::ZERO, 3.0), "a new vertical swipe zooms");
+        }
+        // macOS: the platform brackets the fingers' swipe and then its coast.
+        let (mut gesture, mut bracketed, mut coast) = (false, false, super::TrackpadCoast::default());
+        let mut frame = |time: f64, source: MouseWheelSource, phase: TouchPhase, delta: Vec2| {
+            let event = egui::Event::MouseWheel { source, unit: Point, delta, modifiers: Modifiers::NONE, phase };
+            let out = wheel(vec![event], time, &mut gesture, &mut bracketed, &mut coast);
+            (out.pan, out.zoom)
+        };
+        frame(0.0, MouseWheelSource::Trackpad, TouchPhase::Start, Vec2::ZERO);
+        for (index, delta) in (1u8..).zip(swipe) {
+            let moved = frame(f64::from(index) * 0.016, MouseWheelSource::Trackpad, TouchPhase::Move, delta);
+            assert_eq!(moved, (delta, 0.0), "macOS move {index}");
+        }
+        frame(0.08, MouseWheelSource::Trackpad, TouchPhase::End, Vec2::ZERO);
+        frame(0.09, MouseWheelSource::Momentum, TouchPhase::Start, Vec2::ZERO);
+        let coasting = frame(0.1, MouseWheelSource::Momentum, TouchPhase::Move, vec2(0.0, 2.0));
+        assert_eq!(coasting, (vec2(0.0, 2.0), 0.0), "the coast of a pan pans");
+        frame(0.12, MouseWheelSource::Momentum, TouchPhase::End, Vec2::ZERO);
+        frame(1.0, MouseWheelSource::Trackpad, TouchPhase::Start, Vec2::ZERO);
+        let fresh = frame(1.016, MouseWheelSource::Trackpad, TouchPhase::Move, vec2(0.0, 3.0));
+        assert_eq!(fresh, (Vec2::ZERO, 3.0), "a new vertical swipe zooms");
     }
 
     #[test]
@@ -4682,6 +5028,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn catia_edge_roll_changes_to_orbit_once_per_chord() {
+        use egui::{
+            Event::*,
+            Modifiers,
+            PointerButton::{Middle, Primary, Secondary},
+            vec2,
+        };
+        for (side, arcball) in [(Primary, false), (Secondary, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+            h.app.preferences.free_orbit = true;
+            h.app.preferences.arcball_orbit = arcball;
+            h.frames(3);
+            let rect = h.app.viewport.rect.unwrap();
+            let c = rect.center();
+            let edge = c + vec2(rect.height() * 0.46, 0.0);
+            let end = edge + vec2(0.0, 60.0);
+            let press = |pos, button, pressed| PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            h.frame_with(vec![PointerMoved(edge)]);
+            h.frame_with(vec![press(edge, Middle, true)]);
+            h.frame_with(vec![press(edge, side, true)]);
+            let before = h.app.cam;
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_ne!(h.app.cam.back(), before.back(), "off by default");
+            h.frame_with(vec![press(end, side, false)]);
+            h.frame_with(vec![press(end, Middle, false)]);
+
+            let response = h.call("ui.prefs", serde_json::json!({"catia_edge_roll":true}));
+            assert_eq!(response["ok"], true);
+            h.app.cam = before;
+            h.frame_with(vec![PointerMoved(edge)]);
+            h.frame_with(vec![press(edge, Middle, true)]);
+            h.frame_with(vec![press(edge, side, true)]);
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_eq!(h.app.cam.back(), before.back(), "outside turns only in the picture plane");
+            assert_ne!(h.app.cam.roll, before.roll);
+            assert_eq!(h.app.cam.distance, before.distance);
+
+            h.frame_with(vec![PointerMoved(c)]);
+            assert_ne!(h.app.cam.back(), before.back(), "crossing into the circle orbits");
+            h.frame_with(vec![PointerMoved(edge)]);
+            let back = h.app.cam.back();
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_ne!(h.app.cam.back(), back, "going back out keeps orbiting");
+
+            h.frame_with(vec![press(end, side, false)]);
+            let distance = h.app.cam.distance;
+            h.frame_with(vec![PointerMoved(edge)]);
+            assert!(h.app.cam.distance < distance, "side release still zooms");
+            h.frame_with(vec![press(edge, side, true)]);
+            let next = h.app.cam;
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_eq!(h.app.cam.back(), next.back(), "pressing again starts a fresh roll");
+            assert_ne!(h.app.cam.roll, next.roll);
+
+            h.frame_with(vec![press(end, side, false)]);
+            h.frame_with(vec![PointerMoved(c)]);
+            h.frame_with(vec![PointerMoved(edge), press(edge, side, true)]);
+            assert!(!h.app.viewport.catia_entered, "motion before the chord does not count");
+            h.frame_with(vec![PointerMoved(c), PointerMoved(edge)]);
+            assert!(h.app.viewport.catia_entered, "a round trip in one frame enters the circle");
+            let other = if side == Primary { Secondary } else { Primary };
+            h.frame_with(vec![press(edge, other, true)]);
+            assert!(h.app.viewport.catia_entered, "a third button keeps the same turn");
+            let back = h.app.cam.back();
+            h.frame_with(vec![PointerMoved(end)]);
+            assert_ne!(h.app.cam.back(), back);
+        }
+    }
+
     /// A roll drag that pans for a while with Space held is still one drag: once Space is let go
     /// it rolls again, with the Roll key long released (CodeRabbit on #22847).
     #[test]
@@ -5719,6 +6137,8 @@ mod tests {
             s.execute("solid.box", &serde_json::json!({"length":40,"width":30,"height":20})).unwrap();
             let mut app = crate::SolveApp::new(s, crate::Services::default());
             app.preferences.nav = preset.into();
+            // A flat dialog can receive camera input while a drawing tab is active.
+            app.ui.tab = "DRAWING LAYOUT".into();
             app.viewport.spin = true;
             let ctx = crate::fonts::test_context();
             let mut time = 0.0;
@@ -5755,6 +6175,9 @@ mod tests {
                     frame(&mut app, mods, vec![Event::PointerButton { pos: at + vec2(48.0, 28.0), button, pressed: false, modifiers: mods }]);
                     frame(&mut app, Modifiers::NONE, vec![]);
                     assert_eq!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "{preset}: {button:?} with {mods:?} turned a flat page");
+                    if preset == "solidworks" && button == PointerButton::Middle && mods == Modifiers::NONE {
+                        assert_eq!(app.cam.target, before.target, "a flat dialog does not inherit the sheet's middle pan");
+                    }
                     panned |= app.cam.target != before.target;
                 }
             }
@@ -6151,6 +6574,115 @@ mod tests {
         let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(0.0, 10.0));
         assert_eq!((a.yaw, a.pitch, a.distance), (b.yaw, b.pitch, b.distance), "Fusion's middle drag stays a pan");
         assert!((a.target - b.target).len2() > 1e-12);
+    }
+
+    #[test]
+    fn catia_a_side_tap_can_share_the_first_frame_with_the_middle_press() {
+        use egui::{
+            Event, Modifiers,
+            PointerButton::{Middle, Primary, Secondary},
+            vec2,
+        };
+        for side in [Primary, Secondary] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+            h.app.preferences.zoom_stop_at_model = true;
+            h.app.run("solid.box", serde_json::json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            h.settle();
+            let [x, y] = h.at(&serde_json::json!({"world": [20, 15, 20]})).unwrap();
+            let at = egui::pos2(x as f32, y as f32);
+            let rect = h.app.viewport.rect.unwrap();
+            let proj = super::projection(&h.app, rect);
+            let point = crate::viewport::surface_under(&mut h.app, &proj, at).unwrap();
+            let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            h.frame_with(vec![Event::PointerMoved(at)]);
+            let before = h.app.cam;
+            h.frame_with(vec![button(at, Middle, true), button(at, side, true), button(at, side, false)]);
+            assert!(h.app.session.selection.is_empty(), "{side:?}: the tap over the box picks nothing");
+            let up = at - vec2(0.0, 40.0);
+            h.frame_with(vec![Event::PointerMoved(up)]);
+            let zoomed = h.app.cam;
+            assert!(zoomed.distance < before.distance, "{side:?}: the tap zooms without a prior pan");
+            assert_eq!(zoomed.back(), before.back());
+            let screen = super::projection(&h.app, rect).to_screen(point).unwrap();
+            assert!(screen.distance(at) < 0.1, "zoom holds the middle press at {at:?}, got {screen:?}");
+            assert!(h.app.viewport.context_menu.is_none());
+            assert!(h.app.session.selection.is_empty());
+
+            // The release and a new middle press can also arrive together.
+            h.frame_with(vec![button(up, Middle, false), button(up, Middle, true)]);
+            assert_eq!(h.app.cam.target, zoomed.target, "the previous chord does not centre");
+            assert!(h.app.viewport.centred_pivot.is_none());
+            h.frame_with(vec![Event::PointerMoved(at)]);
+            assert_eq!(h.app.cam.distance, zoomed.distance);
+            assert_ne!(h.app.cam.target, zoomed.target, "the fresh drag pans");
+        }
+    }
+
+    #[test]
+    fn catia_a_tap_reported_only_in_pointer_moves_zooms_without_a_click() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use egui::{Event, Modifiers, PointerButton, vec2};
+        for (buttons, lost) in [(5, false), (6, false), (6, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+            h.frames(3);
+            let at = h.app.viewport.rect.unwrap().center();
+            h.frame_with(vec![Event::PointerMoved(at)]);
+            h.frame_with(vec![Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE }]);
+            let before = h.app.cam;
+            let mut input = PointerFrame { lost, ..Default::default() };
+            for mask in [buttons, 4] {
+                let mut event = PointerEvent::new(Source::Mouse, 1, Phase::Move, at, 0.0);
+                event.buttons = mask;
+                input.push(event);
+            }
+            h.frame_with_input(vec![Event::PointerMoved(at)], input);
+            assert!(!h.ctx.input(|i| i.pointer.any_click()));
+            h.frame_with(vec![Event::PointerMoved(at - vec2(0.0, 40.0))]);
+            assert_eq!(h.app.cam.distance < before.distance, !lost, "buttons={buttons}, lost={lost}");
+        }
+    }
+
+    #[test]
+    fn catia_a_two_button_turn_in_one_frame_starts_at_the_middle_press() {
+        use egui::{Event, Modifiers, PointerButton, vec2};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+        h.frames(3);
+        let at = h.app.viewport.rect.unwrap().center();
+        let end = at + vec2(30.0, 0.0);
+        h.frame_with(vec![Event::PointerMoved(at)]);
+        let before = h.app.cam;
+        h.frame_with(vec![
+            Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(end),
+            Event::PointerButton { pos: end, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        assert_ne!(h.app.cam.back(), before.back(), "the second press must not discard the movement");
+    }
+
+    #[test]
+    fn catia_a_middle_click_can_start_in_the_chord_release_frame() {
+        use egui::{
+            Event, Modifiers,
+            PointerButton::{Middle, Secondary},
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+        h.frames(3);
+        let at = h.app.viewport.rect.unwrap().center();
+        let press = |button, pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+        h.frame_with(vec![Event::PointerMoved(at)]);
+        h.frame_with(vec![press(Middle, true), press(Secondary, true), press(Secondary, false)]);
+        h.frame_with(vec![press(Middle, false), press(Middle, true)]);
+        assert!(h.app.viewport.centred_pivot.is_none(), "a stationary chord does not centre");
+        h.frame_with(vec![press(Middle, false)]);
+        assert!(h.app.viewport.centred_pivot.is_some(), "the fresh middle click centres");
     }
 
     /// #14589: with the CATIA preset, a middle drag pans, holding left or right too turns the view,

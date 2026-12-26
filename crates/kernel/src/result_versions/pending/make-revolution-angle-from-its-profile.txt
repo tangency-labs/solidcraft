@@ -1,1 +1,0 @@
-make: a revolved profile that crosses the axis or whose plane misses it, with parameter 0 inside its range, converts its angles from the profile's start and not from its X axis, so the body passes the check (#33479)

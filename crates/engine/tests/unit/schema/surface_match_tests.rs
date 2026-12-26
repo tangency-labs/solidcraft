@@ -121,3 +121,54 @@ fn a_match_replies_with_the_feature_result() {
     let error = error.err().map(|e| e.to_string());
     assert!(error.as_deref().is_some_and(|e| e.contains("`faces` must be a list of points")), "{error:?}");
 }
+
+/// `surface-match-x12-0.69.0.sc` and `surface-match-x10-0.69.0.sc` were saved by the SolidCraft
+/// 0.69.0 release CLI for #34799's 20 x 20 plate matched to a y-parallel target at x = 12 and
+/// x = 10, where 0.69.0 twisted side y = 0 onto the target (184.001 mm² and 183.097 mm²).
+/// Opened now with `offset-surface-match-aligned-side.txt` active:
+/// - `x = 12` shows the saved twisted face, reports `"plate came out differently"` with Undo,
+///   keeps it as saved, and Undo switches to the rebuilt face with side `x = 20` moved to `x = 12`.
+/// - `x = 10` shows the saved twisted face, reports `"plate came out differently"` while keeping
+///   it as saved, and records the new ambiguous-midpoint refusal on `Match1`.
+#[test]
+fn surface_matches_saved_by_0_69_0_report_rebuilt_side_and_midpoint_refusal() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let measure_plate = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["plate"]}))["bodies"][0].clone();
+        let area = m["area_mm2"].as_f64().unwrap();
+        let x_max = m["bbox"]["max"][0].as_f64().unwrap();
+        let y_max = m["bbox"]["max"][1].as_f64().unwrap();
+        (area, x_max, y_max)
+    };
+
+    // x = 12: saved twisted (184.000958 mm²), rebuilt moves side x = 20 to x = 12.
+    let mut s12 = crate::session();
+    s12.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s12, "doc.open", json!({"path": fixtures.join("surface-match-x12-0.69.0.sc")}));
+    let (saved12, saved_xmax12, _) = measure_plate(&mut s12);
+    assert!((saved12 - 184.0009576610291).abs() < 1e-4 && saved_xmax12 > 19.9, "shown as 0.69.0 saved: area={saved12} xmax={saved_xmax12}");
+    let said12 = s12.settle_recheck(true).join(" ");
+    assert!(said12.contains("plate came out differently") && said12.contains("Undo"), "{said12}");
+    let (kept12, _, _) = measure_plate(&mut s12);
+    assert!((kept12 - saved12).abs() < 1e-5, "kept as saved: {kept12} vs {saved12}");
+    run(&mut s12, "edit.undo", json!({}));
+    let (rebuilt12, xmax12, ymax12) = measure_plate(&mut s12);
+    assert!(
+        rebuilt12 > 290.0 && xmax12 <= 12.1 && ymax12 <= 25.1,
+        "rebuilt x=12 should move side x=20: area={rebuilt12} xmax={xmax12} ymax={ymax12}"
+    );
+
+    // x = 10: saved twisted (183.097040 mm²), now refused as ambiguous midpoint.
+    let mut s10 = crate::session();
+    s10.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s10, "doc.open", json!({"path": fixtures.join("surface-match-x10-0.69.0.sc")}));
+    let (saved10, _, _) = measure_plate(&mut s10);
+    assert!((saved10 - 183.09704007891688).abs() < 1e-4, "shown as 0.69.0 saved: area={saved10}");
+    let said10 = s10.settle_recheck(true).join(" ");
+    assert!(said10.contains("plate came out differently"), "{said10}");
+    let (kept10, _, _) = measure_plate(&mut s10);
+    assert!((kept10 - saved10).abs() < 1e-5, "kept as saved: {kept10} vs {saved10}");
+    let match_id = s10.doc.features.iter().find(|f| f.name == "Match1").unwrap().id;
+    let err10 = s10.model.result(match_id).and_then(|r| r.error.as_deref()).unwrap_or("");
+    assert!(err10.contains("equally close"), "expected ambiguous refusal on Match1, got: {err10:?}");
+}

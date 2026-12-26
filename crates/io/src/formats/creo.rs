@@ -9,6 +9,7 @@ pub static FORMAT: FormatSpec = FormatSpec {
     // Creo saves each version as its own file (`part.prt.3`): [`for_path`] reads past the number.
     extensions: &["prt", "asm"],
     role: Role::Artifact,
+    writes: &[],
     import: Some(ImportSpec {
         target: ImportTarget::Brep,
         options: BREP_IMPORT,

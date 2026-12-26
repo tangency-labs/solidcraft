@@ -1,1 +1,0 @@
-make: a loft or surface loft not marked `measured_spacing` is spaced by its homogeneous control points, as before #33625

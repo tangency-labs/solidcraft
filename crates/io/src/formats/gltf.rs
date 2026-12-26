@@ -8,6 +8,7 @@ pub static FORMAT: FormatSpec = FormatSpec {
     label: "glTF",
     extensions: &["glb", "gltf"],
     role: Role::Artifact,
+    writes: &[],
     import: Some(ImportSpec {
         target: ImportTarget::Mesh,
         options: &[UP_Y],
