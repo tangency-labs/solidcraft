@@ -290,3 +290,44 @@ fn a_join_is_pasted_with_its_piece_once_the_original_is_deleted() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().find_map(|r| r.error.clone()));
     assert_eq!((of_volume(&s, 2000.0), of_volume(&s, 800.0)), (vec![[10.0, 5.0, 5.0]], vec![[24.0, 15.0, 55.0]]));
 }
+
+/// A pasted revolve gets its axis back beside its sketch only once the paste is evaluated (#36963), and has
+/// its pieces only then: they are named after their targets after that. Two rolls about Y, 402 and 503 mm³,
+/// each touch a bar along a line; one bar is copied with them, 5 mm up. The paste is one undo step.
+#[test]
+fn a_pasted_revolves_pieces_are_named_once_its_axis_is_in_place() {
+    use std::f64::consts::PI;
+    for order in [["A", "B"], ["B", "A"]] {
+        let mut s = Session::default();
+        for name in order {
+            let corner = [4, if name == "A" { 0 } else { 20 }, -20];
+            let bar = json!({"length": 20, "width": 10, "height": 40, "corner": corner, "operation": "new", "body_name": name, "name": name});
+            run(&mut s, "solid.box", bar);
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for (p0, p1) in [([0, 0], [4, 8]), ([0, 20], [4, 30])] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Y", "operation": "join", "targets": ["A", "B"], "name": "Rolls"}));
+        run(&mut s, "solid.move", json!({"bodies": ["A (1)"], "translate": [0, 0, 50], "name": "Lift"}));
+        let (before, features) = (shown(&s), s.doc.features.clone());
+
+        run(&mut s, "timeline.copy", json!({"features": ["A", "S", "Rolls", "Lift"]}));
+        run(&mut s, "timeline.paste", json!({"translate": [0, 0, 5]}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{order:?}: {errors:?}");
+        let bodies = shown(&s);
+        assert!(before.iter().all(|body| bodies.contains(body)), "{order:?}: {bodies:?} without {before:?}");
+        for (length, y, z) in [(8.0, 4.0, [50.0, 55.0]), (10.0, 25.0, [0.0, 5.0])] {
+            let mut rolls: Vec<[f64; 3]> =
+                bodies.iter().filter(|(_, v, _)| (v - 16.0 * PI * length).abs() < 1e-3).map(|(_, _, centroid)| *centroid).collect();
+            rolls.sort_by(|a, b| a[2].total_cmp(&b[2]));
+            let there = rolls.len() == 2 && rolls.iter().zip(z).all(|(at, z)| at.iter().zip([0.0, y, z]).all(|(a, b)| (a - b).abs() < 1e-5));
+            assert!(there, "{order:?}, rolls {length} long: {rolls:?} in {bodies:?}");
+        }
+
+        run(&mut s, "edit.undo", json!({}));
+        assert!(shown(&s) == before && s.doc.features == features, "{order:?}: undone in one step, {:?}", shown(&s));
+    }
+}

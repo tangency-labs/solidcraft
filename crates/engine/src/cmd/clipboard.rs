@@ -742,6 +742,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.refresh();
     keep_axes_with_profiles(s, &turned);
+    // After that: a pasted revolve has the pieces of its copy only with its axis in place.
     name_pieces_by_target(s, &splits);
     let errors: Vec<PasteError> = made
         .iter()
