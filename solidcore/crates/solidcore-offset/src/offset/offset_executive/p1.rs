@@ -130,7 +130,7 @@ use crate::nurbs::knots::Side;
 use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
-use crate::surface::offset_surface::OffsetSurface;
+use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -6422,7 +6422,8 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
 
 /// The extension [`OffsetExecutive::get_create_extended_surface`] makes of `base` on a
 /// miss other than a thread's support: `base` itself for a margin of zero, else `base`
-/// (a blend as its net) extended `margin` past every side
+/// (a blend as its net, the offset of a blend as its net's where its definition does not run
+/// on that far) extended `margin` past every side
 /// ([`super::reach::carried_on_by_margin`], `round` its flag, the executive's
 /// `carries_round`). It reads nothing but its arguments, so a worker making a mate's
 /// intersection ahead makes the same one.
@@ -6448,7 +6449,24 @@ pub(super) fn extension_of(
         }
         _ => base,
     };
-    super::reach::carried_on_by_margin(kernel, base, margin, round)
+    let made = super::reach::carried_on_by_margin(kernel, base, margin, round);
+    // the offset of a blend runs its definition on, which ends where the ball shrinks to nothing;
+    // past that as the offset of its net, a ruled piece that goes on at any distance
+    if let (Err(why), SurfaceKind::OffsetSurface(offset)) = (&made, base.kind()) {
+        if let SurfaceKind::ProceduralBlend(pb) = offset.base_surface().kind() {
+            if !why.is_unported_or_cancelled() {
+                let net = Surface::from(OffsetSurface::new(
+                    kernel,
+                    offset.offset_distance(),
+                    Surface::from(pb.net.clone()),
+                    true,
+                    SS_UNKNOWN,
+                )?);
+                return super::reach::carried_on_by_margin(kernel, &net, margin, round);
+            }
+        }
+    }
+    made
 }
 
 #[cfg(test)]

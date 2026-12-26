@@ -1265,7 +1265,7 @@ pub fn trim_and_union<T, S, E>(
 ///
 /// # Errors
 /// Cancellation; a failed heal is no change.
-fn cusps_healed(k: &mut Kernel, b: &mut Brep) -> KernelResult<bool> {
+pub(crate) fn cusps_healed(k: &mut Kernel, b: &mut Brep) -> KernelResult<bool> {
     match solidcore::topology::brep::p3::edit_brep(k, b, |k, b, scope| {
         kernel_heal_curve_cusps(k, b, scope.env)
     }) {

@@ -63,6 +63,7 @@ pub mod exact;
 pub mod offset;
 pub mod record;
 
+use crate::blend::fillet_section::linear_ball::{LinearBall, NetRounding};
 use crate::math::det;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -260,6 +261,8 @@ pub struct DefinitionIdentity {
     law_knots: std::sync::OnceLock<CurveKnots>,
     /// The first seed's (the seeds share the stations' knots), once read.
     seeds: std::sync::OnceLock<CurveKnots>,
+    /// The closed form of a ball of linear radius between planes, or that it is none, once asked.
+    linear_ball: std::sync::OnceLock<Option<LinearBall>>,
 }
 
 /// A curve's distinct knots, their multiplicities and its degree
@@ -301,6 +304,12 @@ impl DefinitionIdentity {
     /// Those of [`BSplineCurve::knots`] and [`BSplineCurve::degree`].
     pub(crate) fn seed_knots(&self, curve: &BSplineCurve) -> Result<&CurveKnots> {
         Self::kept(curve, &self.seeds)
+    }
+
+    /// The closed form of `def` (the definition of this identity), if it has one
+    /// ([`LinearBall::of`]), read the first time and kept.
+    pub(crate) fn linear_ball(&self, def: &BlendDefinition) -> Option<LinearBall> {
+        *self.linear_ball.get_or_init(|| LinearBall::of(def))
     }
 
     fn kept<'a>(
@@ -745,6 +754,10 @@ fn shared_profile_of(
 fn new_identity() -> Arc<DefinitionIdentity> {
     Arc::new(DefinitionIdentity::default())
 }
+
+/// The farthest a net may be from its definition to count as written from it (mm): rounding, a
+/// ten-thousandth of the kernel's tolerance.
+const EXACT_NET: f64 = 1.0e-9;
 
 /// What proving a blend's net gave ([`ProceduralBlend::prove`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1605,7 +1618,7 @@ impl ProceduralBlend {
 
     /// Marks the net as built with "Certify geometry" off (its bound is the construction's
     /// sampled estimate).
-    pub(crate) fn mark_uncertified(&mut self) {
+    pub fn mark_uncertified(&mut self) {
         self.def.uncertified = true;
     }
 
@@ -1800,6 +1813,17 @@ impl ProceduralBlend {
     #[must_use]
     pub fn net_answers(&self, k: &Kernel) -> bool {
         NetScope::tolerance(k) >= self.def.bound
+    }
+
+    /// How far the net is from the definition, in point and in unit normal, where that is
+    /// rounding: the definition has a closed form the net is written from
+    /// ([`crate::blend::fillet_section::linear_ball`]) and lies within [`EXACT_NET`] of. `None`
+    /// for any other blend, whose net is an approximation.
+    pub(crate) fn exact_net(&self) -> Option<NetRounding> {
+        crate::blend::fillet_section::linear_ball::net_rounding(self)
+            .ok()
+            .flatten()
+            .filter(|n| n.distance <= EXACT_NET)
     }
 
     /// [`ProceduralBlend::net_answers`] for one evaluation, counted when it does.

@@ -815,6 +815,12 @@ pub struct Caches {
     /// ([`Kernel::with_touching_wall_rules`]); every shell that builds without them keeps its
     /// result. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) touching_wall_rules: Cell<bool>,
+    /// Not upstream: whether an offset asks at an edge's near end, the one it trims, if a
+    /// neighbour of the edge's other face runs on tangent there; upstream asks at its far end, so
+    /// the answer hangs on which face comes first. Set only for a shell's second try after the
+    /// first was refused ([`Kernel::with_near_end_tangency`]). A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) near_end_tangency: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#38310): whether a round is run on past an end
     /// where a curved side comes back, and whether one was ([`Kernel::with_rim_reach`]).
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
@@ -850,6 +856,7 @@ impl Default for Caches {
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
             touching_wall_rules: Cell::new(false),
+            near_end_tangency: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             trace_ends: TraceEnds::default(),
@@ -877,6 +884,7 @@ impl Caches {
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
+            near_end_tangency: Cell::new(self.near_end_tangency.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
             contacts: self.contacts.clone(),
@@ -3613,6 +3621,7 @@ impl Kernel {
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
                 // (an offset's workers offset as the offset does)
                 touching_wall_rules: Cell::new(k.caches.touching_wall_rules.get()),
+                near_end_tangency: Cell::new(k.caches.near_end_tangency.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (its workers' traces end as its own do, and note into its record)
                 trace_ends: k.caches.trace_ends.clone(),
@@ -3893,6 +3902,23 @@ impl Kernel {
     #[must_use]
     pub fn touching_wall_rules(&self) -> bool {
         self.caches.touching_wall_rules.get()
+    }
+
+    /// Runs `f` with an offset asking at the end of an edge it trims whether the neighbours of
+    /// both its faces run on tangent there ([`Caches::near_end_tangency`]), then restores the
+    /// previous mode, whether `f` returns a result or an error.
+    pub fn with_near_end_tangency<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.near_end_tangency.replace(true);
+        let r = f(self);
+        self.caches.near_end_tangency.set(held);
+        r
+    }
+
+    /// Whether an offset asks for tangency at the end it trims
+    /// ([`Kernel::with_near_end_tangency`]).
+    #[must_use]
+    pub fn near_end_tangency(&self) -> bool {
+        self.caches.near_end_tangency.get()
     }
 
     /// Runs `f` with rounds run on past an end where a curved side comes back (`on`) or not,

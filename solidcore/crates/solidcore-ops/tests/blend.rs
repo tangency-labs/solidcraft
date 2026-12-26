@@ -41162,6 +41162,746 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
     }
 }
 
+/// The volume a rolling-ball round of a radius running linearly from `r0` to `r1` takes away
+/// (convex) or adds (concave) along the straight edge from `a` in the unit direction `d`,
+/// `length` long, between the planes with outward normals `n0` and `n1` (both square to `d`),
+/// ending square on planes at its ends. Derived from the balls alone: the ball over the edge's
+/// point x has radius r(x) = r0 + k x and its centre r(x) / r0 times the start's offset from the
+/// edge, and a point p of the section at z is inside their union where
+/// `min_x |p - c(x)|^2 - r(x)^2 <= 0`; that minimum is a quadratic form in p (the minimiser
+/// is linear in p), so the union's section is a conic, touching each face's line where that
+/// line meets it in a double root. The material the round takes away (or adds) in the section
+/// is the triangle of the edge's point and the two touch points less the conic's segment cut
+/// off by their chord, ab (theta - sin theta) / 2 for the ellipse of semi-axes a and b and the
+/// chord's angle theta on its affine circle. Every section is the one at the start scaled about
+/// the edge's point where r = 0, so the area is quadratic in z and a 4-point Gauss rule over
+/// the edge is exact.
+fn rolling_ball_cut(
+    a: [f64; 3],
+    d: [f64; 3],
+    length: f64,
+    normals: [[f64; 3]; 2],
+    convex: bool,
+    radii: [f64; 2],
+) -> f64 {
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let add = |p: [f64; 3], q: [f64; 3]| [p[0] + q[0], p[1] + q[1], p[2] + q[2]];
+    let scale = |p: [f64; 3], s: f64| [p[0] * s, p[1] * s, p[2] * s];
+    let [n0, n1] = normals;
+    let s = if convex { 1.0 } else { -1.0 };
+    // the ball's centre per unit radius, from the edge's point: n_i . y = -s for both planes
+    let uc = scale(add(n0, n1), -s / (1.0 + dot(n0, n1)));
+    let [r0, r1] = radii;
+    let k = (r1 - r0) / length;
+    let q = dot(uc, uc) - 1.0;
+    // the in-face directions away from the edge: in each plane, square to d, away from the other
+    let inward = |n: [f64; 3], other: [f64; 3]| {
+        let w = [
+            d[1] * n[2] - d[2] * n[1],
+            d[2] * n[0] - d[0] * n[2],
+            d[0] * n[1] - d[1] * n[0],
+        ];
+        if dot(w, other) < 0.0 {
+            w
+        } else {
+            scale(w, -1.0)
+        }
+    };
+    let w = [inward(n0, n1), inward(n1, n0)];
+    let e1 = w[0];
+    let e2 = [
+        d[1] * e1[2] - d[2] * e1[1],
+        d[2] * e1[0] - d[0] * e1[2],
+        d[0] * e1[1] - d[1] * e1[0],
+    ];
+    let area = |z: f64| -> f64 {
+        // g(p, x) = (z - x)^2 + |p|^2 - 2 r(x) p.uc + q r(x)^2; its minimiser over x
+        // x*(1 + k^2 q) = z - k q r0 + k p.uc, then F(p) = g(p, x*(p)), a quadratic in p
+        let f = |p: [f64; 2]| -> f64 {
+            let pv = add(scale(e1, p[0]), scale(e2, p[1]));
+            let pu = dot(pv, uc);
+            let x = (z - k * q * r0 + k * pu) / (1.0 + k * k * q);
+            let r = r0 + k * x;
+            (z - x) * (z - x) + dot(pv, pv) - 2.0 * r * pu + q * r * r
+        };
+        // F's quadratic form from its values: F(p) = p^T M p + 2 h.p + c
+        let c = f([0.0, 0.0]);
+        let (fx, fmx) = (f([1.0, 0.0]), f([-1.0, 0.0]));
+        let (fy, fmy) = (f([0.0, 1.0]), f([0.0, -1.0]));
+        let m00 = 0.5 * (fx + fmx) - c;
+        let m11 = 0.5 * (fy + fmy) - c;
+        let h = [0.25 * (fx - fmx), 0.25 * (fy - fmy)];
+        let m01 = 0.5 * (f([1.0, 1.0]) - c - m00 - m11 - 2.0 * (h[0] + h[1]));
+        let in2 = |v: [f64; 3]| [dot(v, e1), dot(v, e2)];
+        // each touch point: the double root of F along its face's line from the edge's point
+        let touch = |dir: [f64; 2]| {
+            let qq = m00 * dir[0] * dir[0] + 2.0 * m01 * dir[0] * dir[1] + m11 * dir[1] * dir[1];
+            let t = -(h[0] * dir[0] + h[1] * dir[1]) / qq;
+            [t * dir[0], t * dir[1]]
+        };
+        let (p0, p1) = (touch(in2(w[0])), touch(in2(w[1])));
+        let triangle = 0.5 * (p0[0] * p1[1] - p0[1] * p1[0]).abs();
+        // the ellipse's centre and the map to its unit circle
+        let det = m00 * m11 - m01 * m01;
+        let x0 = [
+            -(m11 * h[0] - m01 * h[1]) / det,
+            -(m00 * h[1] - m01 * h[0]) / det,
+        ];
+        let k0 = -(c + h[0] * x0[0] + h[1] * x0[1]);
+        // (p - x0)^T (M / k0) (p - x0) = 1; its area pi / sqrt(det (M / k0))
+        let ab = k0 / det.sqrt();
+        let quad = |p: [f64; 2], o: [f64; 2]| {
+            let (u, v) = (p[0] - x0[0], p[1] - x0[1]);
+            let (s, t) = (o[0] - x0[0], o[1] - x0[1]);
+            (m00 * u * s + m01 * (u * t + v * s) + m11 * v * t) / k0
+        };
+        let theta = quad(p0, p1).clamp(-1.0, 1.0).acos();
+        triangle - 0.5 * ab * (theta - theta.sin())
+    };
+    // 4-point Gauss-Legendre over [0, length]
+    let nodes = [
+        (-0.861_136_311_594_052_6, 0.347_854_845_137_453_86),
+        (-0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.861_136_311_594_052_6, 0.347_854_845_137_453_86),
+    ];
+    let _ = a;
+    nodes
+        .iter()
+        .map(|&(x, wgt)| wgt * area(0.5 * length * (x + 1.0)))
+        .sum::<f64>()
+        * 0.5
+        * length
+}
+
+/// The area of a linear variable round's face on the upright edge of a wedge `angle` (radians)
+/// wide, `length` long, from radius `r0` at its foot to `r1` at its top: the cone about the
+/// balls' centres' line, from the line it touches one side along to the other's, between the
+/// planes of the two ends. From the apex, a line of the cone at angle phi about its axis meets
+/// the plane at height z at the distance `(z - apex) / (the line's rise)`, so the area is half
+/// the sine of the cone's half-angle times the integral over phi of the two distances' squares'
+/// difference. The integrand is smooth: Simpson's rule over 2000 steps has it to rounding.
+fn cone_round_area(angle: f64, length: f64, r0: f64, r1: f64) -> f64 {
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let along = |p: [f64; 3], q: [f64; 3], s: f64| [0, 1, 2].map(|i| p[i] + s * q[i]);
+    let unit = |p: [f64; 3]| p.map(|x| x / dot(p, p).sqrt());
+    let half = 0.5 * angle;
+    // the ball of radius r at height z touches both sides, its centre on their bisector
+    let centre = |r: f64, z: f64| [r * half.cos() / half.sin(), r, z];
+    // (turned so that one side is y = 0; the bisector is then at `half` to it)
+    let (c0, c1) = (centre(r0, 0.0), centre(r1, length));
+    let run = along(c1, c0, -1.0);
+    let axis = unit(run);
+    let apex = along(c0, run, -r0 / (r1 - r0));
+    let sine = (r1 - r0) / dot(run, run).sqrt();
+    let cosine = (1.0 - sine * sine).sqrt();
+    // where the foot's ball touches each side, seen from the axis
+    let across = |p: [f64; 3]| {
+        let v = along(p, apex, -1.0);
+        along(v, axis, -dot(v, axis))
+    };
+    let far = [-angle.sin(), angle.cos(), 0.0];
+    let first = across(along(c0, [0.0, -1.0, 0.0], r0));
+    let last = across(along(c0, far, r0));
+    let e1 = unit(first);
+    let e2 = unit(along(last, e1, -dot(last, e1)));
+    let turn = dot(last, e2).atan2(dot(last, e1));
+    let strip = |phi: f64| {
+        let round = along(e1.map(|x| x * phi.cos()), e2, phi.sin());
+        let rise = along(axis.map(|x| x * cosine), round, sine)[2];
+        let (low, high) = ((0.0 - apex[2]) / rise, (length - apex[2]) / rise);
+        high * high - low * low
+    };
+    let n = 2000;
+    let step = turn / f64::from(n);
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let weight = match i {
+                0 => 1.0,
+                i if i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * strip(step * f64::from(i))
+        })
+        .sum();
+    0.5 * sine * sum * step / 3.0
+}
+
+/// Whether record face `i` is a linear variable round built on its cone: a rolling ball's blend
+/// whose net is one straight cubic along and one arc across, 4 by 3 control points. The round a
+/// fillet session traces runs past the edge's ends, in more pieces, so a build that fell back to
+/// it is told apart.
+fn is_round_on_its_cone(record: &solidcore_record::brep::Brep, i: usize) -> bool {
+    use solidcore_record::brep::Surface as S;
+    let face = &record.faces[i];
+    let Some(S::RationalSpline {
+        homogeneous: net, ..
+    }) = &face.nurbs
+    else {
+        return false;
+    };
+    matches!(face.surface, S::Blend { .. })
+        && net.len() == 4
+        && net.iter().all(|row| row.len() == 3)
+}
+
+/// The cone of a linear variable round has the closed form's area ([`cone_round_area`]) and the
+/// part the rolling ball's volume ([`rolling_ball_cut`]), whatever the angle of its edge: where
+/// the round turns past 91 degrees (an edge sharper than some 89) a boundary drawn wrong once left
+/// the area off by up to 0.023 mm2 with the volume right.
+#[test]
+fn a_linear_variable_round_has_its_cone_s_area_at_any_edge_angle() {
+    all_fixes();
+    let side = 60.0;
+    for (degrees, length, r0, r1) in [
+        (45.0_f64, 20.0, 2.0, 5.0),
+        (60.0, 20.0, 2.0, 5.0),
+        (80.0, 20.0, 2.0, 5.0),
+        (90.0, 10.0, 1.0, 3.0),
+        (90.0, 20.0, 1.0, 8.0),
+        (91.0, 20.0, 2.0, 5.0),
+        (120.0, 20.0, 2.0, 5.0),
+        // (2 to 5 is the session's here: its ends are circles to 1.4 tolerances)
+        (150.0, 20.0, 4.0, 12.0),
+    ] {
+        let angle = degrees.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        let corners = [[0.0; 3], [side, 0.0, 0.0], [side * cos, side * sin, 0.0]];
+        let outline: Vec<Curve> = (0..3)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 3],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let b = &extrude(&outline, up, length, 0.0, DraftCorner::default(), true).unwrap();
+        let e = edge_at(b, [0.0, 0.0, 0.5 * length]);
+        fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+        let case = format!("{degrees} degrees, {length} long, {r0} to {r1}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+        let whole = 0.5 * side * side * sin * length;
+        let normals = [[0.0, -1.0, 0.0], [-sin, cos, 0.0]];
+        let want = whole - rolling_ball_cut([0.0; 3], up, length, normals, true, [r0, r1]);
+        let got = volume(b);
+        assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
+        let (record, order) = b.to_record().unwrap();
+        let cones: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| is_round_on_its_cone(&record, i))
+            .collect();
+        assert_eq!(cones.len(), 1, "{case}");
+        let got = b.face_area(&order, cones[0], 1e-10).unwrap();
+        let want = cone_round_area(angle, length, r0, r1);
+        eprintln!("{case}: area {got:.10} vs {want:.10} ({:.1e})", got - want);
+        assert!(rel(got, want) < 1e-8, "{case}: area {got} vs {want}");
+    }
+}
+
+/// A block 60 x 40 x 20 with its upright edge at the origin rounded from `r0` to `r1`, shelled
+/// inward with the round open: its walls end square at the round's two rails, at every wall
+/// thickness. The same rule holds where the insets of the two sides meet before they reach the
+/// round (a wall thicker than the material beside it, its radius times `1 - 1/√2`) and where they
+/// would cross it, so one formula gives the volume on both sides of that step (1.435 for a radius
+/// of 4.9). Were they run on to the round where they reach it, a wall of 1.44 would make a part 44
+/// mm³ smaller than one of 1.43.
+///
+/// The part loses the round's `c r²` at each height (`c` from [`rolling_ball_cut`], which is
+/// `c (r1³ - r0³) / 3g` for a radius growing by `g` per mm), the inset block, and between the
+/// floor and the lid what lies within `r` of both sides, inside the round and outside the inset
+/// block: `(1 - c) r² - (r - d)²`.
+#[test]
+fn a_block_shelled_open_through_a_variable_round_ends_its_walls_square() {
+    all_fixes();
+    for (r0, r1, wall) in [
+        (4.9, 5.1, 1.0),
+        (4.9, 5.1, 1.43),
+        (4.9, 5.1, 1.44),
+        (4.9, 5.1, 1.5),
+        (4.0, 6.0, 1.0),
+        (4.0, 6.0, 2.0),
+        (3.0, 3.5, 1.5),
+        // thicker than beside the round at its foot (1.17) and thinner at its top (1.76)
+        (4.0, 6.0, 1.5),
+    ] {
+        let case = format!("{r0} to {r1}, wall {wall}");
+        let b = &make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+        let e = edge_at(b, [0.0, 0.0, 10.0]);
+        let (up, normals) = ([0.0, 0.0, 1.0], [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]);
+        // the integral of `(r - less)²` from height `from` to `to`
+        let squares = |from: f64, to: f64, less: f64| {
+            let r = |z: f64| r0 + (r1 - r0) * z / 20.0 - less;
+            (to - from) / 3.0 * (r(from).powi(2) + r(from) * r(to) + r(to).powi(2))
+        };
+        fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+        let c =
+            rolling_ball_cut([0.0; 3], up, 20.0, normals, true, [r0, r1]) / squares(0.0, 20.0, 0.0);
+        let (record, order) = b.to_record().unwrap();
+        // 4.9 to 5.1 and 3 to 3.5 are the session's rounds: their ends are circles to 2.1 and
+        // 8.1 tolerances
+        assert_eq!(
+            (0..record.faces.len()).any(|i| is_round_on_its_cone(&record, i)),
+            r1 - r0 > 1.0,
+            "{case}"
+        );
+        let middle = 0.5 * (r0 + r1) * (1.0 - 0.5_f64.sqrt());
+        let round = b
+            .face_at(&order, [middle, middle, 10.0], 0.1)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(b, &order, &[round], -wall).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+        let inset = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (20.0 - 2.0 * wall);
+        let (low, high) = (wall, 20.0 - wall);
+        let opened = (1.0 - c) * squares(low, high, 0.0) - squares(low, high, wall);
+        let want = 48000.0 - inset - c * squares(0.0, 20.0, 0.0) - opened;
+        let got = volume(b);
+        assert!(rel(got, want) < 1e-8, "{case}: volume {got} vs {want}");
+    }
+}
+
+/// The corner of a tapered block is a cone, as a round of evenly changing radius is, but it carries
+/// no rolling ball's definition. Opened, it has the walls beside it run on to it, as a round of
+/// one radius has. A 60 x 40 outline with a corner of radius 5, 20 high, its sides leaning 5 degrees
+/// out or in, walls 0.8 and 1.2.
+///
+/// At each height the outline and its corner's radius `r` have grown by the lean, and a side's
+/// wall is `s = wall / cos(lean)` thick. The hollow is the outline in by `s`, less its corner
+/// outside the arc: of the square of side `m = r - s` at the arc's centre, what is farther
+/// than `r`. The heights are summed by Simpson's rule.
+#[test]
+fn a_tapered_block_shelled_open_at_its_round_corner_runs_its_walls_on() {
+    all_fixes();
+    let (length, r0) = (20.0, 5.0_f64);
+    for (degrees, wall) in [(5.0_f64, 0.8), (5.0, 1.2), (-5.0, 0.8)] {
+        let case = format!("{degrees} degrees, wall {wall}");
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let outline = [
+            line([r0, 0.0, 0.0], [60.0, 0.0, 0.0]),
+            line([60.0, 0.0, 0.0], [60.0, 40.0, 0.0]),
+            line([60.0, 40.0, 0.0], [0.0, 40.0, 0.0]),
+            line([0.0, 40.0, 0.0], [0.0, r0, 0.0]),
+            Curve::Arc {
+                center: [r0, r0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [-1.0, 0.0, 0.0],
+                radius: r0,
+                start: 0.0,
+                end: 0.5 * PI,
+            },
+        ];
+        let lean = degrees.to_radians();
+        let b = &extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            length,
+            // positive is inward
+            -lean,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let (_, order) = b.to_record().unwrap();
+        let grown = |z: f64| z * lean.tan();
+        let middle = r0 - (r0 + grown(0.5 * length)) * 0.5_f64.sqrt();
+        let corner = b
+            .face_at(&order, [middle, middle, 0.5 * length], 0.1)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(b, &order, &[corner], -wall).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+        let s = wall / lean.cos();
+        let whole = |z: f64| {
+            let (g, r) = (grown(z), r0 + grown(z));
+            (60.0 + 2.0 * g) * (40.0 + 2.0 * g) - (1.0 - 0.25 * PI) * r * r
+        };
+        let hollow = |z: f64| {
+            let (g, r) = (grown(z) - s, r0 + grown(z));
+            let m = r - s;
+            let from = (r * r - m * m).sqrt();
+            let under = |x: f64| 0.5 * (x * (r * r - x * x).sqrt() + r * r * (x / r).asin());
+            (60.0 + 2.0 * g) * (40.0 + 2.0 * g) - (m * (m - from) - under(m) + under(from))
+        };
+        let sum = |f: &dyn Fn(f64) -> f64, from: f64, to: f64| {
+            let n = 200;
+            let step = (to - from) / f64::from(n);
+            let at = |k: i32| f(from + step * f64::from(k));
+            (0..n / 2)
+                .map(|k| at(2 * k) + 4.0 * at(2 * k + 1) + at(2 * k + 2))
+                .sum::<f64>()
+                * step
+                / 3.0
+        };
+        let want = sum(&whole, 0.0, length) - sum(&hollow, wall, length - wall);
+        let got = volume(b);
+        assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
+    }
+}
+
+/// A prism with a sharp corner, that corner's edge rounded steeply (2 to 5 over 8 long at 40
+/// degrees, and others whose smaller radius is little more than the wall), shelled inward with
+/// its top, its bottom, the side across from the round or one beside it open. The wall's round
+/// is the cone of the balls about the same centres with the wall off their radii. The round's own
+/// cone narrows fast here, so its net has to stop where the face does: one that reached on toward
+/// the apex left no room to extend it, and the shell was refused. With a side beside the round
+/// open, the wall's end is lifted onto the round's net, which only a net that is its definition
+/// to rounding allows ("a UV curve on a surface whose NURBS net is an approximation").
+///
+/// The cavity is the triangle in by the wall on each side that is not open, over the height
+/// between the walls, less what those balls leave at its corner ([`rolling_ball_cut`]). With
+/// the side beside the round open its wall ends square where the round leaves that side, `r /
+/// tan(half the angle)` from the corner at each height: the cavity gains the strip as deep as
+/// the wall from there to the far side's wall.
+///
+/// The volume's limit: planes and lines are exact to rounding (1e-9 of the volume), and the
+/// round's face and the wall's are stated to lie within 1e-6 mm, a tenth of the tolerance, of
+/// the balls' envelope, so each may move the volume by that times its area, at most the cone's
+/// between the prism's ends, `turn (r0 + r1) / 2` by its slant length.
+#[test]
+fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
+    all_fixes();
+    let side = 60.0;
+    let all = ["top", "bottom", "far side", "side beside"];
+    for (degrees, length, r0, r1, wall, opens) in [
+        (40.0_f64, 8.0, 2.0, 5.0, 1.5, &all[..]),
+        (40.0, 8.0, 5.0, 2.0, 1.5, &all[..]),
+        (40.0, 8.0, 1.6, 5.0, 1.0, &all[..]),
+        (40.0, 20.0, 2.0, 4.0, 1.9, &all[..]),
+        (60.0, 8.0, 5.0, 2.0, 1.5, &all[..]),
+        (60.0, 20.0, 1.6, 5.0, 1.5, &all[..]),
+        (90.0, 8.0, 2.0, 4.0, 1.9, &all[..]),
+        // cones leaning 31 degrees: the wall's cone ends just past the floor
+        (96.628, 8.0, 2.8224, 8.6779, 1.7911, &all[2..3]),
+        (
+            142.242_384_057_196_03,
+            12.0,
+            2.893_064_093_942_447_5,
+            10.121_099_066_595_436,
+            2.6577,
+            &all[3..],
+        ),
+    ] {
+        let angle = degrees.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        let half = 0.5 * angle;
+        let corners = [[0.0; 3], [side, 0.0, 0.0], [side * cos, side * sin, 0.0]];
+        let outline: Vec<Curve> = (0..3)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 3],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let normals = [[0.0, -1.0, 0.0], [-sin, cos, 0.0]];
+        let across = side * half.cos();
+        // the triangle `depth` deep from the sharp corner
+        let triangle = |depth: f64| depth * depth * half.tan();
+        let r = |z: f64| r0 + (r1 - r0) * z / length;
+        for &open in opens {
+            let case =
+                format!("{degrees} degrees, {length} long, {r0} to {r1}, wall {wall}, {open} open");
+            let b = &extrude(&outline, up, length, 0.0, DraftCorner::default(), true).unwrap();
+            let e = edge_at(b, [0.0, 0.0, 0.5 * length]);
+            fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+            let body = triangle(across) * length
+                - rolling_ball_cut([0.0; 3], up, length, normals, true, [r0, r1]);
+            let on = |depth: f64, z: f64| [depth * half.cos(), depth * half.sin(), z];
+            let (at, low, high, far) = match open {
+                "top" => (on(0.6 * side, length), wall, length, wall),
+                "bottom" => (on(0.6 * side, 0.0), 0.0, length - wall, wall),
+                "far side" => (on(across, 0.5 * length), wall, length - wall, 0.0),
+                _ => ([0.6 * side, 0.0, 0.5 * length], wall, length - wall, wall),
+            };
+            let (record, order) = b.to_record().unwrap();
+            assert!(
+                (0..record.faces.len()).any(|i| is_round_on_its_cone(&record, i)),
+                "{case}"
+            );
+            let face = b.face_at(&order, at, 0.1).unwrap().unwrap();
+            // as a design's body is, read back from its record
+            let (b, order) = &Body::from_record(&record, true).unwrap();
+            solidcore_ops::shell(b, order, &[face], -wall)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let less = [r(low) - wall, r(high) - wall];
+            let mut cavity = triangle(across - wall / half.sin() - far) * (high - low)
+                - rolling_ball_cut([0.0; 3], up, high - low, normals, true, less);
+            if open == "side beside" {
+                let to_far = (across - wall) / half.cos() - 0.5 * wall * half.tan();
+                let from_round = r(0.5 * (low + high)) / half.tan();
+                cavity += wall * (to_far - from_round) * (high - low);
+            }
+            let (got, want) = (volume(b), body - cavity);
+            let slant = length.hypot((r1 - r0) / half.sin());
+            let round = (PI - angle) * 0.5 * (r0 + r1) * slant;
+            let limit = 1e-9 * want + 2.0 * 1e-6 * round;
+            assert!(
+                (got - want).abs() < limit,
+                "{case}: volume {got} vs {want}, limit {limit:e}"
+            );
+        }
+    }
+}
+
+/// A variable round of a linear law on a straight edge between planes is its rolling ball's
+/// envelope, a right circular cone about the balls' centres' line, built in closed form
+/// (`exact_round::cone`): on brep-bench's cube edge (1 to 2, and the same from the edge's other
+/// end) and hexagonal prism edge (1 to 4, the faces at 120 degrees) its face is one blend of that
+/// definition on the cone's own net, the body valid, its volume the derived rolling-ball volume
+/// ([`rolling_ball_cut`]) to 1e-9, and its normal along each rail the face's beside it (G1, 0
+/// degrees). On the L block's inside edge (1 to 3) it is the fillet session's round, the volume
+/// within 1e-7.
+#[test]
+fn a_linear_variable_round_between_planes_is_its_cone() {
+    use solidcore_ops::face_surface::FaceSurface;
+    all_fixes();
+    let s3 = 3.0_f64.sqrt();
+    let hexagon: Vec<Curve> = (0..6)
+        .map(|i| {
+            let at = |j: usize| {
+                let t = PI / 3.0 * j as f64;
+                [6.0 * t.cos(), 6.0 * t.sin(), 0.0]
+            };
+            Curve::Line {
+                start: at(i),
+                end: at((i + 1) % 6),
+            }
+        })
+        .collect();
+    let ell = [
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 0.0, 4.0],
+        [6.0, 0.0, 4.0],
+        [6.0, 0.0, 12.0],
+        [0.0, 0.0, 12.0],
+    ];
+    let ell: Vec<Curve> = (0..6)
+        .map(|i| Curve::Line {
+            start: ell[i],
+            end: ell[(i + 1) % 6],
+        })
+        .collect();
+    let half = [0.5, -s3 / 2.0, 0.0];
+    #[allow(clippy::items_after_statements)] // the cases' shape, beside them
+    struct Case {
+        name: &'static str,
+        body: Box<dyn Fn() -> Body>,
+        whole: f64,
+        at: [f64; 3],
+        start: [f64; 3],
+        d: [f64; 3],
+        normals: [[f64; 3]; 2],
+        convex: bool,
+        radii: [f64; 2],
+    }
+    let cases = [
+        Case {
+            name: "cube edge",
+            body: Box::new(|| make_box([0.0; 3], [10.0; 3]).unwrap()),
+            whole: 1000.0,
+            at: [10.0, 10.0, 5.0],
+            start: [10.0, 10.0, 0.0],
+            d: [0.0, 0.0, 1.0],
+            normals: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            convex: true,
+            radii: [1.0, 2.0],
+        },
+        // the same edge run from its top: the law falls along the edge's own direction
+        Case {
+            name: "cube edge from its top",
+            body: Box::new(|| make_box([0.0; 3], [10.0; 3]).unwrap()),
+            whole: 1000.0,
+            at: [10.0, 10.0, 5.0],
+            start: [10.0, 10.0, 10.0],
+            d: [0.0, 0.0, -1.0],
+            normals: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            convex: true,
+            radii: [1.0, 2.0],
+        },
+        Case {
+            name: "hexagonal prism edge",
+            body: Box::new(move || {
+                extrude(
+                    &hexagon,
+                    [0.0, 0.0, 1.0],
+                    10.0,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap()
+            }),
+            whole: 540.0 * s3,
+            at: [6.0, 0.0, 5.0],
+            start: [6.0, 0.0, 0.0],
+            d: [0.0, 0.0, 1.0],
+            normals: [[s3 / 2.0, 0.5, 0.0], [s3 / 2.0, -0.5, 0.0]],
+            convex: true,
+            radii: [1.0, 4.0],
+        },
+        Case {
+            name: "L block's inside edge",
+            body: Box::new(move || {
+                extrude(
+                    &ell,
+                    [0.0, 1.0, 0.0],
+                    10.0,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap()
+            }),
+            whole: 1280.0,
+            at: [6.0, 5.0, 4.0],
+            start: [6.0, 0.0, 4.0],
+            d: [0.0, 1.0, 0.0],
+            normals: [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+            convex: false,
+            radii: [1.0, 3.0],
+        },
+    ];
+    let _ = half;
+    for case in &cases {
+        let b = &(case.body)();
+        let e = edge_at(b, case.at);
+        let t = std::time::Instant::now();
+        fillet_variable_from(b, e, case.start, 1, &[0.0, 0.0, 1.0, 1.0], &case.radii).unwrap();
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{}",
+            case.name
+        );
+        let cut = rolling_ball_cut(
+            case.start,
+            case.d,
+            10.0,
+            case.normals,
+            case.convex,
+            case.radii,
+        );
+        let expect = if case.convex {
+            case.whole - cut
+        } else {
+            case.whole + cut
+        };
+        let v = volume(b);
+        eprintln!(
+            "{}: volume {v:.13} expected {expect:.13} ({:.2e}), {ms:.2} ms",
+            case.name,
+            (v - expect) / expect
+        );
+        let within = if case.convex { 1e-9 } else { 1e-7 };
+        assert!(
+            ((v - expect) / expect).abs() < within,
+            "{}: {v} {expect}",
+            case.name
+        );
+        let (record, _) = b.to_record().unwrap();
+        let cones: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| is_round_on_its_cone(&record, i))
+            .collect();
+        assert_eq!(
+            cones.len(),
+            usize::from(case.convex),
+            "{}: {:?}",
+            case.name,
+            record.faces.iter().map(|f| &f.surface).collect::<Vec<_>>()
+        );
+        if !case.convex {
+            continue;
+        }
+        // G1 along both rails: the cone's normal there is a face's beside it
+        let cone = FaceSurface::of(&record, cones[0]).unwrap();
+        let [[u0, u1], [v0, v1]] = cone.domain();
+        let mut worst = 0.0f64;
+        for v in [v0, v1] {
+            for i in 0..=8 {
+                let u = u0 + (u1 - u0) * f64::from(i) / 8.0;
+                let n = cone.normal([u, v]).unwrap();
+                let off = case
+                    .normals
+                    .iter()
+                    .map(|m| {
+                        let c = [
+                            n[1] * m[2] - n[2] * m[1],
+                            n[2] * m[0] - n[0] * m[2],
+                            n[0] * m[1] - n[1] * m[0],
+                        ];
+                        (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                worst = worst.max(off);
+            }
+        }
+        eprintln!("{}: worst rail angle {worst:.2e} rad", case.name);
+        assert!(worst < 1e-9, "{}: {worst}", case.name);
+        // a constant round on the same edge, for its time
+        let c = (case.body)();
+        let t = std::time::Instant::now();
+        blend(
+            &c,
+            Blend::Round,
+            &[e],
+            &[case.radii[0]],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        eprintln!(
+            "{}: the constant round {:.2} ms",
+            case.name,
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+}
+
+/// A linear round so gentle that its end curves are circles to about the body's tolerance is left
+/// to the fillet session, whose round a tool swept from such an end cuts cleanly; one whose ends
+/// are plainly ellipses is built on its cone. On a 20 mm block with its edge rounded from 3 to
+/// 3 + 20 k, the middle of an end's ellipse lies (0.29289 - 0.0606 k^2) r from the corner along
+/// each side, the ball's circle's 0.29289 r (1 - 1/sqrt 2), so the ends leave that circle by
+/// 0.0857 k^2 r: 10 body tolerances of 2e-5 at k = 0.0279 and r = 3. The case at 0.01 is under
+/// that and the one at 0.03 over. Both are the rolling ball's volume ([`rolling_ball_cut`]), and
+/// a slab off the round's thick end leaves what is under it.
+#[test]
+fn a_gentle_linear_round_is_the_session_s_and_a_steeper_one_its_cone() {
+    all_fixes();
+    for (k, on_cone) in [(0.002, false), (0.01, false), (0.03, true), (0.05, true)] {
+        let radius = |z: f64| 3.0 + k * z;
+        let left = |z: f64| {
+            400.0 * z
+                - rolling_ball_cut(
+                    [0.0; 3],
+                    [0.0, 0.0, 1.0],
+                    z,
+                    [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]],
+                    true,
+                    [3.0, radius(z)],
+                )
+        };
+        let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+        let e = edge_at(&b, [0.0, 0.0, 10.0]);
+        let ends = [3.0, radius(20.0)];
+        fillet_variable_from(&b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &ends).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{k}");
+        let v = volume(&b);
+        assert!((v / left(20.0) - 1.0).abs() < 1e-7, "{k}: {v}");
+        let (record, _) = b.to_record().unwrap();
+        let cones = (0..record.faces.len())
+            .filter(|&i| is_round_on_its_cone(&record, i))
+            .count();
+        assert_eq!(cones, usize::from(on_cone), "{k}");
+        let slab = make_box([-1.0, -1.0, 18.0], [21.0, 21.0, 22.0]).unwrap();
+        let cut = solidcore_ops::boolean::boolean(b, slab, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let v = volume(&cut);
+        assert!((v / left(18.0) - 1.0).abs() < 1e-7, "{k} cut: {v}");
+    }
+}
+
 /// Every top edge of a block rounded or chamfered at the size that takes the top whole: half its
 /// width. The top shrinks to a ridge (30 x 20, size 10) or an apex (30 x 30, size 15), and the
 /// blends build there as the limiting topology: the top gone, the blends meeting along the ridge
@@ -44515,11 +45255,10 @@ fn bored_cone_boss(
 /// at, and to the same volume. The walls' ends at the round are trimmed at each corner of the
 /// prism's lid and floor, where the round carries on tangent from the edge and must not be taken
 /// for a face that crosses it. For one of the edge's two faces that is asked at the edge's far
-/// end, as upstream does, so the shell with the larger radius on top is refused where its mirror
-/// image builds: of a body read back from its record, as a design's is, whose edges' faces come in
-/// another order than those of the body as extruded. To ask it at the near end built this one, but
-/// moved or refused shells beside a ball and beside a loft that built before (#38780). So the read
-/// back body may be refused, with that reason, and where it builds its volume is the closed form's.
+/// end, as upstream does, so one of two mirror images was refused: which one hung on the order of
+/// the edges' faces, another in a body read back from its record, as a design's is. To ask it at
+/// the near end first moved or refused shells beside a ball and beside a loft (#38780), so that is
+/// done where the shell is refused for it (`ShellRules::NearEndTangency`).
 ///
 /// At each height the round leaves out `c r²` of the corner, `c` from the rounded prism's own
 /// volume. The walls end square at the round's two rails, `r` from the balls' centre line, so the
@@ -44527,7 +45266,7 @@ fn bored_cone_boss(
 /// beyond the centre line, `(r - wall)² / tan(half the angle)`, plus what the round and its two
 /// rails enclose, `(1 / tan(half the angle) - c) r²`, from the floor's top to the lid's underside.
 #[test]
-fn a_prism_shelled_open_at_its_variable_round_is_right_or_refused_from_either_end() {
+fn a_prism_shelled_open_at_its_variable_round_is_right_from_either_end() {
     all_fixes();
     let side = 60.0;
     for (degrees, length, small, large, wall) in [
@@ -44589,16 +45328,8 @@ fn a_prism_shelled_open_at_its_variable_round_is_right_or_refused_from_either_en
                 + (1.0 / half.tan() - c) * squares(low, high, 0.0);
             let want = rounded - cavity;
             for (b, order, from) in [(b, &order, "as made"), (&read.0, &read.1, "read back")] {
-                if let Err(e) = solidcore_ops::shell(b, order, &round, -wall) {
-                    let why = e.to_string();
-                    assert!(
-                        from == "read back"
-                            && r1 > r0
-                            && why.contains("where it is tangent to an open face"),
-                        "{case}, {from}: {why}"
-                    );
-                    continue;
-                }
+                solidcore_ops::shell(b, order, &round, -wall)
+                    .unwrap_or_else(|e| panic!("{case}, {from}: {e}"));
                 let report = b.check(CheckLevel::All).unwrap();
                 assert!(report.is_valid(), "{case}, {from}: {}", report.text);
                 let got = volume(b);
@@ -44947,6 +45678,61 @@ fn a_law_round_on_a_slot_boss_s_straight_foot_edge_builds() {
             rel(gain, want) < 0.05,
             "degree {degree}: {gain} against {want}"
         );
+    }
+}
+
+/// Offset Face on an end beside a linear variable round carries the round's cone on to the face's
+/// new place, moved out or in, at either end, on an outside edge and on an inside one. The volume
+/// is the block's between the ends as they now stand, less (an inside edge: plus) what the rolling
+/// ball takes between them, its radius on the same line ([`rolling_ball_cut`]).
+#[test]
+fn a_face_moved_beside_a_linear_round_carries_its_cone_on() {
+    all_fixes();
+    let (length, r0, r1) = (25.0, 2.0, 4.5);
+    let radius = |z: f64| r0 + (r1 - r0) * z / length;
+    let outside = || make_box([0.0; 3], [40.0, 30.0, length]).unwrap();
+    let inside = || {
+        let tool = make_box([15.0, 10.0, -1.0], [41.0, 31.0, length + 1.0]).unwrap();
+        solidcore_ops::boolean::boolean(outside(), tool, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let toward = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]];
+    let away = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    for (name, body, area, at, normals, convex) in [
+        ("outside", outside(), 1200.0, [0.0, 0.0], toward, true),
+        ("inside", inside(), 700.0, [15.0, 10.0], away, false),
+    ] {
+        let start = [at[0], at[1], 0.0];
+        let e = edge_at(&body, [at[0], at[1], length / 2.0]);
+        fillet_variable_from(&body, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+        for (top, d) in [(true, 2.0), (true, -1.5), (false, 2.0), (false, -1.5)] {
+            let b = body.copy().unwrap();
+            let order = b.to_record().unwrap().1;
+            let z = if top { length } else { 0.0 };
+            let face = b.face_at(&order, [5.0, 5.0, z], 1e-3).unwrap().unwrap();
+            solidcore_ops::offset_faces(&b, &order, &[face], d)
+                .unwrap_or_else(|e| panic!("{name} {top} {d}: {e:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{name} {top} {d}"
+            );
+            let (z0, z1) = if top { (0.0, length + d) } else { (-d, length) };
+            let ball = rolling_ball_cut(
+                [at[0], at[1], z0],
+                [0.0, 0.0, 1.0],
+                z1 - z0,
+                normals,
+                convex,
+                [radius(z0), radius(z1)],
+            );
+            let want = area * (z1 - z0) + if convex { -ball } else { ball };
+            let v = volume(&b);
+            assert!(
+                (v / want - 1.0).abs() < 1e-8,
+                "{name} {top} {d}: {v} {want}"
+            );
+        }
     }
 }
 

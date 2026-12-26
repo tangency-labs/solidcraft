@@ -13879,6 +13879,17 @@ enum VariableStart {
     Point([f64; 3]),
 }
 
+/// What a construction tried before the fillet session gave: a stop (a cancel, an empty fuel
+/// tank) is the call's error, any other error is `None`, so the session builds it as it would
+/// have without the try.
+fn unless_stopped<T>(tried: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
+    match tried {
+        Ok(made) => Ok(Some(made)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // the plain call's, the contract and the section
 fn fillet_variable_impl(
     body: &Body,
@@ -14140,6 +14151,70 @@ fn fillet_variable_once(
                         radii.first().copied().unwrap_or(0.0),
                         radii.last().copied().unwrap_or(0.0),
                     );
+                    // a rolling-ball law linear along a straight edge between planes, built in closed
+                    // form as its cone ([`exact_round::cone`]); the cone is the rolling ball's envelope,
+                    // so a section square to the edge ([`RoundSection::SquareToEdge`]), whose closed
+                    // form differs, goes to the fillet session with anything else the cone does not
+                    // cover, as does a result that does not finish
+                    if section == RoundSection::RollingBall
+                        && solidcore::blend::exact_round::law_is_linear(degree, knots, radii)
+                    {
+                        let edge = b.edge(e)?;
+                        if let Some(curve) = edge.curve.as_ref() {
+                            let ends =
+                                curve.evaluate_point(k, edge.interval.min()).and_then(|lo| {
+                                    Ok((lo, curve.evaluate_point(k, edge.interval.max())?))
+                                });
+                            let tried = crate::attempts::begin("ops.variable.exact_cone");
+                            let exact = ends.and_then(|(lo, hi)| {
+                                let at = |p: solidcore::Point3| [p.x, p.y, p.z];
+                                let ends = if reversed {
+                                    [(at(lo), r1), (at(hi), r0)]
+                                } else {
+                                    [(at(lo), r0), (at(hi), r1)]
+                                };
+                                exact_round::cone_on(k, b, e, ends)
+                            });
+                            let tried = match &exact {
+                                Ok(Some(_)) => Some(tried),
+                                other => {
+                                    tried.end_opt(other);
+                                    None
+                                }
+                            };
+                            if let Some((rounded, made)) = unless_stopped(exact)?.flatten() {
+                                let finished = finish_under(k, rounded, expect, contract);
+                                if let Some(tried) = tried {
+                                    match &finished {
+                                        Ok(Ok(_)) => tried.built(),
+                                        Ok(Err(e)) => tried.failed(&("finish", e)),
+                                        Err(e) => tried.failed(e),
+                                    }
+                                }
+                                // (a result refused as unfinished can itself be a stop)
+                                let finished = match finished {
+                                    Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => {
+                                        return Ok(Err(e));
+                                    }
+                                    other => unless_stopped(other)?,
+                                };
+                                if let Some(Ok((r, _))) = finished {
+                                    *b = r;
+                                    if let Some(log) = k.blend_face_log.as_mut() {
+                                        log.sessions.push(
+                                            made.into_iter()
+                                                .map(|face| MadeBlendFace {
+                                                    face,
+                                                    kind: BlendFaceKind::ExactRound,
+                                                })
+                                                .collect(),
+                                        );
+                                    }
+                                    return Ok(Ok(()));
+                                }
+                            }
+                        }
+                    }
                     let p = Pass {
                         edges: &chain,
                         section: Section::Variable(if r0 > r1 { r0 } else { r1 }),

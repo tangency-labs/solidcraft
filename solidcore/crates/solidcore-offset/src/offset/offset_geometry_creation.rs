@@ -4311,6 +4311,22 @@ pub struct OffsetGeometryCreation {
     make_analytics: bool,
 }
 
+/// The end of `edge` at which the neighbour of its other face is asked whether it runs on tangent,
+/// where the edge's offset is trimmed at `vertex`: the far one, as upstream, or `vertex` itself
+/// under [`Kernel::with_near_end_tangency`].
+fn tangency_vertex<O: ClassObject + SolutionObject>(
+    k: &Kernel,
+    brep: &impl OffsetBrep<O>,
+    edge: O,
+    vertex: O,
+) -> Result<O> {
+    if k.near_end_tangency() {
+        return Ok(vertex);
+    }
+    brep.edge_other_vertex(edge, vertex)?
+        .ok_or(dangling("edge without other vertex"))
+}
+
 /// Not upstream: bounds on how far a UV trim lies from its edge's line ([`line_trim_gap`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TrimGap {
@@ -6682,9 +6698,7 @@ impl OffsetGeometryCreation {
                         .edgeuse_ccw(other_base)?
                         .ok_or(dangling("edge use without CCW"))?;
                     if obccw != other_base {
-                        let other_base_vertex = brep
-                            .edge_other_vertex(base_edge, base_vertex)?
-                            .ok_or(dangling("edge without other vertex"))?;
+                        let other_base_vertex = tangency_vertex(k, brep, base_edge, base_vertex)?;
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -6746,9 +6760,7 @@ impl OffsetGeometryCreation {
                         .edgeuse_cw(other_base)?
                         .ok_or(dangling("edge use without CW"))?;
                     if obcw != other_base {
-                        let other_base_vertex = brep
-                            .edge_other_vertex(base_edge, base_vertex)?
-                            .ok_or(dangling("edge without other vertex"))?;
+                        let other_base_vertex = tangency_vertex(k, brep, base_edge, base_vertex)?;
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;

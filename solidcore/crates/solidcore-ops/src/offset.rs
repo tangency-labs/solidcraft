@@ -768,6 +768,23 @@ fn replace_closed(
     Ok(finish_closed(k, made, expect)?.map(|r| *b = r))
 }
 
+/// Whether a face of `b` is a rolling ball's blend or the offset of one.
+fn has_a_round(b: &Brep) -> solidcore::Result<bool> {
+    for &f in b.face_list() {
+        let round = b.face(f)?.surface.as_ref().is_some_and(|s| {
+            let base = match s.kind() {
+                SurfaceKind::OffsetSurface(offset) => offset.base_surface().kind(),
+                kind => kind,
+            };
+            matches!(base, SurfaceKind::ProceduralBlend(_))
+        });
+        if round {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The faces of `body` with record indices `open` (through `order`, its record's [`Order`])
 /// opened, the rest offset by `thickness` (negative: inward) into a wall; none opened gives a
 /// closed hollow body. A solid gives a solid.
@@ -794,7 +811,8 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 ///
 /// A shell refused by the usual rules on a body with a curved wall at a corner of four faces is
 /// made once more by the rules for such a wall ([`ShellRules::TouchingWalls`],
-/// solidcore#3776). Where that is refused too, the first refusal is the answer.
+/// solidcore#3776), and one refused for a gap beside an open face it is tangent to once more by
+/// [`ShellRules::NearEndTangency`]. Where those are refused too, the first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -807,11 +825,12 @@ pub fn shell_with(
     contract: Contract,
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
-    crate::session::settling_by(
-        by(ShellRules::Usual),
-        || by(ShellRules::TouchingWalls),
-        |r| matches!(r, Ok(()) | Err(Error::Cancelled)),
-    )
+    let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
+    let first = by(ShellRules::Usual);
+    let others = first.as_ref().err().map_or(&[][..], ShellRules::after);
+    others.iter().fold(first, |done, &rules| {
+        crate::session::settling_by(done, || by(rules), stands)
+    })
 }
 
 /// The rules a shell's offset is made by.
@@ -823,6 +842,25 @@ pub enum ShellRules {
     /// ([`Kernel::with_touching_wall_rules`], solidcore#3776). They build shells the usual rules
     /// refuse and refuse or change others, so they are for a shell [`Self::Usual`] refused.
     TouchingWalls,
+    /// Asking at the end of an edge whether the neighbours of both its faces run on tangent there
+    /// ([`Kernel::with_near_end_tangency`]). The usual rules ask for one face at the edge's far
+    /// end, so of two mirrored shells one can be refused. For a shell they refused with
+    /// [`OffsetRefusal::TangentGapUncertified`] ([`Self::after`]).
+    NearEndTangency,
+}
+
+impl ShellRules {
+    /// The rules to try in turn for a shell that [`Self::Usual`] refused with `refusal`.
+    #[must_use]
+    pub const fn after(refusal: &Error) -> &'static [Self] {
+        match refusal {
+            Error::OffsetRefused {
+                why: OffsetRefusal::TangentGapUncertified,
+                ..
+            } => &[Self::TouchingWalls, Self::NearEndTangency],
+            _ => &[Self::TouchingWalls],
+        }
+    }
 }
 
 /// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
@@ -892,10 +930,11 @@ pub fn shell_with_walls(
         // region more than the solid had: without one the offset's walls were lost
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
-        let made = if touching {
-            k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
-        } else {
-            shell_brep_full_with_walls(k, b, thickness, &open)
+        let shell = |k: &mut Kernel| shell_brep_full_with_walls(k, b, thickness, &open);
+        let made = match rules {
+            ShellRules::Usual => shell(k),
+            ShellRules::TouchingWalls => k.with_touching_wall_rules(shell),
+            ShellRules::NearEndTangency => k.with_near_end_tangency(shell),
         };
         match made {
             Ok(s) if closed_inset && s.made.regions().iter().count() <= regions => {
@@ -903,8 +942,13 @@ pub fn shell_with_walls(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok(s) => {
+            Ok(mut s) => {
                 thick = s.walls;
+                // a floor's or a lid's crossing of a round's wall is a fitted curve that ends on
+                // the wall's own side, and can turn there more sharply than the check allows
+                if has_a_round(&s.made)? {
+                    crate::boolean::cusps_healed(k, &mut s.made)?;
+                }
                 // (solidcraft#38713) a hollow that meets a pocket along an edge still does
                 let expect = if s.by_shell {
                     expect.touching()

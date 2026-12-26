@@ -20,8 +20,9 @@
 //! every vertex's place first, then every edge and face. A vertex that only splits one curve in two
 //! (two edges end there, both between the same two faces) is no difference in shape: one kernel may
 //! cut a curve short a little way off a face it touches, where another ends it on that face, so the
-//! counts are compared without such vertices and the geometry decides. A vertex may also have slid a
-//! little along the faces that meet at it. One held the same way in the
+//! counts are compared without such vertices and the geometry decides; so are the corners, where
+//! both bodies split a curve but not at the same place. A vertex may also have slid a little along
+//! the faces that meet at it. One held the same way in the
 //! same place is the same. Any other must be one of the other body's held the same way nearby, or
 //! lie on one nearby: its points (along the edge, spread over the face) on that member by the
 //! kernel's exact queries (on its surface and inside its loops). A point no nearby member holds is
@@ -104,24 +105,43 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     }
     let counts = |x: &solidcraft_kernel::Body| (x.face_count(), x.edge_count(), x.vertex_count(), x.shell_count());
     let (ca, cb) = (counts(a), counts(b));
-    let split = if ca == cb { (Vec::new(), Vec::new()) } else { (split_vertices(a), split_vertices(b)) };
-    // Each vertex that only splits a curve adds one edge and one vertex, and nothing else.
-    let net = |c: (usize, usize, usize, usize), s: usize| (c.0, c.1.saturating_sub(s), c.2.saturating_sub(s), c.3);
-    if net(ca, split.0.len()) != net(cb, split.1.len()) {
-        let mut parts = Vec::new();
-        for (what, x, y) in [("faces", ca.0, cb.0), ("edges", ca.1, cb.1), ("vertices", ca.2, cb.2), ("shells", ca.3, cb.3)] {
-            if x != y {
-                parts.push(format!("{x} {what} saved, {y} rebuilt"));
-            }
-        }
-        if saved.is_closed() && rebuilt.is_closed() && ca.3 == cb.3 && divided_otherwise(a, b).is_ok() {
-            return None;
-        }
-        return Some(with_volume(parts.join(", "), saved, rebuilt));
-    }
+    let same_counts = ca == cb;
     let mut slides = false;
-    if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1], &mut slides) {
-        return Some(with_volume(moved, saved, rebuilt));
+    let moved = if same_counts { moved_vertex(a, b, [&[], &[]], &mut slides) } else { None };
+    // Bodies with other counts, or with a corner in another place, are compared without the
+    // vertices that only split a curve: both may split the same curve, in different places.
+    if !same_counts || moved.is_some() {
+        let split = (split_vertices(a), split_vertices(b));
+        // Each vertex that only splits a curve adds one edge and one vertex, and nothing else.
+        let net = |c: (usize, usize, usize, usize), s: usize| (c.0, c.1.saturating_sub(s), c.2.saturating_sub(s), c.3);
+        if net(ca, split.0.len()) != net(cb, split.1.len()) {
+            let mut parts = Vec::new();
+            for (what, x, y) in [("faces", ca.0, cb.0), ("edges", ca.1, cb.1), ("vertices", ca.2, cb.2), ("shells", ca.3, cb.3)] {
+                if x != y {
+                    parts.push(format!("{x} {what} saved, {y} rebuilt"));
+                }
+            }
+            if saved.is_closed() && rebuilt.is_closed() && ca.3 == cb.3 && divided_otherwise(a, b).is_ok() {
+                return None;
+            }
+            return Some(with_volume(moved.unwrap_or_else(|| parts.join(", ")), saved, rebuilt));
+        }
+        slides = false;
+        if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1], &mut slides) {
+            // Or it is where a face that closes on itself closes: a hole's seam can stand anywhere
+            // round it, and carries its two ends along. Then the bodies are compared by what they
+            // are apart from their seams.
+            let or_seam = |x: &solidcraft_kernel::Body, split: Vec<usize>| [split, seam_ends(x)].concat();
+            let ends = (or_seam(a, split.0), or_seam(b, split.1));
+            if saved.is_closed()
+                && rebuilt.is_closed()
+                && moved_vertex(a, b, [&ends.0, &ends.1], &mut false).is_none()
+                && divided_otherwise(a, b).is_ok()
+            {
+                return None;
+            }
+            return Some(with_volume(moved, saved, rebuilt));
+        }
     }
     // Then every edge and face: one held the same way in the same place is the same; any other
     // must lie on the other body's edges or faces, both ways round, within tolerance.
@@ -449,6 +469,18 @@ fn split_vertices(body: &solidcraft_kernel::Body) -> Vec<usize> {
             [e, f] if e != f && faces(*e).is_some() && faces(*e) == faces(*f) => Some(v),
             _ => None,
         })
+        .collect()
+}
+
+/// The vertices of `body` a seam ends at: an edge with one face on both sides, along which a face
+/// that goes all the way round (a hole's wall) closes on itself.
+fn seam_ends(body: &solidcraft_kernel::Body) -> Vec<usize> {
+    let topology = body.topology();
+    (0..body.edge_count())
+        .filter(|e| topology.edge_face_pair(*e).is_some_and(|[f, g]| f == g))
+        .filter_map(|e| topology.edge_vertices(e))
+        .flatten()
+        .filter_map(|v| usize::try_from(v).ok())
         .collect()
 }
 

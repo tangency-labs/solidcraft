@@ -1,0 +1,1 @@
+offset: no result moves; this file follows the blend family's linear variable round built in closed form, as the blend -> offset coupling asks; a shell opened at such a round ends its walls square, as before (T-5031)
