@@ -51,8 +51,7 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{
-    outward_move, slide_out_with_fillets, FollowedBlendMark, OffsetFacesExecutive,
-    OffsetFacesRefusal, MARK_KEEP_EDGES,
+    outward_move, slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
 };
 use solidcore::offset::offset_geometry_creation::faces_touch_at_edge_end;
 use solidcore::offset::thin_features::shell_brep_with_walls;
@@ -995,33 +994,14 @@ pub fn offset_faces_with(
     distance: f64,
     contract: Contract,
 ) -> Result<Vec<RoundAxis>> {
-    offset_faces_keeping(body, order, faces, &[], distance, contract)
-}
-
-/// [`offset_faces_with`], the faces `rounds` (indices as `faces` are) being rounds made keeping
-/// the far edges of the faces they are bigger than: one that follows the move, or is picked for
-/// another radius, is put back keeping them where it can be, and rolls past where it cannot, as
-/// every other round does ([`MARK_KEEP_EDGES`]).
-///
-/// # Errors
-/// Those of [`offset_faces_with`]; [`Error::Argument`] for `rounds` naming a face past the
-/// faces, twice, or one the body does not have.
-pub fn offset_faces_keeping(
-    body: &Body,
-    order: &Order,
-    faces: &[usize],
-    rounds: &[usize],
-    distance: f64,
-    contract: Contract,
-) -> Result<Vec<RoundAxis>> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
     let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
-        let (picked, rounds) = match (faces_of(b, order, faces), faces_of(b, order, rounds)) {
-            (Ok(f), Ok(r)) => (f, r),
-            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+        let picked = match faces_of(b, order, faces) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
         };
         // (the input's proof taken where the body holds one that stands; Closed: the topology)
         let expect = Expect::under(k, b, proof, contract)?;
@@ -1118,10 +1098,6 @@ pub fn offset_faces_keeping(
             // (the general move leaves its B-rep unspecified where it fails: the retries below
             // start from this copy of the body as it was)
             let before = b.clone_standing_for_self()?;
-            // (marked after that copy, so the retries start from a body without marks)
-            for &f in &rounds {
-                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_KEEP_EDGES)?;
-            }
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
@@ -1176,9 +1152,6 @@ pub fn offset_faces_keeping(
                     .iter()
                     .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
             );
-            if !rounds.is_empty() {
-                FollowedBlendMark::remove_from_topology(b)?;
-            }
         }
         let moved = std::mem::take(b);
         match contract {
@@ -1854,6 +1827,22 @@ fn rim_joints(k: &Kernel, b: &Brep) -> solidcore::Result<Vec<(EdgeId, solidcore:
         }
     }
     Ok(joints)
+}
+
+/// [`thicken`] with the sheet's trims lifted onto its planes exactly
+/// ([`Kernel::with_exact_plane_lift`]), for a sheet that [`thicken`] or a check of its result
+/// refuses: on a flat sheet tens of metres wide the fitted lift can leave a gap (#34865). The
+/// walls can come out in fewer faces than [`thicken`]'s, so it is no replacement for it.
+///
+/// # Errors
+/// Those of [`thicken`].
+pub fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    with_body("SmApiShellBrepFull", body, |k, b| {
+        k.with_exact_plane_lift(|k| thicken_brep(k, b, thickness, symmetric, false))
+    })?
 }
 
 /// [`thicken`], or (`by_joints`) [`thicken_by_joints`], its offsets made by `rules`.

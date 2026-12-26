@@ -139,6 +139,48 @@ fn reduction_refusal_identifies_the_original_uncertain_triangle() {
     assert!(state.body("Mesh Reduced").is_none());
 }
 
+/// #36617: two cubes that share one edge can't be reduced. The refusal says how many edges are at
+/// fault and where, not only that there is one.
+#[test]
+fn reduction_refused_over_bad_edges_counts_them_and_names_the_first() {
+    let mut stl = String::from("solid cubes\n");
+    for corner in [[0.0, 0.0, 0.0], [40.0, 40.0, 0.0]] {
+        // Each face from its corner and its two directions, outward, as 4 x 4 squares.
+        for (at, u, v) in [
+            ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 40.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 40.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([40.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ] {
+            for (i, j) in (0..16).map(|k| (f64::from(k % 4) * 10.0, f64::from(k / 4) * 10.0)) {
+                let p = |a: f64, b: f64| -> [f64; 3] { std::array::from_fn(|k| corner[k] + at[k] + u[k] * a + v[k] * b) };
+                let [a, b, c, d] = [p(i, j), p(i + 10.0, j), p(i + 10.0, j + 10.0), p(i, j + 10.0)];
+                for triangle in [[a, b, c], [a, c, d]] {
+                    stl += "facet normal 0 0 0\nouter loop\n";
+                    for [x, y, z] in triangle {
+                        stl += &format!("vertex {x} {y} {z}\n");
+                    }
+                    stl += "endloop\nendfacet\n";
+                }
+            }
+        }
+    }
+    stl += "endsolid cubes\n";
+    let path = std::env::temp_dir().join(format!("solidcraft-reduce-bad-edges-{}.stl", std::process::id()));
+    std::fs::write(&path, stl).unwrap();
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Cubes"}));
+    std::fs::remove_file(path).unwrap();
+    s.active_component = inserted["component"].as_u64().unwrap();
+    let body = s.model.state().bodies[0].name.clone();
+    let before = s.doc.to_json();
+    let error = s.execute("mesh.reduce", &json!({"body": body, "triangle_count": 200})).unwrap_err().to_string();
+    assert!(error.contains("4 edges belong to more than two triangles; the first runs from (40, 40, "), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 #[test]
 fn reduction_uses_source_component_and_its_placements() {
     let path = std::env::temp_dir().join(format!("solidcraft-reduce-placed-{}.stl", std::process::id()));
