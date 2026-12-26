@@ -5,6 +5,7 @@
 //! with such corners between the two, as before.
 
 use super::*;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 struct Groove {
@@ -31,7 +32,7 @@ fn combined(g: &Groove, op: &str) -> [f64; 2] {
     let half = g.pitch * (g.turns / 2.0 + 1.0) + g.height + 1.0;
     let radius = g.width - g.hair;
     let (sector, lift) = (g.sector.to_radians(), -g.pitch * g.turns / 2.0);
-    let (y, x) = (-PI * g.turns).sin_cos();
+    let (y, x) = (-PI * g.turns).det_sin_cos();
     let mut s = Session::default();
     let coil = |s: &mut Session, sketch: &str, body: &str| {
         run(s, "sketch.finish", json!({}));
