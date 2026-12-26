@@ -13671,6 +13671,32 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
     }
 }
 
+/// A Join with two targets whose profiles are rings round one axis: a ring that misses both targets
+/// is queued for the first, and a ring nested inside it that meets only the second must not be
+/// taken as touching that queued ring. The second target keeps its own ring, the first takes the
+/// ring apart, and neither target is joined into the other.
+#[test]
+fn a_join_of_nested_rings_keeps_each_target_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "operation": "new", "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [25, 0], [25, -10], [20, -10]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [45, 0], [45, -10], [40, -10]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [62, 0], [62, -5], [60, -5]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "S", "axis": {"type": "world", "axis": "Z"}, "operation": "join", "targets": ["A", "B"],
+               "profiles": [{"point": [22, -5]}, {"point": [42, -5]}, {"point": [61, -2]}]}),
+    );
+    let ring = |r0: f64, r1: f64| std::f64::consts::PI * (r1 * r1 - r0 * r0) * 10.0;
+    assert!(s.model.state().body("B").is_some(), "B was joined into A");
+    assert!(rel(body_volume(&s, "B"), std::f64::consts::PI * 400.0 * 10.0 + ring(20.0, 25.0)) < 1e-6, "B: {}", body_volume(&s, "B"));
+    assert!(rel(body_volume(&s, "A"), 1000.0 + ring(40.0, 45.0) + ring(60.0, 62.0) / 2.0) < 1e-6, "A: {}", body_volume(&s, "A"));
+}
+
 /// #34691: a triangle whose sides are 40, 70 and 30 lies flat. The extrude is warned, as the
 /// sliver it makes is only what the solver's tolerance leaves, at any size and however the profile
 /// is chosen; a real triangle (40, 69, 30) and a plain rectangle give no such warning.

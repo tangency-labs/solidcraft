@@ -1005,28 +1005,43 @@ fn point_in(
                 return Ok(None);
             };
             for piece in &fp.pieces {
-                k.check_cancelled(OP)?;
+                // The piece's centre first, then the centres of its quarters: a centre can lie
+                // in a face's hole (an annulus's), or level with a face of `outer` whose
+                // untrimmed surface the distance bound reads (a ring's mid-height against
+                // another ring's top), when a point beside it decides.
                 let (_, uv) = piece.centre();
-                let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]), true)? else {
-                    continue;
-                };
-                let mut far = true;
-                for &g in outer.face_list() {
-                    if face_distance_lower_bound(k, outer, g, p, clear)? <= clear {
-                        far = false;
-                        break;
+                let [u0, u1, v0, v1] = piece.uv;
+                let (du, dv) = ((u1 - u0) * 0.25, (v1 - v0) * 0.25);
+                let samples = [
+                    uv,
+                    [u0 + du, v0 + dv],
+                    [u1 - du, v0 + dv],
+                    [u0 + du, v1 - dv],
+                    [u1 - du, v1 - dv],
+                ];
+                for uv in samples {
+                    k.check_cancelled(OP)?;
+                    let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]), true)? else {
+                        continue;
+                    };
+                    let mut far = true;
+                    for &g in outer.face_list() {
+                        if face_distance_lower_bound(k, outer, g, p, clear)? <= clear {
+                            far = false;
+                            break;
+                        }
                     }
-                }
-                if !far {
-                    continue;
-                }
-                let class = classifier.point_3d_classify(k, p, tol, true);
-                match classified_material(classifier.brep(), class)? {
-                    Some(false) => {
-                        shell_outside = true;
-                        break 'shell;
+                    if !far {
+                        continue;
                     }
-                    other => return Ok(other),
+                    let class = classifier.point_3d_classify(k, p, tol, true);
+                    match classified_material(classifier.brep(), class)? {
+                        Some(false) => {
+                            shell_outside = true;
+                            break 'shell;
+                        }
+                        other => return Ok(other),
+                    }
                 }
             }
         }
