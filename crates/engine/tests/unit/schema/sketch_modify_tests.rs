@@ -189,7 +189,7 @@ fn strict_keeps_todays_errors() {
         ("sketch.offset", json!({"curves": null, "distance": 1})),
         ("sketch.offset", json!({"curves": 5, "distance": 1})),
         ("sketch.offset", json!({"curves": [5], "distance": 1})),
-        ("sketch.offset", json!({"curves": many(501, json!("l1")), "distance": 1})),
+        ("sketch.offset", json!({"curves": many(2001, json!("l1")), "distance": 1})),
         ("sketch.offset", json!({"curves": ["l1"]})),
         ("sketch.offset", json!({"curves": ["l1"], "distance": true})),
         ("sketch.offset", json!({"curves": ["l1"], "distance": ""})),

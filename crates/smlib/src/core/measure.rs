@@ -270,6 +270,11 @@ pub(crate) fn face_flat_corners(body: &Body, face: usize) -> Result<Vec<[f64; 3]
     crate::stop::unstoppable(|| ops_on("face_flat_corners", &[("brep", body)], || body.face_flat_corners(&order, face)))
 }
 
+/// [`Body::has_trim_pole_at_middle`]. A body others read: a read is never stopped part way.
+pub(crate) fn has_trim_pole_at_middle(body: &Body) -> Result<bool> {
+    crate::stop::unstoppable(|| ops_on("has_trim_pole_at_middle", &[("brep", body)], || body.has_trim_pole_at_middle()))
+}
+
 /// The check's refusal as the capi words it: a test solidcore has not ported, or a body whose
 /// geometry owners' identities the check cannot know, is "not supported yet".
 fn refused(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
