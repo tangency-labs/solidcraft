@@ -8418,6 +8418,54 @@ fn a_face_turned_onto_itself_as_it_moves_is_only_moved() {
     }
 }
 
+/// solidcraft#40963: a block's top turned in its own plane about a vertical line off its middle and
+/// raised 2 is the top raised 2. The turned patch no longer reached every corner of the outline,
+/// and one stayed at its old height without a message: as little as 1.5 of 17600 in volume, so
+/// each corner is looked at too.
+#[test]
+fn a_blocks_top_turned_about_a_corner_rises_at_all_four_corners() {
+    all_fixes();
+    for pivot in [[0.0, 0.0], [32.0, -12.0], [60.0, 10.0]] {
+        for degrees in [30.0_f64, 50.0] {
+            let b = make_box([0.0; 3], [40.0, 20.0, 20.0]).unwrap();
+            let o = order(&b);
+            let top = through(&b, &o, [20.0, 10.0, 20.0]);
+            let [x, y] = pivot;
+            let label = format!("{degrees} degrees about {pivot:?}");
+            assert!(
+                transform_face(
+                    &b,
+                    &o,
+                    top,
+                    [0.0, 0.0, 2.0],
+                    [x, y, 0.0],
+                    [0.0, 0.0, 1.0],
+                    degrees.to_radians(),
+                )
+                .unwrap(),
+                "{label}"
+            );
+            let got = volume(&b);
+            assert!(rel(got, 17600.0) < 1e-9, "{label}: {got}");
+            assert_eq!(b.counts().unwrap(), [6, 12, 8], "{label}");
+            b.check_solid().unwrap();
+            let record = b.to_record().unwrap().0;
+            for corner in [
+                [0.0, 0.0, 22.0],
+                [40.0, 0.0, 22.0],
+                [40.0, 20.0, 22.0],
+                [0.0, 20.0, 22.0],
+            ] {
+                let there = record.vertices.iter().any(|v| {
+                    let off = v.point.iter().zip(corner).map(|(a, c)| (a - c).abs());
+                    off.fold(0.0, f64::max) < 1e-7
+                });
+                assert!(there, "{label}: no corner at {corner:?}");
+            }
+        }
+    }
+}
+
 /// solidcraft#39008: a ball's hollow (radius 21) in the end of a pin of radius 20, cut deeper
 /// past the height of the ball's centre over its rim. Two circles of the ball lie on the pin's
 /// side; at just twice that height the wrong one comes to lie on the old rim. With `z` the rim's
