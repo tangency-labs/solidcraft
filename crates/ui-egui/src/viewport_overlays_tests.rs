@@ -894,7 +894,7 @@ fn compass_keeps_signed_targets_hover_and_clicks_at_both_scales() {
             let mut h = Harness::new();
             h.call("ui.set", json!({"layout": mode}));
             h.call("ui.prefs", json!({"ui_scale": scale}));
-            h.app.preferences.look_at_anim = false;
+            h.app.preferences.navigation.look_at_anim = false;
             h.settle();
             let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
             assert_eq!(outer.size(), vec2(116.0, 116.0));
@@ -971,6 +971,44 @@ fn compass_negative_ends_are_hollow_and_positive_ends_are_chunkier() {
             }
             assert!(painted.distance(c) + end.radius < 49.5 - 3.0);
         }
+    }
+}
+
+#[test]
+fn import_limit_actions_reveal_the_field_from_home_and_the_view_without_changing_it() {
+    use solidcraft_engine::io::limits;
+    for (home, handle) in [(true, "home:error_action"), (false, "toast:import_settings")] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(5);
+        crate::prefs::reveal_preference(&mut h, "dialog:section:FILES");
+        h.step(&json!({"click": {"handle": "dialog:section:FILES"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("prefs:max_step_file_mb").is_none());
+        h.step(&json!({"click": {"handle": "prefs:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(!h.app.prefs_window.shell.open);
+        h.app.home.open = home;
+        let old = h.app.preferences.max_step_file_mb;
+        let error = format!("part.step: {}", limits::too_large(limits::Kind::Step, 600 * limits::MB));
+        h.app.set_status(error.clone(), true);
+        h.frames(3);
+        assert!(crate::scenario::handle_at(handle).is_some(), "{handle}");
+        h.app.prefs_window.shell.filter = "unrelated search".into();
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(5);
+        let window = &h.app.prefs_window.shell;
+        assert!(window.open && window.filter.is_empty());
+        assert_eq!(window.section, crate::prefs::PAGE_GENERAL);
+        let outlined = crate::scenario::handle_at("prefs:revealed").unwrap();
+        let row = crate::scenario::rect_of("prefs:max_step_file_mb").unwrap();
+        assert!(crate::scenario::rect_of("prefs:page_body").unwrap().contains(row.center()));
+        let group = crate::scenario::rect_of("dialog:row:File size limits: STEP and import").unwrap();
+        assert!(group.center().distance(outlined) < 1.0);
+        assert_eq!(h.app.preferences.max_step_file_mb, old);
+        assert!(h.app.messages.iter().any(|message| message.text == error));
     }
 }
 
@@ -1801,7 +1839,7 @@ fn view_angles_readout_shows_only_when_on_and_applies_typed_angles() {
     for style in ["axes", "custom"] {
         let mut h = Harness::new();
         h.call("ui.prefs", json!({"navigator_style": style}));
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.settle();
         let design = h.app.session.doc.to_json();
         assert!(!h.app.preferences.show_view_angles, "off by default");
@@ -1866,7 +1904,7 @@ fn view_angles_readout_shows_only_when_on_and_applies_typed_angles() {
 fn view_angles_card_zero_buttons_and_axis_locks() {
     use solidcraft_viewport::ViewAngles;
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.call("engine.execute", json!({"command": "view.angle_readout", "params": {"enabled": true}}));
     h.call("ui.view", json!({"view": "iso"}));
     h.settle();
