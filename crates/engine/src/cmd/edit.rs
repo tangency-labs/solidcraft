@@ -291,7 +291,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
-        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: joint_origin, name} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
+        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: joint_origin, name} or {type: cut_face, body, plane: id of a plane of the section on show, point} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
     CommandSpec::new("select.filter", "Selection filter", crate::checked!("select.filter", select_filter)).icon("select").noundo().doc_only()
         .contract(&SELECT_FILTER_CONTRACT).output(output_schema_for::<SelectFilterResult>)
         .params("mode: body|face|component → validated UI pick granularity; headless echo only, no document edits or undo"),
@@ -2113,19 +2113,19 @@ fn numbers_as_expressions(mut set: Value, before: &Value) -> Value {
 }
 
 /// The stored form of a curve pick given without its `type`, as it is copied from
-/// timeline.inspect or the design file (`{"loops": [["c1", "c2"]], "sides": [...]}`): the type its
+/// timeline.inspect or the design file (`{"loops": [["c1", "c2"]], "sides": [...], "holes": [...]}`): the type its
 /// loops spell, `curves` for loops of curve ids and `sided_curves` for loops of `{curve, side}`.
 /// `None` for anything else, which is read as the feature commands read it.
 fn untyped_stored_profiles(pv: &Value) -> Option<&'static str> {
     let o = pv.as_object()?;
-    if o.contains_key("type") || o.keys().any(|k| k != "loops" && k != "sides") {
+    if o.contains_key("type") || o.keys().any(|k| k != "loops" && k != "sides" && k != "holes") {
         return None;
     }
     let loops = o.get("loops")?.as_array().filter(|loops| !loops.is_empty() && loops.iter().all(Value::is_array))?;
     let mut entries = loops.iter().filter_map(Value::as_array).flatten();
     if entries.clone().all(Value::is_string) {
         Some("curves")
-    } else if !o.contains_key("sides") && entries.all(Value::is_object) {
+    } else if !o.contains_key("sides") && !o.contains_key("holes") && entries.all(Value::is_object) {
         Some("sided_curves")
     } else {
         None
@@ -2941,8 +2941,46 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.flush_deferred_edits();
         let before = s.model.state_before(id);
-        nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
-        nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
+        let points = solidcraft_doc::plain(a);
+        let mut refs = solidcraft_doc::edge_refs(&before, body, &points);
+        let mut names = solidcraft_doc::edge_names_for(&before, body, &points);
+        // A point sent as it was saved means the pick's own edge while that edge is there, as for
+        // the window (#31498): another edge, or none, may lie at the point by now. An edge that is
+        // gone is picked again by the point (#16661).
+        if body == was {
+            let old: Vec<cad_values::Vec3> = solidcraft_doc::plain(b);
+            let kept: Vec<Option<usize>> = points
+                .iter()
+                .map(|point| {
+                    old.iter().position(|w| w.dist(*point) < 1e-9).filter(|&k| {
+                        let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
+                        // A name the build does not trust (an older design's, of another body's edge) is made anew.
+                        solidcraft_doc::trusted_edge_name(&f, k, *point)
+                            .is_some_and(|n| on.any(|m| solidcraft_doc::naming::find_edge(m, n, *point).is_ok()))
+                    })
+                })
+                .collect();
+            if kept.iter().any(Option::is_some) {
+                names.resize(points.len(), String::new());
+                for (name, k) in names.iter_mut().zip(&kept) {
+                    if let Some(saved) = k.and_then(|k| f.edge_names.get(k)) {
+                        *name = saved.clone();
+                    }
+                }
+                let saved: Vec<_> = kept.iter().map(|k| k.and_then(|k| f.edge_refs.get(k)).cloned()).collect();
+                if refs.len() == points.len() {
+                    for (slot, saved) in refs.iter_mut().zip(saved) {
+                        if let Some(saved) = saved {
+                            *slot = saved;
+                        }
+                    }
+                } else if let Some(saved) = saved.into_iter().collect() {
+                    refs = saved;
+                }
+            }
+        }
+        nf.edge_refs = refs;
+        nf.edge_names = names;
     }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
@@ -3114,7 +3152,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(id), position.0, &edges(a));
+                nf.edge_names = solidcraft_doc::hole_reference::resent_reference_edge_names(
+                    &s.model.state_before(id),
+                    position.0,
+                    &edges(a),
+                    &edges(b),
+                    &f.edge_names,
+                );
             }
         }
     }
@@ -3131,7 +3175,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(id), base, a);
+                let at = solidcraft_doc::hole_reference::base_point(base);
+                nf.edge_names =
+                    solidcraft_doc::hole_reference::resent_reference_edge_names(&s.model.state_before(id), at, &edges(a), &edges(b), &f.edge_names);
             }
         }
     }
@@ -3244,7 +3290,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &nf.kind, nf.component)?;
             nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
-            nf.piece_face_names = false;
+            nf.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&before, &nf.kind, &nf.face_names);
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
@@ -3507,6 +3553,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             }
             let (distance2, flip) = match style {
                 FilletStyle::Constant => (None, false),
+                FilletStyle::AcrossChamfer => return Err("remove this fillet to restore the earlier chamfer".into()),
                 FilletStyle::FullRound => return Err("cannot convert a full round to a chamfer".into()),
                 FilletStyle::TwoDistance { distance2, flip } => (Some(distance2.clone()), *flip),
                 FilletStyle::Chord => return Err("cannot convert a chord-length fillet to a chamfer".into()),
@@ -3721,6 +3768,8 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     let world: std::cell::OnceCell<Arc<solidcraft_doc::ModelState>> = std::cell::OnceCell::new();
     let names: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     let origins: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
+    let add = bool_(p, "add").unwrap_or(false);
+    let mut cuts = Vec::new();
     for it in items {
         let one = selection_item(s, it)?;
         match &one {
@@ -3753,6 +3802,14 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
+        if matches!(one, Sel::CutFace { .. }) {
+            let face = s.cut_face(&one).map_err(|e| bad("select.set", format!("no cut face there: {e}")))?;
+            // Another point of a cut face that is listed is the same one.
+            if cuts.iter().any(|x| Arc::ptr_eq(x, &face)) || add && s.selection.iter().any(|x| s.same_cut_face(x, &one)) {
+                continue;
+            }
+            cuts.push(face);
+        }
         if let Sel::Drawing { drawing, object } = &one
             && !s.selectable_in_drawing(*drawing, *object)
         {
@@ -3761,7 +3818,7 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sel.push(one);
     }
-    if bool_(p, "add").unwrap_or(false) {
+    if add {
         if s.all_bodies_selected() {
             // Adding shown bodies to a whole-body selection changes nothing: the scope stays,
             // without listing its bodies. Anything else is added to the bodies it covers.
@@ -3826,6 +3883,10 @@ fn sel_hash(x: &Sel) -> u64 {
         }
         Sel::PointCloudPoint { cloud, index, point: p } => {
             (cloud, index).hash(&mut h);
+            point(p, &mut h);
+        }
+        Sel::CutFace { body, plane, point: p } => {
+            (body, plane).hash(&mut h);
             point(p, &mut h);
         }
         Sel::Feature { id } => id.hash(&mut h),
@@ -5113,6 +5174,7 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
                 }
             }
             solidcraft_doc::FilletStyle::Constant
+            | solidcraft_doc::FilletStyle::AcrossChamfer
             | solidcraft_doc::FilletStyle::FullRound
             | solidcraft_doc::FilletStyle::Chord
             | solidcraft_doc::FilletStyle::Curvature => {}
@@ -5578,15 +5640,20 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
 /// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
 /// an edit moves only what it changes. Making the loft again gives it the new spacing.
 /// The speeds its ends above g0 leave circles at (`measured_ends`, #38055) are kept the same way.
+/// So is which of two equally long curves it cuts (`steady_halves`, #38790).
 pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     match (before, after) {
-        (FeatureKind::Loft { measured_spacing: spacing, measured_ends: ends, .. }, FeatureKind::Loft { measured_spacing, measured_ends, .. })
-        | (
-            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, .. },
-            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, .. },
+        (FeatureKind::Loft { measured_spacing: spacing, measured_ends: ends, .. }, FeatureKind::Loft { measured_spacing, measured_ends, .. }) => {
+            *measured_spacing = *spacing;
+            *measured_ends = *ends;
+        }
+        (
+            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, steady_halves: steady, .. },
+            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, steady_halves, .. },
         ) => {
             *measured_spacing = *spacing;
             *measured_ends = *ends;
+            *steady_halves = *steady;
         }
         _ => {}
     }
