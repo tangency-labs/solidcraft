@@ -1131,31 +1131,52 @@ fn as_states(text: &str, machined: usize, cast: usize) -> String {
     format!("{}{marks}{}", &text[..end], &text[end..])
 }
 
+/// The records of the STEP file `more` added to those of `text`, with numbers of their own.
+fn joined(text: String, more: String) -> String {
+    let data = more.split_once("DATA;").unwrap().1.split_once("ENDSEC;").unwrap().0;
+    let mut parts = data.split('#');
+    let mut records = parts.next().unwrap().to_string();
+    for part in parts {
+        let (id, rest) = part.split_at(part.find(|c: char| !c.is_ascii_digit()).unwrap());
+        records += &format!("#{}{rest}", id.parse::<u64>().unwrap() + 4000);
+    }
+    let end = text.rfind("ENDSEC;").unwrap();
+    format!("{}{}\n{}", &text[..end], records.trim(), &text[end..])
+}
+
 /// A file of the part 'Block' machined, a cube of side 10 mm, and cast, one of side 12 mm, as two
 /// products of the same number and revision (`cast_first`: in the other order). `placed`: an
-/// assembly that places so many of each comes before them.
+/// assembly that places so many of each comes first, with those it places.
 fn two_blocks(cast_first: bool, placed: Option<[usize; 2]>) -> String {
     let cube = |side: f64| box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap();
-    let (machined, cast) = (cube(10.0), cube(12.0));
-    let block = |label: &str, body| ExportProduct {
+    let bodies = [("Machined", cube(10.0)), ("Cast", cube(12.0))];
+    let block = |i: usize| ExportProduct {
         part_number: "S1".into(),
         revision: "A".into(),
         name: "Block".into(),
-        bodies: vec![ExportBody { name: label.into(), body, color: None }],
+        bodies: vec![ExportBody { name: bodies[i].0.into(), body: &bodies[i].1, color: None }],
         children: Vec::new(),
     };
-    let mut products = vec![block("Machined", &machined), block("Cast", &cast)];
-    if cast_first {
-        products.reverse();
-    }
+    // An export holds what its first product does, so a part that nothing places is one of its own.
+    let write = |products: &[ExportProduct]| step_export_products(products, 0, &StepHeader::default()).unwrap();
+    let mut files = Vec::new();
     if let Some(count) = placed {
-        let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
-        let children = [1, 2].into_iter().zip(count).flat_map(|(part, n)| std::iter::repeat_n(part, n)).enumerate();
-        let children = children.map(|(i, part)| (part, at(50.0 * i as f64), format!("Block-{i}"))).collect();
-        let whole = ExportProduct { part_number: String::new(), revision: String::new(), name: "Pair".into(), bodies: Vec::new(), children };
-        products.insert(0, whole);
+        let whole =
+            ExportProduct { part_number: String::new(), revision: String::new(), name: "Pair".into(), bodies: Vec::new(), children: Vec::new() };
+        let mut products = vec![whole];
+        for i in [0, 1].into_iter().filter(|i| count[*i] > 0) {
+            for _ in 0..count[i] {
+                let (n, part) = (products[0].children.len(), products.len());
+                let at = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [50.0 * n as f64, 0.0, 0.0, 1.0]];
+                products[0].children.push((part, at, format!("Block-{n}")));
+            }
+            products.push(block(i));
+        }
+        files.push(write(&products));
     }
-    step_export_products(&products, 0, &StepHeader::default()).unwrap()
+    let order = if cast_first { [1, 0] } else { [0, 1] };
+    files.extend(order.into_iter().filter(|i| placed.is_none_or(|count| count[*i] == 0)).map(|i| write(&[block(i)])));
+    files.into_iter().reduce(joined).unwrap()
 }
 
 /// The bill of materials' rows, as (part number, count).
@@ -1215,7 +1236,9 @@ fn an_assembly_keeps_every_state_it_places() {
     let path = dir.join("pair.step").to_string_lossy().to_string();
     for (placed, volume, used) in [([2, 1], 3728.0, ["used", "used"]), ([2, 0], 2000.0, ["used", "left_out"]), ([0, 2], 3456.0, ["used", "left_out"])]
     {
-        std::fs::write(&path, as_states(&two_blocks(false, Some(placed)), 1, 2)).unwrap();
+        // The assembly is the first view, and the state it does not place the last.
+        let (machined, cast) = if placed[0] == 0 { (2, 1) } else { (1, 2) };
+        std::fs::write(&path, as_states(&two_blocks(false, Some(placed)), machined, cast)).unwrap();
         let mut s = Session::default();
         let reply = run(&mut s, "file.insert_step", json!({"path": path}));
         let status: Vec<_> = reply["representations"].as_array().unwrap().iter().map(|r| r["status"].as_str().unwrap()).collect();
