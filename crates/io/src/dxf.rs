@@ -1511,6 +1511,34 @@ pub fn read_dxf_thinned(text: &str) -> Result<(Vec<Geom2>, Vec<(String, usize)>)
     Ok((file.sketch_geometry_thinned()?, left_out(&file)))
 }
 
+/// A TEXT or MTEXT of a drawing, with the layer it is on (`0` when the file names none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DxfLabel {
+    pub kind: crate::DxfTextRecordKind,
+    pub layer: String,
+    /// The [`Geom2::Text`] that [`read_dxf`] gives for the same record.
+    pub text: Geom2,
+}
+
+/// The TEXT and MTEXT at the top of a drawing, and nothing else of it: no other entity is
+/// projected and no block is expanded, so a drawing too complex for [`read_dxf`] still gives its
+/// labels. Text in paper space, or without the fields it needs, is left out.
+pub fn read_dxf_labels(text: &str) -> Result<Vec<DxfLabel>> {
+    let pairs = ParsedDxf::read(text)?.pairs;
+    let Some(start) = pairs.iter().position(|(c, v)| *c == 2 && v == "ENTITIES") else {
+        return Ok(Vec::new());
+    };
+    // The same token stream with only the text records in it, for the reader `read_dxf` uses.
+    let mut kept = vec![(2, "ENTITIES".to_string())];
+    for (kind, fields) in RecordSlices::new(&pairs, start, "ENDSEC") {
+        if matches!(kind, "TEXT" | "MTEXT") {
+            kept.push((0, kind.to_string()));
+            kept.extend_from_slice(fields);
+        }
+    }
+    source_import::labels(&kept, units_scale(&pairs), text.len())
+}
+
 /// The entities at the top of `file` that a sketch does not take, by DXF type name, with how many
 /// of each.
 fn left_out(file: &DxfFile<DxfShape>) -> Vec<(String, usize)> {
@@ -1861,6 +1889,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// The labels come with their layer and kind, as `read_dxf` reads them and in the file's
+    /// units, past a block array that `read_dxf` refuses; paper space text is left out.
+    #[test]
+    fn labels_are_read_without_the_rest_of_the_drawing() {
+        let head = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n5\n0\nENDSEC\n";
+        let block = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n",
+            "0\nLINE\n10\n0\n20\n0\n11\n1\n21\n1\n".repeat(4)
+        );
+        let texts = "0\nTEXT\n8\nWalls\n10\n1\n20\n2\n40\n3\n50\n90\n1\nP1\n0\nMTEXT\n10\n4\n20\n5\n40\n1\n1\nP2\n\
+                     0\nTEXT\n67\n1\n10\n0\n20\n0\n40\n1\n1\npaper\n";
+        let insert = "0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n10000\n71\n10000\n44\n2\n45\n2\n";
+        let file = |entities: &str| format!("{head}{block}0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n");
+        assert!(read_dxf(&file(&format!("{insert}{texts}"))).is_err(), "the flat reader refuses the array");
+        let labels = read_dxf_labels(&file(&format!("{insert}{texts}"))).unwrap();
+        let what: Vec<_> = labels.iter().map(|l| (l.kind, l.layer.as_str())).collect();
+        assert_eq!(what, [(crate::DxfTextRecordKind::Text, "Walls"), (crate::DxfTextRecordKind::MText, "0")]);
+        // Centimetres: the first label lies at (10, 20) mm and is 30 mm high.
+        assert!(matches!(&labels[0].text, Geom2::Text { at, height, .. } if at.dist(Vec2::new(10.0, 20.0)) < 1e-9 && (height - 30.0).abs() < 1e-9));
+        assert_eq!(labels.into_iter().map(|l| l.text).collect::<Vec<_>>(), read_dxf(&file(texts)).unwrap(), "as the flat reader has them");
+        for bad in ["", "0\nSECTION\n2\nENTITIES", "0\nSECTION\n2\nENTITIES\n0\nTEXT\n10\nnan\n20\n1e999\n40\n-1\n1\nx\n"] {
+            let _ = read_dxf_labels(bad);
+        }
+    }
 
     /// A DXF is group codes and values the user did not write, and blocks recurse. None of these
     /// may panic (solidcraft#469).

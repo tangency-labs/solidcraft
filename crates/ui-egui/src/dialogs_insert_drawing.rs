@@ -61,6 +61,8 @@ pub struct Place {
     pub y: f64,
     /// How far the 3D import's heights are moved up (mm), as X and Y move it across.
     pub z: f64,
+    /// The drawing's text goes in a sketch of its own (`text_sketch`).
+    pub text_sketch: bool,
     pub scale: f64,
     /// Degrees, counter-clockwise.
     pub angle: f64,
@@ -286,6 +288,7 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination
         x: 0.0,
         y: 0.0,
         z: 0.0,
+        text_sketch: false,
         scale: 1.0,
         angle: 0.0,
         natural,
@@ -440,6 +443,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, p: &mut Place) {
             Field::toggle("three_d", tr!("ui.insert_keep_z"), &mut p.three_d).with_help(tr!("ui.insert_keep_z_tip")).target("dialog:insert:three_d"),
         );
     }
+    if p.command.ends_with("dxf") {
+        fields.push(
+            Field::toggle("text_sketch", tr!("ui.insert_text_sketch"), &mut p.text_sketch)
+                .with_help(tr!("ui.insert_text_sketch_tip"))
+                .target("dialog:insert:text_sketch"),
+        );
+    }
     let was_auto = p.auto;
     let previous_simplify = p.simplify;
     fields.push(
@@ -535,13 +545,14 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         params["tolerance"] = json!(MIN_TOLERANCE_MM);
         // The preview is the drawing alone: a group's axis takes its length from the placed size.
         // A Keep Z import stays a 3D import: its lines and points are drawn with their heights,
-        // at the height the file has (or its middle at 0) and moved by the Z box like X and Y
-        // ([`placed_3d`]).
+        // at the height the file has and moved by the Z box like X and Y ([`placed_3d`]).
         if params.get("three_d").is_some() {
             params["at_z"] = json!(0.0);
         }
         if let Some(map) = params.as_object_mut() {
             map.remove("group");
+            // The preview is the drawing's curves; its text goes where it goes on OK.
+            map.remove("text_sketch");
         }
     }
 }
@@ -581,6 +592,9 @@ fn params(p: &Place) -> Result<serde_json::Map<String, Value>, String> {
         ("align".into(), json!(p.align.word())),
         ("simplify".into(), json!(p.simplify)),
     ]);
+    if p.text_sketch && p.command.ends_with("dxf") {
+        params.insert("text_sketch".into(), json!(true));
+    }
     if p.three_d && p.command.ends_with("dxf") {
         // The 3D lines come in as drawn and ungrouped: neither option applies.
         params.insert("three_d".into(), json!(true));
@@ -746,6 +760,7 @@ mod tests {
             x: 5.0,
             y: -3.0,
             z: 0.0,
+            text_sketch: false,
             scale: 2.0,
             angle: 90.0,
             natural: Some((20.0, 10.0)),
@@ -796,6 +811,7 @@ mod tests {
             x: 5.0,
             y: -3.0,
             z: 0.0,
+            text_sketch: false,
             scale: 2.0,
             angle: 90.0,
             natural: None,
@@ -1114,7 +1130,7 @@ mod tests {
     }
 
     /// The Keep Z box is offered for a DXF only, opens off, and makes OK ask for a 3D import; the
-    /// preview stays a flat view.
+    /// preview asks for the same 3D import, at the origin, and [`placed_3d`] moves it.
     #[test]
     fn keep_z_asks_for_a_3d_import_of_a_dxf() {
         let mut h = Harness::new();
@@ -1150,6 +1166,31 @@ mod tests {
         open(&mut h.app, "sketch.insert_svg", svg_file("no-keep-z.svg"));
         h.frames(4);
         assert!(handle_at("dialog:insert:three_d").is_none(), "an SVG offers no Keep Z box");
+    }
+
+    /// The text box is offered for a DXF only, opens off, makes OK ask for the text in a sketch of
+    /// its own, and leaves the preview as it was.
+    #[test]
+    fn text_in_its_own_sketch_is_asked_for_by_a_box_of_a_dxf() {
+        let mut h = Harness::new();
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        open(&mut h.app, "sketch.insert_dxf", svg_text_file("own-text.dxf", dxf));
+        h.frames(4);
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the placement is open") };
+        assert!(!p.text_sketch, "it opens off");
+        assert!(commands(p).unwrap()[0].1.get("text_sketch").is_none());
+        h.step(&json!({"click": {"handle": "dialog:insert:text_sketch"}})).unwrap();
+        h.frames(2);
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("still open") };
+        assert!(p.text_sketch, "the box is ticked");
+        let mut shown = commands(&p).unwrap();
+        assert_eq!(shown[0].1["text_sketch"], json!(true));
+        preview_placement(&p, &mut shown);
+        assert!(shown[0].1.get("text_sketch").is_none(), "the preview is the drawing's curves: {}", shown[0].1);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        open(&mut h.app, "sketch.insert_svg", svg_file("no-own-text.svg"));
+        h.frames(4);
+        assert!(handle_at("dialog:insert:text_sketch").is_none(), "an SVG offers no such box");
     }
 
     /// #22102: the Insert as group box makes OK bring the drawing in as one group, its origin at
@@ -1286,6 +1327,7 @@ mod tests {
             x: 0.0,
             y: 0.0,
             z: 0.0,
+            text_sketch: false,
             scale: 1.0,
             angle: 0.0,
             natural: None,
@@ -1355,6 +1397,7 @@ mod tests {
             x: 0.0,
             y: 0.0,
             z: 0.0,
+            text_sketch: false,
             scale: 0.0,
             angle: 0.0,
             natural: None,

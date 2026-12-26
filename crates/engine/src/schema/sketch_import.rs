@@ -142,6 +142,13 @@ pub struct InsertDrawingKeys {
     /// nothing is moved.
     #[serde(default)]
     pub flatten: Option<f64>,
+    /// DXF only. `true` puts the drawing's text in a sketch of its own named "Text", on the same
+    /// plane, when no sketch is being edited (an edited sketch keeps its text as before). With
+    /// `three_d` this is also the only way text comes in: flat, at each label's X and Y, placed
+    /// like the rest, from the `layers` read and not from inside blocks. That sketch lies at the
+    /// mean height of the file's points, else the middle of the placed heights. Both sketches are finished. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sketch: Option<bool>,
     /// Read only when no sketch is being edited: the plane of the new sketch, as `sketch.create`
     /// takes it. Default: XY. Ignored (and not checked) while a sketch is being edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,7 +217,7 @@ const INSERT_DXF: &str = "Insert a DXF drawing into a sketch as curves: the acti
 pub struct InsertSvgParams(pub InsertDrawingKeys);
 
 /// The keys only a DXF insert reads.
-const DXF_ONLY_KEYS: [&str; 5] = ["three_d", "layers", "by_layer", "flatten", "at_z"];
+const DXF_ONLY_KEYS: [&str; 6] = ["three_d", "layers", "by_layer", "flatten", "at_z", "text_sketch"];
 
 impl<'de> Deserialize<'de> for InsertSvgParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -651,6 +658,9 @@ pub struct DrawingInserted {
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// With `text_sketch`: the sketch the drawing's text went into. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sketch: Option<u64>,
     /// With a 3D DXF import into one sketch per layer: each layer, its sketch and how many curves
     /// and points it holds. Left out otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
