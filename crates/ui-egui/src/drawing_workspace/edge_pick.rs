@@ -2,7 +2,8 @@
 //! Center Mark, Center Line): what is under the pointer ([`pick`]), shaded before the click and looked up once
 //! for each place the pointer rests ([`hovered`]), and how the drawing commands name it
 //! ([`Picked::edge`]). One tool is in hand at a time, so they share the one hover.
-use cad_values::{Seg2, Vec2};
+use cad_geom::sketch::{along, line_direction};
+use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
@@ -12,7 +13,7 @@ use solidcraft_engine::{
     },
     drawing_dimension_paper::Turn,
     drawing_scene,
-    geom::{Seg2Geom, Vec2Geom},
+    geom::{PlaneGeom, Seg2Geom, Vec2Geom},
 };
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
@@ -165,9 +166,34 @@ impl Picked {
     /// dimension measured along `axis`: named by the edge and the side, so another corner or arc
     /// at that point doesn't take its place. `None` when the edge doesn't reach it.
     pub(super) fn extreme(&self, app: &SolveApp, view: u64, axis: Vec2, high: bool) -> Option<Value> {
-        solidcraft_engine::cmd::drawing_picked_extreme(&app.session, view, &self.body, self.index(), &self.path, axis, high)?;
+        self.extreme_of(app, view, self.index(), axis, high).map(|(corner, _)| corner)
+    }
+
+    /// [`Picked::extreme`] of edge `edge` of this pick's body, placed as this pick is, and where that
+    /// point is in the design.
+    fn extreme_of(&self, app: &SolveApp, view: u64, edge: usize, axis: Vec2, high: bool) -> Option<(Value, Vec3)> {
+        let at = solidcraft_engine::cmd::drawing_picked_extreme(&app.session, view, &self.body, edge, &self.path, axis, high)?;
         let side = if high { "high" } else { "low" };
-        Some(json!({"extreme": {"body": self.body, "index": self.index()}, "side": side, "path": self.path}))
+        Some((json!({"extreme": {"body": self.body, "index": edge}, "side": side, "path": self.path}), at))
+    }
+
+    /// The end of this outline line of a cylinder, as a corner of a dimension measured along `axis`,
+    /// square to it: the outermost point of one of its face's round edges ([`Picked::ends`]) on the
+    /// `high` side. Of its two ends the one toward `at`, on the view's own axes. `None` when no round
+    /// edge ends the face (a mitred or coped tube), or on a section view, where the command takes no
+    /// outermost point.
+    pub(super) fn outline_end(&self, app: &SolveApp, view: u64, axis: Vec2, high: bool, at: Vec2) -> Option<Value> {
+        let resolved = app.session.drawing("drawing.dimension.add").ok()?.resolve_view(view).ok()?;
+        if resolved.cut.is_some() {
+            return None;
+        }
+        let Shape::Straight([p, q]) = self.on_view() else { return None };
+        let run = line_direction(p, q)?;
+        let toward_q = along(at - (p + q) * 0.5, run) >= 0.0;
+        let reach = |point: Vec3| along(resolved.basis.to_local(point), run);
+        let found = self.ends?.into_iter().filter_map(|edge| self.extreme_of(app, view, edge, axis, high));
+        let best = found.max_by(|(_, a), (_, b)| if toward_q { reach(*a).total_cmp(&reach(*b)) } else { reach(*b).total_cmp(&reach(*a)) });
+        best.map(|(corner, _)| corner)
     }
 
     /// The flat face beside this pick's edge that is square to `axis`, a direction on `view`'s own

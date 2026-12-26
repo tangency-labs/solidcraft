@@ -2751,21 +2751,26 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_its_two_outlines() {
     assert_eq!(read["text"], "⌀12.00", "{read}");
 }
 
-/// An outline line and an edge measure nothing the drawing has a dimension for: the second pick is
-/// refused with a reason, the first kept, and no place on the sheet is asked for (#20181). The rod's
-/// outline, then its left end.
+/// A cylinder's outline line and an edge measure as two edges do: the rod's outline, then its left
+/// end, square to it, are both taken and the next click places the 90° between them. A cone's
+/// outline with an edge is still refused with a reason
+/// ([`dimension_tool_takes_a_sphere_outline_after_an_edge_but_refuses_a_cone_and_part_of_one`]).
 #[test]
-fn dimension_tool_refuses_an_outline_and_an_edge_saying_why() {
-    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
+fn dimension_tool_measures_the_angle_between_an_outline_and_an_edge() {
+    use crate::drawing_workspace::{
+        dimension::{picked_shapes, refusal},
+        edge_pick::Shape,
+    };
     let mut h = rod_dimensioning();
-    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 140.0, 183.0);
     click_paper(&mut h, 115.0, 180.0);
-    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_)]), "only the outline stays picked: {:?}", picked_shapes(&h.app));
-    let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
-    assert_eq!(status, tr!("ui.drawing_dimension_tool.measures_nothing"));
-    click_paper(&mut h, 100.0, 180.0);
-    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its ⌀");
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 130.0, 200.0);
+    assert_eq!(refusal(&h.app), None);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["angle"].is_object(), "{read}");
+    assert!((read["value"].as_f64().unwrap() - 90.0).abs() < 1e-9, "{read}");
 }
 
 /// A Ø between a cylinder's outline lines goes past one of its ends: with both picked and the
