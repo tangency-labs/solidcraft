@@ -468,8 +468,11 @@ crate::dialog_descriptor::dialog_descriptors! {
                 operation: usize,
                 opts: crate::dialogs_sweep::SweepOpts,
             },
-            /// Halfway between two planes or planar faces.
-            Midplane,
+            /// Halfway between two planes or planar faces. Of planes that meet, `other_bisector`
+            /// halves the larger angle (#36621).
+            Midplane {
+                other_bisector: bool,
+            },
             /// An imported mesh body rebuilt as editable faces (#3001).
             MeshConvert {
                 tolerance: String,
@@ -1878,7 +1881,9 @@ impl Dialog {
             ),
             // Plane, Axis and Point open as the method their picks call for (`dialogs_auto`).
             _ if solidcraft_engine::cmd::is_construct_tool(id) => return auto::start(app, id),
-            "construct.plane.midplane" => Dialog::new(Kind::Midplane, vec![SelInput::plane("First plane"), SelInput::plane("Second plane")]),
+            "construct.plane.midplane" => {
+                Dialog::new(Kind::Midplane { other_bisector: false }, vec![SelInput::plane("First plane"), SelInput::plane("Second plane")])
+            }
             // Its Plane may stay empty: a straight edge or sketch line alone places the plane (#17274).
             "construct.plane.at_angle" => {
                 let (kind, mut inputs) = Kind::simple_start(id)?;
@@ -2754,7 +2759,7 @@ impl Dialog {
                 | Kind::AnglePlane { .. }
                 | Kind::TangentPlane { .. }
                 | Kind::PathPlane { .. }
-                | Kind::Midplane
+                | Kind::Midplane { .. }
                 | Kind::Construct { .. }
                 | Kind::Move { .. }
                 // Its editor shows each part where the feature puts it (#28548).
@@ -5408,7 +5413,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Mirror => "MIRROR",
         Kind::Measure { .. } => "MEASURE",
         Kind::Material { .. } => "PHYSICAL MATERIAL",
-        Kind::Midplane => "MIDPLANE",
+        Kind::Midplane { .. } => "MIDPLANE",
         Kind::MeshConvert { .. } => "CONVERT MESH",
         Kind::MeshReduce { .. } => "REDUCE MESH",
         Kind::MeshSectionStack { .. } => "SECTION STACK",
@@ -12790,12 +12795,16 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("mesh.section_stack", p)
         }
-        Kind::Midplane => {
+        Kind::Midplane { other_bisector } => {
             need(0, "the first plane")?;
             need(1, "the second plane")?;
             let a = plane_arg(app, sels(d, 0).first())?;
             let b = plane_arg(app, sels(d, 1).first())?;
-            ("construct.plane.midplane", json!({"a": a, "b": b}))
+            let mut p = json!({"a": a, "b": b});
+            if *other_bisector {
+                p["other_bisector"] = json!(true);
+            }
+            ("construct.plane.midplane", p)
         }
         Kind::Construct { command, keys, t, chain, other_side, .. } => {
             let mut p = serde_json::Map::new();
@@ -17294,8 +17303,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, other_bisector, .. } } => {
             let mut d = start("construct.plane.midplane")?;
+            d.kind = Kind::Midplane { other_bisector: *other_bisector };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = geo_sel(s, a).into_iter().collect();
             }
