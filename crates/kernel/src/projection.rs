@@ -293,6 +293,17 @@ pub fn meet_at_shared_ends(geom: Vec<OutlinePiece>, gap: f64) -> Vec<OutlinePiec
     }
 }
 
+/// The pieces, each conic that is an arc of a circle as that arc, and arcs of one circle that
+/// follow each other joined, a whole turn into the circle.
+pub fn round_conics(geom: Vec<OutlinePiece>) -> Vec<OutlinePiece> {
+    match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.round_conics(geom),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::round_conics", geom),
+    }
+}
+
 /// The pieces, those that coincide within `tol` drawn once.
 pub fn drop_coincident(geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
     match which(OpKind::Projection) {

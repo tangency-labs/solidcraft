@@ -1,1 +1,0 @@
-offset: a chamfer put back by Move/Offset Faces whose four or more chamfers at a vertex ask the mitre closes in the facet where their crossings lie in one plane; before, refused (tangency-labs/solidcore#2345)

@@ -34,6 +34,17 @@ pub const STEP_MODE_FLAG: &str = "--step-mode";
 /// The environment variable that does what [`STEP_MODE_FLAG`] does: `1`, `true`, `yes` or `on`.
 pub const STEP_MODE_ENV: &str = "SOLIDCRAFT_MCP_STEP_MODE";
 
+/// The command-line flag that turns on Conjure mode: a closed visual + numeric agent loop where
+/// every mutating call carries a `delta`, an automatic isometric viewport screenshot, automatic
+/// checkpoint rollback with corrective hints on broken solids, and first-class visual/validation
+/// tools (`capture_views`, `cross_section`, `compare_picture`, `checkpoint`, `restore_checkpoint`,
+/// `finalize_part`).
+pub const CONJURE_FLAG: &str = "--conjure";
+
+/// The command-line flag that keeps Conjure mode's numeric loop, rollback and tools while skipping
+/// automatic per-mutation screenshot attachments (for text-only models or ablations).
+pub const CONJURE_TEXT_ONLY_FLAG: &str = "--conjure-text-only";
+
 /// Output options of the MCP server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -56,9 +67,27 @@ pub struct Options {
     /// Step mode: `delta` defaults to true on `execute`, `call_command` and `batch`
     /// (`crate::step_delta`). Off: a call gets a delta only when it asks for one.
     pub step_mode: bool,
+    /// Conjure mode ([`CONJURE_FLAG`]): enables step deltas, automatic isometric screenshots on
+    /// mutations, automatic invalid-solid rollback with corrective hints, and Conjure's visual &
+    /// validation toolset.
+    pub conjure: bool,
+    /// When [`Self::conjure`] is on, skip automatic per-mutation PNG screenshot attachments while
+    /// keeping deltas, rollback, hints, and Conjure tools. Explicit `screenshot` / `capture_views`
+    /// / `cross_section` calls still return images.
+    pub conjure_text_only: bool,
 }
 
 impl Options {
+    /// Whether `delta` defaults to `true` on mutating commands (true in step mode or Conjure mode).
+    pub fn effective_step_mode(self) -> bool {
+        self.step_mode || self.conjure
+    }
+
+    /// Whether mutating calls automatically attach an isometric model render PNG.
+    pub fn auto_screenshot(self) -> bool {
+        self.conjure && !self.conjure_text_only
+    }
+
     /// The options from the command line's `--compact` and the value of [`COMPACT_ENV`]: either
     /// turns compact output on. An unrecognised value is an error, so a typo is not silently off.
     pub fn resolve(flag: bool, env: Option<&str>) -> Result<Self, String> {
@@ -71,22 +100,29 @@ impl Options {
         let structured = args.iter().any(|a| a == STRUCTURED_FLAG);
         let all_tools = args.iter().any(|a| a == ALL_TOOLS_FLAG) || switch(ALL_TOOLS_ENV, std::env::var(ALL_TOOLS_ENV).ok().as_deref())?;
         let step_mode = args.iter().any(|a| a == STEP_MODE_FLAG) || switch(STEP_MODE_ENV, std::env::var(STEP_MODE_ENV).ok().as_deref())?;
+        let conjure = args.iter().any(|a| a == CONJURE_FLAG);
+        let conjure_text_only = args.iter().any(|a| a == CONJURE_TEXT_ONLY_FLAG);
         Self::resolve(args.iter().any(|a| a == COMPACT_FLAG), std::env::var(COMPACT_ENV).ok().as_deref()).map(|o| Self {
             structured,
             core_tools: !all_tools,
             step_mode,
+            conjure,
+            conjure_text_only,
             ..o
         })
     }
 
     /// The options the app reports in its `mcp.options` reply (`{"compact": bool,
-    /// "in_app_assistant"?: bool, "step_mode"?: bool}`); a field missing or of another type is off. Structured results
-    /// are the calling program's choice, never the app's.
+    /// "in_app_assistant"?: bool, "step_mode"?: bool, "conjure"?: bool, "conjure_text_only"?: bool}`);
+    /// a field missing or of another type is off. Structured results are the calling program's choice,
+    /// never the app's.
     pub fn from_app(reply: &serde_json::Value) -> Self {
         Self {
             compact: reply.get("compact").and_then(serde_json::Value::as_bool).unwrap_or(false),
             in_app_assistant: reply.get("in_app_assistant").and_then(serde_json::Value::as_bool).unwrap_or(false),
             step_mode: reply.get("step_mode").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            conjure: reply.get("conjure").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            conjure_text_only: reply.get("conjure_text_only").and_then(serde_json::Value::as_bool).unwrap_or(false),
             ..Self::default()
         }
     }
@@ -99,6 +135,8 @@ impl Options {
             core_tools: self.core_tools || other.core_tools,
             in_app_assistant: self.in_app_assistant || other.in_app_assistant,
             step_mode: self.step_mode || other.step_mode,
+            conjure: self.conjure || other.conjure,
+            conjure_text_only: self.conjure_text_only || other.conjure_text_only,
         }
     }
 
@@ -190,5 +228,22 @@ mod tests {
         assert!(!Options::from_args_and_env(&args(&["--headless"])).unwrap().step_mode || std::env::var(STEP_MODE_ENV).is_ok());
         assert_eq!(switch(STEP_MODE_ENV, Some("on")), Ok(true));
         assert!(switch(STEP_MODE_ENV, Some("maybe")).is_err_and(|e| e.contains(STEP_MODE_ENV)));
+    }
+
+    #[test]
+    fn conjure_mode_from_flag_and_app() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let off = Options::default();
+        assert!(!off.conjure && !off.conjure_text_only && !off.effective_step_mode() && !off.auto_screenshot());
+
+        let on = Options::from_args_and_env(&args(&["--headless", CONJURE_FLAG])).unwrap();
+        assert!(on.conjure && !on.conjure_text_only && on.effective_step_mode() && on.auto_screenshot());
+
+        let text_only = Options::from_args_and_env(&args(&["--headless", CONJURE_FLAG, CONJURE_TEXT_ONLY_FLAG])).unwrap();
+        assert!(text_only.conjure && text_only.conjure_text_only && text_only.effective_step_mode() && !text_only.auto_screenshot());
+
+        let from_app = Options::from_app(&serde_json::json!({"conjure": true}));
+        assert!(from_app.conjure && from_app.effective_step_mode() && from_app.auto_screenshot());
+        assert!(off.or(from_app).conjure && from_app.or(off).conjure);
     }
 }

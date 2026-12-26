@@ -14,11 +14,17 @@
 
 use crate::kernel::{Counted, Kernel};
 
+/// The most threads one call shares its items over (the caller and the kept workers):
+/// keeps desktop cores busy up to 32 threads while avoiding the Rayon steal-loop spin and
+/// cross-socket contention that slow down calls and multiply CPU time on many-core servers
+/// (64-152+ threads).
+const MOST_WORKERS: usize = 32;
+
 /// The most threads [`on_threads_started_now`] starts for one call (the cap the kept pool had
-/// before it took every core): a call from a mesher's Rayon thread starts its threads anew,
-/// and each of that pool's threads (one per core) may make such a call at once, so a cap per
-/// call keeps the threads in flight to a few per core, where every core per call would start
-/// cores x cores short-lived threads for items of tens of microseconds.
+/// before it took up to [`MOST_WORKERS`] cores): a call from a mesher's Rayon thread starts its
+/// threads anew, and each of that pool's threads (one per core) may make such a call at once,
+/// so a cap per call keeps the threads in flight to a few per core, where every core per call
+/// would start cores x cores short-lived threads for items of tens of microseconds.
 const MOST_STARTED: usize = 8;
 
 /// A kept worker's stack, as `solidcore_par`'s threads take.
@@ -56,20 +62,41 @@ fn nesting_item() -> bool {
     cfg!(not(target_arch = "wasm32")) && NESTING_ITEM.with(core::cell::Cell::get)
 }
 
-/// The threads a call may share its items over ([`solidcore_par::threads`]: the cores on the
-/// desktop, the worker pool's in the browser build with threads, else 1): the caller and the
-/// pool's workers. Every core, not a fixed few: a call's answers are taken in item order
-/// whatever the threads, so how many work them out changes only how soon they are ready (a
-/// G^n section certificate's spans worked out ahead, a body's trim pieces' integrals).
+/// How many threads a call shares its items over when the machine offers `available`: every
+/// core up to [`MOST_WORKERS`].
+const fn workers_for(available: usize) -> usize {
+    if available < MOST_WORKERS {
+        available
+    } else {
+        MOST_WORKERS
+    }
+}
+
+/// The items a round-at-a-time caller hands over at once when the machine offers `available`:
+/// one for each thread a call shares them over, at least 8 and at most [`MOST_WORKERS`].
+const fn one_round_for(available: usize) -> usize {
+    let workers = workers_for(available);
+    if workers < 8 {
+        8
+    } else {
+        workers
+    }
+}
+
+/// The threads a call may share its items over ([`solidcore_par::threads`] capped at
+/// [`MOST_WORKERS`]: the cores on the desktop, the worker pool's in the browser build with
+/// threads, else 1): the caller and the pool's workers. A call's answers are taken in item
+/// order whatever the threads, so how many work them out changes only how soon they are ready
+/// (a G^n section certificate's spans worked out ahead, a body's trim pieces' integrals).
 fn cores() -> usize {
-    solidcore_par::threads()
+    workers_for(solidcore_par::threads())
 }
 
 /// The items a caller that works its items out a round at a time hands over at once: one for
-/// each thread a call shares them over (the caller and the kept workers), and never fewer
-/// than 8, the most threads a call took before it took every core.
+/// each thread a call shares them over (the caller and the kept workers), at least 8 and at
+/// most [`MOST_WORKERS`].
 pub(crate) fn one_round() -> usize {
-    cores().max(8)
+    one_round_for(solidcore_par::threads())
 }
 
 /// Whether [`work_beside`] works nothing out beside each other for `k`, whatever the items:
@@ -129,6 +156,14 @@ impl Drop for PoolHeld {
     fn drop(&mut self) {
         POOL_BUSY.store(false, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Runs `f` on this thread as one of a caller's own workers, whose items are already beside each
+/// other: what it would share out over the kept pool it works out itself, as on a thread of that
+/// pool. No result depends on it.
+pub fn among_workers<R>(f: impl FnOnce() -> R) -> R {
+    let _marked = MarkedWorker(A_WORKER.with(|w| w.replace(true)));
+    f()
 }
 
 /// The calling thread marked as one of [`work_beside`]'s workers while it takes items, and
@@ -506,7 +541,36 @@ mod tests {
         assert!(threads.len() > 1, "{} threads", threads.len());
     }
 
-    /// The kept workers and the caller are every core: none left idle by a fixed cap.
+    /// The kept pool and the work-ahead batch stay within [`MOST_WORKERS`] even on many-core
+    /// machines, so short calls do not spin up a server-wide Rayon pool.
+    #[test]
+    fn the_pool_and_round_stay_within_32_threads() {
+        assert_eq!(workers_for(1), 1);
+        assert_eq!(workers_for(8), 8);
+        assert_eq!(workers_for(MOST_WORKERS), MOST_WORKERS);
+        assert_eq!(workers_for(64), MOST_WORKERS);
+        assert_eq!(workers_for(152), MOST_WORKERS);
+        assert_eq!(one_round_for(1), 8);
+        assert_eq!(one_round_for(8), 8);
+        assert_eq!(one_round_for(MOST_WORKERS), MOST_WORKERS);
+        assert_eq!(one_round_for(152), MOST_WORKERS);
+        if cores() < 2 {
+            return;
+        }
+        let threads = pool().map(rayon::ThreadPool::current_num_threads);
+        assert!(
+            threads.is_some_and(|n| n < MOST_WORKERS),
+            "kept pool has {threads:?} workers, expected at most {}",
+            MOST_WORKERS - 1
+        );
+        let round = one_round();
+        assert!(
+            round <= MOST_WORKERS,
+            "one_round() is {round}, expected at most {MOST_WORKERS}"
+        );
+    }
+
+    /// The kept workers and the caller are every core up to [`MOST_WORKERS`].
     #[test]
     fn the_pool_keeps_a_worker_for_every_core_but_the_callers() {
         if cores() < 2 {
@@ -595,6 +659,27 @@ mod tests {
         assert!(made
             .iter()
             .all(|((declined, serial), _)| *declined && *serial));
+        assert!(!declines(&k));
+    }
+
+    /// A caller's own worker works its items out itself, plain and nested, and the thread is
+    /// put back as it was, also by a panic.
+    #[test]
+    fn a_callers_own_worker_shares_nothing_out() {
+        let k = Kernel::default();
+        if declines(&k) {
+            return;
+        }
+        let alone = among_workers(|| {
+            declines(&k)
+                && declines_within(&k)
+                && work_beside(&k, 8, |_, i| i).is_none()
+                && work_beside_within(&k, 8, |_, i| i).is_none()
+        });
+        assert!(alone);
+        assert!(!declines(&k));
+        let panicked = std::panic::catch_unwind(|| among_workers(|| panic!("an item panics")));
+        assert!(panicked.is_err());
         assert!(!declines(&k));
     }
 }

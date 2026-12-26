@@ -207,6 +207,27 @@ fn a_freecad_history_comes_in_as_editable_features() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #37556: a FreeCAD file that also holds drawings opens with its history, and says once that the
+/// drawings did not come in, as it does when only its solids are asked for.
+#[test]
+fn opening_a_freecad_file_says_its_drawings_did_not_come_in() {
+    let (dir, path) = file("drawn", "bracket.FCStd", &solidcraft_io::bracket_with_drawing_views());
+    let (plain_dir, plain) = file("undrawn", "bracket.FCStd", BRACKET_FCSTD);
+    let notes = |r: &Value| {
+        let said = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        said.filter(|w| w.contains("the file's drawings are not imported")).count()
+    };
+    let mut s = Session::default();
+    let r = run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!((r["history"].as_str(), notes(&r)), (Some("features"), 1), "{r}");
+    let r = run(&mut Session::default(), "doc.open", json!({"path": plain}));
+    assert_eq!((r["history"].as_str(), notes(&r)), (Some("features"), 0), "{r}");
+    let r = run(&mut Session::default(), "file.insert_step", json!({"path": path, "history": "solids"}));
+    assert_eq!((r["history"].as_str(), notes(&r)), (None, 1), "{r}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&plain_dir).unwrap();
+}
+
 /// A FreeCAD history that is not rebuilt (here it ends in a shell) still brings the file's
 /// sketches: the solids come in as the Import feature, as before, and every sketch comes in
 /// beside them in the same component, editable, on its plane (one on a datum plane 10 mm up),
@@ -330,16 +351,23 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         edge_names: Vec::new(),
         face_names: Vec::new(),
         plain_face_names: false,
+        piece_face_names: false,
+        old_cap_names: Vec::new(),
+        require_sheet_faces: false,
         participants: Vec::new(),
+        participant_features: Vec::new(),
         shell_piece_order: false,
         kernel_piece_order: false,
         least_face_piece_order: false,
         name_kept_by: None,
         section_face_order: false,
+        sheet_walls: Vec::new(),
         plate_face_history: false,
+        closed_surface_models: false,
         pattern_names_in_order: false,
+        pattern_names_by_place: false,
         made_component: None,
-        link_faces: Vec::new(),
+        link_faces: Default::default(),
         link_threads: Vec::new(),
         touching: solidcraft_doc::Touching::Separate,
         keep_removed: false,
@@ -749,4 +777,20 @@ fn iges_round_trip_preserves_a_translated_y_axis_cylinder() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Creo file with a version number names its component and the design it opens as without the
+/// version or the extension, opened or inserted.
+#[test]
+fn a_versioned_creo_file_is_named_without_its_version() {
+    let part = include_bytes!("../../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt");
+    let (dir, path) = file("creo-version", "plate.prt.3", part);
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.doc.name, "plate");
+    assert!(opened.doc.find_component("plate").is_some());
+    let mut inserted = Session::default();
+    let reply = run(&mut inserted, "file.insert_step", json!({"path": path}));
+    assert_eq!(reply["component_name"], "plate", "{reply}");
+    let _ = std::fs::remove_dir_all(dir);
 }

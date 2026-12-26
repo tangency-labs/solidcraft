@@ -1,0 +1,264 @@
+{
+ "area": "fillets",
+ "bodies": {},
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 180.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "end": 6.283185307179586,
+       "radius": 45.5,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.0
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 180.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "end": 6.283185307179586,
+       "radius": 42.5,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.0
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b1",
+    "b2"
+   ],
+   "op": "boolean",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b4"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 150.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        -40.0,
+        -15.0,
+        15.0
+       ],
+       "start": [
+        -50.0,
+        -15.0,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -40.0,
+        15.0,
+        15.0
+       ],
+       "start": [
+        -40.0,
+        -15.0,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -50.0,
+        15.0,
+        15.0
+       ],
+       "start": [
+        -40.0,
+        15.0,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -50.0,
+        -15.0,
+        15.0
+       ],
+       "start": [
+        -50.0,
+        15.0,
+        15.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b3",
+    "b4"
+   ],
+   "op": "boolean",
+   "outputs": [
+    "b5"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b5"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         -42.9563732174866,
+         -15.0,
+         165.0
+        ],
+        [
+         -42.9563732174866,
+         15.0,
+         165.0
+        ]
+       ],
+       "index": 3
+      }
+     ],
+     "points": [
+      [
+       -45.5,
+       0.0,
+       165.0
+      ]
+     ],
+     "tolerance": 0.01
+    },
+    "kind": "chamfer",
+    "sizes": [
+     2.9
+    ],
+    "turn": "auto"
+   }
+  }
+ ],
+ "case": "27668-chamfer-tube-window-past-slivers-2-9",
+ "expected": {
+  "body_count": 1,
+  "faces": 13,
+  "method": "Tube pi (45.5^2 - 42.5^2) 180 = 149288.4828986. The window: 150 times the area of {42.5 < rho < 45.5, |y| < 15, x < -40}, the integral over y of the chord between the outer circle and the lesser of x = -40 and the bore, 91.6948756 (Gauss-Legendre, split where the bore crosses x = -40), so 13754.2313384; the body 135534.2515602. The chamfer d takes the wedge rho > 45.5 - d + (z - 165) over the edge between the planes |y| < 15: at radius rho it is rho - (45.5 - d) tall over an arc 2 rho asin(15 / rho), integrated over rho from 45.5 - d to 45.5, 128.6680718 at d = 2.9, all of it above the ceiling. V = 135405.5834884. Faces: the 11 of a chamfer that stays on the ceiling and a shelf on each sliver's wall.",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#27668"
+  ],
+  "tolerance": {
+   "abs_mm": 0.001
+  },
+  "volume_mm3": 135405.5834884
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "result": [
+  {
+   "made": "b6"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#27668"
+ ],
+ "ungraded": [],
+ "what": "a tube (outer radius 45.5, bore 42.5, 180 tall) with a window cut by a box (x -50..-40, |y| < 15, z 15..165) that stops 0.22 short of the bore: the box's inner corners (-40, +-15) lie in the wall at radius sqrt(1825) = 42.7200, so the window's ceiling (z = 165) ends at a sliver of the box's end plane, 0.64 wide, across each inner corner; an equal chamfer 2.9 of the window's outer top edge (the arc of radius 45.5 at z = 165). Past 2.77998 (45.5 - sqrt(1825)) its rail on the ceiling reaches the slivers before the window's sides, past the ends of the chamfered edge; the chamfer is built as if the ceiling went on, taking exactly what lies in the body and leaving a shelf on each sliver's wall (13 faces). It failed with \"Unable to Process Rollover\".",
+ "why_not": []
+}

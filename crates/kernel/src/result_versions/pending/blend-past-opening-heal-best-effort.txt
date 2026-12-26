@@ -1,1 +1,0 @@
-blend: a round built past an opening (#20515, T-7369) whose cusp heal fails keeps the unhealed result, where it was refused

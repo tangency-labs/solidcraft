@@ -1,1 +1,0 @@
-blend: add exact closest-approach stations for curved deciding faces in band break-through checks so rounds reaching into narrow internal voids between uniform stations are refused (#34666)

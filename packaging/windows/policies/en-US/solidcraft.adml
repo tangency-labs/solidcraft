@@ -10,6 +10,7 @@
       <string id="SUPPORTED_SolidCraft_0_46">SolidCraft 0.46 or later</string>
       <string id="SUPPORTED_SolidCraft_0_51">SolidCraft 0.51 or later</string>
       <string id="SUPPORTED_SolidCraft_0_54">SolidCraft 0.54 or later</string>
+      <string id="SUPPORTED_SolidCraft_0_70">SolidCraft 0.70 or later</string>
       <string id="CheckForUpdates">Check for updates</string>
       <string id="CheckForUpdates_Explain">Controls whether SolidCraft asks GitHub for the latest release at start and once a day.
 
@@ -197,6 +198,8 @@ Disabled: SolidCraft adds itself to no AI app and takes out the entries it added
 Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="UpdateMaxVersion">Newest approved update</string>
+      <string id="UpdateMaxVersion_Explain">The newest semantic version we allow SolidCraft to offer or install. Invalid text counts as not set.</string>
       <string id="UpdateFeedUrl">Update feed</string>
       <string id="UpdateFeedUrl_Explain">An https address that SolidCraft asks for the latest release instead of GitHub, for networks that cannot reach api.github.com or organizations that host the packages they approve.
 
@@ -421,6 +424,7 @@ The change applies the next time SolidCraft starts.</string>
       <string id="Slicer_ideamaker">ideaMaker</string>
       <string id="Slicer_lychee">Lychee Slicer</string>
       <string id="Slicer_qidi">QIDI Studio</string>
+      <string id="Slicer_snapmaker">Snapmaker Orca</string>
       <string id="Slicer_chitubox">CHITUBOX</string>
       <string id="Slicer_creatware">CreatWare</string>
       <string id="Slicer_slic3r">Slic3r</string>
@@ -543,6 +547,11 @@ The change applies the next time SolidCraft starts.</string>
       <presentation id="UpdateFeedUrl">
         <textBox refId="UpdateFeedUrl">
           <label>Update feed address:</label>
+        </textBox>
+      </presentation>
+      <presentation id="UpdateMaxVersion">
+        <textBox refId="UpdateMaxVersion">
+          <label>Newest approved version:</label>
         </textBox>
       </presentation>
       <presentation id="ThemeFile">
