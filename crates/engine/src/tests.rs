@@ -6637,6 +6637,8 @@ fn a_section_box_without_a_part_says_so() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 10, "body_name": "Ring"}));
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 10, "operation": "cut", "targets": ["Ring"]}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 60, "width": 40, "height": 30, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [120, 10, 10], "length": 20, "width": 20, "height": 20, "operation": "cut", "targets": ["Block"]}));
     for (min, max, empty) in [
         ([-5, -5, 2], [5, 5, 8], true),
         ([15, 15, 0], [20, 20, 10], true),
@@ -6647,6 +6649,10 @@ fn a_section_box_without_a_part_says_so() {
         // through the wall, with no corner of the ring inside
         ([0, -1, 4], [30, 1, 6], false),
         ([-30, -30, -10], [30, 30, 20], false),
+        // just the pocket, flush with its walls and floor, then a little of the floor, then just the block
+        ([120, 10, 10], [140, 30, 30], true),
+        ([120, 10, 9], [140, 30, 30], false),
+        ([100, 0, 0], [160, 40, 30], false),
     ] {
         let made = run(&mut s, "inspect.section", json!({"box": {"min": min, "max": max}}));
         let note = if empty { json!("The box contains no part.") } else { Value::Null };

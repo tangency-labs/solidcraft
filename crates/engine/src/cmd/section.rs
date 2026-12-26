@@ -185,24 +185,32 @@ fn in_component(doc: &solidcraft_doc::Document, component: u64, of: u64) -> bool
     false
 }
 
-/// Whether `body` has material inside the box `b`: its box lies in `b` or it has a corner there,
-/// or it is cut by one of the box's six sides. Touching the box from outside is not inside it.
+/// How far a part must reach into a box to be in it (mm): less is touching it from outside. Well
+/// over the tolerance a section's loops are joined to, so a side of the box flush with a face, or
+/// touching a round, is not cut along it.
+const BOX_TOUCH_MM: f64 = 10.0 * SECTION_JOIN;
+
+/// Whether `body` has material inside the box `b`: no side of the box that runs through the body
+/// leaves it out, and either there is none, a corner of the body lies between them, or one of them
+/// cuts it there. Touching the box from outside is not inside it.
 fn reaches_into(body: &Body, b: &Aabb3) -> bool {
-    let b = &b.inflated(-SECTION_JOIN);
     let Ok(of) = body.exact_bounds() else { return true };
-    if !of.meets(b) {
+    let slabs = box_planes(&b.inflated(-BOX_TOUCH_MM));
+    let sides = crate::section_cuts(&slabs.map(|(c, _)| c), &slabs.iter().map(|(c, t)| (c.id, *t)).collect());
+    // The sides are square to the axes, so these two corners are the body's ends across each.
+    let ends = [of.min, of.max];
+    if sides.iter().any(|side| ends.iter().all(|p| !side.keeps(*p, 0.0))) {
         return false;
     }
-    if (b.contains(of.min) && b.contains(of.max)) || body.is_mesh() || body.is_surface() {
+    let through: Vec<&SectionPlane> = sides.iter().filter(|side| !ends.iter().all(|p| side.keeps(*p, 2.0 * BOX_TOUCH_MM))).collect();
+    if through.is_empty() || body.is_mesh() || body.is_surface() {
         return true;
     }
-    if body.record().vertices.iter().any(|v| b.contains(Vec3::from(v.point))) {
+    if body.record().vertices.iter().any(|v| through.iter().all(|side| side.keeps(Vec3::from(v.point), 0.0))) {
         return true;
     }
-    let slabs = box_planes(b);
-    let sides = crate::section_cuts(&slabs.map(|(c, _)| c), &slabs.iter().map(|(c, t)| (c.id, *t)).collect());
-    sides.iter().enumerate().any(|(i, side)| {
-        let others: Vec<(Vec3, Vec3)> = sides.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| (c.origin, c.normal)).collect();
+    through.iter().enumerate().any(|(i, side)| {
+        let others: Vec<(Vec3, Vec3)> = through.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| (c.origin, c.normal)).collect();
         Plane::from_normal(side.origin, side.normal).is_none_or(|at| {
             solidcraft_kernel::plane_section_regions_within(body, &at, &others, SECTION_JOIN).map_or(true, |found| !found.is_empty())
         })
