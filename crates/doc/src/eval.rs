@@ -7099,6 +7099,9 @@ fn chain_fingerprint(
     // A Pattern or Mirror that replays a Hole starts a copy that lands in the hole's own bore on
     // the floor (#6307), which no result number covers: a saved one rebuilds once.
     let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
+    // A Move with Copy of a body with threads gives the copy its threads (#41594), which no result
+    // number covers: a saved one rebuilds once. One in a model without threads keeps its key.
+    let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| move_copies_threads(f, st)) { fp ^ move_copy_threads_salt() } else { fp };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
@@ -7126,6 +7129,22 @@ fn thread_has_cone_tips(f: &Feature) -> bool {
 fn thread_cone_tip_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "thread-cone-tip-countersink-33713".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Move with Copy of a body that has a thread, cosmetic or modelled, in `st`, the
+/// model before it. One that picks features copies bodies found while it runs: any thread counts
+/// then, at the cost of one rebuild.
+fn move_copies_threads(f: &Feature, st: &ModelState) -> bool {
+    let FeatureKind::Move { copy: true, bodies, body_features, .. } = &f.kind else { return false };
+    st.threads.iter().chain(st.modelled_threads.values().flatten()).any(|t| !body_features.is_empty() || bodies.iter().any(|b| **b == t.body))
+}
+
+/// The salt a Move with Copy of a threaded body adds to its fingerprint (a saved model's old
+/// fingerprint is the new one XOR this).
+fn move_copy_threads_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "move-copy-threads-41594".hash(&mut h);
     h.finish()
 }
 
@@ -41881,6 +41900,10 @@ fn eval_feature_kind(
                         let traced = moved_copy(&mb, nb, 1);
                         let name = copy_body_name(st, f, output, &mb.name);
                         copy_sheet(st, &mb.name, &name, &motion);
+                        // As a Pattern's and a Mirror's copies do (#41594).
+                        let threads = copied_threads(st, &mb.name, &name, f.id, &motion, false)?;
+                        copy_modelled_threads(st, &mb.name, &name, f.id, &motion, false)?;
+                        st.threads.extend(threads);
                         let mut copy_mb = ModelBody::traced_new(name, traced, f.id);
                         copy_mb.repair_issue = mb.repair_issue.as_ref().map(|issue| retarget_repair_issue(issue, &mb.name, &copy_mb.name));
                         st.bodies.push(copy_mb);
