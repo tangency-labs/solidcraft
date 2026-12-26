@@ -15,7 +15,7 @@
 //! looked for.
 //!
 //! Every test is a value at the box's middle and a bound on how it changes over the box and over
-//! time ([`super::super::moves::Bounds`]). For a point carried from `t` to `t + u`, the height
+//! time ([`super::super::moves::BackBounds`]). For a point carried from `t` to `t + u`, the height
 //! over a face it lies on is `0` at `u = 0`, so it changes over the box by at most `u` times the
 //! change of its rate, and the tests hold their strength as `u` goes to nothing. Rounding, far
 //! below the slack, is not counted.

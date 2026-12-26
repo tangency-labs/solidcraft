@@ -45,6 +45,10 @@
 //! proved on its form first ([`revolution_turned_on`]); its sides along the generator are
 //! left to [`Surface::extended_sides`], as any revolution's.
 //!
+//! A torus so extended is a B-spline, and its parameters past the source's box are not a
+//! torus's: it has no label again. A caller that carries it on once more reads the torus off
+//! its form ([`TorusForm`]) and extends it here from the same definition.
+//!
 //! A plane follows the same rule for a caller keeping its trims (owner, 2026-11-04;
 //! [`Surface::extended_sides_keeping_parameters`]): its bilinear net continued, a B-spline
 //! whose parameters over the source's box are the plane's own bit for bit, where widening the
@@ -68,7 +72,8 @@
 //! form itself (the same B-spline family as any extension). Every other side asked is extended `distance` across it, capped (said so,
 //! [`SideExtension::UpToLimit`]):
 //! - **round the axis**, no farther than a quarter of the turn the source leaves open (the
-//!   shell's rule for a round, WR-532), so it never laps itself;
+//!   shell's rule for a round, WR-532), so it never laps itself; farther only to hold the runs
+//!   the caller names (**Runs**, below);
 //! - **along the generator**, never past the cone's apex or the sphere's pole, and never past
 //!   the torus's full turn of its tube.
 //!
@@ -82,13 +87,22 @@
 //! extension's middle point to its end, or the ruling's chord. The extension parameter is
 //! solved for the distance (or the cap) by bisection on that closed form, met to `1e-12` of it.
 //!
+//! **Runs.** A caller that knows how far round the axis its work goes names it as runs
+//! ([`AxisRun`], [`Surface::extended_sides_to_hold`]). Where every run ends within the turn the
+//! sides get without them, they change nothing. Where one does not, each side turns as far as its
+//! own runs ask and a quarter of what is left open past them all ([`turn_reaches`]): with
+//! nothing asked that is the rule above, and the two sides together stay short of the open turn
+//! whatever is asked. A side with a run is turned on in arcs of a quarter turn at most
+//! ([`turn_side`]), since the source's own conic continued holds less than half a turn. Runs that together take the whole open turn are refused
+//! ([`ExtendRefusal::OverATurn`]): the surface would lap itself.
+//!
 //! **Weights.** An extension whose weights are not all positive is refused
 //! ([`ExtendRefusal::WeightVanishes`]) naming the longest distance found whose weights are.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::ball::{knot_box, reach, source_iso, Built, Probe};
-use super::sides::{round_the_axis, ExtendedSides, SideExtension};
+use super::sides::{round_the_axis, AxisRun, ExtendedSides, SideExtension};
 use super::{below_resolution, keeps, Continuity, ExtendRefusal, Local};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Result, SolidError};
@@ -101,12 +115,14 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::math::{gamma, NOW};
 use crate::nurbs::srf_basic::{Direction, Surface as Net};
-use crate::nurbs::srf_tool::p1::extract_iso_crv;
-use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit};
-use crate::surface::offset_surface::{generator_is_circle, OffsetSurface, SS_UNKNOWN};
+use crate::nurbs::srf_tool::p1::{decompose_to_bez, extract_iso_crv};
+use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit, SupportKind};
+use crate::surface::offset_surface::{
+    arc_spans, generator_is_circle, OffsetSurface, WeightedPoint, SS_UNKNOWN,
+};
 use crate::surface::side::{Across, BoxSide, Bracket};
 use crate::surface::surface::{Surface, SurfaceKind};
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 const OP: &str = "surface::extend::analytic::analytic_extended_sides";
 
@@ -153,9 +169,9 @@ struct Frame {
 
 /// `s`, an analytic kind (cone, sphere, or a `Natural` torus; a plane with `planes`) or an
 /// offset surface of one, extended past the sides `asked` of its natural box by `distance`
-/// (module docs); `None` for any other kind (including a torus asked for a non-`Natural`
-/// continuity, whose round-the-axis sides are handled by [`revolution_turned_on`] and whose
-/// tube sides are then extended as asked).
+/// and round the axis as far as `runs` ask (module docs); `None` for any other kind (including
+/// a torus asked for a non-`Natural` continuity, whose round-the-axis sides are handled by
+/// [`revolution_turned_on`] and whose tube sides are then extended as asked).
 pub(super) fn analytic_extended_sides(
     k: &Kernel,
     s: &Surface,
@@ -163,6 +179,7 @@ pub(super) fn analytic_extended_sides(
     how: Continuity,
     distance: f64,
     planes: bool,
+    runs: &[AxisRun],
 ) -> Result<Option<ExtendedSides>> {
     let mut offsets = Vec::new();
     let mut carrier = s;
@@ -276,7 +293,7 @@ pub(super) fn analytic_extended_sides(
         (carrier, &offsets),
         form,
         (implicit, frame, Some(along)),
-        open,
+        (open, runs),
         (asked, distance),
     )
     .map(Some)
@@ -284,9 +301,9 @@ pub(super) fn analytic_extended_sides(
 
 /// `s`, a torus or a surface of revolution whose generator is an arc of one circle, or an
 /// offset surface of one, with its sides round the axis among `asked` extended `distance` as
-/// a torus's are (module docs: up to a quarter of the turn it leaves open); its other sides
-/// are left [`SideExtension::NotAsked`], for the caller to extend as asked. For a torus this
-/// is used on non-`Natural` continuities (`Ruled`, `Tangent`, `Curvature`), so its tube sides
+/// a torus's are (module docs: up to a quarter of the turn it leaves open, farther to hold
+/// `runs`); its other sides are left [`SideExtension::NotAsked`], for the caller to extend as
+/// asked. For a torus this is used on non-`Natural` continuities (`Ruled`, `Tangent`, `Curvature`), so its tube sides
 /// extend with the requested continuity just as a revolved circle arc's do. For a revolution,
 /// the torus is read off its generator's circle (`generator_is_circle`, whatever curve the
 /// generator was made from) and proved on its NURB form by [`lies_on`] first. `None` for any
@@ -301,6 +318,7 @@ pub(super) fn revolution_turned_on(
     s: &Surface,
     asked: &[BoxSide],
     distance: f64,
+    runs: &[AxisRun],
 ) -> Result<Option<ExtendedSides>> {
     let mut offsets = Vec::new();
     let mut carrier = s;
@@ -356,7 +374,7 @@ pub(super) fn revolution_turned_on(
             (carrier, &offsets),
             form,
             (implicit, frame, None),
-            open,
+            (open, runs),
             (asked, distance),
         )
         .map(Some);
@@ -425,23 +443,318 @@ pub(super) fn revolution_turned_on(
         (carrier, &offsets),
         form,
         (implicit, frame, None),
-        open,
+        (open, runs),
         (asked, distance),
     )
     .map(Some)
 }
 
+/// How far (mm) a form may be from the torus fitted to it for its spans to be read
+/// ([`torus_of_a_span`]): the torus taken is one the whole form is proved on ([`lies_on`]).
+const FITTED: f64 = 1e-6;
+
+/// The torus that one of `form`'s spans holds in its control circles
+/// ([`AnalyticSupport::derive`]) and that all of `form` is proved to lie on ([`lies_on`]). A form
+/// carried on keeps the spans it had, each an arc of equal end weights, and gets new ones of
+/// unequal end weights beside them, so that it is no longer read as a whole.
+///
+/// # Errors
+///
+/// Those of the Bezier decomposition and of the proof; a cancellation.
+fn torus_of_a_span(k: &Kernel, form: &BSplineSurface) -> Result<Option<Implicit>> {
+    let Some(net) = form.gw_nurb() else {
+        return Ok(None);
+    };
+    // The widest first: the shorter an arc, the more the rounding of its points moves the centre
+    // and radius read off it, which the proof here can take and that of the next extension not. A
+    // conic arc's middle weight squared over the product of its end weights is the squared cosine
+    // of half its angle, however the weights are scaled.
+    let short = |span: &Net| {
+        let net = span.cpts();
+        let w = |i: usize, j: usize| {
+            let point = net.get(i).and_then(|row| row.get(j));
+            point.map_or(f64::NAN, |c| c.w)
+        };
+        let u = w(1, 0) * w(1, 0) / (w(0, 0) * w(2, 0));
+        let v = w(0, 1) * w(0, 1) / (w(0, 0) * w(0, 2));
+        u.max(v)
+    };
+    let mut spans: Vec<Net> = decompose_to_bez(net)?.into_iter().flatten().collect();
+    spans.sort_by(|a, b| short(a).total_cmp(&short(b)));
+    for span in &spans {
+        let span = BSplineSurface::from_gw_nurb(span);
+        let implicit = match AnalyticSupport::derive(k, SupportKind::Torus, &span) {
+            Ok(support) => support.implicit(),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        if lies_on(form, &implicit)? {
+            return Ok(Some(implicit));
+        }
+    }
+    Ok(None)
+}
+
+/// A torus held as a B-spline without its label, or an offset surface of one, read off its form
+/// ([`TorusForm::read`]): what a torus is once it was carried on by its own net
+/// ([`Surface::extended_sides_keeping_parameters`]). A second extension then starts from a short span of unequal
+/// end weights, whose parameters no torus label has, so the label cannot be put back
+/// ([`AnalyticSupport::build`]); its points are still the torus's, and it is extended from them
+/// as the torus is ([`TorusForm::extended`]).
+#[derive(Debug, Clone, Copy)]
+pub struct TorusForm {
+    /// The torus the form is, proved on its net ([`lies_on`]).
+    implicit: Implicit,
+    centre: Vec3,
+    axis: Vec3,
+    major: f64,
+    minor: f64,
+    /// Whether the form's u runs round the axis, and its v round the tube.
+    u_round: bool,
+    /// The turn the form leaves open round the axis, radians.
+    open: f64,
+    /// The turn the form leaves open round the tube, radians.
+    tube_left: f64,
+}
+
+impl TorusForm {
+    /// The torus `s` is, where it is held as a B-spline (or is an offset surface of one) of
+    /// rational quadratic spans of positive weights proved to be one ([`analytic_of`], exact, or by
+    /// the numbers of one of its spans, [`torus_of_a_span`]).
+    /// `None` for any other surface, a labelled torus too, and for a torus that meets its axis
+    /// (its tube's circle passes over the axis there, and its turn is not read off the points'
+    /// distance from it).
+    ///
+    /// Each span of such a form is an arc of less than half a turn, so the turn between two
+    /// knots is the one its ends show; the sweeps are the sums over the spans, along the middle
+    /// of the form's box.
+    ///
+    /// # Errors
+    ///
+    /// Those of making the form, of [`analytic_of`] and of the evaluations.
+    ///
+    /// [`analytic_of`]: crate::surface::recognise::analytic_of
+    pub fn read(k: &Kernel, s: &Surface) -> Result<Option<Self>> {
+        let mut carrier = s;
+        while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+            carrier = o.base_surface();
+        }
+        if !matches!(carrier.kind(), SurfaceKind::BSpline(_)) {
+            return Ok(None);
+        }
+        let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, carrier)? else {
+            return Ok(None);
+        };
+        let Some(net) = form.gw_nurb() else {
+            return Ok(None);
+        };
+        let arcs = net.degrees() == (2, 2)
+            && net.is_rational()
+            && net.cpts().iter().flatten().all(|c| c.w > 0.0);
+        if !arcs {
+            return Ok(None);
+        }
+        let within = |tol| crate::surface::recognise::analytic_of_form(k, &form, tol);
+        // the strict reading first: a wider one takes the first fit inside it, whose numbers the
+        // extension's proof need not take
+        let implicit = if let Some(found) = within(0.0)? {
+            found.implicit
+        } else {
+            // the numbers fitted to a form carried on can be a few last places off: a span the
+            // first extension left as it was has them
+            let near = within(FITTED)?
+                .is_some_and(|found| matches!(found.implicit, Implicit::Torus { .. }));
+            let read = if near {
+                torus_of_a_span(k, &form)?
+            } else {
+                None
+            };
+            let Some(implicit) = read else {
+                return Ok(None);
+            };
+            implicit
+        };
+        let Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } = implicit
+        else {
+            return Ok(None);
+        };
+        if major.partial_cmp(&minor) != Some(core::cmp::Ordering::Greater) {
+            return Ok(None);
+        }
+        let mut read = Self {
+            implicit,
+            centre,
+            axis,
+            major,
+            minor,
+            u_round: true,
+            open: 0.0,
+            tube_left: 0.0,
+        };
+        let (u, v) = (
+            read.swept(&form, SurfParamType::U)?,
+            read.swept(&form, SurfParamType::V)?,
+        );
+        // one direction turns about the axis and the other round the tube
+        let (about, tube) = if u.0 > u.1 && v.1 > v.0 {
+            (u.0, v.1)
+        } else if v.0 > v.1 && u.1 > u.0 {
+            read.u_round = false;
+            (v.0, u.1)
+        } else {
+            return Ok(None);
+        };
+        read.open = (TURN - about).max(0.0);
+        read.tube_left = (TURN - tube).max(0.0);
+        Ok(Some(read))
+    }
+
+    /// How far `form` turns about the axis and round the tube, in radians, along `param` at the
+    /// middle of the other direction.
+    fn swept(&self, form: &BSplineSurface, param: SurfParamType) -> Result<(f64, f64)> {
+        let frame = self.frame();
+        let middle = knot_box(form)?.evaluate(0.5, 0.5);
+        // the tube's own plane: along the radius from its centre, and along the axis
+        let section = |x: Vec3| {
+            (
+                radial(&frame, x).length() - self.major,
+                self.axis.dot(x - self.centre),
+            )
+        };
+        let (mut about, mut tube) = (0.0_f64, 0.0_f64);
+        let mut before: Option<Vec3> = None;
+        for t in form.knots(param, None)?.0 {
+            let x = form.evaluate_point(if param == SurfParamType::U {
+                Point2::new(t, middle.y)
+            } else {
+                Point2::new(middle.x, t)
+            })?;
+            if let Some(from) = before {
+                about += turn_about_axis(&frame, from, x);
+                let ((a0, b0), (a1, b1)) = (section(from), section(x));
+                tube += det::atan2(a0 * b1 - b0 * a1, a0 * a1 + b0 * b1);
+            }
+            before = Some(x);
+        }
+        Ok((about.abs(), tube.abs()))
+    }
+
+    /// The torus's axis and what its form leaves open.
+    fn frame(&self) -> Frame {
+        Frame {
+            origin: self.centre,
+            axis: self.axis,
+            apex: None,
+            size: self.major + self.minor,
+            quarter: 0.25 * self.open,
+            tube_left: self.tube_left,
+        }
+    }
+
+    /// Whether `side` of the form runs on round the axis, not round the tube.
+    #[must_use]
+    pub fn round_the_axis(&self, side: BoxSide) -> bool {
+        side.is_u() == self.u_round
+    }
+
+    /// The radius of the tube.
+    #[must_use]
+    pub fn minor(&self) -> f64 {
+        self.minor
+    }
+
+    /// The length the tube leaves open, along its circle.
+    #[must_use]
+    pub fn tube_open_length(&self) -> f64 {
+        self.minor * self.tube_left
+    }
+
+    /// `s`, the surface this was read off (or that one with other sides extended by this), with
+    /// its sides `asked` extended `distance` as a labelled torus's are, Natural and keeping its
+    /// parameters ([`Surface::extended_sides_keeping_parameters`]): the new points are the
+    /// torus's own, whatever the surface was carried on by before, round the axis up to a
+    /// quarter of the turn left open, and round the tube up to all of it.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a distance not finite and positive or a surface with no B-spline form;
+    /// [`SolidError::ExtendRefused`] as for a labelled torus.
+    pub fn extended(
+        &self,
+        k: &Kernel,
+        s: &Surface,
+        asked: &[BoxSide],
+        distance: f64,
+    ) -> Result<Surface> {
+        if !(distance.is_finite() && distance > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the distance is not finite and positive",
+            ));
+        }
+        let mut grown = s.copy(k)?;
+        // round the tube first, as a labelled torus is carried on (`along` says how the asked
+        // sides run: an unlabelled form's cannot be read off its kind)
+        for (about, left, along) in [
+            (
+                false,
+                self.tube_left,
+                Iso::Tube {
+                    major: self.major,
+                    minor: self.minor,
+                },
+            ),
+            (true, self.open, Iso::Parallel),
+        ] {
+            let sides: Vec<BoxSide> = asked
+                .iter()
+                .copied()
+                .filter(|&side| self.round_the_axis(side) == about)
+                .collect();
+            if sides.is_empty() || left <= 0.0 {
+                continue;
+            }
+            let mut offsets = Vec::new();
+            let mut carrier = &grown;
+            while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+                offsets.push(o.offset_distance());
+                carrier = o.base_surface();
+            }
+            let form = crate::blend::fillet_section::station::as_b_spline(k, carrier)?
+                .ok_or_else(|| SolidError::invalid_input(OP, "the surface has no B-spline form"))?
+                .into_owned();
+            grown = extended_on(
+                k,
+                &grown,
+                (carrier, &offsets),
+                form,
+                (self.implicit, self.frame(), Some(along)),
+                (self.open, &[]),
+                (&sides, distance),
+            )?
+            .surface;
+        }
+        Ok(grown)
+    }
+}
+
 /// `s` with its carrier's `form` (the carrier `s` is under its `offsets`, outermost first)
 /// extended past the sides `asked` by `distance` on `implicit` in `frame`, the turn `open`
-/// left round the axis, along its generator as `along` says; with no `along`, only the sides
-/// round the axis, the others left [`SideExtension::NotAsked`].
+/// left round the axis and the `runs` round it to hold, along its generator as `along` says;
+/// with no `along`, only the sides round the axis, the others left
+/// [`SideExtension::NotAsked`].
 fn extended_on(
     k: &Kernel,
     s: &Surface,
     (carrier, offsets): (&Surface, &[f64]),
     form: BSplineSurface,
     (implicit, frame, along): (Implicit, Frame, Option<Iso>),
-    open: f64,
+    (open, runs): (f64, &[AxisRun]),
     (asked, distance): (&[BoxSide], f64),
 ) -> Result<ExtendedSides> {
     // the size of the net's points from the origin, for the rounding of the closed forms
@@ -464,10 +777,11 @@ fn extended_on(
         ..frame
     };
     let dom_src = carrier.natural_uv_domain_with_nurb(k)?;
+    let turns = turn_reaches(&form, carrier, &frame, open, distance, runs)?;
     let mut cur = form;
     let mut sides = [SideExtension::NotAsked; 4];
     let mut extension = 0.0_f64;
-    for (&side, done) in BoxSide::ALL.iter().zip(sides.iter_mut()) {
+    for ((&side, done), turn) in BoxSide::ALL.iter().zip(sides.iter_mut()).zip(turns) {
         let round = round_the_axis(carrier, side) == Some(true);
         if !asked.contains(&side) || along.is_none() && !round {
             continue;
@@ -503,9 +817,15 @@ fn extended_on(
             Some(along) => along,
             None => continue,
         };
-        let Some((grown, across, capped, bound)) =
-            extend_side(&cur, side, &frame, iso, &implicit, distance)?
-        else {
+        let grown = match (iso, turn) {
+            (Iso::Parallel, TurnReach::Past(turn)) => {
+                Some(turn_side(&cur, side, &frame, turn, distance)?)
+            }
+            (_, TurnReach::UpTo(most) | TurnReach::Past(most)) => {
+                extend_side(&cur, side, &frame, (iso, most), &implicit, distance)?
+            }
+        };
+        let Some((grown, across, capped, bound)) = grown else {
             *done = SideExtension::Unchanged;
             continue;
         };
@@ -726,14 +1046,252 @@ pub(super) fn widened_across(
     )?))
 }
 
-/// `cur` continued Natural past `side` by `distance` across it, capped (module docs): the
-/// result, its across length, whether the cap stopped it, and its construction bound;
-/// `None` where the (capped) distance is below the side's resolution ([`below_resolution`]).
+/// How far a side round the axis turns on, radians.
+#[derive(Debug, Clone, Copy)]
+enum TurnReach {
+    /// The distance asked, no farther than this turn.
+    UpTo(f64),
+    /// This turn, whatever the distance asked: past the side's runs.
+    Past(f64),
+}
+
+/// The signed turn about the frame's axis from `a` to `b`, the short way: in `(-PI, PI]`.
+fn turn_about_axis(f: &Frame, a: Vec3, b: Vec3) -> f64 {
+    let (a, b) = (radial(f, a), radial(f, b));
+    det::atan2(f.axis.dot(a.cross(b)), a.dot(b))
+}
+
+/// How far each side of `form` round the axis turns (module docs, **Runs**), in
+/// [`BoxSide::ALL`]'s order: a quarter of the turn `open` the source leaves, unless a run ends
+/// past the turn a side gets so (the `distance` asked, or that quarter). Then, with `a_i` the
+/// turn the runs take past side `i` and `left = open - a_0 - a_1`, side `i` turns
+/// `a_i + left / 4`: past every run, and the two sides together `left / 2` short of lapping.
+///
+/// # Errors
+/// [`ExtendRefusal::OverATurn`] where the runs leave nothing open, naming the arc left open by
+/// the source at the side's middle; those of the evaluations.
+fn turn_reaches(
+    form: &BSplineSurface,
+    carrier: &Surface,
+    f: &Frame,
+    open: f64,
+    distance: f64,
+    runs: &[AxisRun],
+) -> Result<[TurnReach; 4]> {
+    let plain = TurnReach::UpTo(f.quarter);
+    if runs.is_empty() || open.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return Ok([plain; 4]);
+    }
+    let dom = knot_box(form)?;
+    // the turn the runs take past each side, and whether one ends past the side's plain reach
+    let mut taken = [0.0_f64; 4];
+    let (mut past, mut radius) = (false, 0.0_f64);
+    for (&side, taken) in BoxSide::ALL.iter().zip(&mut taken) {
+        if round_the_axis(carrier, side) != Some(true) {
+            continue;
+        }
+        let (at, out) = side_outward(form, &dom, side, f)?;
+        let rho = radial(f, at).length();
+        radius = radius.max(rho);
+        for run in runs {
+            // from the run's start on to the side: within the source's own sweep, so a turn
+            // back of more than half the open one is that sweep the long way round
+            let mut to_side = out * turn_about_axis(f, run.from, at);
+            if to_side < -0.5 * open {
+                to_side += TURN;
+            }
+            // (a point on the axis, a pole, is on every turn about it)
+            let about = radial(f, run.to).length();
+            let beyond = if about > 0.0 { run.beyond / about } else { 0.0 };
+            let turn = out * turn_about_axis(f, run.from, run.to) + beyond - to_side;
+            *taken = taken.max(turn);
+            past = past || turn > 0.0 && turn * rho >= distance.min(rho * f.quarter);
+        }
+    }
+    if !past {
+        return Ok([plain; 4]);
+    }
+    let left = open - taken.iter().sum::<f64>();
+    if left.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return Err(refused(ExtendRefusal::OverATurn, Some(open * radius)));
+    }
+    Ok(taken.map(|taken| {
+        let turn = taken + 0.25 * left;
+        if taken > 0.0 {
+            TurnReach::Past(turn)
+        } else {
+            TurnReach::UpTo(turn)
+        }
+    }))
+}
+
+/// The middle point of `side` of `form` (its knot box `dom`), a side round the axis, and the
+/// sense in which the surface turns on outward there: `1` about the frame's axis, `-1` against
+/// it.
+fn side_outward(
+    form: &BSplineSurface,
+    dom: &crate::geom::extent2d::Extent2d,
+    side: BoxSide,
+    f: &Frame,
+) -> Result<(Vec3, f64)> {
+    let middle = side.point(dom, 0.5);
+    let at = form.evaluate_point(middle)?;
+    let (far, half) = source_iso(form, dom, side, middle)?;
+    let about = (half - far).cross(at - half).dot(f.axis);
+    Ok((at, if about < 0.0 { -1.0 } else { 1.0 }))
+}
+
+/// `cur` turned on round the axis past `side` by `turn` radians, in equal arcs of a quarter turn
+/// at most, each a rational quadratic span of the analytic's own rows: the result, its length
+/// across the side, whether that is less than the `distance` asked, and its construction bound.
+///
+/// The source's one conic continued Natural ([`extend_side`]) reaches its parameter's infinity
+/// short of half a turn, and is ill-conditioned well before, so it cannot hold every run. Here
+/// each arc is a new span ([`arc_spans`]), joined at a knot of full multiplicity as the source's
+/// own arcs are, the parameter's speed kept over the joint. A point of an arc is the joint's,
+/// turned about the axis: on the analytic to one evaluation's rounding.
+///
+/// # Errors
+/// `Unsupported` where the rows round the axis are not rational quadratic arcs;
+/// [`ExtendRefusal::NotExact`] where the parameter has no speed at the side or the new knots are
+/// too close to keep; `SM_ERR` where every row ends on the axis.
+fn turn_side(
+    cur: &BSplineSurface,
+    side: BoxSide,
+    f: &Frame,
+    turn: f64,
+    distance: f64,
+) -> Result<(BSplineSurface, Across, bool, f64)> {
+    let unsupported = SolidError::Unsupported {
+        operation: OP,
+        reason: "a form round its axis not of rational quadratic arcs",
+    };
+    let Some(net) = cur.gw_nurb() else {
+        return Err(unsupported);
+    };
+    let (p, q) = net.degrees();
+    let (is_u, high) = (side.is_u(), side.is_high());
+    if !net.is_rational() || (if is_u { p } else { q }) != 2 {
+        return Err(unsupported);
+    }
+    // the net as slices across the side, and its knots, both from the far side on to this one
+    let mut slices = net.cpts();
+    let mut knots = if is_u { net.u_knots() } else { net.v_knots() }.to_vec();
+    if !is_u {
+        slices = transposed(&slices);
+    }
+    if !high {
+        slices.reverse();
+        knots.reverse();
+    }
+    let ([.., inner, joint], [.., before, end, _, _]) = (slices.as_slice(), knots.as_slice())
+    else {
+        return Err(unsupported);
+    };
+    let (inner, joint, before, end) = (inner.clone(), joint.clone(), *before, *end);
+    let point = |c: &CPoint| Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w);
+    // every row turns alike: the parameter's speed is read off the row farthest from the axis
+    let (mut rho, mut speed) = (0.0_f64, 0.0_f64);
+    for (c, i) in joint.iter().zip(&inner) {
+        let r = radial(f, point(c)).length();
+        if r > rho {
+            rho = r;
+            speed = 2.0 * (i.w / c.w) * (point(c) - point(i)).length() / (end - before).abs();
+        }
+    }
+    if rho.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return Err(on_axis());
+    }
+    let (at, out) = side_outward(cur, &knot_box(cur)?, side, f)?;
+    // (the turn is less than a full one, so four arcs are the most)
+    let arcs = (1..4_u32)
+        .find(|&n| turn <= f64::from(n) * FRAC_PI_2)
+        .unwrap_or(4);
+    let arc = turn / f64::from(arcs);
+    // an arc's own speed at its ends is `2 rho sin(arc / 2)` over its parameter length
+    let span = 2.0 * rho * det::sin(0.5 * arc) / speed;
+    let span = if high { span } else { -span };
+    let rows: Vec<Vec<CPoint>> = joint
+        .iter()
+        .map(|c| {
+            let from = WeightedPoint {
+                p: point(c),
+                w: c.w,
+            };
+            arc_spans(from, f.origin, f.axis * out, arcs as usize, arc)
+                .into_iter()
+                .map(|WeightedPoint { p, w }| CPoint::new(p.x * w, p.y * w, p.z * w, w))
+                .collect()
+        })
+        .collect();
+    slices.extend(transposed(&rows));
+    // the clamped end holds its knot once more than an interior joint
+    knots.pop();
+    for n in 1..=arcs {
+        let knot = end + span * f64::from(n);
+        knots.extend([knot, knot]);
+    }
+    knots.extend(knots.last().copied());
+    if !high {
+        slices.reverse();
+        knots.reverse();
+    }
+    if !is_u {
+        slices = transposed(&slices);
+    }
+    if !super::knot_fixup_preserves(&knots) {
+        return Err(refused(ExtendRefusal::NotExact, None));
+    }
+    let (u_knots, v_knots) = if is_u {
+        (knots, net.v_knots().to_vec())
+    } else {
+        (net.u_knots().to_vec(), knots)
+    };
+    let grown = Net::new(slices, p, q, u_knots, v_knots)?;
+    if !keeps(net, &grown, side)? {
+        return Err(SolidError::port_invariant(
+            OP,
+            "the extension moved the source's net",
+        ));
+    }
+    let length = radial(f, at).length() * turn;
+    let rounding = gamma(64) * (length + f.size);
+    let across = Across {
+        enclosure: Bracket {
+            lower: (length - rounding).max(0.0),
+            upper: length + rounding,
+        },
+        truncation: 0.0,
+        rounding,
+        converged: true,
+        resolution: 0.0,
+    };
+    let capped = length < distance;
+    Ok((
+        BSplineSurface::from_gw_nurb(&grown),
+        across,
+        capped,
+        rounding,
+    ))
+}
+
+/// The points of a net, its two directions exchanged.
+fn transposed(net: &[Vec<CPoint>]) -> Vec<Vec<CPoint>> {
+    let width = net.first().map_or(0, Vec::len);
+    (0..width)
+        .map(|j| net.iter().filter_map(|row| row.get(j).copied()).collect())
+        .collect()
+}
+
+/// `cur` continued Natural past `side` by `distance` across it, capped (module docs; round the
+/// axis at the turn `most`): the result, its across length, whether the cap stopped it, and its
+/// construction bound; `None` where the (capped) distance is below the side's resolution
+/// ([`below_resolution`]).
 fn extend_side(
     cur: &BSplineSurface,
     side: BoxSide,
     f: &Frame,
-    iso: Iso,
+    (iso, most): (Iso, f64),
     implicit: &Implicit,
     distance: f64,
 ) -> Result<Option<(BSplineSurface, Across, bool, f64)>> {
@@ -778,12 +1336,10 @@ fn extend_side(
         } else {
             out
         };
-        if !super::knot_fixup_preserves(out.u_knots())
-            || !super::knot_fixup_preserves(out.v_knots())
-        {
+        let Some(made) = super::extension_surface(net, &out) else {
             return Ok(Built::NotExact);
-        }
-        Ok(Built::Surface(BSplineSurface::from_gw_nurb(&out), bound))
+        };
+        Ok(Built::Surface(made, bound))
     };
     // the iso across the side at its middle, from the side (0) to the extension's end (1)
     let from = side.at(&dom);
@@ -840,7 +1396,7 @@ fn extend_side(
     };
     let x_in = cur.evaluate_point(inside)?;
     let cap = match iso {
-        Iso::Parallel => radial(f, x_side).length() * f.quarter,
+        Iso::Parallel => radial(f, x_side).length() * most,
         Iso::Meridian { radius } => {
             // toward the pole the latitude climbs to
             let (h0, h_in) = (f.axis.dot(x_side - f.origin), f.axis.dot(x_in - f.origin));
@@ -971,10 +1527,16 @@ fn joint_removed(out: &Net, side: BoxSide, joint: f64) -> Result<Net> {
     }
 }
 
-/// Whether the iso across `side` of `s` at the side's middle `middle` is the closed form's
-/// curve: every homogeneous control point in a plane normal to the axis (a parallel) or
-/// through it (a meridian, a tube), within its rounding; a ruling is straight by its
-/// degree. Refused as not exact otherwise.
+/// Whether the iso across `side` of `s`, a net continued past that side, at the side's middle
+/// `middle` is the closed form's curve past the joint: every homogeneous control point of its
+/// last span (the joint's and the `deg` past it, `deg` the degree across the side) in a plane
+/// normal to the axis (a parallel) or through it (a meridian, a tube), within its rounding; a
+/// ruling is straight by its degree. Refused as not exact otherwise.
+///
+/// The points before the joint are the source's own and are not held to this: the length is
+/// measured from the joint on, and a source whose net a recogniser read as the analytic (a
+/// chamfer's cone) is off its label by what [`AnalyticSupport::check`] accepts, which is more
+/// than one iso's rounding. The whole result is still proved on the analytic by [`lies_on`].
 ///
 /// The limit is the rounding of the test, counted (definitions-and-certificates.md §4.4,
 /// §7.5). The iso's control point `c_j = (h_j, w_j)` is `L = q - m` de Boor levels of the
@@ -1026,7 +1588,7 @@ fn certify_iso(
     let weight = |w: f64| if w == NOW { 1.0 } else { w };
     let o = f.origin.x.abs().max(f.origin.y.abs()).max(f.origin.z.abs());
     // (x_j = h_j - o w_j, w_j, the stencil's (H_j, W_j))
-    let points: Vec<(Vec3, f64, (f64, f64))> = curve
+    let mut points: Vec<(Vec3, f64, (f64, f64))> = curve
         .cpts()
         .iter()
         .zip(&stencils.sizes)
@@ -1042,6 +1604,15 @@ fn certify_iso(
                 why: "the iso and the net's stencils differ in count, though both have one entry per row of the net across the side",
             },
         ));
+    }
+    // the span past the joint
+    let (p, q) = net.degrees();
+    let span = (if side.is_u() { p } else { q }) + 1;
+    if side.is_high() {
+        let before = points.len().saturating_sub(span);
+        points = points.into_iter().skip(before).collect();
+    } else {
+        points.truncate(span);
     }
     let Some(&(x0, w0, (h0, ww0))) = points.first() else {
         return Err(SolidError::surface(
@@ -1530,6 +2101,11 @@ mod tests {
     /// the turn's own points, so a limit taken at the rows' size would be about 1000 times
     /// the one at the iso's.
     fn long_cylinder() -> BSplineSurface {
+        cylinder(60.0)
+    }
+
+    /// The cylinder of radius 1 about z, 1000 long, `turn` degrees round.
+    fn cylinder(turn: f64) -> BSplineSurface {
         let k = Kernel::default();
         let s = Surface::from(Cone::new_cylinder_bounded(
             Vec3::new(0.0, 0.0, 0.0),
@@ -1537,7 +2113,7 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
             1.0,
             0.0,
-            60.0,
+            turn,
             1000.0,
             false,
             false,
@@ -1620,5 +2196,54 @@ mod tests {
             tested += 1;
         }
         assert!(tested > 0, "no side's iso is the parallel");
+    }
+
+    /// `certify_iso` holds the span past the joint to the parallel's plane, and not the
+    /// source's own spans before it: a cylinder of three arcs, one control point of a parallel
+    /// moved ten times the limit along the axis, is refused where the point is one of the last
+    /// arc's three at the side asked, and taken where it is one before them. A chamfer's cone
+    /// read off its net is off its label by that much, and was refused an extension.
+    #[test]
+    fn the_turn_certificate_leaves_the_source_before_the_joint() {
+        let form = cylinder(200.0);
+        let frame = Frame {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            apex: None,
+            size: 1.0,
+            quarter: 0.0,
+            tube_left: 0.0,
+        };
+        let dom = knot_box(&form).unwrap();
+        let mut tested = 0;
+        for side in BoxSide::ALL {
+            let middle = side.point(&dom, 0.5);
+            let (t, dir) = if side.is_u() {
+                (middle.y, Direction::U)
+            } else {
+                (middle.x, Direction::V)
+            };
+            let n = extract_iso_crv(form.gw_nurb().unwrap(), t, dir)
+                .unwrap()
+                .cpts()
+                .len();
+            // the parallel: three arcs of three points sharing their ends (the other side's
+            // iso is a ruling)
+            if n != 7 {
+                continue;
+            }
+            assert!(certify_iso(&form, side, middle, &frame, Iso::Parallel).is_ok());
+            for i in 0..n {
+                let bent = moved(&form, side, i, 10.0 * limit(&form, side, i, 500.0));
+                let past = if side.is_high() { i + 3 >= n } else { i < 3 };
+                assert_eq!(
+                    certify_iso(&bent, side, middle, &frame, Iso::Parallel).is_err(),
+                    past,
+                    "{side:?}, point {i}"
+                );
+            }
+            tested += 1;
+        }
+        assert_eq!(tested, 2, "the two sides round the axis");
     }
 }

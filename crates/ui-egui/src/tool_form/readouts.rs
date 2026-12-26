@@ -1,11 +1,14 @@
-//! Copyable, optionally selectable results in a compact table (with a narrow two-line fallback).
+//! Copyable, optionally selectable results in a compact table (with a narrow two-line fallback),
+//! or stacked rows that wrap to the width.
 use crate::ui_kit;
 use solidcraft_ui_intent::form::Readout;
 
-fn show_stacked(ui: &mut egui::Ui, namespace: &str, rows: &[Readout], chosen: &mut Option<usize>, hovered: &mut Option<usize>) {
+/// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone.
+fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Readout], chosen: &mut Option<usize>, hovered: &mut Option<usize>) {
     for (i, entry) in rows.iter().enumerate() {
-        let Readout { key, name, value, secondary, copy_text, selected, copy } = entry;
+        let Readout { key, name, value, secondary, copy_text, selected, copy, flagged } = entry;
         let key = key.as_str();
+        let name_alone = wrapped && value.is_empty();
         let top = ui.cursor().top();
         if let Some(active) = selected {
             if ui_kit::list_picker(ui, key, name, *active).clicked() {
@@ -16,7 +19,7 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, rows: &[Readout], chosen: &m
                 let size = solidcraft_theme::Tokens::get().form_close_size;
                 let width = (ui.available_width() - size - ui.spacing().item_spacing.x).max(0.0);
                 ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui_kit::text(ui, name, ui_kit::Text::Report(&format!("{key}_name"), false));
+                    ui_kit::text(ui, name, ui_kit::Text::Report(&format!("{key}_name"), *flagged));
                 });
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
                 let button = ui.push_id(key, |ui| ui_kit::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr_label("Copy"))).inner;
@@ -26,12 +29,17 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, rows: &[Readout], chosen: &m
                 }
             });
         } else {
-            ui_kit::text(ui, name, ui_kit::Text::Report(&format!("{key}_name"), false));
+            let shown = ui_kit::text(ui, name, ui_kit::Text::Report(&format!("{key}_name"), *flagged));
+            if name_alone {
+                crate::scenario::publish_rect(&format!("dialog:report:{key}"), shown.rect);
+            }
         }
-        let primary = ui_kit::text(ui, value, ui_kit::Text::Report(&format!("{key}_value"), false));
-        crate::scenario::publish_rect(&format!("dialog:report:{key}"), primary.rect);
+        if !name_alone {
+            let primary = ui_kit::text(ui, value, ui_kit::Text::Report(&format!("{key}_value"), *flagged));
+            crate::scenario::publish_rect(&format!("dialog:report:{key}"), primary.rect);
+        }
         if let Some(text) = secondary.as_deref() {
-            let sec = ui_kit::text(ui, text, ui_kit::Text::Report(&format!("{key}_secondary"), false));
+            let sec = ui_kit::text(ui, text, ui_kit::Text::Report(&format!("{key}_secondary"), *flagged));
             crate::scenario::publish_rect(&format!("dialog:report:{key}:secondary"), sec.rect);
         }
         let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
@@ -47,10 +55,15 @@ pub(super) fn show(
     id: &str,
     namespace: &str,
     secondary_label: Option<&str>,
+    wrapped: bool,
     rows: &[Readout],
     chosen: &mut Option<usize>,
     hovered: &mut Option<usize>,
 ) {
+    if wrapped {
+        show_stacked(ui, namespace, wrapped, rows, chosen, hovered);
+        return;
+    }
     let primary_width = rows.iter().map(|entry| ui_kit::ContentWidth::label(ui, &entry.value)).fold(ui_kit::row_height(), f32::max);
     let mut columns = vec![
         ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 1.0).flex(),
@@ -66,12 +79,13 @@ pub(super) fn show(
     }
     columns.push(ui_kit::Column::new("", 0.0).icon_only());
     if secondary_label.is_some() && ui_kit::table_min_width(ui, &columns) > ui.available_width().min(ui.clip_rect().width()) {
-        show_stacked(ui, namespace, rows, chosen, hovered);
+        show_stacked(ui, namespace, wrapped, rows, chosen, hovered);
         return;
     }
     ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
         for (i, entry) in rows.iter().enumerate() {
-            let Readout { key, name, value, secondary, copy_text, selected, copy } = entry;
+            // a flagged row is drawn in the error colour only when stacked (`wrapped`)
+            let Readout { key, name, value, secondary, copy_text, selected, copy, flagged: _ } = entry;
             let key = key.as_str();
             let mut clicked = false;
             let response = table.row(ui, key, selected.unwrap_or(false), |row| {

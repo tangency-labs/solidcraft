@@ -44,7 +44,7 @@ mod fits;
 mod proof;
 mod shell;
 
-use super::moves::{Bounds, Rigid};
+use super::moves::{BackBounds, Rigid};
 use super::{add, cross, dot, mul, norm, sub, unit, Refusal, V};
 use crate::eval::geometry::{Curve, Curve2, Surface};
 use fits::{fit_together, Path};
@@ -141,7 +141,7 @@ struct Ctx<'a> {
     normals: Vec<V>,
     /// Each face's plane: `n · p = d` on it.
     offsets: Vec<f64>,
-    bounds: Bounds,
+    bounds: BackBounds,
     /// The size of the polyhedron.
     size: f64,
     tolerance: f64,
@@ -223,7 +223,7 @@ pub fn tolerance(poly: &Polyhedron, moves: &dyn Rigid) -> f64 {
 /// # Errors
 /// - [`Refusal::NotConvex`] for a polyhedron that is not closed, flat-faced and convex;
 /// - [`Refusal::Motion`] for a motion that moves nothing, is not finite or has no bounds
-///   ([`Rigid::bounds`]);
+///   ([`Rigid::back_bounds`]);
 /// - [`Refusal::Grazing`] for a corner on its face's characteristic at the motion's start or end,
 ///   touching it without crossing, or two corners of one face crossing at once;
 /// - [`Refusal::Cusp`] for a characteristic that bends both ways;
@@ -250,10 +250,10 @@ pub fn envelope(
     })
 }
 
-/// The motion's bounds ([`Rigid::bounds`]) over every place `poly` is carried to, sharpened:
+/// The motion's bounds ([`Rigid::back_bounds`]) over every place `poly` is carried to, sharpened:
 /// taken at even times, each good for the times nearer it than the next by what the bounds one
 /// order up allow.
-fn bounds(poly: &Polyhedron, moves: &dyn Rigid) -> Option<Bounds> {
+fn bounds(poly: &Polyhedron, moves: &dyn Rigid) -> Option<BackBounds> {
     let count = poly.vertices.len() as f64;
     let centre = mul(
         poly.vertices.iter().fold([0.0; 3], |s, p| add(s, *p)),
@@ -264,7 +264,7 @@ fn bounds(poly: &Polyhedron, moves: &dyn Rigid) -> Option<Bounds> {
         .iter()
         .map(|p| norm(sub(*p, centre)))
         .fold(0.0, f64::max);
-    let whole = moves.bounds(centre, moves.reach(centre, size)?)?;
+    let whole = moves.back_bounds(centre, moves.reach(centre, size)?)?;
     let times = (0..=BOUND_TIMES).map(|k| k as f64 / BOUND_TIMES as f64);
     let half = 0.5 / BOUND_TIMES as f64;
     // a ball that holds every place it is carried to
@@ -284,10 +284,10 @@ fn bounds(poly: &Polyhedron, moves: &dyn Rigid) -> Option<Bounds> {
         .map(|p| norm(sub(*p, middle)))
         .fold(0.0, f64::max);
     let radius = far + size + whole.speed * half;
-    let mut out = Bounds {
+    let mut out = BackBounds {
         speed: 0.0,
         second: 0.0,
-        ..moves.bounds(middle, radius)?
+        ..moves.back_bounds(middle, radius)?
     };
     let turning = out.turning;
     let (second, third) = (whole.second, out.third.min(whole.third));

@@ -24,6 +24,8 @@ const LIST_CONTRACT: TypedContract<SelectionListParams> = TypedContract::new();
 /// The most named selections a design keeps, and the most items one holds.
 const MAX_SELECTIONS: usize = 1000;
 const MAX_ITEMS: usize = 10_000;
+/// Why a picked cut face is not kept.
+const CUT_NOT_KEPT: &str = "a cut face goes with the section on show, which is not saved with the design";
 /// The longest name, in characters, once surrounding spaces are cut.
 const MAX_NAME_CHARS: usize = 128;
 
@@ -85,7 +87,8 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
             .collect(),
     };
     if items.is_empty() {
-        return Err(bad(cmd, "nothing to keep: select something first, or give `items`"));
+        let cut = p.get("items").is_none() && s.selection.iter().any(|x| matches!(x, Sel::CutFace { .. }));
+        return Err(bad(cmd, if cut { CUT_NOT_KEPT } else { "nothing to keep: select something first, or give `items`" }));
     }
     if items.len() > MAX_ITEMS {
         return Err(bad(cmd, format!("a named selection holds at most {MAX_ITEMS} items")));
@@ -94,7 +97,36 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
         held_by_a_file(it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
     }
     let items = items.into_iter().map(|it| completed(s, it, cmd)).collect::<Result<Vec<_>>>()?;
+    for (k, it) in items.iter().enumerate() {
+        selectable(s, it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
+    }
     Ok(with_references(s, items))
+}
+
+/// An item is kept only when `select.set` would take it now, so applying the selection later does
+/// not skip it for what was wrong when it was saved: a type that is no item, a body that is not
+/// there, a placement that is not there, a drawing object that is not in the drawing open. An
+/// item an earlier apply marked `gone` is kept as it is.
+fn selectable(s: &Session, item: &Value) -> std::result::Result<(), String> {
+    if item.get("gone").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let mut probe = item.clone();
+    if let Some(o) = probe.as_object_mut() {
+        o.remove("made_by");
+        o.remove("gone");
+    }
+    match super::edit::selection_item(s, probe).map_err(|e| e.to_string())? {
+        Sel::Occurrence { path } => s.occurrence_bodies(&path, true).map(|_| ()).map_err(|e| e.to_string()),
+        // Only an object of the drawing open is one `select.set` takes.
+        Sel::Drawing { drawing, object } if s.selectable_in_drawing(drawing, object) => Ok(()),
+        Sel::Drawing { .. } => Err("an object of a drawing that is not open, or one that drawing does not have".to_string()),
+        Sel::CutFace { .. } => Err(CUT_NOT_KEPT.to_string()),
+        other => match other.body_name() {
+            Some(name) if s.world_state().map_err(|e| e.to_string())?.body(name).is_none() => Err(format!("no body `{name}`")),
+            _ => Ok(()),
+        },
+    }
 }
 
 /// How deep an item's values may nest: a selection item nests 3 deep, and a design file holds
@@ -208,6 +240,17 @@ fn found(state: &solidcraft_doc::ModelState, mut it: Value) -> Option<Value> {
         let point = solidcraft_doc::naming::find_edge(b, name, near).ok()?;
         Some(json!({"type": "edge", "body": body_name, "point": point}))
     }
+}
+
+/// Whether a saved item names a timeline feature (a feature, or a construction plane, point or
+/// axis picked with its feature id) that is no longer in the design.
+fn feature_is_gone(s: &Session, it: &Value) -> bool {
+    let id = match it.get("type").and_then(Value::as_str) {
+        Some("feature") => it.get("id"),
+        Some("plane" | "construction_point" | "axis") => it.get("feature"),
+        _ => None,
+    };
+    id.and_then(Value::as_u64).is_some_and(|id| s.doc.feature(id).is_none())
 }
 
 impl Session {
@@ -334,13 +377,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "named_selection.apply";
     let name = p.get("selection").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`selection` must be a name"))?;
     let items = s.doc.named_selections.get(index_of(s, name, cmd)?).map(|x| x.items.clone()).unwrap_or_default();
-    s.selection.clear();
+    s.clear_selection();
     // One item at a time, so an item that is gone (a deleted body or placement, a face an edit
     // removed) is skipped and the rest are still selected.
     let state = s.world_state()?;
     let mut skipped = 0;
     for it in items {
-        let picked = found(&state, it).map(|it| super::edit::select_set(s, &json!({"items": [it], "add": true})));
+        let picked = (if feature_is_gone(s, &it) { None } else { found(&state, it) })
+            .map(|it| super::edit::select_set(s, &json!({"items": [it], "add": true})));
         if !matches!(picked, Some(Ok(_))) {
             skipped += 1;
         }

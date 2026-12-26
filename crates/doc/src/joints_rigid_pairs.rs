@@ -161,6 +161,7 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         fixed: BTreeMap::from([(a, IDENTITY)]),
         parent: BTreeMap::from([(b, (a, first.id, first.a.occurrence == a))]),
         order: vec![b],
+        stored: Values::new(),
     };
     let closing: Vec<u64> = rest.iter().map(|j| j.id).collect();
     let asm = Assembly { joints: joints.iter().map(|j| (*j).clone()).collect(), ..Assembly::default() };
@@ -333,6 +334,7 @@ fn rigid(id: u64, (a, b): (u64, u64), relative: &Mat, joints: &[&Joint]) -> Join
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     }
 }
 

@@ -116,10 +116,10 @@ fn worked_out(s: &Session, p: &Value, key: &str, kind: Kind) -> Result<Option<(E
     let e = req_expr(CMD, p, key)?;
     let v = if kind == Kind::Angle && is_bare_number(&e) {
         // A bare angle is degrees as it stands.
-        s.doc.eval(&e, Kind::Unitless)
+        crate::cmd::features::typed_value(&s.doc, &e, Kind::Unitless)
     } else {
         let typed = s.doc.with_design_unit(&e, kind);
-        s.doc.eval(&typed, kind).map(|v| if kind == Kind::Angle { v.to_degrees() } else { v })
+        crate::cmd::features::typed_value(&s.doc, &typed, kind).map(|v| if kind == Kind::Angle { v.to_degrees() } else { v })
     };
     let v = v.map_err(|err| bad(CMD, format!("{key}: {err}")))?;
     Ok(Some((e, v)))

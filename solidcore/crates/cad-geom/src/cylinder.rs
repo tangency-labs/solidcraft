@@ -1,7 +1,85 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, length_squared, scaled, sub};
+use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
+
+mod fit;
+
+pub use fit::{CylinderFit, fit_along};
+
+/// Whether a plane is transverse to the unit cylinder axis. Its two in-plane directions
+/// then have no axial extent, so a profile cannot be laid out on the wall. The plane's
+/// normal may have any length; a zero or non-finite normal is not transverse.
+#[must_use]
+pub fn plane_is_transverse(normal: [f64; 3], axis: [f64; 3]) -> bool {
+    length_and_unit(normal).is_some_and(|(_, n)| dot(n, axis).abs() >= 1.0 - 1e-8)
+}
+
+/// Enclose distances from the line `origin + t axis` over an axis-aligned box.
+/// Every operation rounds outward. Component dependencies may widen the enclosure,
+/// especially for tilted axes; it is a bound, not a closest-point solve.
+/// Invalid inputs, a zero axis, and arithmetic overflow return `None`.
+#[must_use]
+pub fn box_axis_distances(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> Option<crate::interval::Interval> {
+    use crate::interval::Interval as I;
+    let mut v = [I::ZERO; 3];
+    for (((out, low), high), o) in v.iter_mut().zip(lo).zip(hi).zip(origin) {
+        if !low.is_finite() || !high.is_finite() || low > high || !o.is_finite() {
+            return None;
+        }
+        *out = I { lo: low, hi: high }.sub(I::point(o));
+    }
+    if axis.iter().any(|a| !a.is_finite()) {
+        return None;
+    }
+    let [x, y, z] = v;
+    let [a, b, c] = axis.map(I::point);
+    let cross = [
+        y.mul(c).sub(z.mul(b)),
+        z.mul(a).sub(x.mul(c)),
+        x.mul(b).sub(y.mul(a)),
+    ];
+    let norm = |v: [I; 3]| {
+        let sum = v.into_iter().fold(I::ZERO, |sum, x| sum.add(x.square()));
+        I {
+            lo: sum.lo.max(0.0),
+            hi: sum.hi,
+        }
+        .sqrt()
+    };
+    let denominator = norm([a, b, c]);
+    if denominator.lo <= 0.0 {
+        return None;
+    }
+    let distance = norm(cross).div(denominator);
+    distance.is_finite().then_some(distance)
+}
+
+/// The range of distances from the line `origin + t axis` that a face round it keeps within.
+#[derive(Clone, Copy, Debug)]
+pub struct RadiusBand {
+    /// A point of the line.
+    pub origin: [f64; 3],
+    /// The line's direction, of any length but zero.
+    pub axis: [f64; 3],
+    /// The distances, rounded outward.
+    pub range: crate::interval::Interval,
+}
+
+impl RadiusBand {
+    /// Prove that a box lies wholly inside or wholly outside the range. Only a strict separation
+    /// from the outward-rounded distances proves it; an uncertain input never does.
+    #[must_use]
+    pub fn excludes_box(&self, lo: [f64; 3], hi: [f64; 3]) -> bool {
+        box_axis_distances(self.origin, self.axis, lo, hi)
+            .is_some_and(|d| d.hi < self.range.lo || d.lo > self.range.hi)
+    }
+}
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
@@ -42,6 +120,47 @@ pub fn wall_point(
         add(axis_point, scaled(axis, along_on)),
         scaled(radial, radius / r_len),
     ))
+}
+
+/// The point of the circle of `radius` round `axis` (any length) about `centre` that lies
+/// farthest along `along` (any length): the centre moved by `radius` along `along`'s part square
+/// to the axis. A drawing's dimension to the outermost point of a round edge ends there. `None`
+/// when `along` runs along the axis, so every point of the circle is as far along it, or when a
+/// direction has no length, the radius isn't over 0 or a number isn't finite.
+#[must_use]
+pub fn circle_extreme(
+    centre: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    along: [f64; 3],
+) -> Option<[f64; 3]> {
+    let finite = centre.iter().all(|c| c.is_finite()) && radius.is_finite();
+    let (_, axis) = length_and_unit(axis)?;
+    let (_, along) = length_and_unit(along)?;
+    if !(finite && radius > 0.0) {
+        return None;
+    }
+    let square = sub(along, scaled(axis, dot(along, axis)));
+    let way = unit(square)?;
+    Some(add(centre, scaled(way, radius)))
+}
+
+/// How far apart the ends of two unit axes may be for circles round them to be one circle.
+const SAME_CIRCLE_AXIS: f64 = 1e-5;
+
+/// Whether two circles, each its centre, its unit axis and its radius, are one: centres and radii
+/// within `tol`, and one axis, whichever way each runs. The pieces of a round edge a body splits
+/// lie on one circle so. `false` where a number isn't finite.
+#[must_use]
+pub fn circles_coincide(
+    (centre_a, axis_a, radius_a): ([f64; 3], [f64; 3], f64),
+    (centre_b, axis_b, radius_b): ([f64; 3], [f64; 3], f64),
+    tol: f64,
+) -> bool {
+    length(sub(centre_a, centre_b)) <= tol
+        && (radius_a - radius_b).abs() <= tol
+        && (length(sub(axis_a, axis_b)) <= SAME_CIRCLE_AXIS
+            || length(add(axis_a, axis_b)) <= SAME_CIRCLE_AXIS)
 }
 
 /// The vector from `point` square towards the line through `origin` along unit `axis`.
@@ -132,6 +251,25 @@ pub fn region_half_width(
     }
 }
 
+/// Whether profiles laid on a cylinder's wall would lose how far apart they are: the sketch plane
+/// is square to the axis (`rise`, the parts of its unit x and y along the axis, both zero), so no
+/// direction of it moves a point along the wall, and two of the profiles' `centres` (`[x, y]` on
+/// the sketch) differ by more than `tol` square to `round`, the parts of x and y that move a
+/// point round it. Such profiles would all be laid at one height.
+#[must_use]
+pub fn stacks_at_one_height(
+    rise: [f64; 2],
+    [tx, ty]: [f64; 2],
+    centres: &[[f64; 2]],
+    tol: f64,
+) -> bool {
+    let lost = |[x, y]: [f64; 2]| y * tx - x * ty;
+    rise.iter().all(|k| k.abs() <= 1e-8)
+        && centres
+            .first()
+            .is_some_and(|&first| centres.iter().any(|&c| (lost(c) - lost(first)).abs() > tol))
+}
+
 /// How deep a prism through a wall's ring (outer radius `r`, inner radius `r_in`) reaches each side
 /// of the region's tangent plane, so it covers the ring under a region `w` wide at its widest (see
 /// [`region_half_width`]), for an emboss `reach` deep (its depth and overlap) and overlapping the
@@ -161,7 +299,6 @@ pub fn hull_round_axis(
     tangent: [f64; 3],
     near: f64,
 ) -> Option<[f64; 4]> {
-    let tau = std::f64::consts::TAU;
     if points.is_empty() || !near.is_finite() {
         return None;
     }
@@ -179,11 +316,23 @@ pub fn hull_round_axis(
         if !(len > 0.0 && len.is_finite() && h.is_finite()) {
             return None;
         }
-        let a = dot(off, tangent).det_atan2(dot(off, radial)) - near;
-        let a = near + (a - tau * (a / tau).round());
+        let a = angle_near(off, radial, tangent, near);
         b = [b[0].min(a), b[1].max(a), b[2].min(h), b[3].max(h)];
     }
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
+}
+
+/// The angle of `off` (square to the axis) from the unit `radial` towards the unit `tangent`, on
+/// the turn about the angle `near`: within a half turn of it.
+fn angle_near(off: [f64; 3], radial: [f64; 3], tangent: [f64; 3], near: f64) -> f64 {
+    on_turn_about(dot(off, tangent).det_atan2(dot(off, radial)), near)
+}
+
+/// The angle `a` on the turn about the angle `near`: whole turns added, within a half turn of it.
+pub(crate) fn on_turn_about(a: f64, near: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let a = a - near;
+    near + (a - tau * (a / tau).round())
 }
 
 #[cfg(test)]
@@ -191,6 +340,287 @@ mod tests {
     use super::*;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    fn section(radius: f64, height: f64, step: f64) -> Vec<[f64; 3]> {
+        (0..24)
+            .map(|i| {
+                let (s, c) = crate::det::sin_cos(f64::from(i) * step);
+                [12.0 + radius * c, 12.0 + radius * s, height]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_rings_keep_the_error_of_a_single_radius() {
+        let pitch = std::f64::consts::TAU / 24.0;
+        let mut points = section(3.02, 2.0, pitch);
+        points.extend(section(3.04, 8.0, pitch));
+        let fit = fit_along(&points, Z).unwrap();
+        assert_eq!(fit.count, 48);
+        assert!(length(sub(fit.origin, [12.0, 12.0, 2.0])) < 1e-11);
+        assert!((fit.radius - 3.03).abs() < 1e-11);
+        assert!((fit.rms - 0.01).abs() < 1e-11);
+        let [lo, hi] = fit.residual_range;
+        assert!((lo + 0.01).abs() < 1e-11 && (hi - 0.01).abs() < 1e-11);
+        assert!((fit.span - 23.0 * pitch).abs() < 1e-11);
+        assert!((fit.radius_noise_factor - 1.0 / 48.0_f64.sqrt()).abs() < 1e-11);
+    }
+
+    #[test]
+    fn a_short_arc_amplifies_noise_even_on_an_exact_circle() {
+        let span = std::f64::consts::FRAC_PI_6;
+        let points = section(3.04, 8.0, span / 23.0);
+        let fit = fit_along(&points, Z).unwrap();
+        assert!((fit.radius - 3.04).abs() < 1e-10);
+        assert!(fit.rms < 1e-11);
+        assert!((fit.span - span).abs() < 1e-10);
+        // For a symmetric arc, eliminating the centre leaves the constant
+        // column minus its projection on the cosine column (sine is odd).
+        let cosines = (0..24).map(|i| crate::det::cos(span * (f64::from(i) / 23.0 - 0.5)));
+        let sum = cosines.clone().sum::<f64>();
+        let squares = cosines.map(|c| c * c).sum::<f64>();
+        let expected = 1.0 / (24.0 - sum * sum / squares).sqrt();
+        assert!(fit.radius_noise_factor > 18.0);
+        assert!((fit.radius_noise_factor - expected).abs() < 1e-8);
+    }
+
+    #[test]
+    fn fit_uses_the_supplied_direction_in_a_translated_frame() {
+        let base = [1e6, -2e6, 3e6];
+        let axis = [0.6, 0.0, 0.8];
+        let mut points = Vec::new();
+        for height in [-2.0, 2.0] {
+            for radial in [
+                [4.0, 0.0, -3.0],
+                [-4.0, 0.0, 3.0],
+                [0.0, 5.0, 0.0],
+                [0.0, -5.0, 0.0],
+            ] {
+                points.push(add(base, add(scaled(axis, height), radial)));
+            }
+        }
+        let fit = fit_along(&points, [3.0, 0.0, 4.0]).unwrap();
+        assert!(length(sub(fit.axis, axis)) < 1e-12);
+        assert!(length(sub(fit.origin, add(base, scaled(axis, -2.0)))) < 1e-8);
+        assert!((fit.radius - 5.0).abs() < 1e-8 && fit.rms < 1e-8);
+    }
+
+    #[test]
+    fn fit_refuses_a_missing_direction_or_singular_projection() {
+        let points = section(2.0, 0.0, 0.1);
+        assert!(fit_along(&points, [0.0; 3]).is_none());
+        assert!(fit_along(&points, [1.0, f64::INFINITY, 0.0]).is_none());
+        assert!(fit_along(&[], Z).is_none());
+        assert!(fit_along(&points[..2], Z).is_none());
+        assert!(fit_along(&[[1.0; 3]; 4], Z).is_none());
+        let line = [[0.0; 3], [1.0, 0.0, 2.0], [2.0, 0.0, 7.0]];
+        assert!(fit_along(&line, Z).is_none());
+        let mut invalid = points;
+        invalid[0][2] = f64::NAN;
+        assert!(fit_along(&invalid, Z).is_none());
+    }
+
+    #[test]
+    fn asymmetric_noise_moves_the_algebraic_seed_but_not_the_radial_fit() {
+        // Only the two +X distances vary. Their errors cancel at the true
+        // centre, whereas their squared distances have a positive bias.
+        let points = [
+            [4.5, 0.0, 0.0],
+            [5.5, 0.0, 1.0],
+            [-5.0, 0.0, 0.0],
+            [0.0, 5.0, 0.0],
+            [0.0, -5.0, 0.0],
+        ];
+        let fit = fit_along(&points, Z).unwrap();
+        assert!(length(fit.origin) < 1e-10);
+        assert!((fit.radius - 5.0).abs() < 1e-10);
+        assert!((fit.rms - 0.1_f64.sqrt()).abs() < 1e-10);
+    }
+
+    #[test]
+    fn a_fit_is_a_minimum_of_the_radial_error_not_a_saddle() {
+        // By hand, for (±1, 0) and (0, ±b): the centre of symmetry has no first derivative,
+        // the radius (1 + b) / 2 and the errors ±(b - 1) / 2. Along y, half the second
+        // derivative of the squared error is 2 - (b - 1) = 3 - b: a minimum below b = 3 and
+        // a saddle above it.
+        let pairs = |b: f64| {
+            [
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 1.0],
+                [0.0, b, 0.0],
+                [0.0, -b, 1.0],
+            ]
+        };
+        for b in [1.0, 2.5, 2.9] {
+            let fit = fit_along(&pairs(b), Z).unwrap();
+            assert!(length(fit.origin) < 1e-12, "{b}: {:?}", fit.origin);
+            assert!((fit.radius - 0.5 * (1.0 + b)).abs() < 1e-12, "{b}");
+            assert!((fit.rms - 0.5 * (b - 1.0)).abs() < 1e-12, "{b}");
+        }
+        for b in [3.1, 5.0] {
+            assert!(fit_along(&pairs(b), Z).is_none(), "{b}");
+        }
+        // Two short arcs across from each other: the errors are small, 0.0156 at a radius of 1.
+        let (x, y) = (0.984375, 0.0009765625);
+        let arcs = [
+            [1.015625, 0.0, 0.0],
+            [-1.015625, 0.0, 0.0],
+            [x, y, 0.0],
+            [-x, -y, 0.0],
+        ];
+        assert!(fit_along(&arcs, Z).is_none());
+    }
+
+    #[test]
+    fn a_fit_far_from_the_origin_is_told_for_the_axis_it_returns_or_refused() {
+        let square = |at: f64, side: f64| {
+            [
+                [at, at, 0.0],
+                [at + side, at, 0.0],
+                [at, at + side, 0.0],
+                [at + side, at + side, 0.0],
+            ]
+        };
+        for at in [0.0, 1e6] {
+            let fit = fit_along(&square(at, 2.0), Z).unwrap();
+            assert!(length(sub(fit.origin, [at + 1.0, at + 1.0, 0.0])) < 1e-9);
+            assert!((fit.radius - 2.0_f64.sqrt()).abs() < 1e-9 && fit.rms < 1e-9);
+        }
+        // Coordinates at 2^53 are 2 apart: the centre would be rounded onto the first corner.
+        assert!(fit_along(&square(9007199254740992.0, 2.0), Z).is_none());
+        // At 2^20 they are 2^-32 apart, and a side of 1 + 2^-32 has its middle halfway between
+        // two of them. Each coordinate of the centre is 2^-33 off, along one diagonal: two
+        // corners are 2^-33 √2 nearer or farther, the others as far, and the RMS is 2^-33.
+        let grid = 1.0 / 4294967296.0;
+        let fit = fit_along(&square(1048576.0, 1.0 + grid), Z).unwrap();
+        assert!((fit.rms - 0.5 * grid).abs() < 1e-14, "{}", fit.rms);
+        assert!((fit.radius - 0.5_f64.sqrt()).abs() < 1e-9);
+    }
+
+    fn band(axis: [f64; 3], lo: f64, hi: f64) -> RadiusBand {
+        RadiusBand {
+            origin: [0.0; 3],
+            axis,
+            range: crate::interval::Interval { lo, hi },
+        }
+    }
+
+    #[test]
+    fn radius_band_boxes_straddling_inside_and_outside() {
+        // About z, [3,4] x [0,0] has radial range [3,4].
+        let d = box_axis_distances([0.0; 3], Z, [3.0, 0.0, -8.0], [4.0, 0.0, 9.0]).unwrap();
+        assert!(d.lo <= 3.0 && d.lo > 2.9999999999999);
+        assert!(d.hi >= 4.0 && d.hi < 4.0000000000001);
+        for (lo, hi, rejected) in [
+            ([3.0, 0.0, -8.0], [4.0, 0.0, 9.0], false),
+            ([-1.0; 3], [1.0; 3], true), // maximum sqrt(2), inside radius 3.5
+            ([5.0, 0.0, 0.0], [6.0, 1.0, 1.0], true),
+        ] {
+            assert_eq!(band(Z, 3.4, 3.6).excludes_box(lo, hi), rejected);
+        }
+        // Equality at either edge of the tolerance band must survive.
+        for x in [3.0, 4.0] {
+            assert!(!band(Z, 3.0, 4.0).excludes_box([x, 0.0, 0.0], [x, 0.0, 0.0]));
+        }
+    }
+
+    #[test]
+    fn tilted_axis_box_distance_encloses_hand_derived_range() {
+        // The line (t,t,0); points (x,0,0), 2 <= x <= 4, have distance x/sqrt(2).
+        let d = box_axis_distances([0.0; 3], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0])
+            .unwrap();
+        assert!(d.lo <= 2.0_f64.sqrt() && d.lo > 2.0_f64.sqrt() - 1e-12);
+        assert!(d.hi >= 8.0_f64.sqrt() && d.hi < 8.0_f64.sqrt() + 1e-12);
+        assert!(band([1.0, 1.0, 0.0], 3.9, 4.1).excludes_box([2.0, 0.0, 0.0], [4.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn radius_band_uncertain_inputs_never_reject() {
+        for axis in [[0.0; 3], [f64::NAN; 3], [f64::MAX; 3]] {
+            assert!(!band(axis, 3.9, 4.1).excludes_box([0.0; 3], [1.0; 3]));
+        }
+    }
+
+    #[test]
+    fn a_circles_extreme_is_its_radius_out_along_the_direction_square_to_its_axis() {
+        // A circle of radius 50 round z about (10, 0, 5) reaches x = 60 and x = -40.
+        let centre = [10.0, 0.0, 5.0];
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [1.0, 0.0, 0.0]),
+            Some([60.0, 0.0, 5.0])
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [-3.0, 0.0, 0.0]),
+            Some([-40.0, 0.0, 5.0])
+        );
+        // A direction tilted out of the circle's plane keeps only its part in that plane.
+        let tilted = circle_extreme(centre, [0.0, 0.0, 2.0], 50.0, [0.0, 1.0, 1.0]);
+        let off = tilted.map(|p| length(sub(p, [10.0, 50.0, 5.0])));
+        assert!(off.is_some_and(|d| d < 1e-12), "{tilted:?}");
+        // Along the axis every point is as far; no length, no radius or not finite: none.
+        assert_eq!(circle_extreme(centre, Z, 50.0, Z), None);
+        assert_eq!(circle_extreme(centre, Z, 50.0, [0.0; 3]), None);
+        assert_eq!(
+            circle_extreme(centre, [0.0; 3], 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(circle_extreme(centre, Z, 0.0, [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            circle_extreme([f64::NAN, 0.0, 0.0], Z, 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, f64::INFINITY, [1.0, 0.0, 0.0]),
+            None
+        );
+    }
+
+    #[test]
+    fn two_circles_are_one_with_one_centre_radius_and_axis_whichever_way_it_runs() {
+        let (centre, tol) = ([10.0, 0.0, 5.0], 1e-6);
+        let circle = (centre, Z, 50.0);
+        assert!(circles_coincide(circle, circle, tol));
+        assert!(circles_coincide(
+            circle,
+            (centre, [0.0, 0.0, -1.0], 50.0),
+            tol
+        ));
+        assert!(circles_coincide(
+            circle,
+            ([10.0, 0.0, 5.0 + 5e-7], Z, 50.0 - 5e-7),
+            tol
+        ));
+        // Another radius, a centre moved across the axis or along it, and another axis.
+        assert!(!circles_coincide(circle, (centre, Z, 50.0 + 2e-6), tol));
+        assert!(!circles_coincide(
+            circle,
+            ([10.0 + 2e-6, 0.0, 5.0], Z, 50.0),
+            tol
+        ));
+        assert!(!circles_coincide(circle, ([10.0, 0.0, 6.0], Z, 50.0), tol));
+        assert!(!circles_coincide(
+            circle,
+            (centre, [1.0, 0.0, 0.0], 50.0),
+            tol
+        ));
+        assert!(!circles_coincide(circle, (centre, Z, f64::NAN), tol));
+        assert!(!circles_coincide(
+            circle,
+            ([f64::NAN, 0.0, 5.0], Z, 50.0),
+            tol
+        ));
+    }
+
+    #[test]
+    fn a_plane_transverse_to_the_axis_has_no_axial_extent() {
+        assert!(plane_is_transverse(Z, Z));
+        assert!(plane_is_transverse([0.0, 0.0, -1.0], Z));
+        assert!(!plane_is_transverse([0.0, 1.0, 0.0], Z));
+        assert!(!plane_is_transverse([0.0, 0.6, 0.8], Z));
+        assert!(plane_is_transverse([0.0, 0.0, 2.5], Z));
+        assert!(!plane_is_transverse([0.0, 1.2, 1.6], Z));
+        assert!(!plane_is_transverse([0.0, 0.0, 0.0], Z));
+    }
 
     #[test]
     fn a_point_beside_the_wall_lands_on_it_and_a_rim_pick_moves_in() {
@@ -299,6 +729,23 @@ mod tests {
         let (c, lo, hi) = ([1.0, 2.0], [-3.0, -1.0], [2.0, 9.0]);
         assert_eq!(region_half_width(c, lo, hi, false), 4.0);
         assert_eq!(region_half_width(c, lo, hi, true), 7.0);
+    }
+
+    #[test]
+    fn profiles_stack_only_where_the_plane_is_square_to_the_axis() {
+        // x runs round the wall: what differs in y is lost.
+        let apart = [[0.0, 8.0], [0.0, -10.0]];
+        let level = [[-5.0, 8.0], [5.0, 8.0]];
+        let stacks =
+            |rise, centres: &[[f64; 2]]| stacks_at_one_height(rise, [1.0, 0.0], centres, 1e-6);
+        assert!(stacks([0.0, 0.0], &apart));
+        assert!(!stacks([0.0, 0.0], &level));
+        assert!(!stacks([0.0, 0.0], &[[0.0, 8.0]]));
+        assert!(!stacks([0.0, 0.0], &[]));
+        // y runs along the axis, as on an upright sketch.
+        assert!(!stacks([0.0, 1.0], &apart));
+        // x is turned a quarter: now it is x that is lost.
+        assert!(stacks_at_one_height([0.0, 0.0], [0.0, 1.0], &level, 1e-6));
     }
 
     #[test]

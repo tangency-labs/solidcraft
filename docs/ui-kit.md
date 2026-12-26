@@ -487,6 +487,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `settings_plugin_card`, `checkbox_at` | Installed plugin card with 36 pt content, 12 pt padding, 36 pt tile, 13 pt semibold title, 11 pt version, 12 pt description and 2 pt text gap. The unframed 24 pt folder action and 16 pt checkbox are centred; actions wrap on narrow cards. | `control_fill`, `dialog_border`, `radius_lg`, `space_12/16/24` |
 | `mirrored_icon_button_at` | Directional counterpart of an existing icon master, sharing icon-button presentation and accessible label | Shared icon-button tokens |
 | `icon_button_at` | Icon action inside a supplied rectangle | `form_icon_inset`, `text/dim`, icon palette |
+| `icon_toggle_at` | `icon_button_at` that stays lit while on (selected fill, reports selected to screen readers), e.g. a button that shows a hidden panel again | Icon-button tokens, `selected_bg`, `selected_ink` |
 | `button_pair`, `PairButton` | Equal secondary actions, optional icons and selected state | `form_button_height`, control/selection/icon tokens |
 | `footer`, `footer_with_left`, `Footer`, `Action`, `HeaderActions` | OK/Cancel with optional Apply, compute status or selected action; `footer_with_left` reserves a clipped left slot where `icon_label_button` truncates to fit beside the normal actions; `HeaderActions` puts the same buttons in a header row | `form_footer/button_height`, `dialog_footer/rule`, `control_*`, `accent`, spacing |
 | `keyboard` | Esc cancels, unowned Enter submits when valid | none |
@@ -664,7 +665,12 @@ The `form_ink`, `form_dim`, `form_primary`, `form_error` and `form_error_fill`
 colour keys match the approved light cards. Dark values follow existing text,
 accent and error palette roles; every role is exported by theme files and measured
 by the colour-vision checks. Invalid fields include both error text and a tinted
-surface. Long variable-height lists can use `Window::placed` with a top-left pivot to
+surface. Text on that surface takes `Tokens::error_ink()`, which moves a theme's
+`form_error` toward its text colour where the red alone reads below 4.5:1.
+Error reports and values without a box use `error_report_ink()` on the dialog body.
+Expanded cell editors are painted on `control_fill` composited over the dialog body, and
+pass that colour to `error_ink_over` for their text and `error_report_ink_over` for the note.
+Long variable-height lists can use `Window::placed` with a top-left pivot to
 keep their painted controls and scenario targets aligned as they grow.
 Completion lists use the approved 230 pt minimum width (derived from card and
 spacing tokens), show kind labels on the right, selected details beneath
