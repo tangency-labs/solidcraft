@@ -3520,8 +3520,8 @@ impl SurfaceSheet {
         // A bend's panel made on a rim across or past another bend's end: that rim as the copy's
         // build reports it.
         for (_, made) in &mut self.recipes {
-            if let PanelMade::Bend { on: Some(part), .. } = made {
-                turn_part(part);
+            if let PanelMade::Bend { on, edge, .. } = made {
+                on.iter_mut().chain(edge).for_each(turn_part);
             }
         }
     }
@@ -6474,6 +6474,7 @@ mod tests {
                 PanelMade::Bend {
                     feature: makers[0],
                     on: Some(SheetPart::Rim { panel: "support".into(), edge: RimEdge::Sketch { curve: "l1".into() } }),
+                    edge: None,
                 },
             ),
             (
@@ -6481,6 +6482,7 @@ mod tests {
                 PanelMade::Bend {
                     feature: makers[1],
                     on: Some(SheetPart::Rim { panel: "support".into(), edge: RimEdge::Sketch { curve: "l2".into() } }),
+                    edge: None,
                 },
             ),
         ];

@@ -3604,6 +3604,83 @@ fn replace_face_align_remove() {
     assert_eq!(measure(&mut s)["body_count"], 1);
 }
 
+/// A picked point that lies on no face is said to lie on no face, in a millimetre and an inch
+/// design. Before, it was refused as "not supported yet: replacing a face that is not planar",
+/// which blamed a face the pick never found. A point on a curved face still says that.
+#[test]
+fn replace_face_says_a_point_on_no_face_is_on_no_face() {
+    let mut wrong = Vec::new();
+    for inch in [false, true] {
+        let mut s = Session::default();
+        if inch {
+            run(&mut s, "document.units", json!({"units": "in"}));
+        }
+        run(&mut s, "solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "A"}));
+        run(&mut s, "solid.cylinder", json!({"radius": "3 mm", "height": "10 mm", "base": [30, 0, 0], "axis": "Z", "body_name": "C"}));
+        let before = s.doc.to_json();
+        for (point, want) in [
+            // Inside the box, 5 mm from every face; far off the box; on the cylinder's curved side.
+            ([5, 5, 5], "no face of `A` at [5, 5, 5]"),
+            ([50, 5, 10], "no face of `A` at [50, 5, 10]"),
+            ([33, 0, 5], "not planar"),
+        ] {
+            let body = if want == "not planar" { "C" } else { "A" };
+            let said = s
+                .execute("solid.replace_face", &json!({"faces": [point], "target": {"origin": [0, 0, 15], "normal": [0, 0, 1]}, "body": body}))
+                .map_or_else(|e| e.to_string(), |_| "accepted".to_string());
+            if !said.contains(want) {
+                wrong.push(format!("{point:?} (inch: {inch}): {said}"));
+            }
+            assert_eq!(s.doc.to_json(), before, "a refusal leaves the design as it was");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same refusal holds where the pick lies equally far from the faces of two bodies (which the
+/// face lookup reports as a tie, not as a face): boxes 10 mm wide at x 0 and x 30, a pick between
+/// them at x 20, 10 mm from each, with no `body` named. And the point is said as the caller gave
+/// it: a box in a component moved 100 along x, picked at [105, 5, 5], off every face, is read in the
+/// component's frame as [5, 5, 5], but the refusal names [105, 5, 5].
+#[test]
+fn replace_face_no_face_covers_a_tie_between_bodies_and_names_the_callers_point() {
+    let mut wrong = Vec::new();
+    let target = json!({"origin": [0, 0, 15], "normal": [0, 0, 1]});
+    for inch in [false, true] {
+        let mut s = Session::default();
+        if inch {
+            run(&mut s, "document.units", json!({"units": "in"}));
+        }
+        run(&mut s, "solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "B"}));
+        let before = s.doc.to_json();
+        let said = s
+            .execute("solid.replace_face", &json!({"faces": [[20, 5, 5]], "target": target.clone()}))
+            .map_or_else(|e| e.to_string(), |_| "accepted".to_string());
+        if !said.contains("no face of a body at [20, 5, 5]") {
+            wrong.push(format!("tie (inch: {inch}): {said}"));
+        }
+        assert_eq!(s.doc.to_json(), before, "a refusal leaves the design as it was");
+
+        let mut s = Session::default();
+        if inch {
+            run(&mut s, "document.units", json!({"units": "in"}));
+        }
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "A"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        let before = s.doc.to_json();
+        let said = s
+            .execute("solid.replace_face", &json!({"faces": [[105, 5, 5]], "target": target.clone()}))
+            .map_or_else(|e| e.to_string(), |_| "accepted".to_string());
+        if !said.contains("no face of a body at [105, 5, 5]") {
+            wrong.push(format!("placed (inch: {inch}): {said}"));
+        }
+        assert_eq!(s.doc.to_json(), before, "a refusal leaves the design as it was");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Replace Face with a target plane at an angle (roadmap item DM-1.4): the top of a
 /// 10 × 10 × 15 box goes onto the plane x + z = 15 (z falls from 15 to 5 across the box), so the
 /// volume is 10 · ∫₀¹⁰ (15 − x) dx = 1000, whichever way the target's normal points. Tilted the
@@ -7553,6 +7630,79 @@ fn an_emboss_that_works_has_no_warning() {
         let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 2, "mode": mode}));
         assert!(reply["warning"].is_null(), "{mode}: {reply}");
         run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// A Deboss run to the plate's thickness or past it leaves nothing under its profile: a hole, not a
+/// recess. It still builds, with the exact volume of the hole, and says so by the body's name; one
+/// that stops short says nothing. A raised Emboss never does. Picking the face takes the same road.
+#[test]
+fn a_deboss_that_goes_right_through_the_body_says_so() {
+    for face in [false, true] {
+        for (depth, through) in [(0.5, false), (1.99, false), (2.0, true), (5.0, true), (1000.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 2, "body_name": "Plate"}));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [20, 20, 2]}, "name": "Logo"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "Logo", "depth": depth, "mode": "deboss"});
+            if face {
+                params["face"] = json!([20, 20, 2]);
+            }
+            let reply = run(&mut s, "solid.emboss", params);
+            let warning = reply["warning"].as_str().unwrap_or_default();
+            let what = format!("face={face} depth={depth}: {reply}");
+            if through {
+                assert!(warning.contains("the deboss cuts through `Plate`"), "{what}");
+            } else {
+                assert!(reply["warning"].is_null(), "{what}");
+            }
+            assert!(rel(volume(&mut s), 3200.0 - 100.0 * f64::min(depth, 2.0)) < 1e-9, "{what}");
+            run(&mut s, "edit.undo", json!({}));
+            assert!(rel(volume(&mut s), 3200.0) < 1e-12, "{what}");
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 20, 2]}, "name": "Logo"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 5}));
+    assert!(reply["warning"].is_null(), "{reply}");
+
+    // Two profiles, two tools: the floors are looked for on both.
+    for face in [false, true] {
+        for (depth, through) in [(0.5, false), (5.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 2, "body_name": "Plate"}));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [20, 20, 2]}, "name": "Logo"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [25, 25], "p1": [35, 35]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "Logo", "depth": depth, "mode": "deboss"});
+            if face {
+                params["face"] = json!([20, 20, 2]);
+            }
+            let reply = run(&mut s, "solid.emboss", params);
+            assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("cuts through `Plate`")), through, "face={face} depth={depth}: {reply}");
+            assert!(rel(volume(&mut s), 3200.0 - 200.0 * f64::min(depth, 2.0)) < 1e-9, "face={face} depth={depth}");
+        }
+    }
+
+    // Round a tube's 2 mm wall the floor follows the face, and is found there too. A depth that
+    // reaches the inner wall is refused, so no case here goes through.
+    for depth in [1.0, 1.9] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 18}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Ring", "distance": 30, "body_name": "Tube"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Logo"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-4, 10], "p1": [4, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": depth, "mode": "deboss", "face": [0, -20, 15]}));
+        assert!(reply["warning"].is_null(), "depth={depth}: {reply}");
     }
 }
 
