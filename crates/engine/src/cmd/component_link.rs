@@ -5062,12 +5062,14 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`options` must be an object")),
     };
     let (transform, expressed) = placement_transform(s, p, cmd)?;
+    // Plugin transactions run on scratch copies. Their writable path stays unset, but
+    // self-links, dependency cycles and relative links still refer to the original design.
     let source = match (given, held) {
         (Some(given), None) => {
             // A network or device path is judged from its text, as given, before anything reads it.
-            link_refused(s.path.as_deref(), given).map_err(|e| bad(cmd, e.to_string()))?;
+            link_refused(s.design_path(), given).map_err(|e| bad(cmd, e.to_string()))?;
             let file = absolute(Path::new(given));
-            if s.path.as_deref().is_some_and(|own| same_file(Path::new(own), &file)) {
+            if s.design_path().is_some_and(|own| same_file(Path::new(own), &file)) {
                 return Err(bad(cmd, "a design can't be linked into itself"));
             }
             Source::File(file)
@@ -5083,9 +5085,9 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     // reused or new. A source that can't be read is told of when it is imported (or reused as is).
     let mut check_incomplete = false;
     let mut preread = match (&source, &importer) {
-        (Source::File(file), None) if cad_file.is_none() => match read_link(file, s.path.as_deref(), false) {
+        (Source::File(file), None) if cad_file.is_none() => match read_link(file, s.design_path(), false) {
             Ok(bytes) => {
-                check_incomplete = !check_link_candidate(file, s.path.as_deref(), &bytes)?;
+                check_incomplete = !check_link_candidate(file, s.design_path(), &bytes)?;
                 Some(bytes)
             }
             Err(e @ EngineError::LinkCycle { .. }) => return Err(e),
@@ -5098,7 +5100,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let selected_bytes = match selection {
         Some(_) => Some(match preread.clone() {
             Some(bytes) => bytes,
-            None => source.bytes(s.path.as_deref())?,
+            None => source.bytes(s.design_path())?,
         }),
         None => None,
     };
@@ -5129,7 +5131,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                     if selected_configuration(link) != configuration {
                         return None;
                     }
-                    let stored = link_target(&resolve(s.path.as_deref(), &link.path));
+                    let stored = link_target(&resolve(s.design_path(), &link.path));
                     (same_link_target(&stored, &target)
                         && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
                             == importer.as_ref().map(|i| (&i.id, linked_options(&options))))
@@ -5168,8 +5170,8 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                 // Its joints are read from the design again, which takes the whole link to that
                 // reading: a design changed since the link last read it would change every other
                 // occurrence of it too, which only Update Links does.
-                let file = resolve(s.path.as_deref(), &link.path);
-                let bytes = read_link(&file, s.path.as_deref(), false)?;
+                let file = resolve(s.design_path(), &link.path);
+                let bytes = read_link(&file, s.design_path(), false)?;
                 let now = FileDigests::of(&bytes, false);
                 if link.file_sha256.as_deref().is_some_and(|kept| !now.matches_with_bytes(kept, &bytes)) {
                     return Err(bad(
@@ -5178,7 +5180,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                     ));
                 }
                 let mine = tree::Keep { structure: true, flexible: Some(true), occurrence: Some(occurrence) };
-                let (_, _, told, kept) = take_design(s, component, &link, &resolve(s.path.as_deref(), &link.path), configuration, mine, false, cmd)?;
+                let (_, _, told, kept) = take_design(s, component, &link, &file, configuration, mine, false, cmd)?;
                 warnings.extend(told);
                 joints = (kept.joints > 0 && flexible_occurrences(s, component).contains(&occurrence)).then_some(kept.joints);
                 super::joints::resolve(s);
@@ -5205,8 +5207,8 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = match selected_bytes.or_else(|| preread.take()) {
         Some(bytes) => bytes,
         None => match (&importer, source.file()) {
-            (Some(_), Some(file)) => read_link(file, s.path.as_deref(), true)?,
-            _ => source.bytes(s.path.as_deref())?,
+            (Some(_), Some(file)) => read_link(file, s.design_path(), true)?,
+            _ => source.bytes(s.design_path())?,
         },
     };
     // An importer's file is read by the plugin, which writes the design the bodies come from; the
@@ -5218,7 +5220,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
             s.plugin_state.linked_files.insert(link_target(file));
             let made = crate::plugin::import_design_bytes(s, importer, &file.to_string_lossy(), &options)?;
             // The plugin read the file itself: what it read is what the link's digest says.
-            let again = read_link(file, s.path.as_deref(), true)?;
+            let again = read_link(file, s.design_path(), true)?;
             if DesignLink::file_digest(&again) != DesignLink::file_digest(&bytes) {
                 return Err(bad(cmd, format!("{}: the file changed while it was being read; insert it again", file.display())));
             }
@@ -5315,7 +5317,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A design in memory has no file: the link names none, and keeps the bodies it brought in.
     let (path, link_path) = match &source {
-        Source::File(file) => (stored(s.path.as_deref(), file), file.to_string_lossy().into_owned()),
+        Source::File(file) => (stored(s.design_path(), file), file.to_string_lossy().into_owned()),
         Source::Session { .. } => (String::new(), String::new()),
     };
     // A link that keeps the design's structure says so from the start, also while the design
@@ -9812,6 +9814,48 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Plate"}));
         run(&mut part, "file.save", json!({"path": path}));
+    }
+
+    #[test]
+    fn scratch_insert_design_refuses_self_and_parent_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (top, sub) = (dir.path().join("Top.sc"), dir.path().join("Sub.sc"));
+        save_box(&top, 5.0);
+        let mut child = Session::default();
+        run(&mut child, "component.insert_design", json!({"path": top}));
+        run(&mut child, "file.save", json!({"path": sub}));
+
+        let mut live = Session::default();
+        run(&mut live, "doc.open", json!({"path": top}));
+        // The worker takes a copy, then the plugin starts a transaction on another copy.
+        let mut copy = live.scratch().scratch();
+        let direct = copy.execute("component.insert_design", &json!({"path": top, "reuse": true})).unwrap_err();
+        assert!(direct.to_string().contains("linked into itself"), "{direct}");
+        let cycle = copy.execute("component.insert_design", &json!({"path": sub, "reuse": true, "structure": true})).unwrap_err();
+        assert!(matches!(cycle, EngineError::LinkCycle { .. }), "{cycle}");
+        assert!(copy.doc.links.is_empty());
+        assert!(copy.path.is_none());
+    }
+
+    #[test]
+    fn scratch_insert_design_reuses_a_relative_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("parts")).unwrap();
+        let part = dir.path().join("parts").join("Plate.sc");
+        save_box(&part, 5.0);
+        let mut live = Session::default();
+        run(&mut live, "file.save", json!({"path": dir.path().join("Top.sc")}));
+        let mut copy = live.scratch();
+        let first = run(&mut copy, "component.insert_design", json!({"path": part, "reuse": true}));
+        assert_eq!(first["path"], "parts/Plate.sc");
+        // Exercise the relative spelling kept in the design file.
+        let component = first["component"].as_u64().unwrap();
+        copy.doc_mut().links.get_mut(&component).unwrap().path = "parts/Plate.sc".into();
+        let next = run(&mut copy, "component.insert_design", json!({"path": part, "reuse": true}));
+        assert_eq!(next["component"], first["component"]);
+        assert_ne!(next["occurrence"], first["occurrence"]);
+        assert_eq!(copy.doc.links.len(), 1);
+        assert!(copy.path.is_none());
     }
 
     /// Relink Source: a linked body the new design lacks takes its hidden, locked and see-through

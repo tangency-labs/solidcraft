@@ -10,6 +10,13 @@ fn parse(value: &Value) -> Result<Manifest> {
     parse_manifest(&serde_json::to_vec(value).unwrap(), "sample")
 }
 
+fn encoded_swatch(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    let pixels = image::RgbImage::from_pixel(width, height, image::Rgb([137, 61, 23]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut out, format).unwrap();
+    out.into_inner()
+}
+
 /// Synthetic pixels only: package swatches keep their colours and never affect const inputs.
 #[test]
 fn swatches_validate_package_paths_sizes_types_and_images_without_refusing_the_manifest() {
@@ -30,15 +37,9 @@ fn swatches_validate_package_paths_sizes_types_and_images_without_refusing_the_m
     value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"finish":{"type":"string","oneOf":options}}}}]);
     let parsed = parse(&value).expect("bad artwork never refuses a plugin");
     let entries = &parsed.runtime.unwrap().entries;
-    let encoded = |width, height, format| {
-        let pixels = image::RgbImage::from_pixel(width, height, image::Rgb([137, 61, 23]));
-        let mut out = std::io::Cursor::new(Vec::new());
-        pixels.write_to(&mut out, format).unwrap();
-        out.into_inner()
-    };
-    let png = encoded(128, 128, image::ImageFormat::Png);
-    let jpg = encoded(256, 256, image::ImageFormat::Jpeg);
-    let wide = encoded(257, 1, image::ImageFormat::Png);
+    let png = encoded_swatch(128, 128, image::ImageFormat::Png);
+    let jpg = encoded_swatch(256, 256, image::ImageFormat::Jpeg);
+    let wide = encoded_swatch(257, 1, image::ImageFormat::Png);
     let mut oversized_png = png.clone();
     oversized_png.resize(65537, 0);
     let report = swatches::check(entries, |path| {
@@ -56,7 +57,7 @@ fn swatches_validate_package_paths_sizes_types_and_images_without_refusing_the_m
     assert_eq!(report.warnings.len(), 8, "{:?}", report.warnings);
     assert!(swatches::decode("wrong.png", b"GIF89a").is_err());
     assert!(swatches::decode("wrong.jpg", &png).is_err());
-    assert!(swatches::decode("tall.png", &encoded(1, 257, image::ImageFormat::Png)).is_err());
+    assert!(swatches::decode("tall.png", &encoded_swatch(1, 257, image::ImageFormat::Png)).is_err());
     assert!(swatches::decode("walnut.jpeg", &jpg).is_ok());
     let mut exact_limit = png.clone();
     exact_limit.resize(65536, 0);
@@ -1249,6 +1250,333 @@ fn panel_row_actions_preserve_opaque_ids_with_slashes() {
 }
 
 #[test]
+fn panel_surface_needs_a_capability_and_only_declared_entry_points() {
+    let mut manifest = panel_manifest();
+    manifest["runtime"]["entries"] = json!(["make", {"name":"load","effect":"read"}]);
+    let panel = &mut manifest["runtime"]["ui"]["panels"][0];
+    panel["layout"]["nodes"][0]["widget"] = json!({"text":"Loading"});
+    panel["surface"] = json!({"bind":"/view","actions":["make"],"on_show":"load"});
+    assert!(parse(&manifest).is_err(), "surfaces require a capability");
+    manifest["optional_capabilities"] = json!(["panel-surface@0.1"]);
+    assert!(parse(&manifest).is_err(), "a surface cannot depend on an optional capability");
+    manifest["optional_capabilities"] = json!([]);
+    manifest["capabilities"] = json!(["ui@0.1", "commands@0.2", "panel-surface@0.1.3"]);
+    let declarations = parse(&manifest).unwrap().runtime.unwrap().ui.unwrap();
+    let mut event = ui::UiEvent { panel: "tools".into(), event: ui::EventKind::Press, path: "load".into(), row: None, value: None };
+    assert_eq!(declarations.action_command("sample", 0, &event).unwrap(), "sample.load");
+    event.row = Some("target".into());
+    assert!(declarations.action_command("sample", 0, &event).is_err());
+    event.path = "make".into();
+    assert_eq!(declarations.action_command("sample", 0, &event).unwrap(), "sample.make");
+    event.event = ui::EventKind::Select;
+    assert!(declarations.action_command("sample", 0, &event).is_err());
+    for option in ["job", "dialog_hook"] {
+        let mut invalid = manifest.clone();
+        invalid["capabilities"] = json!(["ui@0.1", "commands@0.2", "panel-surface@0.1", "dialog@0.1"]);
+        invalid["runtime"]["entries"][1][option] = json!(true);
+        assert!(matches!(parse(&invalid), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.ui.panels.surface.on_show"));
+    }
+    for invalid in [
+        json!(null),
+        json!({"bind":"relative","actions":["make"]}),
+        json!({"bind":"/view","actions":["other"]}),
+        json!({"bind":"/view","actions":["make","make"]}),
+        json!({"bind":"/view","actions":["load"],"on_show":"make"}),
+        json!({"bind":"/view","actions":["load"],"on_show":"load"}),
+        json!({"bind":"/view","actions":["make"],"on_show":"unknown"}),
+    ] {
+        manifest["runtime"]["ui"]["panels"][0]["surface"] = invalid;
+        assert!(parse(&manifest).is_err(), "{manifest}");
+    }
+}
+
+#[test]
+fn panel_surface_actions_require_the_right_element_and_target() {
+    let spec = ui::SurfaceSpec { bind: "/view".into(), actions: vec!["make".into(), "edit".into(), "open".into()], on_show: None };
+    let view = ui::surface::parse(
+        &spec,
+        &json!({"id":"jobs","height":200,"elements":[
+            {"id":"item","h":24,"row":"jobs/42","action":"make","double":"open","context":[{"label":"Edit","action":"edit"}]},
+            {"id":"other","h":24,"row":"jobs/11","action":"make","disabled":true},
+            {"id":"query","h":24,"input":true,"action":"edit"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut event = ui::UiEvent { panel: "tools".into(), event: ui::EventKind::Press, path: "make".into(), row: Some("jobs/42".into()), value: None };
+    for action in ["make", "open", "edit"] {
+        event.path = action.into();
+        assert!(view.allows(&event));
+    }
+    event.row = Some("jobs/11".into());
+    assert!(!view.allows(&event), "a menu belongs to a specific target");
+    event.path = "make".into();
+    assert!(!view.allows(&event), "the target is disabled");
+    event.path = "edit".into();
+    event.row = None;
+    assert!(!view.allows(&event), "a text input has no press action");
+    event.event = ui::EventKind::Change;
+    event.value = Some(ui::UiValue::Text("new".into()));
+    assert!(view.allows(&event));
+    event.value = Some(ui::UiValue::Flag(true));
+    assert!(!view.allows(&event));
+}
+
+#[test]
+fn panel_surface_canvas_drop_requires_an_enabled_row_and_its_declared_drop_action() {
+    let spec = ui::SurfaceSpec { bind: "/view".into(), actions: vec!["place".into(), "pick".into(), "open".into()], on_show: None };
+    let view = ui::surface::parse(
+        &spec,
+        &json!({"id":"parts","height":72,"elements":[
+            {"id":"one","h":24,"row":"part/1","action":"pick","double":"open","drop":"place","drag_preview":"grant:library/Parts/Stop Block.scprt"},
+            {"id":"two","y":24,"h":24,"row":"part/2","drop":"place","disabled":true},
+            {"id":"three","y":48,"h":24,"row":"part/3","action":"place"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut event = ui::UiEvent {
+        panel: "tools".into(),
+        event: ui::EventKind::Press,
+        path: "place".into(),
+        row: Some("part/1".into()),
+        value: Some(ui::UiValue::Text(r#"{"point_mm":[0,-2.5,1e3]}"#.into())),
+    };
+    assert!(view.allows(&event));
+    for row in [None, Some("part/2"), Some("part/3"), Some("gone")] {
+        event.row = row.map(String::from);
+        assert!(!view.allows(&event), "{row:?}");
+    }
+    event.row = Some("part/1".into());
+    for action in ["pick", "open"] {
+        event.path = action.into();
+        assert!(!view.allows(&event), "a drop is not a click or double click");
+    }
+    event.path = "place".into();
+    event.event = ui::EventKind::Change;
+    assert!(!view.allows(&event));
+    event.event = ui::EventKind::Press;
+    event.value = None;
+    assert!(!view.allows(&event), "a click cannot invoke a drop-only binding");
+    event.path = "pick".into();
+    assert!(view.allows(&event), "dragging leaves the ordinary click available");
+    for invalid in [
+        json!({"id":"a","h":24,"drop":"place"}),
+        json!({"id":"a","h":24,"row":" ","drop":"place"}),
+        json!({"id":"a","h":24,"row":"one","drop":"other"}),
+        json!({"id":"a","h":24,"row":"one","drop":"place","input":true,"action":"pick"}),
+        json!({"id":"a","h":24,"row":"one","drop":"place","style":"line"}),
+        json!({"id":"a","h":24,"row":"one","drag_preview":"grant:library/A.scprt"}),
+        json!({"id":"a","h":24,"row":"one","drop":"place","drag_preview":"/tmp/A.scprt"}),
+        json!({"id":"a","h":24,"row":"one","drop":"place","drag_preview":"grant:library/../A.scprt"}),
+        json!({"id":"a","h":24,"row":"one","drop":"place","drag_preview":"grant:library//A.scprt"}),
+        json!({"id":"a","h":24,"row":"one","drop":"place","drag_preview":"grant:library/C:\\A.scprt"}),
+    ] {
+        assert!(ui::surface::parse(&spec, &json!({"id":"parts","elements":[invalid]}).to_string()).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn panel_surface_canvas_drop_accepts_only_a_bounded_finite_point() {
+    let mut manifest = panel_manifest();
+    manifest["capabilities"] = json!(["ui@0.1", "commands@0.2", "panel-surface@0.1"]);
+    let panel = &mut manifest["runtime"]["ui"]["panels"][0];
+    panel["layout"]["nodes"][0]["widget"] = json!({"text":"Loading"});
+    panel["surface"] = json!({"bind":"/view","actions":["make"]});
+    let declarations = parse(&manifest).unwrap().runtime.unwrap().ui.unwrap();
+    let spec = declarations.panels[0].surface.as_ref().unwrap();
+    let view = ui::surface::parse(spec, r#"{"id":"parts","elements":[{"id":"one","h":24,"row":"one","drop":"make"}]}"#).unwrap();
+    let point = r#"{"point_mm":[1,2,3]}"#;
+    let mut event = ui::UiEvent {
+        panel: "tools".into(),
+        event: ui::EventKind::Press,
+        path: "make".into(),
+        row: Some("one".into()),
+        value: Some(ui::UiValue::Text(point.into())),
+    };
+    assert_eq!(declarations.action_command("sample", 0, &event).unwrap(), "sample.make");
+    assert!(view.allows(&event));
+    let oversized = format!("{point}{}", " ".repeat(129 - point.len()));
+    for invalid in [
+        "part.scprt",
+        "[[1,2,3]]",
+        r#"{"point_mm":[1,2]}"#,
+        r#"{"point_mm":[1,2,3,4]}"#,
+        r#"{"point_mm":[1,"2",3]}"#,
+        r#"{"point_mm":[1e400,2,3]}"#,
+        r#"{"point_mm":[1,2,3],"path":"/outside"}"#,
+        r#"{"point_mm":[1,2,3],"point_mm":[4,5,6]}"#,
+        &oversized,
+    ] {
+        event.value = Some(ui::UiValue::Text(invalid.into()));
+        assert!(declarations.action_command("sample", 0, &event).is_err(), "{invalid}");
+        assert!(!view.allows(&event), "{invalid}");
+    }
+    event.value = Some(ui::UiValue::Number(1.0));
+    assert!(!view.allows(&event));
+}
+
+#[test]
+fn panel_surface_accepts_one_bounded_inline_png_and_rejects_other_sources() {
+    use std::fmt::Write as _;
+    let hex = |bytes: &[u8]| {
+        let mut text = String::with_capacity(2 * bytes.len());
+        for byte in bytes {
+            write!(text, "{byte:02x}").unwrap();
+        }
+        text
+    };
+    let spec = ui::SurfaceSpec { bind: "/view".into(), actions: vec!["edit".into()], on_show: None };
+    let parse = |elements: Value| ui::surface::parse(&spec, &json!({"id":"details","elements":elements}).to_string());
+    let mut bytes = encoded_swatch(256, 256, image::ImageFormat::Png);
+    bytes.resize(64 * 1024, 0);
+    let png = hex(&bytes);
+    let preview = json!({"id":"preview","h":96,"png":png,"tip":"Part preview"});
+    let view = parse(json!([preview])).unwrap();
+    let picture = view.elements[0].picture.as_ref().unwrap();
+    assert_eq!(picture.size, [256, 256]);
+    assert_eq!(&picture.rgba[..4], &[137, 61, 23, 255]);
+    assert!(parse(json!([preview,{"id":"another","h":96,"png":png}])).is_err());
+    for (field, value) in [("icon", "box"), ("text", "Label"), ("style", "line")] {
+        let mut invalid = preview.clone();
+        invalid[field] = json!(value);
+        assert!(parse(json!([invalid])).is_err(), "{field}");
+    }
+    assert!(parse(json!([{"id":"editor","h":24,"input":true,"action":"edit","png":png}])).is_err());
+    for (reason, invalid) in [
+        ("odd length", "f".to_string()),
+        ("bad digit", "zz".to_string()),
+        ("bad bytes", "0001".to_string()),
+        ("external path", "preview.png".to_string()),
+        ("JPEG", hex(&encoded_swatch(16, 16, image::ImageFormat::Jpeg))),
+        ("width", hex(&encoded_swatch(257, 1, image::ImageFormat::Png))),
+        ("height", hex(&encoded_swatch(1, 257, image::ImageFormat::Png))),
+        ("byte limit", format!("{png}00")),
+    ] {
+        assert!(parse(json!([{"id":"preview","h":96,"png":invalid}])).is_err(), "{reason}");
+    }
+}
+
+#[test]
+fn panel_surface_focus_and_completion_actions_require_an_input() {
+    let spec = ui::SurfaceSpec { bind: "/view".into(), actions: vec!["edit".into(), "save".into(), "discard".into()], on_show: None };
+    let parse = |value: Value| ui::surface::parse(&spec, &value.to_string());
+    let editor = json!({"id":"editor","focus":"name","elements":[
+        {"id":"name","h":24,"row":"job/42","input":true,"action":"edit","submit":"save","cancel":"discard"},
+        {"id":"label","h":24,"text":"Name"}
+    ]});
+    let view = parse(editor.clone()).unwrap();
+    assert_eq!(view.focus.as_deref(), Some("name"));
+    for (field, action) in [("submit", "save"), ("cancel", "discard")] {
+        let mut event = ui::UiEvent {
+            panel: "tools".into(),
+            event: ui::EventKind::Change,
+            path: action.into(),
+            row: Some("job/42".into()),
+            value: Some(ui::UiValue::Text("New name".into())),
+        };
+        assert!(view.allows(&event));
+        event.row = Some("job/11".into());
+        assert!(!view.allows(&event), "a completion belongs to its editor row");
+        event.row = Some("job/42".into());
+        event.event = ui::EventKind::Press;
+        event.value = None;
+        assert!(!view.allows(&event), "a completion must carry the edited text");
+        let mut undeclared = editor.clone();
+        undeclared["elements"][0][field] = json!("other");
+        assert!(parse(undeclared).is_err(), "undeclared {field}");
+        let mut button = json!({"id":"editor","elements":[{"id":"button","h":24,"action":"edit"}]});
+        button["elements"][0][field] = json!(action);
+        assert!(parse(button).is_err(), "a button cannot have {field}");
+    }
+    for focus in ["missing", "label"] {
+        let mut invalid = editor.clone();
+        invalid["focus"] = json!(focus);
+        assert!(parse(invalid).is_err(), "focus on {focus}");
+    }
+    let mut disabled = editor;
+    disabled["elements"][0]["disabled"] = json!(true);
+    assert!(parse(disabled).is_err(), "focus cannot target a disabled input");
+}
+
+#[test]
+fn panel_surface_checks_geometry_text_ids_and_actions_before_publishing() {
+    let spec = ui::SurfaceSpec { bind: "/view".into(), actions: vec!["make".into()], on_show: None };
+    let element = json!({"id":"left_1.a","h":24,"x":-30,"w":-10,"action":"make"});
+    let parse = |value: Value| ui::surface::parse(&spec, &value.to_string());
+    assert!(parse(json!({"id":"jobs","elements":[{"id":"go","h":24,"icon":"icons/go.svg","action":"make"}]})).is_ok());
+    assert!(parse(json!({"id":"jobs","elements":[element]})).is_ok());
+    assert!(parse(json!({"id":"jobs","elements":[element,element]})).is_err());
+    assert!(parse(json!({"id":"jobs","reveal":"missing"})).is_err());
+    assert!(parse(json!({"id":"jobs","header":1025})).is_err());
+    assert!(parse(json!({"id":"jobs","height":1e40})).is_err());
+    assert!(parse(json!({"id":"jobs","elements":vec![json!({"id":"a","h":1});10_001]})).is_err());
+    for invalid in [
+        json!({"id":"a","h":24,"input":true}),
+        json!({"id":"a","h":24,"input":true,"action":"make","double":"make"}),
+        json!({"id":"a","h":24,"input":true,"action":"make","context":[{"label":"Make","action":"make"}]}),
+        json!({"id":"a","h":1,"style":"line","action":"make"}),
+        json!({"id":"a","h":1,"style":"line","double":"make"}),
+        json!({"id":"a","h":1,"style":"line","context":[{"label":"Make","action":"make"}]}),
+    ] {
+        assert!(parse(json!({"id":"jobs","elements":[invalid]})).is_err(), "{invalid}");
+    }
+    for (field, value) in [
+        ("id", json!("not/id")),
+        ("h", json!(0)),
+        ("y", json!(-1)),
+        ("x", json!(4097)),
+        ("w", json!(1e40)),
+        ("tip", json!("\n")),
+        ("style", json!("raw")),
+        ("html", json!("abc")),
+        ("zone", json!("other")),
+        ("text", json!("x".repeat(4097))),
+        ("row", json!("x".repeat(1025))),
+        ("icon", json!("../image.svg")),
+        ("icon", json!("https://example.invalid/image.svg")),
+        ("icon", json!("icons/../go.svg")),
+        ("icon", json!("icons/go.png")),
+        ("action", json!("no")),
+        ("double", json!("no")),
+        ("context", json!([{"label":"Edit","action":"other"}])),
+        ("context", json!(vec![json!({"label":"Edit","action":"make"}); 9])),
+    ] {
+        let mut bad = element.clone();
+        bad[field] = value;
+        assert!(parse(json!({"id":"jobs","elements":[bad]})).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn panel_surface_updates_are_atomic_across_data_changes_and_frame_adoption() {
+    let mut panel = parse(&panel_manifest()).unwrap().runtime.unwrap().ui.unwrap().panels.remove(0);
+    panel.surface = Some(ui::SurfaceSpec { bind: "/view".into(), actions: vec!["make".into()], on_show: None });
+    let mut data = ui::PanelData::default();
+    let view = |id: &str| ui::Datum { path: "/view".into(), value: ui::UiValue::Text(json!({"id":id}).to_string()) };
+    let flag = ui::Datum { path: "/flag".into(), value: ui::UiValue::Flag(true) };
+    data.set_data_for_panel(&panel, &[view("first")]).unwrap();
+    assert!(data.surface().is_none());
+    assert_eq!(data.latest_surface().unwrap().id, "first");
+    assert!(data.merge_frame());
+    data.set_data_for_panel(&panel, &[view("next")]).unwrap();
+    let pending = data.clone();
+    assert!(data.set_data_for_panel(&panel, &[flag.clone(), view("")]).is_err());
+    assert!(data.set_data_for_panel(&panel, &[ui::Datum { path: "/view".into(), value: ui::UiValue::Integer(4) }]).is_err());
+    assert_eq!(pending, data);
+    data.set_data_for_panel(&panel, &[flag]).unwrap();
+    assert!(std::ptr::eq(pending.latest_surface().unwrap(), data.latest_surface().unwrap()));
+    assert_eq!(data.surface().unwrap().id, "first");
+    assert_eq!(data.latest_surface().unwrap().id, "next");
+    assert!(data.merge_frame());
+    data.clear_data();
+    assert_eq!(data.surface().unwrap().id, "next");
+    assert!(data.latest_surface().is_none());
+    assert!(data.merge_frame());
+    assert!(data.surface().is_none());
+}
+
+#[test]
 fn panel_data_updates_are_atomic_and_merged_once_per_frame() {
     let mut data = ui::PanelData::default();
     let datum = |path: &str, value| ui::Datum { path: path.into(), value };
@@ -1273,6 +1601,28 @@ fn panel_data_updates_are_atomic_and_merged_once_per_frame() {
     assert!(data.merge_frame());
     assert_eq!(data.values().len(), 1);
     assert_eq!(data.get("/replacement"), Some(&ui::UiValue::Text("value".into())));
+}
+
+#[test]
+fn panel_data_clones_share_snapshots_and_isolate_updates() {
+    let mut data = ui::PanelData::default();
+    let edit = |value| ui::Datum { path: "/value".into(), value: ui::UiValue::Integer(value) };
+    data.set_data(&[edit(1)]).unwrap();
+    data.merge_frame();
+    data.set_data(&[edit(2)]).unwrap();
+    let mut worker = data.clone();
+    assert!(std::ptr::eq(data.values(), worker.values()));
+    let saved = serde_json::to_value(&worker).unwrap();
+    assert_eq!(saved, json!({"values":{"/value":{"integer":1}}}));
+    let restored: ui::PanelData = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.values(), data.values());
+    assert!(worker.merge_frame());
+    assert!(data.merge_frame());
+    assert!(std::ptr::eq(data.values(), worker.values()));
+    worker.set_data(&[edit(3)]).unwrap();
+    assert!(worker.merge_frame());
+    assert_eq!(worker.get("/value"), Some(&ui::UiValue::Integer(3)));
+    assert_eq!(data.get("/value"), Some(&ui::UiValue::Integer(2)));
 }
 
 #[test]

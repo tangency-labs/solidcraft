@@ -14502,6 +14502,7 @@ fn plugin_table_snapshot() -> solidcraft_engine::plugin::PanelSnapshot {
             zones: vec![DockZone::Bottom],
             initially_visible: true,
             default_height: None,
+            surface: None,
             layout: solidcraft_engine::plugin::ui::Layout {
                 root: 0,
                 nodes: vec![Node {
@@ -14578,6 +14579,292 @@ fn plugin_panels_register_declared_zones_and_draw_virtual_table_actions() {
     panel.data.merge_frame();
     let output = crate::test_support::frame(&ctx, Default::default(), |ui| super::plugin::draw(ui, &panel, 0, &mut Vec::new(), "in", 0));
     assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == "Posted operation"));
+}
+
+#[test]
+fn plugin_panel_surface_pins_chrome_reveals_and_activates_the_scrolled_target() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.surface = Some(SurfaceSpec { bind: "/view".into(), actions: vec!["pick".into(), "open".into()], on_show: None });
+    let view = serde_json::json!({
+        "id":"work","header":32,"footer":24,"height":6000,"reveal":"part",
+        "elements":[
+            {"id":"title","zone":"header","text":"Current project","h":28,"style":"heading"},
+            {"id":"first","text":"Outside the viewport","h":27},
+            {"id":"part","text":"Selected part","y":4010,"h":28,"row":"project/a","action":"pick","double":"open","style":"selected"},
+            {"id":"footer","text":"Footer action","zone":"footer","h":24,"x":-120,"w":-4,"action":"pick","disabled":true}
+        ]
+    });
+    panel.data.set_data_for_panel(&panel.panel, &[Datum { path: "/view".into(), value: UiValue::Text(view.to_string()) }]).unwrap();
+    panel.data.merge_frame();
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let mut frame = |height, time, events| {
+        crate::test_support::frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, height))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0),
+        )
+    };
+    // The header and footer fill the first frame. Resizing must still
+    // reveal the requested part without another guest publication.
+    frame(48.0, 0.1, Vec::new());
+    frame(245.0, 0.25, Vec::new());
+    let out = frame(245.0, 0.5, Vec::new());
+    let text: Vec<_> = crate::test_support::text_shapes(&out).map(|s| s.galley.job.text.as_str()).collect();
+    for label in ["Current project", "Selected part", "Footer action"] {
+        assert!(text.contains(&label), "{label}: {text:?}");
+    }
+    assert!(!text.contains(&"Outside the viewport"));
+    let area = |id: &str| crate::scenario::rect_of(&format!("plugin-panel:machining:tools:surface:{id}")).unwrap();
+    let part = area("part").center();
+    let footer = area("footer").center();
+    assert!(part.y > area("title").bottom() && part.y < area("footer").top());
+    for (at, time) in [(footer, 0.6), (part, 1.0), (part, 1.12)] {
+        frame(245.0, time, crate::test_support::pointer(at, true));
+        frame(245.0, time + 0.04, crate::test_support::pointer(at, false));
+    }
+    assert_eq!(actions.iter().map(|(entry, _)| entry.as_str()).collect::<Vec<_>>(), ["pick", "open"]);
+    assert!(actions.iter().all(|(_, e)| e.row.as_deref() == Some("project/a") && e.event == EventKind::Press));
+}
+
+#[test]
+fn plugin_panel_surface_arrow_after_click_moves_focus_once_and_enter_opens_that_row() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.surface = Some(SurfaceSpec { bind: "/view".into(), actions: vec!["pick".into(), "open".into()], on_show: None });
+    let view = serde_json::json!({"id":"jobs","height":90,"elements":[
+        {"id":"a","text":"First","row":"a","action":"pick","double":"open","h":30},
+        {"id":"b","text":"Second","row":"b","action":"pick","double":"open","h":30,"y":30},
+        {"id":"c","text":"Third","row":"c","action":"pick","double":"open","h":30,"y":60}
+    ]});
+    panel.data.set_data_for_panel(&panel.panel, &[Datum { path: "/view".into(), value: UiValue::Text(view.to_string()) }]).unwrap();
+    panel.data.merge_frame();
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let mut frame = |events| {
+        crate::test_support::frame(&ctx, egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
+            super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0);
+        });
+    };
+    frame(vec![]);
+    let first = crate::scenario::rect_of("plugin-panel:machining:tools:surface:a").unwrap().center();
+    frame(crate::test_support::pointer(first, true));
+    frame(crate::test_support::pointer(first, false));
+    for key in [egui::Key::ArrowDown, egui::Key::Enter, egui::Key::ArrowUp, egui::Key::Enter] {
+        frame(crate::test_support::key(key));
+    }
+    assert_eq!(
+        actions.iter().map(|(entry, e)| (entry.as_str(), e.row.as_deref().unwrap())).collect::<Vec<_>>(),
+        [("pick", "a"), ("pick", "b"), ("open", "b"), ("pick", "a"), ("open", "a")]
+    );
+}
+
+#[test]
+fn plugin_panel_surface_only_delivers_a_live_primary_drop_on_the_model() {
+    use solidcraft_engine::plugin::ui::*;
+    for ending in ["escape", "over panel", "lost focus", "read only", "switched", "replaced", "insert"] {
+        let mut h = plugin_panel_harness();
+        h.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+        if ending == "insert" {
+            h.app.run("assemble.begin", serde_json::json!({})).unwrap();
+        }
+        let mut panel = plugin_table_snapshot();
+        panel.panel.zones = vec![DockZone::Right];
+        panel.panel.surface = Some(SurfaceSpec { bind: "/view".into(), actions: vec!["pick".into(), "open".into(), "place".into()], on_show: None });
+        let view = serde_json::json!({"id":"tools","height":32,"elements":[
+            {"id":"part","h":30,"text":"Cutter","row":"tools/42","action":"pick","double":"open","drop":"place"}
+        ]});
+        panel.data = PanelData::default();
+        panel.data.set_data_for_panel(&panel.panel, &[Datum { path: "/view".into(), value: UiValue::Text(view.to_string()) }]).unwrap();
+        panel.data.merge_frame();
+        install_plugin_panel(&mut h.app, panel);
+        h.frames(4);
+        let from = crate::scenario::rect_of("plugin-panel:machining:tools:surface:part").unwrap().center();
+        let to = if ending == "over panel" { from + egui::vec2(0.0, 6.0) } else { egui::pos2(625.0, 410.0) };
+        h.frame_with(vec![egui::Event::PointerMoved(from)]);
+        h.frame_with(vec![button_event(from, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(from - egui::vec2(25.0, 0.0))]);
+        h.frame_with(vec![egui::Event::PointerMoved(to)]);
+        assert!(super::surface_dragged(&h.ctx), "the row starts a drag for {ending}");
+        let entries = |h: &crate::scenario::Harness| h.app.panel_runtime.as_ref().unwrap().plugins.queued_entries_for_test();
+        assert!(entries(&h).is_empty(), "a drag must not click or place before release");
+        match ending {
+            "escape" => h.frame_with(vec![host_key(egui::Key::Escape, true)]),
+            "lost focus" => h.window_unfocused = true,
+            "read only" => h.app.session.read_only = true,
+            "switched" => h.app.session.document_id = "another-design".into(),
+            "replaced" => h.app.session.plugin_state.panels.get_mut("machining").unwrap().approval = "another-build".into(),
+            _ => {}
+        }
+        h.frame_with(vec![button_event(to, false)]);
+        assert!(!super::surface_dragged(&h.ctx));
+        if ending == "insert" {
+            assert_eq!(entries(&h), vec![("place".into(), EventKind::Press, Some("tools/42".into()))]);
+            let event = h.app.panel_runtime.as_ref().unwrap().plugins.queued_event_for_test().unwrap();
+            assert!(h.app.session.plugin_panels()[0].data.surface().unwrap().allows(&event));
+            let Some(UiValue::Text(value)) = event.value else { panic!("missing landing point") };
+            let payload: serde_json::Value = serde_json::from_str(&value).unwrap();
+            let point: [f64; 3] = serde_json::from_value(payload["point_mm"].clone()).unwrap();
+            assert!(point.iter().all(|v| v.is_finite()));
+            assert!(point[1].abs() < 1e-6 || point[2].abs() < 1e-6, "the point lies on the ground plane");
+        } else {
+            assert!(entries(&h).is_empty(), "{ending} must cancel the drop");
+        }
+    }
+}
+
+#[test]
+fn plugin_panel_surface_press_focuses_and_selects_the_new_editor_and_routes_its_latest_text() {
+    use solidcraft_engine::plugin::{PanelSnapshot, ui::*};
+    let show = |panel: &mut PanelSnapshot, view: serde_json::Value| {
+        panel.data.set_data_for_panel(&panel.panel, &[Datum { path: "/view".into(), value: UiValue::Text(view.to_string()) }]).unwrap();
+        panel.data.merge_frame();
+    };
+    let list = serde_json::json!({"id":"jobs","height":32,"elements":[
+        {"id":"rename","h":32,"text":"Rename","row":"jobs/42","action":"rename","style":"button"}
+    ]});
+    let editor = serde_json::json!({"id":"editor","height":32,"focus":"name","elements":[
+        {"id":"name","h":32,"text":"New café","row":"jobs/42","input":true,"action":"edit","submit":"save","cancel":"discard"}
+    ]});
+    for (key, endpoint) in [(egui::Key::Enter, "save"), (egui::Key::Escape, "discard"), (egui::Key::Enter, "hidden")] {
+        let ctx = crate::fonts::test_context();
+        let mut panel = plugin_table_snapshot();
+        panel.panel.surface =
+            Some(SurfaceSpec { bind: "/view".into(), actions: vec!["rename".into(), "edit".into(), "save".into(), "discard".into()], on_show: None });
+        let frame = |panel: &PanelSnapshot, time, events| {
+            let mut actions = Vec::new();
+            let output = crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 180.0))),
+                    focused: true,
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| super::plugin::draw(ui, panel, 0, &mut actions, "in", 0),
+            );
+            (output, actions)
+        };
+        show(&mut panel, editor.clone());
+        frame(&panel, 0.1, vec![]);
+        assert!(ctx.memory(|memory| memory.focused().is_none()), "an unsolicited view cannot take the keyboard");
+        show(&mut panel, list.clone());
+        frame(&panel, 0.2, vec![]);
+        frame(&panel, 0.3, vec![]);
+        let at = crate::scenario::rect_of("plugin-panel:machining:tools:surface:rename").unwrap().center();
+        frame(&panel, 0.4, crate::test_support::pointer(at, true));
+        let (_, pressed) = frame(&panel, 0.45, crate::test_support::pointer(at, false));
+        assert_eq!(pressed.len(), 1);
+        assert_eq!(pressed[0].0, "rename");
+        assert_eq!(pressed[0].1.event, EventKind::Press);
+        if endpoint == "hidden" {
+            let mut hidden = editor.clone();
+            hidden["elements"][0]["w"] = serde_json::json!(1);
+            show(&mut panel, hidden);
+            frame(&panel, 0.6, vec![]);
+            let (_, edits) = frame(&panel, 0.7, vec![egui::Event::Text("ignored".into())]);
+            assert!(edits.is_empty(), "a tiny editor cannot capture typing");
+            continue;
+        }
+        show(&mut panel, editor.clone());
+        let (shown, actions) = frame(&panel, 0.6, vec![]);
+        assert!(actions.is_empty());
+        assert!(crate::test_support::text_shapes(&shown).any(|s| s.galley.job.text == "New café"));
+        let focused = ctx.memory(|memory| memory.focused()).expect("the new input receives focus after the press");
+        let range = egui::TextEdit::load_state(&ctx, focused).unwrap().cursor.char_range().unwrap();
+        let [a, b] = range.sorted_cursors();
+        assert_eq!((a.index.0, b.index.0), (0, "New café".chars().count()), "the suggested name is fully selected");
+
+        // Complete the edit before the plugin has echoed the change. The last
+        // character arrives in the same frame as the completion key.
+        let (_, edits) = frame(&panel, 0.7, vec![egui::Event::Text("Fixture".into())]);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, "edit");
+        assert_eq!(edits[0].1.value, Some(UiValue::Text("Fixture".into())));
+        let mut events = vec![egui::Event::Text(" 2".into())];
+        events.extend(crate::test_support::key(key));
+        let (_, actions) = frame(&panel, 0.8, events);
+        assert_eq!(
+            actions,
+            vec![(
+                endpoint.into(),
+                UiEvent {
+                    panel: "tools".into(),
+                    event: EventKind::Change,
+                    path: endpoint.into(),
+                    row: Some("jobs/42".into()),
+                    value: Some(UiValue::Text("Fixture 2".into()))
+                }
+            )]
+        );
+        if key == egui::Key::Enter {
+            let (repaint, _) = frame(&panel, 0.9, vec![]);
+            assert!(crate::test_support::text_shapes(&repaint).any(|s| s.galley.job.text == "Fixture 2"));
+        }
+    }
+}
+
+#[test]
+fn plugin_panel_surface_refresh_cannot_redirect_typing_or_resurrect_stale_drafts() {
+    use solidcraft_engine::plugin::{PanelSnapshot, ui::*};
+    let editor = serde_json::json!({"id":"edit","height":32,"elements":[
+        {"id":"name","input":true,"text":"","h":32,"row":"jobs/42","action":"edit","submit":"save","cancel":"discard"}
+    ]});
+    for change in ["tiny", "covered", "clipped", "rebound", "button", "disabled"] {
+        let ctx = crate::fonts::test_context();
+        let mut panel = plugin_table_snapshot();
+        panel.panel.surface =
+            Some(SurfaceSpec { bind: "/view".into(), actions: vec!["edit".into(), "save".into(), "discard".into()], on_show: None });
+        let show = |panel: &mut PanelSnapshot, view: &serde_json::Value| {
+            panel.data.set_data_for_panel(&panel.panel, &[Datum { path: "/view".into(), value: UiValue::Text(view.to_string()) }]).unwrap();
+            panel.data.merge_frame();
+        };
+        let frame = |panel: &PanelSnapshot, events| {
+            let mut actions = Vec::new();
+            let output = crate::test_support::frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                super::plugin::draw(ui, panel, 0, &mut actions, "in", 0);
+            });
+            (output, actions)
+        };
+        show(&mut panel, &editor);
+        frame(&panel, vec![]);
+        let point = crate::scenario::rect_of("plugin-panel:machining:tools:surface:name").unwrap().center();
+        frame(&panel, crate::test_support::pointer(point, true));
+        frame(&panel, crate::test_support::pointer(point, false));
+        let (_, typed) = frame(&panel, vec![egui::Event::Paste("pending\tname".into())]);
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed[0].1.value, Some(UiValue::Text("pendingname".into())));
+        assert!(panel.data.surface().unwrap().allows(&typed[0].1));
+
+        let mut replacement = editor.clone();
+        let input = &mut replacement["elements"][0];
+        match change {
+            "tiny" => input["w"] = serde_json::json!(1),
+            "covered" => {
+                replacement["elements"].as_array_mut().unwrap().push(serde_json::json!({"id":"overlay","h":32,"style":"button","text":"Busy"}))
+            }
+            "clipped" => input["y"] = serde_json::json!(50),
+            "rebound" => input["submit"] = serde_json::json!("discard"),
+            "button" => *input = serde_json::json!({"id":"name","h":32,"action":"edit","row":"jobs/42","text":"Run"}),
+            _ => input["disabled"] = serde_json::json!(true),
+        }
+        show(&mut panel, &replacement);
+        let mut events = vec![egui::Event::Text("ignored".into())];
+        events.extend(crate::test_support::key(egui::Key::Enter));
+        let (_, edits) = frame(&panel, events);
+        assert!(edits.is_empty(), "{change} must not redirect keyboard input");
+        assert!(ctx.memory(|m| m.focused().is_none()), "{change} must release focus");
+        show(&mut panel, &editor);
+        let (restored, _) = frame(&panel, vec![]);
+        assert!(!crate::test_support::text_shapes(&restored).any(|s| s.galley.job.text == "pendingname"), "{change}");
+    }
 }
 
 #[test]
@@ -15001,7 +15288,61 @@ fn plugin_panel_body(h: &crate::scenario::Harness, instance: &InstanceId) -> (f3
 }
 
 #[test]
+fn plugin_panel_surface_fills_the_side_dock_until_resized() {
+    use solidcraft_engine::plugin::ui::{DockZone, SurfaceSpec};
+    let mut panel = plugin_table_snapshot();
+    panel.panel.zones = vec![DockZone::Right];
+    assert_eq!(super::plugin::registration(&panel).unwrap().side_height_policy, SideHeightPolicy::Content);
+    panel.panel.surface = Some(SurfaceSpec { bind: "/view".into(), actions: vec![], on_show: None });
+    panel.panel.default_height = Some(280.0);
+    let fixed = super::plugin::registration(&panel).unwrap();
+    assert_eq!(fixed.side_height_policy, SideHeightPolicy::Content);
+    assert_eq!(fixed.default_size.height, 280.0);
+    panel.panel.default_height = None;
+    let spec = super::plugin::registration(&panel).unwrap();
+    assert_eq!(spec.kind, fixed.kind, "changing the default keeps the user's placement");
+    assert_eq!(spec.side_height_policy, SideHeightPolicy::Fill);
+    let instance = InstanceId(spec.kind.0);
+    let mut h = plugin_panel_harness();
+    install_plugin_panel(&mut h.app, panel);
+    let resize = |h: &mut crate::scenario::Harness, height: u32| {
+        h.call("ui.resize", serde_json::json!({"width":1440,"height":height}));
+        h.frames(3);
+        let frame = h.app.universal_panel_frame().unwrap();
+        frame.layout.sections.iter().find(|card| card.instance == instance).unwrap().outer.size
+    };
+    let short = resize(&mut h, 900);
+    let tall = resize(&mut h, 1800);
+    assert!(tall.height > super::plugin::MAX_DEFAULT_HEIGHT && tall.height > short.height + 600.0, "{short:?} -> {tall:?}");
+    let frame = h.app.universal_panel_frame().unwrap();
+    let panel = frame.layout.sections.iter().find(|card| card.instance == instance).unwrap();
+    assert!((panel.outer.origin.y - frame.layout.capacity.origin.y).abs() < 1.0, "a full column starts at the ribbon");
+    assert!(super::plugin::fills_edge(h.app.panel_runtime().unwrap().layout(), Direction::Ltr, false));
+    assert!(!super::plugin::fills_edge(h.app.panel_runtime().unwrap().layout(), Direction::Ltr, true));
+    assert!(super::plugin::fills_edge(h.app.panel_runtime().unwrap().layout(), Direction::Rtl, true));
+    let section = h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap();
+    assert_eq!(section.preferred_extent, None);
+    let section = section.id.clone();
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::SetSize { section: section.clone(), size: Size { width: tall.width, height: 360.0 } }]))
+        .unwrap();
+    assert!((resize(&mut h, 1400).height - 360.0).abs() < 1.0, "the user's size wins");
+    assert!(!super::plugin::fills_edge(h.app.panel_runtime().unwrap().layout(), Direction::Ltr, false));
+    h.app.dispatch_panel_layout(transaction(vec![Mutation::ResetSideHeight { section }])).unwrap();
+    assert!((resize(&mut h, 1800).height - tall.height).abs() < 1.0, "reset restores automatic sizing");
+}
+
+#[test]
 fn plugin_panels_docked_beside_a_sized_side_section_get_a_usable_height() {
+    assert_plugin_panel_beside_sized_section(None);
+    assert_plugin_panel_beside_sized_section(Some(solidcraft_engine::plugin::ui::SurfaceSpec {
+        bind: "/view".into(),
+        actions: vec![],
+        on_show: None,
+    }));
+}
+
+fn assert_plugin_panel_beside_sized_section(surface: Option<solidcraft_engine::plugin::ui::SurfaceSpec>) {
     // #26931: a second plugin panel docked into the column of a section the user had sized
     // showed only its title bar.
     // A short window, as with display scaling on a laptop.
@@ -15013,6 +15354,7 @@ fn plugin_panels_docked_beside_a_sized_side_section_get_a_usable_height() {
     let mut second = first.clone();
     second.panel.id = "help".into();
     second.panel.title = "Help".into();
+    second.panel.surface = surface;
     let first_id = InstanceId(super::plugin::registration(&first).unwrap().kind.0);
     let second_id = InstanceId(super::plugin::registration(&second).unwrap().kind.0);
     install_plugin_panel(&mut h.app, first);

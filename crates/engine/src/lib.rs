@@ -6705,6 +6705,7 @@ impl Session {
         // then leaves the design as it found it gets the design back without the raise (below), so
         // it changes nothing and keeps what can be redone. A weak handle, so an edit is not made to
         // copy the design.
+        let mut captured_caller = false;
         let raised = if outermost
             && live.is_none()
             && spec.undoable
@@ -6713,6 +6714,11 @@ impl Session {
         {
             // The raise is no change of the design: the copy shares the design's revision, given
             // here if it had none yet, and the design keeps it when it is put back (#35773).
+            // A plugin reading doc.info must also see the original save state after Undo.
+            if spec.id == "plugin.run" && self.plugin_state.caller_design.is_none() {
+                self.plugin_state.caller_design = Some(self.doc_info());
+                captured_caller = true;
+            }
             self.design_revision();
             self.doc_mut().next_id = self.issued_ids;
             self.share_design_revision(Arc::as_ptr(&before.doc));
@@ -6725,6 +6731,9 @@ impl Session {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),
         }));
+        if captured_caller {
+            self.plugin_state.caller_design = None;
+        }
         drop(scope);
         // Keep the candidate local across post-command checks. Even an early error drops it.
         let staged_section = self.drawing_scenes.staged_section.take();

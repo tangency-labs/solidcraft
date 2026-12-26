@@ -10,9 +10,13 @@ use solidcraft_engine::plugin::{PanelSnapshot, ui as model};
 
 use super::*;
 
+#[path = "plugin_surface.rs"]
+mod surface;
+pub(crate) use surface::{surface_dragged, surface_drop};
+
 pub(super) const PREFIX: &str = "plugin.";
 const MAX_ACTIONS: usize = 16;
-/// The height a plugin panel opens at when its manifest names none.
+/// Opening height unless a side surface can fill the available space.
 const DEFAULT_HEIGHT: f32 = 320.0;
 /// The tallest opening height a manifest may ask for; a taller request opens at this height.
 pub(super) const MAX_DEFAULT_HEIGHT: f32 = 1200.0;
@@ -26,6 +30,7 @@ struct Snapshot {
     actions: VecDeque<QueuedAction>,
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
+    can_initialize: bool,
     listener_failures: BTreeMap<String, String>,
     /// Each plugin's last failed run, as the window keeps it (#30451).
     run_failures: solidcraft_engine::plugin::run_failures::RunFailures,
@@ -76,12 +81,16 @@ impl PluginState {
         let id = id.to_owned();
         ControllerBinding {
             ownership: Ownership::Document,
-            create: Box::new(move |_, _| Ok(Box::new(PluginController { id: id.clone(), state: state.clone() }))),
+            create: Box::new(move |_, _| Ok(Box::new(PluginController { id: id.clone(), state: state.clone(), initialized: None }))),
         }
     }
     #[cfg(test)]
     pub(super) fn queued_entries_for_test(&self) -> Vec<(String, model::EventKind, Option<String>)> {
         self.0.borrow().actions.iter().map(|a| (a.entry.clone(), a.event.event, a.event.row.clone())).collect()
+    }
+    #[cfg(test)]
+    pub(super) fn queued_event_for_test(&self) -> Option<model::UiEvent> {
+        self.0.borrow().actions.front().map(|a| a.event.clone())
     }
 }
 
@@ -129,6 +138,27 @@ pub(super) fn registration(panel: &PanelSnapshot) -> PanelResult<PanelSpec> {
     registration_for(&panel.plugin, &panel.panel)
 }
 
+/// A standalone automatic surface uses the whole side column. As for a
+/// manually enlarged panel, the viewport places the compass alongside it.
+pub(super) fn fills_edge(service: &LayoutService, direction: Direction, left: bool) -> bool {
+    let edge = if left { PhysicalEdge::Left } else { PhysicalEdge::Right };
+    let layout = service.layout();
+    layout.sections.iter().any(|section| {
+        let id = &section.active;
+        id.0.starts_with(PREFIX)
+            && !section.collapsed
+            && section.preferred_extent.is_none()
+            && direction.edge(section.location.zone()).ok() == Some(edge)
+            && service.availability(id) == Availability::Available
+            && layout.instance(id).is_ok_and(|instance| {
+                instance.requested_open && service.registry().get(&instance.kind).is_ok_and(|spec| spec.side_height_policy == SideHeightPolicy::Fill)
+            })
+            && !layout.sections.iter().any(|s| {
+                s.column == section.column && s.id != section.id && s.tabs.iter().any(|tab| service.availability(tab) == Availability::Available)
+            })
+    })
+}
+
 pub(crate) fn registration_for(plugin: &str, panel: &model::PanelSpec) -> PanelResult<PanelSpec> {
     let allowed_zones: BTreeSet<_> = panel
         .zones
@@ -162,7 +192,11 @@ pub(crate) fn registration_for(plugin: &str, panel: &model::PanelSpec) -> PanelR
         edge_rule: EdgeRule::None,
         surface: PanelSurface::Translucent,
         features: PanelFeatures { popout: false, ..Default::default() },
-        side_height_policy: SideHeightPolicy::Content,
+        side_height_policy: if panel.surface.is_some() && panel.default_height.is_none() {
+            SideHeightPolicy::Fill
+        } else {
+            SideHeightPolicy::Content
+        },
         fixed_bottom_height: None,
         bottom_always_open: false,
         header_actions: Vec::new(),
@@ -188,10 +222,14 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
     }
     app.session.merge_plugin_panel_data();
     let panels = app.session.plugin_panels();
+    // Starting a worker on the placeholder design, or while an opened design
+    // is being rebuilt, would consume the panel's one attempt on stale data.
+    let can_initialize = app.file_load.idle() && !app.file_picker_busy() && !app.session.rechecking() && app.control_job.is_none();
     let Some(integration) = app.panel_runtime.as_mut().filter(|integration| integration.production.is_some()) else { return Ok(()) };
     let state = integration.plugins.clone();
     let actions = {
         let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
+        snapshot.can_initialize = can_initialize;
         snapshot.document = app.session.document_id.clone();
         snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
         for (plugin, seq) in std::mem::take(&mut snapshot.dismissed) {
@@ -217,6 +255,12 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
             current.panels.values().find(|panel| panel.plugin == plugin && panel.panel.id == event.panel && panel.approval == approval).cloned();
         drop(current);
         if let Some(panel) = panel {
+            if let Some(view) = panel.data.surface()
+                && !view.allows(&event)
+            {
+                // A view arrived or changed between rendering and dispatch.
+                continue;
+            }
             if event.event == model::EventKind::Change && event.value.is_none() {
                 crate::plugin_menu::start_panel_picking(app, plugin, approval, entry, event);
                 continue;
@@ -254,6 +298,7 @@ pub(super) fn refresh_document_if_stale(app: &crate::SolveApp) -> PanelResult<()
     }
     let panels = app.session.plugin_panels();
     let mut snapshot = integration.plugins.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
+    snapshot.can_initialize = false;
     snapshot.document = app.session.document_id.clone();
     snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
     snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
@@ -327,7 +372,7 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
         .insert(visibility_key, panel.visibility_revision);
     if open {
         // Best effort: the panel is open either way.
-        let _ = claim_default_height(app, &InstanceId(id), spec.default_size.height);
+        let _ = claim_default_height(app, &InstanceId(id), spec.default_size.height, spec.side_height_policy);
     }
     Ok(())
 }
@@ -335,11 +380,23 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
 /// A side section a plugin panel just got for itself asks for its default height, as if the user
 /// had sized it. A column shares out its height to sized sections first, so without this the new
 /// section next to a section the user sized can be left with only its title bar (#26931).
-fn claim_default_height(app: &mut crate::SolveApp, instance: &InstanceId, height: f32) -> PanelResult<()> {
+fn claim_default_height(app: &mut crate::SolveApp, instance: &InstanceId, height: f32, policy: SideHeightPolicy) -> PanelResult<()> {
     let integration = app.panel_runtime.as_ref().ok_or_else(|| error(Rule::Lifecycle, "plugin panel host missing"))?;
     let layout = integration.runtime.layout().layout();
     let section = layout.containing(instance)?;
     if !section.location.zone().side() || section.tabs.len() != 1 || section.preferred_extent.is_some() {
+        return Ok(());
+    }
+    // SetSize persists a fixed height. Leave surfaces flexible unless a sized neighbour
+    // in the same column can take the whole body of a newly opened panel (#26931).
+    if policy == SideHeightPolicy::Fill
+        && !layout.sections.iter().any(|other| {
+            other.column == section.column
+                && other.preferred_extent.is_some()
+                && !other.collapsed
+                && other.tabs.iter().any(|tab| integration.runtime.layout().availability(tab) == Availability::Available)
+        })
+    {
         return Ok(());
     }
     let width = match &section.column {
@@ -364,6 +421,8 @@ pub(crate) fn queue_selection(app: &crate::SolveApp, plugin: String, approval: S
 struct PluginController {
     id: String,
     state: PluginState,
+    /// Attempt initialization once per opening, even if the worker rejects the request.
+    initialized: Option<(String, String)>,
 }
 impl PluginController {
     fn panel(&self) -> PanelResult<PanelSnapshot> {
@@ -422,7 +481,11 @@ impl PanelController for PluginController {
     fn prepare_lifecycle(&self, _event: &LifecycleEvent) -> PanelResult<()> {
         Ok(())
     }
-    fn lifecycle(&mut self, _event: &LifecycleEvent) {}
+    fn lifecycle(&mut self, event: &LifecycleEvent) {
+        if matches!(event, LifecycleEvent::Close | LifecycleEvent::DestroyOwner) {
+            self.initialized = None;
+        }
+    }
     fn render(&mut self, slot: ContentSlot, ui: &mut egui::Ui, context: &PanelContext, services: &mut ContentServices<'_>) -> PanelResult<()> {
         if !matches!(slot, ContentSlot::Body | ContentSlot::Inline) {
             return Ok(());
@@ -450,8 +513,32 @@ impl PanelController for PluginController {
         let folder = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.folders.get(&panel.plugin).cloned());
         ui.ctx().data_mut(|data| data.insert_temp(folder_id(&panel.plugin), folder));
         let mut events = Vec::new();
+        if !context.preview_geometry
+            && panel.data.surface().is_none()
+            && let Some(entry) = panel.panel.surface.as_ref().and_then(|s| s.on_show.as_ref())
+            && let ContentOwner::Document(document) = &context.owner
+            && !self.initialized.as_ref().is_some_and(|(id, approval)| *id == document.0 && *approval == panel.approval)
+            && self.state.0.try_borrow().is_ok_and(|snapshot| snapshot.can_initialize)
+        {
+            self.initialized = Some((document.0.clone(), panel.approval.clone()));
+            events.push((entry.clone(), event(&panel, model::EventKind::Press, entry, None, None)));
+            ui.ctx().request_repaint();
+        }
         ui.push_id((&context.workspace.0, &self.id), |ui| {
-            draw_with_images(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0);
+            if panel.panel.surface.is_some()
+                && let ContentOwner::Document(document) = &context.owner
+            {
+                ui.push_id((&document.0, &panel.approval), |ui| {
+                    if let Some(view) = panel.data.surface() {
+                        let source = (!context.preview_geometry).then_some((self.id.as_str(), document.0.as_str()));
+                        surface::draw(ui, &panel, view, &mut events, source, images.as_ref());
+                    } else {
+                        draw_with_images(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0);
+                    }
+                });
+            } else {
+                draw_with_images(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0);
+            }
         });
         if !context.preview_geometry {
             let mut snapshot = self.state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel actions borrowed"))?;
@@ -584,7 +671,14 @@ pub(crate) fn draw_with_images(
     units: &str,
     depth: usize,
 ) {
-    draw_above(ui, panel, images, index, actions, units, depth, 0.0);
+    if depth == 0
+        && panel.panel.surface.is_some()
+        && let Some(view) = panel.data.surface()
+    {
+        surface::draw(ui, panel, view, actions, None, images);
+    } else {
+        draw_above(ui, panel, images, index, actions, units, depth, 0.0);
+    }
 }
 
 /// Draws a node with `below` points kept free under it for the controls laid out after it, so a

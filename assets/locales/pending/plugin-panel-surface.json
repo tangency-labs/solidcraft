@@ -1,0 +1,34 @@
+{
+  "en": {
+    "plugin_install.panel_surface": "Adds a custom panel named “{title}”.",
+    "plugin_install.panel_surface_init": "Runs the read-only command “{entry}” when this panel first opens."
+  },
+  "ar": {
+    "plugin_install.panel_surface": "يضيف لوحة مخصصة باسم «{title}».",
+    "plugin_install.panel_surface_init": "يشغّل الأمر «{entry}» للقراءة فقط عند فتح هذه اللوحة لأول مرة."
+  },
+  "de": {
+    "plugin_install.panel_surface": "Fügt einen eigenen Bereich namens „{title}“ hinzu.",
+    "plugin_install.panel_surface_init": "Führt beim ersten Öffnen dieses Bereichs den schreibgeschützten Befehl „{entry}“ aus."
+  },
+  "he": {
+    "plugin_install.panel_surface": "מוסיף לוח מותאם אישית בשם ״{title}״.",
+    "plugin_install.panel_surface_init": "מפעיל את הפקודה ״{entry}״ לקריאה בלבד בפתיחה הראשונה של הלוח."
+  },
+  "ja": {
+    "plugin_install.panel_surface": "「{title}」というカスタムパネルを追加します。",
+    "plugin_install.panel_surface_init": "このパネルを初めて開くときに、読み取り専用コマンド「{entry}」を実行します。"
+  },
+  "ko": {
+    "plugin_install.panel_surface": "“{title}” 사용자 지정 패널을 추가합니다.",
+    "plugin_install.panel_surface_init": "이 패널을 처음 열 때 읽기 전용 명령 “{entry}”을 실행합니다."
+  },
+  "vi": {
+    "plugin_install.panel_surface": "Thêm bảng tùy chỉnh có tên “{title}”.",
+    "plugin_install.panel_surface_init": "Chạy lệnh chỉ đọc “{entry}” khi mở bảng này lần đầu."
+  },
+  "zh": {
+    "plugin_install.panel_surface": "添加名为“{title}”的自定义面板。",
+    "plugin_install.panel_surface_init": "首次打开此面板时运行只读命令“{entry}”。"
+  }
+}

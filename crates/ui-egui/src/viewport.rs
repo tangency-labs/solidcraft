@@ -13495,7 +13495,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }) {
         app.viewport.press_at = Some(at);
     }
-    let design_dragged = egui::DragAndDrop::has_payload_of_type::<crate::parts_library::Dragged>(ui.ctx());
+    let design_dragged =
+        egui::DragAndDrop::has_payload_of_type::<crate::parts_library::Dragged>(ui.ctx()) || crate::panel_runtime::surface_dragged(ui.ctx());
     let flat = crate::dialogs_sheet::flat_active(app);
     if !flat {
         app.flat_view.fitted = false;
@@ -13782,7 +13783,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !manipulator_dragging
         && !design_dragged;
     app.viewport.quiet_motion = still.then(|| QuietMotion::record(app, ui, &resp, rect, axes, proj)).flatten();
-    // A part dragged in from the parts library: where it lands, and the insert on release.
+    // A library card or a plugin row shows its landing point and acts once on release.
     let drop_at = crate::parts_library::view_drop(app, ui, rect, &proj);
     // The Form's cage goes in this frame's preview scene.
     if form.is_some() {
@@ -13824,13 +13825,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t0 = crate::now_ms();
     // Drawn on the GPU; without one (the headless harness, tests) the model is not drawn.
     if app.viewport.gpu.is_some() {
-        // The one moving layer: a component's drag, else what a preview only moves (a Move).
+        // Existing edits keep priority over a plugin's display-only placement preview.
         let moving = if layered {
             // The drag has the renderer's one layer: a scene it held for a preview goes.
             app.preview.layer_not_drawn();
             drag_layer::scenes(app)
         } else {
-            app.preview.moving_layer()
+            app.preview.moving_layer().or_else(|| drop_at.as_ref()?.preview.clone())
         };
         if !layered && key != app.viewport.key {
             // A camera move changes only how the bodies' edges are simplified: their blocks are
@@ -15607,8 +15608,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let tracking_cursor = hover.filter(|_| inside && !navigating && !app.esc_handled && !ui.input(|i| i.key_pressed(egui::Key::Escape)));
     crate::inference::track_and_show(app, &painter, &proj, tracking_cursor);
     crate::inference::show(app, &painter, &proj);
-    if let Some(at) = drop_at {
-        crate::parts_library::paint_drop(&painter, at);
+    if let Some(landing) = drop_at {
+        crate::parts_library::paint_drop(&painter, landing.marker);
     }
     crate::insert_handles::show(app, ui, &proj, (mode.is_some() || primary_nav.is_some()).then_some(resp.id));
     crate::sketch_transform_ui::refresh(app);

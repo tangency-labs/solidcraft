@@ -470,6 +470,30 @@ fn panel_imports_require_the_declared_ui_capability() {
 }
 
 #[test]
+fn panel_surface_is_approved_only_by_the_manifest_and_keeps_the_layout_check() {
+    let mut manifest = panel_manifest();
+    let component = panel_component();
+    manifest.runtime.as_mut().unwrap().ui.as_mut().unwrap().panels[0].surface =
+        Some(craft_plugin::ui::SurfaceSpec { bind: "/view".into(), actions: vec!["make".into()], on_show: None });
+    assert!(crate::describe_ui(App::default(), &manifest, &component).1.is_err());
+    manifest.capabilities.push("panel-surface@0.1".into());
+    let (app, result) = crate::describe_ui(App::default(), &manifest, &component);
+    assert_eq!(result.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    let event = craft_plugin::ui::UiEvent {
+        panel: "jobs".into(),
+        event: craft_plugin::ui::EventKind::Press,
+        path: "make".into(),
+        row: Some("job/3".into()),
+        value: None,
+    };
+    let (app, result) = crate::run_ui_event(app, &manifest, &component, "make", &json!({}), &event);
+    result.unwrap();
+    assert_eq!(app.commits, 1);
+    manifest.runtime.as_mut().unwrap().ui.as_mut().unwrap().panels[0].title = "Different".into();
+    assert!(matches!(crate::describe_ui(app,&manifest,&component).1, Err(HostError::InvalidManifest {field,..}) if field == "runtime.ui"));
+}
+
+#[test]
 fn panel_provider_declarations_must_match_approved_manifest() {
     let (package, version) = API.split_once('@').unwrap();
     let component = wat::parse_str(

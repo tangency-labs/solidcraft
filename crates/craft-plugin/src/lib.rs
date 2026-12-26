@@ -228,6 +228,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("panel-surface", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
@@ -1774,6 +1775,7 @@ pub fn parse_manifest_with_layouts(
     if manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some() && !has_ui {
         return Err(invalid("runtime.ui", "panel declarations require ui@0.1"));
     }
+    ui::surface::check_capability(&manifest)?;
     if !manifest.shaders.is_empty() {
         if !manifest.capabilities.iter().any(|capability| capability.starts_with("shaders@")) {
             return Err(invalid(

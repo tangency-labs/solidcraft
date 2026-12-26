@@ -1099,6 +1099,92 @@ fn panel_outer_cancellation_restores_published_data_and_visibility() {
 }
 
 #[test]
+fn panel_surface_only_delivers_enabled_actions_on_the_latest_target() {
+    let mut host = panel_host();
+    let session = &mut host.session;
+    let mut manifest = panel_manifest();
+    manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-surface@0.1"]);
+    manifest["runtime"]["entries"] = json!(["make", {"name":"start", "effect":"read"}]);
+    manifest["runtime"]["ui"]["panels"][0]["surface"] = json!({"bind":"/view", "actions":["make"], "on_show":"start"});
+    let package = Package {
+        requested_limits: None,
+        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
+        approval: "new-package".into(),
+        component: Vec::new(),
+    };
+    let init = ui::UiEvent { panel: "jobs".into(), event: ui::EventKind::Press, path: "start".into(), row: None, value: None };
+    let pick = ui::UiEvent { path: "make".into(), row: Some("a/b".into()), ..init.clone() };
+    assert_eq!(panels::panel_action(session, &package, "start", &init).unwrap(), panels::PanelAction::Initialize);
+    panels::register_package(session, &package).unwrap();
+    let show = |s: &Session| s.plugin_panels()[0].panel.surface.as_ref().unwrap().on_show.clone();
+    assert!(show(session).is_none());
+    for hash in ["obsolete", "new-package"] {
+        session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(hash.into()), ..Default::default() });
+        assert_eq!(show(session).as_deref(), (hash == "new-package").then_some("start"));
+    }
+    session.plugin_state.grants.clear();
+    assert!(show(session).is_none());
+    assert!(panels::panel_action(session, &package, "make", &pick).is_err());
+    let view = |row: &str, disabled: bool| ui::Datum {
+        path: "/view".into(),
+        value: ui::UiValue::Text(
+            json!({
+                "id":"parts", "height":28, "elements":[{"id":"one","h":28,"text":"Part","action":"make","row":row,"disabled":disabled}]
+            })
+            .to_string(),
+        ),
+    };
+    panels::set_data(Some(session), "jobs", &[view("a/b", false)]).unwrap();
+    session.merge_plugin_panel_data();
+    assert_eq!(panels::panel_action(session, &package, "make", &pick).unwrap(), panels::PanelAction::Invoke);
+    assert!(panels::panel_action(session, &package, "start", &pick).is_err());
+    assert_eq!(panels::panel_action(session, &package, "start", &init).unwrap(), panels::PanelAction::AlreadyLoaded);
+    panels::set_data(Some(session), "jobs", &[view("other", false)]).unwrap();
+    // The queued click arrived before the window adopted the new view.
+    assert!(panels::panel_action(session, &package, "make", &pick).is_err());
+    panels::set_data(Some(session), "jobs", &[view("a/b", true)]).unwrap();
+    assert!(panels::panel_action(session, &package, "make", &pick).is_err());
+    host.session.plugin_state.opening_surface = Some("another-panel".into());
+    host.session.plugin_state.listener_design = Some(None);
+    assert!(matches!(host.ui_set_data("jobs", &[view("x", false)]), Err(HostError::PermissionDenied { .. })));
+    assert!(matches!(host.ui_show_panel("jobs", false), Err(HostError::PermissionDenied { .. })));
+    assert!(matches!(host.ui_clear_data("jobs"), Err(HostError::PermissionDenied { .. })));
+}
+
+#[test]
+fn panel_surface_cleared_before_dispatch_refuses_a_drop_even_when_the_fallback_shares_its_entry() {
+    let mut manifest = panel_manifest();
+    manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-surface@0.1"]);
+    let panel = &mut manifest["runtime"]["ui"]["panels"][0];
+    panel["layout"]["nodes"][0]["widget"] = json!({"button":{"label":"Make","entry":"make"}});
+    panel["surface"] = json!({"bind":"/view","actions":["make"]});
+    let package = Package {
+        requested_limits: None,
+        manifest: parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap(),
+        approval: "approved".into(),
+        component: Vec::new(),
+    };
+    let mut session = Session::default();
+    panels::register_package(&mut session, &package).unwrap();
+    session.plugin_state.ui_caller = Some("sample".into());
+    let click = ui::UiEvent { panel: "jobs".into(), event: ui::EventKind::Press, path: "make".into(), row: Some("op1".into()), value: None };
+    let drop = ui::UiEvent { value: Some(ui::UiValue::Text(r#"{"point_mm":[1,2,3]}"#.into())), ..click.clone() };
+    let action = |s: &Session, event: &ui::UiEvent| panels::panel_action(s, &package, "make", event);
+    assert!(action(&session, &drop).is_err());
+    let view = json!({"id":"jobs","height":28,"elements":[{"id":"first","h":28,"row":"op1","drop":"make"}]});
+    panels::set_data(Some(&mut session), "jobs", &[ui::Datum { path: "/view".into(), value: ui::UiValue::Text(view.to_string()) }]).unwrap();
+    session.merge_plugin_panel_data();
+    assert_eq!(action(&session, &drop).unwrap(), panels::PanelAction::Invoke);
+    assert!(action(&session, &click).is_err());
+    panels::clear_data(Some(&mut session), "jobs").unwrap();
+    // The old view is still on screen, but the command worker already sees the clear.
+    assert!(action(&session, &drop).is_err());
+    assert_eq!(action(&session, &click).unwrap(), panels::PanelAction::Invoke);
+    session.merge_plugin_panel_data();
+    assert!(action(&session, &drop).is_err());
+}
+
+#[test]
 fn panel_actions_resolve_only_the_declared_entry_and_binding() {
     let panel_plugin = parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap();
     let event = json!({"panel":"jobs","event":"edit","path":"/jobs","row":"op1","value":null});
@@ -2631,6 +2717,35 @@ mod native {
         session.merge_plugin_panel_data();
         assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("ready".into())));
         assert_eq!(session.design_token(), token);
+    }
+
+    #[test]
+    fn panel_surface_initialization_requires_live_approval_and_adopts_only_the_target_panel() {
+        // The fixture writes "posted" only when it receives a real WIT event. Keep its
+        // ordinary data binding to test that adoption also works before a view is ready.
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-surface@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["surface"] = json!({"bind":"/view", "actions":[], "on_show":"make"});
+        std::fs::write(path, manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        let approval = read_package(&fixture.path()).unwrap().approval;
+        let init = ui::UiEvent { panel: "jobs".into(), event: ui::EventKind::Press, path: "make".into(), row: None, value: None };
+        let invoke = |session: &mut Session| run_package(session, read_package(&fixture.path()).unwrap(), "make", &json!({}), Some(&init), false);
+        assert!(invoke(&mut session).is_err());
+        session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some("previous".into()), ..Default::default() });
+        assert!(invoke(&mut session).is_err());
+        assert!(session.plugin_panels().is_empty());
+        session.plugin_state.grants.insert("sample".into(), Grants { package_hash: Some(approval), ..Default::default() });
+        let token = session.design_token();
+        invoke(&mut session).unwrap();
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("posted".into())));
+        assert_eq!(session.design_token(), token);
+        assert!(session.plugin_state.opening_surface.is_none());
+        session.plugin_state.grants.clear();
+        assert!(invoke(&mut session).is_err());
     }
 
     #[test]
@@ -4691,6 +4806,25 @@ mod native {
         assert_eq!(replies[0].1["result"], now, "{replies:?}");
         assert_eq!(s.doc.features.len(), 2);
         assert_eq!((s.plugin_state.caller_design.as_ref(), s.source_path.as_deref()), (None, None));
+        // A plugin invoked after undoing back to disk sees the same save state as the window.
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.next_id < s.issued_ids);
+        assert!(!s.doc_info().unsaved);
+        let params = json!({"path": f.path(), "approval": approval, "entry": "make", "params": {}});
+        let prepared = s.scratch().compute_commands(&[("plugin.run".into(), params)], None).unwrap();
+        assert_eq!(s.accept_commands(prepared).unwrap()[0].1["result"], before);
+        assert!(s.plugin_state.caller_design.is_none());
+        assert!(s.doc_info().unsaved);
+        // Direct runs must release the temporary snapshot on refusal as well as success.
+        s.execute("edit.undo", &json!({})).unwrap();
+        let grant = s.plugin_state.grants.remove("sample").unwrap();
+        let error = f.run(&mut s).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { .. })));
+        assert!(s.plugin_state.caller_design.is_none());
+        s.plugin_state.grants.insert("sample".into(), grant);
+        assert_eq!(f.run(&mut s).unwrap()["result"], before);
+        assert!(s.plugin_state.caller_design.is_none());
     }
 
     #[test]

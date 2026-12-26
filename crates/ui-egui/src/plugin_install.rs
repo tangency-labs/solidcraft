@@ -261,7 +261,14 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
     }
     for panel in plugin.get("panels").and_then(Value::as_array).into_iter().flatten() {
         if let Some(title) = panel.get("title").and_then(Value::as_str) {
-            lines.push(tr!("plugin_install.panel", title = title));
+            if let Some(surface) = panel.get("surface").and_then(Value::as_object) {
+                lines.push(tr!("plugin_install.panel_surface", title = title));
+                if let Some(entry) = surface.get("on_show").and_then(Value::as_str) {
+                    lines.push(tr!("plugin_install.panel_surface_init", entry = entry));
+                }
+            } else {
+                lines.push(tr!("plugin_install.panel", title = title));
+            }
         }
     }
     for listener in plugin.get("listeners").and_then(Value::as_array).into_iter().flatten() {
@@ -720,6 +727,25 @@ mod tests {
                 "output (write)",
                 "project (read and write)",
                 "Refresh after design changes (refresh); cannot edit, write files or start jobs"
+            ]
+        );
+    }
+
+    #[test]
+    fn plugin_install_review_names_custom_panels_and_automatic_read_commands() {
+        crate::i18n::install();
+        let plugin = json!({"panels":[
+            {"title":"Jobs"},
+            {"title":"Tools","surface":{"bind":"/tools","actions":[]}},
+            {"title":"Materials","surface":{"bind":"/items","actions":["pick"],"on_show":"load-materials"}}
+        ]});
+        assert_eq!(
+            permission_lines(&plugin),
+            [
+                "Panel: Jobs",
+                "Adds a custom panel named “Tools”.",
+                "Adds a custom panel named “Materials”.",
+                "Runs the read-only command “load-materials” when this panel first opens."
             ]
         );
     }

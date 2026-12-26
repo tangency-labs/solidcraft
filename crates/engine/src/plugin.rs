@@ -112,6 +112,8 @@ pub struct AppState {
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
+    /// A surface initializer may publish only to the panel being opened.
+    pub(crate) opening_surface: Option<String>,
     /// Window-owned set of plugins with an open panel or workspace.
     pub listener_open_plugins: Option<BTreeSet<String>>,
     /// Host fetch service for URL installation; native CLI/MCP use the bounded GitHub client by default.
@@ -927,6 +929,19 @@ impl PanelUpdates {
     }
 }
 
+fn empty_hook_result() -> crate::schema::plugin::RunResult {
+    crate::schema::plugin::RunResult {
+        forms: vec![],
+        form_validation: None,
+        result: json!({}),
+        sketch_exits: vec![],
+        view: None,
+        param_warnings: vec![],
+        messages: vec![],
+        usage: None,
+    }
+}
+
 /// Run a workspace's optional enter or exit entry against a discarded snapshot.
 ///
 /// The window calls this on its worker, so switching never waits for guest code. Hooks have
@@ -963,19 +978,7 @@ pub fn run_workspace_hook(
         let plugin = package.manifest.id.clone();
         let approval = package.approval.clone();
         let Some(entry) = hook else {
-            return Ok((
-                crate::schema::plugin::RunResult {
-                    forms: vec![],
-                    form_validation: None,
-                    result: json!({}),
-                    sketch_exits: vec![],
-                    view: None,
-                    param_warnings: vec![],
-                    messages: vec![],
-                    usage: None,
-                },
-                PanelUpdates { plugin, approval, ..Default::default() },
-            ));
+            return Ok((empty_hook_result(), PanelUpdates { plugin, approval, ..Default::default() }));
         };
         let ceilings = host_limits_for(&scratch, &package.manifest.id, &package.approval);
         let runtime = package.manifest.runtime.as_mut().ok_or_else(|| error("no executable runtime"))?;
@@ -1068,6 +1071,24 @@ fn run_package(
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
     host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
     let declared = declared_entry(rt, entry)?;
+    // Reject stale events before preparing inputs: a dialog hook can itself invoke guest code.
+    let event = panels::event_for(&package.manifest, entry, ui_event)?;
+    let action = match &event {
+        Some(event) => panels::panel_action(session, &package, entry, event)?,
+        None => panels::PanelAction::Invoke,
+    };
+    let initializing = action != panels::PanelAction::Invoke;
+    if initializing
+        && (declared.effect != Effect::Read
+            || declared.dialog_hook
+            || declared.job
+            || session.plugin_state.grants.get(&package.manifest.id).and_then(|g| g.package_hash.as_deref()) != Some(package.approval.as_str()))
+    {
+        return Err(HostError::PermissionDenied { permission: "automatic panel initialization needs an approved read entry".into() }.into());
+    }
+    if action == panels::PanelAction::AlreadyLoaded {
+        return Ok(empty_hook_result());
+    }
     let fields = craft_plugin::directory_read_fields(&declared.input_schema)?;
     let prepared = if declared.dialog_hook {
         let protected = params.as_object().map(|v| v.keys().cloned().collect()).unwrap_or_default();
@@ -1088,22 +1109,38 @@ fn run_package(
         // What this call may reach: the groups both the manifest asks for and the user granted,
         // and for `file` commands the granted folders the manifest may both read and write.
         let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
-        if read_only {
+        if read_only || initializing {
             // After the last grant-store refresh, so nothing can restore write access.
             for folder in &mut grants.folders {
                 folder.write = false;
+            }
+            if initializing {
+                grants.folders.retain(|folder| folder.read);
             }
         }
         let groups: BTreeSet<String> = rt.permissions.command_groups.intersection(&grants.command_groups).cloned().collect();
         let mut scratch = session.scratch();
         panels::register_package(&mut scratch, &package)?;
+        if initializing && let Some(event) = &event {
+            scratch.plugin_state.listener_design = Some(None);
+            scratch.plugin_state.opening_surface = Some(event.panel.clone());
+        }
         scratch.plugin_state.workspace_hook = read_only;
         scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
         scratch.plugin_state.file_grants = grants.folders;
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
-        // Only `doc.info` reads it, and only with `doc`: skip the dirty check for every other run.
-        scratch.plugin_state.caller_design = groups.contains("doc").then(|| session.doc_info());
+        // After Undo the command may already have captured the caller before raising its id counter.
+        // Only an approved doc entry can read this snapshot.
+        scratch.plugin_state.caller_design = groups.contains("doc").then(|| {
+            session
+                .plugin_state
+                .caller_design
+                .as_ref()
+                .filter(|info| info.document_id == session.document_id)
+                .cloned()
+                .unwrap_or_else(|| session.doc_info())
+        });
         scratch.plugin_state.storage_caller = storage_caller(&package.manifest, rt);
         let host = SolidCraftHost {
             session: scratch,
@@ -1125,8 +1162,7 @@ fn run_package(
         let file_read_folders = approved_file_folders(&approved, &rt.permissions.files, false);
         let file_folders = approved_file_folders(&approved, &rt.permissions.files, true);
         let host = SolidCraftHost { file_folders, file_read_folders, ..host };
-        let event = panels::event_for(&package.manifest, entry, ui_event)?;
-        let (host, result) = match event {
+        let (mut host, result) = match event {
             Some(event) => craft_plugin_wasm::run_ui_event(host, &package.manifest, &package.component, entry, params, &event),
             None => craft_plugin_wasm::run(host, &package.manifest, &package.component, entry, params),
         };
@@ -1135,8 +1171,28 @@ fn run_package(
             Ok(value) => value,
             Err(error) => return Err(messages::with_log(error, host.messages)),
         };
-        session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
-        accept_plugin_session(session, host.session)?;
+        if let Some(id) = host.session.plugin_state.opening_surface.as_deref() {
+            // A read command may still change the worker's selection or analysis. Only the
+            // initialized panel's data crosses back to the open design.
+            let plugin = &package.manifest.id;
+            let data = host.session.plugin_state.panels.get(plugin).and_then(|p| p.data.get(id));
+            if let Some(data) = data {
+                panels::register_package(session, &package)?;
+                let updates = PanelUpdates {
+                    plugin: plugin.clone(),
+                    approval: package.approval.clone(),
+                    data: BTreeMap::from([(id.to_owned(), data.clone())]),
+                    ..Default::default()
+                };
+                adopt_panel_updates(session, updates);
+            }
+            host.forms.clear();
+            host.sketch_exits.clear();
+            host.view = None;
+        } else {
+            session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
+            accept_plugin_session(session, host.session)?;
+        }
         Ok(crate::schema::plugin::RunResult {
             result: value,
             forms: host.forms,
@@ -1299,6 +1355,9 @@ impl PluginHost for SolidCraftHost {
     }
 
     fn open_form(&mut self, entry: &str, params: &Value) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.opening_surface.is_some() {
+            return Err(HostError::PermissionDenied { permission: "forms.open from panel initialization".into() });
+        }
         self.request_form(entry, params)
     }
     fn user_storage_get(&mut self, key: &str) -> craft_plugin::Result<Option<Value>> {
@@ -1559,6 +1618,9 @@ impl PluginHost for SolidCraftHost {
         Ok(())
     }
     fn ui_set_data(&mut self, panel: &str, updates: &[ui::Datum]) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.opening_surface.as_deref().is_some_and(|id| id != panel) {
+            return Err(HostError::PermissionDenied { permission: "panel initialization can update only its own panel".into() });
+        }
         panels::set_data(self.transaction.as_mut(), panel, updates)
     }
     fn ui_clear_data(&mut self, panel: &str) -> craft_plugin::Result<()> {
