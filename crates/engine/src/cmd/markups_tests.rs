@@ -971,6 +971,147 @@ fn a_kept_measurement_survives_its_bodies_becoming_components() {
     assert_eq!(kept(&mut s)[2]["items"][0]["occurrence"], json!([first]));
 }
 
+/// A flat surface 20 × 10 (`h`) at the origin, `Sheet`, whose four edges have one name: which of them was
+/// picked is told by the point alone. With a component `Part` that stands 100, 5 mm off.
+fn sheet_and_part() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 5, 0]}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "h"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Outline", "body_name": "Sheet", "name": "Sheet"}));
+    s
+}
+
+/// A step that moves the body measured (into a component, or in place) can be suppressed, rolled
+/// back, edited and deleted: the point picked goes with the body, so the edge measured stays the
+/// 20 mm one and never becomes one of the 10 mm ones beside it.
+#[test]
+fn a_kept_measurement_stays_on_its_edge_when_a_step_that_moved_the_body_is_taken_back() {
+    let into_part = ("component.move_bodies", json!({"bodies": ["Sheet"], "component": "Part"}), [0.0, 0.0]);
+    let in_place = ("solid.move", json!({"bodies": ["Sheet"], "translate": [100, 5, 0]}), [100.0, 5.0]);
+    for (command, params, by) in [into_part, in_place] {
+        for after in [false, true] {
+            let mut s = sheet_and_part();
+            let at = if after { [10.0 + by[0], 10.0 + by[1], 0.0] } else { [10.0, 10.0, 0.0] };
+            let edge = json!({"value": "length", "items": [{"type": "edge", "body": "Sheet", "at": at}]});
+            if !after {
+                run(&mut s, "measurement.add", edge.clone());
+            }
+            run(&mut s, command, params.clone());
+            if after {
+                run(&mut s, "measurement.add", edge);
+            }
+            let step = s.doc.features.last().unwrap().id;
+            let mut check = |s: &mut Session, what: &str| {
+                let rows = kept(s);
+                assert!(rows[0]["mm"].as_f64().is_some_and(|mm| (mm - 20.0).abs() < 1e-6), "{command}, measured after: {after}, {what}: {rows:?}");
+            };
+            check(&mut s, "there");
+            // Read from the file, with the model saved in it.
+            let doc = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
+            check(&mut Session::new(doc), "opened");
+            run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": true}));
+            check(&mut s, "suppressed");
+            run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": false}));
+            check(&mut s, "back");
+            let before = s.doc.features.len() - 1;
+            run(&mut s, "timeline.rollback", json!({"position": before}));
+            check(&mut s, "rolled back");
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            check(&mut s, "at the end");
+            if command == "solid.move" {
+                run(&mut s, "timeline.edit", json!({"feature": step, "set": {"translate": ["-9", "3", "0"]}}));
+                check(&mut s, "moved elsewhere");
+            }
+            run(&mut s, "timeline.delete", json!({"features": [step]}));
+            check(&mut s, "deleted");
+        }
+    }
+}
+
+/// A body that is joined into another one leaves its faces there: the point goes where the joined
+/// body goes from then on.
+#[test]
+fn a_kept_measurement_follows_the_body_its_own_was_joined_into() {
+    let mut s = sheet_and_part();
+    let solid =
+        |x: f64, name: &str| json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": name});
+    run(&mut s, "solid.box", solid(200.0, "Block"));
+    run(&mut s, "solid.box", solid(210.0, "Ear"));
+    run(&mut s, "measurement.add", json!({"value": "area", "items": [{"type": "face", "body": "Ear", "at": [220, 4, 4]}]}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Ear"], "operation": "join"}));
+    assert_numbers(&mut s, &[100.0]);
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Block"], "component": "Part"}));
+    let step = s.doc.features.last().unwrap().id;
+    assert_numbers(&mut s, &[100.0]);
+    assert_eq!(kept(&mut s)[0]["items"][0]["body"], "Block");
+    run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": true}));
+    assert_numbers(&mut s, &[100.0]);
+}
+
+/// With several edges of one name and none where the one measured was picked, the nearest one is
+/// taken only when no other comes near: the 20 mm edge is followed 2 mm, but not 30 mm, where the
+/// three others are nearer. Nor is one of two taken that meet where the point is.
+#[test]
+fn a_kept_measurement_is_lost_where_its_edge_cannot_be_told_from_others_of_its_name() {
+    let mut s = sheet_and_part();
+    run(&mut s, "measurement.add", json!({"value": "length", "items": [{"type": "edge", "body": "Sheet", "at": [10, 10, 0]}]}));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "12 mm"}));
+    assert_numbers(&mut s, &[20.0]);
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "40 mm"}));
+    assert_eq!(numbers(&mut s), [(None, "lost".to_string())]);
+    assert!(kept(&mut s)[0]["why"].as_str().unwrap().contains("can't be told"));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "10 mm"}));
+    assert_numbers(&mut s, &[20.0]);
+    // The 10 mm edge, picked 4 mm up, in a surface 4 mm high: a corner now, on both edges.
+    let id = kept(&mut s)[0]["id"].clone();
+    run(&mut s, "measurement.edit", json!({"measurement": id, "items": [{"type": "edge", "body": "Sheet", "at": [20, 4, 0]}]}));
+    assert_numbers(&mut s, &[10.0]);
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "4 mm"}));
+    assert_eq!(numbers(&mut s), [(None, "lost".to_string())]);
+}
+
+/// Convert to Sheet Metal makes the body anew: one measured before it is measured as the sheet, also
+/// when the sheet is renamed, and as itself with the conversion suppressed. A converted body that
+/// takes the name of a suppressed one never takes its measurements, and the suppressed one is
+/// measured again when it is back, whichever of the two then has to take another name.
+#[test]
+fn a_kept_measurement_follows_the_sheet_its_own_body_became_and_no_other() {
+    let volumes = |s: &mut Session| kept(s).iter().map(|m| m["mm3"].as_f64().map(|v| (v * 1e3).round() / 1e3)).collect::<Vec<_>>();
+    let volume = |body: &str| json!({"value": "volume", "items": [{"type": "body", "body": body}]});
+    let pin = json!({"length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "Pin", "name": "Pin"});
+    let plate =
+        json!({"corner": [100, 0, 0], "length": 100, "width": 60, "height": 2, "operation": "new_body", "body_name": "Plate", "name": "Plate"});
+    for boxes in [[&pin, &plate], [&plate, &pin]] {
+        let mut s = Session::default();
+        for params in boxes {
+            run(&mut s, "solid.box", params.clone());
+        }
+        run(&mut s, "measurement.add", volume("Pin"));
+        run(&mut s, "measurement.add", volume("Plate"));
+        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [150, 30, 2], "name": "Converted"}));
+        run(&mut s, "measurement.add", volume("Plate"));
+        let all = [Some(1000.0), Some(12000.0), Some(12000.0)];
+        assert_eq!(volumes(&mut s), all);
+
+        run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": true}));
+        run(&mut s, "body.rename", json!({"body": "Plate", "name": "Pin"}));
+        let rows = kept(&mut s);
+        assert_eq!((&rows[0]["state"], &rows[1]["state"], &rows[2]["state"]), (&json!("not_now"), &json!("ok"), &json!("ok")), "{rows:?}");
+        run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": false}));
+        assert_eq!(volumes(&mut s), all, "{:?}", kept(&mut s));
+
+        run(&mut s, "timeline.suppress", json!({"features": ["Converted"], "suppressed": true}));
+        assert_eq!(volumes(&mut s), [Some(1000.0), Some(12000.0), None], "{:?}", kept(&mut s));
+    }
+}
+
 /// Every value `inspect.measure` gives of faces, edges and bodies, against the shape's own figures.
 #[test]
 fn each_value_of_a_kept_measurement_is_measured_and_says_whether_it_is_exact() {

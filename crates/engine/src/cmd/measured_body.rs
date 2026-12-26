@@ -1,0 +1,126 @@
+//! What becomes of a measured body along the timeline (#39287).
+//!
+//! A kept measurement names its body as the feature that made it does, and keeps the point picked
+//! where that feature put the body. The steps after it that move the body (a move to another
+//! component, a Move in place) or make it anew as a sheet are followed here, as the design has them
+//! now. So the point is on the same place of the body whether such a step is there, edited,
+//! suppressed, past the history marker or deleted.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use solidcraft_doc::{FeatureKind, IDENTITY, Mat, ModelBody, ModelState};
+use solidcraft_kernel::api::record::Vec3;
+
+use crate::Session;
+
+/// A body, by its name and the feature that made it (0: not known).
+type Named<'a> = (&'a str, u64);
+
+/// A step of the timeline that moves bodies in place or converts one, with the model just before
+/// it and just after.
+struct Step {
+    feature: u64,
+    /// The body Convert to Sheet Metal takes (`None`: the step moves bodies).
+    converts: Option<String>,
+    before: Arc<ModelState>,
+    after: Arc<ModelState>,
+}
+
+/// The model after each feature, and the steps that move bodies or convert one.
+pub(super) struct Timeline {
+    made: HashMap<u64, Arc<ModelState>>,
+    steps: Vec<Step>,
+}
+
+/// A measured body as the timeline leaves it.
+pub(super) struct BodyNow {
+    pub(super) name: String,
+    pub(super) maker: u64,
+    /// From where the feature that made it put it to where it is now.
+    pub(super) frame: Mat,
+}
+
+impl BodyNow {
+    pub(super) fn is(&self, b: &ModelBody) -> bool {
+        b.name == self.name && b.feature == self.maker
+    }
+}
+
+impl Timeline {
+    pub(super) fn of(s: &Session) -> Timeline {
+        let (mut made, mut steps) = (HashMap::new(), Vec::new());
+        let mut before: Option<&Arc<ModelState>> = None;
+        for r in s.model.results.iter().filter(|r| !r.skipped) {
+            let converts = match s.doc.feature(r.id).map(|f| &f.kind) {
+                Some(FeatureKind::BodyTransfer { .. } | FeatureKind::Move { copy: false, .. }) => Some(None),
+                Some(FeatureKind::SheetConvert { body, .. } | FeatureKind::SheetSurfaceConvert { body, .. }) => Some(Some(body.to_string())),
+                _ => None,
+            };
+            if let (Some(converts), Some(before)) = (converts, before) {
+                steps.push(Step { feature: r.id, converts, before: before.clone(), after: r.state.clone() });
+            }
+            made.insert(r.id, r.state.clone());
+            before = Some(&r.state);
+        }
+        Timeline { made, steps }
+    }
+
+    /// The body `maker` made under `name`, as the timeline leaves it.
+    pub(super) fn now(&self, name: &str, maker: u64) -> BodyNow {
+        self.follow((name, maker), moved)
+    }
+
+    /// From where `maker` put its body `name` to where that is on `other`, which has a part of it
+    /// now: the two were joined, or `other` was split off. `there`: the body itself is in the model
+    /// too, so a step after the split moves `other` on its own.
+    pub(super) fn onto(&self, name: &str, maker: u64, other: &ModelBody, there: bool) -> Mat {
+        let other = (other.name.as_str(), other.feature);
+        let motion = |step: &Step, body: Named| {
+            let (first, second) = if there { (other, body) } else { (body, other) };
+            moved(step, first).or_else(|| moved(step, second))
+        };
+        self.follow((name, maker), motion).frame
+    }
+
+    /// Where `maker` put the point `at` of its body `name`, which lies there now.
+    pub(super) fn made_at(&self, name: &str, maker: u64, at: Vec3) -> Option<Vec3> {
+        solidcraft_doc::mat_inverse(&self.now(name, maker).frame).map(|back| solidcraft_doc::apply_point(&back, at))
+    }
+
+    fn follow(&self, body: Named, motion: impl Fn(&Step, Named) -> Option<Mat>) -> BodyNow {
+        let frame = self.made.get(&body.1).and_then(|st| find(st, body)).map_or(IDENTITY, ModelBody::support_frame);
+        let mut now = BodyNow { name: body.0.to_string(), maker: body.1, frame };
+        for step in &self.steps {
+            let body = (now.name.as_str(), now.maker);
+            let Some(source) = &step.converts else {
+                if let Some(motion) = motion(step, body) {
+                    now.frame = solidcraft_doc::mat_mul(&motion, &now.frame);
+                }
+                continue;
+            };
+            // The body the step itself read, not another one that was given its name since. The sheet
+            // stands first of the bodies the step made: a copy of the body kept beside it is last.
+            if *source == now.name
+                && find(&step.before, body).is_some()
+                && let Some(sheet) = step.after.bodies.iter().find(|b| b.feature == step.feature)
+            {
+                (now.name, now.maker) = (sheet.name.clone(), step.feature);
+            }
+        }
+        now
+    }
+}
+
+/// How `step` moved `body` (`None`: it is not there before and after it).
+fn moved(step: &Step, body: Named) -> Option<Mat> {
+    let (was, is) = (find(&step.before, body)?.support_frame(), find(&step.after, body)?.support_frame());
+    if was == is {
+        return Some(IDENTITY);
+    }
+    Some(solidcraft_doc::mat_mul(&is, &solidcraft_doc::mat_inverse(&was)?))
+}
+
+fn find<'a>(st: &'a ModelState, (name, maker): Named) -> Option<&'a ModelBody> {
+    st.body(name).filter(|b| maker == 0 || b.feature == maker)
+}
