@@ -7431,6 +7431,13 @@ impl SolveApp {
             && update::at_quit::settled(self)
     }
 
+    /// Quitting the person chose waits for something still ([`SolveApp::ready_to_quit`]): an export,
+    /// the remembered views, or the other programs from this installation. Unsaved changes have
+    /// been asked about by then.
+    pub(crate) fn quit_waits(&self) -> bool {
+        self.quit_requested && self.docs.quit_chosen && !self.close_forced && !self.ready_to_quit()
+    }
+
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
         // Form mode's jobs run first, whichever views draw the cage: a Finish or preview started
         // from the card in a tiled window lands there too. The view then draws the cage with the
@@ -7468,13 +7475,14 @@ impl SolveApp {
     fn control_waits(&self) -> bool {
         // A file loading (also when the person can go on working: an agent's open and the edit
         // after it go in that order), a ready file result waiting to land on the active tab, a
-        // save being written, an agent's design change computing, or the agent cursor acting one
-        // out: commands that change the design wait their turn (the window, inspection and
-        // screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
+        // save being written, a quit that waits, an agent's design change computing, or the agent
+        // cursor acting one out: commands that change the design wait their turn (the window,
+        // inspection and screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
         // guard, so without the save here it changed the design the save was taken up for (#6003).
         self.file_load.holds_tab(self.docs.current_tab(), self.session.path.as_deref())
             || self.file_picker.is_some()
             || self.insert_design_options.is_some()
+            || self.quit_waits()
             || self.saving.is_some()
             || self.control_job.is_some()
             || self.chat_jobs.job.is_some()
