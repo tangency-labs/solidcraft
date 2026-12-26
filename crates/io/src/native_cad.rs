@@ -835,7 +835,8 @@ mod convert {
     pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
         let history = history(name, bytes)?;
         let mut design = super::design::rebuild(&history, name)?;
-        design.warnings.extend(history.drawings_note);
+        // First: the window names only the first warning, and this one says that something is missing.
+        design.warnings.splice(0..0, history.drawings_note);
         Ok(design)
     }
 
