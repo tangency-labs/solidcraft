@@ -6776,7 +6776,11 @@ fn orient_trimmed_surfaces_in(
 }
 
 /// A seam whose endpoints are also joined by a separate pair of faces.
-fn parallel_seam(b: &Brep, faces: impl Iterator<Item = FaceId>) -> Result<Option<EdgeId>> {
+fn parallel_seam(
+    k: &Kernel,
+    b: &Brep,
+    faces: impl Iterator<Item = FaceId>,
+) -> Result<Option<EdgeId>> {
     for face in faces {
         for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
             if !edge::is_manifold(b, e)? {
@@ -6786,7 +6790,10 @@ fn parallel_seam(b: &Brep, faces: impl Iterator<Item = FaceId>) -> Result<Option
                 continue;
             };
             for other in vertex::common_edges(b, a, Some(z), None)? {
-                if other != e && edge::is_manifold(b, other)? {
+                if other != e
+                    && edge::is_manifold(b, other)?
+                    && crate::heal::stitch::p2::same_seam(k, b, e, other)?
+                {
                     let pair = edge::faces(b, e, None)?;
                     if edge::faces(b, other, None)?
                         .iter()
@@ -6802,8 +6809,8 @@ fn parallel_seam(b: &Brep, faces: impl Iterator<Item = FaceId>) -> Result<Option
 }
 
 /// A manifold stitch of several sheets on one stretch leaves distinct pairs
-/// of faces on edges with the same ends. For a tied pair of planes, face
-/// into the smaller sector so both offsets trim to the inside mitre. A
+/// of faces on edges with the same ends. Use the edge tangent and face
+/// normals at the midpoint to locate the smaller sector of a tied pair. A
 /// choice by vertex order alone can face one pair into its corner and
 /// the other out of it. For flat pairs and larger sheets keep the input
 /// sense at the first vertex unique to one side of the vote.
@@ -6815,24 +6822,21 @@ fn keep_reverse_side(
 ) -> Result<bool> {
     use std::collections::BTreeSet;
 
-    let Some(seam) = parallel_seam(b, same.iter().chain(reverse).copied())? else {
+    let Some(seam) = parallel_seam(k, b, same.iter().chain(reverse).copied())? else {
         return Ok(false);
     };
-    if let ([a], [z]) = (same, reverse) {
-        let plane = |f| -> Result<bool> {
-            Ok(matches!(
-                face2::surface(b, f)?.map(Surface::kind),
-                Some(SurfaceKind::Plane(_))
-            ))
-        };
-        if plane(*a)? && plane(*z)? {
-            let eu = edge::upward_edgeuse_of_face(b, seam, Some(*a))?
-                .ok_or(null_deref("seam without upward edge use"))?;
-            let t = edge::interval(b, seam)?.mid();
-            let angle = eu3::calc_sector_angle(k, b, eu, t)?;
-            if (angle - crate::math::PI).abs() > crate::math::EFF_ZERO_RAD {
-                return Ok(angle > crate::math::PI);
-            }
+    if let ([a], [_]) = (same, reverse) {
+        let eu = edge::upward_edgeuse_of_face(b, seam, Some(*a))?
+            .ok_or(null_deref("seam without upward edge use"))?;
+        let t = edge::interval(b, seam)?.mid();
+        let angle = eu3::calc_sector_angle(k, b, eu, t)?;
+        if (angle - crate::math::PI).abs() > crate::math::EFF_ZERO_RAD {
+            // Keep the straight fan's positive offset inside. Along a
+            // curved seam the inward wall is the negative offset, with
+            // both normals facing out of the smaller sector.
+            let curve = edge::curve(b, seam)?.ok_or(null_deref("seam without curve"))?;
+            let straight = curve.is_linear(k, b.tolerance(), false)?.linear;
+            return Ok((angle > crate::math::PI) == straight);
         }
     }
     let vertices = |faces: &[FaceId]| -> Result<BTreeSet<VertexId>> {

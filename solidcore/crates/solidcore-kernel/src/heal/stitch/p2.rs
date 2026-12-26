@@ -286,7 +286,7 @@ impl RadialGlue {
     /// curve that only touches `e`'s at the point is not on it.
     fn coincident(
         &self,
-        k: &mut Kernel,
+        k: &Kernel,
         b: &Brep,
         (e, t): (EdgeId, f64),
         o: EdgeId,
@@ -355,6 +355,21 @@ impl RadialGlue {
     }
 }
 
+/// Stitch's coincidence test for sewn edges with common end vertices.
+/// Different arcs can share both vertices without sharing a seam.
+pub(crate) fn same_seam(k: &Kernel, b: &Brep, e: EdgeId, other: EdgeId) -> Result<bool> {
+    let t = edge::interval(b, e)?.mid();
+    let pv = curve_of(b, e)?.evaluate(k, t, 1, true, true)?;
+    let probe = RadialGlue {
+        point: *pv.first().ok_or_else(|| deref("missing point"))?,
+        axis: tangent(&pv)?,
+        tolerance: b.tolerance(),
+        strict: false,
+        fast: true,
+    };
+    Ok(probe.coincident(k, b, (e, t), other)?.is_some())
+}
+
 /// A connected component of the pairwise coincidence graph. Its members
 /// share endpoints but need not all be within tolerance of one another.
 struct Fan {
@@ -364,6 +379,7 @@ struct Fan {
 }
 
 struct Member {
+    inward: Vec3,
     edge: EdgeId,
     /// Face use traversing the boundary from the common vertex.
     side: FaceuseId,
@@ -377,6 +393,138 @@ fn compare_xyz(a: Vec3, b: Vec3) -> core::cmp::Ordering {
 }
 
 impl Fan {
+    /// At an end of this stretch a seam can run on with fewer faces.
+    /// Its two faces already belong to the same sheet. Joining either to
+    /// a different rim here would bring that sheet back onto itself.
+    /// If only one rim continues, prefer a smooth continuation across it.
+    fn continuation(&self, k: &Kernel, b: &Brep) -> Result<Option<[EdgeId; 2]>> {
+        let mut smooth = None;
+        for m in &self.members {
+            let face = eu1::faceuse_face(b, m.side)?.ok_or_else(|| deref("missing face"))?;
+            for v in edge::vertices(b, m.edge, None)?.into_iter().flatten() {
+                for next in vertex::edges(b, v, Some(face))? {
+                    if next == m.edge
+                        || !crate::query::edge_turn::turn_at(k, b, m.edge, next, v)?
+                            .is_some_and(|turn| turn <= crate::math::EFF_ZERO_RAD)
+                    {
+                        continue;
+                    }
+                    let faces = edge::faces(b, next, None)?;
+                    for other in self.members.iter().filter(|o| o.edge != m.edge) {
+                        if edge::is_manifold(b, next)?
+                            && eu1::faceuse_face(b, other.side)?.is_some_and(|f| faces.contains(&f))
+                        {
+                            return Ok(Some([m.edge, other.edge]));
+                        }
+                        if edge::is_lamina(b, next)?
+                            && (m.inward + other.inward).length() <= crate::math::EFF_ZERO_RAD
+                        {
+                            smooth = Some([m.edge, other.edge]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(smooth)
+    }
+
+    /// Across a curved seam, Cartesian order of the binormals can reverse
+    /// as the seam turns. Start with the closest radial neighbours instead.
+    /// Only independent sheets have this freedom.
+    fn curved_pair(&self, k: &Kernel, b: &Brep) -> Result<Option<[EdgeId; 2]>> {
+        let Some(first) = self.members.first() else {
+            return Ok(None);
+        };
+        if curve_of(b, first.edge)?
+            .is_linear(k, b.tolerance(), false)?
+            .linear
+        {
+            return Ok(None);
+        }
+        let mut closest = None;
+        for (i, m) in self.members.iter().enumerate() {
+            let f = eu1::faceuse_face(b, m.side)?.ok_or_else(|| deref("missing face"))?;
+            if !face_is_lamina(b, f)? {
+                return Ok(None);
+            }
+            for other in self.members.iter().take(i) {
+                let cosine = m.inward.dot(other.inward);
+                if closest.is_none_or(|(best, _)| cosine > best) {
+                    closest = Some((cosine, [m.edge, other.edge]));
+                }
+            }
+        }
+        Ok(closest.map(|(_, pair)| pair))
+    }
+
+    /// Keep the continued pair together. Pair the rims on either side
+    /// separately where parity permits, so no join crosses the continuation.
+    /// Two odd sides need one join between them to use all the rims.
+    fn partition(self, k: &Kernel, b: &Brep, out: &mut Vec<Self>) -> Result<()> {
+        let n = self.members.len();
+        if self.members.iter().any(|m| m.partners.len() + 1 != n) {
+            out.push(self);
+            return Ok(());
+        }
+        let pair = match self.continuation(k, b)? {
+            Some(pair) => Some(pair),
+            None => self.curved_pair(k, b)?,
+        };
+        let Some(pair) = pair else {
+            out.push(self);
+            return Ok(());
+        };
+        let (seam, rest): (Vec<_>, Vec<_>) = self
+            .members
+            .into_iter()
+            .partition(|m| pair.contains(&m.edge));
+        let [a, z] = seam.as_slice() else {
+            return Err(deref("missing seam pair"));
+        };
+        let axis = tangent(&curve_of(b, a.edge)?.evaluate(
+            k,
+            edge::interval(b, a.edge)?.mid(),
+            1,
+            true,
+            true,
+        )?)?
+        .unitize()?;
+        let side = axis.cross(a.inward);
+        let angle = |m: &Member| {
+            let t = det::atan2(m.inward.dot(side), m.inward.dot(a.inward));
+            if t < 0.0 {
+                t + 2.0 * PI
+            } else {
+                t
+            }
+        };
+        let end = angle(z);
+        let (mut inside, outside): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|m| angle(m) < end);
+        let mut add = |mut members: Vec<Member>| {
+            if members.len() < 2 {
+                return;
+            }
+            let edges: BTreeSet<_> = members.iter().map(|m| m.edge).collect();
+            for m in &mut members {
+                m.partners.retain(|e| edges.contains(e));
+            }
+            out.push(Self {
+                vertex: self.vertex,
+                point: self.point,
+                members,
+            });
+        };
+        add(seam);
+        if inside.len() & outside.len() & 1 == 1 {
+            inside.extend(outside);
+        } else {
+            add(outside);
+        }
+        add(inside);
+        Ok(())
+    }
+
     /// Grow from both ends of the first eligible pair. In particular a
     /// neighbor of the second edge need not be a neighbor of the first.
     fn collect(
@@ -443,27 +591,29 @@ impl Fan {
                 eu = eu1::mate(b, eu)?.ok_or_else(|| deref("missing mate"))?;
             }
             let side = eu1::faceuse(b, eu)?.ok_or_else(|| deref("missing face use"))?;
+            let inward = RadialGlue::into_face(k, b, (e, t))?;
             let member = Member {
+                inward,
                 edge: e,
                 side,
                 partners,
             };
-            members.push((RadialGlue::into_face(k, b, (e, t))?, point, member));
+            members.push((point, member));
         }
         // A boundary with just one possible partner must take it before a
         // more flexible boundary consumes it. Break ties by geometry.
         members.sort_by(|a, b| {
-            a.2.partners
+            a.1.partners
                 .len()
-                .cmp(&b.2.partners.len())
+                .cmp(&b.1.partners.len())
+                .then_with(|| compare_xyz(a.1.inward, b.1.inward))
                 .then_with(|| compare_xyz(a.0, b.0))
-                .then_with(|| compare_xyz(a.1, b.1))
         });
-        let point = members.first().ok_or_else(|| deref("empty fan"))?.1;
+        let point = members.first().ok_or_else(|| deref("empty fan"))?.0;
         Ok(Some(Self {
             vertex,
             point,
-            members: members.into_iter().map(|(_, _, m)| m).collect(),
+            members: members.into_iter().map(|(_, m)| m).collect(),
         }))
     }
 }
@@ -1515,6 +1665,9 @@ impl Stitch<'_> {
                     glue(k, b, v, Pairing::Collect(&mut pending))?;
                 }
                 pending.fans.sort_by(|a, b| compare_xyz(a.point, b.point));
+                for fan in core::mem::take(&mut pending.fans) {
+                    fan.partition(k, b, &mut pending.fans)?;
+                }
                 let directions = pending.orientations(k, b)?;
                 for fan in &pending.fans {
                     glue(k, b, fan.vertex, Pairing::Fan(fan, &directions))?;

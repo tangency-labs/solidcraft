@@ -98,7 +98,38 @@ fn over(body: &Body, inner: &History) -> Result<History> {
 /// history.
 pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
     sewn.require_brep("setting a seam's ends apart")?;
-    let seams = seam_edges(sewn)?;
+    let Some(mut apart) = set_apart(sewn, seam_edges(sewn)?)? else { return Ok(None) };
+    let mut by_surface = History { operands: 2, ..apart.kept_from.clone() };
+    for origin in by_surface.faces.iter_mut().flat_map(|f| f.origins.iter_mut()) {
+        if let FaceOrigin::Face { operand, face } = origin {
+            *operand = crate::blend::sewn_from(sewn, *face).map_or(0, |(surface, _)| surface);
+        }
+    }
+    apart.kept = apart.kept.with_history_counts(by_surface, &record::counts(&[sewn, sewn]))?;
+    Ok(Some(apart))
+}
+
+/// Separate the projecting part of a stepped planar crease. The normal
+/// sections on either side of the step are constant, so both cuts can
+/// be capped in the plane square to the crease.
+pub(crate) fn stepped_wall_parts(body: &Body) -> Result<Option<[Body; 2]>> {
+    if body.face_count() != 2 || (0..2).any(|f| body.planar_face(f).is_none()) {
+        return Ok(None);
+    }
+    let r = body.record();
+    let seams: BTreeSet<_> =
+        r.edges.iter().enumerate().filter_map(|(i, e)| matches!(e.uses.as_slice(), [a,b] if a.face != b.face).then_some(i)).collect();
+    let Some(axis) = seams.first().and_then(|&e| body.edge_line(e)) else { return Ok(None) };
+    if !r.edges.iter().enumerate().all(|(i, _)| {
+        body.edge_line(i).is_some_and(|line| cad_geom::vector::square_or_parallel_to_any(line.direction.into(), &[axis.direction.into()], 1e-12))
+    }) {
+        return Ok(None);
+    }
+    let Some(apart) = set_apart(body, seams)? else { return Ok(None) };
+    Ok(Some([apart.kept.with_history_counts(apart.kept_from, &apart.counts)?, apart.aside]))
+}
+
+fn set_apart(sewn: &Body, seams: BTreeSet<usize>) -> Result<Option<SeamEndsSetApart>> {
     if seams.is_empty() {
         return Ok(None);
     }
@@ -139,13 +170,6 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
     let counts = record::counts(&[sewn]);
     let kept = crate::surfaces::faces_taken_away(&body, &aside)?;
     let kept_from = over(&kept, &h)?;
-    let mut by_surface = History { operands: 2, ..kept_from.clone() };
-    for origin in by_surface.faces.iter_mut().flat_map(|f| f.origins.iter_mut()) {
-        if let FaceOrigin::Face { operand, face } = origin {
-            *operand = crate::blend::sewn_from(sewn, *face).map_or(0, |(surface, _)| surface);
-        }
-    }
-    let kept = kept.with_history_counts(by_surface, &record::counts(&[sewn, sewn]))?;
     let picked: Vec<(usize, bool)> = aside.iter().map(|&f| (f, false)).collect();
     let set = crate::surfaces::taken(&body, r, &picked)?;
     let set_h = over(&set, &h)?;
