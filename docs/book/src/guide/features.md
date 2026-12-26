@@ -400,8 +400,9 @@ distances when the part changes: it follows its edges, and the distances are par
 diameter.
 
 While the **Hole** window is open, for a new hole or in Edit Feature, its sizes have handles in the
-model beside the arrow of its depth. Pull one and the wall follows the pointer in round steps; Ctrl
-(Cmd on a Mac) or Alt pulls freely.
+model beside the arrow of its depth. Pull one and the wall follows the pointer in round steps. Hold
+Ctrl (Cmd on a Mac) to pull freely, or Alt while **Alt / Option also frees manipulator arrows**
+(Preferences › Sketch) is on, as it is by default.
 
 | Hole Type | Handles | What stays |
 | --- | --- | --- |
