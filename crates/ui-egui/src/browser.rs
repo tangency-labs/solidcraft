@@ -6604,6 +6604,10 @@ pub(crate) fn sketch_dims(
         for line in &lay.lines {
             painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
         }
+        if annotation {
+            // A datum feature on this dimension puts its triangle on these.
+            crate::model_annotations::keep_dimension_lines(rect, id, &c.id, lay.lines.get(lay.extensions..).unwrap_or_default(), to);
+        }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
                 crate::icons::markers::dimension_arrow(painter, t, back, col);

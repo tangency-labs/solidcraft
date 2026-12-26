@@ -527,9 +527,10 @@ fn cap_at(app: &SolveApp, proj: &crate::viewport::Proj, pos: Pos2, include_ghost
 }
 
 /// The body the ray `o + d·t` is inside of at `t_cap` (where it crosses the section plane): an
-/// odd number of mesh crossings before it. The walk re-raycasts each body past every crossing
-/// it finds, bounded per body. The viewport's picker asks the same, so a cut cap hides what lies
-/// behind it there too.
+/// odd number of mesh crossings before it, from outside the body on: an eye in the part the section
+/// takes away has some of them behind it. The walk re-raycasts each body past every crossing
+/// it finds, bounded per body: one with more crossings than that has no cap. The viewport's picker asks
+/// the same, so a cut cap hides what lies behind it there too.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn body_cut_at(
     app: &SolveApp,
@@ -560,17 +561,18 @@ pub(crate) fn body_cut_at(
         if !b.is_closed() {
             continue;
         }
+        let mut outside = 0.0f64;
         if let Some((_, bb)) = bounds.get(i) {
             let pad = bb.diagonal() * 1e-6 + 1e-9;
-            match crate::viewport::ray_box(o, d, bb, pad) {
-                None => continue,
-                Some(t0) if t0 > t_cap => continue,
-                _ => {}
+            match crate::viewport::ray_box_span(o, d, bb, pad) {
+                Some((t0, t1)) if t0 <= t_cap && t_cap <= t1 => outside = t0.min(0.0),
+                // The cut is not in this body's box: it may lie wholly behind the eye.
+                _ => continue,
             }
         }
         let (m, place) = b.mesh_in_place();
         let index = app.viewport.pick_index.of(&m);
-        let (mut t, mut crossings) = (0.0f64, 0usize);
+        let (mut t, mut crossings) = (outside, 0usize);
         while let Some((lo, ld)) = crate::viewport::local_ray(&place, o + d * t, d) {
             let Some((dt, _)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { break };
             let tt = t + dt;
@@ -583,7 +585,7 @@ pub(crate) fn body_cut_at(
                 break;
             }
         }
-        if crossings % 2 == 1 {
+        if crossings <= MAX_CROSSINGS && crossings % 2 == 1 {
             return Some(b.name.clone());
         }
     }

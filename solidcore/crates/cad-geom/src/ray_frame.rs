@@ -4,6 +4,8 @@
 //! re-export it, so the kernel and an application that picks a mesh without a kernel run one
 //! implementation. The arithmetic is the kernel's, operation for operation.
 
+use cad_values::Vec3;
+
 /// A ray in the frame of a watertight triangle test: its dominant axis becomes z; x and
 /// y follow it cyclically, swapped to keep the frame right-handed when the ray runs towards −z.
 pub struct RayFrame {
@@ -96,9 +98,31 @@ impl RayFrame {
     }
 }
 
+/// The point nearest `at` where the line through it along the unit direction `way` meets a mesh, on
+/// either side: where a view draws a point of a curved face, whose facets lie off the face by up to
+/// the mesh's tolerance, with `way` the face's normal there.
+///
+/// `hit` tells how far along a ray, given by its start and its unit direction, the mesh is first
+/// met, and which of its facets count and how far away. Each ray starts `behind` before `at`, for a
+/// facet that `at` is on to be met too. `None` where neither way meets one.
+#[must_use]
+pub fn nearest_either_way(
+    at: Vec3,
+    way: Vec3,
+    behind: f64,
+    hit: impl Fn(Vec3, Vec3) -> Option<f64>,
+) -> Option<Vec3> {
+    [way, -way]
+        .into_iter()
+        .filter_map(|way| Some((hit(at - way * behind, way)? - behind, way)))
+        .min_by(|(a, _), (b, _)| a.abs().total_cmp(&b.abs()))
+        .map(|(off, way)| at + way * off)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::RayFrame;
+    use super::{RayFrame, nearest_either_way};
+    use cad_values::Vec3;
 
     #[test]
     fn a_ray_down_z_hits_the_triangle_under_it_at_its_height_and_misses_beside_it() {
@@ -111,6 +135,30 @@ mod tests {
             frame.nearest([None, Some(beside), Some(triangle)].into_iter()),
             Some((4.0, 2))
         );
+    }
+
+    /// Facets square to z at the given heights, and a point between them or on one, with the normal z.
+    #[test]
+    fn a_point_is_drawn_on_the_nearest_facet_before_or_behind_it() {
+        let drawn = |heights: &[f64], z: f64| {
+            let facets = heights
+                .iter()
+                .map(|z| [[-1.0, -1.0, *z], [2.0, -1.0, *z], [-1.0, 2.0, *z]]);
+            let facets: Vec<_> = facets.map(Some).collect();
+            let hit = |from: Vec3, way: Vec3| {
+                Some(RayFrame::new(from, way)?.nearest(facets.iter().copied())?.0)
+            };
+            let at = Vec3::new(0.25, 0.25, z);
+            let on = nearest_either_way(at, Vec3::new(0.0, 0.0, 1.0), 0.125, hit)?;
+            assert_eq!((on.x, on.y), (0.25, 0.25));
+            Some(on.z)
+        };
+        // 1 behind the point and 2 before it, the other way round, and on the facet itself.
+        assert_eq!(drawn(&[1.0, 4.0], 2.0), Some(1.0));
+        assert_eq!(drawn(&[1.0, 4.0], 3.0), Some(4.0));
+        assert_eq!(drawn(&[1.0, 4.0], 4.0), Some(4.0));
+        assert_eq!(drawn(&[1.0], 4.0), Some(1.0));
+        assert_eq!(drawn(&[], 4.0), None);
     }
 
     #[test]

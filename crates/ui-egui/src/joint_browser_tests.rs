@@ -3,12 +3,14 @@
 //! drawing: the joint still constrains and drives. A hidden joint picked in the browser draws
 //! highlighted until the pick goes away.
 
+use cad_values::{Vec2, Vec3};
 use egui::pos2;
 use serde_json::json;
 
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
 use crate::test_support::click;
+use solidcraft_engine::Sel;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
 use solidcraft_engine::kernel::Body;
@@ -1941,6 +1943,809 @@ fn model_annotations_keep_a_readable_size_on_screen_at_any_zoom() {
     h.app.preferences.ui_scale = 2.0;
     let scaled = sizes(&h, view(4000.0, 2340.0));
     assert!(scaled.iter().zip(&big).all(|(s, b)| s.y > b.y * 1.5), "they follow the UI scale: {scaled:?} vs {big:?}");
+}
+
+/// A design with the timeline away: its buttons are filled in the ink of the annotations.
+fn no_timeline() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_timeline = false;
+    h
+}
+
+/// #39544's plate: 80 × 40 × `height` mm, 10 at first, with an annotation plane on the front view.
+fn plate_with_a_front_plane() -> (Harness, u64) {
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "height", "expression": "10", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": "height", "body_name": "Plate"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    (h, plane)
+}
+
+/// Turns `h` to the standard view `view` and lets it draw.
+fn look(h: &mut Harness, view: &str) {
+    h.call("ui.view", json!({"view": view}));
+    h.settle();
+    h.frames(2);
+}
+
+/// The flat face of `body` with normal `normal`, picked at `at`.
+fn flat_face(h: &Harness, body: &str, normal: [f64; 3], at: [f64; 3]) -> Sel {
+    use solidcraft_engine::geom::prelude::*;
+    let world = crate::open_meshing::shown_world(&h.app);
+    let on = world.body(body).unwrap();
+    let faces = |i: &usize| crate::viewport::cover_plane(on, *i).is_some_and(|p| p.normal().dist(normal.into()) < 1e-9);
+    Sel::Face { body: body.into(), index: (0..6).find(faces).unwrap(), point: at.into() }
+}
+
+/// What a leader in `ink` ends with at `at` on the model: a dot there, an arrowhead with its tip there, or a
+/// datum's triangle with the middle of its base there.
+fn leader_sign(h: &Harness, ink: egui::Color32, at: Vec3) -> Option<&'static str> {
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let end = proj.to_screen(at).expect("in front of the camera");
+    let near = |p: egui::Pos2| p.distance(end) < 0.1;
+    h.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Circle(dot) if dot.fill == ink && near(dot.center) => Some("dot"),
+        egui::Shape::Path(path) if path.closed && path.fill == ink => match path.points[..] {
+            [a, b, c] if near(a) || near(b) || near(c) => Some("arrowhead"),
+            [a, b, c] if near(a.lerp(b, 0.5)) || near(b.lerp(c, 0.5)) || near(c.lerp(a, 0.5)) => Some("triangle"),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// The datum triangle drawn in `ink` whose base has its middle at `at` on the model: its apex, then the two
+/// corners of its base.
+fn datum_triangle(h: &Harness, ink: egui::Color32, at: Vec3) -> Option<[egui::Pos2; 3]> {
+    let end = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()).to_screen(at).expect("in front of the camera");
+    h.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Path(path) if path.closed && path.fill == ink => match path.points[..] {
+            [apex, a, b] if a.lerp(b, 0.5).distance(end) < 0.1 => Some([apex, a, b]),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// RFC 0025 §5.3 (#39544): a frame's leader on a face the view sees edge-on ends with an arrowhead, as on
+/// an edge; on one seen as a face, with a dot. The tool's preview ends as the placed one does.
+#[test]
+fn a_frame_on_a_face_seen_edge_on_ends_with_an_arrowhead() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    let mut frame = |face: [f64; 3], at: [f64; 2]| {
+        let frame = json!({"plane": plane, "controls": {"face": face}, "at": at, "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap()
+    };
+    let (front, top) = ([15.0, 0.0, 5.0], [70.0, 20.0, 10.0]);
+    let (_, on_top) = (frame(front, [24.0, 19.0]), frame(top, [60.0, 30.0]));
+    let signs = |h: &Harness, ink| [front, top].map(|at| leader_sign(h, ink, at.into()));
+    let ink = solidcraft_theme::Tokens::get().text;
+    // From the front, the front face is seen square on and the top face as a line.
+    look(&mut h, "front");
+    assert_eq!(signs(&h, ink), [Some("dot"), Some("arrowhead")], "from the front");
+    look(&mut h, "iso");
+    assert_eq!(signs(&h, ink), [Some("dot"), Some("dot")], "both faces seen");
+    look(&mut h, "front");
+    // The one on the top face, edited: its own end, then each face picked for it.
+    let accent = solidcraft_theme::Tokens::get().accent;
+    crate::model_gdt::edit(&mut h.app, on_top);
+    h.frames(3);
+    assert_eq!(signs(&h, accent), [None, Some("arrowhead")], "the preview of the placed one");
+    for (at, normal, expected) in [(top, [0.0, 0.0, 1.0], [None, Some("arrowhead")]), (front, [0.0, -1.0, 0.0], [Some("dot"), None])] {
+        let face = flat_face(&h, "Plate", normal, at);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face];
+        h.frames(3);
+        assert_eq!(signs(&h, accent), expected, "the preview with the face at {at:?} picked");
+    }
+}
+
+/// #39544: on a curved face too the tool's preview ends as the placed frame does, by the face's exact normal
+/// where the leader ends. A rod of radius 10 round z, 30 high: from the front the middle of its wall at
+/// (0, -10, 15) has the normal (0, -1, 0), along the look, so a dot, and its outline at (-10, 0, 15) has
+/// (-1, 0, 0), square to the look, so an arrowhead. From above the whole wall is seen as a line, and the first
+/// point has an arrowhead too. Each is picked 0.03 mm inside the wall, as on the flat facets drawn for it, and
+/// its end is looked up once, however the view turns: not again where it was picked before, nor once placed.
+#[test]
+fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
+    let mut h = no_timeline();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Rod"})).unwrap();
+    let mut frame = |view: &str, at: [f64; 2]| {
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": view}})).unwrap()["plane"].as_u64().unwrap();
+        let wall = json!({"face": [6, 8, 15]});
+        let frame = json!({"plane": plane, "controls": wall, "at": at, "characteristic": "cylindricity", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap()
+    };
+    // Each box is on the side of the rod its leader ends on, so the rod doesn't hide the sign.
+    let (front, top) = (frame("front", [-60.0, 40.0]), frame("top", [20.0, -40.0]));
+    let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
+    let looked_up = solidcraft_engine::doc::annotations::leader_end_calls;
+    let (outline, middle): ([f64; 3], [f64; 3]) = ([-10.0, 0.0, 15.0], [0.0, -10.0, 15.0]);
+    let picks = [("front", front, middle, "dot", 1), ("front", front, outline, "arrowhead", 1), ("top", top, middle, "arrowhead", 0)];
+    for (view, frame, end, expected, asked) in picks {
+        look(&mut h, view);
+        crate::model_gdt::edit(&mut h.app, frame);
+        let wall = crate::open_meshing::shown_world(&h.app).body("Rod").unwrap().body.faces_within(end.into(), 1e-6).unwrap()[0].0;
+        let picked = [end[0] * 0.997, end[1] * 0.997, end[2]];
+        let before = looked_up();
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Face { body: "Rod".into(), index: wall, point: picked.into() }];
+        h.frames(3);
+        look(&mut h, "iso");
+        look(&mut h, view);
+        assert_eq!(leader_sign(&h, accent, end.into()), Some(expected), "the preview at {end:?} from the {view}");
+        assert_eq!(looked_up() - before, asked, "look-ups for the pick at {end:?} from the {view}");
+        let d = h.app.dialog.take().unwrap();
+        let crate::dialogs::Kind::ModelGdt(k) = &d.kind else { panic!("the GD&T tool") };
+        crate::model_gdt::run(&mut h.app, k, &d.inputs).unwrap();
+        look(&mut h, view);
+        assert_eq!(leader_sign(&h, ink, end.into()), Some(expected), "placed at {end:?} from the {view}");
+        assert_eq!(looked_up() - before, asked, "the placed one's end is the one the preview looked up");
+    }
+}
+
+/// The placed annotations' ends are looked up again only for a changed body, however often the design changes:
+/// a change to another body looks up none, one to their own looks them all up in one call, and the arrow
+/// follows the face.
+#[test]
+fn a_change_to_another_body_looks_up_no_placed_leader_again() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    h.app.run("parameters.add", json!({"name": "other", "expression": "10", "unit": "mm"})).unwrap();
+    h.app
+        .run("solid.box", json!({"length": 10, "width": 10, "height": "other", "corner": [120, 0, 0], "operation": "new", "body_name": "Other"}))
+        .unwrap();
+    for (face, at) in [([15.0, 0.0, 5.0], [24.0, 45.0]), ([70.0, 20.0, 10.0], [60.0, 55.0])] {
+        let frame = json!({"plane": plane, "controls": {"face": face}, "at": at, "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    look(&mut h, "front");
+    let ink = solidcraft_theme::Tokens::get().text;
+    let looked_up = solidcraft_engine::doc::annotations::leader_end_calls;
+    for (name, value, top, asked) in [("other", "20 mm", 10.0, 0), ("height", "30 mm", 30.0, 1), ("other", "15 mm", 30.0, 0)] {
+        let before = looked_up();
+        h.app.run("parameters.change", json!({"name": name, "expression": value})).unwrap();
+        look(&mut h, "front");
+        let signs = [[15.0, 0.0, 5.0], [70.0, 20.0, top]].map(|at| leader_sign(&h, ink, at.into()));
+        assert_eq!(signs, [Some("dot"), Some("arrowhead")], "{name} at {value}");
+        assert_eq!(looked_up() - before, asked, "look-ups with {name} at {value}");
+    }
+}
+
+/// In perspective a point is seen along its own line from the eye (#39544). With the eye at (0, -100, 10)
+/// and the view towards the origin, a plate's top face at z = 10 is level with the eye: a line, though the
+/// view's direction is atan(10 / 100) = 5.7° off it. The parallel view in that direction sees it as a face.
+#[test]
+fn a_face_level_with_the_eye_is_seen_edge_on_in_perspective_only() {
+    use solidcraft_engine::geom::prelude::*;
+    let (mut h, plane) = plate_with_a_front_plane();
+    let top = [10.0, 20.0, 10.0];
+    let frame = json!({"plane": plane, "controls": {"face": top}, "at": [24, 19], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let frame = h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.cam.target = Vec3::ZERO;
+    h.app.cam.pitch = cad_geom::det::atan2(10.0, 100.0);
+    h.app.cam.distance = 10100f64.sqrt();
+    let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
+    for (perspective, expected) in [(true, "arrowhead"), (false, "dot")] {
+        h.app.ui.perspective = perspective;
+        h.frames(3);
+        assert_eq!(leader_sign(&h, ink, top.into()), Some(expected), "perspective {perspective}");
+        // The tool's preview: of the placed one, then with the face picked again.
+        crate::model_gdt::edit(&mut h.app, frame);
+        h.frames(3);
+        assert_eq!(leader_sign(&h, accent, top.into()), Some(expected), "its preview, perspective {perspective}");
+        let face = flat_face(&h, "Plate", [0.0, 0.0, 1.0], top);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face];
+        h.frames(3);
+        assert_eq!(leader_sign(&h, accent, top.into()), Some(expected), "the preview with the face picked, perspective {perspective}");
+        assert_eq!(h.app.view_fov() > 0.0, perspective);
+        assert!(h.app.cam.eye().dist(Vec3::new(0.0, -100.0, 10.0)) < 1e-9, "the eye stays level with the face");
+        h.app.dialog = None;
+    }
+}
+
+/// #39544: a datum on a plate's top face stays on it when the plate gets higher, and has no leader when
+/// its box stands on its end.
+#[test]
+fn a_datum_stays_on_its_face_when_a_change_moves_it() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    let datum = json!({"plane": plane, "controls": {"face": [60, 20, 10]}, "at": [60, 19]});
+    let datum = h.app.run("annotation.datum.add", datum).unwrap()["id"].as_u64().unwrap();
+    look(&mut h, "front");
+    let ink = solidcraft_theme::Tokens::get().text;
+    let signs = |h: &Harness| [10.0, 30.0].map(|z| leader_sign(h, ink, Vec3::new(60.0, 20.0, z)));
+    assert_eq!(signs(&h), [Some("triangle"), None], "10 mm high");
+    h.app.run("parameters.change", json!({"name": "height", "expression": "30 mm"})).unwrap();
+    h.frames(3);
+    assert_eq!(signs(&h), [None, Some("triangle")], "30 mm high");
+    h.app.run("annotation.datum.edit", json!({"datum": datum, "set": {"at": [60, 30]}})).unwrap();
+    h.frames(3);
+    assert!(crate::model_annotations::drawn_rect(datum).is_some(), "the box is drawn");
+    assert_eq!(signs(&h), [None, None], "no leader under the box");
+}
+
+/// #39544: an annotation on the outline of what is in front of it is not dimmed, whichever way its point on
+/// screen is rounded, and one that something rises past is, by however little. From the front a plate's top is a
+/// line, and signs with leaders from below it are over the plate's front: a datum's triangle and a frame's
+/// arrowhead on the top, and an arrowhead on its back edge. A dot on the wall behind, level with the top, has its
+/// upper half above the plate. A micrometre is some thousandths of a point here, the rounding a few
+/// ten-thousandths at most.
+#[test]
+fn an_annotation_on_the_outline_is_dimmed_only_behind_a_body_that_rises_past_it() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    h.app.run("parameters.add", json!({"name": "cover", "expression": "5", "unit": "mm"})).unwrap();
+    for (name, depth, y, height) in [("Wall", 10, 60, json!(50)), ("Cover", 10, -20, json!("cover"))] {
+        let body = json!({"length": 80, "width": depth, "height": height, "corner": [0, y, 0], "operation": "new", "body_name": name});
+        h.app.run("solid.box", body).unwrap();
+    }
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [10, 20, 10]}, "at": [10, -20]})).unwrap();
+    for (controls, x) in [(json!({"face": [25, 20, 10]}), 20), (json!({"edge": {"edge": [40, 40, 10]}}), 38), (json!({"face": [70, 60, 30]}), 65)] {
+        let frame = json!({"plane": plane, "controls": controls, "at": [x, -20], "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    look(&mut h, "front");
+    let full = solidcraft_theme::Tokens::get().text;
+    let dimmed = |h: &mut Harness, change: &str, to: f64, top: f64| {
+        h.app.run("parameters.change", json!({"name": change, "expression": format!("{to} mm")})).unwrap();
+        h.frames(3);
+        let ends = [([10.0, 20.0, top], "triangle"), ([25.0, 20.0, top], "arrowhead"), ([40.0, 40.0, top], "arrowhead"), ([70.0, 60.0, 30.0], "dot")];
+        ends.map(|(at, sign)| {
+            let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, at.into()) == Some(sign));
+            assert!(shown != faint, "the {sign} at {at:?} with the {change} {to} mm high: full {shown}, dimmed {faint}");
+            faint
+        })
+    };
+    for height in [11.0, 12.7, 17.9, 23.1, 27.3, 30.0] {
+        assert_eq!(dimmed(&mut h, "height", height, height), [false; 4], "the plate {height} mm high");
+    }
+    for (cover, expected) in [(29.999, [false; 4]), (30.0, [false; 4]), (30.001, [true, true, true, false]), (35.0, [true; 4])] {
+        assert_eq!(dimmed(&mut h, "cover", cover, 30.0), expected, "the cover {cover} mm high, the plate 30");
+    }
+}
+
+/// #39544: a hole seen along its axis is an outline too, and an annotation on its wall is not dimmed when its
+/// leader comes through the part. The facets drawn for the wall are up to 0.1% of the block's 53.9 mm inside
+/// its radius of 6 mm, and the front of the block is drawn up to them, over the wall's own line. A cover in
+/// front with a hole of 5.9 mm reaches past every facet, and hides the wall.
+#[test]
+fn an_annotation_on_a_holes_wall_is_dimmed_only_behind_a_smaller_hole() {
+    use cad_geom::det::DetMath;
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "opening", "expression": "7", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    let cover = json!({"length": 40, "width": 5, "height": 30, "corner": [0, -20, 0], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    for (body, radius, base) in [("Block", json!(6), [20, -1, 15]), ("Cover", json!("opening"), [20, -21, 15])] {
+        let hole = json!({"radius": radius, "height": 22, "base": base, "axis": "Y", "operation": "cut", "targets": [body]});
+        h.app.run("solid.cylinder", hole).unwrap();
+    }
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    // Round the hole, 10 mm behind the front, each with its box farther out the same way.
+    let ends: Vec<([f64; 3], &str)> = [0.0_f64, 37.0, 90.0, 131.0, 180.0, 223.0, 270.0, 311.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, degrees)| {
+            let (sin, cos) = degrees.to_radians().det_sin_cos();
+            let (end, at) = ([20.0 + 6.0 * cos, 10.0, 15.0 + 6.0 * sin], [20.0 + 40.0 * cos, 15.0 + 40.0 * sin]);
+            let on = json!({"plane": plane, "controls": {"face": end}, "at": at});
+            if i % 2 == 0 {
+                h.app.run("annotation.datum.add", on).unwrap();
+                return (end, "triangle");
+            }
+            let mut frame = on;
+            frame["characteristic"] = json!("cylindricity");
+            frame["tolerance_mm"] = json!(0.05);
+            h.app.run("annotation.frame.add", frame).unwrap();
+            (end, "arrowhead")
+        })
+        .collect();
+    look(&mut h, "front");
+    let full = solidcraft_theme::Tokens::get().text;
+    for (opening, expected) in [(7.0, false), (5.9, true), (6.5, false), (6.0, false)] {
+        h.app.run("parameters.change", json!({"name": "opening", "expression": format!("{opening} mm")})).unwrap();
+        h.frames(3);
+        for (at, sign) in &ends {
+            let signs = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, (*at).into()) == Some(*sign));
+            assert_eq!(signs, [!expected, expected], "the {sign} at {at:?} in full and dimmed, the cover's hole {opening} mm");
+        }
+    }
+}
+
+/// #39544: what is in front of an annotation's end hides it by where its sign is drawn, however far the facets
+/// of a curved face lie off that face. A frame's dot is 2.5 / 16 of the text in radius, and the text 16 points
+/// high or 2.5% of the view: at most 3.9 points in this window, 1000 high. Zoomed in to 100 points a millimetre
+/// on a cylinder 100 mm wide and 800 long, the middle of a facet, from one corner of the wall to the next `gap`
+/// round it, is drawn `50 (1 - cos(gap / 2)) cos(turn)` mm beside the dot. A sheet 8 points wide over the dot
+/// hides it, also as a part of the cylinder's own body, and one 4 points wide leaves both sides of it to be seen.
+#[test]
+fn an_annotation_behind_a_narrow_sheet_is_dimmed_by_where_its_sign_is() {
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "wide", "expression": "0.08", "unit": "mm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 50, "height": 800, "body_name": "Rod"})).unwrap();
+    let mesh = crate::open_meshing::shown_world(&h.app).body("Rod").unwrap().mesh();
+    let mut turns: Vec<f64> = mesh.positions.iter().filter(|p| p.y < -1.0).map(|p| cad_geom::det::atan2(-p.y, p.x)).collect();
+    turns.sort_by(f64::total_cmp);
+    let (from, to) = turns.windows(2).map(|w| (w[0], w[1])).find(|(from, to)| to - from > 1e-6 && *to > 42.0_f64.to_radians()).unwrap();
+    let turn = (from + to) / 2.0;
+    let end = Vec3::new(50.0 * cad_geom::det::cos(turn), -50.0 * cad_geom::det::sin(turn), 400.0);
+    let beside = 50.0 * (1.0 - cad_geom::det::cos((to - from) / 2.0)) * cad_geom::det::cos(turn) * 100.0;
+    assert!(beside > 4.1, "the facet is drawn {beside} points beside the dot");
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let face = json!({"face": [end.x, end.y, end.z]});
+    let frame = json!({"plane": plane, "controls": face, "at": [end.x + 1.0, 401.5], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    let left = format!("{} mm - wide / 2", end.x);
+    let sheet = json!({"length": "wide", "width": 5, "height": 420, "corner": [left, -60, 390], "operation": "new", "body_name": "Sheet"});
+    h.app.run("solid.box", sheet).unwrap();
+    look(&mut h, "front");
+    let across = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let [a, b] = [end, Vec3::new(end.x + 1.0, end.y, end.z)].map(|p| proj.to_screen(p).unwrap());
+        f64::from(b.x - a.x)
+    };
+    h.app.cam.target = end;
+    h.app.cam.distance *= across(&h) / 100.0;
+    h.frames(3);
+    assert!((across(&h) - 100.0).abs() < 0.01, "{} points a millimetre", across(&h));
+    let full = solidcraft_theme::Tokens::get().text;
+    let dimmed = |h: &mut Harness, wide: f64| {
+        h.app.run("parameters.change", json!({"name": "wide", "expression": format!("{wide} mm")})).unwrap();
+        h.frames(3);
+        let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, end) == Some("dot"));
+        assert!(shown != faint, "the sheet {wide} mm wide: full {shown}, dimmed {faint}");
+        faint
+    };
+    assert_eq!([0.08, 0.04].map(|wide| dimmed(&mut h, wide)), [true, false], "a sheet of its own");
+    // Over the top, clear of its rim, for the wall to keep its facets.
+    for (width, y, z, targets) in [(20, -20, 800, json!(["Rod"])), (60, -60, 806, json!(["Rod", "Sheet"]))] {
+        let arm = json!({"length": 4, "width": width, "height": 10, "corner": [end.x - 2.0, y, z], "operation": "join", "targets": targets});
+        h.app.run("solid.box", arm).unwrap();
+    }
+    assert_eq!(crate::open_meshing::shown_world(&h.app).bodies.len(), 1, "the arms join the sheet to the rod");
+    assert_eq!([0.08, 0.04].map(|wide| dimmed(&mut h, wide)), [true, false], "a sheet of the same body");
+}
+
+/// #39544: a datum on a size dimension has its triangle on the dimension line, at the point of it
+/// nearest the box, as on a drawing sheet (#31806), and so has the tool's preview of it. The whole base is on
+/// the slanted line, and the leader comes to the apex, on the box's side. A frame on the dimension keeps its
+/// arrow to the hole's centre.
+#[test]
+fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
+    use solidcraft_engine::geom::prelude::*;
+    let (mut h, _) = plate_with_a_front_plane();
+    let hole = json!({"base": [40, 20, 0], "axis": [0, 0, 1], "diameter": 20, "height": "height", "operation": "cut", "targets": ["Plate"]});
+    h.app.run("solid.cylinder", hole).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "top"}})).unwrap()["plane"].as_u64().unwrap();
+    let size = json!({"sketch": plane, "entities": [{"edge": [50, 20, 10], "body": "Plate"}], "type": "diameter", "text_at": [62, 34]});
+    h.app.run("sketch.dimension", size).unwrap();
+    let dimension = h.app.session.doc.annotations.planes[1].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let on_it = json!({"dimension": dimension});
+    let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": on_it, "at": [66, 8]})).unwrap()["id"].as_u64().unwrap();
+    look(&mut h, "top");
+    let top = crate::model_annotations::plane_of(&h.app, plane).unwrap();
+    let centre = top.to_world(Vec2::new(40.0, 20.0));
+    // The line runs from the hole's centre (40, 20) towards the text at (62, 34), 26.08 mm away, and the
+    // foot of the square from the box, about 17 mm along it, is past the rim (10) and before the text.
+    let foot = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let placed = crate::model_annotations::placed(&h.app);
+        let on_screen = placed.iter().find(|p| p.id == datum).and_then(|p| crate::model_annotations::screen_rect(&h.app, p, &proj)).unwrap();
+        let away = crate::dim_view::on_plane(&proj, &top, on_screen.center()).unwrap();
+        let along = [22.0 / 680f64.sqrt(), 14.0 / 680f64.sqrt()];
+        let reach = (away.x - 40.0) * along[0] + (away.y - 20.0) * along[1];
+        assert!((14.0..20.0).contains(&reach), "{reach}");
+        top.to_world(Vec2::new(40.0 + along[0] * reach, 20.0 + along[1] * reach))
+    };
+    // How far, in points, each corner of the triangle is off the line on screen, to the right of its run from
+    // the centre up to the text: the side the box is on. Its base is 2 x 6 wide and its apex 7 off it, times
+    // how much larger than their smallest the signs are drawn.
+    let square_on_the_line = |h: &Harness, ink| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let [from, to] = [(40.0, 20.0), (62.0, 34.0)].map(|(x, y)| proj.to_screen(top.to_world(Vec2::new(x, y))).unwrap());
+        let run = (to - from).normalized();
+        let right = egui::vec2(-run.y, run.x);
+        let [apex, a, b] = datum_triangle(h, ink, foot(h)).expect("a triangle on the line");
+        let grow = crate::model_annotations::pixels_per_mm(proj.rect, h.app.preferences.ui_scale) * 3.5 / 16.0;
+        for (corner, off) in [(apex, 7.0), (a, 0.0), (b, 0.0)] {
+            assert!(((corner - from).dot(right) - off * grow).abs() < 0.05, "{corner:?} is {} off", (corner - from).dot(right));
+        }
+        assert!((a.distance(b) - 12.0 * grow).abs() < 0.05, "{a:?} to {b:?}");
+        let to_apex = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::LineSegment { points, .. } if points[1].distance(apex) < 0.05);
+        assert!(h.shapes.iter().any(to_apex), "the leader comes to the apex");
+    };
+    let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [Some("triangle"), None]);
+    square_on_the_line(&h, ink);
+    crate::model_gdt::edit(&mut h.app, datum);
+    h.frames(3);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, accent, at)), [Some("triangle"), None], "the preview");
+    square_on_the_line(&h, accent);
+    h.app.dialog = None;
+
+    let position = json!({"plane": plane, "controls": on_it, "at": [10, 45], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true});
+    h.app.run("annotation.frame.add", position).unwrap();
+    h.frames(3);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [Some("triangle"), Some("arrowhead")], "a frame's line is as it was");
+    // With the plane's dimensions hidden there is no line for the triangle to sit on.
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/annotations/dimensions"], "visible": false})).unwrap();
+    h.frames(3);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [None, Some("arrowhead")], "without the dimension");
+}
+
+/// RFC 0025 §5.3 (#39544): an annotation whose leader ends behind the model is drawn dimmed, however thin
+/// the part, and one on a face the view sees, or sees edge-on, is not. Wireframe hides nothing.
+#[test]
+fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
+    let mut h = no_timeline();
+    // A sheet 1 mm thick, its large faces to the front and the back.
+    h.app.run("solid.box", json!({"length": 80, "width": 1, "height": 40, "body_name": "Sheet"})).unwrap();
+    // A block 20 mm deep with a hole of 6 mm radius through it, front to back, in a component placed 100 mm
+    // to the right: the hole is round (120, 15).
+    let housing = h.app.run("component.create", json!({"name": "Housing", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    let hole = json!({"radius": 6, "height": 22, "base": [20, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+    h.app.run("solid.cylinder", hole).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": housing["occurrence"], "translate": [100, 0, 0]})).unwrap();
+    let mut plane = |component: &serde_json::Value| {
+        h.app.run("annotation.plane.add", json!({"component": component, "on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap()
+    };
+    let (sheet, block) = (plane(&json!(0)), plane(&housing["component"]));
+    let mut datum = |plane: u64, face: [f64; 3], at: [f64; 2]| {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": at})).unwrap()["id"].as_u64().unwrap()
+    };
+    let front = datum(sheet, [20.0, 0.0, 20.0], [20.0, 60.0]);
+    let back = datum(sheet, [60.0, 1.0, 20.0], [60.0, 60.0]);
+    let top = datum(sheet, [40.0, 0.5, 40.0], [40.0, 60.0]);
+    // The hole's wall, 3 mm in from the front on its left side and 10 mm in on its right.
+    let left = datum(block, [114.0, 3.0, 15.0], [0.0, 60.0]);
+    let right = datum(block, [126.0, 10.0, 15.0], [40.0, 60.0]);
+    let ends =
+        [(front, [20.0, 0.0, 20.0]), (back, [60.0, 1.0, 20.0]), (top, [40.0, 0.5, 40.0]), (left, [114.0, 3.0, 15.0]), (right, [126.0, 10.0, 15.0])];
+    // The ones dimmed: their triangles stand on their ends in 45% of the ink, the others' in all of it.
+    let dimmed = |h: &Harness| {
+        let ink = solidcraft_theme::Tokens::get().text;
+        let has = |ink: egui::Color32, at: [f64; 3]| leader_sign(h, ink, at.into()) == Some("triangle");
+        let mut dimmed = Vec::new();
+        for (id, at) in ends {
+            let (full, faint) = (has(ink, at), has(ink.gamma_multiply(0.45), at));
+            assert!(full != faint, "annotation {id} at {at:?}: full {full}, dimmed {faint}");
+            if faint {
+                dimmed.push(id);
+            }
+        }
+        dimmed
+    };
+    // From the front, upper right, the eye is towards (1, -1, 1). The back is behind the sheet, 1 mm away.
+    // In the hole, the line to the eye from its left side leaves the front at (117, 0, 18),
+    // 4.2 mm from the axis: through the mouth. From its right side it leaves at (136, 0, 25), through the block.
+    look(&mut h, "iso");
+    assert_eq!(dimmed(&h), [back, right], "from the upper right");
+    // Square to the sheet, its top face and the hole's walls are seen as lines: not hidden.
+    look(&mut h, "front");
+    assert_eq!(dimmed(&h), [back], "from the front");
+    look(&mut h, "back");
+    assert_eq!(dimmed(&h), [front], "from the back");
+    look(&mut h, "iso");
+    h.app.ui.visual_style = 2;
+    h.frames(2);
+    assert_eq!(dimmed(&h), Vec::<u64>::new(), "wireframe draws no faces");
+}
+
+/// #39544: an annotation is dimmed behind a body that covers all of the sign its leader ends with, as it is
+/// drawn: the base of a datum's triangle, level under its box, reaches 6 points to each side of its end, and a
+/// frame's dot 2.5. A cover that ends 3 or 5 points past their ends hides the dot and leaves a corner of the
+/// triangle, one that ends 2 points past leaves both, and one that ends 8 points past hides both.
+#[test]
+fn an_annotation_is_dimmed_only_behind_a_body_that_covers_all_of_its_sign() {
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "cover", "expression": "50", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
+    // 10 mm in front of the plate, from its left side to past the annotations' ends at x = 40.
+    let cover = json!({"length": "cover", "width": 10, "height": 40, "corner": [0, -20, 0], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let (triangle, dot) = ([40.0, 0.0, 25.0], [40.0, 0.0, 10.0]);
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": triangle}, "at": [40, 60]})).unwrap();
+    let frame = json!({"plane": plane, "controls": {"face": dot}, "at": [50, -20], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    look(&mut h, "front");
+    let cam = h.app.cam;
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let [from, to] = [40.0, 41.0].map(|x| proj.to_screen(Vec3::new(x, 0.0, 25.0)).unwrap());
+    // How much larger than their smallest the signs are drawn, in mm of the model.
+    let grow = crate::model_annotations::pixels_per_mm(proj.rect, h.app.preferences.ui_scale) * 3.5 / 16.0;
+    let mm = f64::from(grow / from.distance(to));
+    let full = solidcraft_theme::Tokens::get().text;
+    for (past, expected) in [(2.0, [false, false]), (3.0, [false, true]), (5.0, [false, true]), (8.0, [true, true])] {
+        let length = format!("{:.6} mm", 40.0 + past * mm);
+        h.app.run("parameters.change", json!({"name": "cover", "expression": length})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.cam, cam, "the same view");
+        let dimmed = [(triangle, "triangle"), (dot, "dot")].map(|(at, sign)| {
+            let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, at.into()) == Some(sign));
+            assert!(shown != faint, "the {sign} {past} points past: full {shown}, dimmed {faint}");
+            faint
+        });
+        assert_eq!(dimmed, expected, "the triangle and the dot, the cover ending {past} points past their ends");
+    }
+}
+
+/// #39544: a body at 0% opacity isn't drawn and hides nothing: an annotation behind it is drawn in full from
+/// then on, and dimmed again once the body is back, with the view at rest all the while.
+#[test]
+fn an_annotation_is_dimmed_only_while_the_body_in_front_of_it_is_drawn() {
+    let mut h = no_timeline();
+    h.app.run("solid.box", json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
+    // 10 mm in front of the plate.
+    let cover = json!({"length": 80, "width": 10, "height": 40, "corner": [0, -20, 0], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let at = [40.0, 0.0, 20.0];
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [40, 60]})).unwrap();
+    look(&mut h, "front");
+    let cam = h.app.cam;
+    let full = solidcraft_theme::Tokens::get().text;
+    let signs = |h: &Harness| [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, at.into()));
+    assert_eq!(signs(&h), [None, Some("triangle")], "behind the cover");
+    for (percent, expected) in [(0, [Some("triangle"), None]), (100, [None, Some("triangle")])] {
+        h.app.run("browser.opacity", json!({"percent": percent, "bodies": ["Cover"]})).unwrap();
+        h.frames(2);
+        assert_eq!(signs(&h), expected, "the cover at {percent}%");
+        assert_eq!(h.app.cam, cam, "the view is at rest");
+    }
+}
+
+/// #39544: in perspective a sign is as deep all over as its end, though the rays to its rim are not parallel to
+/// the one to its end. With the eye at (0, -400, 0) and an angle of 45°, the view is 2 · 400 · tan 22.5° =
+/// 331.4 mm high at the plate, the text 2.5% of that, and the dot's rim 2.5 / 16 of the text: 1.29 mm (or more,
+/// in a small window) past its end at (120, 0, 0). The ray to (121.29, 0, 0) meets the plate at 417.985 mm and
+/// a cover 0.2 mm in front of it at 417.776, and its point nearest the dot's end is at 417.610, nearer than
+/// both: measured there, the cover would be behind the dot. The dot is dimmed as in a parallel view, and
+/// without the cover it is seen in both.
+#[test]
+fn an_annotation_beside_the_middle_of_a_perspective_view_is_dimmed_behind_a_thin_cover() {
+    let mut h = no_timeline();
+    let plate = json!({"length": 400, "width": 10, "height": 100, "corner": [-200, 0, -50], "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let end = [120.0, 0.0, 0.0];
+    let frame = json!({"plane": plane, "controls": {"face": end}, "at": [120, 60], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.preferences.perspective_fov = std::f64::consts::FRAC_PI_4;
+    h.app.cam.target = Vec3::ZERO;
+    h.app.cam.distance = 400.0;
+    let full = solidcraft_theme::Tokens::get().text;
+    let signs = |h: &mut Harness| {
+        [true, false].map(|perspective| {
+            h.app.ui.perspective = perspective;
+            h.frames(3);
+            assert_eq!(h.app.view_fov() > 0.0, perspective);
+            [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, end.into()))
+        })
+    };
+    assert_eq!(signs(&mut h), [[Some("dot"), None]; 2], "on the plate's front, in perspective and in parallel");
+    let cover = json!({"length": 40, "width": 0.1, "height": 40, "corner": [100, -0.2, -20], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    assert_eq!(signs(&mut h), [[None, Some("dot")]; 2], "behind the cover, in perspective and in parallel");
+}
+
+/// #39544: a section's cut face hides what is behind it, as it does for a click. From the front, a section at
+/// y = 45 takes a block 40 mm deep and a plate beside it away, and nothing is in front of an end on either.
+/// Moved to y = 20 with the view at rest, it leaves the back half of the block, with its cut face 20 mm in front
+/// of the end on the block's back and no other face before it; in front of the plate it passes through the air,
+/// and hides nothing there. Nor does the cut of a block that an Isolate left see-through.
+#[test]
+fn an_annotation_is_dimmed_behind_the_cut_face_of_a_section() {
+    let mut h = no_timeline();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 40, "body_name": "Block"})).unwrap();
+    let plate = json!({"length": 40, "width": 10, "height": 40, "corner": [100, 30, 0], "operation": "new", "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let ends = [[40.0, 40.0, 20.0], [120.0, 30.0, 20.0]];
+    for end in ends {
+        let frame = json!({"plane": plane, "controls": {"face": end}, "at": [end[0], 60], "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    look(&mut h, "front");
+    let cam = h.app.cam;
+    let full = solidcraft_theme::Tokens::get().text;
+    let dimmed = |h: &Harness| {
+        ends.map(|end| {
+            let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, end.into()) == Some("dot"));
+            assert!(shown != faint, "at {end:?}: full {shown}, dimmed {faint}");
+            faint
+        })
+    };
+    assert_eq!(dimmed(&h), [true, false], "behind the whole block, and on the plate's front");
+    for (y, expected) in [(45, [false, false]), (20, [true, false])] {
+        h.app.run("inspect.section", json!({"plane": {"origin": [0, y, 0], "normal": [0, -1, 0]}})).unwrap();
+        h.frames(3);
+        assert_eq!(dimmed(&h), expected, "with a section at y = {y}");
+        assert_eq!(h.app.cam, cam, "the view is at rest");
+    }
+    h.app.run("view.isolate_others", json!({"show": "transparent"})).unwrap();
+    h.app.run("browser.visibility", json!({"items": ["Plate"], "visible": true, "isolate": true})).unwrap();
+    h.settle();
+    h.frames(2);
+    assert_eq!(dimmed(&h), [false, false], "the block see-through");
+}
+
+/// #39544: the cut face of a section hides an end from an eye in the part the section takes away too. The
+/// block reaches from y = -60 to -20, the section leaves its back half, from y = -40 on, and the end is on its
+/// back. In perspective the eye stands 60 mm in front of the end, before the block, and then 30 mm, at y = -50.
+#[test]
+fn an_annotation_is_dimmed_behind_a_cut_face_seen_from_inside_the_part_cut_away() {
+    let mut h = no_timeline();
+    let block = json!({"length": 80, "width": 40, "height": 40, "corner": [0, -60, 0], "body_name": "Block"});
+    h.app.run("solid.box", block).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let end = [40.0, -20.0, 20.0];
+    let frame = json!({"plane": plane, "controls": {"face": end}, "at": [40, 30], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, -40, 0], "normal": [0, -1, 0]}})).unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.ui.perspective = true;
+    h.app.preferences.perspective_fov = std::f64::consts::FRAC_PI_4;
+    h.app.cam.target = end.into();
+    let full = solidcraft_theme::Tokens::get().text;
+    for distance in [60.0, 30.0] {
+        h.app.cam.distance = distance;
+        h.frames(3);
+        assert!(h.app.view_fov() > 0.0);
+        let signs = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, end.into()));
+        assert_eq!(signs, [None, Some("dot")], "from {distance} mm");
+        // A click there finds the cut face as well.
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let cut = crate::view_pick::section_cap_point(&h.app, &proj, proj.to_screen(end.into()).unwrap());
+        assert!(cut.is_some_and(|p| (p.y + 40.0).abs() < 1e-6), "from {distance} mm: {cut:?}");
+    }
+}
+
+/// #39544: a body wholly behind the eye has no cut face in front of it, however many walls the ray goes
+/// through in it. The comb has 40 fins from y = -220 to -102, the eye stands at y = -80.
+#[test]
+fn a_comb_behind_the_eye_has_no_cut_face_in_front_of_it() {
+    let mut h = no_timeline();
+    let mut outline = vec![[80.0, -220.0]];
+    for fin in 0..40 {
+        let y = -220.0 + 3.0 * f64::from(fin);
+        outline.extend([[0.0, y], [0.0, y + 1.0], [60.0, y + 1.0], [60.0, y + 3.0]]);
+    }
+    outline.push([80.0, -100.0]);
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": outline, "closed": true, "infer": false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 40, "body_name": "Comb"})).unwrap();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, -40, 0], "normal": [0, -1, 0]}})).unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.ui.perspective = true;
+    h.app.preferences.perspective_fov = std::f64::consts::FRAC_PI_4;
+    let ahead = Vec3::new(40.0, -20.0, 20.0);
+    h.app.cam.target = ahead;
+    h.app.cam.distance = 60.0;
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let cut = crate::view_pick::section_cap_point(&h.app, &proj, proj.to_screen(ahead).unwrap());
+    assert!(cut.is_none(), "{cut:?}");
+}
+
+/// The facets a hollow face is drawn with lie in front of the exact face its leader ends on, and do not
+/// hide that end: seen square on, at the bottom of a groove, the annotation is not dimmed (#39544).
+/// So it is on each placement of the part.
+#[test]
+fn an_annotation_in_a_groove_is_not_dimmed_by_the_grooves_own_facets() {
+    let mut h = no_timeline();
+    let part = h.app.run("component.create", json!({"name": "Part"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    // A round groove 6 mm deep along Y in the middle of the top, its axis in the top face.
+    let groove = json!({"radius": 6, "height": 22, "base": [20, -1, 30], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+    h.app.run("solid.cylinder", groove).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let copy = json!({"occurrence": part["occurrence"], "translate": [50, 0, 0]});
+    let second = h.app.run("occurrence.copy", copy).unwrap()["occurrence"].as_u64().unwrap();
+    let plane = json!({"component": part["component"], "on": {"view": "top"}});
+    let plane = h.app.run("annotation.plane.add", plane).unwrap()["plane"].as_u64().unwrap();
+    // 3° up its side, off the corners between facets, which lie on the exact face.
+    let (across, down) = cad_geom::det::sin_cos(3f64.to_radians());
+    let at = [20.0 + 6.0 * across, 10.0, 30.0 - 6.0 * down];
+    let on_second = [at[0] + 50.0, at[1], at[2]];
+    for (face, x) in [(json!(at), 0), (json!({"point": on_second, "path": [second]}), 90)] {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": [x, 40]})).unwrap();
+    }
+    look(&mut h, "top");
+    for at in [at, on_second] {
+        assert_eq!(leader_sign(&h, solidcraft_theme::Tokens::get().text, at.into()), Some("triangle"), "in the full ink at {at:?}");
+    }
+}
+
+/// #39544: the near wall of a thin rod hides an end on its far wall, though both are one face. The rod is
+/// 2 mm across and 200 mm long, so a face's own facets may be 2.4 mm in front of it (four times 0.3% of the
+/// 200 mm diagonal), and the near wall is no farther. From the back nothing is in front of the end.
+#[test]
+fn an_annotation_on_the_far_wall_of_a_thin_rod_is_dimmed() {
+    let mut h = no_timeline();
+    h.app.run("solid.cylinder", json!({"radius": 1, "height": 200, "body_name": "Rod"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    // 3° round from the middle of the far wall, off the corners between facets, which lie on the exact face.
+    let (across, far) = cad_geom::det::sin_cos(3f64.to_radians());
+    let end = [across, far, 90.0];
+    let frame = json!({"plane": plane, "controls": {"face": end}, "at": [8, 95], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    let full = solidcraft_theme::Tokens::get().text;
+    for (view, expected) in [("front", [None, Some("dot")]), ("back", [Some("dot"), None])] {
+        look(&mut h, view);
+        // Near enough that the whole dot is over the rod.
+        h.app.cam.target = Vec3::new(0.0, 0.0, 90.0);
+        h.app.cam.distance = 40.0;
+        h.frames(3);
+        let signs = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, end.into()));
+        assert_eq!(signs, expected, "from the {view}");
+    }
+}
+
+/// #39544: a face is hidden by the same face of another placement of its part, however near. A sheet of
+/// 80 x 40 mm without a thickness and its copy 1 mm behind it: a face's own facets may be 1.07 mm in front
+/// of it (four times 0.3% of the sheet's 89.4 mm diagonal), so only which placement it is tells them apart.
+#[test]
+fn an_annotation_is_dimmed_behind_another_placement_of_its_part() {
+    let mut h = no_timeline();
+    let part = h.app.run("component.create", json!({"name": "Part"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Line"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [80, 0]], "ids": ["l1"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "Line", "curves": ["l1"], "distance": 40, "body_name": "Sheet"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let copy = json!({"occurrence": part["occurrence"], "translate": [0, 1, 0]});
+    let second = h.app.run("occurrence.copy", copy).unwrap()["occurrence"].as_u64().unwrap();
+    let plane = json!({"component": part["component"], "on": {"view": "front"}});
+    let plane = h.app.run("annotation.plane.add", plane).unwrap()["plane"].as_u64().unwrap();
+    let (on_first, on_second) = ([20.0, 0.0, 20.0], [60.0, 1.0, 20.0]);
+    for (face, x) in [(json!(on_first), 20), (json!({"point": on_second, "path": [second]}), 60)] {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": [x, 60]})).unwrap();
+    }
+    let full = solidcraft_theme::Tokens::get().text;
+    let (shown, dimmed) = ([Some("triangle"), None], [None, Some("triangle")]);
+    for (view, expected) in [("front", [shown, dimmed]), ("back", [dimmed, shown])] {
+        look(&mut h, view);
+        let signs = [on_first, on_second].map(|at| [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, at.into())));
+        assert_eq!(signs, expected, "from the {view}");
+    }
+}
+
+/// #39544: on a dimension line a datum's triangle has its whole base on the line and its leader comes to its
+/// apex; on a level line that is the triangle the leader pointed at the box anyway. On screen, y down.
+#[test]
+fn a_datum_triangle_stands_square_on_its_dimension_line() {
+    use crate::model_annotations::{Kind, ScreenEnd, leader};
+    use egui::{Rect, vec2};
+    let ink = solidcraft_theme::Tokens::get().text;
+    let drawn = |centre: egui::Pos2, square: Option<egui::Vec2>| {
+        let rect = Rect::from_center_size(centre, vec2(50.0, 22.0));
+        let (line, sign) = leader(rect, ScreenEnd { at: pos2(0.0, 0.0), square }, Kind::Datum, false, ink, 1.0)?;
+        let egui::Shape::Path(triangle) = sign else { panic!("a triangle") };
+        Some([line.to_vec(), triangle.points].concat())
+    };
+    let near = |points: Option<Vec<egui::Pos2>>, expected: [(f32, f32); 5]| {
+        let points = points.expect("a leader");
+        let close = points.len() == 5 && points.iter().zip(expected).all(|(p, (x, y))| p.distance(pos2(x, y)) < 1e-3);
+        assert!(close, "{points:?}, not {expected:?}");
+    };
+    // A line up to the right along (4, -3)/5; square to it, up to the left, is (-3, -4)/5. The box's centre
+    // is 50 that way from the line's point (0, 0): (-30, -40), so its lower right corner is (-5, -29) and the
+    // leader starts there. The apex is 7 that way, (-4.2, -5.6), and the base's corners are 6 along the line
+    // each way, (4.8, -3.6) and (-4.8, 3.6), both on it: 3x + 4y = 0.
+    near(drawn(pos2(-30.0, -40.0), Some(vec2(-0.6, -0.8))), [(-5.0, -29.0), (-4.2, -5.6), (-4.2, -5.6), (-4.8, 3.6), (4.8, -3.6)]);
+    // A level line under the box: the same triangle as one that points along its leader, which the line ends in.
+    let level = [(0.0, -29.0), (0.0, -7.0), (0.0, -7.0), (-6.0, 0.0), (6.0, 0.0)];
+    near(drawn(pos2(0.0, -40.0), Some(vec2(0.0, -1.0))), level);
+    near(drawn(pos2(0.0, -40.0), None), [level[0], (0.0, 0.0), level[2], level[3], level[4]]);
+    // The box on the line's end draws none, whatever way the triangle would point.
+    assert_eq!(drawn(pos2(0.0, 0.0), Some(vec2(0.0, -1.0))), None);
 }
 
 /// The size of a model annotation's paper mm on screen: a floor that follows the UI scale (it is in

@@ -1023,6 +1023,14 @@ impl Body {
         refused("closest on faces")
     }
 
+    /// The point of each pair's face nearest the pair's point, with the face's normal there.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn closest_on_faces_with_normals(&self, _pairs: &[(usize, Vec3)]) -> Result<Vec<Option<(Vec3, Option<Vec3>)>>> {
+        refused("closest on faces")
+    }
+
     /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body.
     ///
     /// # Errors
