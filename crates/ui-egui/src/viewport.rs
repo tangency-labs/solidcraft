@@ -13852,6 +13852,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Whole-body highlights redraw the model's own plan triangles: the hover lifts each
             // body's colour the same amount `mesh_tris` used to, and a selection replaces it.
             hover_tint: [f32::from(t.hover_face_lift) / 255.0; 3],
+            selection_xray: app.preferences.selected_body_xray,
             selection_tint: {
                 let c = t.body_selected;
                 [f32::from(c.r()) / 255.0, f32::from(c.g()) / 255.0, f32::from(c.b()) / 255.0]
@@ -23513,6 +23514,7 @@ mod tests {
                     ssaa: 1.0,
                     hover_tint: [0.0; 3],
                     selection_tint: [0.0; 3],
+                    selection_xray: false,
                     hatch: Default::default(),
                     moving: None,
                     motions: Default::default(),

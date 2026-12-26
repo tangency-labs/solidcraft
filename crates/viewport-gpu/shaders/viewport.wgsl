@@ -990,6 +990,27 @@ fn fs_hl_selected(i: TOut) -> @location(0) vec4<f32> {
     return lit_color(i, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
 }
 
+/// How much of the selection colour shows over what hides a selected body (0..1).
+const XRAY_ALPHA: f32 = 0.35;
+
+/// A selected body where another surface hides it: the selection colour, translucent, flat.
+fn xray_color(i: TOut) -> vec4<f32> {
+    if (clipped(i.wp)) { discard; }
+    let c = lit_color(i, 1.0, vec4<f32>(u.sel.rgb, 1.0), false);
+    return vec4<f32>(c.rgb, XRAY_ALPHA);
+}
+
+@fragment
+fn fs_hl_xray(i: TOut) -> @location(0) vec4<f32> {
+    return xray_color(i);
+}
+
+@fragment
+fn fs_hl_xray_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let t = flat_fragment(i, front);
+    return xray_color(t);
+}
+
 /// Reference planes: shaded like `fs_tri`, but never cut by the section plane.
 @fragment
 fn fs_tri_all(i: TOut) -> @location(0) vec4<f32> {

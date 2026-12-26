@@ -295,6 +295,7 @@ fn overdraw_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, finish
         hover_tint: [0.0; 3],
         hover_body: None,
         selection_tint: [0.0; 3],
+        selection_xray: false,
         hatch: Default::default(),
         sky: [up.x as f32, up.y as f32, up.z as f32, if finished { 2.0 } else { 0.0 }],
         ssaa: 1.0,

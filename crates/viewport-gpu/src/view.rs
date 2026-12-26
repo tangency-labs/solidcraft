@@ -1770,6 +1770,10 @@ pub struct Frame {
     pub hover_tint: [f32; 3],
     /// Whole-body selection highlight: a selected body's colour before lighting (sRGB 0..1).
     pub selection_tint: [f32; 3],
+    /// A selected body also shows through the bodies in front of it, as a see-through tint
+    /// (Preferences > Graphics). Off: it is tinted where it is visible only, and no stencil mark or
+    /// second draw is made.
+    pub selection_xray: bool,
     /// The section hatch colours by part (straight sRGB, 0..1; the first the cap's own): what a
     /// cut body whose palette entries carry a hatch ([`Palette::set_hatch`]) is tinted toward.
     pub hatch: [[f32; 3]; solidcraft_viewport::hatch::HATCH_COLOURS],
@@ -3780,6 +3784,9 @@ pub struct Renderer {
     tri_hl_hover_instanced: wgpu::RenderPipeline,
     tri_hl_hover_instanced_flat: wgpu::RenderPipeline,
     tri_hl_selected_built: wgpu::RenderPipeline,
+    /// A selected whole body seen through what hides it ([`SelectionXray`]); None where the depth
+    /// buffer has no stencil.
+    selection_xray: Option<SelectionXray>,
     /// The same for bodies drawn as placements of shared triangles (the placement's colour is
     /// the highlight's), smooth and flat.
     tri_hl_instanced: wgpu::RenderPipeline,
@@ -4286,6 +4293,27 @@ fn line_layout() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout { array_stride: LINE_SIZE as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &A }
 }
 
+/// The pipelines that show a selected whole body through other surfaces. The selected body's own
+/// visible faces are drawn (colour as ever) marking the stencil; its triangles are then drawn again
+/// translucent, where the depth buffer holds something nearer (depth Greater, front faces only)
+/// and the stencil is not marked: so only where the nearest surface is another body's. Without
+/// the mark, the body's own near faces (a hole's far wall under the top face) ghost through
+/// themselves. Planned, built, and placed (smooth, flat), each as the `tri_hl_selected*` and
+/// `tri_hl_instanced*` pipelines it replaces.
+struct SelectionXray {
+    mark_planned: wgpu::RenderPipeline,
+    mark_built: wgpu::RenderPipeline,
+    mark_instanced: wgpu::RenderPipeline,
+    mark_instanced_flat: wgpu::RenderPipeline,
+    planned: wgpu::RenderPipeline,
+    built: wgpu::RenderPipeline,
+    instanced: wgpu::RenderPipeline,
+    instanced_flat: wgpu::RenderPipeline,
+}
+
+/// What the selected bodies' faces write in the stencil, and what the x-ray tests against.
+const XRAY_MARK: u32 = 1;
+
 /// The target configuration: colour format, depth format and MSAA sample count of the app.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuTarget {
@@ -4725,7 +4753,13 @@ impl Renderer {
         let evaluated = [Some(planned_layout()), Some(color_layout())];
         let placed = [Some(shared_layout()), Some(instance_layout())];
         // `colour`: whether the pipeline writes colour (the cap's depth pass writes none).
-        let solid_writes = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource, colour: bool| {
+        let solid_writes = |label: &str,
+                            fs: &str,
+                            cull: Option<wgpu::Face>,
+                            ds: Option<wgpu::DepthStencilState>,
+                            source: TriSource,
+                            colour: bool,
+                            blend: Option<wgpu::BlendState>| {
             let fs = source.fragment(fs);
             let (ds, push) = split_push(ds);
             let push = face_push(push);
@@ -4750,7 +4784,7 @@ impl Renderer {
                     entry_point: Some(&fs),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: t.format,
-                        blend: None,
+                        blend,
                         write_mask: if colour { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() },
                     })],
                     compilation_options: Default::default(),
@@ -4760,7 +4794,7 @@ impl Renderer {
             })
         };
         let solid = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource| {
-            solid_writes(label, fs, cull, ds, source, true)
+            solid_writes(label, fs, cull, ds, source, true, None)
         };
         // While a section is shown, the depth states of the crossing count and the cap (see `Cut`,
         // drawn with the stencil reference `STENCIL_BASE`), where the depth buffer has a stencil.
@@ -4793,7 +4827,7 @@ impl Renderer {
         let marks = |source: TriSource| {
             cut_states.as_ref().map(|(count, fill, rest, _)| {
                 (
-                    solid_writes("sc_tris_count", "fs_section_count", None, Some(count.clone()), source, false),
+                    solid_writes("sc_tris_count", "fs_section_count", None, Some(count.clone()), source, false, None),
                     solid("sc_tris_fill", "fs_section_fill", Some(wgpu::Face::Front), Some(fill.clone()), source),
                     solid("sc_tris_rest", "fs_solid_open", None, rest.clone(), source),
                 )
@@ -4805,7 +4839,7 @@ impl Renderer {
         let cap = |source: TriSource| {
             cut_states
                 .as_ref()
-                .map(|(_, _, _, cap)| solid_writes("sc_tris_cap", "fs_solid_cut", Some(wgpu::Face::Front), Some(cap.clone()), source, false))
+                .map(|(_, _, _, cap)| solid_writes("sc_tris_cap", "fs_solid_cut", Some(wgpu::Face::Front), Some(cap.clone()), source, false, None))
         };
         type Marks = (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline);
         let cut =
@@ -4929,6 +4963,28 @@ impl Renderer {
                 solid("sc_tris_hl_selected_built", "fs_hl_selected", None, highlight_depth(t.depth), TriSource::Built),
             )
         };
+        // A selected body's x-ray (see `SelectionXray`): needs a stencil.
+        let xray_selected = || {
+            t.depth.filter(|f| f.has_stencil_aspect())?;
+            let mark = |label: &str, fs: &str, source: TriSource| {
+                let ds = stencilled(highlight_depth(t.depth), wgpu::CompareFunction::Always, wgpu::StencilOperation::Replace, 0xff);
+                solid_writes(label, fs, None, ds, source, true, None)
+            };
+            let xray = |label: &str, source: TriSource| {
+                let ds = stencilled(xray_depth(t.depth), wgpu::CompareFunction::NotEqual, wgpu::StencilOperation::Keep, 0);
+                solid_writes(label, "fs_hl_xray", Some(wgpu::Face::Back), ds, source, true, alpha)
+            };
+            Some(SelectionXray {
+                mark_planned: mark("sc_tris_sel_mark_planned", "fs_hl_selected", TriSource::Planned),
+                mark_built: mark("sc_tris_sel_mark_built", "fs_hl_selected", TriSource::Built),
+                mark_instanced: mark("sc_tris_sel_mark_instanced", "fs_tri", TriSource::Instanced),
+                mark_instanced_flat: mark("sc_tris_sel_mark_instanced_flat", "fs_tri", TriSource::InstancedFlat),
+                planned: xray("sc_tris_xray_planned", TriSource::Planned),
+                built: xray("sc_tris_xray_built", TriSource::Built),
+                instanced: xray("sc_tris_xray_instanced", TriSource::Instanced),
+                instanced_flat: xray("sc_tris_xray_instanced_flat", TriSource::InstancedFlat),
+            })
+        };
         // `glass_far_instanced`, `glass_near_instanced` and `trans_instanced`, smooth or flat.
         let see_through_instanced = |source: TriSource, suffix: &str| {
             (
@@ -5026,6 +5082,7 @@ impl Renderer {
             let wholes = jobs.spawn(wholes);
             let hover = jobs.spawn(hover);
             let selected = jobs.spawn(selected);
+            let xray_selected = jobs.spawn(xray_selected);
             let see_through_tris = jobs.spawn(see_through_tris);
             let see_through_flat = jobs.spawn(see_through_flat);
             let pbr = jobs.spawn(pbr);
@@ -5045,6 +5102,7 @@ impl Renderer {
             let (tri_instanced_flat, flat_marks) = flat.join();
             let (tri_hl_hover, tri_hl_hover_built, tri_hl_hover_instanced, tri_hl_hover_instanced_flat) = hover.join();
             let (tri_hl_selected, tri_hl_selected_built) = selected.join();
+            let selection_xray = xray_selected.join();
             let (
                 tri_hl,
                 trans,
@@ -5183,6 +5241,7 @@ impl Renderer {
                 tri_hl_hover_instanced,
                 tri_hl_hover_instanced_flat,
                 tri_hl_selected_built,
+                selection_xray,
                 tri_hl_instanced,
                 tri_hl_instanced_flat,
                 tri_hl_planned,
@@ -5243,6 +5302,32 @@ fn highlight_depth(format: Option<wgpu::TextureFormat>) -> Option<wgpu::DepthSte
         stencil: Default::default(),
         bias: depth_bias(reversed, HIGHLIGHT_BIAS),
     })
+}
+
+/// Depth state of a selected body's x-ray: tested for farther than what the model drew (so only
+/// where a nearer surface hides it), not written, and pulled toward the eye by the highlight's
+/// bias so the body's own visible faces (equal depth, within rounding) never pass.
+fn xray_depth(format: Option<wgpu::TextureFormat>) -> Option<wgpu::DepthStencilState> {
+    let reversed = reversed_depth(format);
+    format.map(|format| wgpu::DepthStencilState {
+        format,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(depth_compare(reversed, wgpu::CompareFunction::Greater)),
+        stencil: Default::default(),
+        bias: depth_bias(reversed, HIGHLIGHT_BIAS),
+    })
+}
+
+/// `ds` with a stencil that tests (`compare`) and, on a pass, does `pass_op` against the reference
+/// ([`XRAY_MARK`]), writing under `write_mask`.
+fn stencilled(
+    ds: Option<wgpu::DepthStencilState>,
+    compare: wgpu::CompareFunction,
+    pass_op: wgpu::StencilOperation,
+    write_mask: u32,
+) -> Option<wgpu::DepthStencilState> {
+    let face = wgpu::StencilFaceState { compare, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op };
+    ds.map(|d| wgpu::DepthStencilState { stencil: wgpu::StencilState { front: face, back: face, read_mask: 0xff, write_mask }, ..d })
 }
 
 /// See [`highlight_depth`]. Negative: toward the eye (depth grows away from it).
@@ -5669,6 +5754,7 @@ fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
     cb.hover_tint.map(f32::to_bits).hash(&mut h);
     cb.hover_body.hash(&mut h);
     cb.selection_tint.map(f32::to_bits).hash(&mut h);
+    cb.selection_xray.hash(&mut h);
     // Selecting every body tints them through the uniform alone: the picture must be drawn again
     // when that toggles, or a cached untinted frame would be shown.
     cb.selection_all.hash(&mut h);
@@ -6292,6 +6378,7 @@ impl Renderer {
                     pass.set_vertex_buffer(1, d.colors.slice(..));
                     pass.set_index_buffer(d.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(part.indices.clone(), 0, 0..1);
+                    tally.triangles(part.indices.len() as u32, 1);
                 }
             }
         };
@@ -6423,12 +6510,30 @@ impl Renderer {
         // The model's own data (blocks, plans, instanced meshes) uses the model palette; the
         // highlight scene's own geometry uses the highlight palette.
         tinted(pass, &res.tri_hl_hover, &h.hover_planned);
-        tinted(pass, &res.tri_hl_selected, &h.selected_planned);
+        // With no section shown (the stencil is then free: a section counts in it) and a stencil
+        // to mark, the selected bodies' faces mark it as they are drawn (`SelectionXray`).
+        let xray = res.selection_xray.as_ref().filter(|_| !sectioned && cb.selection_xray);
+        if xray.is_some() {
+            pass.set_stencil_reference(XRAY_MARK);
+        }
+        tinted(pass, xray.map_or(&res.tri_hl_selected, |x| &x.mark_planned), &h.selected_planned);
         tinted_blocks(pass, &res.tri_hl_hover_built, &h.hover_blocks);
-        tinted_blocks(pass, &res.tri_hl_selected_built, &h.selected_blocks);
+        tinted_blocks(pass, xray.map_or(&res.tri_hl_selected_built, |x| &x.mark_built), &h.selected_blocks);
         pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
         tinted_instanced(pass, &res.tri_hl_instanced, &res.tri_hl_instanced_flat, &h.hover_instanced);
-        tinted_instanced(pass, &res.tri_hl_instanced, &res.tri_hl_instanced_flat, &h.selected_instanced);
+        match xray {
+            Some(x) => {
+                tinted_instanced(pass, &x.mark_instanced, &x.mark_instanced_flat, &h.selected_instanced);
+                // The selected bodies again, translucent, where another body hides them. Nothing
+                // is drawn while nothing is selected (the lists are empty).
+                pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
+                tinted(pass, &x.planned, &h.selected_planned);
+                tinted_blocks(pass, &x.built, &h.selected_blocks);
+                pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
+                tinted_instanced(pass, &x.instanced, &x.instanced_flat, &h.selected_instanced);
+            }
+            None => tinted_instanced(pass, &res.tri_hl_instanced, &res.tri_hl_instanced_flat, &h.selected_instanced),
+        }
         // Whole faded or see-through bodies: the model's block vertices, in this palette.
         for r in &h.recoloured {
             let Some(block) = m.blocks.get(&r.block) else { continue };
@@ -8230,6 +8335,7 @@ mod tests {
             hover_tint: [0.0; 3],
             selection_all: false,
             selection_tint: [0.0; 3],
+            selection_xray: false,
             hatch: Default::default(),
             moving: None,
             motions: Default::default(),
@@ -8453,6 +8559,7 @@ mod tests {
             // the picture cached under the previous theme's colours is not shown (#5802).
             ("hover tint", key(|f| f.hover_tint = [0.1, 0.2, 0.3])),
             ("selection tint", key(|f| f.selection_tint = [0.4, 0.5, 0.6])),
+            ("selection x-ray", key(|f| f.selection_xray = true)),
             ("outline", key(|f| f.outline = true)),
             ("ambient occlusion", key(|f| f.ao_radius = 1.0)),
             // The settled view's full count replaces the moving view's picture (#7165).
@@ -9420,10 +9527,28 @@ mod glass_tests {
         depth_override: Option<wgpu::TextureFormat>,
         scene: GpuScene,
         sketch: GpuScene,
+        layers: [Option<GpuScene>; 2],
+        oit: bool,
+        samples: u32,
+        clip: [f32; 4],
+    ) -> Option<[u8; 4]> {
+        middle_pixel_with_tint(format, depth_override, scene, sketch, layers, oit, samples, clip, [0.0; 3], false)
+    }
+
+    /// [`middle_pixel_with_layers`] with the selection colour `selection_tint` (what a selected
+    /// whole body's x-ray is drawn in).
+    #[allow(clippy::too_many_arguments)]
+    fn middle_pixel_with_tint(
+        format: wgpu::TextureFormat,
+        depth_override: Option<wgpu::TextureFormat>,
+        scene: GpuScene,
+        sketch: GpuScene,
         [highlight, preview]: [Option<GpuScene>; 2],
         oit: bool,
         samples: u32,
         clip: [f32; 4],
+        selection_tint: [f32; 3],
+        selection_xray: bool,
     ) -> Option<[u8; 4]> {
         const SIZE: u32 = 64;
         let (_, device, queue) = crate::open_headless(crate::test_env::policy()).ok()?;
@@ -9475,7 +9600,8 @@ mod glass_tests {
             ssaa: 1.0,
             hover_tint: [0.0; 3],
             selection_all: false,
-            selection_tint: [0.0; 3],
+            selection_tint,
+            selection_xray,
             hatch: Default::default(),
             moving: None,
             motions: Default::default(),
@@ -9675,6 +9801,7 @@ mod glass_tests {
             hover_tint: [0.0; 3],
             selection_all: false,
             selection_tint: [0.0; 3],
+            selection_xray: false,
             hatch: Default::default(),
             moving: None,
             motions: Default::default(),
@@ -10055,6 +10182,193 @@ mod glass_tests {
                 }
             }
         }
+    }
+
+    /// Quads facing +Z at the heights `zs`, each 10 × 10 around the origin, as one shared mesh.
+    fn quads(zs: &[f64]) -> Arc<SharedTris> {
+        let mut mesh = cad_mesh::Mesh::default();
+        for (k, z) in zs.iter().enumerate() {
+            let at = (k * 4) as u32;
+            for (x, y) in [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)] {
+                mesh.positions.push(Vec3::new(x, y, *z));
+                mesh.normals.push(Vec3::Z);
+            }
+            mesh.triangles.extend([[at, at + 1, at + 2], [at, at + 2, at + 3]]);
+        }
+        Arc::new(SharedTris::new(&mesh))
+    }
+
+    /// The middle pixel of a model of quads at `model` (height, colour), with the shared mesh of
+    /// quads at `body_zs` lit over it in the highlight scene, selected or hovered, in green, the
+    /// selection colour being blue. `None` without a GPU adapter.
+    fn xray_pixel(model: &[(f64, [u8; 4])], body_zs: &[f64], selected: bool, hovered: bool) -> Option<[u8; 4]> {
+        xray_pixel_with(model, body_zs, selected, hovered, true)
+    }
+
+    /// [`xray_pixel`] with the see-through highlight (`Frame::selection_xray`) on or off.
+    fn xray_pixel_with(model: &[(f64, [u8; 4])], body_zs: &[f64], selected: bool, hovered: bool, xray_on: bool) -> Option<[u8; 4]> {
+        let mut scene = GpuScene::default();
+        for (z, colour) in model {
+            let c = scene.color(*colour);
+            for (x, y) in [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)] {
+                scene.tri([x, y, *z as f32], [0.0; 3], c);
+            }
+        }
+        let mut highlight = GpuScene::default();
+        let green = highlight.color([0, 255, 0, 255]);
+        let mut body = InstancedMesh {
+            key: 1,
+            tris: quads(body_zs),
+            instances: Vec::new(),
+            look: InstanceLook::Opaque,
+            levels: Vec::new(),
+            closed: false,
+            edges: None,
+        };
+        body.place([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], green);
+        if selected {
+            highlight.selected_instanced = vec![body.clone()];
+        }
+        if hovered {
+            highlight.hover_instanced = vec![body];
+        }
+        middle_pixel_with_tint(
+            wgpu::TextureFormat::Rgba8Unorm,
+            None,
+            scene,
+            GpuScene::default(),
+            [Some(highlight), None],
+            false,
+            1,
+            [0.0; 4],
+            [0.0, 0.0, 1.0],
+            xray_on,
+        )
+    }
+
+    const GREY: [u8; 4] = [160, 160, 160, 255];
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    /// [`xray_pixel`] for a model that draws the body (a grey quad at z = 0) in a scene block, as
+    /// the model draws a body it builds on the CPU, with a red quad at z = 5 in front of it when
+    /// `occluded`; the body is lit in the highlight scene as `selected_blocks` or `hover_blocks`.
+    fn xray_block_pixel(occluded: bool, selected: bool, hovered: bool) -> Option<[u8; 4]> {
+        xray_block_pixel_with(occluded, selected, hovered, true)
+    }
+
+    /// [`xray_block_pixel`] with the see-through highlight on or off.
+    fn xray_block_pixel_with(occluded: bool, selected: bool, hovered: bool, xray_on: bool) -> Option<[u8; 4]> {
+        let mut scene = GpuScene::default();
+        let grey = scene.color(GREY);
+        let red = scene.color(RED);
+        let mut block = BlockBuilder::default();
+        block.begin_body();
+        for corners in [[(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0)], [(-5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]] {
+            let p = corners.map(|(x, y)| [x, y, 0.0]);
+            block.triangle(p, [[0.0, 0.0, 1.0]; 3], grey, TriClass::Opaque);
+        }
+        block.end_body();
+        scene.blocks.push(SceneBlock { key: 1, bytes: block.freeze() });
+        if occluded {
+            for (x, y) in [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)] {
+                scene.tri([x, y, 5.0], [0.0; 3], red);
+            }
+        }
+        let body = BlockTris { block: 1, tris: std::iter::once(0..6).collect(), vertices: 0..6 };
+        let mut highlight = GpuScene::default();
+        if selected {
+            highlight.selected_blocks = vec![body.clone()];
+        }
+        if hovered {
+            highlight.hover_blocks = vec![body];
+        }
+        middle_pixel_with_tint(
+            wgpu::TextureFormat::Rgba8Unorm,
+            None,
+            scene,
+            GpuScene::default(),
+            [Some(highlight), None],
+            false,
+            1,
+            [0.0; 4],
+            [0.0, 0.0, 1.0],
+            xray_on,
+        )
+    }
+
+    /// The same through a body the model builds in a scene block (the `selected_blocks` path, whose
+    /// draws bind the model's palette and then the highlight's for the placements after them).
+    #[test]
+    fn a_selected_block_body_shows_through_the_body_in_front_of_it_and_a_hovered_one_does_not() {
+        let Some(plain) = xray_block_pixel(true, false, false) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        let selected = xray_block_pixel(true, true, false).unwrap();
+        assert!(selected[2] > plain[2] + 30, "the selection colour (blue) shows through the red body: {selected:?} over {plain:?}");
+        assert_eq!(xray_block_pixel(true, false, true).unwrap(), plain, "a hovered body shows nothing through what hides it");
+        // Nothing hides it: the selection colour as before, and no x-ray over it.
+        let visible = xray_block_pixel(false, true, false).unwrap();
+        let unlit = xray_block_pixel(false, false, false).unwrap();
+        assert_ne!(visible, unlit, "a selected body is lit");
+        assert_eq!(visible, xray_block_pixel(false, true, false).unwrap(), "and the same each time");
+        assert!(visible[2] > 200 && visible[0] < 80, "its selection colour, not blended with a second draw of it: {visible:?}");
+    }
+
+    /// A selected body behind another one shows through it in the selection colour; hovering it,
+    /// or selecting nothing, leaves the picture as the model draws it. (Needs a GPU adapter.)
+    #[test]
+    fn a_selected_body_shows_through_the_body_in_front_of_it_and_a_hovered_one_does_not() {
+        // The selected quad at z = 0 under a red one at z = 5.
+        let model = [(0.0, GREY), (5.0, RED)];
+        let Some(plain) = xray_pixel(&model, &[0.0], false, false) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        let selected = xray_pixel(&model, &[0.0], true, false).unwrap();
+        assert!(selected[2] > plain[2] + 30, "the selection colour (blue) shows through the red body: {selected:?} over {plain:?}");
+        assert!(selected[0] < plain[0], "the body in front is still seen through it: {selected:?} over {plain:?}");
+        assert_eq!(xray_pixel(&model, &[0.0], false, true).unwrap(), plain, "a hovered body shows nothing through what hides it");
+    }
+
+    /// With the preference off (`Frame::selection_xray` false) a selected body hidden by another one
+    /// stays hidden, as before the see-through highlight: the red body in front keeps its pixel,
+    /// on the instanced path and on the scene-block path; with it on the same frame turns blue.
+    /// A selected body nothing hides looks the same either way.
+    #[test]
+    fn the_see_through_highlight_of_a_selected_body_can_be_turned_off() {
+        let model = [(0.0, GREY), (5.0, RED)];
+        let Some(off) = xray_pixel_with(&model, &[0.0], true, false, false) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        assert_eq!(off, RED, "off: the red body in front is not touched: {off:?}");
+        let on = xray_pixel_with(&model, &[0.0], true, false, true).unwrap();
+        assert!(on[2] > off[2] + 30, "on: the selection colour (blue) shows through it: {on:?}");
+        let block_off = xray_block_pixel_with(true, true, false, false).unwrap();
+        assert_eq!(block_off, RED, "off, scene-block body: {block_off:?}");
+        assert!(xray_block_pixel_with(true, true, false, true).unwrap()[2] > block_off[2] + 30);
+        // Nothing hides it: the same lit colour with the preference on or off.
+        let alone = [(0.0, GREY)];
+        assert_eq!(xray_pixel_with(&alone, &[0.0], true, false, false), xray_pixel_with(&alone, &[0.0], true, false, true));
+    }
+
+    /// Where nothing hides a selected body it keeps today's look (its own colour, no x-ray over it),
+    /// also where its own nearer face lies over its own farther one (a pocket's floor under the
+    /// top face): only another body counts as hiding it.
+    #[test]
+    fn a_selected_body_is_not_x_rayed_through_itself() {
+        let alone = [(0.0, GREY)];
+        let Some(plain) = xray_pixel(&alone, &[0.0], false, false) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        let visible = xray_pixel(&alone, &[0.0], true, false).unwrap();
+        assert!(visible[1] > 200 && visible[2] < 80, "nothing hides it: its lit green, no blue over it: {visible:?} (unselected {plain:?})");
+        // Its own top face (z = 0) over its own floor (z = -3), both faces seen from above.
+        let two = [(0.0, GREY), (-3.0, GREY)];
+        let own = xray_pixel(&two, &[0.0, -3.0], true, false).unwrap();
+        assert!(own[1] > 200 && own[2] < 80, "its own top face does not ghost its floor: {own:?}");
     }
 
     #[test]

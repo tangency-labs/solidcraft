@@ -16703,6 +16703,26 @@ mod ambient_occlusion_tests {
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert!(!h.app.preferences.dark_parts_shading);
     }
+
+    /// The see-through highlight of selected bodies is on for older and new preferences, turned off
+    /// from the Graphics page, kept, and sent to the view; Restore Defaults turns it on again.
+    #[test]
+    fn the_see_through_highlight_of_selected_bodies_is_on_by_default_and_can_be_turned_off() {
+        let old: Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
+        assert!(old.selected_body_xray && Prefs::default().selected_body_xray, "on for old settings files and new ones");
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:selected_body_xray");
+        let checkbox = crate::scenario::handle_at("prefs:selected_body_xray").unwrap();
+        h.call("ui.click", json!({"x":checkbox.x,"y":checkbox.y}));
+        assert!(!h.app.preferences.selected_body_xray, "the checkbox turned it off");
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(!restored.preferences.selected_body_xray, "kept");
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(h.app.preferences.selected_body_xray, "Restore Defaults turns it on");
+    }
 }
 
 /// Manual edits are preserved and shown as Custom rather than claiming to match a preset.

@@ -93,6 +93,9 @@ macro_rules! graphics_preferences {
             /// A section hatches each cut body its own way (the default), or every one alike, in the cap
             /// colour at 45 degrees, as before.
             section_hatch: SectionHatch = SectionHatch::ByPart, PAGE_GRAPHICS;
+            /// A selected body also shows through the bodies in front of it, as a see-through tint.
+            /// Off: it is tinted where it is visible only, as before.
+            selected_body_xray: bool = true, PAGE_GRAPHICS => check_id("prefs.selected_body_xray");
             /// Show the frame rate in the view's corner (the view then redraws every frame).
             show_frame_rate: bool = false, PAGE_GRAPHICS;
             /// A selected whole body draws its hidden edges dimmed through the model, as hovering one did

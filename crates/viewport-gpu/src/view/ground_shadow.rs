@@ -561,6 +561,7 @@ mod tests {
             hover_tint: [0.0; 3],
             hover_body: None,
             selection_tint: [0.0; 3],
+            selection_xray: false,
             hatch: Default::default(),
             sky: [0.0; 4],
             ssaa: 1.0,

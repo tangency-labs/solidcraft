@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.selected_body_xray": "Show selected bodies through other bodies",
+    "prefs.selected_body_xray_help": "A selected body, or component, also shows through the bodies in front of it as a see-through tint. Off: it is tinted only where it is visible."
+  },
+  "ar": {
+    "prefs.selected_body_xray": "إظهار الأجسام المحددة من خلال الأجسام الأخرى",
+    "prefs.selected_body_xray_help": "يظهر الجسم المحدد، أو المكوّن، أيضًا من خلال الأجسام التي أمامه بلون شفاف. عند الإيقاف: يُلوَّن في الأماكن الظاهرة منه فقط."
+  },
+  "de": {
+    "prefs.selected_body_xray": "Ausgewählte Körper durch andere Körper hindurch anzeigen",
+    "prefs.selected_body_xray_help": "Ein ausgewählter Körper oder eine Komponente scheint auch durch die davorliegenden Körper hindurch, als durchscheinende Färbung. Aus: Er wird nur dort eingefärbt, wo er sichtbar ist."
+  },
+  "he": {
+    "prefs.selected_body_xray": "הצגת גופים נבחרים דרך גופים אחרים",
+    "prefs.selected_body_xray_help": "גוף נבחר, או רכיב, נראה גם דרך הגופים שלפניו כגוון שקוף. כבוי: הוא מוצבע רק במקומות שבהם הוא נראה."
+  },
+  "ja": {
+    "prefs.selected_body_xray": "選択したボディを他のボディ越しに表示",
+    "prefs.selected_body_xray_help": "選択したボディやコンポーネントを、手前にあるボディ越しに半透明の色で表示します。オフ:見えている部分だけに色を付けます。"
+  },
+  "ko": {
+    "prefs.selected_body_xray": "선택한 바디를 다른 바디 너머로 표시",
+    "prefs.selected_body_xray_help": "선택한 바디나 컴포넌트를 앞에 있는 바디 너머로도 투명한 색조로 표시합니다. 끄면 보이는 부분에만 색조가 적용됩니다."
+  },
+  "vi": {
+    "prefs.selected_body_xray": "Hiển thị thân được chọn xuyên qua các thân khác",
+    "prefs.selected_body_xray_help": "Thân hoặc thành phần được chọn cũng hiện xuyên qua các thân ở phía trước dưới dạng màu trong suốt. Tắt: chỉ tô màu ở phần nhìn thấy được."
+  },
+  "zh": {
+    "prefs.selected_body_xray": "透过其他实体显示所选实体",
+    "prefs.selected_body_xray_help": "所选实体或组件也会以半透明色调透过前方的实体显示。关闭:仅在可见的部分着色。"
+  }
+}
