@@ -941,14 +941,20 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     // Split Face says why OK cannot take what is picked (a direction with a plane or face tool,
     // curves of two sketches, a curve since deleted) while it is disabled, not only once OK or
     // Enter is pressed. What is still to pick ("select the faces to split first") the waiting
-    // pick field and the disabled OK already say, as before.
-    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+    // pick field and the disabled OK already say, as before. So does Unstitch, whose one box
+    // takes faces or edges but not both.
+    let refusal = match d.kind {
+        Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }) => Some(("split_face_refusal", "dialog:split_face_refusal")),
+        Kind::Surface(crate::dialogs_surface::Surf::Unstitch) => Some(("unstitch_refusal", "dialog:unstitch_refusal")),
+        _ => None,
+    };
+    if let Some((id, target)) = refusal
         && d.error.is_none()
         && app.preview.error.is_none()
         && let Err(reason) = apply_commands(app, d)
         && !crate::dialogs::awaiting_selection(&reason)
     {
-        render(host, [Field::hint("split_face_refusal", &reason).target("dialog:split_face_refusal")]);
+        render(host, [Field::hint(id, &reason).target(target)]);
     }
     let manage_hint = match &d.kind {
         Kind::Appearance(_) => Some("manage.appearance_hint"),
@@ -2734,7 +2740,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             render(host, [Field::toggle("inverted", "ui.finger_joint_inverted", inverted)]);
         }
         Kind::Surface(k) => {
-            enter |= crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts);
+            enter |= match k {
+                crate::dialogs_surface::Surf::Untrim { .. } => crate::dialogs_surface::untrim_rows(app, host, k, &d.inputs),
+                _ => crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts),
+            };
+            if matches!(k, crate::dialogs_surface::Surf::Stitch { .. }) {
+                crate::dialogs_surface::stitch_warning(app, host);
+            }
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
             // going back to To Object needs a new pick, and a stored Each Other; the null clears
             // it from the feature.
@@ -2748,6 +2760,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             if d.legacy_closed_sheet {
                 keep_as_surface_row(host, &mut d.extra);
+            }
+            if let Kind::Surface(k) = &mut d.kind {
+                enter |= crate::dialogs_surface::offset_advanced(host, k, &d.inputs);
             }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),

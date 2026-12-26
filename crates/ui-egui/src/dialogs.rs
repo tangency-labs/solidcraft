@@ -9752,6 +9752,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
         }
+        // A tolerance that comes back opens the section it is in.
+        (Kind::Surface(crate::dialogs_surface::Surf::Offset { tolerance, show_advanced, .. }), _) => {
+            *show_advanced = !tolerance.trim().is_empty();
+        }
         // The distance, tolerance and Flip come back; the link an Edit changed belonged to that
         // curve, so a new Offset Curve adds one of its own.
         (Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(o)), _) => o.link = None,
@@ -14707,6 +14711,20 @@ pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
 pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
     let _world = WorldRefill::start();
     face_sel_on(s, Some(body), p0)
+}
+
+/// [`edge_sel_on`] of a point already where the model shows it, on the body called `body` only, as
+/// the engine picks an edge there: `None` when no body has that very name, or it has no edge near
+/// the point.
+pub(crate) fn edge_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    let Some(Sel::Edge { body: on, point, .. }) = edge_sel_on(s, Some(body), p0) else { return None };
+    if on != body {
+        return None;
+    }
+    let st = crate::open_meshing::session_world(s);
+    let index = solidcraft_engine::kernel::bead::edge_near(&st.body(body)?.body, [point.x, point.y, point.z]).ok()??;
+    Some(Sel::Edge { body: on, index, point })
 }
 
 /// [`face_sel`], searching only the body called `only` when given (a pick saved on that body).

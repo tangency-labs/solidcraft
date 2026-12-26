@@ -3728,9 +3728,10 @@ fn fair_surface_dialog_defaults_picks_and_edit_values() {
     assert_eq!(cmds[0].1, json!({"body":"Sheet", "faces":[], "strength":0.4, "iterations":7, "keep_edges":false, "tolerance":"0.2 mm"}));
 }
 
-/// Edit Feature on an Unstitch that opens edges (#34051): the dialog has no box for them, keeps
-/// them and sends them back as they were, beside the body. Another body picked, or faces picked
-/// instead, leaves them behind: they were picked on that body, and Unstitch takes faces or edges.
+/// Edit Feature on an Unstitch that opens edges (#34051) whose body is not there to pick them on:
+/// the dialog keeps them and sends them back as they were, beside the body. Another body picked,
+/// or faces picked instead, leaves them behind: they were picked on that body, and Unstitch takes
+/// faces or edges.
 #[test]
 fn unstitch_edges_survive_edit_feature() {
     use solidcraft_engine::doc::{BodyName, FeatureKind, IDENTITY, Position};
@@ -3745,6 +3746,33 @@ fn unstitch_edges_survive_edit_feature() {
     assert_eq!(crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()[0].1, json!({"body": "Sheet", "faces": [[1.0, 2.0, 3.0]]}));
     inputs[0].items = vec![Sel::Body { name: "Other".into() }];
     assert_eq!(crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()[0].1, json!({"body": "Other", "faces": []}));
+}
+
+/// A saved edge that an earlier edit took off its body is not shown as the edge nearest to where it
+/// was: the body stands in the box, and OK sends every saved point back for the engine to judge.
+#[test]
+fn unstitch_never_shows_another_edge_for_a_saved_one_that_is_gone() {
+    use solidcraft_engine::doc::{BodyName, FeatureKind, IDENTITY, Position};
+    let app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "S"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [20, 20]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "surface.extrude", "params": {"sketch": "S", "distance": 20, "body_name": "Tube"}}
+    ]));
+    let reopened = |edges: &[Vec3]| {
+        let feature = FeatureKind::Unstitch { body: BodyName::from("Tube"), faces: vec![], edges: edges.iter().map(|p| Position(*p)).collect() };
+        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+        let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
+        let sent = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0).1;
+        (inputs[0].items.clone(), sent)
+    };
+    // The tube's upright edge at (0, 0), and a point in its middle, 10 mm from its walls.
+    let (there, gone) = (Vec3::new(0.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0));
+    let (shown, _) = reopened(&[there]);
+    assert!(matches!(shown.as_slice(), [Sel::Edge { point, .. }] if point.dist(there) < 1e-9), "{shown:?}");
+    let (shown, sent) = reopened(&[there, gone]);
+    assert_eq!(shown, vec![Sel::Body { name: "Tube".into() }]);
+    assert_eq!(sent, json!({"body": "Tube", "faces": [], "edges": [[0.0, 0.0, 10.0], [10.0, 10.0, 10.0]]}));
 }
 
 /// The same in a part moved by (20, 30, 40) (#34051): the tube's edge at (0, 0) in the part is
@@ -3765,6 +3793,7 @@ fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
     let feature = app.session.doc.features.last().unwrap().clone();
     assert!(matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Unstitch { edges, .. } if edges.len() == 1));
     let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Edge { body, .. }] if body == "W"), "the edge is back in the box: {:?}", d.inputs[0].items);
     let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!((command.as_str(), &params["command"]), ("timeline.redefine", &json!("surface.unstitch")), "{params}");
     let p = &params["params"];
@@ -3786,6 +3815,52 @@ fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
     assert!(shown.len() == 3 && shown.iter().zip([25.0, 30.0, 50.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{params}");
     app.session.execute(&command, &params).unwrap();
     assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
+}
+
+/// Unstitch takes edges too: a square tube opened along one of its upright edges stays one body.
+/// The body picked beside the edge changes nothing. A face with an edge, or an edge of another
+/// body, is refused. An edit shows the edge again, takes a second one, and faces in their place.
+#[test]
+fn unstitch_dialog_opens_picked_edges_and_refuses_faces_with_them() {
+    let mut app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "S"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [20, 20]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "surface.extrude", "params": {"sketch": "S", "distance": 20, "body_name": "Tube"}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "Box"}}
+    ]));
+    let edge = |x: f64, y: f64, body: &str| Sel::Edge { body: body.into(), index: 0, point: Vec3::new(x, y, 10.0) };
+    let mut d = start(&mut app, vec![], "surface.unstitch");
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES | crate::selection::FACES | crate::selection::EDGES);
+    let sent = json!({"body": "Tube", "faces": [], "edges": [[0.0, 0.0, 10.0]]});
+    for picks in [vec![edge(0.0, 0.0, "Tube")], vec![Sel::Body { name: "Tube".into() }, edge(0.0, 0.0, "Tube")]] {
+        d.inputs[0].items = picks;
+        assert_eq!(apply_commands(&app, &d).unwrap(), vec![("surface.unstitch".to_string(), sent.clone())]);
+    }
+    let face = Sel::Face { body: "Tube".into(), index: 0, point: Vec3::new(10.0, 0.0, 10.0) };
+    d.inputs[0].items = vec![edge(0.0, 0.0, "Tube"), face.clone()];
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), tr!(app, "ui.unstitch_faces_or_edges"));
+    for other in [edge(50.0, 0.0, "Box"), Sel::Body { name: "Box".into() }] {
+        d.inputs[0].items = vec![edge(0.0, 0.0, "Tube"), other];
+        assert_eq!(apply_commands(&app, &d).unwrap_err(), "pick edges of one body");
+    }
+    let bodies = app.session.model.state().bodies.len();
+    app.session.execute("surface.unstitch", &sent).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), bodies, "the tube stays one body");
+
+    let feature = app.session.doc.features.last().unwrap().clone();
+    let mut back = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+    assert!(matches!(back.inputs[0].items.as_slice(), [Sel::Edge { .. }]), "{:?}", back.inputs[0].items);
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    app.session.execute(&command, &params).unwrap();
+    assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind, "OK without a change");
+    back.inputs[0].items.push(edge(20.0, 20.0, "Tube"));
+    let (_, params) = apply_commands(&app, &back).unwrap().remove(0);
+    assert_eq!(params["params"]["edges"], json!([[0.0, 0.0, 10.0], [20.0, 20.0, 10.0]]), "{params}");
+    back.inputs[0].items = vec![face];
+    let (_, params) = apply_commands(&app, &back).unwrap().remove(0);
+    assert!(params["params"].get("edges").is_none(), "faces instead: {params}");
+    assert_eq!(params["params"]["faces"], json!([[10.0, 0.0, 10.0]]), "{params}");
 }
 
 #[test]
@@ -5113,8 +5188,8 @@ fn untrim_dialog_takes_a_face_its_holes_and_the_outer_boundary() {
 }
 
 /// An Untrim saved with `outer: "full"` (#34053) comes back through Edit Feature with its full
-/// boundary kept: the dialog has no control for it, and applying sends `"full"` again while
-/// "Restore outer boundary" stays on (off, it sends no `outer`).
+/// boundary kept: applying sends `"full"` again while the outer boundary is restored at all
+/// (kept as it is, no `outer` is sent).
 #[test]
 fn untrim_dialog_keeps_a_full_outer_boundary_through_an_edit() {
     let app = app_with(json!([
@@ -5144,7 +5219,7 @@ fn offset_surface_dialog_takes_faces_a_distance_and_the_chain() {
     let mut d = start(&mut app, vec![], "surface.offset");
     assert!(apply_commands(&app, &d).is_err(), "no faces yet");
     d.inputs[0].items = vec![Sel::Face { body: "Box".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) }];
-    if let Kind::Surface(crate::dialogs_surface::Surf::Offset { distance, chain }) = &mut d.kind {
+    if let Kind::Surface(crate::dialogs_surface::Surf::Offset { distance, chain, .. }) = &mut d.kind {
         *distance = "5 mm".into();
         *chain = true;
     }
@@ -5160,6 +5235,141 @@ fn offset_surface_dialog_takes_faces_a_distance_and_the_chain() {
     let fid = app.session.doc.features.last().unwrap().id;
     let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
     assert_eq!(back.inputs[0].items.len(), 1);
+}
+
+/// Two faces of a box that share an edge, offset: a new feature sends joined corners and no
+/// tolerance; an edit shows what was saved and changes only what is changed. An emptied tolerance
+/// goes back to the default. A feature saved before the choice of corners shows Apart, and keeps it.
+#[test]
+fn offset_surface_dialog_sets_the_corners_and_the_tolerance() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::{FeatureKind, IDENTITY};
+    use solidcraft_engine::kernel::OffsetCorners;
+    let mut app = app_with(json!([{"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Box"}}]));
+    let mut d = start(&mut app, vec![], "surface.offset");
+    d.inputs[0].items = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 5.0)].map(|p| crate::dialogs::face_sel(&app.session, p).unwrap()).to_vec();
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&p["corners"], p.get("tolerance"), p.get("chain")), (&json!("extended"), None, None), "{p}");
+    if let Kind::Surface(Surf::Offset { apart, tolerance, .. }) = &mut d.kind {
+        (*apart, *tolerance) = (true, "0.02 mm".into());
+    }
+    let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&p["corners"], &p["tolerance"], &p["distance"]), (&json!("apart"), &json!("0.02 mm"), &json!("2 mm")), "{p}");
+    app.session.execute(&id, &p).unwrap();
+    let saved = app.session.doc.features.last().unwrap().clone();
+
+    let mut back = crate::dialogs::for_feature(&app, saved.id, None).unwrap();
+    assert!(
+        matches!(&back.kind, Kind::Surface(Surf::Offset { apart: true, tolerance, chain: false, .. }) if tolerance == "0.02 mm"),
+        "{:?}",
+        back.kind
+    );
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    app.session.execute(&command, &params).unwrap();
+    assert_eq!(app.session.doc.feature(saved.id).unwrap().kind, saved.kind, "OK without a change");
+    if let Kind::Surface(Surf::Offset { apart, tolerance, .. }) = &mut back.kind {
+        *apart = false;
+        tolerance.clear();
+    }
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    assert_eq!((&params["params"]["corners"], &params["params"]["tolerance"]), (&json!("extended"), &json!(null)), "{params}");
+    app.session.execute(&command, &params).unwrap();
+    let mut expected = saved.kind.clone();
+    if let FeatureKind::SurfaceOffset { corners, tolerance, .. } = &mut expected {
+        (*corners, *tolerance) = (Some(OffsetCorners::Extended), None);
+    }
+    assert_eq!(app.session.doc.feature(saved.id).unwrap().kind, expected, "the corners and the tolerance alone change");
+
+    let mut old = saved.kind;
+    if let FeatureKind::SurfaceOffset { corners, tolerance, .. } = &mut old {
+        (*corners, *tolerance) = (None, None);
+    }
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &old, &IDENTITY, &[]).unwrap();
+    let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
+    let (_, p) = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0);
+    assert_eq!((&p["corners"], p.get("tolerance")), (&json!("apart"), None), "{p}");
+}
+
+/// Corners and the tolerance show only where faces can share an edge. Hidden (one face left, no
+/// chain), they are not sent, so a tolerance the command refuses doesn't stop the offset, and an
+/// edit keeps what the feature has saved. They are sent again with the second face.
+#[test]
+fn offset_surface_hidden_corners_and_tolerance_do_nothing() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::FeatureKind;
+    use solidcraft_engine::kernel::OffsetCorners;
+    let mut app = app_with(json!([{"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Box"}}]));
+    let faces = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 5.0)].map(|p| crate::dialogs::face_sel(&app.session, p).unwrap());
+    let set = |d: &mut Dialog, value: &str| {
+        let Kind::Surface(Surf::Offset { apart, tolerance, .. }) = &mut d.kind else { panic!("expected the Offset Surface dialog") };
+        (*apart, *tolerance) = (true, value.into());
+    };
+    let mut d = start(&mut app, vec![], "surface.offset");
+    d.inputs[0].items = faces.to_vec();
+    set(&mut d, "100 mm");
+    let (id, two) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&two["corners"], &two["tolerance"]), (&json!("apart"), &json!("100 mm")), "{two}");
+    assert!(app.session.execute(&id, &two).is_err(), "the command refuses that tolerance");
+    d.inputs[0].items.truncate(1);
+    let (id, one) = apply_commands(&app, &d).unwrap().remove(0);
+    assert!(one.get("corners").is_none() && one.get("tolerance").is_none(), "{one}");
+    app.session.execute(&id, &one).unwrap();
+    d.inputs[0].items = faces.to_vec();
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1, two, "both are there again with the second face");
+
+    set(&mut d, "0.02 mm");
+    let (id, two) = apply_commands(&app, &d).unwrap().remove(0);
+    let feature = app.session.execute(&id, &two).unwrap()["feature"].as_u64().unwrap();
+    for value in ["100 mm", ""] {
+        let mut back = crate::dialogs::for_feature(&app, feature, None).unwrap();
+        set(&mut back, value);
+        back.inputs[0].items.truncate(1);
+        let (id, sent) = apply_commands(&app, &back).unwrap().remove(0);
+        assert!(sent["params"].get("corners").is_none() && sent["params"].get("tolerance").is_none(), "{sent}");
+        app.session.execute(&id, &sent).unwrap();
+        let FeatureKind::SurfaceOffset { faces, corners, tolerance, .. } = &app.session.doc.feature(feature).unwrap().kind else { panic!() };
+        assert_eq!((faces.len(), *corners), (1, Some(OffsetCorners::Apart)));
+        assert_eq!(tolerance.as_ref().map(ToString::to_string).as_deref(), Some("0.02 mm"), "the saved value stays");
+    }
+}
+
+/// Stitch's switches: a new one sends both off; both on are saved, shown again and kept by an
+/// edit, and turned off they stay off.
+#[test]
+fn stitch_dialog_keeps_a_surface_and_takes_open_edges_as_intended() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::FeatureKind;
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Box"}},
+        {"command": "surface.unstitch", "params": {"body": "Box", "faces": [[5, 5, 10]]}}
+    ]));
+    let sheets: Vec<Sel> = app.session.model.state().bodies.iter().map(|b| Sel::Body { name: b.name.clone() }).collect();
+    assert_eq!(sheets.len(), 2);
+    let mut d = start(&mut app, vec![], "surface.stitch");
+    d.inputs[0].items = sheets;
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&p["allow_open"], &p["stays_surface"], p.get("tolerance")), (&json!(false), &json!(false), None), "{p}");
+    if let Kind::Surface(Surf::Stitch { allow_open, stays_surface, .. }) = &mut d.kind {
+        (*allow_open, *stays_surface) = (true, true);
+    }
+    let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
+    app.session.execute(&id, &p).unwrap();
+    assert!(app.session.model.state().bodies.last().unwrap().body.is_surface(), "closed, and still a surface");
+    let saved = app.session.doc.features.last().unwrap().clone();
+    let mut back = crate::dialogs::for_feature(&app, saved.id, None).unwrap();
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    app.session.execute(&command, &params).unwrap();
+    assert_eq!(app.session.doc.feature(saved.id).unwrap().kind, saved.kind, "OK without a change");
+    if let Kind::Surface(Surf::Stitch { allow_open, stays_surface, .. }) = &mut back.kind {
+        assert!(*allow_open && *stays_surface, "both are shown on");
+        (*allow_open, *stays_surface) = (false, false);
+    }
+    let (command, params) = apply_commands(&app, &back).unwrap().remove(0);
+    app.session.execute(&command, &params).unwrap();
+    assert!(matches!(app.session.doc.feature(saved.id).unwrap().kind, FeatureKind::Stitch { allow_open: false, stays_surface: false, .. }));
+    assert!(!app.session.model.state().bodies.last().unwrap().body.is_surface(), "the closed result is a solid again");
+    let again = crate::dialogs::for_feature(&app, saved.id, None).unwrap();
+    assert!(matches!(again.kind, Kind::Surface(Surf::Stitch { allow_open: false, stays_surface: false, .. })));
 }
 
 #[test]

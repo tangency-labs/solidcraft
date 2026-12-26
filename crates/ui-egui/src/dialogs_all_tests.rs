@@ -1146,6 +1146,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
         "surface.fillet" | "surface.chamfer" => &["Extend to meet"],
         "surface.ruled" => &["Flip"],
         "surface.untrim" => &["Restore outer boundary", "In place (surfaces)"],
+        "surface.stitch" => &["Keep as surface", "Open edges are intended"],
         "component.create" => &["Activate"],
         "joint.gear" => &["Reverse", "Internal gear"],
         "joint.rack_pinion" | "joint.screw" => &["Reverse"],
@@ -7793,7 +7794,7 @@ fn a_box_that_takes_nothing_keeps_drafts_faces() {
     assert_eq!(faces(&h), 3, "Shift+click adds one more face");
 }
 
-/// The window shows no box for a surface offset's tolerance, so OK keeps the stored one.
+/// One face alone has no neighbour, so the window hides the tolerance: OK keeps the stored one.
 #[test]
 fn editing_a_surface_offset_keeps_its_tolerance() {
     let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
@@ -7808,6 +7809,206 @@ fn editing_a_surface_offset_keeps_its_tolerance() {
     let c = apply_commands(&app, &d).unwrap();
     crate::test_support::run_all(&mut app, c);
     assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
+}
+
+/// Offset Surface shows Corners and the tolerance once faces can share an edge: two picked, or a
+/// chain from one. Corners stands under Tangent chain, which stays where it was, and a click on
+/// it changes the corners only.
+#[test]
+fn offset_corners_show_for_several_faces_or_a_chain() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let faces = [Vec3::new(20.0, 15.0, 20.0), Vec3::new(40.0, 15.0, 10.0)].map(|p| face_sel(&h.app.session, p).unwrap());
+    h.app.session.selection = vec![faces[0].clone()];
+    h.app.start("surface.offset");
+    h.frames(4);
+    let shown = || (scenario::rect_of("dialog:row:Corners").is_some(), scenario::rect_of("dialog:section:Advanced").is_some());
+    assert_eq!(shown(), (false, false), "one face");
+    let chain = |on: bool, h: &mut Harness| {
+        if let Kind::Surface(Surf::Offset { chain, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+            *chain = on;
+        }
+        h.frames(4);
+    };
+    chain(true, &mut h);
+    assert_eq!(shown(), (true, true), "a chain from one face");
+    chain(false, &mut h);
+    assert_eq!(shown(), (false, false), "one face again");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = faces.to_vec();
+    h.frames(4);
+    assert_eq!(shown(), (true, true), "two faces");
+    let (row, corners) = (scenario::rect_of("dialog:row:Tangent chain").unwrap(), scenario::rect_of("dialog:row:Corners").unwrap());
+    assert!(corners.top() >= row.bottom(), "Corners {corners:?} under Tangent chain {row:?}");
+    let before = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    h.step(&json!({"click": {"handle": "dialog:Corners:ui.offset_apart"}})).unwrap();
+    h.frames(2);
+    let mut expected = before.clone();
+    expected["corners"] = json!("apart");
+    assert_ne!(before, expected);
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1, expected);
+}
+
+/// The window remembers Advanced as it was left, folded by a plain offset too: one saved with a
+/// tolerance opens it once, leaves it folded after that if the user folds it, and opens it again
+/// the next time it is edited. A tolerance remembered for a new offset opens it as well.
+#[test]
+fn offset_opens_advanced_for_a_saved_tolerance_after_a_plain_one_left_it_folded() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let points = [Vec3::new(20.0, 15.0, 20.0), Vec3::new(40.0, 15.0, 10.0)];
+    let id = h
+        .app
+        .run(
+            "surface.offset",
+            json!({"faces": [[20, 15, 20], [40, 15, 10]], "body": "Block", "distance": "6 mm", "tolerance": "0.02 mm", "body_name": "Shifted"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let saved = h.app.session.doc.feature(id).unwrap().kind.clone();
+    let start = |h: &mut Harness| {
+        h.app.session.selection = points.map(|p| crate::dialogs::face_sel_on(&h.app.session, Some("Block"), p).unwrap()).to_vec();
+        h.app.start("surface.offset");
+        h.frames(4);
+        assert!(scenario::rect_of("dialog:section:Advanced").is_some(), "two faces have the section");
+    };
+    let in_view = || scenario::rect_of("dialog:row:Tolerance").is_some();
+    let press = |h: &mut Harness, step: Value| {
+        h.step(&step).unwrap();
+        h.frames(4);
+    };
+    start(&mut h);
+    assert!(!in_view(), "a plain offset leaves Advanced folded");
+    press(&mut h, json!({"widget": "Cancel"}));
+    assert!(h.app.dialog.is_none());
+
+    for _ in 0..2 {
+        h.app.edit_feature(id);
+        h.frames(4);
+        assert!(in_view(), "the saved tolerance is in view");
+        press(&mut h, json!({"click": {"handle": "dialog:section:Advanced"}}));
+        assert!(!in_view(), "folded by the user, it stays folded");
+        press(&mut h, json!({"widget": "OK"}));
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved);
+    }
+
+    h.app.preferences.remember_dialog_values = true;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let edited = h.app.dialog.clone().unwrap();
+    press(&mut h, json!({"click": {"handle": "dialog:section:Advanced"}}));
+    press(&mut h, json!({"widget": "Cancel"}));
+    crate::dialogs::remember(&mut h.app, &edited);
+    start(&mut h);
+    assert!(in_view(), "the remembered tolerance is in view");
+}
+
+/// Restore outer boundary is a checkbox, as it was. Full turn comes with it, under every other row,
+/// on a face that turns round an axis only. Each changes its own value alone: Full turn waits
+/// unsent while the boundary is left as it is, and stays shown, once on, whatever is picked then.
+#[test]
+fn untrim_offers_the_full_turn_on_round_faces_only() {
+    use crate::dialogs_surface::Surf;
+    const OUTER: &str = "dialog:checkbox:Restore outer boundary";
+    const FULL: &str = "dialog:checkbox:ui.untrim_outer_full";
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 20, "body_name": "Post"})).unwrap();
+    let (flat, round) = (Vec3::new(0.0, 0.0, 20.0), Vec3::new(0.0, 10.0, 10.0));
+    let open = |h: &mut Harness, at: Vec3| {
+        h.app.dialog = None;
+        h.app.session.selection = vec![crate::dialogs::face_sel(&h.app.session, at).unwrap()];
+        h.app.start("surface.untrim");
+        h.frames(4);
+    };
+    let click = |h: &mut Harness, handle: &str| {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(2);
+    };
+    let sent = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    let full_shown = || scenario::handle_at(FULL).is_some();
+    open(&mut h, flat);
+    assert!(sent(&h).get("outer").is_none(), "a new Untrim leaves the outer boundary");
+    click(&mut h, OUTER);
+    assert_eq!(sent(&h)["outer"], json!(true));
+    assert!(!full_shown(), "no full turn on a flat face");
+
+    open(&mut h, round);
+    let before = sent(&h);
+    assert!(!full_shown(), "nor while the outer boundary is left as it is");
+    let in_place = scenario::rect_of("dialog:row:In place (surfaces)").unwrap();
+    click(&mut h, OUTER);
+    let mut expected = before.clone();
+    expected["outer"] = json!(true);
+    assert_eq!(sent(&h), expected);
+    assert_eq!(scenario::rect_of("dialog:row:In place (surfaces)").unwrap().top(), in_place.top(), "no row moves");
+    click(&mut h, FULL);
+    expected["outer"] = json!("full");
+    assert_eq!(sent(&h), expected);
+    click(&mut h, OUTER);
+    assert_eq!(sent(&h), before, "off, the full turn waits unsent");
+    assert!(!full_shown());
+    click(&mut h, OUTER);
+    assert_eq!(sent(&h), expected, "and is there again with it");
+
+    // The flat face picked instead: the choice stands, and shows.
+    let top = crate::dialogs::face_sel(&h.app.session, flat).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![top];
+    h.frames(4);
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Untrim { outer: true, full: true, .. })));
+    assert!(full_shown());
+    click(&mut h, FULL);
+    assert_eq!(sent(&h)["outer"], json!(true));
+}
+
+/// A Stitch whose preview stays open says so under its rows, with what to try: two flat sheets
+/// 0.2 mm apart. With the open edges intended there is nothing to say, and the rows stay put.
+#[test]
+fn a_stitch_that_stays_open_says_what_to_try() {
+    let mut h = Harness::new();
+    for (name, x0, x1) in [("Left", 0.0, 30.0), ("Right", 30.2, 60.0)] {
+        h.app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [x0, 0], "p1": [x1, 30]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.patch", json!({"sketch": name, "body_name": name})).unwrap();
+    }
+    h.app.session.selection = vec![Sel::Body { name: "Left".into() }, Sel::Body { name: "Right".into() }];
+    h.app.start("surface.stitch");
+    h.frames(2);
+    h.frames_after_preview(6);
+    let hint = || scenario::rect_of("dialog:stitch_open_hint");
+    let row = || scenario::rect_of("dialog:row:ui.stitch_allow_open").unwrap();
+    assert!(h.app.preview.warning.as_deref().is_some_and(|w| w.contains("remains open")), "{:?}", h.app.preview.warning);
+    let (said, before) = (hint().expect("what to try"), row());
+    assert!(said.top() >= before.bottom(), "{said:?} under {before:?}");
+    h.step(&json!({"click": {"handle": "dialog:checkbox:ui.stitch_allow_open"}})).unwrap();
+    h.frames(2);
+    h.frames_after_preview(6);
+    assert_eq!(h.app.preview.warning, None);
+    assert!(hint().is_none(), "the open edges are intended");
+    assert_eq!(row().top(), before.top(), "no row moves");
+}
+
+/// Unstitch says why it can't take a face and an edge together while OK is disabled.
+#[test]
+fn unstitch_says_why_a_face_and_an_edge_do_not_go_together() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "Tube"})).unwrap();
+    let edge = edge_sel(&h.app.session, Vec3::new(0.0, 0.0, 10.0)).unwrap();
+    let face = face_sel(&h.app.session, Vec3::new(10.0, 0.0, 10.0)).unwrap();
+    h.app.session.selection = vec![edge.clone()];
+    h.app.start("surface.unstitch");
+    h.frames(4);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![edge.clone()], "the selected edge goes into the box");
+    assert!(scenario::rect_of("dialog:unstitch_refusal").is_none(), "an edge alone");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![edge, face];
+    h.frames(4);
+    assert!(scenario::rect_of("dialog:unstitch_refusal").is_some(), "both: the reason shows");
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0));
 }
 
 /// A refusal's head line is the short sentence of the agreed design, not the kernel's words:
