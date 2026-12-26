@@ -847,6 +847,7 @@ pub(crate) fn shadow(
     let mut edges: Vec<Edge> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut has_boundary = false;
+    let mut stops_short: Option<String> = None;
     for &f in walls {
         let (mut near, mut far, mut ends, mut depths) = (false, false, false, Vec::new());
         for l in &nth(&rec.faces, f, "face")?.loops {
@@ -876,26 +877,31 @@ pub(crate) fn shadow(
                 }
             }
         }
-        let level = depths.first().is_none_or(|d0| depths.iter().all(|w| (w - d0).abs() <= tol * 10.0));
-        // A wall that ends on an older cut's wall may reach one of the panel's faces only: the
-        // older cut took the rest of it (#41033).
-        if !(near && far) && (level || !(ends && (near || far))) {
-            return Err(if level {
-                format!("leaves a recess in {name}: not supported yet at a slant, on a roll or in a bend")
-            } else {
-                format!(
-                    "{} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)",
-                    crate::sheet_surface_cuts::NOT_SQUARE
-                )
-            });
+        if !(near && far) {
+            let level = depths.first().is_none_or(|d0| depths.iter().all(|w| (w - d0).abs() <= tol * 10.0));
+            if level {
+                return Err(format!("leaves a recess in {name}: not supported yet at a slant, on a roll or in a bend"));
+            }
+            let short = format!(
+                "{} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)",
+                crate::sheet_surface_cuts::NOT_SQUARE
+            );
+            // A square wall that ends on an older cut's wall may reach one of the panel's faces
+            // only: the older cut took the rest of it (#41033).
+            if !(ends && (near || far)) {
+                return Err(short);
+            }
+            stops_short.get_or_insert(short);
         }
     }
     let sheet_outline = if has_boundary {
+        let slanted =
+            || stops_short.clone().unwrap_or_else(|| format!("reaches the edge of {name}: not supported yet at a slant, on a roll or across a bend"));
         let Some((sheet_pieces, panel_normals)) = r.slab.boundary_closure() else {
-            return Err(format!("reaches the edge of {name}: not supported yet at a slant, on a roll or across a bend"));
+            return Err(slanted());
         };
         if !walls_aligned(now, walls, &panel_normals) {
-            return Err(format!("reaches the edge of {name}: not supported yet at a slant, on a roll or across a bend"));
+            return Err(slanted());
         }
         Some(sheet_pieces)
     } else {
