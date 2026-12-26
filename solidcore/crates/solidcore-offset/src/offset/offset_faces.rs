@@ -193,6 +193,7 @@ use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, 
 mod holes;
 pub mod lumps;
 mod pockets;
+mod standing_out;
 mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
@@ -4402,7 +4403,8 @@ impl OffsetFacesExecutive {
     /// in one step, the face beside would be carried past its own far edges and turned
     /// inside out. The next event is found again before each pass. Every pass but the
     /// last removes the face that closes, so there are at most as many as the body has
-    /// faces; the passes check for cancellation.
+    /// faces; the passes check for cancellation. A wall that goes on past what stands out of
+    /// the body where it closes is no such event ([`standing_out`]).
     ///
     /// # Errors
     ///
@@ -4421,9 +4423,17 @@ impl OffsetFacesExecutive {
         let mut left = distance;
         for _ in 0..passes {
             k.check_cancelled(OP)?;
-            let Some(step) = first_closing(k, b, &marked_moved(b)?, left, tol)? else {
+            let moved = marked_moved(b)?;
+            let Some(step) = first_closing(k, b, &moved, left, tol)? else {
                 break;
             };
+            // (solidcraft#39584) no event: the wall goes on past what stands out of it there
+            if standing_out::stands_out_at(k, b, &moved, step, left, tol)? {
+                if Self::move_as_prisms(k, b, &moved, left, tol)? {
+                    return Ok(());
+                }
+                break;
+            }
             self.move_by(k, b, step, tol)?;
             left -= step;
         }

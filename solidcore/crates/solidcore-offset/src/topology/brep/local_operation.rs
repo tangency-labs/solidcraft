@@ -808,15 +808,32 @@ fn complete_cylinder_ring(
 /// Those of the Booleans and of the result's check.
 fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) -> Result<()> {
     let count = rings.len();
+    let tools = rings.into_iter().map(|r| (r.tool, r.adds)).collect();
+    apply_tools(k, b, tools)?;
+    // (counted here, and taken back by the caller's rollback where the call is not kept)
+    for _ in 0..count {
+        k.work_counters.add_cylinder_ring();
+    }
+    Ok(())
+}
+
+/// Each solid of `tools` added to `b` (`true`) or taken away from it by one Boolean, in turn, and
+/// the result put in `b`'s place; `b` rolled back on an error, or where the result fails the
+/// body's own check.
+///
+/// # Errors
+///
+/// Those of the Booleans and of the result's check.
+pub(crate) fn apply_tools(k: &mut Kernel, b: &mut Brep, tools: Vec<(Brep, bool)>) -> Result<()> {
     b.with_rollback_untouched(
         |b| {
             let mut input = InputStanding::of(b)?;
             let mut result = b.clone_standing_for_self()?;
-            for ring in rings {
-                result = if ring.adds {
-                    crate::boolean::api_brep::boolean_union(k, result, ring.tool)?
+            for (tool, adds) in tools {
+                result = if adds {
+                    crate::boolean::api_brep::boolean_union(k, result, tool)?
                 } else {
-                    crate::boolean::api_brep::boolean_difference(k, result, ring.tool)?
+                    crate::boolean::api_brep::boolean_difference(k, result, tool)?
                 };
             }
             let editing = b.editing_enabled();
@@ -828,12 +845,7 @@ fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) 
             refuse_unsound(k, b, &mut input)
         },
         Result::is_ok,
-    )?;
-    // (counted here, and taken back by the caller's rollback where the call is not kept)
-    for _ in 0..count {
-        k.work_counters.add_cylinder_ring();
-    }
-    Ok(())
+    )
 }
 
 /// The heights `[low, high]` on its cylinder `c`'s axis between which `f` is the whole of `c`

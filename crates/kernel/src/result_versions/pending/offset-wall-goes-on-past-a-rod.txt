@@ -1,0 +1,1 @@
+offset: a flat face moved past a rod that stands out of the side from end to end, or past a groove along a pocket's wall, leaves the rod or the groove whole instead of cutting it at the new height (#39584)
