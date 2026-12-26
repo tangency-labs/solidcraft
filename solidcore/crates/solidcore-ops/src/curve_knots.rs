@@ -1088,33 +1088,6 @@ mod tests {
         }
     }
 
-    /// A budget too small for the cap is refused in about the time the cap is reached in: the
-    /// refusal makes the same removals and one certified comparison, and tries nothing more. The
-    /// least of three runs of each, taken in turn, so a busy machine slows both alike.
-    #[test]
-    fn a_refusal_takes_about_as_long_as_a_reduction() {
-        let pieces = if cfg!(debug_assertions) { 2801 } else { 16801 };
-        let c = chain(pieces, [0.0, 1.0], helix, dhelix);
-        let (mut reached, mut refused) = (f64::MAX, f64::MAX);
-        for _ in 0..3 {
-            let started = std::time::Instant::now();
-            let done = reduce_to_points(&c, 4096, 2e-3, &[0.0, 1.0]);
-            reached = reached.min(started.elapsed().as_secs_f64());
-            assert!(done.is_ok(), "{done:?}");
-            let started = std::time::Instant::now();
-            let done = reduce_to_points(&c, 4096, 1e-10, &[0.0, 1.0]);
-            refused = refused.min(started.elapsed().as_secs_f64());
-            assert!(
-                matches!(done, Err(Error::PastTolerance { bound }) if bound > 1e-10),
-                "{done:?}"
-            );
-        }
-        assert!(
-            refused < 2.0 * reached,
-            "refused in {refused} s, reached in {reached} s"
-        );
-    }
-
     /// The kernel's own function takes no budget that is not a number, finite and positive, as
     /// an error and not a loop.
     #[test]

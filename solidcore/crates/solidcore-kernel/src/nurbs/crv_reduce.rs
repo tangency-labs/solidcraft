@@ -197,6 +197,8 @@ impl Chain {
     /// not the last copy of its value, not inside the domain, a corner, or a bound that is not a
     /// number.
     fn bound(&self, x: usize) -> Option<(f64, usize)> {
+        #[cfg(test)]
+        work::count(|w| w.bounds += 1);
         let p = self.degree;
         let w = self.window(x)?;
         let (&t, &after) = (w.knots.get(w.r)?, w.knots.get(w.r + 1)?);
@@ -218,6 +220,8 @@ impl Chain {
     /// is done, `None` when the kernel removes nothing, or it would move the curve at a parameter of
     /// `held` by more than rounding (and a billionth of the budget).
     fn remove(&mut self, x: usize, s: usize, held: &[f64], budget: f64) -> Option<usize> {
+        #[cfg(test)]
+        work::count(|w| w.removals += 1);
         let p = self.degree;
         let w = self.window(x)?;
         let t = *w.knots.get(w.r)?;
@@ -415,6 +419,8 @@ pub fn reduce_to_points(orig: Curve, cap: usize, budget: f64, keep: &[f64]) -> R
             "a curve whose knots and points, with the removals made, the kernel does not take",
         ));
     };
+    #[cfg(test)]
+    work::count(|w| w.comparisons += 1);
     let bound = certified_distance(&orig, &cur)?;
     Ok(if bound <= budget {
         Reduction::Reached { curve: cur, bound }
@@ -953,6 +959,103 @@ fn certify_span(orig_span: &OrigSpan, next: &Curve, ul: f64, ur: f64, hi: f64) -
             let moved = 4.0 * gamma(2) * sa.max(sb);
             let bound = ((x_bound + moved) + reach * w_bound) / least_w * (1.0 + gamma(5));
             bound.is_finite().then_some(bound)
+        }
+    }
+}
+
+/// How much work [`reduce_to_points`] did on this thread, counted for the tests.
+#[cfg(test)]
+mod work {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Work {
+        /// Bounds of a removal found.
+        pub bounds: usize,
+        /// Removals tried.
+        pub removals: usize,
+        /// Certified comparisons of the result with the original.
+        pub comparisons: usize,
+    }
+
+    thread_local! {
+        static WORK: Cell<Work> = Cell::new(Work::default());
+    }
+
+    pub fn count(add: impl FnOnce(&mut Work)) {
+        WORK.with(|c| {
+            let mut w = c.get();
+            add(&mut w);
+            c.set(w);
+        });
+    }
+
+    /// The work counted since the last call.
+    pub fn take() -> Work {
+        WORK.with(Cell::take)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::det;
+    use crate::nurbs::math::NOW;
+
+    /// A cubic chain of `pieces` Bezier pieces along a helix of radius 3, three turns and 20 long,
+    /// each a Hermite fit, with a knot held three times at every joint.
+    fn helix(pieces: usize) -> Curve {
+        let w = 6.0 * std::f64::consts::PI;
+        let h = 1.0 / pieces as f64;
+        let at = |t: f64| [3.0 * det::cos(w * t), 3.0 * det::sin(w * t), 20.0 * t];
+        let slope = |t: f64| [-3.0 * w * det::sin(w * t), 3.0 * w * det::cos(w * t), 20.0];
+        let point = |[x, y, z]: [f64; 3]| CPoint::new(x, y, z, NOW);
+        let (mut points, mut knots) = (vec![point(at(0.0))], vec![0.0; 4]);
+        for k in 0..pieces {
+            let (a, z) = (k as f64 * h, (k + 1) as f64 * h);
+            let (p, q, dp, dq) = (at(a), at(z), slope(a), slope(z));
+            points.push(point([0, 1, 2].map(|c| p[c] + dp[c] * h / 3.0)));
+            points.push(point([0, 1, 2].map(|c| q[c] - dq[c] * h / 3.0)));
+            points.push(point(q));
+            if k + 1 < pieces {
+                knots.extend([z; 3]);
+            }
+        }
+        knots.extend([1.0; 4]);
+        Curve::new(points, 3, knots).unwrap()
+    }
+
+    /// A budget too small for the cap is refused with the work of one reduction: one bound for
+    /// each point to start with, for each removal its own bound and those of the `3 degree + 5`
+    /// places it can change, and one certified comparison, which does not depend on the budget.
+    /// Counted, not timed, so a busy machine changes nothing. Trying again with fewer removals or
+    /// a smaller budget needs a second comparison.
+    #[test]
+    fn a_refusal_takes_no_more_work_than_a_reduction() {
+        let c = helix(2800);
+        let (n, cap, p) = (c.cpts().len(), 4096, 3);
+        assert_eq!(n, 8401);
+        for (budget, within) in [(2e-3, true), (1e-10, false)] {
+            work::take();
+            let done = reduce_to_points(c.clone(), cap, budget, &[0.0, 1.0]).unwrap();
+            let w = work::take();
+            match done {
+                Reduction::Reached { curve, bound } => {
+                    assert!(
+                        within && bound <= budget && curve.cpts().len() == cap,
+                        "{bound}"
+                    );
+                }
+                Reduction::PastBudget { bound } => assert!(!within && bound > budget, "{bound}"),
+                Reduction::TooFewKnots { left } => panic!("{left} points left"),
+            }
+            assert_eq!(w.comparisons, 1, "{budget}: {w:?}");
+            // every removal but the few that would move an end of the curve is made
+            assert!(
+                (n - cap..=n - cap + 2 * p).contains(&w.removals),
+                "{budget}: {w:?}"
+            );
+            assert!(w.bounds <= n + (3 * p + 6) * w.removals, "{budget}: {w:?}");
         }
     }
 }
