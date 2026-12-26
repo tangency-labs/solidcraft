@@ -695,3 +695,57 @@ fn damaged_pmi_records_never_panic() {
         assert!(!read.not_read.is_empty(), "values {i}");
     }
 }
+
+/// #39233: a text of the part as a whole comes in as the part's property, so it is no note that was
+/// left out. One on a feature is, and so is one with no value or with a callout: the place is lost.
+#[test]
+fn a_text_the_part_keeps_as_its_property_is_no_note() {
+    let note = |of: &str, value: &str, more: &str| {
+        let records = [
+            &format!("#300=PROPERTY_DEFINITION('semantic text','',{of});"),
+            "#301=DESCRIPTIVE_REPRESENTATION_ITEM('','Deburr all edges');",
+            "#302=REPRESENTATION('',(#301),#9);",
+            value,
+            more,
+            END,
+        ];
+        let text = include_str!("../../../../docs/formats/samples/pmi-block.step").replace(END, &records.join("\n"));
+        let import = crate::step_import(&text).unwrap();
+        let kept = import.tree.iter().any(|node| node.metadata.properties.get("semantic text").is_some_and(|v| v == "Deburr all edges"));
+        let count: usize = import.not_used.iter().map(|n| n.count).sum();
+        (kept, step_read_pmi(&text, &import.bodies).unwrap().not_read, count)
+    };
+    let valued = "#303=PROPERTY_DEFINITION_REPRESENTATION(#300,#302);";
+    let left = vec!["1 text note: notes are not brought in from STEP yet".to_owned()];
+    // The sample's own two datums and four tolerances are the other six.
+    assert_eq!(note("#16", valued, ""), (true, vec![], 6), "the part");
+    assert_eq!(note("#17", valued, ""), (true, vec![], 6), "its shape as a whole");
+    assert_eq!(note("#222", valued, ""), (true, left.clone(), 7), "one feature");
+    assert_eq!(note("#17", "", ""), (false, left.clone(), 7), "no value");
+    let callout = "#304=DRAUGHTING_CALLOUT('',());\n#305=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#300,#319,#304);";
+    assert_eq!(note("#17", valued, callout), (true, left, 7), "drawn at a place");
+}
+
+/// #39233: a datum that no feature names is not read and has no line of its own, so a callout that
+/// is linked to nothing else is listed as only drawn.
+#[test]
+fn a_callout_of_a_datum_without_a_feature_is_listed() {
+    let callout_of = |datum: &str, more: &str| {
+        let records = [
+            "#300=DATUM('C','',#17,.F.,'C');",
+            "#301=DRAUGHTING_CALLOUT('',());",
+            &format!("#302=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',{datum},#319,#301);"),
+            more,
+            END,
+        ];
+        edited(&[(END, &records.join("\n"))])
+    };
+    let drawn = "1 callout: only drawn, with no datum, tolerance or dimension to read";
+    assert_eq!(callout_of("#216", "").not_read, Vec::<String>::new(), "datum A has its feature");
+    assert_eq!(callout_of("#300", "").not_read, [drawn]);
+    let plain = "#303=SHAPE_ASPECT_RELATIONSHIP('','',#222,#300);";
+    assert_eq!(callout_of("#300", plain).not_read, [drawn], "a feature that is no datum feature");
+    let feature = "#303=DATUM_FEATURE('C','',#17,.T.);\n#304=SHAPE_ASPECT_RELATIONSHIP('','',#303,#300);";
+    let listed = ["datum C: #303 names no face, edge or vertex"];
+    assert_eq!(callout_of("#300", feature).not_read, listed, "the feature has a line of its own");
+}

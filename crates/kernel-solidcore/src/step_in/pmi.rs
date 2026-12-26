@@ -436,11 +436,28 @@ fn counted_notes_and_drawings(ex: &Exchange) -> (Vec<String>, usize) {
     // The annotations each callout is made of.
     let mut contents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut drawings = Vec::new();
+    // The texts about the part as a whole, and the properties that have a value: the import keeps
+    // such a text as the part's own property, or warns of it.
+    let (mut of_part, mut valued): (Vec<u64>, BTreeSet<u64>) = Default::default();
+    // The drawings linked to a datum, by datum, and the datums a feature, target or size names: a
+    // datum on its own is neither read nor listed.
+    let (mut of_datum, mut named): (Vec<(u64, u64)>, BTreeSet<u64>) = Default::default();
     for (id, e) in &ex.entities {
         for r in &e.records {
             match r.name.as_str() {
                 "PROPERTY_DEFINITION" if r.params.first().and_then(Param::as_str) == Some("semantic text") => {
                     notes.insert(*id);
+                    let of = r.params.get(2).and_then(Param::as_ref_id).and_then(|of| ex.get(of)).map_or("", Entity::name);
+                    if !e.is_complex() && matches!(of, "PRODUCT_DEFINITION" | "PRODUCT_DEFINITION_SHAPE") {
+                        of_part.push(*id);
+                    }
+                }
+                "PROPERTY_DEFINITION_REPRESENTATION" => valued.extend(r.params.first().and_then(Param::as_ref_id)),
+                "SHAPE_ASPECT_RELATIONSHIP" => {
+                    let ref_at = |at: usize| r.params.get(at).and_then(Param::as_ref_id);
+                    if ref_at(2).and_then(|feature| ex.get(feature)).is_some_and(is_item) {
+                        named.extend(ref_at(3));
+                    }
                 }
                 "DRAUGHTING_MODEL_ITEM_ASSOCIATION"
                 | "DRAUGHTING_MODEL_ITEM_ASSOCIATION_WITH_EXTERNAL_IMAGE_PLACEMENT"
@@ -451,8 +468,10 @@ fn counted_notes_and_drawings(ex: &Exchange) -> (Vec<String>, usize) {
                     if let (Some(what), Some(drawing)) = (ref_at(2), ref_at(4))
                         && let Some(w) = ex.get(what)
                     {
-                        if is_tolerance(w) || is_dimension(w) || is_datum_target(w) || w.has("DATUM_FEATURE") || w.has("DATUM") {
+                        if is_item(w) {
                             semantic.insert(drawing);
+                        } else if w.has("DATUM") {
+                            of_datum.push((what, drawing));
                         } else if w.has("PROPERTY_DEFINITION") {
                             texts.entry(drawing).or_default().push(what);
                         }
@@ -480,6 +499,10 @@ fn counted_notes_and_drawings(ex: &Exchange) -> (Vec<String>, usize) {
     }
     // A complex annotation has a record of each of its kinds.
     drawings.dedup();
+    semantic.extend(of_datum.iter().filter(|(datum, _)| named.contains(datum)).map(|(_, drawing)| *drawing));
+    for text in of_part.iter().filter(|text| valued.contains(text)) {
+        notes.remove(text);
+    }
     notes.extend(drawings.iter().filter_map(|d| texts.get(d)).flatten());
     // The file can link the callout or one of the annotations in it.
     let parts: BTreeSet<u64> = contents.values().flatten().copied().collect();
