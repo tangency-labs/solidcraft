@@ -92,6 +92,21 @@ fn break_can_still_pick_a_shared_endpoint() {
     assert!(!shared(&h));
 }
 
+/// #38073: a click on a curve that nothing crosses says what Break needs, in the app's words.
+#[test]
+fn break_on_a_lone_curve_says_what_it_needs() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,0],[20,0]]})).unwrap();
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.step(&json!({"start": "sketch.break"})).unwrap();
+    h.step(&json!({"click": {"sketch": [5,0]}})).unwrap();
+    let (message, ..) = h.app.status.clone().unwrap();
+    assert!(message.contains(&tr!("sketch.error.break_needs_a_place").to_string()), "{message}");
+    assert!(!message.contains("`points`"), "{message}");
+}
+
 #[test]
 fn existing_patterns_reopen_from_menu_and_badge_and_edit_without_changing_surviving_ids() {
     for circular in [false, true] {

@@ -149,6 +149,7 @@ mod feature_edit;
 mod finish_field;
 #[cfg(test)]
 mod font_literals_tests;
+pub(crate) mod font_preview;
 pub mod fonts;
 pub mod forms_prototype;
 pub use solidcraft_ui_kit::frame;
@@ -377,6 +378,7 @@ pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
+pub(crate) mod pick_policy;
 pub(crate) mod place_gizmo;
 mod plane_resize;
 mod plugin_events;
@@ -2107,6 +2109,8 @@ impl SolveApp {
         self.mesh_pictures = gpu::mesh_picture::MeshPictures::new(rs, egui_wgpu::RendererOptions::default());
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
+        // wgpu rewrites each depth as `2z - w` there.
+        self.viewport.rounded_depth = rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl;
         self.viewport.gpu_preparing = false;
         self.viewport.tess_ready = tess_ready;
         self.viewport.draw_stats = Some(stats);
@@ -3306,6 +3310,21 @@ impl SolveApp {
                 }
                 if id == "sketch.fillet" {
                     used_up_status(self, language, v);
+                }
+                if matches!(id, "sketch.delete" | "selection.delete")
+                    && v.get("released_patterns").and_then(Value::as_array).is_some_and(|patterns| !patterns.is_empty())
+                {
+                    // Part of a sketch pattern went, and the copies left are loose (#39672): say so, with Undo.
+                    self.set_status(tr!(language, "sketch.delete_pattern_released"), false);
+                    self.status_undo = true;
+                }
+                if matches!(id, "parameters.change" | "sketch.pattern.rectangular" | "sketch.pattern.circular")
+                    && let Some(lost) = v.get("lost_with_copies").and_then(Value::as_array).filter(|lost| !lost.is_empty())
+                {
+                    // What was on copies that a pattern no longer makes, or made anew, went with them (#39672).
+                    let count = lost.len().to_string();
+                    self.set_status(tr!(language, "sketch.lost_with_pattern_copies", count = &count), false);
+                    self.status_undo = true;
                 }
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
@@ -5879,7 +5898,8 @@ impl SolveApp {
     /// on its own asks for its placement: two placements started at once would replace each
     /// other's read, so in a drop of several files an SVG goes in as it is drawn. While a dropped
     /// SVG is being placed, another drop is refused with a message: going in, it could open a
-    /// design or start a sketch and so cancel that placement.
+    /// design or start a sketch and so cancel that placement. Of several pictures only the last is
+    /// placed, and a message names the others.
     pub fn drop_paths(&mut self, paths: &[String]) {
         let paths: Vec<String> = paths.iter().filter(|p| !p.is_empty()).cloned().collect();
         if paths.is_empty() {
@@ -5893,6 +5913,18 @@ impl SolveApp {
         let alone = paths.len() == 1;
         for path in &paths {
             self.drop_one(path, alone);
+        }
+        // The Canvas tool holds one picture: of several, the last stays and the others are named.
+        let pictures: Vec<String> = paths
+            .iter()
+            .filter(|p| sketch_tools::is_canvas_image(p))
+            .map(|p| std::path::Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned()))
+            .collect();
+        if let Some((placing, left)) = pictures.split_last()
+            && !left.is_empty()
+        {
+            let left = left.join(", ");
+            self.set_localized_status(tr!("ui.drop_one_picture", placing = placing, left = &left).to_string(), true);
         }
     }
 
@@ -7348,14 +7380,24 @@ impl SolveApp {
             || (open_meshing::active(self) && req.method == "ui.screenshot")
     }
 
-    fn is_mutating_existing_tab(req: &ControlRequest) -> bool {
+    pub(crate) fn is_mutating_existing_tab(req: &ControlRequest) -> bool {
         if control_job::is_read_only_request(req) || !control_job::changes_the_design(&req.method) {
             return false;
         }
         if matches!(req.method.as_str(), "engine.execute" | "command")
             && let Some(cmd) = req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str)
             && let Some(id) = solidcraft_engine_app::find_command(cmd).map(|s| s.id)
-            && matches!(id, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+            && matches!(
+                id,
+                "document.list"
+                    | "document.activate"
+                    | "doc.open"
+                    | "file.new"
+                    | "view.next_tab"
+                    | "view.previous_tab"
+                    | "edit.checkpoint"
+                    | "edit.restore_checkpoint"
+            )
         {
             return false;
         }
