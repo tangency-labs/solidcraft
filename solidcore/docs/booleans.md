@@ -1054,6 +1054,16 @@ ball crossed a circular edge of the body by 2e-10, 5e-5 either side of its seam,
 face's loop had a gap); by 1e-10, relating the operands' entities failed; at the touch and by 1e-9
 it built (`a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch`).
 
+A merge can leave a face's own seam edge beside the seam. Two operands' walls of one radius whose
+axes part by up to about 1e-6 are one cylinder to the kernel, and the join makes one face of them on
+one operand's surface. Their two seam edges are joined into one line through both far ends, so it
+runs at a slant from one seam to the other, and the seam test refuses the face ("Face Near missing
+Seam") wherever the axes part across the seam. After the merge such an edge is put on the surface's
+seam (`seam_edge_beside_seam`, `move_seams_of`, `heal/periodic_seams.rs`). It moves within its own
+tolerance, and no vertex and no tolerance changes. A sketch makes such a pair when a hole's centre
+is taken from an arc's computed centre: a ring joined under a rod's end failed at most angles of the
+rod (tangency-labs/solidcraft#24636, `stacked_bores_a_hair_apart_join_into_one`).
+
 The region depends on what fixes the curve. An edge's curve is given: it is known to its
 tolerance. An intersection curve of two surfaces is known across itself only to
 tolerance / sin θ, θ the angle between the two surfaces along it: a surface moved by the tolerance

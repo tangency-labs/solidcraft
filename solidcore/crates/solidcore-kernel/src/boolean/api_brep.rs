@@ -1593,7 +1593,8 @@ fn maybe_operand_self_intersects(
 /// such a face (test 36, "Face Near missing Seam"), though the face is whole and its boundary
 /// stays on one side of the seam. Moved into the gap the face leaves, the seam meets no edge.
 ///
-/// Only a face that a new edge runs along the seam of is checked
+/// Only a face that a new edge runs along the seam of, or whose own seam edge lies beside its
+/// surface's seam ([`crate::heal::periodic_seams::seam_edge_beside_seam`]), is checked
 /// ([`crate::heal::periodic_seams::runs_along_seam`]): an edge that crosses a seam, as a hole's
 /// circle crosses its cylinder's, leaves no such problem, and the checks cost a classification
 /// of the face's edges.
@@ -1619,6 +1620,15 @@ fn move_seams_off_new_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId]) -> R
                 )
             {
                 seen.insert(f);
+                faces.push(f);
+            }
+        }
+    }
+    // (tangency-labs/solidcraft#24636) Two operands' walls on one cylinder, their axes a hair
+    // apart, merge into one face with a seam edge from one operand's seam to the other's.
+    for e in brep_p1::edges(b, None)? {
+        if let Ok(Some(f)) = crate::heal::periodic_seams::seam_edge_beside_seam(k, b, e) {
+            if seen.insert(f) {
                 faces.push(f);
             }
         }
