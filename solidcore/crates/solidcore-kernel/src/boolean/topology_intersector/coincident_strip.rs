@@ -111,11 +111,15 @@ const OP_STRIP: &str =
 const OP_STRIP_CONTACTS: &str = "boolean::topology_intersector::coincident_strip::strip_contacts";
 const OP_SEAM_STRIP: &str = "boolean::topology_intersector::coincident_strip::seam_strip_contacts";
 
-/// How far past the band, relative to it, a strip beside a seam still counts as within it
-/// (#41283). The curve intersections report contacts up to about 1e-11 past the 2e-5 they are
-/// asked for (their solver's last step), and the body check reads an edge that close to a seam
-/// as on it: a wall 2e-5 to 2.000002e-5 beside a seam was neither one line with it nor two.
-const SEAM_BAND_ROUNDING: f64 = 1e-5;
+/// How far past a tolerance a curve intersection can still report a contact at `p`, and so how far
+/// past the band a strip beside a seam still counts as within it (#41283). The solver ends each
+/// curve's own point within its scaled zero, `EFF_ZERO * (1 + |x|)`, of the curve (the last step,
+/// as [`foot_on`] asks its drop for), so the distance of two of them is off by twice that, and by
+/// the rounding of their coordinates. A strip in between was neither one line with its seam nor two.
+fn last_step(p: Point3) -> f64 {
+    let size = p.x.abs().max(p.y.abs()).max(p.z.abs());
+    2.0 * EFF_ZERO * (1.0 + size) + gamma(32) * size
+}
 
 /// An edge definition (or a curve interval of a face pair that becomes one) as the strip
 /// test reads it: what it is (`id`: its index), its
@@ -600,11 +604,12 @@ fn seam_strip_ends(
         return Ok(None);
     };
     let seam_ivl = edge::interval(b, e)?;
-    let band = (tol + edge::tolerance(b, e)?.min(b.tolerance())) * (1.0 + SEAM_BAND_ROUNDING);
     let ends = [
         curve.evaluate_point(k, ivl.min())?,
         curve.evaluate_point(k, ivl.max())?,
     ];
+    let step = last_step(ends[0]).max(last_step(ends[1]));
+    let band = tol + edge::tolerance(b, e)?.min(b.tolerance()) + step;
     let mut feet = [0.0; 2];
     for (foot, end) in feet.iter_mut().zip(ends) {
         let Some((s, _)) = foot_on(k, seam, &seam_ivl, end)? else {
