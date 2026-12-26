@@ -3532,7 +3532,7 @@ fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_to_size() 
     run(&mut opened, "edit.undo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let rebuilt = volume(&mut opened);
-    let sharp = 40.0 * 40.0 * 20.0 - PI * 36.0 * 20.0 / (PI / 6.0).cos();
+    let sharp = 40.0 * 40.0 * 20.0 - PI * 36.0 * 20.0 / (PI / 6.0).det_cos();
     let want = sharp - 6.332_400_669;
     assert!((rebuilt - want).abs() <= want * 1e-9, "{rebuilt} vs {want}");
     // The same mouth chamfered afresh, so the comparison does not rest on the saved result.
