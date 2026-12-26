@@ -25306,6 +25306,7 @@ struct RoundTopped {
     side: f64,
 }
 
+#[allow(clippy::disallowed_methods)] // the fixture and its closed form, not ops geometry
 impl RoundTopped {
     /// The height of the arc's centre.
     fn centre(self) -> f64 {
