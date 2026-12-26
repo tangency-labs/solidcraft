@@ -1322,7 +1322,8 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
     let ink = match style {
         Text::Hint(_) | Text::Note(_) | Text::MonoNote(_) => t.form_dim,
         Text::Inline | Text::MonoInline if in_catalog(ui) => t.form_dim,
-        Text::Report(_, true) | Text::Value(_, true) | Text::Error(_) => t.form_error,
+        Text::Report(_, true) | Text::Value(_, true) => t.error_report_ink(),
+        Text::Error(_) => t.error_ink(),
         Text::SuccessReport(_) => t.form_success,
         Text::SelectedNameCell => t.selected_ink,
         _ => t.form_ink,

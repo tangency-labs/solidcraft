@@ -1,1 +1,0 @@
-blend: a step of an intersection curve onto a point where two branches nearly cross is taken again (#39943)
