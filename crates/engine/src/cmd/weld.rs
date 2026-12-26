@@ -5,10 +5,11 @@ use super::remove_history::{FrozenPayload, try_freeze_native};
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
     WeldBodyMade, WeldCopied, WeldCopyParams, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard,
-    WeldDesignStandardParams, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams, WeldNotConverted, WeldSequence,
-    WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams,
-    WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked,
-    WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams, WeldToBodiesParams, WeldsToBodies,
+    WeldDesignStandardParams, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams, WeldJointKind, WeldJointLine,
+    WeldNotConverted, WeldPairWeldStatus, WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry,
+    WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted,
+    WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams,
+    WeldToBodiesParams, WeldUncheckedPart, WeldUnsealedStretch, WeldUnwelded, WeldUnweldedPair, WeldUnweldedParams, WeldsToBodies,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -27,6 +28,7 @@ const EXECUTION_CLASS: TypedContract<WeldExecutionClassParams> = TypedContract::
 const SEQUENCE: TypedContract<WeldSequenceParams> = TypedContract::new();
 const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
+const UNWELDED: TypedContract<WeldUnweldedParams> = TypedContract::new();
 const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
 const SUPPRESS: TypedContract<WeldSuppressParams> = TypedContract::new();
 const TO_BODIES: TypedContract<WeldToBodiesParams> = TypedContract::new();
@@ -70,6 +72,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.status", "Weld Status", crate::checked!("weld.status", status))
         .icon("weld").noundo().read_only().contract(&STATUS).output(output_schema_for::<WeldStatuses>)
         .params("id?: one weld's identity (else every weld) → welds: [{id, number, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, notices?, size?, fits_mm?, part?, faces?, last_good_shape?: true when its bead on show is its last good shape, drawn in the error colour}], each weld found again by its picks' names on the parts as they are now; notices: a built weld's builder's words about it (a gap bridged, a leg cut short); nothing saved"),
+    CommandSpec::new("weld.unwelded", "Unwelded Joints", crate::checked!("weld.unwelded", unwelded))
+        .icon("weld").noundo().read_only().contract(&UNWELDED).output(output_schema_for::<WeldUnwelded>)
+        .params("bodies?: [names] (left out: every body); reach?: mm, how far apart two parts may be and still count as a joint (left out: the joint finder's own 5 mm, AWS D1.1:2025 7.21.1); exclude_pairs?: [[a, b]] by name in either order, pairs that are meant to have no weld; sealed?: bool, default false, also check that the welded parts are welded completely shut → {unwelded: [{parts: [a, b], joints: [{kind: inside_corner|flush, ends, length_mm, gap}], welds?: [{number, status, why?}], tacks_only?: bool}], groups: [[names]] (the parts held together by welds; more than one group: the design is not one welded piece yet), unchecked: [{name, reason}], unsealed?: [{parts, ends, length_mm, gap}] (with sealed)}: each pair of touching parts with no weld that joins them, including pairs held only by tack welds; nothing saved"),
     CommandSpec::new("weld.symbol.place", "Move Weld Symbol", crate::checked!("weld.symbol.place", symbol_place))
         .icon("move").contract(&SYMBOL_PLACE).output(output_schema_for::<WeldSymbolPlaced>)
         .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first → id, offset?, along?"),
@@ -1184,6 +1189,90 @@ fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(WeldSymbolPlaced { id: params.id, offset: place.offset, along: place.along, param_warnings: Vec::new() })
         .map_err(|e| bad(CMD, e.to_string()))
 }
+/// Which parts touch each other and have no weld between them (#34917, part of W69): the joints
+/// the finder reads among the parts as they are now, and the welds followed on them, nothing
+/// built on the design and nothing saved.
+fn unwelded(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.unwelded";
+    let params: WeldUnweldedParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
+    // The welds are followed against every part: picking parts to report on must not make another
+    // weld's operand disappear from the follower.
+    let selected: Option<std::collections::BTreeSet<String>> = match &params.bodies {
+        Some(names) => {
+            for name in names {
+                if state.body(name).is_none() {
+                    return Err(bad(CMD, format!("body `{name}` does not exist")));
+                }
+            }
+            Some(names.iter().cloned().collect())
+        }
+        None => None,
+    };
+    let parts: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
+    let mut excluded = std::collections::BTreeSet::new();
+    for [a, b] in params.exclude_pairs.unwrap_or_default() {
+        if state.body(&a).is_none() {
+            return Err(bad(CMD, format!("body `{a}` does not exist")));
+        }
+        if state.body(&b).is_none() {
+            return Err(bad(CMD, format!("body `{b}` does not exist")));
+        }
+        let mut pair = [a, b];
+        pair.sort();
+        excluded.insert(pair);
+    }
+    let reach = params.reach.unwrap_or(solidcraft_doc::weld_joints::DEFAULT_REACH_MM);
+    if !reach.is_finite() || reach < 0. {
+        return Err(bad(CMD, "reach must be a finite length in mm"));
+    }
+    // The welds the document's own follower suppresses (a sketch in a left-out feature, a part
+    // unfolded flat): found as they would build, but not built, like weld.suppress's own (W87).
+    let mut copy = (*s.doc).clone();
+    let suppressed: std::collections::BTreeSet<u64> = solidcraft_doc::weld_follow::follow_document(&mut copy, &state)
+        .into_iter()
+        .filter(|w| matches!(w.status, solidcraft_doc::weld_follow::WeldStatus::Suppressed(_)))
+        .map(|w| w.id)
+        .collect();
+    let report = solidcraft_doc::weld_unwelded::unwelded(&parts, &s.doc.welds, reach, &excluded, selected.as_ref(), &suppressed, params.sealed)
+        .map_err(|e| bad(CMD, e))?;
+    let pair_of = |pair: &[String; 2]| [pair[0].clone(), pair[1].clone()];
+    let out = WeldUnwelded {
+        unwelded: report
+            .unwelded
+            .iter()
+            .map(|pair| WeldUnweldedPair {
+                parts: pair_of(&pair.parts),
+                joints: pair
+                    .joints
+                    .iter()
+                    .map(|joint| WeldJointLine {
+                        kind: if joint.kind == "inside_corner" { WeldJointKind::InsideCorner } else { WeldJointKind::Flush },
+                        ends: joint.ends,
+                        length_mm: joint.length_mm,
+                        gap: joint.gap,
+                    })
+                    .collect(),
+                welds: pair
+                    .welds
+                    .iter()
+                    .map(|weld| WeldPairWeldStatus { number: format!("W{}", weld.number), status: weld.status.to_owned(), why: weld.why.clone() })
+                    .collect(),
+                tacks_only: pair.tacks_only,
+            })
+            .collect(),
+        groups: report.groups,
+        unchecked: report.unchecked.iter().map(|part| WeldUncheckedPart { name: part.name.clone(), reason: part.reason.clone() }).collect(),
+        unsealed: report
+            .unsealed
+            .iter()
+            .map(|stretch| WeldUnsealedStretch { parts: pair_of(&stretch.parts), ends: stretch.ends, length_mm: stretch.length_mm, gap: stretch.gap })
+            .collect(),
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(out).map_err(|e| bad(CMD, e.to_string()))
+}
+
 /// W79: one weld's symbol look, or with no id the design's default.
 // shortcut: a weld's own look changes its settings, so its bead is built again off the window
 // thread (and on undo); skip that if it shows as slow, by leaving `symbol_look` out of the bead

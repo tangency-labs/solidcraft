@@ -8346,6 +8346,33 @@ fn on_stack<T>(
     }
 }
 
+/// The sheets a spot weld builds on at `at` on face `face` of `top` ([`on_stack`]'s answer, `top`
+/// first): the whole stack the builder accepts, else its first two; none where the builder refuses
+/// the spot. `d` is the spot's diameter. This is the builder's own rule, so a caller that reports
+/// the parts a spot's beads touch ([`crate::weld_joints`] callers, `weld.unwelded`) ties no more
+/// and no fewer sheets than the weld itself does.
+pub fn spot_sheets_used(
+    top: usize,
+    face: usize,
+    named_sheets: &[usize],
+    picked_below: bool,
+    at: [f64; 3],
+    d: f64,
+    parts: &[(&str, &Body)],
+) -> Option<Vec<usize>> {
+    on_stack(top, face, named_sheets, picked_below, at, parts, |sheets| {
+        let on = resistance_spot_site(sheets, face, at, d)?;
+        match &on {
+            SpotOn::Found(found) if !picked_below && apart_past_second(&found.notices) => {
+                Err(WeldBuildRefusal::Picks("a sheet found under the spot lies apart from the stack"))
+            }
+            _ => Ok(()),
+        }
+    })
+    .ok()
+    .map(|(_, order)| order)
+}
+
 /// A resistance spot's site.
 enum SpotOn {
     /// Where the sheets touch along the spot's line (flush, a face tilted, or curved):

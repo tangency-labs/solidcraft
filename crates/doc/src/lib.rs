@@ -215,6 +215,7 @@ pub mod tspline_surface;
 pub mod weld_beads;
 pub mod weld_copy;
 pub mod weld_follow;
+pub mod weld_unwelded;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
 pub use solidcraft_feature_weld::{
     weld, weld_build, weld_contact, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,

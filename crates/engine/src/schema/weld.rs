@@ -2342,3 +2342,108 @@ pub struct WeldExported {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Which parts touch each other and have no weld between them (#34917): a read-only check over
+/// the parts as they are now and the design's welds as they stand. Nothing is saved.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldUnweldedParams {
+    /// The parts to check, by name; left out: every body.
+    pub bodies: Option<Vec<String>>,
+    /// How far apart two parts may be and still count as a joint, mm; left out: the joint finder's
+    /// own 5 mm (AWS D1.1:2025 7.21.1).
+    pub reach: Option<f64>,
+    /// Pairs that are meant to have no weld, such as bolted parts, each `[a, b]` by name in
+    /// either order; left out: none.
+    pub exclude_pairs: Option<Vec<[String; 2]>>,
+    /// Also check that the welded parts are welded completely shut: every joint line between
+    /// welded parts is covered by a continuous weld. Left out: false.
+    #[serde(default)]
+    pub sealed: bool,
+}
+/// Which parts touch and have no weld between them.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldUnwelded {
+    /// Each pair of parts with a joint between them and no weld that joins them, including pairs
+    /// held only by tack welds (`tacks_only`).
+    pub unwelded: Vec<WeldUnweldedPair>,
+    /// The parts held together by welds: each group is one welded piece. More than one group
+    /// means the design is not one welded piece yet.
+    pub groups: Vec<Vec<String>>,
+    /// The parts the joint finder cannot read, with the reason.
+    pub unchecked: Vec<WeldUncheckedPart>,
+    /// With `sealed`: every stretch of a joint line between welded parts that no continuous weld
+    /// covers. Empty without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsealed: Vec<WeldUnsealedStretch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// One unwelded pair.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldUnweldedPair {
+    /// The two parts' names.
+    pub parts: [String; 2],
+    /// The joint lines between them, each what a weld would run along.
+    pub joints: Vec<WeldJointLine>,
+    /// Welds of the design that name both parts but do not build: a pair whose only weld is lost
+    /// or failed is listed too, with the weld's number and status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub welds: Vec<WeldPairWeldStatus>,
+    /// Every weld that builds on this pair is a tack weld: the pair is held for welding, but the
+    /// finished joint still needs its weld.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tacks_only: bool,
+}
+/// A joint line between two parts.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldJointLine {
+    /// inside_corner (a T, corner or lap) or flush (a butt or edge joint).
+    pub kind: WeldJointKind,
+    /// The run's two ends.
+    pub ends: [[f64; 3]; 2],
+    /// How long the run is, mm.
+    pub length_mm: f64,
+    /// The gap across the joint at the two ends; negative where the parts overlap.
+    pub gap: [f64; 2],
+}
+/// What kind of joint a line runs along.
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WeldJointKind {
+    /// A T, corner or lap: an edge of one part on a face of the other, in an inside corner.
+    InsideCorner,
+    /// A butt or edge joint: an edge of each part side by side, the faces beside them flush.
+    Flush,
+}
+/// Where a weld that names a pair stands.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldPairWeldStatus {
+    /// Visible weld number, W1, W2, etc.
+    pub number: String,
+    /// built, no_longer_fits, lost, ambiguous, failed or suppressed.
+    pub status: String,
+    /// Why, for every status but built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+/// A part the joint finder cannot read.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldUncheckedPart {
+    /// The part's name.
+    pub name: String,
+    /// Why: a mesh part has no joints, or the finder cannot read the part.
+    pub reason: String,
+}
+/// A stretch of a joint line between welded parts that no continuous weld covers.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldUnsealedStretch {
+    /// The two parts' names.
+    pub parts: [String; 2],
+    /// The stretch's two ends.
+    pub ends: [[f64; 3]; 2],
+    /// How long the stretch is, mm.
+    pub length_mm: f64,
+    /// The gap across the joint at the stretch's two ends.
+    pub gap: [f64; 2],
+}

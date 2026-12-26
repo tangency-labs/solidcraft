@@ -956,6 +956,7 @@ weld.symbol.look                  sets how weld symbols are drawn in the 3D view
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place
 weld.symbol.visibility            hides or shows one weld's symbol on its own, a display record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_visibility
 weld.to_bodies                    copies built weld beads, graded with the weld builders in crates/feature-weld/src/weld_*_tests.rs, into bodies: crates/engine/src/tests.rs::tests::a_weld_converted_to_a_body_keeps_its_look_until_it_is_changed
+weld.unwelded                     reads which touching parts have no weld, nothing saved: crates/doc/src/weld_unwelded_tests.rs
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
 
 # Commands that make or change geometry and have no case yet. This section only shrinks: the
