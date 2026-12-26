@@ -2989,6 +2989,87 @@ fn accepted_plugin_sketch_exits_clear_the_window_tool() {
     }
 }
 
+/// A plugin's `drawing.create` and `drawing.open` show the drawing's sheet in the window once the
+/// run is accepted, as the same commands sent directly do (#35874).
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn an_accepted_plugin_drawing_command_shows_its_sheet() {
+    for command in ["drawing.create", "drawing.open"] {
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.design_sub_tab_sheets = true;
+        let args = if command == "drawing.open" {
+            // A drawing made directly, then the window back on the model.
+            h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
+            let model = h.app.docs.views.views().iter().find(|view| view.kind == solidcraft_views::ViewKind::Model).unwrap().id;
+            crate::documents::view_activate(&mut h.app, model);
+            json!({"drawing":"Plate"}).to_string()
+        } else {
+            "{}".to_owned()
+        };
+        h.frames(1);
+        assert_eq!(h.app.docs.views.active().kind, solidcraft_views::ViewKind::Model, "{command}: starts on the model");
+        let root = plugin_package_for_worker_test(&format!("sheet-{command}"));
+        let path = root.join("sample");
+        let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+        let wat = include_str!("../../engine/src/plugin/fixture.wat")
+            .replace("\r\n", "\n")
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("call $box\n      call $box", "call $box")
+            .replace(
+                "i32.const 9\n      i32.const 1024\n      i32.const 33",
+                &format!("i32.const {}\n      i32.const 1024\n      i32.const {}", command.len(), args.len()),
+            )
+            .replace("\"solid.box\"", &format!("\"{command}\""))
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, &format!("\"{}\"", args.replace('"', r"\22")));
+        std::fs::write(path.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path.join("plugin.json")).unwrap()).unwrap();
+        manifest["runtime"]["commands"] = json!([command]);
+        std::fs::write(path.join("plugin.json"), manifest.to_string()).unwrap();
+        let inspected = h.app.run("plugin.inspect", json!({"path":path})).unwrap();
+        let request =
+            ask(&tx, "engine.execute", json!({"command":"plugin.run","params":{"path":path,"entry":"make","approval":inspected["approval"]}}));
+        let reply = reply_to(&mut h, &request);
+        assert_eq!(reply["ok"], true, "{command}: {reply}");
+        let open = h.app.session.open_drawing.expect("the plugin's drawing is open");
+        let drawing = h.app.session.doc.drawing(open).unwrap();
+        let shown = h.app.docs.views.active();
+        assert_eq!(shown.kind, solidcraft_views::ViewKind::Sheet, "{command}: the window shows the sheet");
+        assert_eq!(shown.subject.as_deref(), Some(crate::sheet_views::subject(drawing.id, drawing.sheets[0].id).as_str()), "{command}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// A run's drawing steps show what the run left (#35874): a sheet the run closed again, or of a
+/// drawing it deleted, is not shown, and the drawing stays closed.
+#[test]
+fn plugin_drawing_steps_show_only_the_sheets_the_run_left() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.design_sub_tab_sheets = true;
+    // A drawing needs something to draw.
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    let made = h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
+    h.app.run("drawing.close", json!({})).unwrap();
+    h.frames(1);
+    let sheet_views = |h: &crate::scenario::Harness| h.app.docs.views.views().iter().filter(|v| v.kind == solidcraft_views::ViewKind::Sheet).count();
+    assert_eq!(sheet_views(&h), 0, "the close took the sheet");
+    let (drawing, sheet) = (made["id"].clone(), made["sheets"][0]["id"].clone());
+    let gone = solidcraft_engine::doc::ids::encode(u64::MAX - 7);
+    h.app.status = None;
+    crate::sheet_views::plugin_steps(
+        &mut h.app,
+        &json!({"drawing_steps": [
+            {"command": "drawing.open", "drawing": drawing, "sheet": sheet},
+            {"command": "drawing.close", "drawing": drawing},
+            {"command": "drawing.create", "drawing": gone, "sheet": gone},
+        ]}),
+    );
+    h.frames(1);
+    assert_eq!(sheet_views(&h), 0, "no sheet of a drawing the run closed or does not have");
+    assert_eq!(h.app.session.open_drawing, None, "the drawing stays closed");
+    assert!(h.app.status.is_none(), "no error for a sheet the run left out: {:?}", h.app.status);
+}
+
 /// The agent's row of the operations panel and the rows queued behind it, as listed by
 /// `ui.operations` (newest first).
 fn agent_rows(h: &mut Harness) -> Vec<serde_json::Value> {

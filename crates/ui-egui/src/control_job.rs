@@ -2427,6 +2427,8 @@ impl SolveApp {
                 // After the new geometry is in the live session, including a run that did not
                 // change the document. `accept_computed` does not copy the camera.
                 self.apply_plugin_view(&reply, None);
+                // The sheets its drawing commands open or close, as for those commands sent directly.
+                crate::sheet_views::plugin_steps(self, &reply);
                 Ok(reply)
             });
             let result = self.command_completed("plugin.run", result);

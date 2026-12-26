@@ -301,6 +301,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 form_validation: Some(FormValidation { revision, changed, errors }),
                 sketch_exits: vec![],
                 view: None,
+                drawing_steps: vec![],
                 param_warnings: vec![],
                 messages: vec![],
                 usage: None,

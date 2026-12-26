@@ -1415,6 +1415,15 @@ After Run commits the result, the app applies the run's last view command. `view
 frames the result, keeping the view direction; `view.home` frames it from the home direction.
 A run with no view command leaves the camera unchanged.
 
+### Drawing commands
+
+After Run commits the result, the app shows the sheets of the run's drawing commands, in the
+order it called them, as it does when the same commands are sent to it directly (with sheets
+shown as views of the design, the default): `drawing.open` and `drawing.create` show the
+drawing's first sheet, `drawing.sheet.add` the new sheet, and `drawing.close` closes the
+drawing's sheets. A sheet the run closed or deleted again is not shown. The live preview in a
+plugin's form shows none of them.
+
 ### Preview
 
 In an ordinary plugin form, a command entry that edits the design is previewed the way native

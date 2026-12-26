@@ -100,6 +100,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,
+            drawing_steps: Vec::new(),
             groups: BTreeSet::new(),
             file_folders: Vec::new(),
             file_read_folders: Vec::new(),

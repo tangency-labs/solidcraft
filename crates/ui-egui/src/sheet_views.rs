@@ -177,10 +177,16 @@ fn open_local(app: &mut SolveApp, drawing: u64, sheet: u64, new: bool, beside: b
 /// refusing the model's steps. New drawing… keeps them: it sets `return_to` to show its setup
 /// page in place of the focused Sheet, so those views are not this close's.
 pub(crate) fn command_closed(app: &mut SolveApp, reply: &serde_json::Value) {
+    if let Some(closed) = reply.get("closed").and_then(serde_json::Value::as_str).and_then(ids::decode) {
+        close_views(app, closed);
+    }
+}
+
+/// [`command_closed`] for the drawing `closed`.
+fn close_views(app: &mut SolveApp, closed: u64) {
     if !app.preferences.design_sub_tab_sheets {
         return; // the close's mirror of [`command_opened`]: sheet views the design manages itself
     }
-    let Some(closed) = reply.get("closed").and_then(serde_json::Value::as_str).and_then(ids::decode) else { return };
     if app.drawing_workspace.return_to == Some(closed) {
         return;
     }
@@ -211,7 +217,7 @@ pub(crate) fn command_opened(app: &mut SolveApp, id: &str, reply: &serde_json::V
     if matches!(id, "drawing.open" | "drawing.create") {
         app.drawing_workspace.return_to = None;
     }
-    if !app.preferences.design_sub_tab_sheets || !matches!(id, "drawing.open" | "drawing.create" | "drawing.sheet.add") {
+    if !matches!(id, "drawing.open" | "drawing.create" | "drawing.sheet.add") {
         return;
     }
     let drawing =
@@ -223,11 +229,49 @@ pub(crate) fn command_opened(app: &mut SolveApp, id: &str, reply: &serde_json::V
     }
     .and_then(serde_json::Value::as_str)
     .and_then(ids::decode);
-    if let Some((drawing, sheet)) = drawing.zip(sheet)
-        && let Err(error) = open_in(app, drawing, sheet, false)
-    {
+    if let Some((drawing, sheet)) = drawing.zip(sheet) {
+        show_sheet(app, drawing, sheet);
+    }
+}
+
+/// [`command_opened`]'s view of `sheet` of `drawing`.
+fn show_sheet(app: &mut SolveApp, drawing: u64, sheet: u64) {
+    if !app.preferences.design_sub_tab_sheets {
+        return;
+    }
+    if let Err(error) = open_in(app, drawing, sheet, false) {
         app.set_status(error, true);
     }
+}
+
+/// The window effects of the drawing commands an accepted plugin run called (#35874): its
+/// `drawing_steps`, in call order, as for the same commands sent directly. The window shows what
+/// the run left: no sheet of a drawing a later step closed, nor one the run deleted.
+pub(crate) fn plugin_steps(app: &mut SolveApp, reply: &serde_json::Value) {
+    let Some(steps) = reply.get("drawing_steps").and_then(serde_json::Value::as_array) else { return };
+    let id = |step: &serde_json::Value, key: &str| step.get(key).and_then(serde_json::Value::as_str).and_then(ids::decode);
+    for (k, step) in steps.iter().enumerate() {
+        let command = command_of(step);
+        let Some(drawing) = id(step, "drawing") else { continue };
+        if command == "drawing.close" {
+            close_views(app, drawing);
+            continue;
+        }
+        if matches!(command, "drawing.open" | "drawing.create") {
+            app.drawing_workspace.return_to = None;
+        }
+        let closed_later = steps[k + 1..].iter().any(|later| command_of(later) == "drawing.close" && id(later, "drawing") == Some(drawing));
+        let Some(sheet) = id(step, "sheet") else { continue };
+        let kept = app.session.doc.drawing(drawing).is_some_and(|d| d.sheets.iter().any(|s| s.id == sheet));
+        if kept && !closed_later {
+            show_sheet(app, drawing, sheet);
+        }
+    }
+}
+
+/// The command of a step of [`plugin_steps`]; empty when it names none.
+fn command_of(step: &serde_json::Value) -> &str {
+    step.get("command").and_then(serde_json::Value::as_str).unwrap_or_default()
 }
 
 pub(crate) fn menu_entries(app: &SolveApp) -> Vec<(String, String)> {
