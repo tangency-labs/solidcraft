@@ -642,6 +642,65 @@ fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explic
     );
 }
 
+/// An existing sheet sketch crosses the front view. Shift takes both ends, Esc drops
+/// the uncommitted line, and the next click chooses the side in one undoable step.
+#[test]
+fn shift_click_a_sheet_sketch_for_a_section_then_cancel_or_choose_the_side() {
+    use solidcraft_engine::doc::drawing::view::ViewKind;
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let sheet = active_sheet(&h.app).unwrap();
+    h.app.run("drawing.sketch.create", json!({"owner": solidcraft_engine::doc::ids::encode(sheet)})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[100,180],[180,180]], "infer": false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    settle(&mut h);
+    let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    for cancel in [true, false] {
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        h.frames(3);
+        h.step(&json!({"click": on_screen(140.0, 180.0), "shift": true})).unwrap();
+        assert_eq!(h.app.session.undo.len(), undo);
+        if cancel {
+            h.step(&json!({"key": "Escape"})).unwrap();
+            assert!(!crate::drawing_workspace::placing_section(&h.app));
+            assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
+    click_paper(&mut h, 140.0, 230.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let view = drawing.views.iter().find(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).unwrap();
+    assert!(drawing.view_centre(view.id).unwrap().y > 180.0);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(!crate::drawing_workspace::placing_section(&h.app));
+    let after = h.app.session.doc.to_json();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), after);
+}
+
+/// Shift held from the first click, away from any straight line: the click starts the cut where it
+/// was, as without Shift, and the second one is held level with it.
+#[test]
+fn a_shift_click_away_from_a_line_starts_the_section_there() {
+    use solidcraft_engine::doc::drawing::view::ViewKind;
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let undo = h.app.session.undo.len();
+    assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+    h.frames(3);
+    // The front view is 50 mm wide about x = 140, so both clicks are beside it.
+    h.step(&json!({"click": on_screen(105.0, 182.0), "shift": true})).unwrap();
+    h.step(&json!({"click": on_screen(175.0, 184.0), "shift": true})).unwrap();
+    assert_eq!(h.app.session.undo.len(), undo, "nothing is made before the side is chosen");
+    click_paper(&mut h, 140.0, 230.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let made: Vec<_> = drawing.views.iter().filter(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).collect();
+    assert_eq!(made.len(), 1, "the three clicks make one section view");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(!crate::drawing_workspace::placing_section(&h.app));
+}
+
 /// The click that makes a section or a detail view is the tool's own: it never also selects the view
 /// under it, nor opens that view's options. Both tools put themselves away on that click, so the page
 /// asks whether they are in hand before they run, as it asks every other tool. A new detail opens its
@@ -1087,7 +1146,7 @@ fn a_revision_tables_page_adds_edits_and_removes_rows_one_undo_step_each() {
 }
 
 /// A row added in the revision table's window is dated today. A row's Date opens a calendar: a day
-/// picked there, or a date typed above it and entered, is the row's date, one undo step each.
+/// picked there, a date typed above it and entered, or Today, is the row's date, one undo step each.
 #[test]
 fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     let (mut h, table) = sheet_with_revision_table(1);
@@ -1116,6 +1175,14 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     h.frames(3);
     assert_eq!(dates(&h)[0], "01/02/2027", "the date typed");
     assert_eq!(h.app.session.undo.len(), undo + 2);
+
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:today")}})).unwrap();
+    h.frames(3);
+    assert_eq!(dates(&h)[0], crate::revision_dialog::today_text(), "Today picks today from another month");
+    assert_eq!(h.app.session.undo.len(), undo + 3);
+    assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:today")).is_none(), "and closes the calendar");
 }
 
 /// A double-click on a parts list on the sheet opens its tool card, as on main: the table window is
@@ -2265,8 +2332,8 @@ fn fillets_meeting_at_a_corner() -> (Harness, String) {
 /// lines. Seen along the left fillet's axis, as the front view sees it, those lines lie on that
 /// fillet's circle, centre (2, 8) in the model and (127, 183) on paper. The tool picks the curve
 /// as round, and places the radius the engine measures for it. In the model the curve is no
-/// circle, so it has no centre to measure from: the box's bottom edge, on paper at y = 175, is
-/// refused as a second pick, with the reason, and the first pick stays.
+/// circle, but the view reads one, so it has that circle's centre to measure from (#35510): with
+/// the box's bottom edge, at z = 0 and on paper at y = 175, it makes the distance across, 8.
 #[test]
 fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
     let (mut h, sheet) = fillets_meeting_at_a_corner();
@@ -2280,9 +2347,15 @@ fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
     let picked = picked_shapes(&h.app);
     assert!(matches!(picked[..], [Shape::Round(c)] if c.dist(Vec2::new(127.0, 183.0)) < 1e-3), "{picked:?}");
     click_paper(&mut h, 140.0, 175.0);
-    assert_eq!(picked_shapes(&h.app), picked, "the bottom edge is not taken");
-    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-    assert!(status.contains("make no dimension together"), "{status}");
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 115.0, 179.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["linear"].is_object(), "{read}");
+    assert!((number(&read["value"]) - 8.0).abs() < 1e-3, "{read}");
+
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 125.586, 184.414);
+    assert_eq!(picked_shapes(&h.app), picked);
     click_paper(&mut h, 115.0, 195.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");

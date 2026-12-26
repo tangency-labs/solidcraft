@@ -125,7 +125,7 @@ impl Draft {
             matches!(one.of, Of::Edge(_))
                 && match one.on_view() {
                     Shape::Straight(_) => true,
-                    Shape::Round(_) => one.has_centre(app),
+                    Shape::Round(_) => one.has_centre(app, None),
                     Shape::Other => false,
                 }
         };
@@ -285,8 +285,9 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
 /// The `kind` of `drawing.dimension.add` the picks make with the pointer at `at`, as the sketch's
 /// Dimension tool reads the same picks: one line its length, one circle or arc its size, two lines
 /// the angle between them or, parallel, the distance across them, a line and a circle from the line
-/// to the centre, two circles between their centres. A curve round only on paper has no centre
-/// ([`Picked::has_centre`]), so it measures only alone. Outlines are measured by [`outline_kind`].
+/// to the centre, two circles between their centres. A curve the view draws as a whole circle has a
+/// centre there, round in the model or not ([`Picked::has_centre`]). Outlines are measured by
+/// [`outline_kind`].
 ///
 /// `at` is on the sheet, as the picks of view `view` are drawn. Which way it measures is worked out on the view's own
 /// axes ([`Picked::on_view`]), as the command reads it, so horizontal and vertical turn with the view.
@@ -317,13 +318,13 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
                     json!({"linear": {"a": first.end(app, view)?, "b": second.end(app, view)?, "direction": across(dir)}})
                 }
             },
-            (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app) => {
+            (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app, Some(view)) => {
                 json!({"linear": {"a": second.centre(), "b": first.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app) => {
+            (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app, Some(view)) => {
                 json!({"linear": {"a": first.centre(), "b": second.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(c), Shape::Round(d)) if first.has_centre(app) && second.has_centre(app) => {
+            (Shape::Round(c), Shape::Round(d)) if first.has_centre(app, Some(view)) && second.has_centre(app, Some(view)) => {
                 json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
             }
             _ => return None,
@@ -801,6 +802,11 @@ mod tests {
         mesh.edges.iter().position(|line| line.iter().all(|p| on(*p))).unwrap()
     }
 
+    /// The id of the view `drawing.view.base` replied with, as a pick's draft keeps it.
+    fn view_id(view: &Value) -> u64 {
+        solidcraft_engine::doc::ids::decode(view.as_str().expect("a view id")).expect("an encoded view id")
+    }
+
     fn add(app: &mut SolveApp, view: &Value, kind: Value) -> Result<Value, String> {
         app.session.execute("drawing.dimension.add", &json!({"view": view, "kind": kind})).map_err(|e| e.to_string())
     }
@@ -1091,6 +1097,50 @@ mod tests {
         let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         let value = added["value"].as_f64().unwrap();
         assert!((value - 18.0).abs() < 1e-6, "got {value}, expected 18.0: {added}");
+    }
+
+    /// A post of radius 10 with a cross hole of radius 3 through it at z = 15, seen from the front:
+    /// the hole's rim on the post is no circle in the model, but the view draws it as one (#35510).
+    /// Picking that rim and the post's foot, seen edge-on as a line, makes the vertical dimension
+    /// between their centres, 15.00, as `drawing.dimension.add` reads it for the same picks.
+    #[test]
+    fn a_rim_round_only_in_the_view_and_the_foot_line_make_the_15_mm_dimension() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"})).unwrap();
+        let hole = json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
+        s.execute("solid.cylinder", &hole).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
+            ["view"]
+            .clone();
+        let app = SolveApp::new(s, crate::Services::default());
+        let edge_on = |on: &dyn Fn(Vec3) -> bool| -> usize {
+            let state = app.session.model.state();
+            let mesh = state.body("Box").unwrap().mesh();
+            mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| on(*p))).unwrap()
+        };
+        // The rim on the front of the post, and the foot circle, which the front view draws edge-on.
+        let rim = edge_on(&|p| p.y < 0.0 && (p.x.det_hypot(p.z - 15.0) - 3.0).abs() < 1e-4);
+        let foot = edge_on(&|p| p.z.abs() < 1e-6 && (p.x.det_hypot(p.y) - 10.0).abs() < 1e-4);
+        let picked = |index: usize, shape| Picked {
+            body: "Box".into(),
+            of: Of::Edge(index),
+            path: Vec::new(),
+            shape,
+            stroke: Vec::new(),
+            turn: Turn::default(),
+            outline: None,
+            round: None,
+            ends: None,
+            traced: None,
+        };
+        let picks = [picked(foot, Shape::Straight([Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)])), picked(rim, Shape::Round(Vec2::new(0.0, 15.0)))];
+        let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(20.0, 8.0))
+            .unwrap_or_else(|| panic!("no dimension for the rim and the foot: {picks:?}"));
+        let mut app = app;
+        let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+        assert!((value - 15.0).abs() < 1e-6, "got {value}, expected 15.0: {added}");
     }
 
     /// On a view turned on its sheet, the same picks with the pointer at the same place over the part
