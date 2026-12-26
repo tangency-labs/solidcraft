@@ -9048,7 +9048,14 @@ impl Session {
     /// `{"error": …}`.
     pub fn measure_items(&self, items: &[Sel]) -> Value {
         let v = serde_json::to_value(items).unwrap_or(Value::Null);
-        cmd::measure_items(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
+        cmd::measure_items(self, &v, false).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
+    }
+
+    /// [`Session::measure_items`] with the angle on the outside of two lines' corner too
+    /// (`outside_angle`).
+    pub fn measure_items_and_outside(&self, items: &[Sel]) -> Value {
+        let v = serde_json::to_value(items).unwrap_or(Value::Null);
+        cmd::measure_items(self, &v, true).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
     }
 
     /// Run a script: a JSON array of `{"command": id, "params": {...}}` (or an object with a

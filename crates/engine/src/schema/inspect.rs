@@ -1424,12 +1424,18 @@ pub struct MeasureKeys {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "items_schema")]
     pub items: Option<Vec<Value>>,
+    /// Two straight items that meet at a corner also give `outside_angle`, the angle on the other
+    /// side of it. Default: false. Only read with `items`.
+    #[serde(default)]
+    pub outside_angle: Option<bool>,
 }
 
 /// The most items `inspect.measure` takes.
 pub(crate) const MEASURE_MAX_ITEMS: usize = 64;
 /// What `inspect.measure` says of a number of items it cannot measure together.
 pub(crate) const MEASURE_ITEM_COUNT: &str = "measure one or two items, or three or more round edges or holes";
+/// What `inspect.measure` says of an `outside_angle` that is no choice.
+pub(crate) const MEASURE_OUTSIDE_ANGLE: &str = "`outside_angle` must be true or false";
 /// What `inspect.measure` says of more than [`MEASURE_MAX_ITEMS`] items.
 pub(crate) const MEASURE_TOO_MANY: &str = "measure at most 64 items";
 
@@ -1459,6 +1465,10 @@ impl<'de> Deserialize<'de> for MeasureParams {
             if ["count_only", "limit", "offset"].iter().any(|k| value.get(k).is_some()) {
                 return Err(D::Error::custom(whole(MEASURE_ITEMS_NO_PAGING)));
             }
+            let outside_angle = match value.get("outside_angle").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => Some(v.as_bool().ok_or_else(|| D::Error::custom(whole(MEASURE_OUTSIDE_ANGLE)))?),
+            };
             return Ok(MeasureParams(MeasureKeys {
                 bodies: None,
                 names_only: None,
@@ -1468,6 +1478,7 @@ impl<'de> Deserialize<'de> for MeasureParams {
                 within: None,
                 mode: None,
                 items: Some(list.clone()),
+                outside_angle,
             }));
         }
         serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
@@ -1627,6 +1638,11 @@ pub struct MeasuredItems {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>")]
     pub angle_deg: Option<Value>,
+    /// Two straight items that meet at a corner, when `outside_angle` was asked for: the angle on
+    /// the outside. Absent for lines that don't meet at an end, that run along one line, and for
+    /// any other items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_angle: Option<OutsideAngle>,
     /// An arc's length (mm).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>")]
@@ -1717,6 +1733,17 @@ pub struct AreaMoments {
     pub iyy_mm4: f64,
     /// ∫ x·y dA (mm⁴).
     pub ixy_mm4: f64,
+}
+
+/// The angle on the outside of the corner two straight items share, and where that corner is.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OutsideAngle {
+    /// The angle in degrees: 360 less the one between the items.
+    pub angle_deg: f64,
+    /// The corner.
+    pub vertex: [f64; 3],
+    /// The unit direction of each item away from the corner.
+    pub legs: [[f64; 3]; 2],
 }
 
 /// What the centres of three or more round items lie on, seen along their axis.

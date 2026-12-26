@@ -156,6 +156,109 @@ fn solid_edges_measure_the_obtuse_corner() {
     }
 }
 
+/// The outside angle of two items' corner, when asked for.
+fn outside(s: &mut Session, items: &[Value]) -> Value {
+    run(s, "inspect.measure", json!({"items": items, "outside_angle": true}))
+}
+
+/// Two lines from the origin at 0° and 120° (#37718): 120° between them and 240° outside, in either
+/// order. Without `outside_angle` the reply is what it was, and asking changes nothing.
+#[test]
+fn a_corners_outside_angle_is_the_rest_of_the_turn() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [0, 0], [-5, 8.660_254_037_84]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let line = |id: &str| json!({"type": "sketch_curve", "id": id});
+    let design = serde_json::to_string(&*s.doc).unwrap();
+    let legs = [Vec3::X, Vec3::new(-0.5, 0.75f64.sqrt(), 0.0)];
+    for order in [[0, 1], [1, 0]] {
+        let items = order.map(|i| line(["l1", "l2"][i]));
+        let plain = measure(&mut s, items.to_vec());
+        assert!(close(&plain["angle_deg"], 120.0, 1e-9) && plain.get("outside_angle").is_none(), "{plain}");
+        let mut both = outside(&mut s, &items);
+        let found = both.as_object_mut().unwrap().remove("outside_angle").unwrap();
+        assert_eq!(both, plain, "the rest of the reply is the same");
+        assert!(close(&found["angle_deg"], 240.0, 1e-9), "{found}");
+        assert_eq!(found["vertex"], json!([0.0, 0.0, 0.0]));
+        for (leg, i) in found["legs"].as_array().unwrap().iter().zip(order) {
+            let leg: Vec3 = serde_json::from_value(leg.clone()).unwrap();
+            assert!(leg.dist(legs[i]) < 1e-11, "{found}");
+        }
+    }
+    assert_eq!(serde_json::to_string(&*s.doc).unwrap(), design, "measuring leaves the sketch as it is");
+    assert!(s.selection.is_empty(), "and the selection");
+    for no_choice in [json!("yes"), json!(1)] {
+        let p = json!({"items": [line("l1"), line("l2")], "outside_angle": no_choice});
+        assert!(s.execute("inspect.measure", &p).unwrap_err().to_string().contains("must be true or false"));
+    }
+}
+
+/// Edges of a solid have the two sides too: the triangle (0, 0), (40, 0), (-24, 32) is 126.87° at
+/// the origin, where cos = -3/5, and 233.13° outside.
+#[test]
+fn solid_edges_have_an_outside_angle_at_their_corner() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [0, 0], [-24, 32]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    let a = edge(&s, |p| (p.z - 10.0).abs() < 1e-8 && p.y.abs() < 1e-8);
+    let b = edge(&s, |p| (p.z - 10.0).abs() < 1e-8 && (4.0 * p.x + 3.0 * p.y).abs() < 1e-8);
+    let r = outside(&mut s, &[a, b]);
+    assert!(close(&r["outside_angle"]["angle_deg"], 360.0 - (-0.6f64).det_acos().to_degrees(), 1e-8), "{r}");
+    let vertex: Vec3 = serde_json::from_value(r["outside_angle"]["vertex"].clone()).unwrap();
+    assert!(vertex.dist(Vec3::new(0.0, 0.0, 10.0)) < 1e-9, "{r}");
+    assert!(r.get("area_moments").is_none(), "two edges are no face: {r}");
+}
+
+/// Only a corner has an outside: lines apart, parallel, crossing or along one line, two faces, and a
+/// line with a plane give the angle they always gave and nothing more.
+#[test]
+fn items_without_a_corner_have_no_outside_angle() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for points in [
+        json!([[0, 0], [40, 0]]),
+        json!([[0, 10], [-24, 42]]),
+        json!([[0, 5], [40, 5]]),
+        json!([[20, -10], [20, 10]]),
+        json!([[0, 0], [-30, 0]]),
+        json!([[0, 0], [12, 0]]),
+    ] {
+        run(&mut s, "sketch.line", json!({"points": points}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let line = |id: &str| json!({"type": "sketch_curve", "id": id});
+    // Apart, parallel, crossing, straight on, doubled back.
+    let pairs = [("l2", 0.6f64.det_acos().to_degrees()), ("l3", 0.0), ("l4", 90.0), ("l5", 180.0), ("l6", 0.0)];
+    for (other, want) in pairs {
+        let r = outside(&mut s, &[line("l1"), line(other)]);
+        assert!(close(&r["angle_deg"], want, 1e-6) && r.get("outside_angle").is_none(), "{other}: {r}");
+    }
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [100, 0, 0], "body_name": "Block"}));
+    let (top, side) = (flat(&s, |p| (p.z - 10.0).abs() < 1e-9), flat(&s, |p| (p.x - 100.0).abs() < 1e-9));
+    for (items, want) in [([top.clone(), side], 90.0), ([top.clone(), json!({"type": "plane", "name": "XY"})], 0.0), ([top.clone(), line("l1")], 0.0)]
+    {
+        let r = outside(&mut s, &items);
+        assert!(close(&r["angle_deg"], want, 1e-9) && r.get("outside_angle").is_none(), "{r}");
+    }
+    // A flat face and a line along it: the face's moments of area as without the parameter (#37691).
+    let r = outside(&mut s, &[top.clone(), line("l1")]);
+    assert!(r["area_moments"].is_object(), "{r}");
+    assert_eq!(r, measure(&mut s, vec![top, line("l1")]));
+    // Long lines 0.0005 mm apart: read as a corner's angle, 126.87°, but there is a gap between them.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for points in [json!([[0, 0], [1000, 0]]), json!([[0, 0.0005], [-600, 800.0005]])] {
+        run(&mut s, "sketch.line", json!({ "points": points }));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let r = outside(&mut s, &[line("l1"), line("l2")]);
+    assert!(close(&r["distance_mm"], 0.0005, 1e-9) && close(&r["angle_deg"], (-0.6f64).det_acos().to_degrees(), 1e-6), "{r}");
+    assert!(r.get("outside_angle").is_none(), "{r}");
+}
+
 /// A face or edge named by body and index alone measures as it does with a point on it (#14011).
 #[test]
 fn faces_and_edges_measure_by_index_without_a_point() {

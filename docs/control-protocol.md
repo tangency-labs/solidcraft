@@ -1252,6 +1252,17 @@ A `ui.drag` from `measure:label` or one of the axis labels moves that label (scr
 while the measured items stay the same; a double-click puts it back). It picks nothing and starts
 no box selection.
 
+With two lines or straight edges that meet at a corner, the dialog's Angle and Outside angle rows can
+be chosen (`dialog:list:angle`, `dialog:list:outside_angle`): 120° and 240°, for example. The view then
+draws an arc round the chosen side, with its value at `measure:label`, in place of the distance.
+Choosing the row again hides it, and none is chosen at first. `inspect.measure` gives the outside
+angle, the corner and the two directions with `outside_angle: true`.
+
+With one whole circle picked (a round edge or a sketch circle), the dialog's ⌀ and R rows can be
+chosen (`dialog:list:diameter`, `dialog:list:radius`). The chosen one is drawn on the circle: the
+diameter across it, the radius from the centre to the rim, with its value at `measure:label`.
+Choosing the row again hides it, and none is chosen at first.
+
 The Measure panel's **Spacing of several holes** option (handle `measure:spacing`, off by default)
 lets picks add up past two: three or more round edges or holes then measure as a row or a bolt
 circle (`inspect.measure`'s `spacing`). The view draws each gap between neighbouring centres with

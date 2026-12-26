@@ -1,0 +1,26 @@
+{
+  "en": {
+    "measure.circle_help": "Click ⌀ or R to show it on the circle. Click it again to hide it."
+  },
+  "ar": {
+    "measure.circle_help": "انقر ⌀ أو R لعرض القياس على الدائرة. انقر مرة أخرى لإخفائه."
+  },
+  "de": {
+    "measure.circle_help": "⌀ oder R anklicken, um das Maß am Kreis zu zeigen. Erneut anklicken, um es auszublenden."
+  },
+  "he": {
+    "measure.circle_help": "לחיצה על ⌀ או R מציגה את המידה על המעגל. לחיצה נוספת מסתירה אותה."
+  },
+  "ja": {
+    "measure.circle_help": "⌀またはRをクリックすると、円に寸法を表示します。もう一度クリックすると非表示になります。"
+  },
+  "ko": {
+    "measure.circle_help": "⌀ 또는 R을 클릭하면 원에 치수가 표시됩니다. 다시 클릭하면 숨겨집니다."
+  },
+  "vi": {
+    "measure.circle_help": "Nhấp ⌀ hoặc R để hiện kích thước trên đường tròn. Nhấp lại để ẩn."
+  },
+  "zh": {
+    "measure.circle_help": "点击 ⌀ 或 R 可在圆上显示该尺寸。再次点击即可隐藏。"
+  }
+}

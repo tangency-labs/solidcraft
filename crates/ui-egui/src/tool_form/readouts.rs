@@ -3,7 +3,15 @@
 use crate::ui_kit;
 use solidcraft_ui_intent::form::Readout;
 
-/// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone.
+/// The second click of a double-click marks a word, or does nothing: it does not choose a row again,
+/// which would put away what the first one showed.
+fn clicked_again(ui: &egui::Ui) -> bool {
+    let button = egui::PointerButton::Primary;
+    ui.input(|i| i.pointer.button_double_clicked(button) || i.pointer.button_triple_clicked(button))
+}
+
+/// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone, as one
+/// line even when it can be chosen.
 fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Readout], chosen: &mut Option<usize>, hovered: &mut Option<usize>) {
     for (i, entry) in rows.iter().enumerate() {
         let Readout { key, name, value, secondary, copy_text, selected, copy, flagged } = entry;
@@ -11,7 +19,8 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
         let name_alone = wrapped && value.is_empty();
         let top = ui.cursor().top();
         if let Some(active) = selected {
-            if ui_kit::list_picker(ui, key, name, *active).clicked() {
+            let picker = if name_alone { ui_kit::line_picker } else { ui_kit::list_picker };
+            if picker(ui, key, name, *active).clicked() && !clicked_again(ui) {
                 *chosen = Some(i);
             }
         } else if *copy {
@@ -82,6 +91,14 @@ pub(super) fn show(
         show_stacked(ui, namespace, wrapped, rows, chosen, hovered);
         return;
     }
+    // The names are read whole where the values leave room for them.
+    let names = rows.iter().map(|entry| ui_kit::ContentWidth::label(ui, &entry.name)).fold(0.0, f32::max);
+    let spare = (ui.available_width().min(ui.clip_rect().width()) - ui_kit::table_min_width(ui, &columns)).max(0.0);
+    if let Some(name) = columns.first_mut() {
+        *name = ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 1.0)
+            .flex()
+            .min_content_width(names.min(solidcraft_theme::Tokens::get().control_height + spare));
+    }
     ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
         for (i, entry) in rows.iter().enumerate() {
             // a flagged row is drawn in the error colour only when stacked (`wrapped`)
@@ -118,7 +135,7 @@ pub(super) fn show(
             }
             if selected.is_some() {
                 crate::scenario::publish_target(&format!("dialog:list:{key}"), response.rect);
-                if clicked || response.clicked() {
+                if (clicked || response.clicked()) && !clicked_again(ui) {
                     *chosen = Some(i);
                 }
             }

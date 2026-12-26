@@ -5,6 +5,7 @@
 //! have a direction (planar faces, straight edges), the angle.
 
 use cad_geom::det::DetMath;
+use cad_geom::shared_corner::SharedCorner;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_geom::mesh_distance::TriangleSet;
@@ -14,7 +15,8 @@ use solidcraft_geom::{Mesh, UnitVec3};
 use super::measure_shape::{Shape, Slot, add_round, centre};
 use crate::params::bad;
 use crate::schema::inspect::{
-    MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing, SpacingPattern,
+    MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, OutsideAngle, Spacing,
+    SpacingPattern,
 };
 use crate::{Result, Sel, Session};
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -1096,15 +1098,9 @@ pub(crate) mod forced {
 /// Two straight edges sharing exactly one end define rays away from that corner. Their
 /// stored directions are arbitrary, so use the rays to preserve obtuse (and straight) angles.
 /// Separate edges and coincident copies have no unique corner and keep the undirected angle.
-fn corner_cos(a: Shape, b: Shape) -> Option<f64> {
+fn line_corner(a: Shape, b: Shape) -> Option<SharedCorner> {
     let (Shape::Line { a, b }, Shape::Line { a: c, b: d }) = (a, b) else { return None };
-    let tol = a.dist(b).min(c.dist(d)).max(1.0) * 1e-6;
-    let mut corners = [(a, b, c, d), (a, b, d, c), (b, a, c, d), (b, a, d, c)].into_iter().filter(|(p, _, q, _)| p.dist(*q) <= tol);
-    let (p, end_a, q, end_b) = corners.next()?;
-    if corners.next().is_some() {
-        return None;
-    }
-    Some((end_a - p).normalized()?.dot((end_b - q).normalized()?))
+    SharedCorner::of([a, b], [c, d])
 }
 
 /// A face or edge as `inspect.measure` takes it: the body and a point on the item, its index, or
@@ -1183,8 +1179,8 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
 }
 
 /// `inspect.measure` with `items`: one or two selections, or three or more round ones for
-/// their spacing.
-pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
+/// their spacing. `outside_angle` asks for the angle on the outside of two lines' corner too.
+pub(crate) fn measure_items(s: &Session, items: &Value, outside_angle: bool) -> Result<Value> {
     let cmd = "inspect.measure";
     let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
     if list.is_empty() {
@@ -1407,7 +1403,8 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         out.measure = Some(if c.is_some() { MeasureKind::Center } else { MeasureKind::Min });
         if let (Some(da), Some(db)) = (a.dir, b.dir) {
             let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
-            let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
+            let corner = line_corner(a.shape, b.shape).filter(|_| !both_faces);
+            let cos = if both_faces { da.dot(db) } else { corner.map_or_else(|| da.dot(db).abs(), |corner| corner.cosine()) };
             let to_normal = cos.clamp(-1.0, 1.0).det_acos().to_degrees();
             // A face's, a plane's or a profile's direction is its normal, an edge's or a line's
             // runs along it: a line and a plane meet at the angle between the line and the plane,
@@ -1415,6 +1412,13 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             let normal = |sel: Option<&Sel>| matches!(sel, Some(Sel::Face { .. } | Sel::Plane { .. } | Sel::Profile { .. }));
             let angle = if normal(sels.first()) == normal(sels.get(1)) { to_normal } else { 90.0 - to_normal };
             out.angle_deg = Some(json!(angle));
+            // Only a corner whose lines meet has an outside. Lines apart or crossing are read by the
+            // angle of their directions, faces by that of their normals: neither is one side of a corner.
+            out.outside_angle = corner.filter(|corner| outside_angle && corner.is_closed() && corner.plane().is_some()).map(|corner| OutsideAngle {
+                angle_deg: 360.0 - angle,
+                vertex: corner.vertex.into(),
+                legs: corner.legs.map(Into::into),
+            });
         }
     }
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
