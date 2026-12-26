@@ -419,6 +419,18 @@ fn fs_ao_depth_flat(i: FOut, @builtin(front_facing) front: bool) -> AoDepth {
 }
 
 
+/// A perspective fragment may lie far off the centre ray. Use the direction
+/// from the fragment to the eye; orthographic rays are still parallel.
+fn viewing_direction(wp: vec3<f32>) -> vec3<f32> {
+    let toward = select(u.back.xyz, u.eye.xyz - wp, u.eye.w > 0.5);
+    return toward * inverseSqrt(max(dot(toward, toward), 1e-30));
+}
+
+/// Face the visible side of a surface for lighting and ambient occlusion.
+fn lighting_facing(i: TOut, n: vec3<f32>) -> vec3<f32> {
+    return select(n, -n, dot(n, viewing_direction(i.wp)) < 0.0);
+}
+
 /// Opaque model surfaces: cut by the section, the inside shows as a hatched cap.
 @fragment
 fn fs_solid(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -582,7 +594,7 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     // Derivatives first, in uniform control flow (browsers' WGSL compilers reject them after
     // a branch that returns; the whole shader module then fails and nothing is drawn).
     let k = curvature(i);
-    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let ndv = dot(normalize(i.n), viewing_direction(i.wp));
     let fw = fwidth(ndv);
     if (clipped(i.wp)) { discard; }
     return solid_shaded(i, front, k, ndv, fw);
@@ -594,7 +606,7 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
 /// passes the depth test when drawn, back faces too, since these pipelines cull none.
 fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
-    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let ndv = dot(normalize(i.n), viewing_direction(i.wp));
     let fw = fwidth(ndv);
     return solid_shaded(i, front, k, ndv, fw);
 }
@@ -756,8 +768,7 @@ fn occlusion(i: TOut) -> f32 {
 fn occlusion_term(i: TOut) -> f32 {
     let radius = u.ao.x;
     if (radius <= 0.0 || length(i.n) < 0.5) { return 1.0; }
-    var n = normalize(i.n);
-    if (dot(n, u.back.xyz) < 0.0) { n = -n; }
+    let n = lighting_facing(i, normalize(i.n));
     let axis = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.z) > 0.9);
     let tangent = normalize(cross(axis, n));
     let bitangent = cross(n, tangent);
@@ -1365,8 +1376,7 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         return out_color(base);
     }
     let v = normalize(u.back.xyz);
-    var n = normalize(i.n);
-    if (dot(n, v) < 0.0) { n = -n; }
+    let n = lighting_facing(i, normalize(i.n));
     if u.product_lights_meta.x>0.0 {
         var radiance=vec3<f32>(0.0);
         let albedo=srgb_decode(base.rgb);

@@ -9812,6 +9812,119 @@ mod glass_tests {
     }
 
     #[test]
+    fn perspective_floor_lighting_stays_stable_across_level_view() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        // The eye stays above this Z-up face for every camera pitch.
+        let mut scene = GpuScene::default();
+        let ink = scene.color([195, 155, 105, 255]);
+        let corners = [[-2.0, 2.0, -1.0], [2.0, 2.0, -1.0], [2.0, 6.0, -1.0], [-2.0, 6.0, -1.0]];
+        for i in [0, 1, 2, 0, 2, 3] {
+            scene.tri(corners[i], [0.0, 0.0, 1.0], ink);
+        }
+        let mut renderer = Renderer::new(&device, target, None);
+        let mut frame = test_frame(scene, 1.0);
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let (near, far) = (0.1f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        for ao_radius in [0.0, 0.4] {
+            frame.ao_radius = ao_radius;
+            let mut reference: Option<f32> = None;
+            for pitch in [-0.025f32, 0.025] {
+                let (s, c) = pitch.sin_cos();
+                frame.back = [0.0, -c, s];
+                frame.view_proj = [[1.0, 0.0, 0.0, 0.0], [0.0, s, -a * c, c], [0.0, c, a * s, -s], [0.0, 0.0, b, 0.0]];
+                let pixels = render_frame(&mut renderer, &device, &queue, &frame, true);
+                let mut sum = 0.0;
+                for y in 40..44 {
+                    for x in 29..35 {
+                        let at = (y * 64 + x) * 4;
+                        assert_ne!(&pixels[at..at + 3], &[255; 3]);
+                        sum += f32::from(pixels[at]);
+                    }
+                }
+                let mean = sum / 24.0;
+                assert!(mean > 100.0, "AO={ao_radius}, pitch={pitch}, mean red={mean}");
+                if let Some(first) = reference {
+                    assert!((mean - first).abs() < 15.0, "AO={ao_radius}, pitch={pitch}, mean={mean}, first={first}");
+                } else {
+                    reference = Some(mean);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn perspective_bore_has_no_false_silhouette_stripes() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        // A smooth, inward-facing cylindrical wall, viewed from a point on its axis.
+        // No point on that wall is tangent to the perspective ray from the eye.
+        let mut scene = GpuScene::default();
+        let ink = scene.color([195, 155, 105, 255]);
+        let vertex = |segment: u32, z: f32| {
+            let angle = segment as f32 * std::f32::consts::TAU / 64.0;
+            let (s, c) = angle.sin_cos();
+            ([c, s, z], [-c, -s, 0.0])
+        };
+        for segment in 0..64 {
+            let a = vertex(segment, -6.0);
+            let b = vertex(segment + 1, -6.0);
+            let c = vertex(segment + 1, -2.0);
+            let d = vertex(segment, -2.0);
+            for (p, n) in [a, c, b, a, d, c] {
+                scene.tri(p, n, ink);
+            }
+        }
+        let mut renderer = Renderer::new(&device, target, None);
+        let mut frame = test_frame(scene, 1.0);
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let (near, far) = (0.1f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        let (s, c) = 0.1f32.sin_cos();
+        frame.back = [s, 0.0, c];
+        frame.view_proj = [[c, 0.0, a * s, -s], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, a * c, -c], [0.0, 0.0, b, 0.0]];
+
+        let plain = render_frame(&mut renderer, &device, &queue, &frame, true);
+        frame.outline = true;
+        let outlined = render_frame(&mut renderer, &device, &queue, &frame, true);
+        // Points inside the wall's projection, near the two false silhouettes
+        // produced by the old centre-ray test; away from either open end.
+        for y in [21, 22, 23, 40, 41, 42] {
+            let at = (y * 64 + 35) * 4;
+            assert_ne!(&plain[at..at + 3], &[255; 3]);
+            assert!(
+                plain[at..at + 3].iter().zip(&outlined[at..at + 3]).all(|(a, b)| a.abs_diff(*b) <= 2),
+                "false silhouette at (35, {y}): plain={:?}, outlined={:?}",
+                &plain[at..at + 3],
+                &outlined[at..at + 3],
+            );
+        }
+    }
+
+    #[test]
     fn selected_mesh_face_draws_as_the_copied_triangles_and_uploads_no_geometry() {
         let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
             Ok(opened) => opened,
