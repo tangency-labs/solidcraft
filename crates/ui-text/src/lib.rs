@@ -218,7 +218,9 @@ impl Catalog {
                 // Legacy dialog labels are also stable control and scenario identifiers.
                 match id.as_str() {
                     "ui.extent_type" => ids.entry("Extent Type").or_default().push(id.as_str()),
+                    "ui.extrude_extent_type_2" => ids.entry("Extent Type 2").or_default().push(id.as_str()),
                     "ui.taper_angle" => ids.entry("Taper Angle").or_default().push(id.as_str()),
+                    "ui.taper_angle_2" => ids.entry("Taper Angle 2").or_default().push(id.as_str()),
                     _ => {}
                 }
             }
