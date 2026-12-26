@@ -277,8 +277,9 @@ fn cut_from(
 #[cfg(test)]
 mod tests {
     use super::{at_the_size_asked, planned, Asked};
-    use crate::blend::{chamfer_sides, side_size, Along, ChamferSecond};
+    use crate::blend::{blend, chamfer_sides, side_size, Along, Blend, ChamferSecond, Corners};
     use crate::body::Contract;
+    use crate::session::read_body;
     use crate::{Body, BooleanOp, Error};
 
     /// A shaft of radius 2.182 and length 5 with a flat whose plane is 0.973 from its axis, the
@@ -316,16 +317,33 @@ mod tests {
         assert!(plan.cut.held, "the executives are asked first");
         let before = part.edits_now();
         // (executives that build nothing: their chamfer is read as elsewhere, and the cut made)
-        let made = at_the_size_asked(asked, |_, _| {
-            crate::session::with_body("the other edit", &part, |_, _| Ok(()))
-        });
+        let made = at_the_size_asked(
+            asked,
+            |_, _| crate::session::with_body("the other edit", &part, |_, _| Ok(())),
+            |_| (),
+        );
         assert_eq!(made, Err(Error::ChangedMeanwhile));
         assert_eq!(part.edits_now(), before + 1, "only the other edit was kept");
         assert_eq!(
-            at_the_size_asked(asked, |_, _| Ok(())),
+            at_the_size_asked(asked, |_, _| Ok(()), |_| ()),
             Ok(()),
             "with no edit it is cut"
         );
+    }
+
+    /// solidcraft#41488: an equal chamfer that ends past the middle of the flat (3 of its 3.906) is
+    /// built, and its face reported as made: the one the chamfer's middle lies on.
+    #[test]
+    fn an_equal_chamfer_past_the_middle_of_the_flat_names_the_face_it_made() {
+        let (part, edge) = shaft();
+        let count = || read_body("faces", &part, |_, b| Ok(b.face_list().len())).unwrap();
+        let faces = count();
+        let made = blend(&part, Blend::Chamfer, &[edge], &[3.0], &[], Corners::Filled).unwrap();
+        assert_eq!(count(), faces + 1);
+        assert_eq!((made.dropped, made.holes.len()), (vec![false], 0));
+        // halfway from (1.953048 - 3, 0) on the flat to the point of the shaft 3 from the edge
+        let to = crate::pick::faces(&part, &[[0.015_849_047_6, -1.434_871_914_0, 2.5]], 1e-6);
+        assert_eq!(Some(made.made), to.unwrap());
     }
 
     /// An angle outside 0 to 180 degrees is refused before anything is cut. 8.281822894658362

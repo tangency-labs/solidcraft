@@ -4282,13 +4282,11 @@ fn blend_impl_tried(
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
         Ok(None) => match sized {
-            Some(asked) => {
-                sized_cut::at_the_size_asked(asked, by_executives, |made| Blended {
-                    dropped: vec![false; edges.len()],
-                    holes: Vec::new(),
-                    made,
-                })
-            }
+            Some(asked) => sized_cut::at_the_size_asked(asked, by_executives, |made| Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            }),
             None => by_executives(body, order),
         },
     });

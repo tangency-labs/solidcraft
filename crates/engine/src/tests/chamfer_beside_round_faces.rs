@@ -43,6 +43,98 @@ fn a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked() {
     }
 }
 
+/// What an equal chamfer of `size` takes off the section of a shaft of radius `r`, its middle `c`
+/// past the flat (the smaller part kept where `c` is positive): as above, both distances the same.
+fn equal_chamfer_takes(r: f64, c: f64, size: f64) -> f64 {
+    let between = (c / r).det_acos() - (size / (2.0 * r)).det_asin();
+    size * size * between.det_sin() / 2.0 + sliver(r, size)
+}
+
+/// #41488: an equal chamfer that ends past the middle of the flat, on a shaft of which the smaller part
+/// is kept, was built as its mirror image: as far from the flat's other edge as it should be from this
+/// one, with no message. On a larger part it was refused though it fits. Now both have the size asked:
+/// below, at and past the middle of the flat and up to almost all of it, at either edge, from a
+/// shaft of radius 0.2 to one of 1500, straight and turned in space.
+#[test]
+fn an_equal_chamfer_past_the_middle_of_a_flat_on_a_shaft_is_built_at_the_size_asked() {
+    let shafts = [(13.83f64, 8.7f64, 35.67), (0.2, 0.12, 0.5), (1500.0, 900.0, 2500.0), (10.0, 1.0, 20.0), (10.0, -4.0, 20.0)];
+    for (n, (r, c, length)) in shafts.into_iter().enumerate() {
+        let x = (r * r - c * c).sqrt();
+        // half the flat's width is `x`; the first one's 19.645 is the issue's
+        for (m, size) in [0.6 * x, x, 1.2 * x, 19.645 / 10.750_762_763_6 * x, 1.98 * x].into_iter().enumerate() {
+            let side = if (n + m) % 2 == 0 { 1.0 } else { -1.0 };
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [0, c, 0], "axis": [0, 0, 1], "radius": r, "height": length, "operation": "new", "body_name": "A"}),
+            );
+            let far = 4.0 * r;
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-far, 0, -0.1 * length], "length": 2.0 * far, "width": far, "height": 1.2 * length, "operation": "cut"}),
+            );
+            let mut at = [side * x, 0.0, 0.5 * length];
+            if m % 2 == 1 {
+                // a third of a turn about the diagonal takes x to y, y to z and z to x
+                run(&mut s, "solid.move", json!({"bodies": ["A"], "axis": [1, 1, 1], "origin": [0, 0, 0], "angle": "120 deg"}));
+                at = [at[2], at[0], at[1]];
+            }
+            let before = volume(&mut s);
+            run(&mut s, "solid.chamfer", json!({"edges": [at], "distance": size}));
+            let cut = before - volume(&mut s);
+            let want = length * equal_chamfer_takes(r, c, size);
+            assert!((cut - want).abs() < 1e-6 * before, "{r}, {c}, {size} at {side}: {cut} against {want}");
+        }
+    }
+}
+
+/// A round of 0.2 on such a chamfer's edge on the flat is kept when the chamfer grows past the middle
+/// of the flat and shrinks again: the chamfer's face is the chamfer's, however it was made.
+#[test]
+fn a_round_on_an_equal_chamfers_edge_is_kept_past_the_middle_of_the_flat() {
+    let (r, c, length) = (13.83f64, 8.7f64, 20.0);
+    let x = (r * r - c * c).sqrt();
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "wide", "expression": "8 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, c, 0], "axis": [0, 0, 1], "radius": r, "height": length, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [-50, 0, -1], "length": 100, "width": 50, "height": 22, "operation": "cut"}));
+    let shaft = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges": [[x, 0, 10]], "distance": "wide"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[x - 8.0, 0, 10]], "radius": 0.2}));
+    for size in [8.0f64, 17.0, 8.0] {
+        run(&mut s, "parameters.change", json!({"name": "wide", "expression": format!("{size} mm")}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{size}: {errors:?}");
+        // the triangle under the chamfer has two sides alike
+        let turn = (PI - ((c / r).det_acos() - (size / (2.0 * r)).det_asin())) / 2.0;
+        let round = 0.2 * 0.2 * ((turn / 2.0).det_tan() - turn / 2.0);
+        let (made, want) = (volume(&mut s), shaft - length * (equal_chamfer_takes(r, c, size) + round));
+        assert!((made - want).abs() < 1e-4, "{size}: {made} against {want}");
+    }
+}
+
+/// #41488: `equal-chamfer-past-the-middle-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run
+/// --save`), is the issue's shaft, whose chamfer it built as its mirror image. The design opens as
+/// saved, the note says that it came out differently, and Undo shows the chamfer at its size.
+#[test]
+fn an_equal_chamfer_saved_by_0_73_0_as_its_mirror_image_opens_as_saved_and_says_so() {
+    let (r, c, length, size) = (13.83f64, 8.7f64, 35.67, 19.645);
+    let whole = length * (r * r * (c / r).det_acos() - c * (r * r - c * c).sqrt());
+    let right = whole - length * equal_chamfer_takes(r, c, size);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/equal-chamfer-past-the-middle-0.73.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    let saved = volume(&mut opened);
+    assert!((saved - (whole - right)).abs() < 1e-3, "kept as saved: {saved} against {}", whole - right);
+    run(&mut opened, "edit.undo", json!({}));
+    let made = volume(&mut opened);
+    assert!((made - right).abs() < 1e-3, "rebuilt: {made} against {right}");
+}
+
 /// A step after such a chamfer finds it again when the part is built anew: a round of 0.2 on the
 /// chamfer's edge on the flat, with the shaft made longer and the chamfer wider after it. The round
 /// takes off, over the whole length, what lies between its arc and the corner of the two flats.
