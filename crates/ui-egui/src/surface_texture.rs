@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use cad_values::Vec2;
-use egui::{Pos2, Rect, vec2};
+use egui::{Pos2, Rect};
 use solidcraft_engine::drawing_scene::texture as layout;
 use solidcraft_engine::geom::gdt::Standard;
 use solidcraft_engine::geom::surface_texture::{
@@ -476,11 +476,10 @@ impl Symbol {
         })
     }
 
-    /// Draws it in `rect` on screen, its box there, in `ink`.
-    pub(crate) fn paint(&self, painter: &egui::Painter, rect: Rect, ink: egui::Color32) {
-        let scale = f64::from(rect.width()) / self.size_mm.x;
+    /// Draws it in `rect` on screen, its box there at `scale` points per paper mm, in `ink`.
+    pub(crate) fn paint(&self, painter: &egui::Painter, rect: Rect, scale: f32, ink: egui::Color32) {
         if let Ok(marks) = self.marks.lock() {
-            OnScreen::at(rect.left_bottom(), scale).paint_preview(painter, &marks, Vec2::ZERO, ink);
+            OnScreen::at(rect.left_bottom(), scale.into()).paint_preview(painter, &marks, Vec2::ZERO, ink);
         }
     }
 }
@@ -511,10 +510,10 @@ pub(crate) fn ask_again(ctx: &egui::Context) {
 
 /// Where the tip of the symbol whose box is `rect` is on screen, at `scale` points per paper mm.
 pub(crate) fn tip(rect: Rect, scale: f32) -> Pos2 {
-    rect.left_bottom() + vec2(layout::TIP_MM.x as f32, -layout::TIP_MM.y as f32) * scale
+    OnScreen::at(rect.left_bottom(), scale.into()).screen(layout::TIP_MM)
 }
 
 /// The lower-left corner of the box whose symbol has its tip at `tip` ([`tip`] the other way round).
 pub(crate) fn corner(tip: Pos2, scale: f32) -> Pos2 {
-    tip - vec2(layout::TIP_MM.x as f32, -layout::TIP_MM.y as f32) * scale
+    OnScreen::at(tip, scale.into()).screen(-layout::TIP_MM)
 }

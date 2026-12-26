@@ -644,9 +644,9 @@ impl OnScreen {
     }
 
     pub(crate) fn screen(self, p: Vec2) -> Pos2 {
-        let x = f64::from(self.centre.x) + (p.x - self.target.x) * self.scale;
-        let y = f64::from(self.centre.y) - (p.y - self.target.y) * self.scale;
-        pos2(x as f32, y as f32)
+        let centre = Vec2::new(self.centre.x.into(), self.centre.y.into());
+        let at = cad_geom::label_place::shown_at(centre, self.scale, p - self.target);
+        pos2(at.x as f32, at.y as f32)
     }
 
     fn paper(self, p: Pos2) -> Vec2 {

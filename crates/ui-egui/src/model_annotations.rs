@@ -357,7 +357,7 @@ pub(crate) fn paint_box(
     }
     match layout {
         Layout::Gdt(layout) => crate::drawing_workspace::gdt::paint_layout(painter, rect, layout, ink),
-        Layout::Texture(symbol) => symbol.paint(painter, rect, ink),
+        Layout::Texture(symbol) => symbol.paint(painter, rect, scale, ink),
     }
 }
 

@@ -104,6 +104,14 @@ pub fn from_frame(origin: Vec2, dir: Vec2, local: Vec2) -> Vec2 {
     origin + dir * local.x + dir.perp() * local.y
 }
 
+/// Where the point `p` of a drawing (y up) is on a screen (y down) that shows the drawing's origin
+/// at `origin`, with `scale` screen units to one of the drawing's. With `-p` it is the way back:
+/// the origin of the drawing that shows `p` at the point given.
+#[must_use]
+pub fn shown_at(origin: Vec2, scale: f64, p: Vec2) -> Vec2 {
+    Vec2::new(origin.x + p.x * scale, origin.y - p.y * scale)
+}
+
 /// Whether `spot` (from an angle's vertex) lies in the middle of the angle that opens at
 /// direction `start` and turns counter-clockwise by `sweep` (radians): between a tenth and nine
 /// tenths of it, so a value put there reads as that angle's, not as a neighbour's or the reflex
@@ -191,6 +199,17 @@ mod tests {
 
     fn v(x: f64, y: f64) -> Vec2 {
         Vec2::new(x, y)
+    }
+
+    /// A drawing whose origin is at (100, 200) on screen, 4 screen units to one of its own: its
+    /// point (3.5, 0.5) is 14 to the right and 2 up, where y is less, and with that point there
+    /// the origin is back at (100, 200) (#36560: the tip of a symbol and the corner of its box).
+    #[test]
+    fn a_drawings_point_and_its_origin_give_each_other_on_screen() {
+        let (corner, tip) = (v(100.0, 200.0), v(3.5, 0.5));
+        assert_eq!(shown_at(corner, 4.0, tip), v(114.0, 198.0));
+        assert_eq!(shown_at(v(114.0, 198.0), 4.0, -tip), corner);
+        assert_eq!(shown_at(corner, 4.0, v(0.0, 0.0)), corner);
     }
 
     /// The middle of a 90 degree angle from +x is its own; a spot near either side, outside it,
