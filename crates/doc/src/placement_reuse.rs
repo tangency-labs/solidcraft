@@ -1326,6 +1326,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         pieces_named_before: _,
         pieces_never_asked: _,
         joins_saved_as_one: _,
+        step_digests: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
         body_name_log: _,

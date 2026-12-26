@@ -19140,9 +19140,12 @@ pub struct EdgeRef {
     pub dir: Vec3,
     pub min: Vec3,
     pub max: Vec3,
-    /// Whether this sharp edge on an imported face turned outward when picked.
+    /// Whether this sharp edge turned outward on the last matching STEP revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_convex: Option<bool>,
+    /// SHA-256 of each contributing STEP payload, in maker order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_source: Option<String>,
     /// Original edge shape in the STEP file (`Vec3::ZERO` if curved, unit line direction if
     /// straight), kept only while the source edge changed direction or between straight and curved.
     /// Unlike `dir`, this excludes later features in this design.
@@ -19150,13 +19153,51 @@ pub struct EdgeRef {
     pub step_original_dir: Option<Vec3>,
 }
 
-fn step_blend_edge<'a>(state: &'a ModelState, body: &Option<crate::BodyName>, name: &str, point: Vec3) -> Option<(&'a ModelBody, usize)> {
-    let b = match body {
+type StepTextHashes = BTreeMap<usize, (std::sync::Weak<str>, String)>;
+
+/// A changed file read on open can supply new bodies while the link still records
+/// the last explicit Update Links. Hash the text Import actually evaluated. Undo
+/// states and repeated picks share the text, so hash each allocation only once.
+#[derive(Clone, Debug, Default)]
+pub struct StepDigests(Arc<std::sync::Mutex<StepTextHashes>>);
+
+impl StepDigests {
+    fn digest(&self, step: &Arc<str>) -> String {
+        let key = step.as_ptr() as usize;
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, digest)) = cache.get(&key) {
+            return digest.clone();
+        }
+        cache.retain(|_, (text, _)| text.strong_count() > 0);
+        let digest = crate::config::payload_digest(step);
+        cache.insert(key, (Arc::downgrade(step), digest.clone()));
+        digest
+    }
+}
+
+fn step_blend_body<'a>(state: &'a ModelState, body: &Option<crate::BodyName>, name: &str, point: Vec3) -> Option<&'a ModelBody> {
+    match body {
         Some(n) => state.body(n),
         None => state.bodies.get(named_body(state, name, point, &[])?),
-    }?;
+    }
+}
+
+fn step_blend_edge<'a>(state: &'a ModelState, body: &Option<crate::BodyName>, name: &str, point: Vec3) -> Option<(&'a ModelBody, usize)> {
+    let b = step_blend_body(state, body, name, point)?;
     let hit = crate::naming::locate_edge(b, name, point).ok()?;
     Some((b, hit.edge))
+}
+
+/// A split edge still has one saved turn. Renew it only if every piece agrees.
+fn step_blend_turn(b: &ModelBody, name: &str, point: Vec3, query: &kernel::query::Query<'_>) -> Option<bool> {
+    let turn = |edge| crate::name_lookup::corner_convex_with(query, b, edge);
+    if let Ok(hit) = crate::name_lookup::locate_rounded_edge(b, name, point) {
+        return turn(hit.edge);
+    }
+    let pieces = crate::name_lookup::recover_split_edge(b, name, point)?;
+    let (first, rest) = pieces.split_first()?;
+    let convex = turn(first.edge)?;
+    rest.iter().all(|hit| turn(hit.edge) == Some(convex)).then_some(convex)
 }
 
 impl Document {
@@ -19164,10 +19205,7 @@ impl Document {
     /// without linked bodies can open directly on a different revision of the STEP file.
     pub fn blend_references(&self, st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> (Vec<EdgeRef>, Vec<String>) {
         let names = edge_names_for(st, body, pts);
-        let imports = self.step_import_ids();
-        let refs = edge_refs_for(st, body, pts, |i| {
-            !imports.is_empty() && names.get(i).is_some_and(|name| edge_maker_ids(name).iter().any(|id| imports.contains(id)))
-        });
+        let refs = edge_refs_for(st, body, pts, |i| names.get(i).and_then(|name| self.step_source(name)));
         (refs, names)
     }
 
@@ -19179,7 +19217,6 @@ impl Document {
             return self.blend_references(st, body, pts).0;
         };
         let Ok(bb) = b.body.exact_bounds() else { return Vec::new() };
-        let imports = self.step_import_ids();
         let query = std::cell::OnceCell::new();
         pts.iter()
             .enumerate()
@@ -19191,17 +19228,60 @@ impl Document {
                     kernel::blend_edges(&b.body, std::slice::from_ref(&p)).ok().and_then(|e| e.first().copied())
                 };
                 let dir = edge.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
-                let on_import = !imports.is_empty() && edge_maker_ids(name).iter().any(|id| imports.contains(id));
+                let step_source = self.step_source(name);
                 let step_convex = edge
-                    .filter(|_| on_import)
+                    .filter(|_| step_source.is_some())
                     .and_then(|e| crate::name_lookup::corner_convex_with(query.get_or_init(|| kernel::query::Query::of(&b.body)), b, e));
-                EdgeRef { dir, min: bb.min, max: bb.max, step_convex, step_original_dir: None }
+                EdgeRef { dir, min: bb.min, max: bb.max, step_convex, step_source, step_original_dir: None }
             })
             .collect()
     }
 
-    fn step_import_ids(&self) -> std::collections::HashSet<u64> {
-        self.features.iter().filter(|f| matches!(f.kind, FeatureKind::Import { .. }) && f.link_faces.is_empty()).map(|f| f.id).collect()
+    fn step_source(&self, name: &str) -> Option<String> {
+        let mut source = String::new();
+        for id in edge_maker_ids(name) {
+            if let Some(Feature { kind: FeatureKind::Import { step, records: None, .. }, link_faces, .. }) = self.feature(id)
+                && link_faces.is_empty()
+                && !step.is_empty()
+            {
+                source.push_str(&self.step_digests.digest(step));
+            }
+        }
+        (!source.is_empty()).then_some(source)
+    }
+
+    /// Pin the turn on the body just before a successful blend. A local Combine
+    /// edit may have reversed it. A matching STEP update (including on open)
+    /// makes this revision the baseline for subsequent local edits.
+    pub fn renewed_step_corners(&self, model: &Model, f: &Feature) -> Option<Vec<EdgeRef>> {
+        let (edges, body) = match &f.kind {
+            FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
+            _ => return None,
+        };
+        let before = std::cell::OnceCell::new();
+        let mut renewed = None;
+        let mut queries = BTreeMap::new();
+        for (i, ((r, name), p)) in f.edge_refs.iter().zip(&f.edge_names).zip(edges).enumerate() {
+            if r.step_convex.is_none() || !in_ref_box(r, p.0) {
+                continue;
+            }
+            let state = before.get_or_init(|| model.state_before(f.id));
+            let Some(b) = step_blend_body(state, body, name, p.0) else { continue };
+            let query = queries.entry(&b.name).or_insert_with(|| kernel::query::Query::of(&b.body));
+            let Some(convex) = step_blend_turn(b, name, p.0, query) else { continue };
+            let Some(source) = self.step_source(name) else { continue };
+            let changed = r.step_source.as_ref() != Some(&source);
+            // Across revisions only accept the saved turn. On the same revision
+            // only a change in turn needs recording.
+            if changed != (r.step_convex == Some(convex)) {
+                continue;
+            }
+            if let Some(next) = renewed.get_or_insert_with(|| f.edge_refs.clone()).get_mut(i) {
+                next.step_convex = Some(convex);
+                next.step_source = Some(source);
+            }
+        }
+        renewed
     }
 
     /// Compare the same face pair immediately after Import on both revisions.
@@ -19247,13 +19327,14 @@ impl Document {
     /// imported face at the corner and put it on a different body. Keep a known turn
     /// across updates, even if an intervening version lost the edge altogether.
     pub fn remember_step_corners(&mut self, import: u64, model: &Model, imported: &ModelState) {
-        for f in &mut self.features {
+        let mut backfill = Vec::new();
+        for f in &self.features {
             let (edges, body) = match &f.kind {
                 FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
                 _ => continue,
             };
             let mut before = None;
-            for ((r, name), p) in f.edge_refs.iter_mut().zip(&f.edge_names).zip(edges) {
+            for (i, ((r, name), p)) in f.edge_refs.iter().zip(&f.edge_names).zip(edges).enumerate() {
                 if r.step_convex.is_some() || !edge_maker_ids(name).contains(&import) || !in_ref_box(r, p.0) {
                     continue;
                 }
@@ -19263,7 +19344,15 @@ impl Document {
                 };
                 // Only fall back for a missing edge. A smooth join has no sharp turn to save.
                 let state = before.get_or_insert_with(|| model.state_before(f.id));
-                r.step_convex = corner(state).or_else(|| corner(imported)).flatten();
+                if let Some(turn) = corner(state).or_else(|| corner(imported)).flatten() {
+                    backfill.push((f.id, i, turn, self.step_source(name)));
+                }
+            }
+        }
+        for (id, i, turn, source) in backfill {
+            if let Some(r) = self.feature_mut(id).and_then(|f| f.edge_refs.get_mut(i)) {
+                r.step_convex = Some(turn);
+                r.step_source = source;
             }
         }
     }
@@ -19288,10 +19377,10 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// mesh, so a reference does not change with the tessellation. Empty when a body's box cannot be
 /// measured. For new picks use [`Document::blend_references`] to include imported corners.
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
-    edge_refs_for(st, body, pts, |_| false)
+    edge_refs_for(st, body, pts, |_| None)
 }
 
-fn edge_refs_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3], on_import: impl Fn(usize) -> bool) -> Vec<EdgeRef> {
+fn edge_refs_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3], source: impl Fn(usize) -> Option<String>) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
     let mut out: Vec<Option<EdgeRef>> = vec![None; pts.len()];
     let mut done: Vec<usize> = Vec::new();
@@ -19314,10 +19403,11 @@ fn edge_refs_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3], 
         for (i, e) in idx.into_iter().zip(edges) {
             let dir = e.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
             if let Some(slot) = out.get_mut(i) {
+                let step_source = source(i);
                 let step_convex = e
-                    .filter(|_| on_import(i))
+                    .filter(|_| step_source.is_some())
                     .and_then(|edge| crate::name_lookup::corner_convex_with(query.get_or_init(|| kernel::query::Query::of(&b.body)), b, edge));
-                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max, step_convex, step_original_dir: None });
+                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max, step_convex, step_source, step_original_dir: None });
             }
         }
     }
@@ -20025,7 +20115,7 @@ pub(crate) fn blend_edges_on(
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
     let mut found_by_name: Option<Vec<Option<usize>>> = None;
-    let query = std::cell::OnceCell::new();
+    let query = BlendQuery { doc, body: mb, query: std::cell::OnceCell::new() };
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -20067,7 +20157,7 @@ pub(crate) fn blend_edges_on(
         // not show the body unmoved where an earlier feature places it whole.
         let unmoved = moved_since == Some(false) && !placed;
         let dir = f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir);
-        let same_corner = |edge| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner_with(&query, mb, edge, r));
+        let same_corner = |edge| query.same_corner(f, i, edge);
         let at_pick = |name: &str, found: Option<usize>| {
             let m = mb.mesh();
             crate::name_lookup::retied_edge(mb, &m, name, found, p)
@@ -20231,6 +20321,20 @@ fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a
     edges.iter().enumerate().filter_map(|(i, p)| trusted_edge_name(f, i, p.0)).collect()
 }
 
+struct BlendQuery<'a> {
+    doc: &'a Document,
+    body: &'a ModelBody,
+    query: std::cell::OnceCell<kernel::query::Query<'a>>,
+}
+
+impl BlendQuery<'_> {
+    fn same_corner(&self, f: &Feature, i: usize, edge: usize) -> bool {
+        let Some(r) = f.edge_refs.get(i).filter(|r| r.step_convex.is_some()) else { return true };
+        let source = f.edge_names.get(i).and_then(|name| self.doc.step_source(name));
+        crate::name_lookup::same_step_corner_with(&self.query, self.body, edge, r, source.as_deref())
+    }
+}
+
 fn locate_blend_edge<'a>(
     mb: &'a ModelBody,
     f: &Feature,
@@ -20238,23 +20342,17 @@ fn locate_blend_edge<'a>(
     i: usize,
     name: &str,
     p: Vec3,
-    query: &std::cell::OnceCell<kernel::query::Query<'a>>,
+    query: &BlendQuery<'a>,
 ) -> Option<crate::naming::EdgeHit> {
     crate::name_lookup::locate_rounded_edge(mb, name, p)
         .or_else(|miss| crate::name_lookup::recover_complete_round_rim(mb, name, p, &trusted_blend_names(f, edges)).ok_or(miss))
         .ok()
-        .filter(|hit| f.edge_refs.get(i).is_none_or(|r| crate::name_lookup::same_step_corner_with(query, mb, hit.edge, r)))
+        .filter(|hit| query.same_corner(f, i, hit.edge))
 }
 
 /// The edge each of blend `f`'s edges `idx` (picked at `edges`) finds on body `mb` by its stored
 /// name, in the order of `idx`; `None` where the edge has no trusted name or its name finds nothing.
-fn named_blend_edges<'a>(
-    mb: &'a ModelBody,
-    f: &Feature,
-    edges: &[crate::Position],
-    idx: &[usize],
-    query: &std::cell::OnceCell<kernel::query::Query<'a>>,
-) -> Vec<Option<usize>> {
+fn named_blend_edges<'a>(mb: &'a ModelBody, f: &Feature, edges: &[crate::Position], idx: &[usize], query: &BlendQuery<'a>) -> Vec<Option<usize>> {
     idx.iter()
         .map(|&j| {
             let q = edges.get(j)?.0;
@@ -20276,7 +20374,7 @@ fn replaced_blend_edge<'a>(
     i: usize,
     replaced: &[usize],
     named: &mut Option<Vec<Option<usize>>>,
-    query: &std::cell::OnceCell<kernel::query::Query<'a>>,
+    query: &BlendQuery<'a>,
 ) -> Option<crate::naming::EdgeHit> {
     let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
@@ -20287,17 +20385,18 @@ fn replaced_blend_edge<'a>(
     let found = named.get_or_insert_with(|| named_blend_edges(mb, f, edges, idx, query));
     let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
     taken.extend_from_slice(replaced);
-    crate::naming::successor_edge(mb, name, p, reference, &taken)
+    let source = reference.step_convex.and_then(|_| query.doc.step_source(name));
+    crate::naming::successor_edge(mb, name, p, reference, source.as_deref(), &taken)
 }
 
 /// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it
 /// does: the named edge, or, when the name finds nothing although both its faces are still
 /// there, the edge that took its place. An edit dialog shows that edge rather than whatever the
 /// stale pick now lies on (a corner where three edges meet, or another edge). `None`: not by name.
-pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
+pub fn blend_edge_by_name(doc: &Document, mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
     let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
-    let query = std::cell::OnceCell::new();
+    let query = BlendQuery { doc, body: mb, query: std::cell::OnceCell::new() };
     if let Some(hit) = locate_blend_edge(mb, f, edges, i, name, p, &query) {
         return Some(hit);
     }
@@ -43807,7 +43906,14 @@ mod chain_tests {
             overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let last = doc.add_feature(chamfer, None).unwrap();
-        let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0), step_convex: None, step_original_dir: None };
+        let saved = EdgeRef {
+            dir: Vec3::X,
+            min: Vec3::ZERO,
+            max: Vec3::new(40.0, 40.0, 10.0),
+            step_convex: None,
+            step_source: None,
+            step_original_dir: None,
+        };
         doc.feature_mut(last).unwrap().edge_refs = vec![saved.clone(), saved];
         doc.change_param("w", "60", Some("mm"), None).unwrap();
         let mut m = Model::new();
@@ -45864,8 +45970,14 @@ mod blend_reference_hardening_tests {
         assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], true, &mut warn, &mut Vec::new()).is_err());
 
         // An EdgeRef recorded on a disjoint body at x = 500..540 must not remap onto x = 0..40.
-        let disjoint =
-            EdgeRef { dir: Vec3::Y, min: Vec3::new(500.0, 0.0, 0.0), max: Vec3::new(540.0, 30.0, 10.0), step_convex: None, step_original_dir: None };
+        let disjoint = EdgeRef {
+            dir: Vec3::Y,
+            min: Vec3::new(500.0, 0.0, 0.0),
+            max: Vec3::new(540.0, 30.0, 10.0),
+            step_convex: None,
+            step_source: None,
+            step_original_dir: None,
+        };
         assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], false, &mut warn, &mut Vec::new()).is_err());
         assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], true, &mut warn, &mut Vec::new()).is_err());
 

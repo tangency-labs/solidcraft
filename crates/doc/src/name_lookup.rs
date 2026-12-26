@@ -1888,22 +1888,28 @@ pub(crate) fn corner_convex(b: &ModelBody, edge: usize) -> Option<bool> {
 }
 
 /// STEP face numbers can be reused even for a different pair of faces that meet.
-/// A surviving corner can lean, rotate, or change between curved and straight. Only its
-/// turn distinguishes it from a different corner here.
+/// Only compare turns across source revisions. Within the same file a Combine edit
+/// can legitimately turn the same named corner inside out. A turn saved without a
+/// revision still needs verification before we can trust it on this file.
+fn step_turn_to_check(reference: &crate::EdgeRef, source: Option<&str>) -> Option<bool> {
+    reference.step_convex.filter(|_| source.is_none() || source != reference.step_source.as_deref())
+}
+
 pub(crate) fn same_step_corner_with<'a>(
     query: &std::cell::OnceCell<solidcraft_kernel::query::Query<'a>>,
     b: &'a ModelBody,
     edge: usize,
     reference: &crate::EdgeRef,
+    source: Option<&str>,
 ) -> bool {
-    reference
-        .step_convex
+    step_turn_to_check(reference, source)
         .is_none_or(|convex| corner_convex_with(query.get_or_init(|| solidcraft_kernel::query::Query::of(&b.body)), b, edge) == Some(convex))
 }
 
 /// Single-edge convenience wrapper around [`same_step_corner_with`].
+#[cfg(test)]
 pub(crate) fn same_step_corner(b: &ModelBody, edge: usize, reference: &crate::EdgeRef) -> bool {
-    same_step_corner_with(&std::cell::OnceCell::new(), b, edge, reference)
+    same_step_corner_with(&std::cell::OnceCell::new(), b, edge, reference, None)
 }
 
 /// The edge that took the place of a stored edge name's edge once that edge is gone although
@@ -1919,7 +1925,7 @@ pub(crate) fn same_step_corner(b: &ModelBody, edge: usize, reference: &crate::Ed
 /// (that is [`renamed_edge`]'s), two faces that still meet somewhere (a split edge's pieces), or an
 /// edge another feature covered: never an edge against another feature's face. Never a seam where
 /// a round meets a wall tangent (#775). The caller says the name moved.
-pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, reference: &crate::EdgeRef, taken: &[usize]) -> Option<EdgeHit> {
+pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, reference: &crate::EdgeRef, source: Option<&str>, taken: &[usize]) -> Option<EdgeHit> {
     let dir = reference.dir;
     // A curved edge's `dir` is zero, which is parallel to nothing, not even itself.
     let parallel = |a: Vec3, b: Vec3| cad_geom::affine::directions_parallel(a.into(), b.into(), 1e-3);
@@ -1982,9 +1988,11 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, reference: &crate::
         }
     }
     let (_, i) = best?;
-    // An Import made every face of its body. Sharing that maker alone says nothing
-    // about a replacement edge. Only follow a renumbered crease at the original pick.
-    if reference.step_convex.is_some() && (exact_edge_through(b, near) != Some(i) || !same_step_corner(b, i, reference)) {
+    // Across STEP revisions the same Import can make entirely different faces.
+    // Only follow a renumbered crease at the original pick with the same turn.
+    if let Some(convex) = step_turn_to_check(reference, source)
+        && (exact_edge_through(b, near) != Some(i) || corner_convex(b, i) != Some(convex))
+    {
         return None;
     }
     let point = solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()?;
@@ -4982,6 +4990,15 @@ mod tests {
         let pick = Vec3::new(62., 0., 10.);
         let pieces = recover_split_edge(&body, name, pick).unwrap();
         let mut doc = crate::Document::default();
+        let import = FeatureKind::Import {
+            file: "chain.step".into(),
+            step: "updated".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        assert_eq!(doc.add_feature(import, None).unwrap(), 1);
         let edges = vec![crate::Position(pick)];
         let chamfer = FeatureKind::Chamfer {
             edges: edges.clone(),
@@ -4999,24 +5016,38 @@ mod tests {
         let f = doc.feature_mut(id).unwrap();
         f.edge_names = vec![name.into()];
         let dir = solidcraft_kernel::datum::edge_line(&body.body, pieces[0].edge).unwrap().1;
-        f.edge_refs = vec![crate::EdgeRef { dir, min: Vec3::ZERO, max: pick, step_convex: None, step_original_dir: None }];
+        f.edge_refs = vec![crate::EdgeRef { dir, min: Vec3::ZERO, max: pick, step_convex: None, step_source: None, step_original_dir: None }];
         let resolve =
             |doc: &crate::Document| crate::eval::blend_edges_on(doc, &body, doc.feature(id).unwrap(), &edges, &[0], false, true, true).unwrap();
         assert_eq!(resolve(&doc).points.len(), 2);
         // Both pieces still turn outward, even though the second runs at right angles.
         let reference = &mut doc.feature_mut(id).unwrap().edge_refs[0];
         reference.step_convex = Some(true);
+        reference.step_source = Some(crate::config::payload_digest("original"));
         assert!(pieces.iter().all(|hit| same_step_corner(&body, hit.edge, reference)));
         assert_eq!(resolve(&doc).points.len(), 2);
+        let mut state = crate::ModelState::default();
+        state.bodies.push(body.clone());
+        let model = crate::Model::showing(&doc, Arc::new(state));
+        let renewed = doc.renewed_step_corners(&model, doc.feature(id).unwrap()).unwrap();
+        assert_eq!(renewed[0].step_source, Some(crate::config::payload_digest("updated")));
         doc.feature_mut(id).unwrap().edge_refs[0].step_convex = Some(false);
         assert_eq!(resolve(&doc).lost, [0]);
+        assert!(doc.renewed_step_corners(&model, doc.feature(id).unwrap()).is_none());
     }
 
     #[test]
     fn a_curved_step_pick_accepts_a_straight_edge_of_the_same_turn() {
         let body = open_chain();
         let edge = recover_split_edge(&body, "F1:top|F2:side", Vec3::new(10., 3., 4.)).unwrap()[0].edge;
-        let rim = crate::EdgeRef { dir: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::new(10., 6., 4.), step_convex: Some(true), step_original_dir: None };
+        let rim = crate::EdgeRef {
+            dir: Vec3::ZERO,
+            min: Vec3::ZERO,
+            max: Vec3::new(10., 6., 4.),
+            step_convex: Some(true),
+            step_source: None,
+            step_original_dir: None,
+        };
         assert_eq!(corner_convex(&body, edge), Some(true));
         assert!(same_step_corner(&body, edge, &rim));
         let opposite = crate::EdgeRef { step_convex: Some(false), ..rim };
