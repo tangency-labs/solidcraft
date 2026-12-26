@@ -21704,6 +21704,9 @@ mod tests {
         let before = resolves();
         for _ in 0..3 {
             assert!(highlight_opaque(&h.app, &b, &None));
+        }
+        assert_eq!(resolves(), before + 1, "highlight_opaque reads the resolved looks");
+        for _ in 0..3 {
             assert!(has_face_looks(&h.app, &b));
         }
         assert_eq!(resolves(), before + 1);
