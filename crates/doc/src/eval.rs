@@ -15677,13 +15677,12 @@ fn loft_sections_to_point(
     for sec in profiles {
         let ss = require_sketch(doc, st, sec.sketch.0, "sketch")?;
         let ss = sketch_in_feature_frame(doc, ss, f.component)?;
-        let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, &sec.profiles)?);
-        let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
-        refuse_loft_holes(r)?;
+        let r = loft_section_region(&ss, &sec.profiles)?;
+        refuse_loft_holes(&r)?;
         joins.extend(surface::section_joins(&ss, &r.outer.segs));
         secs.push((ss.plane, r.outer.clone()));
         if base.is_none() {
-            base = Some((ss.clone(), r.clone()));
+            base = Some((ss, r));
         }
     }
     let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
@@ -15702,6 +15701,41 @@ fn loft_sections_to_point(
     };
     let body = kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
+}
+
+/// The one region a loft section's pick `sel` comes to in its sketch `ss`, its profiles merged.
+fn loft_section_region(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Region2> {
+    let mut regions = solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?).into_iter();
+    match (regions.next(), regions.next()) {
+        (Some(region), None) => Ok(region),
+        _ => Err(DocError::Invalid("each loft section must be one profile".into())),
+    }
+}
+
+/// Whether lofts `a` and `b` in `component` (two versions of one) go through the same sections in
+/// the same order: each pair picked in the same words, or picks of one sketch that come to the
+/// same outline there, read from `st`, the model before the loft, as the loft reads them. A whole
+/// sketch, its profile by index and that profile's curves are then one section. A pick that can't
+/// be read is only the same as itself.
+pub fn same_loft_sections(doc: &Document, st: &ModelState, component: u64, a: &FeatureKind, b: &FeatureKind) -> bool {
+    match (a, b) {
+        (FeatureKind::Loft { sections: a, .. }, FeatureKind::Loft { sections: b, .. }) => {
+            let outline = |sec: &crate::LoftSection| {
+                let ss = require_sketch(doc, st, sec.sketch.0, "sketch").ok()?;
+                loft_section_region(ss, &sec.profiles).ok()
+            };
+            let same = |a: &crate::LoftSection, b: &crate::LoftSection| {
+                let profiles = a.sketch == b.sketch && a.point.is_none() && b.point.is_none();
+                a == b || (profiles && outline(a).is_some_and(|r| outline(b) == Some(r)))
+            };
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (
+            FeatureKind::SurfaceLoft { sections: a, omit_construction: omit_a, .. },
+            FeatureKind::SurfaceLoft { sections: b, omit_construction: omit_b, .. },
+        ) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| surface::same_sheet_section(doc, st, component, (a, *omit_a), (b, *omit_b))),
+        _ => false,
+    }
 }
 
 /// Collapsing the outline and its holes onto one apex cannot make a manifold solid.
@@ -26073,12 +26107,11 @@ fn feature_tools_with_constructor(
                     loop_ids.push(Some(ids));
                     continue;
                 }
-                let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
-                let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+                let r = loft_section_region(ss, &sec.profiles)?;
                 for lp in std::iter::once(&r.outer).chain(&r.holes) {
                     joins.extend(surface::section_joins(ss, &lp.segs));
                 }
-                secs.push((ss.plane, r.clone()));
+                secs.push((ss.plane, r));
                 sketches.push(ss);
                 loop_ids.push(None);
             }

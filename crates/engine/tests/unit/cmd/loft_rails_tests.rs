@@ -438,6 +438,242 @@ fn four_corner_rails_make_a_frustum_and_are_an_edit() {
     assert!(s.execute("timeline.edit", &json!({"feature": "Railed", "set": {"rails": stored(&seventeen)}})).is_err());
 }
 
+/// Whether the loft named `Loft` is marked as leaning off its rails, as an older version made it.
+fn leans(s: &Session) -> bool {
+    matches!(s.doc.find_feature("Loft").unwrap().kind, FeatureKind::Loft { rails_leaning: true, .. })
+}
+
+/// The loft `Loft` (body `Hull`) through closed outlines on the four corners (w, -h), (w, h),
+/// (-w, h) and (-w, -h) of each section (name, plane origin, x axis, w, h), drawn as lines or as
+/// one closed spline, along three 3D splines through `rails`; marked as a design that an older
+/// version saved is on opening. Gives the command's parameters without its name.
+fn leaning_hull(s: &mut Session, sections: &[(&str, [f64; 3], [f64; 3], f64, f64)], spline: bool, rails: [Vec<[f64; 3]>; 3]) -> Value {
+    for (name, origin, x_dir, w, h) in sections {
+        run(s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": [0, 1, 0]}}));
+        if spline {
+            run(s, "sketch.spline.fit_point", json!({"points": [[w, -h], [w, h], [-w, h], [-w, -h]], "periodic": true}));
+        } else {
+            run(s, "sketch.line", json!({"points": [[w, -h], [w, h], [-w, h], [-w, -h], [w, -h]]}));
+        }
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Rails"}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    let rails: Vec<Value> =
+        rails.iter().map(|points| json!({"sketch": "Rails", "curves": run(s, "sketch.spline3d", json!({ "points": points }))["curves"]})).collect();
+    run(s, "sketch.finish", json!({}));
+    let whole: Vec<Value> = sections.iter().map(|(name, ..)| json!({ "sketch": name })).collect();
+    let params = json!({"sections": whole, "rails": rails, "operation": "new", "body_name": "Hull"});
+    let mut named = params.clone();
+    named["name"] = json!("Loft");
+    run(s, "solid.loft", named);
+    run(s, "timeline.edit", json!({"feature": "Loft", "set": {"rails_leaning": true}}));
+    assert!(leans(s));
+    params
+}
+
+/// The three straight rails up the corners (w, -h), (w, h) and (-w, h) of a taper from w = h = 10
+/// at z = 0 to 6 at z = 20.
+fn taper_rails() -> [Vec<[f64; 3]>; 3] {
+    [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|[x, y]| [(10.0, 0.0), (8.0, 10.0), (6.0, 20.0)].map(|(w, z)| [w * x, w * y, z]).to_vec())
+}
+
+const TAPER: [(&str, [f64; 3], [f64; 3], f64, f64); 2] =
+    [("Big", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0, 10.0), ("Small", [0.0, 0.0, 20.0], [1.0, 0.0, 0.0], 6.0, 6.0)];
+
+/// #38405: a loft an older version left leaning off its rails was made anew by a redefine that sent
+/// its whole-sketch sections back as the sketches' profile, by index or by its curves. Those are
+/// the same outlines, so it keeps its shape and says nothing. The hull of the report, its bottom
+/// tilted, is 29128.5307 mm3 as 0.69.0 made it and 29081.1178 on its rails (measured, reported
+/// there: walls bent along rails have no closed form).
+#[test]
+fn a_leaning_loft_keeps_its_shape_when_its_sections_are_picked_another_way() {
+    let mut s = crate::session();
+    let sections = [
+        ("Bottom", [0.0, 0.0, 0.0], [0.8, 0.0, 0.6], 20.0, 10.0),
+        ("Middle", [0.0, 0.0, 40.0], [1.0, 0.0, 0.0], 12.0, 8.0),
+        ("Top", [0.0, 0.0, 70.0], [1.0, 0.0, 0.0], 8.0, 6.0),
+    ];
+    let rail = |x: f64, y: f64| vec![[16.0 * x, 10.0 * y, 12.0 * x], [12.0 * x, 8.0 * y, 40.0], [8.0 * x, 6.0 * y, 70.0]];
+    let mut params = leaning_hull(&mut s, &sections, false, [rail(1.0, -1.0), rail(1.0, 1.0), rail(-1.0, 1.0)]);
+    let saved = 29128.5307;
+    assert!((measure(&s, "Hull").volume - saved).abs() < 1e-6 * saved, "{}", measure(&s, "Hull").volume);
+    params["sections"] = json!(["Bottom", "Middle", "Top"].map(|name| json!({"sketch": name, "profiles": [0]})));
+    let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "solid.loft", "params": params}));
+    assert!(leans(&s) && said.get("note").is_none(), "{said}");
+    assert!((measure(&s, "Hull").volume - saved).abs() < 1e-6 * saved, "{}", measure(&s, "Hull").volume);
+
+    // One closed spline a section, picked by its index and by its curve.
+    let mut s = crate::session();
+    let mut params = leaning_hull(&mut s, &TAPER, true, taper_rails());
+    let saved = measure(&s, "Hull").volume;
+    for pick in [json!([0]), json!([["s1"]])] {
+        params["sections"] = json!(["Big", "Small"].map(|name| json!({"sketch": name, "profiles": pick})));
+        let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "solid.loft", "params": params}));
+        assert!(leans(&s) && said.get("note").is_none(), "{pick}: {said}");
+        assert!((measure(&s, "Hull").volume - saved).abs() < 1e-9 * saved, "{pick}: {} was {saved}", measure(&s, "Hull").volume);
+    }
+}
+
+/// Sections that do change drop the mark, and the redefine says so: here the two squares the other
+/// way round, still the frustum 20/3 (20^2 + 12^2 + 20 * 12) = 15680/3.
+#[test]
+fn a_leaning_loft_with_other_sections_is_made_on_its_rails() {
+    let mut s = crate::session();
+    let mut params = leaning_hull(&mut s, &TAPER, false, taper_rails());
+    params["sections"] = json!([{"sketch": "Small", "profiles": [0]}, {"sketch": "Big", "profiles": [0]}]);
+    let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "solid.loft", "params": params}));
+    assert!(!leans(&s), "its sections changed places");
+    assert!(said["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{said}");
+    let (volume, want) = (measure(&s, "Hull").volume, 15680.0 / 3.0);
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume} vs {want}");
+}
+
+/// What counts as the same sections, for a solid and a surface loft: a square a line cuts in two is
+/// the whole sketch or both its profiles, and neither half alone, nor is one half the other. One
+/// section fewer, or the sections in another order, are other sections.
+#[test]
+fn loft_sections_are_compared_by_their_outlines() {
+    use solidcraft_doc::ProfileSel;
+    let mut s = crate::session();
+    for (name, z, w) in [("Cut", 0, 10), ("Top", 20, 6)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[w, -w], [w, w], [-w, w], [-w, -w], [w, -w]]}));
+        if name == "Cut" {
+            run(&mut s, "sketch.line", json!({"points": [[4, -10], [4, 10]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Cut"}, {"sketch": "Top"}], "operation": "new", "body_name": "Solid", "name": "Solid"}));
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Cut"}, {"sketch": "Top"}], "body_name": "Sheet", "name": "Sheet"}));
+    let st = s.model.state();
+    for name in ["Solid", "Sheet"] {
+        let f = s.doc.find_feature(name).unwrap();
+        // The loft with profiles `pick` of the cut square for its first section.
+        let with = |pick: &[usize]| {
+            let mut kind = f.kind.clone();
+            let picked = ProfileSel::Indices { indices: pick.to_vec() };
+            match &mut kind {
+                FeatureKind::Loft { sections, .. } => sections[0].profiles = picked,
+                FeatureKind::SurfaceLoft { sections, .. } => sections[0].profiles = Some(picked),
+                _ => panic!("{name} is a loft"),
+            }
+            kind
+        };
+        let same = |a: &FeatureKind, b: &FeatureKind| solidcraft_doc::same_loft_sections(&s.doc, &st, f.component, a, b);
+        assert!(same(&f.kind, &with(&[0, 1])), "{name}: both profiles are the whole sketch");
+        assert!(!same(&f.kind, &with(&[0])) && !same(&f.kind, &with(&[1])), "{name}: one profile fewer");
+        assert!(!same(&with(&[0]), &with(&[1])), "{name}: another profile");
+        let (mut turned, mut fewer) = (f.kind.clone(), f.kind.clone());
+        for (kind, turn) in [(&mut turned, true), (&mut fewer, false)] {
+            match kind {
+                FeatureKind::Loft { sections, .. } if turn => sections.reverse(),
+                FeatureKind::SurfaceLoft { sections, .. } if turn => sections.reverse(),
+                FeatureKind::Loft { sections, .. } => sections.truncate(1),
+                FeatureKind::SurfaceLoft { sections, .. } => sections.truncate(1),
+                _ => panic!("{name} is a loft"),
+            }
+        }
+        assert!(!same(&f.kind, &turned) && !same(&f.kind, &fewer), "{name}: another order, one section fewer");
+    }
+}
+
+/// An older surface loft that builds a construction curve (`omit_construction` false) keeps its
+/// shape when its sections are picked again, in another order and without a word about that choice.
+/// Told to leave the curve out, it is another loft, also with the very same picks. The sections are
+/// three sides of the taper's squares, the third a construction line, so each wall is a trapezoid
+/// of (20 + 12) / 2 * sqrt(20^2 + 4^2) mm2.
+#[test]
+fn a_leaning_surface_loft_keeps_its_construction_curves_when_picked_again() {
+    let mut s = crate::session();
+    for (name, origin, _, w, h) in TAPER {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        for (id, from, to) in [("r", [w, -h], [w, h]), ("t", [w, h], [-w, h]), ("l", [-w, h], [-w, -h])] {
+            run(&mut s, "sketch.line", json!({"points": [from, to], "ids": [id]}));
+        }
+        run(&mut s, "sketch.construction", json!({"curves": ["l"], "value": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let rails: Vec<Value> = taper_rails()
+        .iter()
+        .map(|points| json!({"sketch": "Rails", "curves": run(&mut s, "sketch.spline3d", json!({ "points": points }))["curves"]}))
+        .collect();
+    run(&mut s, "sketch.finish", json!({}));
+    let picked = |curves: Value| json!(["Big", "Small"].map(|name| json!({"sketch": name, "curves": curves})));
+    let mut params = json!({"sections": picked(json!(["r", "t", "l"])), "rails": rails, "body_name": "Hull"});
+    let mut first = params.clone();
+    first["name"] = json!("Loft");
+    first["omit_construction"] = json!(false);
+    run(&mut s, "surface.loft", first);
+    run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"rails_leaning": true}}));
+    let leans = |s: &Session| matches!(s.doc.find_feature("Loft").unwrap().kind, FeatureKind::SurfaceLoft { rails_leaning: true, .. });
+    let wall = 16.0 * 416.0_f64.sqrt();
+    let walls = |s: &Session| measure(s, "Hull").area / wall;
+    assert!(leans(&s) && (walls(&s) - 3.0).abs() < 1e-3, "{}", walls(&s));
+
+    params["sections"] = picked(json!(["t", "l", "r"]));
+    let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params}));
+    assert!(leans(&s) && said.get("note").is_none(), "{said}");
+    assert!((walls(&s) - 3.0).abs() < 1e-3, "{}", walls(&s));
+
+    params["omit_construction"] = json!(true);
+    let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params}));
+    assert!(!leans(&s), "its outline lost a side");
+    assert!(said["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{said}");
+    assert!((walls(&s) - 2.0).abs() < 1e-3, "{}", walls(&s));
+}
+
+/// Two versions of a surface loft are compared each with its own `omit_construction`, for a
+/// section in a plane and for one through a 3D curve: a construction line counts only in the
+/// version that builds it.
+#[test]
+fn surface_loft_sections_are_compared_with_their_own_construction_choice() {
+    let mut s = crate::session();
+    // the line or curve each section is drawn with, before its construction line `c`
+    let mut drawn = Vec::new();
+    for (name, z) in [("Flat", 0), ("Space", 10)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        let made = if name == "Flat" {
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))
+        } else {
+            run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+            run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 10], [5, 0, 13], [10, 0, 10]]}))
+        };
+        drawn.push(made["curves"][0].as_str().unwrap().to_owned());
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [16, 0]], "ids": ["c"]}));
+        run(&mut s, "sketch.construction", json!({"curves": ["c"], "value": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let both = json!([{"sketch": "Flat", "curves": [drawn[0], "c"]}, {"sketch": "Space", "curves": [drawn[1], "c"]}]);
+    run(&mut s, "surface.loft", json!({"sections": both, "omit_construction": false, "body_name": "Sheet", "name": "Sheet"}));
+    let st = s.model.state();
+    let f = s.doc.find_feature("Sheet").unwrap();
+    // The loft with section `i` picked as `curves`, and with that choice.
+    let with = |i: usize, curves: &[&str], omit: bool| {
+        let mut kind = f.kind.clone();
+        let FeatureKind::SurfaceLoft { sections, omit_construction, .. } = &mut kind else { panic!("Sheet is a surface loft") };
+        sections[i].curves = curves.iter().map(|&c| c.to_owned()).collect();
+        // the other section holds no construction line, so only section `i` can differ
+        sections[1 - i].curves = vec![drawn[1 - i].clone()];
+        *omit_construction = omit;
+        kind
+    };
+    let same = |a: &FeatureKind, b: &FeatureKind| solidcraft_doc::same_loft_sections(&s.doc, &st, f.component, a, b);
+    for (i, a) in drawn.iter().map(String::as_str).enumerate() {
+        let (built, left_out) = (with(i, &[a, "c"], false), with(i, &[a, "c"], true));
+        // (a 3D path picked from its other end runs the other way, so only the flat one is compared)
+        if i == 0 {
+            assert!(same(&built, &with(i, &["c", a], false)), "the same curves in another order");
+        }
+        assert!(!same(&built, &left_out) && !same(&left_out, &built), "section {i}: the same words, one curve fewer");
+        assert!(!same(&built, &with(i, &[a], false)), "section {i}: the construction line is not picked");
+        assert!(same(&left_out, &with(i, &[a], true)), "section {i}: left out or not picked");
+        assert!(same(&left_out, &with(i, &[a], false)), "section {i}: nothing left to leave out");
+    }
+}
+
 /// #12188: a fuselage lofted through three ellipses along four guide rails (a tester's script on
 /// the pull request) is shelled with no face removed, as the same loft without rails is: the
 /// rails' warp kept the sections tangent where their arcs meet, so the loft has no crease for
