@@ -646,13 +646,6 @@ mod tests {
             presets(Protocol::OpenAi).iter().any(|p| p.name == "Verda" && p.base_url == "https://inference.verda.com/v1" && key_safe_for(p.base_url))
         );
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "Verda"));
-        // MartLLM serves Chat Completions at /v1 and the Messages API at the bare host (its ANTHROPIC_BASE_URL).
-        assert!(
-            presets(Protocol::OpenAi).iter().any(|p| p.name == "MartLLM" && p.base_url == "https://api.martllm.com/v1" && key_safe_for(p.base_url))
-        );
-        assert!(
-            presets(Protocol::Anthropic).iter().any(|p| p.name == "MartLLM" && p.base_url == "https://api.martllm.com" && key_safe_for(p.base_url))
-        );
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -664,6 +657,13 @@ mod tests {
                 .any(|p| p.name == "UnoRouter" && p.base_url == "https://api.unorouter.com/v1" && key_safe_for(p.base_url))
         );
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "UnoRouter"), "this preset uses OpenAI-compatible chat completions");
+        // MartLLM serves Chat Completions at /v1 and the Messages API at the bare host (its ANTHROPIC_BASE_URL).
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "MartLLM" && p.base_url == "https://api.martllm.com/v1" && key_safe_for(p.base_url))
+        );
+        assert!(
+            presets(Protocol::Anthropic).iter().any(|p| p.name == "MartLLM" && p.base_url == "https://api.martllm.com" && key_safe_for(p.base_url))
+        );
         // #20006: AI/ML API, OpenAI-compatible over HTTPS.
         let at = |name: &str| OPENAI_PRESETS.iter().position(|p| p.name == name);
         let aimlapi = at("AI/ML API").expect("AI/ML API preset");
