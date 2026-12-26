@@ -329,6 +329,14 @@ impl std::io::Write for UpTo {
     }
 }
 
+/// What `record` takes in a list of records: its text and the comma after it. Counted, not
+/// written out: a large design's records would each be held again as text (#37289).
+/// `usize::MAX` for one that cannot be written.
+fn record_len(record: &Json) -> usize {
+    let mut text = UpTo { left: usize::MAX };
+    serde_json::to_writer(&mut text, record).map_or(usize::MAX, |()| (usize::MAX - text.left).saturating_add(1))
+}
+
 fn hex(v: u64) -> String {
     format!("{v:016x}")
 }
@@ -1887,7 +1895,7 @@ impl SavedModel {
             out
         };
         // What each record takes in the file.
-        let bytes = |list: &[Json]| list.iter().map(|r| serde_json::to_vec(r).map_or(usize::MAX, |b| b.len().saturating_add(1))).collect::<Vec<_>>();
+        let bytes = |list: &[Json]| list.iter().map(record_len).collect::<Vec<_>>();
         let (state_bytes, body_bytes) = (bytes(states.as_slice()), bytes(model_bodies.as_slice()));
         let (name_bytes, sketch_bytes) = (bytes(names.as_slice()), bytes(sketches.as_slice()));
         // What each state's feature took to evaluate, and the final state.
@@ -2044,14 +2052,19 @@ impl SavedModel {
             o.insert("before".into(), json!(before));
             out_rounds.push(r);
         }
-        let mut records = json!({
-            "features": out_features, "states": out_states, "model_bodies": out_bodies, "names": kept_of(names.as_slice(), &names_used),
-            "sketches": kept_of(sketches.as_slice(), &sketches_used), "threads": threads, "rounds": out_rounds,
-            "sketch_key_sets": key_sets,
-            "named_faces": named_faces,
-        });
+        let mut records = moved([
+            ("features", Json::Array(out_features)),
+            ("states", Json::Array(out_states)),
+            ("model_bodies", Json::Array(out_bodies)),
+            ("names", Json::Array(kept_of(names.as_slice(), &names_used))),
+            ("sketches", Json::Array(kept_of(sketches.as_slice(), &sketches_used))),
+            ("threads", Json::Array(threads)),
+            ("rounds", Json::Array(out_rounds)),
+            ("sketch_key_sets", Json::Array(key_sets)),
+            ("named_faces", Json::Array(named_faces)),
+        ]);
         if let (Some(_), Some(out)) = (self.records.get("surface_sheets"), records.as_object_mut()) {
-            out.insert("surface_sheets".into(), json!(surface_sheets));
+            out.insert("surface_sheets".into(), Json::Array(surface_sheets));
         }
         // The check mode the results were evaluated under, as the model records it (a model
         // that records none stays without one: adopting it is refused either way).
@@ -3016,6 +3029,14 @@ fn has_modelled_tap(doc: &Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record counts as its text and one comma: `{"a":"é\n"}` is `{"a":"` (6 bytes), `é` (2),
+    /// the escaped newline (2) and `"}` (2), 12 bytes, so 13 with the comma. `[]` is 2, so 3.
+    #[test]
+    fn a_record_is_counted_as_it_is_written() {
+        assert_eq!(record_len(&json!({"a": "é\n"})), 13);
+        assert_eq!(record_len(&json!([])), 3);
+    }
     use cad_values::Vec2;
     use solidcraft_sketch::Sketch;
 

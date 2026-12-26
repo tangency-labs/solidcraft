@@ -1384,6 +1384,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         massless_bodies: _,
         user_materials,
         appearances,
+        identification,
         body_components,
         body_offsets,
         browser_groups,
@@ -1457,6 +1458,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *print_faces == b.print_faces
         && *user_materials == b.user_materials
         && *appearances == b.appearances
+        && *identification == b.identification
         && *body_components == b.body_components
         && *body_offsets == b.body_offsets
         && *browser_groups == b.browser_groups
