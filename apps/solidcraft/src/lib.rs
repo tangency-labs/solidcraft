@@ -633,9 +633,7 @@ impl eframe::App for App {
             }
         });
         let agent_waits = solidcraft_ui_egui::agent_chat::begin_shutdown(&mut self.solve);
-        // A save still being written ends before recovery decides what to keep.
-        solidcraft_ui_egui::save_job::tick(&mut self.solve, true);
-        self.unkept = solidcraft_ui_egui::recovery_ui::close(&mut self.solve);
+        self.unkept = keep_unsaved_changes(&mut self.solve);
         for design in &self.unkept {
             log::error!("recovery: unsaved changes not kept: {design}");
             solidcraft_engine::note!("SolidCraft: unsaved changes not kept for recovery: {design}");
@@ -668,6 +666,29 @@ impl eframe::App for App {
         // The next start (after a lost device, or into an update) begins once the window is gone
         // (`App::start_next`), when the settings are on disk.
     }
+}
+
+/// A save still being written ends before recovery decides what to keep.
+/// This also runs when the display went away before another frame could be drawn.
+fn keep_unsaved_changes(app: &mut SolveApp) -> Vec<String> {
+    solidcraft_ui_egui::save_job::tick(app, true);
+    solidcraft_ui_egui::recovery_ui::close(app)
+}
+
+#[test]
+fn shutdown_before_the_next_frame_keeps_the_last_edit() -> Result<(), Box<dyn std::error::Error>> {
+    use solidcraft_engine::recovery;
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-window-shutdown-{}", std::process::id()));
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    solidcraft_ui_egui::recovery_ui::start(&mut app, &dir, std::time::Duration::MAX);
+    app.run("parameters.add", serde_json::json!({"name": "length", "expression": "10 mm"}))?;
+    assert!(keep_unsaved_changes(&mut app).is_empty());
+    let copies = recovery::orphans(&dir);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(recovery::load(&dir, &copies[0].id)?.0, *app.session.doc);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 impl Drop for App {

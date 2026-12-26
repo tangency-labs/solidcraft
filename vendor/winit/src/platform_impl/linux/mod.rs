@@ -789,7 +789,7 @@ impl<T: 'static> EventLoop<T> {
             },
         };
 
-        Ok(EventLoop::X(x11::EventLoop::new(xconn)))
+        x11::EventLoop::new(xconn).map(EventLoop::X).map_err(Into::into)
     }
 
     #[inline]

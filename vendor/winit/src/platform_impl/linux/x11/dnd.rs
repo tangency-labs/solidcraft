@@ -132,7 +132,7 @@ impl Dnd {
                 atoms[XdndSelection],
                 time,
             )
-            .expect_then_ignore_error("Failed to send XdndSelection event")
+            .send_or_warn("Failed to send XdndSelection event")
     }
 
     pub unsafe fn read_data(
