@@ -172,6 +172,18 @@ impl BrepGlue<FilletObject> for InsertionGeometry<'_> {
             )
         })
     }
+    fn collapse_closed_edge(
+        &mut self,
+        k: &mut Kernel,
+        body: FilletObject,
+        object: FilletObject,
+    ) -> Result<()> {
+        let role = body_role(body)?;
+        let id = edge(role, object)?;
+        self.with_edit(role, |body, env| {
+            crate::topology::brep::p3::collapse_closed_edge(k, body, env, id)
+        })
+    }
 }
 
 impl crate::intersect::curve_class::p6::MergeIntervalBrep<FilletObject> for InsertionGeometry<'_> {
