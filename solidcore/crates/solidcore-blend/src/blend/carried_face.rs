@@ -595,6 +595,12 @@ pub struct Raised {
     /// directions of the plane square to the hole's axis it is drawn in, from the slab's origin: a
     /// blend that covers one is open over it along that axis, their cross product.
     pub open_aside: Vec<([Vec3; 2], Region2)>,
+    /// Whether one of the holes in the face is in neither of these: a blend that covers it can't be
+    /// opened over it.
+    pub unopened: bool,
+    /// The lids of those holes that something standing beside them covers in part
+    /// ([`open_beside_a_foot`]).
+    pub covered: Vec<Region2>,
     /// The bores under those mouths, as they are [`BORE_BELOW`] of the reach further down, each
     /// [`WIDER`] wider where that holds it whole.
     pub open_wider: Vec<Region2>,
@@ -620,6 +626,9 @@ struct Mouth {
     piece: CarriedFace,
     /// Its edges, as that piece uses them.
     rim: Vec<(EdgeId, OrientType)>,
+    /// Those the face falls away at. The others are the foot of what stands beside the hole and
+    /// covers some of it: the face has one loop round both.
+    falls: Vec<(EdgeId, OrientType)>,
     /// Its outline in the frame of the face's slab, a polygon ([`foot_outline`]).
     outline: Loop2,
 }
@@ -860,18 +869,27 @@ pub fn raised(
             if i == 0 || rim.is_empty() || rim.iter().any(|&(e, _)| e == picked) {
                 continue;
             }
-            let mut rises = true;
+            let mut falls = Vec::new();
             // (round another piece of the face, filling a hole in this one, nothing stands or falls)
             let mut piece = true;
-            for &(e, _) in &rim {
+            for &(e, way) in &rim {
                 let beyond = edge::faces(b, e, None)?;
                 piece = piece && beyond.iter().all(|f| faces.contains(f));
-                rises = rises && (is_concave_edge(k, b, e)? || foot_rises(k, b, face, c, e, up)?);
+                let rises = is_concave_edge(k, b, e)
+                    .and_then(|corner| Ok(corner || foot_rises(k, b, face, c, e, up)?));
+                // (one edge that falls makes it a hole's, whatever can be told of the others)
+                if !(if falls.is_empty() {
+                    rises?
+                } else {
+                    rises.unwrap_or(false)
+                }) {
+                    falls.push((e, way));
+                }
             }
             if piece {
                 continue;
             }
-            if rises {
+            if falls.is_empty() {
                 feet.push(foot_outline(k, b, c, &rim)?);
                 out.rims.extend(rim.into_iter().map(|(e, _)| e));
             } else {
@@ -880,6 +898,7 @@ pub fn raised(
                 mouths.push(Mouth {
                     piece,
                     rim,
+                    falls,
                     outline,
                 });
             }
@@ -888,25 +907,41 @@ pub fn raised(
     if feet.is_empty() && mouths.is_empty() {
         return Ok(out);
     }
-    out.lids = mouths
-        .iter()
-        .map(|m| lid(&m.outline))
-        .collect::<Result<_>>()?;
     let [contact, _] = c.contact;
     out.lid_depth = [-LID * contact, 0.0];
     let tol = b.tolerance().max(MIN_SECTION_TOL);
-    let holes_at = |b: &Brep, depth: f64| -> Result<Vec<Loop2>> {
+    for m in &mouths {
+        // round a hole and what covers it in part the outline turns in, where [`widened`] can't
+        // widen it: as a polygon it would leave a gap along every piece of an arc
+        let exact = if m.falls.len() < m.rim.len() {
+            mouth_outline(k, b, &m.piece, &m.rim, tol)?
+        } else {
+            None
+        };
+        let closing = match exact {
+            Some(outer) => Region2 {
+                outer,
+                holes: Vec::new(),
+            },
+            None => lid(&m.outline)?,
+        };
+        if m.falls.len() < m.rim.len() {
+            out.covered.push(closing.clone());
+        }
+        out.lids.push(closing);
+    }
+    let section_at = |b: &Brep, depth: f64| -> Result<Vec<Region2>> {
         let at = c.origin - up * depth;
         let below = Frame {
             origin: [at.x, at.y, at.z],
             x_axis: [c.along.x, c.along.y, c.along.z],
             y_axis: [c.across.x, c.across.y, c.across.z],
         };
-        let regions = plane_section_regions(k, b, &below, tol)?;
-        Ok(regions
-            .into_iter()
-            .flat_map(|region| region.holes)
-            .collect())
+        plane_section_regions(k, b, &below, tol)
+    };
+    let holes_at = |b: &Brep, depth: f64| -> Result<Vec<Loop2>> {
+        let regions = section_at(b, depth)?;
+        Ok(regions.into_iter().flat_map(|r| r.holes).collect())
     };
     // A hole at an angle to the face, in a foot or beside it, moves aside on its way: each hole
     // `depth` below the face (above it where that is negative), and whether it runs square to the
@@ -981,6 +1016,7 @@ pub fn raised(
     if !feet.is_empty() && (slanted_beside || (slanted_below && slanted_above)) {
         return Ok(Raised {
             faces,
+            unopened: !out.lids.is_empty(),
             lids: out.lids,
             lid_depth: out.lid_depth,
             short: out.short,
@@ -996,12 +1032,25 @@ pub fn raised(
     } else {
         holes_down_to(b, shallow)?
     };
-    for Mouth {
-        piece,
-        rim,
-        outline: mouth,
-    } in &mouths
-    {
+    for beside in &mouths {
+        let Mouth {
+            piece,
+            rim,
+            falls,
+            outline: mouth,
+        } = beside;
+        if falls.len() < rim.len() {
+            // what can't be read of the part above the face is not known to cover the hole
+            let under: Vec<Loop2> = under_mouths.iter().map(|(hole, _)| hole.clone()).collect();
+            let above = section_at(b, -shallow).ok();
+            let open = match above {
+                Some(above) => open_beside_a_foot(k, b, beside, &under, &above, tol)?,
+                None => None,
+            };
+            out.unopened |= open.is_none();
+            out.open.extend(open.into_iter().flatten());
+            continue;
+        }
         let mut under = under_mouths
             .iter()
             .filter(|(h, square)| *square && mouth.holds(middle(h)) == Some(true));
@@ -1025,6 +1074,7 @@ pub fn raised(
             // wider or narrower at its mouth than further down, or more than one hole under it
             _ => mouth_outline(k, b, piece, rim, tol)?,
         };
+        out.unopened |= column.is_none();
         out.open.extend(column.map(|outer| Region2 {
             outer,
             holes: Vec::new(),
@@ -1212,6 +1262,60 @@ fn first_end(
         }
     }
     Ok(first)
+}
+
+/// The openings over `mouth`, a hole whose mouth what stands beside it covers in part: the holes
+/// just `below` the face in it, which the foot has no part of. `None` unless they are open all the way
+/// up, square to the face, that is where the walls at the mouth are, the foot's too (the section below
+/// a foot that tapers is wider than the foot), and where these holes and what stands just `above` the
+/// face in the mouth make up all of it.
+fn open_beside_a_foot(
+    k: &Kernel,
+    b: &Brep,
+    mouth: &Mouth,
+    below: &[Loop2],
+    above: &[Region2],
+    tol: f64,
+) -> Result<Option<Vec<Region2>>> {
+    let up = mouth.piece.along.cross(mouth.piece.across);
+    for &(e, _) in &mouth.rim {
+        for wall in edge::faces(b, e, None)? {
+            let square = wall == mouth.piece.face
+                || match wall_support(k, b, wall)? {
+                    Some(AnalyticSupport::Plane { placement, .. }) => {
+                        placement.z_axis().dot(up).abs() <= SQUARE
+                    }
+                    Some(AnalyticSupport::Cylinder { placement, .. }) => {
+                        placement.z_axis().cross(up).length() <= SQUARE
+                    }
+                    _ => false,
+                };
+            if !square {
+                return Ok(None);
+            }
+        }
+    }
+    let Some(whole) = mouth_outline(k, b, &mouth.piece, &mouth.rim, tol)? else {
+        return Ok(None);
+    };
+    let whole = whole.signed_area()?.value;
+    let within = |outline: &Loop2| mouth.outline.holds(middle(outline)) == Some(true);
+    let open: Vec<Region2> = below
+        .iter()
+        .filter(|hole| within(hole))
+        .map(|hole| Region2 {
+            outer: hole.reversed(),
+            holes: Vec::new(),
+        })
+        .collect();
+    let mut made_up = 0.0;
+    for region in open.iter().chain(above.iter().filter(|r| within(&r.outer))) {
+        for outline in std::iter::once(&region.outer).chain(&region.holes) {
+            made_up += outline.signed_area()?.value;
+        }
+    }
+    let all = (made_up - whole).abs() <= BORE_BELOW * whole;
+    Ok((all && !open.is_empty()).then_some(open))
 }
 
 /// Half the longer side of the box round `outline`, a polygon.
