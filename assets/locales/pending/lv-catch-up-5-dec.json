@@ -167,7 +167,7 @@
     "error.end_plate_mirror_skipped": "Spoguļattēli, kas pārkāptu Min. attālumu no cauruma līdz malai, ir izlaisti ({n})",
     "error.end_plate_mirrored": "Katram caurumam jau ir spoguļattēls pret centra līniju",
     "error.end_plate_unresolved": "Šī tipa gals {ends} vairs nav modelī. Izvēlieties gala skaldnes vēlreiz",
-    "file.picker_unavailable": "Sistēma nevarēja atvērt failu dialogu. Jūsu modelis joprojām ir atvērts. Mēģiniet vēlreiz.",
+    "file.picker_unavailable": "Sistēma nevarēja atvērt failu dialogu. Jūsu modelis joprojām ir atvērts.",
     "forms.diagnostics.seam_crease_line": "{kind}: {count} · G1 līdz {angle}° (asas ar nodomu)",
     "forms.diagnostics.seam_line": "{kind}: {count} · G1 līdz {angle}° · G2 līdz {jump} 1/mm",
     "forms.diagnostics.seams": "Šuvju nepārtrauktība",
