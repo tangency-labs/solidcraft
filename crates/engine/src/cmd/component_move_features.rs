@@ -355,6 +355,16 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     for sketch in sketches {
         solidcraft_doc::project::capture_missing_sketch_references(doc, sketch, None)?;
     }
+    // A moved body is named after the target's placement now, in each placement of the subassembly
+    // that holds both components.
+    let st = s.model.state();
+    crate::cmd::sketch_project::follow_placements(scratch.doc_mut(), &st, (&s.doc, &st), |_, own, component, path| {
+        if moved_bodies.contains(own) {
+            Some((own.to_string(), dest, carried_path(&s.doc, path, component, dest)?))
+        } else {
+            Some((own.to_string(), component, path.to_vec()))
+        }
+    });
     scratch.refresh();
     keep_axes_with_profiles(&mut scratch, &turned);
     // Any feature that gains an error, moved or left behind, stops the move.

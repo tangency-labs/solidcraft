@@ -1933,7 +1933,7 @@ fn profiles_cut_short_note() -> String {
 }
 
 /// Add `note` to a feature's warning.
-fn append_warning(warning: &mut Option<String>, note: String) {
+pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     *warning = Some(match warning.take() {
         Some(w) => format!("{w}; {note}"),
         None => note,
@@ -7155,7 +7155,10 @@ fn chain_fingerprint_unsalted(
     // A pose-only feature's placement is checked on its own ([`Model::poses`]), so moving the
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
     let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st, components) };
-    let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions, steps);
+    let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps)
+        ^ placed
+        ^ construct_digest(doc, vals, f, st, constructions, steps)
+        ^ mass_digest(doc, f, st);
     // When a referenced sketch is absent from the state before this feature (e.g. reordered later
     // in the timeline), the diagnostic names that sketch; hash its current document name so
     // renaming it refreshes the cached error without changing valid features' fingerprints (#9076).
@@ -8279,6 +8282,36 @@ fn hole_start_digest(doc: &Document, f: &Feature) -> u64 {
     h.finish()
 }
 
+/// What the bodies a step weighs ([`crate::weigh`]) add to its keys beside their geometry: which
+/// body each chosen name is now (a further placement's, or one an earlier Combine joined into
+/// another), its density and whether it counts towards the mass, none of which the bodies hold. A
+/// material that changes nothing but the look, or another body's, leaves the step as it is.
+/// Nothing for a step that weighs nothing.
+fn mass_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
+    let names = f.kind.weighed_bodies();
+    if names.is_empty() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "weighed bodies".hash(&mut h);
+    for name in names {
+        name.0.hash(&mut h);
+    }
+    let Some(st) = st else {
+        doc.materials.hash(&mut h);
+        for m in &doc.user_materials {
+            (&m.name, m.density.to_bits()).hash(&mut h);
+        }
+        doc.massless_bodies.hash(&mut h);
+        return h.finish();
+    };
+    for chosen in crate::weigh::chosen(doc, st, f, names) {
+        // One that is not there fails the step, whatever the materials are.
+        chosen.map(|c| (doc.density(&c.own).to_bits(), doc.adds_mass(&c.own), c.own, c.seen, c.joined)).hash(&mut h);
+    }
+    h.finish()
+}
+
 impl EvalKey {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -8353,7 +8386,8 @@ impl EvalKey {
             ^ depth_digest(st)
             ^ missing_sketches_digest(doc, f, st)
             ^ skipped_sources_digest(doc, f, st)
-            ^ hole_start_digest(doc, f);
+            ^ hole_start_digest(doc, f)
+            ^ mass_digest(doc, f, Some(st));
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st_digest);
         let parts = (fp, local, reached, st_digest);
@@ -11660,10 +11694,16 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             for r in def.refs() {
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
             }
+            for body in def.bodies() {
+                reads.placed_body(st, &body.0);
+            }
         }
         FeatureKind::ConstructionPoint { def } => {
             for r in def.refs() {
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
+            }
+            for body in def.bodies() {
+                reads.placed_body(st, &body.0);
             }
         }
         FeatureKind::Move { rotate_about: Some(about), .. } => {
@@ -15029,6 +15069,10 @@ impl Model {
                     for b in st.moved.values_mut().flat_map(|r| r.bodies.iter_mut()).filter(|b| b.as_str() == old) {
                         *b = new.to_string();
                     }
+                    // Construction geometry names the bodies it goes with when they move (#10127).
+                    for b in st.construct.iter_mut().flat_map(|c| c.bodies.iter_mut()).filter(|b| b.as_str() == old) {
+                        *b = new.to_string();
+                    }
                     // A feature's touched-body record names the bodies it changed (#39643).
                     for b in st.feature_bodies.values_mut().flatten().filter(|b| b.as_str() == old) {
                         *b = new.to_string();
@@ -17210,6 +17254,57 @@ thread_local! {
     static IMPORT_READS: std::cell::RefCell<Option<ImportsRead>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The names of the bodies a feature before `g` that takes `bodies` and those of the features
+/// `of` can mean: the ones listed, and each body those features made or changed.
+fn listed_bodies<'a>(doc: &'a Document, state: &'a ModelState, g: &Feature, bodies: &'a [crate::BodyName], of: &[FeatureId]) -> Vec<&'a str> {
+    let mut names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    if !of.is_empty() {
+        for h in doc.features.iter().take_while(|h| h.id != g.id).filter(|h| !h.suppressed && of.iter().any(|id| id.0 == h.id)) {
+            names.extend(state.feature_bodies.get(&h.id).into_iter().flatten().map(String::as_str));
+            names.extend(h.body_names.iter().map(|n| n.trim()));
+        }
+    }
+    names
+}
+
+/// Every body the Combines before `f` joined into another one, by its own name, with the body it
+/// is part of now. Unlike [`joined_into`], which goes by what a Combine lists, only a body that
+/// was there when it ran: one whose feature is suppressed or failed, or that an earlier step
+/// removed or cut with, is part of nothing.
+pub(crate) fn joined_bodies<'a>(doc: &'a Document, state: &'a ModelState, f: &Feature) -> BTreeMap<&'a str, &'a str> {
+    // Each body there so far, with the one it is part of: itself until it is joined.
+    let mut part_of: BTreeMap<&str, &str> = BTreeMap::new();
+    for g in doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed) {
+        // The bodies it made or changed: a Combine that failed has none.
+        let made = state.feature_bodies.get(&g.id);
+        let (gone, into) = match &g.kind {
+            FeatureKind::Combine { target, tools, tool_features, operation, keep_tools: false, .. } if made.is_some() => {
+                let target = target.0.as_str();
+                let mut gone = listed_bodies(doc, state, g, tools, tool_features);
+                gone.retain(|name| *name != target);
+                (gone, matches!(operation, Operation::Join | Operation::NewBody).then_some(target))
+            }
+            FeatureKind::Remove { bodies, body_features }
+            | FeatureKind::BoundaryFill { tools: bodies, tool_features: body_features, remove_tools: true, .. } => {
+                (listed_bodies(doc, state, g, bodies, body_features), None)
+            }
+            _ => (Vec::new(), None),
+        };
+        if !gone.is_empty() {
+            part_of.retain(|_, now| {
+                let taken = gone.contains(now);
+                if let Some(target) = into.filter(|_| taken) {
+                    *now = target;
+                }
+                !taken || into.is_some()
+            });
+        }
+        part_of.extend(made.into_iter().flatten().map(|name| (name.as_str(), name.as_str())));
+    }
+    part_of.retain(|name, now| name != now && state.body(now).is_some());
+    part_of
+}
+
 /// The body that the target `name`, gone from the model, is part of now: a Combine before `f`
 /// joined it into its target, which a later Combine may have joined on in turn (#17807). `None`
 /// when no such Combine took it (a cut or intersect consumes its tools: they are part of
@@ -17218,19 +17313,9 @@ fn joined_into<'d>(doc: &'d Document, state: &ModelState, f: &Feature, name: &st
     let mut now: Option<&'d str> = None;
     for g in doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed) {
         if let FeatureKind::Combine { target, tools, tool_features, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } = &g.kind
+            && listed_bodies(doc, state, g, tools, tool_features).contains(&now.unwrap_or(name))
         {
-            let current = now.unwrap_or(name);
-            let by_name = tools.iter().any(|t| t.0.as_str() == current);
-            let by_feature = !tool_features.is_empty()
-                && doc.features.iter().take_while(|h| h.id != g.id).filter(|h| !h.suppressed && tool_features.iter().any(|id| id.0 == h.id)).any(
-                    |h| {
-                        state.feature_bodies.get(&h.id).is_some_and(|names| names.iter().any(|n| n.as_str() == current))
-                            || h.body_names.iter().any(|n| n.trim() == current)
-                    },
-                );
-            if by_name || by_feature {
-                now = Some(target.0.as_str());
-            }
+            now = Some(target.0.as_str());
         }
     }
     now.filter(|b| state.body(b).is_some())
@@ -39342,11 +39427,15 @@ fn eval_feature_kind(
         }
         FeatureKind::ConstructionAxis { def, reverse } => {
             let cst = construction_state(doc, st, f.component)?;
-            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
-            let (origin, dir) = crate::construct::resolve_axis(&ctx, def)?;
+            let ((origin, dir), bodies) = if let crate::construct::AxisDef::Principal { bodies, number } = def {
+                let weighed = crate::weigh::Weighed::at_step(doc, f, st, &cst, bodies, warning)?;
+                (weighed.principal_axis(*number, warning)?, weighed.bodies)
+            } else {
+                let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                (crate::construct::resolve_axis(&ctx, def)?, crate::construct::source_bodies(&ctx, &def.refs()))
+            };
             // Reverse direction (#30164): what reads the axis reads it pointing the other way.
             let dir = if *reverse { -dir } else { dir };
-            let bodies = crate::construct::source_bodies(&ctx, &def.refs());
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
                 name: f.name.clone(),
@@ -39357,9 +39446,13 @@ fn eval_feature_kind(
         }
         FeatureKind::ConstructionPoint { def } => {
             let cst = construction_state(doc, st, f.component)?;
-            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
-            let p = crate::construct::resolve_point(&ctx, def)?;
-            let bodies = crate::construct::source_bodies(&ctx, &def.refs());
+            let (p, bodies) = if let crate::construct::PointDef::MassCenter { bodies } = def {
+                let weighed = crate::weigh::Weighed::at_step(doc, f, st, &cst, bodies, warning)?;
+                (weighed.center()?, weighed.bodies)
+            } else {
+                let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                (crate::construct::resolve_point(&ctx, def)?, crate::construct::source_bodies(&ctx, &def.refs()))
+            };
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
                 name: f.name.clone(),

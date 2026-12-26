@@ -6860,6 +6860,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                     made_body_slots(s, feature).into_iter().map(|(name, slot)| (slot, name)).collect();
                 let was = doc.clone();
                 let notes = super::file::import::sync_step_structure(&mut doc, comp, &old, &import, selected, &built)?;
+                super::sketch_project::follow_inside(&mut doc, &s.model.state(), (&was, &s.model.state()), comp);
                 let top_name = doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
                 link_warnings[slot].extend(notes.into_iter().map(|note| format!("{top_name}: {note}")));
                 if doc != was {
@@ -8568,11 +8569,20 @@ pub(super) fn move_features_to(doc: &mut Document, moving_ids: &[u64], raw_targe
 }
 
 /// The earliest timeline index of a body pattern or mirror referencing a body of `occurrence`
-/// that `body_map` can retarget.
-fn earliest_retargeted_consumer(doc: &Document, occurrence: u64, body_map: &std::collections::BTreeMap<String, String>) -> Option<usize> {
+/// that `body_map` can retarget, or of a step of the root that weighs one of them, by the names
+/// `placed` has them under.
+fn earliest_retargeted_consumer(
+    doc: &Document,
+    occurrence: u64,
+    body_map: &std::collections::BTreeMap<String, String>,
+    placed: &super::sketch_project::PlacedBodies,
+) -> Option<usize> {
     if body_map.is_empty() {
         return None;
     }
+    let weighed = |name: &solidcraft_doc::BodyName| {
+        placed.iter().any(|(world, own, _, path, _)| *world == name.0 && path.last() == Some(&occurrence) && body_map.contains_key(own))
+    };
     doc.features.iter().enumerate().find_map(|(i, f)| match &f.kind {
         FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. }
             if bodies
@@ -8582,6 +8592,7 @@ fn earliest_retargeted_consumer(doc: &Document, occurrence: u64, body_map: &std:
         {
             Some(i)
         }
+        kind if f.component == 0 && kind.weighed_bodies().iter().any(weighed) => Some(i),
         _ => None,
     })
 }
@@ -8631,6 +8642,7 @@ fn relink_placement(
     }
     let parent = s.doc.occurrences.iter().find(|o| o.id == occurrence).map_or(0, |o| o.parent);
     let old = s.model.state();
+    let old_doc = s.doc.clone();
     let relink_joints_before = snapshot_relink_joints(s, comp, Some(occurrence));
     let poses_before = snapshot_occurrence_poses(s);
     let records_before = RelinkRecords::of(s);
@@ -8704,7 +8716,8 @@ fn relink_placement(
     for (old_name, new_name) in match_relink_bodies(&old_mesh_bodies, &new_mesh_bodies) {
         body_map.entry(old_name).or_insert(new_name);
     }
-    let earliest_consumer = earliest_retargeted_consumer(&s.doc, occurrence, &body_map);
+    let placed = super::sketch_project::placed_bodies(&old_doc, &old);
+    let earliest_consumer = earliest_retargeted_consumer(&s.doc, occurrence, &body_map, &placed);
     // Insert Design placed the design once; this placement takes that one's place and name.
     let added = made["occurrence"].as_u64().ok_or_else(|| bad(cmd, "the design was not placed"))?;
     let d = s.doc_mut();
@@ -8734,6 +8747,16 @@ fn relink_placement(
         o.component = linked;
         o.name = name;
     }
+    // What is weighed at this placement is the body that stands for it now, and another placement
+    // may be its old component's first one.
+    let now = s.model.state();
+    super::sketch_project::follow_placements(s.doc_mut(), &now, (&old_doc, &old), |_, own, component, path| {
+        if path.last() == Some(&occurrence) {
+            return Some((body_map.get(own)?.clone(), linked, path.to_vec()));
+        }
+        (!path.contains(&occurrence)).then(|| (own.to_string(), component, path.to_vec()))
+    });
+    let d = s.doc_mut();
     // The pose and the joints it had for itself were its old design's: the placement comes rigid
     // unless asked for flexible below.
     let gone = tree::forget_placement(d, comp, occurrence);

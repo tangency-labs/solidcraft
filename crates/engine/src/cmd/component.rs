@@ -921,7 +921,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|n| !n.is_empty() && n.chars().count() <= 128)
         .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
     let st = s.model.state();
-    let placed = s.doc.body_frames_with_source(&st);
+    let placed = super::sketch_project::placed_bodies(&s.doc, &st);
     let d = s.doc_mut();
     if id == 0 {
         d.name = name.to_string();
@@ -1082,6 +1082,8 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     // With the names each gone feature saved for its bodies, a suppressed one's included.
     let mut dead: std::collections::BTreeSet<String> = dead.chain(deleted).collect();
     dead.extend(s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies));
+    // A part placed outside them too stays, and can have lost its first placement here.
+    super::sketch_project::follow_removed_placements(s, (&placed_doc, &placed_state));
     // The names no body holds any more are looked for in the model as it is now.
     s.refresh();
     s.forget_deleted_bodies(dead);

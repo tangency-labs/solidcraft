@@ -418,6 +418,9 @@ mod primitive_placement;
 #[cfg(test)]
 mod primitive_units_tests;
 mod print_face_ui;
+mod properties_datums;
+#[cfg(test)]
+mod properties_datums_tests;
 pub(crate) mod quick_measure;
 #[cfg(test)]
 mod quick_measure_tests;

@@ -9,16 +9,16 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
-use solidcraft_doc::{FeatureKind, PlaneRef};
+use solidcraft_doc::{BodyName, FeatureKind, PlaneRef};
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, plane_param, sketch_id};
-use crate::params::{bad, opt_vec3, req_expr, str_, vec3};
+use crate::params::{bad, opt_vec3, req_expr, str_, string_list, vec3};
 use crate::schema::construct::{
-    AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
-    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
-    PointTwoEdgesParams, PointVertexParams,
+    AxisEdgeParams, AxisNormalToFaceParams, AxisPrincipalParams, AxisPrincipalResult, AxisThroughCylinderParams, AxisTwoPlanesParams,
+    AxisTwoPointsParams, MidplaneParams, PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams,
+    PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams,
+    PointEdgePlaneParams, PointMassCenterParams, PointThreePlanesParams, PointTwoEdgesParams, PointVertexParams, PrincipalAxes,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -39,6 +39,8 @@ const POINT_CENTER_CONTRACT: TypedContract<PointCenterParams> = TypedContract::n
 const POINT_EDGE_PLANE_CONTRACT: TypedContract<PointEdgePlaneParams> = TypedContract::new();
 const POINT_ALONG_PATH_CONTRACT: TypedContract<PointAlongPathParams> = TypedContract::new();
 const POINT_AVERAGE_CONTRACT: TypedContract<PointAverageParams> = TypedContract::new();
+const AXIS_PRINCIPAL_CONTRACT: TypedContract<AxisPrincipalParams> = TypedContract::new();
+const POINT_MASS_CENTER_CONTRACT: TypedContract<PointMassCenterParams> = TypedContract::new();
 const PLANE_MIDPLANE_CONTRACT: TypedContract<MidplaneParams> = TypedContract::new();
 const PLANE_TWO_EDGES_CONTRACT: TypedContract<PlaneTwoEdgesParams> = TypedContract::new();
 const PLANE_AXIS_POINT_CONTRACT: TypedContract<PlaneAxisPointParams> = TypedContract::new();
@@ -79,6 +81,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&AXIS_EDGE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("edge: ref (a straight edge or sketch line); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
+    CommandSpec::new("construct.axis.principal", "Axis Along Principal Axis", crate::checked!("construct.axis.principal", axis_principal)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("axis_principal")
+        .contract(&AXIS_PRINCIPAL_CONTRACT)
+        .output(output_schema_for::<AxisPrincipalResult>)
+        .params("bodies: one or more body names, weighed together as construct.point.mass_center weighs them; which: 1 (the smallest moment of inertia), 2, 3 (the largest) or \"all\" (the three as steps of their own, undone as one; not when editing a step), numbered and pointed as component.properties gives them; each axis goes through the center of mass and is found again on every rebuild; where the shape leaves its direction free (two equal moments), it takes the nearest axis of the component and `warning` says so; when an edit makes two moments change places, axes 1 and 2 (or 2 and 3) change places too; reverse?: bool (Reverse direction: the axis points the other way; default false); name? (with \"all\": the start of the three names)"),
     CommandSpec::new("construct.point.vertex", "Point At Vertex", crate::checked!("construct.point.vertex", point_at)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_vertex")
@@ -121,6 +129,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&POINT_AVERAGE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("points: two or more point refs (vertices, sketch points, points), in any order; the new point sits at their average; name?"),
+    CommandSpec::new("construct.point.mass_center", "Point at Center of Mass", crate::checked!("construct.point.mass_center", point_mass_center)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("center_of_mass")
+        .contract(&POINT_MASS_CENTER_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params("bodies: one or more body names, weighed together as inspect.center_of_mass weighs them (volume times the density of the material; a body left out with body.mass or enclosing no volume does not count); the point is found again on each rebuild from the bodies as they are at its step, so an earlier change of shape or material moves it and a later feature does not; name?"),
     CommandSpec::new("construct.plane.midplane", "Midplane", crate::checked!("construct.plane.midplane", plane_mid)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_midplane")
@@ -531,6 +545,43 @@ fn axis_edge(s: &mut Session, p: &Value) -> Result<Value> {
     axis(s, p, AxisDef::Edge { edge })
 }
 
+fn axis_principal(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "construct.axis.principal";
+    let bodies = weighed_bodies(s, cmd, p)?;
+    let which = p.get("which").and_then(PrincipalAxes::parse).ok_or_else(|| bad(cmd, "`which` must be 1, 2, 3 or \"all\""))?;
+    let PrincipalAxes::One(number) = which else {
+        if s.redefining.is_some() {
+            return Err(bad(cmd, "a step is one axis: `which` must be 1, 2 or 3 when editing it"));
+        }
+        // Each a step of its own, so one of them can be edited or deleted alone; one command, so
+        // one undo.
+        let mut p = p.clone();
+        let name = str_(&p, "name").map(str::to_string);
+        let (mut first, mut made, mut warnings) = (None, Vec::new(), Vec::<String>::new());
+        for number in 1..=3u8 {
+            if let Some(name) = &name {
+                p["name"] = format!("{name} {number}").into();
+            }
+            let reply = axis(s, &p, AxisDef::Principal { bodies: bodies.clone(), number })?;
+            made.extend(reply.get("feature").and_then(Value::as_u64));
+            // What a step says of its bodies, the others say too: once is enough.
+            for warning in reply.get("warning").and_then(Value::as_str).into_iter().flat_map(|w| w.split("; ")) {
+                if !warnings.iter().any(|w| w == warning) {
+                    warnings.push(warning.to_string());
+                }
+            }
+            first.get_or_insert(reply);
+        }
+        let mut reply = first.unwrap_or_default();
+        reply["features"] = made.into();
+        if !warnings.is_empty() {
+            reply["warning"] = warnings.join("; ").into();
+        }
+        return Ok(reply);
+    };
+    axis(s, p, AxisDef::Principal { bodies, number })
+}
+
 fn point_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let def = picked_point(s, cmd, p)?.ok_or_else(|| bad(cmd, "not a point made of picks"))?;
     point(s, p, def)
@@ -581,6 +632,61 @@ fn average_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelS
         return Err(bad(cmd, format!("`points` takes at most {MAX_AVERAGE_POINTS} points")));
     }
     list.iter().map(|v| geo_in(s, Some(v), cmd, "points", st)).collect()
+}
+
+fn point_mass_center(s: &mut Session, p: &Value) -> Result<Value> {
+    let bodies = weighed_bodies(s, "construct.point.mass_center", p)?;
+    point(s, p, PointDef::MassCenter { bodies })
+}
+
+/// The bodies a construction placed by the mass weighs (`bodies`), each once and by the name its
+/// step finds it by. In the root every placement of a component is there and keeps its own name
+/// (`Block (Part:2)`); a step inside a component sees each body once, so a further placement of
+/// the component's own body is that body there. Two placements of it, which weigh twice in the
+/// root, and a further placement of another component's body are refused there.
+fn weighed_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<BodyName>> {
+    let names = string_list(cmd, p, "bodies")?;
+    if names.is_empty() {
+        return Err(bad(cmd, "`bodies` needs one or more bodies to weigh"));
+    }
+    let model = s.model.state();
+    let mut placed = None;
+    let mut out: Vec<BodyName> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].contains(name) {
+            continue;
+        }
+        let mut found = name.as_str();
+        if model.body(name).is_none() {
+            let placed = placed.get_or_insert_with(|| s.placed_document().body_frames_with_source(&model));
+            match placed.iter().find(|(world, ..)| world == name) {
+                Some(_) if s.active_component == 0 => {}
+                Some((_, own, owner, ..)) if *owner == s.active_component => found = own,
+                Some((_, own, ..)) => {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`{name}` is a further placement of `{own}`, which a step inside a component does not see: activate the root to weigh it"
+                        ),
+                    ));
+                }
+                // The step an edit changes may weigh a body that a later one used up: its own
+                // evaluation says whether the body is there.
+                None if s.redefining.is_some() => {}
+                None => return Err(bad(cmd, super::no_body(name, model.bodies.iter().map(|b| b.name.as_str())))),
+            }
+        }
+        if out.iter().any(|b| *b == found) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{found}` is chosen at more than one placement, and a step inside its component sees it once: activate the root to weigh them"
+                ),
+            ));
+        }
+        out.push(found.into());
+    }
+    Ok(out)
 }
 
 /// The construction points, read from `cmd`'s parameters as that command reads them (`None`:
@@ -636,7 +742,7 @@ fn crossing_twice(s: &Session, p: &Value, component: u64) -> Option<bool> {
 /// A point made of picks as its command and saved references, each under the parameter of the
 /// command that takes it ([`picked_point`] backwards). A point at the average of points gives
 /// each of its points under `points`, in order: that parameter is a list. `None`: a point along
-/// a path, which has its own form.
+/// a path, which has its own form, or one at the centre of mass, which is made of whole bodies.
 pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static str, &GeoRef)>)> {
     Some(match def {
         PointDef::At { point } => ("construct.point.vertex", vec![("point", point)]),
@@ -645,7 +751,7 @@ pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static 
         PointDef::Center { of } => ("construct.point.center", vec![("of", of)]),
         PointDef::EdgeAndPlane { edge, plane, .. } => ("construct.point.edge_plane", vec![("edge", edge), ("plane", plane)]),
         PointDef::Average { points } => ("construct.point.average", points.iter().map(|p| ("points", p)).collect()),
-        PointDef::AlongPath { .. } => return None,
+        PointDef::AlongPath { .. } | PointDef::MassCenter { .. } => return None,
     })
 }
 
@@ -722,16 +828,18 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
     }))
 }
 
-/// An axis as its command and saved references, each under the parameter of the command that
-/// takes it. Edit Feature fills the command's form from it; every kind of axis is made of picks.
-pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &GeoRef)>) {
-    match def {
+/// An axis made of picks as its command and saved references, each under the parameter of the
+/// command that takes it. Edit Feature fills the command's form from it. `None`: a principal
+/// axis, which is made of whole bodies.
+pub fn picked_axis_refs(def: &AxisDef) -> Option<(&'static str, Vec<(&'static str, &GeoRef)>)> {
+    Some(match def {
         AxisDef::ThroughFace { face } => ("construct.axis.through_cylinder", vec![("face", face)]),
         AxisDef::NormalToFace { face, point } => ("construct.axis.normal_to_face", vec![("face", face), ("point", point)]),
         AxisDef::TwoPlanes { a, b } => ("construct.axis.two_planes", vec![("a", a), ("b", b)]),
         AxisDef::TwoPoints { a, b } => ("construct.axis.two_points", vec![("a", a), ("b", b)]),
         AxisDef::Edge { edge } => ("construct.axis.edge", vec![("edge", edge)]),
-    }
+        AxisDef::Principal { .. } => return None,
+    })
 }
 
 fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {

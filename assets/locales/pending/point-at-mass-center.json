@@ -1,0 +1,56 @@
+{
+  "en": {
+    "cmd.construct.point.mass_center": "Point at Center of Mass",
+    "dialog.pick_bodies_to_weigh": "pick one or more bodies to weigh",
+    "help.construct.point.mass_center": "Creates a construction point at the center of mass of the bodies you pick, weighed by their materials. It is worked out again on every rebuild from the bodies as they are at its step: changes to their shape, material or Include in Mass move it. Later features don't, except a Move of all its bodies, which takes it along. Bodies left out of the mass or without a volume don't count."
+  },
+  "ar": {
+    "cmd.construct.point.mass_center": "نقطة عند مركز الكتلة",
+    "dialog.pick_bodies_to_weigh": "اختر جسمًا واحدًا أو أكثر لحساب كتلته",
+    "help.construct.point.mass_center": "ينشئ نقطة إنشاء عند مركز كتلة الأجسام التي تختارها، مرجّحة بحسب موادها. تُحسب من جديد عند كل إعادة بناء من الأجسام كما هي عند خطوتها: تغيير الشكل أو المادة أو التضمين في الكتلة يحركها. أما الميزات اللاحقة فلا تحركها، إلا تحريك جميع أجسامها فإنه يأخذها معه. لا تُحتسب الأجسام المستبعدة من الكتلة أو التي ليس لها حجم."
+  },
+  "de": {
+    "cmd.construct.point.mass_center": "Punkt im Massenschwerpunkt",
+    "dialog.pick_bodies_to_weigh": "wählen Sie mindestens einen Körper aus",
+    "help.construct.point.mass_center": "Erstellt einen Konstruktionspunkt im Massenschwerpunkt der gewählten Körper, gewichtet nach ihren Materialien. Er wird bei jeder Neuberechnung aus den Körpern bestimmt, wie sie bei seinem Schritt sind: Änderungen an Form, Material oder „In Masse einbeziehen“ verschieben ihn. Spätere Features nicht, außer einem Verschieben aller seiner Körper, das ihn mitnimmt. Körper ohne Volumen oder außerhalb der Masse zählen nicht."
+  },
+  "en-GB": {
+    "cmd.construct.point.mass_center": "Point at Centre of Mass",
+    "help.construct.point.mass_center": "Creates a construction point at the centre of mass of the bodies you pick, weighed by their materials. It is worked out again on every rebuild from the bodies as they are at its step: changes to their shape, material or Include in Mass move it. Later features don't, except a Move of all its bodies, which takes it along. Bodies left out of the mass or without a volume don't count."
+  },
+  "es": {
+    "cmd.construct.point.mass_center": "Punto en el centro de masas",
+    "dialog.pick_bodies_to_weigh": "elige al menos un cuerpo que pesar",
+    "help.construct.point.mass_center": "Crea un punto de construcción en el centro de masas de los cuerpos que elijas, ponderados por sus materiales. Se vuelve a calcular en cada reconstrucción con los cuerpos tal como están en su paso: un cambio de forma, de material o de inclusión en la masa lo mueve. Las operaciones posteriores no, salvo un movimiento de todos sus cuerpos, que lo lleva consigo. Los cuerpos excluidos de la masa o sin volumen no cuentan."
+  },
+  "fr": {
+    "cmd.construct.point.mass_center": "Point au centre de gravité",
+    "dialog.pick_bodies_to_weigh": "sélectionnez au moins un corps à peser",
+    "help.construct.point.mass_center": "Crée un point de construction au centre de gravité des corps sélectionnés, pondérés par leurs matériaux. Il est recalculé à chaque reconstruction à partir des corps tels qu’ils sont à son étape : un changement de forme, de matériau ou d’inclusion dans la masse le déplace. Les fonctions suivantes ne le déplacent pas, sauf un déplacement de tous ses corps, qui l’emporte. Les corps exclus de la masse ou sans volume ne comptent pas."
+  },
+  "he": {
+    "cmd.construct.point.mass_center": "נקודה במרכז המסה",
+    "dialog.pick_bodies_to_weigh": "בחרו גוף אחד או יותר לשקילה",
+    "help.construct.point.mass_center": "יוצר נקודת בנייה במרכז המסה של הגופים שבחרת, משוקללים לפי החומרים שלהם. היא מחושבת מחדש בכל בנייה מחדש לפי הגופים כפי שהם בשלב שלה: שינוי בצורה, בחומר או בהכללה במסה מזיז אותה. פעולות מאוחרות יותר אינן מזיזות אותה, מלבד הזזה של כל הגופים שלה, שלוקחת אותה איתם. גופים שאינם כלולים במסה או שאין להם נפח אינם נספרים."
+  },
+  "ja": {
+    "cmd.construct.point.mass_center": "重心の点",
+    "dialog.pick_bodies_to_weigh": "質量を計算するボディを1つ以上選択してください",
+    "help.construct.point.mass_center": "選んだボディの材料で重み付けした重心に構築点を作ります。再構築のたびに、そのステップでのボディから計算し直すため、形状、材料、「質量に含める」の変更に追従します。後のフィーチャーでは動きませんが、選んだボディをすべて移動すると一緒に動きます。質量から除外したボディや体積のないボディは数えません。"
+  },
+  "ko": {
+    "cmd.construct.point.mass_center": "질량 중심의 점",
+    "dialog.pick_bodies_to_weigh": "무게를 계산할 바디를 하나 이상 선택하세요",
+    "help.construct.point.mass_center": "선택한 바디를 재료로 가중한 질량 중심에 구성점을 만듭니다. 재구성할 때마다 해당 단계의 바디로 다시 계산하므로 형상, 재료 또는 질량에 포함 설정을 바꾸면 점이 움직입니다. 이후의 피처는 점을 움직이지 않지만, 선택한 바디를 모두 이동하면 함께 움직입니다. 질량에서 제외된 바디나 부피가 없는 바디는 계산하지 않습니다."
+  },
+  "vi": {
+    "cmd.construct.point.mass_center": "Điểm tại trọng tâm",
+    "dialog.pick_bodies_to_weigh": "chọn một hoặc nhiều thân khối để tính khối lượng",
+    "help.construct.point.mass_center": "Tạo một điểm dựng tại trọng tâm của các thân khối bạn chọn, tính theo vật liệu của chúng. Điểm được tính lại ở mỗi lần dựng lại từ các thân khối như ở bước của nó: thay đổi hình dạng, vật liệu hoặc việc tính vào khối lượng sẽ làm nó dịch chuyển. Các tính năng sau không làm nó dịch chuyển, trừ khi di chuyển tất cả thân khối của nó thì nó đi theo. Thân khối không tính vào khối lượng hoặc không có thể tích thì không được tính."
+  },
+  "zh": {
+    "cmd.construct.point.mass_center": "质心处的点",
+    "dialog.pick_bodies_to_weigh": "请选择一个或多个要计算质量的实体",
+    "help.construct.point.mass_center": "在所选实体按材料加权的质心处创建一个构造点。每次重建时都会按其步骤处的实体重新计算：更改形状、材料或“计入质量”会使它移动。之后的特征不会移动它，但移动其全部实体时它会一起移动。未计入质量或没有体积的实体不参与计算。"
+  }
+}

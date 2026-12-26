@@ -125,8 +125,8 @@ const BOX_EDIT: &str = "solid.box (edit)";
 const PICKED_PLANES: [&str; 4] =
     ["construct.plane.axis_point", "construct.plane.two_edges", "construct.plane.three_points", "construct.plane.perpendicular"];
 
-/// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
-/// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
+/// The construction axes made of picks alone (`cmd::picked_axis`): an Edit Feature of one maps its
+/// references as a whole, as the picked planes do (#28024). A principal axis has no reference.
 const PICKED_AXES: [&str; 5] = [
     "construct.axis.through_cylinder",
     "construct.axis.normal_to_face",
@@ -2321,7 +2321,7 @@ fn map_local_with_input(
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &kind else { return None };
         let mut out = params.clone();
-        for (key, reference) in crate::cmd::picked_axis_refs(def).1 {
+        for (key, reference) in crate::cmd::picked_axis_refs(def)?.1 {
             out[key] = serde_json::to_value(reference).ok()?;
         }
         return Some(out);
