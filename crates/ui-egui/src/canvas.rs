@@ -784,6 +784,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     draw_normal_arrows(app, painter, proj, &d);
+    crate::plugin_menu::route::draw(app, painter, proj, &d);
     if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
         labels.start_frame();
         if !ui.input(|i| i.pointer.primary_down()) {

@@ -1299,6 +1299,17 @@ key is the argument the plugin receives. The design follows the
   `items` schema), leaves Run off with the note to run the entry from the agent or the CLI.
 - **How many.** `minItems` and `maxItems` are the counts Run checks. With `maxItems: 1` a pick
   replaces the last one; otherwise a click adds an item, and clicking it again takes it out.
+  A `vertex` field with more than one item is a route, as Frame Member's path: points go in the
+  order clicked, a point clicked again is added again (the first one closes a loop) and
+  Ctrl+click takes out its last occurrence. While it picks, the dialog's Preview runs with the
+  point under the pointer as the route's next one, so the result follows the pointer before
+  the click; the field keeps only what was clicked. The viewport also draws the route at once,
+  a line through the clicked points and a fainter one on to the point under the pointer, so the
+  route shows before a preview that places real parts has run. Where the model has no point under
+  the pointer, a route takes one in free space, along X, Y or Z from its last point in whole
+  grid steps (a `vertex` item whose `body` is empty). Dragging a point of the route moves it, to
+  a point of the model or along X, Y or Z; its legs keep their directions, so
+  the free points next to it follow, while a point on the model stays.
   `required` with `minItems` of 1 or more needs a pick; required with no minimum sends `[]`;
   an optional field with nothing picked is left out.
 - **What the plugin receives.** Each item is the app's selection reference, as `select.set`

@@ -13623,6 +13623,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         (pick.map(|(h, s)| (h, Some(s))), behind)
     };
     let cand = stable_alignment_hover(app, &proj, hover.filter(|_| inside && !navigating), cand);
+    // A route picked for a plugin takes points in free space too, where the model has none.
+    let cand = cand.or_else(|| {
+        let p = picked.filter(|p| app.tool.is_none() && !crate::shell::covered(app, *p))?;
+        crate::plugin_menu::route::candidate(app, &proj, p).map(|(hit, sel)| (hit, Some(sel)))
+    });
     // A joint glyph under the pointer takes the hover from the face, edge or vertex its glyph
     // lies on: the joint is what a click there picks.
     let over_view = picked.filter(|p| !crate::shell::covered(app, *p));
@@ -15261,6 +15266,25 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     }
+    // Dragging a point of a route picked for a plugin moves it.
+    if app.tool.is_none() && primary_nav.is_none() && mode.is_none() && !held && !canvas_dragging {
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(a) = ui.input(|i| i.pointer.press_origin()).filter(|a| rect.contains(*a) && !crate::shell::covered(app, *a))
+        {
+            crate::plugin_menu::route::drag_start(app, &proj, a);
+        }
+        if crate::plugin_menu::route::dragging(app)
+            && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
+            && let Some(p) = drag_at
+        {
+            app.viewport.hover = None;
+            crate::plugin_menu::route::drag_to(app, &proj, p);
+        }
+    }
+    let route_dragging = crate::plugin_menu::route::dragging(app);
+    if route_dragging && !ui.input(|i| i.pointer.primary_down()) {
+        crate::plugin_menu::route::drag_end(app);
+    }
     // A sketch drag whose release never came (focus lost, a tool or dialog took over) ends here,
     // so the model does not stay behind its sketch until the next command. Not while CAD input
     // is held back (an issue report's capture): a release then belongs to the report, and the
@@ -15462,6 +15486,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::drag_extrude::started(app)
         && !crate::dim_view::dragging()
         && !crate::sketch3d::dragging()
+        && !route_dragging
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
         && !crate::feature_dims::dragging()

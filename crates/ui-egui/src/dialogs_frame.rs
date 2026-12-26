@@ -1053,6 +1053,16 @@ pub(crate) fn take_out(app: &mut SolveApp, sel: &Sel) -> bool {
     if app.applying.is_some() {
         return false;
     }
+    // A plugin's route of points (a list of vertex picks) takes points out the same way.
+    if let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::PluginPick { .. })) {
+        let active = d.active;
+        let removed = is_point(sel) && d.inputs.get_mut(active).is_some_and(|input| input.ordered_points && input.remove_last(sel));
+        if removed {
+            // The click changed the picks, so the dialog's Undo takes it back.
+            d.drag_undo.picked();
+        }
+        return removed;
+    }
     let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Frame(_)) && d.active == 0) else { return false };
     if !is_point(sel) || !d.inputs.first_mut().is_some_and(|path| path.ordered_points && path.remove_last(sel)) {
         return false;

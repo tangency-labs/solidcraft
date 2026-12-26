@@ -84,6 +84,7 @@ pub mod numbered;
 pub mod offset_ends;
 pub mod opposite_rounds;
 pub mod path;
+pub mod path_drag;
 pub mod placed_copy;
 pub mod placement3;
 pub mod placement_chain;
