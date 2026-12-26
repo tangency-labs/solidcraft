@@ -1420,7 +1420,7 @@ fn a_block_with_spline_corners_splits_far_from_the_origin() {
 fn a_posts_side_splits_where_the_plane_touches_the_rim_of_a_bar_or_a_hole() {
     rig_fixes();
     let mut wrong = Vec::new();
-    let angles = [0.0_f64, 0.6131, 1.5707963267948966, 2.5];
+    let angles = [0.0_f64, 0.6131, std::f64::consts::FRAC_PI_2, 2.5];
     let mut rows = Vec::new();
     for hole in [false, true] {
         for z in [15.0, 25.0] {
