@@ -279,11 +279,14 @@ fn edge_lengths(
     Some(lengths)
 }
 
-/// The faces of `a`, and those of `b`, that are not the other's surface within `tol` in the same
-/// place in the order.
-fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> [Vec<usize>; 2] {
-    let surface_tol = body_tolerance(a).min(tol);
-    let same = |i: usize| a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
+/// The faces of `a`, and those of `b`, that are not the other's surface within `tol` (a spline's
+/// within `spline_tol`) in the same place in the order.
+fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64, spline_tol: f64) -> [Vec<usize>; 2] {
+    let stated = body_tolerance(a);
+    let same = |i: usize| {
+        let surface_tol = stated.min(if analytic(a, i) { tol } else { spline_tol });
+        a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol))
+    };
     [a, b].map(|x| (0..x.face_count()).filter(|i| !same(*i)).collect())
 }
 
@@ -294,7 +297,7 @@ fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol:
 /// its stated tolerance. `false` too where those faces are all planes, cylinders, cones, spheres
 /// and tori, which their edges hold in place.
 fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    let [of_a, of_b] = other_surfaces(a, b, SNUG);
+    let [of_a, of_b] = other_surfaces(a, b, SNUG, SNUG);
     if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
         return false;
     }
@@ -313,10 +316,10 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 
 /// The area, volume or centre of mass that differs between bodies `a` and `b` whose corners, edges and faces lie in
 /// the same places, said in plain words. Only the faces that are not the same surface in the same
-/// place in the order have their area measured, and none where all of those are planes, cylinders,
-/// cones, spheres and tori, which cannot fold between the same edges. The volume is measured then
-/// too only where a face points the other way ([`points_another_way`]). A body that cannot be
-/// measured is not said to differ.
+/// place in the order (a spline to the last digit) have their area measured, and none where all of
+/// those are planes, cylinders, cones, spheres and tori, which cannot fold between the same edges.
+/// The volume is measured then too only where a face points the other way ([`points_another_way`]).
+/// A body that cannot be measured is not said to differ.
 ///
 /// What may differ follows from the faces lying within `tol` of each other. Moving a face's rim by
 /// `tol` changes its area by up to `tol` times the rim's length. Moving the face itself changes it
@@ -333,7 +336,9 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 /// the body's reach (no point of it is farther from its centre than its box's diagonal). A sheet's
 /// centre also moves with its faces, by up to `tol`.
 fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
-    let [of_a, of_b] = other_surfaces(a, b, tol);
+    // A spline within the tolerance of the other and not the same to the last digit was read
+    // another way: a ring whose ends were a hair apart was covered in part between the same edges.
+    let [of_a, of_b] = other_surfaces(a, b, tol, 0.0);
     // The area that may differ; `None` where no face can fold, and only a turned one is looked for.
     let area_tol = if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
         if !points_another_way(a, b, &of_a, tol) {
@@ -2380,6 +2385,11 @@ impl Session {
     /// only a refresh that reuses every result, and the bodies' display is made already when the
     /// window asked for it ([`Session::draw_recheck_at`]).
     pub fn settle_recheck(&mut self, wait: bool) -> Vec<String> {
+        // What the rebuild settles is no change of the user's: rows checked before stay checked.
+        self.keeping_row_checks(false, |s| Ok(s.take_recheck(wait))).unwrap_or_default()
+    }
+
+    fn take_recheck(&mut self, wait: bool) -> Vec<String> {
         let Some(recheck) = self.recheck.take() else { return Vec::new() };
         if self.live_links.is_some() || self.active_sketch.is_some() || self.provisional {
             self.recheck = Some(recheck);

@@ -1695,6 +1695,28 @@ pub struct MeasuredItems {
     /// Three or more round items: their spacing, centre to centre.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spacing: Option<Spacing>,
+    /// One flat face of a solid or surface body, or such a face and a straight line that runs along
+    /// it: the face's second moments of area.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_moments: Option<AreaMoments>,
+}
+
+/// A flat face's second moments of area about axes in the face through its centroid.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct AreaMoments {
+    /// The face's centroid.
+    pub centroid: [f64; 3],
+    /// The direction of the X axis: along the picked line, else along the world's X as seen on the
+    /// face, or its Y on a face square to X.
+    pub x_axis: [f64; 3],
+    /// The direction of the Y axis: a quarter turn to the left of X, seen from outside the body.
+    pub y_axis: [f64; 3],
+    /// ∫ y² dA (mm⁴): bending about the X axis.
+    pub ixx_mm4: f64,
+    /// ∫ x² dA (mm⁴): bending about the Y axis.
+    pub iyy_mm4: f64,
+    /// ∫ x·y dA (mm⁴).
+    pub ixy_mm4: f64,
 }
 
 /// What the centres of three or more round items lie on, seen along their axis.

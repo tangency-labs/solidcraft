@@ -2827,7 +2827,26 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, kind) in rewritten {
         s.doc_mut().feature_mut(id).ok_or_else(|| bad(cmd, "missing feature"))?.kind = kind;
     }
-    s.doc_mut().preserve_configuration_units(&old, &kept);
+    let scale = match solidcraft_doc::expr::unit_info(&old) {
+        Some((solidcraft_doc::expr::Kind::Length, scale)) => Some(scale),
+        _ => None,
+    };
+    let with_unit = |cell: &str, values: &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>| {
+        use solidcraft_doc::expr;
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+        // `w / (n + 1)` with `n` a length: a unit after the whole would leave the 1 to the design's.
+        // `w * (n + 1)` with `n` a count: right in every unit, also when `n` is 0 now and 1 later.
+        let stays = if expr::eval_with(cell, &look).ok()?.unitless() {
+            expr::differs_between_design_units(cell, &look)
+        } else {
+            expr::eval_with_units_given(cell, &look).is_some()
+        };
+        if stays {
+            return None;
+        }
+        super::clipboard_foreign::length_with_unit(cell, &old, scale?, values)
+    };
+    s.doc_mut().preserve_configuration_units(&old, &kept, &with_unit);
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
     }
@@ -3729,6 +3748,14 @@ fn validate_body_rename(s: &Session, cmd: &str, old: &str, name: &str, live_has:
 /// renames (`A -> X`, `B -> A`) double-remapping a reference that typed/anchor remapping
 /// already rewrote.
 fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BTreeMap<String, String>, has_chain: bool) -> Result<()> {
+    // A consumed tool is absent from the live bodies, but Combine still needs its name on replay.
+    // Compare both sides after the simultaneous rename, including when a tool itself moves aside.
+    if let FeatureKind::Combine { target, tools, .. } = &f.kind {
+        let renamed = renames.get(&target.0).unwrap_or(&target.0);
+        if tools.iter().any(|tool| tool != target && renames.get(&tool.0).unwrap_or(&tool.0) == renamed) {
+            return Err(bad(cmd, format!("`{renamed}` would be both target and tool of Combine feature `{}`; choose a different body name", f.name)));
+        }
+    }
     // The bodies a join/cut/intersect may change (a primitive's `targets`) are kept beside
     // the feature's kind, not in it (#1108).
     for b in &mut f.participants {
@@ -5263,6 +5290,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
+    /// A window's cut that the check refuses is tried again beside the window, not by the frame
+    /// that settles the check: that frame evaluates nothing, and a later one takes what was made.
+    #[test]
+    fn a_windows_refused_cut_is_tried_again_beside_the_session() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-retry-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.step");
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            assert!(!s.doc.certify_geometry);
+            let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+            let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
+            s.model.result(id).and_then(|f| f.import_report.clone()).expect("the import's check").settled().expect("the check ends");
+            s.set_background_checks(true);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [15, 25, 5], "operation": "cut", "targets": ["Bloco"]}),
+            );
+            if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
+                return; // One core: the checks run in line.
+            }
+            assert!(s.model.checking_features(), "the cut's check runs beside the window");
+            assert!(s.model.settle_feature_checks(true), "it refuses the cut");
+            let before = s.evaluations;
+            assert!(!s.settle_feature_checks(false), "this frame only starts the second try");
+            let began = std::time::Instant::now();
+            loop {
+                assert!(s.evaluations == before && s.model.checking_features(), "nothing is evaluated here while it runs");
+                if s.settle_feature_checks(false) {
+                    break;
+                }
+                assert!(began.elapsed().as_secs() < 300);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!s.model.checking_features() && !s.settle_feature_checks(false), "it is not tried without end");
+            let error = s.model.results.last().and_then(|r| r.error.clone()).expect("the certified try is refused too");
+            assert!(error.contains("SMLib's check refuses the result"), "{error}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn repair_part_patches_a_missing_face_as_one_undoable_feature() {
         let mut s = Session::default();
@@ -6128,6 +6199,25 @@ mod tests {
             solidcraft_doc::FeatureKind::Remove { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect(),
             other => panic!("{remove} is not a Remove feature: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rename_body_cannot_turn_a_combine_tool_into_its_target() {
+        let mut s = Session::default();
+        for x in [0, 5] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Body2"], "operation": "join", "name": "JoinBoxes"}));
+        assert_eq!(names(&s), ["Body1"]);
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        for params in [json!({"body": "Body1", "name": "Body2"}), json!({"bodies": ["Body1"], "name": "Body2"})] {
+            let error = s.execute("body.rename", &params).unwrap_err().to_string();
+            assert!(error.contains("JoinBoxes") && error.contains("Body2"), "{error}");
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+            assert_eq!(names(&s), ["Body1"]);
+        }
+        run(&mut s, "body.rename", json!({"body": "Body1", "name": "Joined"}));
+        assert_eq!(names(&s), ["Joined"]);
     }
 
     /// A body takes the name of a body a Remove feature removed (#28147): the removed body moves

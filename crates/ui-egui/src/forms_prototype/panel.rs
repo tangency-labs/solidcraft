@@ -503,7 +503,11 @@ fn edited_points(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.ui.forms_cage = selected == 1;
     }
 }
-fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
+pub(super) fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let label = tr!(app, "forms.prototype.cage_only").to_owned();
+    let (help, needs_cage) = (tr!(app, "forms.prototype.cage_only_help").to_owned(), tr!(app, "forms.prototype.cage_only_needs_cage").to_owned());
+    let r = ui.add_enabled_ui(cage::on(app), |ui| ui_kit::checkbox(ui, &label, &mut app.ui.forms_cage_only).backing_on_hover_text(help)).inner;
+    crate::scenario::publish_handle("forms_cage_only", r.backing_on_disabled_hover_text(needs_cage).rect.center());
     // The cage always shows its points.
     let surface = !cage::on(app);
     ui.add_enabled_ui(surface, |ui| ui_kit::checkbox(ui, tr!("forms.prototype.show_points"), &mut app.forms_prototype.points));

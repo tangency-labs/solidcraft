@@ -1000,7 +1000,6 @@ fn far_quadrant(k: &Kernel, b: &Brep, eu: EdgeuseId, origin: Point3, tol_uv: f64
 /// within the convex hull of its control points (their box).
 fn edge_use_hull(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Option<(Point2, Point2)> {
     use crate::curve::curve::CurveKind;
-    use crate::nurbs::math::NOW;
     let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
     let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
     let edge = b.edge(edge_of(b, eu).ok()?).ok()?;
@@ -1053,36 +1052,14 @@ fn edge_use_hull(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Option<(Point2, Point2)
         _ => return None,
     };
     let nurb = trim.nurb.as_ref()?;
-    let p = nurb.degree();
-    let cpts = nurb.cpts();
-    let well_made = p >= 1
-        && cpts.len() > p
-        && nurb.knots().len() == cpts.len() + p + 1
-        && nurb
-            .knots()
-            .windows(2)
-            .all(|w| matches!(w, [a, b] if a <= b));
     let domain = trim.natural_interval();
     let within = edge.interval.min() >= domain.min()
         && edge.interval.max() <= domain.max()
         && in_hull_domain(nurb, &edge.interval);
-    if !(well_made && within && evaluates_everywhere(nurb.knots(), p))
-        || trim.is_out_of_bounds_enabled()
-    {
+    if !within || trim.is_out_of_bounds_enabled() {
         return None;
     }
-    for c in cpts {
-        if !(c.w == NOW || (c.w > 0.0 && c.w.is_finite())) {
-            return None;
-        }
-        let e = c.to_euclid();
-        if !(e.x.is_finite() && e.y.is_finite()) {
-            return None;
-        }
-        lo = Point2::new(lo.x.min(e.x), lo.y.min(e.y));
-        hi = Point2::new(hi.x.max(e.x), hi.y.max(e.y));
-    }
-    (lo.x <= hi.x && lo.y <= hi.y).then_some((lo, hi))
+    nurb.trim_hull()
 }
 
 /// The most boxes [`trim_boxes`] or [`edge_curve_boxes`] makes in one call: past this the
@@ -1343,7 +1320,9 @@ fn with_solve_slack(ivl: &Extent1d) -> Extent1d {
 fn in_hull_domain(nurb: &crate::nurbs::crv_basic::Curve, ivl: &Extent1d) -> bool {
     let (p, knots) = (nurb.degree(), nurb.knots());
     let n = nurb.cpts().len();
-    if !knots.windows(2).all(|w| matches!(w, [a, b] if a <= b)) {
+    // the kept answer first: a point tested against a face asks this of every trim
+    if !(nurb.knots_are_nondecreasing() || knots.windows(2).all(|w| matches!(w, [a, b] if a <= b)))
+    {
         return false;
     }
     let (Some(&first), Some(&last), Some(&lo), Some(&hi)) =
@@ -1353,23 +1332,6 @@ fn in_hull_domain(nurb: &crate::nurbs::crv_basic::Curve, ivl: &Extent1d) -> bool
     };
     let widened = with_solve_slack(ivl);
     widened.min().max(first) >= lo && widened.max().min(last) <= hi
-}
-
-/// Not upstream: whether a B-spline of degree `p` on `knots` (nondecreasing, as many as
-/// its control points call for) evaluates at every finite parameter, points and
-/// derivatives (`sm_CrvEval`, `sm_CrvDerivs`): a degree below the evaluators' scratch
-/// bounds, finite knots, and every positive knot gap far above the `1e-24` (basis) and
-/// `SM_EFF_ZERO_SQ` (derivative) divisor guards. Each divisor they test is a difference
-/// of two knots on either side of the evaluated span (which `FindSpan` returns nonempty),
-/// so it is at least that span's length less a few roundings of the knots' size.
-fn evaluates_everywhere(knots: &[f64], p: usize) -> bool {
-    let size = knots.iter().fold(0.0_f64, |m, u| m.max(u.abs()));
-    let shortest = 1e-12 * (1.0 + size);
-    p < crate::nurbs::knots::MAX_DEGREE
-        && size.is_finite()
-        && knots
-            .windows(2)
-            .all(|w| matches!(w, [a, b] if b == a || b - a >= shortest))
 }
 
 /// Not upstream: what a point classification of face `f` at `uv` needs to leave out an
