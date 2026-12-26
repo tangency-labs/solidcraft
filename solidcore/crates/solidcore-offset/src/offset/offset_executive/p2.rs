@@ -6208,6 +6208,17 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    shell_tracing_regions(kernel, original, options, faces)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, and where its walls did not close, the one with
+/// the regions of its inset taken in the other two ways.
+fn shell_tracing_regions(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.inside_out_regions.keep(false);
     kernel.walls_apart.trace(false);
     let first = shell_cutting_zones(kernel, original, options, faces);
