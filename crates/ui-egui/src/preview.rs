@@ -1186,7 +1186,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     if cmds.is_empty() || as_new_body(cmds).is_some() {
         return None;
     }
-    let renames_an_edit = cmds.len() > 1;
+    let several = cmds.len() > 1;
     let mut setup = cmds.to_vec();
     for (command, params) in &mut setup {
         let (command, params) = if command == "timeline.redefine" {
@@ -1226,10 +1226,16 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sphere" => &["radius", "diameter"],
             "solid.torus" => &["major", "minor"],
             "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
+            // The size pulled at the arrow in the model (#41260).
+            "solid.shell" => &["thickness"],
+            "solid.dome" => &["height"],
+            "solid.bounding_solid" => &["margin"],
+            // The parameter that size names, set before its feature.
+            "parameters.change" if several => &["expression"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
-            "timeline.rename" if renames_an_edit => &[],
+            "timeline.rename" if several => &[],
             _ => return None,
         };
         let params = params.as_object_mut()?;

@@ -270,6 +270,19 @@ The value shows beside the arrow, where you can type it too, and Esc during a pu
 size that holds a parameter's name or a formula has no arrow, so a pull never replaces it. An arrow
 that would lie on another one stands a little further out.
 
+**Shell**, **Dome** and **Bounding Solid** have one such arrow, with its value beside it from the
+start:
+
+| Feature | Arrow | Where it stands |
+| --- | --- | --- |
+| Shell | Thickness | Across the wall at the rim of the opening: inward for Inside, outward for Outside, both ways for Both. For a closed hollow, or when the first face picked is curved, on the largest flat face that stays |
+| Dome | Height | On the middle of the picked face, the way the dome rises |
+| Bounding Solid | Margin | On the middle of the top of the box; all six sides move together, down to 0 for a tight box |
+
+When one of these three holds just a parameter's name, a pull changes the parameter: the field shows
+`wall = 3 mm` until OK, then `wall` again, and one Undo takes back the feature and the parameter
+together. A formula has no arrow.
+
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making
 the far end smaller. For example, a 10 × 10 mm square extruded 10 mm with `taper: "5 deg"`

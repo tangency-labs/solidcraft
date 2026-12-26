@@ -1308,8 +1308,17 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
     }
+    let before = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
+    let command = if d.editing.is_some() { Some("timeline.redefine") } else { d.command() };
+    if crate::dialog_pulled_parameter::changes(d)
+        && let Some(command) = command.and_then(solidcraft_engine::find_command)
+    {
+        // The parameter pulled and the feature that uses it are one step (#41260). In Edit Feature
+        // the first of them goes back to the whole design, not to the editor's rolled back one.
+        crate::undo_merge::merge_undo(&mut app.session.undo, &before.0, &before.1, command.label);
+    }
     // Before the replies, so a notice one of them raises keeps its own Undo.
     app.drop_stale_undo(revision);
     app.big_operation = true;
@@ -3101,7 +3110,7 @@ impl Dialog {
 
     /// Faces Shell will open, including the tangent chain. Keep the input itself as the
     /// user's picks so switching the option off, clearing, and editing all remain reversible.
-    fn shell_faces(&self, s: &Session) -> Option<std::sync::Arc<[Sel]>> {
+    pub(crate) fn shell_faces(&self, s: &Session) -> Option<std::sync::Arc<[Sel]>> {
         if !matches!(self.kind, Kind::Shell { .. }) || self.extra.get("tangent_chain").and_then(Value::as_bool) != Some(true) {
             return None;
         }
@@ -9408,6 +9417,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
             crate::operations::ended(app, "apply", outcome);
         }
     }
+    if applied {
+        crate::dialog_pulled_parameter::settle(&mut d);
+    }
     if applied && apply_again {
         d.preselection = None;
         d.other_hole_placement = None;
@@ -10872,6 +10884,13 @@ fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&
 /// An edited bounding solid's margin for each side, as `for_feature` keeps it in the dialog.
 const KEPT_MARGINS: &str = "kept_margins";
 
+/// Whether an edited bounding solid still has a margin of its own for each side: its Margin field
+/// is as it was, so none of them is what the field says.
+pub(crate) fn keeps_side_margins(d: &Dialog) -> bool {
+    let Kind::Stock { margin } = &d.kind else { return false };
+    d.extra.get(KEPT_MARGINS).and_then(|kept| kept.get("margin")).and_then(Value::as_str) == Some(margin.trim())
+}
+
 /// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
 const KEPT_EDGE_RADII: &str = "kept_edge_radii";
 
@@ -11588,6 +11607,17 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    // A parameter an arrow was pulled on is set first: the feature is made with its new value.
+    let Some((own, parameter)) = crate::dialog_pulled_parameter::split(&app.session.doc, d) else {
+        return commands_without_parameter(app, d, preview);
+    };
+    let mut cmds = commands_without_parameter(app, &own, preview)?;
+    cmds.insert(0, parameter);
+    Ok(cmds)
+}
+
+/// [`commands_for_apply`] for the dialog's own feature.
+fn commands_without_parameter(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     if let Some(matches) = &d.align_matches {
         return matches.commands(app, d, preview);
     }
@@ -13844,6 +13874,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             if matches!(d.kind, Kind::Fillet { .. }) && (k == KEPT_EDGE_RADII || k == KEPT_START) {
+                continue;
+            }
+            // What an arrow pulled: `commands_for_apply` sets the parameter.
+            if k == crate::dialog_pulled_parameter::PULLED {
                 continue;
             }
             if k == KEPT_MARGINS {

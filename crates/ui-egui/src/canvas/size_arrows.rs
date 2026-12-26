@@ -21,7 +21,7 @@ use crate::place_gizmo::primitive::sizes::{Size, sizes, text_mut};
 use crate::viewport::Proj;
 
 /// An arrow shorter than this on screen (logical points) points at the viewer, or nearly.
-const SHORTEST: f32 = 10.0;
+pub(super) const SHORTEST: f32 = 10.0;
 
 /// How far out an arrow in the way of another moves at a time (logical points), and how many
 /// places it tries.
@@ -254,7 +254,8 @@ fn pull(
         head_on_value: false,
         give_way: None,
         base_dot: false,
-        wall: Some(Wall { share: size.wall.share, range: size.range, handle: handle_name(size.key), rests }),
+        rests,
+        wall: Some(Wall { share: size.wall.share, range: size.range, handle: handle_name(size.key) }),
     };
     let decimals = app.preferences.length_decimals;
     let ink = [t.manipulator, t.accent];

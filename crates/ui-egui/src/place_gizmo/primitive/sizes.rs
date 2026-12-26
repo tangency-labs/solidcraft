@@ -45,6 +45,8 @@ pub(crate) struct Range {
 
 impl Range {
     const ABOVE_ZERO: Range = Range { low: 0.0, high: f64::INFINITY, ends: false };
+    /// Zero too.
+    pub(crate) const FROM_ZERO: Range = Range { ends: true, ..Range::ABOVE_ZERO };
 
     /// Longer than `low`, along the axis or, where `way` is below zero, against it.
     fn beyond(low: f64, way: f64) -> Range {

@@ -77,6 +77,7 @@ pub mod design_tab_prefs;
 pub mod design_view_ui;
 mod dialog_descriptor;
 mod dialog_drag_undo;
+mod dialog_pulled_parameter;
 pub mod dialogs;
 pub mod dialogs_align;
 pub mod dialogs_appearance;
