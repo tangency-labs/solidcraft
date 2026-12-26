@@ -4219,9 +4219,9 @@ fn inherit_faces(
             replaced.push(old);
         } else {
             if let Some(face_name) = &old.name {
-                let named: Vec<usize> = (0..body.body.face_count()).filter(|i| solidcraft_doc::naming::face_has_name(body, *i, face_name)).collect();
+                let named: Vec<usize> = (0..body.body.face_count()).filter(|i| solidcraft_doc::naming::face_has_look(body, *i, face_name)).collect();
                 if solidcraft_doc::naming::is_split_piece_match(body, face_name, &named) {
-                    blocked.extend(named);
+                    blocked.extend(solidcraft_doc::appearance::seam_connected_split_pieces(body, face_name, &named));
                 } else {
                     blocked.extend(solidcraft_doc::naming::faces_with_stem(body, face_name));
                 }
@@ -4240,7 +4240,7 @@ fn inherit_faces(
             // Keep that baseline as a tombstone if the local override is later removed.
             if let Some(old) = previous.iter().find(|old| {
                 names.get(*index).is_some_and(|name| old.name.as_ref() == Some(name))
-                    || old.name.as_deref().is_some_and(|old_name| solidcraft_doc::naming::face_has_name(body, *index, old_name))
+                    || old.name.as_deref().is_some_and(|old_name| solidcraft_doc::naming::face_has_look(body, *index, old_name))
             }) {
                 let mut old = old.clone();
                 old.body = name.into();
@@ -10510,6 +10510,8 @@ mod tests {
 
     #[test]
     fn update_links_reads_again_only_the_designs_that_changed() {
+        // The evaluation counts below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-reads-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (plate, block) = (dir.join("plate.solidcraft"), dir.join("block.solidcraft"));
@@ -12360,6 +12362,8 @@ mod tests {
 
     #[test]
     fn update_links_batches_refreshes_and_deduplicates_duplicate_sources() {
+        // The evaluation counts below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for with_sketch in [false, true] {
             let dir = std::env::temp_dir().join(format!("solidcraft-link-batch-par-{with_sketch}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);

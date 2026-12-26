@@ -131,6 +131,7 @@ pub(crate) fn selection_summary(app: &SolveApp) -> Option<String> {
                 ("body", body.map(|b| Parent::Component(doc.model_body_component(b))))
             }
             Sel::Face { body, .. } => ("face", Some(Parent::Body(body))),
+            Sel::CutFace { body, .. } => ("cut_face", Some(Parent::Body(body))),
             Sel::Edge { body, .. } => ("edge", Some(Parent::Body(body))),
             Sel::Vertex { body, .. } => ("vertex", Some(Parent::Body(body))),
             Sel::Feature { id } => {
