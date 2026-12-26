@@ -1,1 +1,0 @@
-exchange: a rational spline circle in an imported curve is recognised as the exact circle it is, so imported NURBS cylinders, domes and tori build their faces on it (#32362)
