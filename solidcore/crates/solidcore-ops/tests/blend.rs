@@ -2528,6 +2528,173 @@ impl RibBack {
     }
 }
 
+/// A plate (x -20 to 20, y -10 to 32, z 0 to 20), a round boss of radius 10 over it (its axis
+/// along y at x = 0, z = 90, from y = -10 to 14) and a rib 12 wide (x -6 to 6) from one to the
+/// other. The rib's back rises from the plate's edge y = 32 on [`RibBack::Curved`] until it is
+/// upright and runs on flat into the boss, square to the boss's axis. Each foot of the rib has a
+/// round of radius 2, and the back is split over the foot rounds, along x = 6 and x = -6.
+///
+/// With every sharp edge of the rib but its front's: the plate's edge under and beside the back
+/// in its five pieces, the foot rounds' ends, the back's edges in their two pieces each, and the
+/// rib's three inside edges on the boss.
+fn rib_from_plate_to_boss() -> (Body, [usize; 14]) {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::primitive::api_primitives::create_cylinder_on;
+    use solidcore_ops::split::{split_faces, Tool};
+
+    let [ay, az] = RIB_BACK_AXIS;
+    let [front, boss_z, boss_r] = [-10.0, 90.0, 10.0];
+    let back_y = ay - 55.0;
+    let b = built(|k| {
+        let plate = create_box(k, Vec3::new(-20.0, front, 0.0), 40.0, 32.0 - front, 20.0)?;
+        let block = create_box(
+            k,
+            Vec3::new(-6.0, front, 20.0),
+            12.0,
+            32.0 - front,
+            az - 20.0,
+        )?;
+        let frame = Axis2Placement::new(
+            Vec3::new(-10.0, ay, az),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let hollow = create_cylinder_on(k, &frame, 55.0, 20.0)?;
+        let foot = boolean_difference(k, block, hollow)?;
+        let upright = create_box(
+            k,
+            Vec3::new(-6.0, front, az),
+            12.0,
+            back_y - front,
+            boss_z - az,
+        )?;
+        let rib = boolean_union(k, foot, upright)?;
+        let frame = Axis2Placement::new(
+            Vec3::new(0.0, front, boss_z),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        let boss = create_cylinder_on(k, &frame, boss_r, 24.0)?;
+        let part = boolean_union(k, plate, rib)?;
+        boolean_union(k, part, boss)
+    });
+    let feet = [
+        edge_at(&b, [6.0, 0.0, 20.0]),
+        edge_at(&b, [-6.0, 0.0, 20.0]),
+    ];
+    blend(&b, Blend::Round, &feet, &[2.0], &[], Corners::Filled).unwrap();
+
+    let back = RibBack::Curved;
+    let (_, order) = b.to_record().unwrap();
+    let on_back = b
+        .face_at(&order, [0.0, back.y_at(40.0), 40.0], 1e-6)
+        .unwrap()
+        .unwrap();
+    let side = |x: f64| Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [x, 32.0, 20.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-50.0, 10.0], [-10.0, 90.0]],
+    };
+    let (b, _) = split_faces(&b, &order, &[on_back], &[side(6.0), side(-6.0)])
+        .unwrap()
+        .unwrap();
+
+    let foot_x = 8.0 - 3.0_f64.sqrt();
+    let at = |s: f64| {
+        [
+            edge_at(&b, [s * 7.0, 32.0, 20.0]),
+            edge_at(&b, [s * 14.0, 32.0, 20.0]),
+            nearest_edge(&b, [s * foot_x, back.y_at(21.0), 21.0]),
+            edge_at(&b, [s * 6.0, back.y_at(40.0), 40.0]),
+            edge_at(&b, [s * 6.0, back_y, 75.0]),
+            edge_at(&b, [s * 6.0, -4.0, boss_z - 8.0]),
+        ]
+    };
+    let ([p0, p1, p2, p3, p4, p5], [q0, q1, q2, q3, q4, q5]) = (at(1.0), at(-1.0));
+    let middle = edge_at(&b, [0.0, 32.0, 20.0]);
+    let top = edge_at(&b, [0.0, back_y, boss_z - boss_r]);
+    let edges = [middle, p0, q0, p1, q1, p2, q2, p3, q3, p4, q4, p5, q5, top];
+    (b, edges)
+}
+
+/// Every edge of a rib rounded in one go, from the edge of its plate up to the round boss it
+/// carries ([`rib_from_plate_to_boss`]). Two kinds of corner meet in that selection. Where a foot
+/// round runs out at the plate's edge the corner is one ball beside a torus, past the short edge
+/// the split leaves there: that corner refused the whole fillet from a radius of 1.54 on. Where
+/// the back's edge ends on the boss, an outside edge meets two inside ones.
+///
+/// Up to the boss the volume is worked out without the kernel: at the plate, the part no ball
+/// inside the body reaches (as for
+/// [`rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball`], good to 2e-5); along the
+/// back, the round's section turned about the back's axis and then carried on straight to the
+/// boss. The corner at the boss lies beside a curved face, where it is a patch between the rounds'
+/// ends and no ball's path, so it has no closed form: it has to join every round smoothly, and be
+/// the corner that the edges at the boss make when they are rounded on their own.
+#[test]
+fn every_edge_of_a_rib_from_a_plate_to_a_round_boss_rounds_together() {
+    use solidcore_ops::tangent::blend_finds_smooth_ordered;
+
+    all_fixes();
+    for (r, removed) in [(2.0, 145.410_68), (1.6, 93.169_84), (1.0, 36.454_34)] {
+        let change = |pick: fn(&[usize; 14]) -> Vec<usize>, counts: [usize; 3]| {
+            let (b, edges) = rib_from_plate_to_boss();
+            // the plate's 7 faces, the front shared with the rib and the boss; the rib's 2 sides,
+            // 2 foot rounds and its back's 4 (hollow, two strips beside it, flat); the boss's 2
+            assert_eq!(b.counts().unwrap(), [17, 41, 26]);
+            let before = volume(&b);
+            let edges = pick(&edges);
+            let what = format!("r {r}, {} edges", edges.len());
+            let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(b.counts().unwrap(), counts, "{what}");
+            assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+            assert_eq!(made.dropped, vec![false; edges.len()], "{what}");
+            assert!(made.holes.is_empty(), "{what}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            (volume(&b) - before, b)
+        };
+        // the strips go; 9 rounds (the plate's edge under the back is one), and a torus and a
+        // ball at each foot
+        let (to_boss, _) = change(|e| e[..11].to_vec(), [15 + 9 + 4, 66, 40]);
+        assert!(
+            (to_boss + removed).abs() < 1e-4,
+            "r {r}: up to the boss the volume changed by {to_boss}"
+        );
+
+        // with the 3 rounds on the boss and a face at each of its 2 corners
+        let (all, b) = change(|e| e.to_vec(), [15 + 12 + 4 + 2, 77, 46]);
+        assert_eq!(balls_past_tori(&b, 2.0 + r, r, "all").len(), 2, "r {r}");
+        // only edges nobody rounded are left sharp: 4 round the plate's bottom, its 4 upright, 2
+        // along its top's sides, the ends of 2 rounds there, the front's 8 with the plate's top,
+        // the foot rounds, the rib and the rounds on the boss, and the boss's 2 rims, the front
+        // one in two parts at its seam
+        let (record, order) = b.to_record().unwrap();
+        let every: Vec<usize> = (0..record.edges.len()).collect();
+        let smooth = blend_finds_smooth_ordered(&b, &order, &every).unwrap();
+        let sharp = smooth.iter().filter(|&&s| !s).count();
+        assert_eq!(sharp, 4 + 4 + 2 + 2 + 8 + 3, "r {r}");
+
+        // the boss's corners, from the back's edges with and without the edges on the boss, to the
+        // same 1e-4: the bodies' edges hold to 4e-5
+        let alone = |pick: fn(&[usize; 14]) -> Vec<usize>| {
+            let (b, edges) = rib_from_plate_to_boss();
+            let before = volume(&b);
+            blend(&b, Blend::Round, &pick(&edges), &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+            volume(&b) - before
+        };
+        let at_boss = alone(|e| e[7..].to_vec()) - alone(|e| e[7..11].to_vec());
+        assert!(
+            (all - to_boss - at_boss).abs() < 1e-4,
+            "r {r}: {} at the boss, {at_boss} on its own",
+            all - to_boss
+        );
+    }
+}
+
 /// A plate (x -20 to 20, y 12 to 32, z 0 to 20) with a rib 12 wide on it (x -6 to 6) under
 /// `back`, which runs down to the plate's edge y = 32, and a round of radius 2 along each foot of
 /// the rib. The foot rounds run out on the back at (8, 32, 20) and (-8, 32, 20), where the back
