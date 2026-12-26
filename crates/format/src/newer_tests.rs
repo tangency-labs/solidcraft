@@ -527,6 +527,21 @@ fn left_out_elements_go_back_as_a_search_of_the_list_did() {
     assert!(back > 0 && clashed > 0, "{back} {clashed}");
 }
 
+/// Records of a list told apart by id go back beside others of their name, and stay out, named,
+/// when their id is taken. Their places in the file say which records were read.
+#[test]
+fn left_out_records_go_back_by_their_id() {
+    let mut said = NewerFile::new("App", &newer());
+    said.keep_record("scans", 0, json!({"id": 1, "name": "Scan", "x": 1}), "scan 1".into());
+    said.keep_record("scans", 2, json!({"id": 3, "name": "Scan", "x": 3}), "scan 3".into());
+    assert_eq!(said.not_understood, ["scan 1", "scan 3"]);
+    assert_eq!(said.left_out("scans"), BTreeSet::from([0, 2]));
+    assert!(said.left_out("params").is_empty());
+    let mut saved = json!({"scans": [{"id": 2, "name": "Scan"}, {"id": 3, "name": "New"}]});
+    assert_eq!(said.restore_into(&mut saved), ["`scans` element Scan, replaced by what was made here"]);
+    assert_eq!(saved, json!({"scans": [{"id": 2, "name": "Scan"}, {"id": 3, "name": "New"}, {"id": 1, "name": "Scan", "x": 1}]}));
+}
+
 /// Each path is named whole, however long the names and keys in it, while the lines that name
 /// fields fit in [`NAMED_BYTES`] together. The rest are counted in one more line, when comparing
 /// and when saving, and so are elements that can't go back.

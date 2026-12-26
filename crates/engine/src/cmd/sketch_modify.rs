@@ -779,6 +779,20 @@ fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
     Ok(TrimCuts { cuts, full })
 }
 
+/// Break's refusal of a pick (`at`) on a curve with no place to split it at, saying what it needs
+/// (#38073). The window shows both sentences in its language, without the part for commands.
+pub(super) fn no_break_place(cmd: &str, closed: bool) -> crate::EngineError {
+    let why = if closed { BREAK_NEEDS_TWO_PLACES } else { BREAK_NEEDS_A_PLACE };
+    bad(cmd, format!("{why}{BREAK_OR_POINTS}"))
+}
+/// An open curve that nothing crosses and no point is on.
+pub const BREAK_NEEDS_A_PLACE: &str = "nothing crosses this curve and no point is on it. Draw a curve across it or put a point on it, then break it";
+/// A closed curve with fewer than two such places.
+pub const BREAK_NEEDS_TWO_PLACES: &str =
+    "a closed curve breaks between two places where another curve crosses it or a point is on it. Add what is missing, then break it";
+/// The other way, for commands only.
+pub const BREAK_OR_POINTS: &str = " (or give `points` to split it anywhere)";
+
 /// Near-coincident ends are already split and must not leave a zero-length piece.
 fn drop_end_cuts(sh: &Shape, cuts: &mut Vec<Boundary>) {
     if sh.is_full() {
@@ -2016,7 +2030,10 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             kept.into_iter().unzip()
         } else {
             let at = req_vec2(cmd, p, "at")?;
-            let (cuts, _) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));
+            let (cuts, full) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));
+            if cuts.is_empty() {
+                return Err(no_break_place(cmd, full));
+            }
             (cuts.iter().map(|c| c.parameter).collect(), cuts.into_iter().map(Some).collect())
         };
         let (t0, t1) = sh.range();
@@ -5976,14 +5993,20 @@ struct OffsetOptions {
     distance2: Option<f64>,
 }
 
-/// The curves a chain from `first` may walk: every eligible curve of its kind (drawn or
-/// construction) when the chain follows, else only the picks.
+/// With Chain on, follow eligible curves of the same kind (drawn or construction).
+/// A fit spline's tangent lines double back at its ends, so only include them when picked.
 fn offset_pool(sk: &Sketch, first: usize, sel: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Vec<usize> {
     if !use_chain {
         return sel.to_vec();
     }
     let construction = sk.curves.get(first).is_some_and(|f| f.construction);
-    (0..sk.curves.len()).filter(|i| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == construction)).collect()
+    sk.curves
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            (c.construction == construction && eligible.contains(&c.id) && (c.spline_handle_of.is_none() || sel.contains(&i))).then_some(i)
+        })
+        .collect()
 }
 
 /// Whether Offset would leave the curve `id` out if it were picked next, after `picks` (curve
