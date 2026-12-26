@@ -44,6 +44,7 @@ use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW, NOZ};
 use solidcore::nurbs::srf_basic::Surface as NurbSurface;
 use solidcore::query::brep::{BoundingBoxOptions, calculate_bounding_box};
+use solidcore::query::face::p1::calculate_shell_bounding_box;
 use solidcore::surface::ball_patch::BallPatch;
 use solidcore::surface::cone::Cone;
 use solidcore::surface::plane::Plane;
@@ -3075,7 +3076,6 @@ thread_local! {
 /// show that the first shell encloses the others). Shells without vertices (such as a whole sphere
 /// or torus) have no corner point to rule the others out, so their containment tests still run.
 fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Result<bool> {
-    use solidcore::query::face::p1::calculate_shell_bounding_box;
     let infinite = b.infinite_region();
     let mut tests = 0usize;
     let mut proven = true;
@@ -3145,15 +3145,30 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Re
     Ok(proven)
 }
 
+/// The faces of `s`, each with the vertices of its loops (one shared by two loops is listed twice).
+fn shell_face_vertices(b: &Brep, s: ShellId) -> Result<Vec<(FaceId, Vec<VertexId>)>> {
+    let mut faces = Vec::new();
+    for fu in b.shell(s).map_err(sc("GetShells"))?.get_faceuses().map_err(sc("GetFaceuses"))? {
+        let faceuse = b.faceuse(fu).map_err(sc("GetFaceuses"))?;
+        let Some(f) = faceuse.face else { continue };
+        let mut vertices = Vec::new();
+        for &lu in &faceuse.loopuses {
+            for v in vertex::loopuse_vertices(b, lu).map_err(sc("GetVertices"))? {
+                let missing = || sc("GetVertices")(SolidError::invalid_input("GetVertices", "a vertex use without vertex"));
+                vertices.push(v.ok_or_else(missing)?);
+            }
+        }
+        faces.push((f, vertices));
+    }
+    Ok(faces)
+}
+
 /// All distinct vertices of `s`, each with its 3D point and vertex zone tolerance.
 fn shell_corner_points(b: &Brep, s: ShellId) -> Result<Vec<(Point3, f64)>> {
     let mut seen = std::collections::HashSet::new();
     let mut corners = Vec::new();
-    for fu in b.shell(s).map_err(sc("GetShells"))?.get_faceuses().map_err(sc("GetFaceuses"))? {
-        let Some(f) = b.faceuse(fu).map_err(sc("GetFaceuses"))?.face else {
-            continue;
-        };
-        for v in solidcore::query::face::p2::face_vertices(b, f, false, None).map_err(sc("GetVertices"))? {
+    for (_, vertices) in shell_face_vertices(b, s)? {
+        for v in vertices {
             if seen.insert(v) {
                 let p = vertex::point(b, v).map_err(sc("SmVertex::GetPoint"))?;
                 let tol = vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?;
@@ -3173,16 +3188,14 @@ fn shell_max_tolerance(b: &Brep, s: ShellId) -> Result<f64> {
             max = t;
         }
     };
-    for fu in b.shell(s).map_err(sc("GetShells"))?.get_faceuses().map_err(sc("GetFaceuses"))? {
-        let Some(f) = b.faceuse(fu).map_err(sc("GetFaceuses"))?.face else {
-            continue;
-        };
+    for (f, vertices) in shell_face_vertices(b, s)? {
         take(face_tolerance(b, f)?);
-        for e in solidcore::topology::topology_traverser::face_edges(b, f).map_err(sc("GetEdges"))? {
-            take(edge::tolerance(b, e).map_err(sc("SmEdge::GetTolerance"))?);
-        }
-        for v in solidcore::query::face::p2::face_vertices(b, f, false, None).map_err(sc("GetVertices"))? {
+        for v in vertices {
             take(vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?);
+            // Every edge of the face starts at one of its loops' vertices.
+            for e in vertex::edges(b, v, Some(f)).map_err(sc("GetEdges"))? {
+                take(edge::tolerance(b, e).map_err(sc("SmEdge::GetTolerance"))?);
+            }
         }
     }
     Ok(max)
@@ -3223,7 +3236,7 @@ fn each_other_box_leaves_out_a_first_corner(k: &mut Kernel, b: &Brep, shells: &[
         if corners.iter().any(|&(p, vt)| corner_outside_box(p, vt, lo, hi, 0.0)) {
             continue;
         }
-        match solidcore::query::face::p1::calculate_shell_bounding_box(k, b, other_shell, true) {
+        match calculate_shell_bounding_box(k, b, other_shell, true) {
             Ok(tight) => {
                 let other_tol = shell_max_tolerance(b, other_shell)?;
                 if corners.iter().any(|&(p, vt)| corner_outside_box(p, vt, tight.min(), tight.max(), other_tol)) {
@@ -3294,17 +3307,13 @@ mod tests {
             let shells = b.region(reg)?.shells.clone();
             // Clear loop uses on the sphere shell so it has zero corner points.
             for fu in b.shell(shells[0])?.get_faceuses()? {
-                let f = b.faceuse(fu)?.face.unwrap();
-                let (fu1, fu2) = solidcore::topology::face::p2::faceuses(b, f)?;
-                for u in [fu1, fu2].into_iter().flatten() {
-                    b.faceuse_mut(u)?.loopuses.clear();
-                }
+                b.faceuse_mut(fu)?.loopuses.clear();
             }
             assert!(shell_corner_points(b, shells[0]).unwrap().is_empty());
             let boxes: Vec<_> = shells
                 .iter()
                 .map(|&s| {
-                    let bx = solidcore::query::face::p1::calculate_shell_bounding_box(k, b, s, false).unwrap();
+                    let bx = calculate_shell_bounding_box(k, b, s, false).unwrap();
                     (bx.min(), bx.max())
                 })
                 .collect();
