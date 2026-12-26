@@ -2813,6 +2813,7 @@ mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
+mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
