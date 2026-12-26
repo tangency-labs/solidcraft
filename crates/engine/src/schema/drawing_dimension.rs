@@ -505,7 +505,7 @@ pub enum KindParam {
         /// A face on the cylinder.
         face: FaceParam,
     },
-    /// A sphere's size, on any view: SØ when the body's faces on it are the whole sphere, else SR
+    /// A sphere's size, on any view: S⌀ when the body's faces on it are the whole sphere, else SR
     /// on the arc of its outline in the view that is on them.
     Sphere {
         /// A face on the sphere.

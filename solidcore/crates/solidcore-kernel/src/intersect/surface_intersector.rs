@@ -6,6 +6,7 @@
 //! units (`intersect.surface_intersector_p1`, `_p2`, ...); each lives in its own
 //! submodule and adds methods to [`SurfaceIntersector`] (or free functions).
 
+mod folded_corner;
 pub(crate) mod node_ends;
 pub mod p1;
 pub mod p2;

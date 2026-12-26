@@ -608,6 +608,9 @@ inspect.section .at LengthExpr
 inspect.section .offset LengthExpr
 inspect.section .plane<Plane>.origin Point3
 inspect.section .slice LengthExpr
+inspect.section.measure .at LengthExpr
+inspect.section.measure .offset LengthExpr
+inspect.section.measure .plane<Plane>.origin Point3
 inspect.socket_reach .edge Point3
 inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
@@ -1690,6 +1693,9 @@ surface.fair .tolerance LengthExpr
 surface.fillet .a<FilletFace>.point Point3
 surface.fillet .b<FilletFace>.point Point3
 surface.fillet .radius LengthExpr
+surface.inset .distance LengthExpr
+surface.inset .keep Point3
+surface.inset .keep[] Point3
 surface.loft .sections[].edges[] Point3
 surface.loft .sections[].profiles<Profiles>[].point Point2
 surface.match .edges[] Point3
@@ -1768,6 +1774,7 @@ surface.tspline.replace .face Point3
 surface.tspline.replace .orders[]<FillEdgeOrder>.edge Point3
 surface.tspline.weight .points[] Point3
 surface.tspline.weight_range .points[] Point3
+surface.unstitch .edges[] Point3
 surface.unstitch .faces[] Point3
 surface.untrim .face.point Point3
 surface.untrim .holes[] Point3
