@@ -298,7 +298,15 @@ fn expect_now(b: &mut dyn Backend, steps: &mut Steps, expectation: Value, line: 
 }
 
 /// Run the script on a worker thread and answer its calls here, until it ends.
-fn on_worker(b: &mut dyn Backend, ctx: &CallContext, mode: &Mode, limits: TsLimits, source: &str, steps: &mut Steps) -> Result<Outcome, ScriptError> {
+fn on_worker(
+    b: &mut dyn Backend,
+    ctx: &CallContext,
+    mode: &Mode,
+    limits: TsLimits,
+    source: &str,
+    steps: &mut Steps,
+    printed: Arc<Mutex<String>>,
+) -> Result<Outcome, ScriptError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Request>();
     let mut last: Option<crate::step_delta::Snapshot> = None;
@@ -308,7 +316,7 @@ fn on_worker(b: &mut dyn Backend, ctx: &CallContext, mode: &Mode, limits: TsLimi
             let host = Arc::new(ChannelHost { tx: Mutex::new(tx) });
             let rt = TsRuntime::new(solidcraft_engine::script_api::profile(limits, host))
                 .map_err(|e| ScriptError::Internal { message: format!("the script binding: {e}") })?;
-            rt.run(source, &Run::new().stop_when(move || stop.load(Ordering::Relaxed)))
+            rt.run(source, &Run::new().stop_when(move || stop.load(Ordering::Relaxed)).keep_failed_output(printed))
         });
         let worker = match worker {
             Ok(w) => w,
@@ -445,7 +453,8 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let before = report.then(|| crate::batch_report::Snapshot::take(b));
     let start = Undo::begin(b);
     let mut steps = Steps::default();
-    let result = on_worker(b, ctx, &mode, limits, source, &mut steps);
+    let printed = Arc::new(Mutex::new(String::new()));
+    let result = on_worker(b, ctx, &mode, limits, source, &mut steps, printed.clone());
     let commands = steps.ran.len().saturating_sub(steps.reads);
     let rollback_steps = steps.ran.iter().filter(|id| !is_pure_read(id)).count();
     let needs_rollback = rollback_steps > 0 || steps.attempted_write;
@@ -459,6 +468,12 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
             }
         }
         Err(e) => {
+            // What the script had printed stays in the reply: a run stopped by its wall time or by a
+            // failing step would else lose what its checks had already found.
+            let printed = printed.lock().map(|p| p.trim_end().to_owned()).unwrap_or_default();
+            if !printed.is_empty() {
+                reply["output"] = json!(printed);
+            }
             reply["error"] = error_json(e, source, steps.failed.as_ref());
             if let Some(f) = &steps.failed {
                 reply["failed_step"] = f.clone();
