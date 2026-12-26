@@ -3159,7 +3159,7 @@ impl PassLeft {
         };
         let mut numbers = vec![args.approx_tol_3d, args.ang_tol_rad];
         numbers.extend(args.start_dir.iter().flat_map(|d| [d.x, d.y, d.z]));
-        let mut kinds = Vec::with_capacity(points.len());
+        let mut kinds = Vec::new();
         for p in points {
             kinds.push((p.point_type, p.uv_param_type, p.corner));
             numbers.extend(p.uv_curve_pv.iter().flatten().flat_map(|v| [v.x, v.y]));
