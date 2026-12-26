@@ -534,8 +534,9 @@ struct ProductionSnapshot {
     sketch_owner: Option<(DocumentId, u64)>,
     sketch_placement_attempt: Option<(u64, LogicalRect, u64)>,
     /// Canvas or Decal has shown the Sketch panel since it started in a sketch: the panel opens
-    /// and comes to the front once per run, so the tool's frame mode is in view (#18405).
-    image_tool_shown: bool,
+    /// and comes to the front once per run, so the tool's frame mode is in view (#18405), and
+    /// once more when it offers "Use fixed plane" for a refused face: `Some(true)` then (#37893).
+    image_tool_shown: Option<bool>,
     bom_focus_attempt: Option<(u64, LogicalRect)>,
     panel_addition_attempts: [Option<(u64, LogicalRect)>; Product::ALL.len()],
     visible: [bool; Product::ALL.len()],
@@ -566,7 +567,7 @@ impl ProductionState {
             visible: Product::all_map(|product| product.visible(app)),
             sketch_owner: None,
             sketch_placement_attempt: None,
-            image_tool_shown: false,
+            image_tool_shown: None,
             bom_focus_attempt: None,
             visibility: Default::default(),
             panels: Product::all_map(|product| PanelSnapshot {
@@ -1223,6 +1224,9 @@ fn open_bom(integration: &AppPanelRuntime, layout: &Layout, instance: InstanceId
 const ASSEMBLE_OWNER: u64 = u64::MAX;
 /// The owner key the panel opens once for while a Form is edited (no sketch has this id).
 const FORM_OWNER: u64 = u64::MAX - 1;
+/// The owner key the panel opens once for while Canvas or Decal, with no sketch open, offers
+/// "Use fixed plane" (no sketch has this id).
+const FIXED_PLANE_OWNER: u64 = u64::MAX - 2;
 
 fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     if !crate::plugin_workspaces::builtin_available(app, Product::SketchOptions.id()) {
@@ -1231,6 +1235,7 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     let Some(integration) = app.panel_runtime.as_ref() else { return Ok(()) };
     let Some(state) = integration.production.clone() else { return Ok(()) };
     let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "application panel visibility is borrowed"))?;
+    let offered = crate::sketch_tools::fixed_plane_offered(app);
     // Assemble mode shows its snap bar in the same panel, opened once per mode as for a sketch.
     // Form mode's rows too.
     let Some(sketch) = app
@@ -1238,7 +1243,9 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
         .active_sketch
         .or_else(|| crate::forms_prototype::card_shown(app).then_some(FORM_OWNER))
         .or_else(|| crate::assemble_snap::bar_shown(app).then_some(ASSEMBLE_OWNER))
+        .or_else(|| offered.then_some(FIXED_PLANE_OWNER))
     else {
+        snapshot.image_tool_shown = None;
         snapshot.sketch_owner = None;
         snapshot.sketch_placement_attempt = None;
         return Ok(());
@@ -1253,13 +1260,13 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     let existing = layout.instance(&instance).ok();
     // Canvas or Decal started in the sketch: open the panel and bring it to the front once, so the
     // tool's frame mode is in view even when the panel was closed, folded or behind another tab.
+    // The same once more when a face was refused, for the "Use fixed plane" it offers.
     let image_tool = crate::sketch_palette::image_tool(app);
     if !image_tool {
-        snapshot.image_tool_shown = false;
-    } else if !snapshot.image_tool_shown
-        && let Some(panel) = existing
+        snapshot.image_tool_shown = None;
+    } else if let Some(panel) = existing
+        && snapshot.image_tool_shown.replace(offered).is_none_or(|for_offer| offered && !for_offer)
     {
-        snapshot.image_tool_shown = true;
         let in_front = panel.requested_open && layout.containing(&instance).is_ok_and(|section| !section.collapsed && section.active == instance);
         if !in_front {
             let mutation = if panel.requested_open {
