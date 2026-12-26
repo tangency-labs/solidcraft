@@ -1,0 +1,1 @@
+exchange: a STEP wall that goes round a closed spline with no seam edge keeps its face when a pocket or window lies on the spline's start line, where the import left it out or gave a part that needed repair (#25162)
