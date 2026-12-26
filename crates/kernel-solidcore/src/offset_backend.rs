@@ -324,6 +324,15 @@ fn deferred_check_refuses(
     }
 }
 
+/// Whether two faces of the sheet `b` touch at an end of a sharp edge: `false` where that can't be
+/// read, unless the work was stopped, which is passed on.
+fn faces_touch(b: &Brep) -> std::result::Result<bool, SmError> {
+    match b.faces_touch_at_edge_end() {
+        Err(e) if crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
+        read => Ok(read.unwrap_or(false)),
+    }
+}
+
 /// `first`, the thicken of the open sheet `b` by the usual rules, or where it is refused and two
 /// faces of the sheet touch at an end of a sharp edge (a loft's walls at its round rim), `again`,
 /// the same by the rules for such faces ([`ShellRules::TouchingWalls`], #41241), if that one
@@ -338,8 +347,8 @@ fn touching_walls(
 ) -> Result<(Body, Option<History>)> {
     let refused = match &first {
         Err(e) if crate::smlib_boolean::stopped(e) => false,
-        Err(_) => smlib_operand_ordered(b)?.0.faces_touch_at_edge_end().unwrap_or(false),
-        Ok(done) => deferred_check_refuses(b, done, "touching faces", |s| Ok(s.faces_touch_at_edge_end().unwrap_or(false)))?,
+        Err(_) => faces_touch(&smlib_operand_ordered(b)?.0).map_err(|e| failed("thicken", "touching faces", e))?,
+        Ok(done) => deferred_check_refuses(b, done, "touching faces", faces_touch)?,
     };
     if !refused {
         return first;
