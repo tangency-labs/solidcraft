@@ -286,7 +286,8 @@ fn trying_again<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// [`trying_again`] with the operation done once: no other reading of its contacts, its splits or its
-/// spheres is tried inside it either ([`further_try`]).
+/// spheres is tried inside it either ([`further_try`]). It is a mark of its own because a later try
+/// that is only [`trying_again`] may still need those readings to build.
 fn trying_once<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
