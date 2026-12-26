@@ -5623,6 +5623,21 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(
         f.kind,
         FeatureKind::SheetBase { .. }
+            | FeatureKind::SheetContour { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetRecognize { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+    ) {
+        // The kinds a sheet starts with. The pieces of a flat that lie apart are put side by side
+        // without a boolean, so an outline can start at another of its corners than a saved one
+        // did: the same part with its corners listed in another order. Saved sheets rebuild once,
+        // with the features after them (the chain includes `prev`), so none mixes the two.
+        "sheet-pieces-apart".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetBase { .. }
             | FeatureKind::SheetBead { .. }
             | FeatureKind::SheetContour { .. }
             | FeatureKind::SheetConvert { .. }
