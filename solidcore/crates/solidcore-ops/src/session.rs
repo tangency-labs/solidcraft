@@ -50,7 +50,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, HookTurns,
-    KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
+    KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, TiltedTubes,
+    UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -293,7 +294,8 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let readings = readings
         .with_poles(own.poles().clone())
-        .with_kept_short(own.kept_short().clone());
+        .with_kept_short(own.kept_short().clone())
+        .with_tilted_tubes(own.tilted_tubes().clone());
     with_readings(readings, f)
 }
 
@@ -685,6 +687,42 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// `attempt`, an operation that may cut a ball centred on the axis of an obliquely swept circle of
+/// its own radius ([`TiltedTubes`], tangency-labs/solidcraft#35904). The first answer is made by
+/// the general intersection. Where it does not stand (`stands`) and such a pair was met, the
+/// operation runs once more, by `again`, with the pair cut along its two exact great circles, a
+/// later try ([`trying_again`]). That answer is taken where it stands, and the first is kept
+/// otherwise, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
+///
+/// `stands` is asked only where such a pair was met, so it can look closer. It is to be `true` for
+/// stopped work, which is then passed on and not tried again.
+pub fn settling_tilted_tubes<T>(
+    attempt: impl FnOnce() -> T,
+    again: impl FnOnce() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.tilted_tubes().takes_circles() {
+        return attempt();
+    }
+    let tubes = TiltedTubes::default();
+    let first = with_readings(own.clone().with_tilted_tubes(tubes.clone()), attempt);
+    if !tubes.met() {
+        return first;
+    }
+    // (an attempt this one is part of met it too)
+    own.tilted_tubes().note();
+    settling_by(
+        first,
+        || {
+            let circles = own.with_tilted_tubes(TiltedTubes::by_circles());
+            trying_again(|| with_readings(circles, again))
+        },
+        stands,
+    )
 }
 
 /// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,

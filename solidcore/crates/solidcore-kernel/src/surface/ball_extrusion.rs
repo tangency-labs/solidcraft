@@ -340,6 +340,7 @@ pub(crate) fn intersect(
 mod tests {
     use super::*;
     use crate::intersect::api_intersectors::intersect_surfaces;
+    use crate::kernel::{ContactReadings, TiltedTubes};
     use crate::nurbs::b_spline_curve::BSplineCurve;
 
     /// A circle of radius 1 about the origin on the plane turned `deg` about z from square to
@@ -433,7 +434,14 @@ mod tests {
 
     #[test]
     fn a_ball_on_a_tilted_tube_meets_it_in_two_great_circles() {
-        let k = Kernel::default();
+        let mut k = Kernel::default();
+        // met and noted, and left to the general intersection until the circles are asked for
+        let (tube, ball, _) = tube_and_ball(&k, 1.0, 10.0);
+        let _ = intersect_surfaces(&k, &tube, &ball);
+        assert!(k.contact_readings().tilted_tubes().met());
+        k.set_contact_readings(
+            ContactReadings::default().with_tilted_tubes(TiltedTubes::by_circles()),
+        );
         for deg in [0.001, 0.1, 1.0, 5.0, 20.0] {
             // inside the tube's length both circles are whole, 4 pi in all
             let (tube, ball, turn) = tube_and_ball(&k, deg, 10.0);

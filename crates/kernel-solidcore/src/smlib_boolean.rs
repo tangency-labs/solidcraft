@@ -196,13 +196,62 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let made = settled(&[a, b], attempt, passes);
+        let made = settled_on_tilted_tubes(op, &[a, b], || settled(&[a, b], attempt, passes), attempt, passes);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
     /// Whether `body` is a B-rep with a spherical face.
     fn has_ball_face(body: &Body) -> bool {
         !body.is_mesh() && body.kernel_record().faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Sphere { .. }))
+    }
+
+    /// `attempt`, or where its answer fails `passes` or measures what no `op` of `operands` can,
+    /// `again`, along the exact circles of a ball and an obliquely swept circle of its own radius
+    /// ([`solidcore_ops::session::settling_tilted_tubes`], #35904). Refused where neither gives a
+    /// possible answer: a tube and a ball that are nearly tangent all round can come out as one of
+    /// them alone, a valid body, or as nothing.
+    fn settled_on_tilted_tubes(
+        op: BoolOp,
+        operands: &[&Body],
+        attempt: impl FnOnce() -> Result<Option<Body>>,
+        again: impl FnOnce() -> Result<Option<Body>>,
+        passes: impl Fn(&Result<Option<Body>>) -> bool,
+    ) -> Result<Option<Body>> {
+        if !operands.iter().any(|b| has_ball_face(b)) {
+            return attempt();
+        }
+        let met = std::cell::Cell::new(false);
+        let possible = |r: &Result<Option<Body>>| r.as_ref().map_or(true, |made| possible(op, made.as_ref(), operands));
+        let made = solidcore_ops::session::settling_tilted_tubes(attempt, again, |r| {
+            met.set(true);
+            passes(r) && possible(r)
+        });
+        if met.get() && !possible(&made) {
+            return Err(KernelError::Failed(
+                "SMLib boolean: the result holds more or less than the bodies it was made from allow, so an intersection was missed. Move or turn one of them a little and try again".into(),
+            ));
+        }
+        made
+    }
+
+    /// Whether `made` (`None`: nothing is left) measures what `op` of `operands` can: a union holds
+    /// its largest piece and at most all of them, a cut leaves at most the first and takes off at
+    /// most the second, and what two bodies share is in the smaller. `true` where a volume cannot
+    /// be told.
+    fn possible(op: BoolOp, made: Option<&Body>, operands: &[&Body]) -> bool {
+        let volumes: Option<Vec<f64>> = operands.iter().map(|b| b.measured_volume().ok()).collect();
+        let (Some(volumes), Ok(volume)) = (volumes, made.map_or(Ok(0.0), Body::measured_volume)) else { return true };
+        let all: f64 = volumes.iter().sum();
+        let first = volumes.first().copied().unwrap_or(0.0);
+        let largest = volumes.iter().copied().fold(0.0, f64::max);
+        let smallest = volumes.iter().copied().fold(f64::INFINITY, f64::min);
+        let (least, most) = match op {
+            BoolOp::Union => (largest, all),
+            BoolOp::Cut => (2.0 * first - all, first),
+            BoolOp::Intersect => (0.0, smallest),
+        };
+        let slack = LOST * smallest;
+        volume >= least - slack && volume <= most + slack
     }
 
     /// How much smaller than its largest piece, as a share of it, a union may measure and still
@@ -498,9 +547,13 @@ mod smlib {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
+        let holds = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), bodies);
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
-        let made = settled(bodies, || solidcore_ops::session::settling_poles(contacts, integrates), passes);
+        let once = || solidcore_ops::session::settling_poles(contacts, integrates);
+        let attempt = || settled(bodies, once, passes).map(Some);
+        let made =
+            settled_on_tilted_tubes(BoolOp::Union, bodies, attempt, || once().map(Some), holds).and_then(|made| made.ok_or_else(lost_material));
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 

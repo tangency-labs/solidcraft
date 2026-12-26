@@ -386,6 +386,48 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    /// How a ball on a tilted tube of its own radius is cut ([`Self::tilted_tubes`]).
+    tilted_tubes: TiltedTubes,
+}
+
+/// Whether a ball centred on the axis of an obliquely swept circle of its own radius is cut along
+/// their two exact great circles (`surface::ball_extrusion`, not upstream,
+/// tangency-labs/solidcraft#35904), and whether an operation met such a pair. The general
+/// intersection gets through some of these pairs and the circles through others, so an operation
+/// is done with the circles only where it is refused without ([`Self::met`]). A clone notes into
+/// the same record.
+#[derive(Clone, Debug, Default)]
+pub struct TiltedTubes {
+    by_circles: bool,
+    met: Arc<AtomicBool>,
+}
+
+impl TiltedTubes {
+    /// Such pairs are cut along the two circles.
+    #[must_use]
+    pub fn by_circles() -> Self {
+        Self {
+            by_circles: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether such pairs are cut along the two circles ([`Self::by_circles`]).
+    #[must_use]
+    pub const fn takes_circles(&self) -> bool {
+        self.by_circles
+    }
+
+    /// Notes that an operation met such a pair.
+    pub fn note(&self) {
+        self.met.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether an operation met such a pair.
+    #[must_use]
+    pub fn met(&self) -> bool {
+        self.met.load(Ordering::Relaxed)
+    }
 }
 
 /// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
@@ -588,6 +630,21 @@ impl ContactReadings {
     #[must_use]
     pub const fn kept_short(&self) -> &KeptShort {
         &self.kept_short
+    }
+
+    /// These readings, cutting balls on tilted tubes as `tilted_tubes` says and noting them there.
+    #[must_use]
+    pub fn with_tilted_tubes(self, tilted_tubes: TiltedTubes) -> Self {
+        Self {
+            tilted_tubes,
+            ..self
+        }
+    }
+
+    /// How balls on tilted tubes are cut, and where they are noted.
+    #[must_use]
+    pub const fn tilted_tubes(&self) -> &TiltedTubes {
+        &self.tilted_tubes
     }
 
     /// How points near poles are read.
