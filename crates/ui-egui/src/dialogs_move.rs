@@ -172,6 +172,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // A type whose picks are missing or whose values don't evaluate adds nothing.
     if carried.is_none()
         && !restart
+        && validate_directions(app, d).is_ok()
         && let Ok(Step::Made(p)) = step(app, d)
         && let Ok(made) = transform(app, &p)
     {
@@ -907,9 +908,9 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
     commands_for(app, d, false)
 }
 
-pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
-    // Keep showing the last angle while picking, but never commit an incomplete or stale pair.
-    if !preview && d.extra.contains_key(TURN_MODEL) {
+// A filled angle can be edited by hand while the same references remain valid.
+fn validate_directions(app: &SolveApp, d: &Dialog) -> Result<(), String> {
+    if d.extra.contains_key(TURN_MODEL) {
         if d.extra.get(TURN_MODEL).and_then(Value::as_u64) != Some(app.session.model_revision()) {
             return Err(tr!("move.direction_stale").into());
         }
@@ -917,6 +918,14 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
             direction_angle(app, d)?;
             return Err(tr!("move.direction_needed").into());
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    // Keep showing the last angle while picking.
+    if !preview {
+        validate_directions(app, d)?;
     }
     if several_destinations(d) {
         // One copy at each To point, each moved from From to it; the original stays (#22900).

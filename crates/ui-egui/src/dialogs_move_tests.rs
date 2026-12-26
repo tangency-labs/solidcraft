@@ -67,17 +67,32 @@ fn edge_directions_fill_rotate_once_and_keep_the_axis_and_pivot() {
     }
     fill_direction_angle(&h.app, &mut corrected).unwrap();
     assert_eq!(commands(&h.app, &corrected).unwrap()[0].1["angle"], "37 deg");
+    let mut switched = corrected.clone();
+    switch_type(&h.app, &mut switched, TRANSLATE);
+    assert_eq!(commands(&h.app, &switched).unwrap()[0].1["angle"], "37 deg");
     clear_directions(&mut corrected);
     assert_eq!(corrected.inputs.len(), 3);
     assert_eq!(params(&h.app, &corrected).unwrap()["angle"], "37 deg");
     let mut stale = d.clone();
     stale.inputs[4].items.clear();
     assert!(commands(&h.app, &stale).is_err());
+    switch_type(&h.app, &mut stale, TRANSLATE);
+    assert!(chain(&stale).is_none());
     apply_rotate(&mut h, &d);
     let bounds = h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap();
     near(bounds.min, Vec3::new(6.0, -10.0, 0.0));
     near(bounds.max, Vec3::new(10.0, 0.0, 2.0));
     assert!(commands(&h.app, &d).is_err(), "the model has changed");
+    assert_eq!(crate::dialogs::preview_commands(&h.app, &d).unwrap()[0].1["angle"], "90 deg");
+
+    // Keep an earlier translation, but never fold the stale turn into it.
+    let prior = rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    d.extra.insert("chain".into(), json!(prior));
+    switch_type(&h.app, &mut d, TRANSLATE);
+    assert_eq!(chain(&d), Some(prior));
+    let cmds = commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].1["translate"], json!(["5 mm", "0 mm", "0 mm"]));
+    assert!(cmds[0].1.get("angle").is_none());
 }
 
 #[test]
