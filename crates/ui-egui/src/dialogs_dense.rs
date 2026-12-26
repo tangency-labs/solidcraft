@@ -73,6 +73,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::BoundaryFill { .. } => Some("solid.boundary_fill"),
         // Components align through `occurrence.align`, which Assemble mode allows.
         Kind::Align { components, .. } => Some(if *components { "occurrence.align" } else { "solid.align" }),
+        Kind::Recognize(_) => Some(crate::dialogs_recognize::COMMAND),
         Kind::ScanAlign(_) => Some("scan.align"),
         Kind::Remove => Some("solid.remove"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
@@ -2181,6 +2182,10 @@ fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
 }
 
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    if let Kind::Recognize(form) = &mut d.kind {
+        form.fields(host);
+        return false;
+    }
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
         return false;

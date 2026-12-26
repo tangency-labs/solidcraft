@@ -1633,6 +1633,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(cmd(app, "solid.shell", "Shell"));
         v.push(cmd(app, "solid.dome", "Dome"));
+        if matches!(sel, [Sel::Face { .. }]) && crate::dialogs_recognize::available(&app.session, &face) {
+            v.push(cmd(app, crate::dialogs_recognize::COMMAND, "Recognize Imported Features"));
+        }
         if crate::joint_handles::selected_occurrence(app).is_some() {
             v.push(cmd(app, "occurrence.move", "Move/Copy"));
         }
@@ -2003,6 +2006,10 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
             v.push(act("ui.findBrowser", "Find in Browser", "list").with(json!({ "body": b })));
         }
         v.push(act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "body": b })));
+        if crate::dialogs_recognize::available(&app.session, &b) {
+            // Keep recognition with the body tools, visible even in a short window.
+            v.insert(1, cmd(app, crate::dialogs_recognize::COMMAND, "Recognize Imported Features").with(json!({ "body": b })));
+        }
         // Its features give way to one base feature holding the body as it is (#18698).
         let solid = crate::open_meshing::session_world(&app.session).body(&b).is_some_and(|m| !m.body.is_mesh());
         if solid {

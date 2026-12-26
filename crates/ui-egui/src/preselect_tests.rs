@@ -7807,6 +7807,100 @@ fn until_conversion_applied(h: &mut crate::scenario::Harness) {
     h.frames(1);
 }
 
+/// The menu and command search must never expose a dead action when the engine lacks
+/// the recognition pair. With both commands, exercise the entire selection and edit path.
+#[test]
+fn recognize_imported_corner_in_the_timeline() {
+    use crate::context_menu::{Target, items, run_item};
+    use crate::dialogs_recognize::{COMMAND, registered};
+    use solidcraft_engine::doc::naming;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":24,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges":[[40,0,5],[40,24,5]],"radius":3})).unwrap();
+    h.app.run("solid.hole", json!({"position":[12,12,10],"diameter":6})).unwrap();
+    let body = Target::Body { name: "Plate".into() };
+    assert!(!items(&h.app, &body).iter().any(|i| i.id == COMMAND), "a native fillet already has an editor");
+    // Make a single import feature with the same shape. Both corners have the same radius.
+    h.app.run("body.remove_history", json!({"body":"Plate"})).unwrap();
+    let menu = items(&h.app, &body);
+    assert_eq!(menu.iter().any(|i| i.id == COMMAND), registered());
+    assert_eq!(crate::dialogs::Dialog::for_command(&h.app, COMMAND).is_some(), registered());
+    if !registered() {
+        return;
+    }
+    let before = h.app.session.doc.to_json();
+    run_item(&mut h.app, menu.iter().find(|i| i.id == COMMAND).unwrap(), egui::Pos2::ZERO);
+    h.frames(3);
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert_eq!(dialog.inputs[0].items, [Sel::Body { name: "Plate".into() }]);
+    assert!(apply_commands(&h.app, dialog).is_err(), "empty selection cannot default to all candidates");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), before);
+
+    let point = Vec3::new(39.121320343559645, 0.8786796564403576, 5.0);
+    let state = h.app.session.model.state();
+    let names = naming::face_names_at(&state, &[point]);
+    let index = naming::face_names(state.body("Plate").unwrap()).iter().position(|n| *n == names[0]).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index, point }];
+    let face_menu = items(&h.app, &Target::Viewport);
+    run_item(&mut h.app, face_menu.iter().find(|i| i.id == COMMAND).unwrap(), egui::Pos2::ZERO);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let commands = loop {
+        h.frames(1);
+        let d = h.app.dialog.as_ref().unwrap();
+        if let Ok(commands) = apply_commands(&h.app, d) {
+            break commands;
+        }
+        assert!(std::time::Instant::now() < deadline, "no verified round: {d:?}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(commands.len(), 1);
+    let (cmd, params) = &commands[0];
+    assert_eq!(cmd, COMMAND);
+    assert_eq!(params["body"], "Plate");
+    assert_eq!(params["validate"], true);
+    assert_eq!(params["candidates"].as_array().unwrap().len(), 1);
+    assert!(params["candidates"][0].as_str().unwrap().starts_with("fillet:Plate:"));
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(dialog.highlighted(&h.app.session).as_slice(), [Sel::Face { index: hit, .. }] if *hit == index));
+    let mut stale = dialog.clone();
+    stale.inputs[0].items.clear();
+    assert!(apply_commands(&h.app, &stale).is_err());
+    assert_eq!(h.app.session.doc.to_json(), before, "the preview has no document changes");
+
+    // A save prompt can start after validation. A refused OK must leave the very same
+    // transaction available immediately, without a frame, another check or a row toggle.
+    let dialog = dialog.clone();
+    h.app.disk_prompt = true;
+    assert!(crate::dialogs::run_dialog(&mut h.app, &dialog).unwrap_err().contains("file operation"));
+    h.app.disk_prompt = false;
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(apply_commands(&h.app, &dialog).unwrap(), commands);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+    let id = h.app.session.doc.features.last().unwrap().id;
+    assert!(matches!(h.app.session.selection.as_slice(), [Sel::Feature { id: picked }] if *picked == id));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before, "one undo restores the base");
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().unwrap();
+    assert!(matches!(&d.kind, Kind::Fillet { radius, chamfer:false, .. } if radius.starts_with('3')));
+    h.app.dialog = Some(d);
+    crate::dialogs::cancel(&mut h.app);
+    h.app.run("timeline.edit", json!({"feature":id,"set":{"radius":5}})).unwrap();
+    let after = h.app.run("inspect.recognize", json!({"body":"Plate"})).unwrap();
+    let rows = after["candidates"].as_array().unwrap();
+    for size in ["3 mm", "5 mm"] {
+        assert!(rows.iter().any(|r| r["spec"]["radius"] == size), "{after}");
+    }
+    assert!(rows.iter().any(|r| r["spec"]["diameter"] == "6 mm"), "{after}");
+}
+
 #[test]
 fn mesh_context_menu_opens_tools_on_the_named_mesh() {
     use crate::context_menu::{Target, items, run_item};

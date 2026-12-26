@@ -1536,6 +1536,13 @@ impl ComputedCommand {
 }
 
 impl ComputedCommands {
+    /// The result of a single command before acceptance. A review dialog can disclose skipped
+    /// inputs and let the user decline the entire transaction without touching the live design.
+    pub fn single_reply(&self, command: &str) -> Option<&Value> {
+        let [step] = self.steps.as_slice() else { return None };
+        (step.id == command).then_some(&step.reply)
+    }
+
     /// Run one more command on the computed copy, after the ones it holds: a gesture's next frame
     /// (a joint drag with contact sets on runs `joint.reach` on a copy at each pointer move). A
     /// command with the same id as the last one run here is folded into it: one step from the

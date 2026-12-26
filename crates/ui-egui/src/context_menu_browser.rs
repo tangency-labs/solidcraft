@@ -433,7 +433,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.newGroup" | "ui.ungroup" | "ui.groupSelected" => crate::browser::group_action(app, &item.id, p),
-        "mesh.convert" | "mesh.reduce" if item.params.is_some() => {
+        "mesh.convert" | "mesh.reduce" | crate::dialogs_recognize::COMMAND if item.params.is_some() => {
             if let Some(body) = p.get("body").and_then(Value::as_str)
                 && app.run("select.set", json!({ "items": [{"type": "body", "name": body}] })).is_ok()
             {

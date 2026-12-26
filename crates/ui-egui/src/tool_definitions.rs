@@ -160,6 +160,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Thread { .. }
         | Kind::BoundaryFill { .. }
         | Kind::Align { .. }
+        | Kind::Recognize(_)
         | Kind::ScanAlign { .. }
         | Kind::PathPattern { .. }
         | Kind::PartingDraft { .. }
