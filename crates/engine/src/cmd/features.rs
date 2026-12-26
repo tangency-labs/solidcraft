@@ -9342,7 +9342,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             }
         }
     }
-    let reply = add_feature(
+    let mut reply = add_feature(
         s,
         &p,
         FeatureKind::Hole {
@@ -9387,7 +9387,33 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
         return Err(no_face());
     }
+    append_hole_advice(s, &p, &mut reply);
     Ok(reply)
+}
+
+/// A `direction` given in the plane of the face the hole starts on cuts an open groove along it
+/// and said nothing (#9088). It is built, as someone may want the groove, and the reply says so,
+/// for a new hole and a redefined one. Advice for this call: the feature itself has no warning, so
+/// a saved design shows none. A hole of an older design that keeps its saved direction
+/// (`mirror_outward`) is as it was drilled.
+pub(super) fn append_hole_advice(s: &Session, p: &Value, reply: &mut Value) {
+    // Without a direction the hole goes straight into its face.
+    if p.get("direction").is_none_or(Value::is_null) {
+        return;
+    }
+    let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    if matches!(feature.kind, FeatureKind::Hole { mirror_outward: true, .. }) {
+        return;
+    }
+    let before = s.model.state_before(feature.id);
+    // The tolerance `inspect.holes` measures a hole's axis against its face's normal with.
+    if s.doc.hole_runs_along_face(&before, feature, crate::schema::holes::DEFAULT_ANGLE_TOLERANCE_DEG) {
+        append_reply_warning(
+            reply,
+            "`direction` runs along the face the hole starts on, not into it, so the hole starts as an open groove. \
+             Leave `direction` out to drill straight into the face",
+        );
+    }
 }
 
 const MIN_TIP_ANGLE_DEG: f64 = 0.115;

@@ -711,6 +711,131 @@ fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
     }
 }
 
+const ALONG_FACE: &str = "`direction` runs along the face the hole starts on";
+
+/// How often a reply says that the hole's direction runs along its face.
+fn said_along_face(reply: &Value) -> usize {
+    reply["warning"].as_str().unwrap_or_default().matches(ALONG_FACE).count()
+}
+
+/// #9088: a `direction` in the plane of the face the hole starts on cut an open groove and said
+/// nothing. The groove is still cut and the reply says what it is, for a new hole and a redefined
+/// one, once, built or behind the history marker. The feature itself carries no warning, so a
+/// saved design shows none.
+#[test]
+fn a_direction_along_the_face_is_named_and_still_cuts_the_groove() {
+    let pi = std::f64::consts::PI;
+    let volume = |s: &Session| s.model.state().body("Plate").unwrap().volume().unwrap();
+    // Half of a diameter 6 circle is 4.5 pi. From the middle of the 60 x 40 top face a groove runs
+    // 30 to the end, 10 when it is that deep, and 20 * sqrt(2) at 45 degrees to the far side; a
+    // start on the edge of the top and a side leaves a quarter of the circle, 20 long.
+    let start = json!([30, 20, 10]);
+    let edge = json!([0, 20, 10]);
+    for (position, extra, removed, notes) in [
+        (&start, json!({"direction": [1, 0, 0]}), 4.5 * pi * 30.0, 1),
+        (&start, json!({"direction": ["-1", "0", "0"]}), 4.5 * pi * 30.0, 1),
+        (&start, json!({"direction": [1, 0, 0], "depth": 10}), 4.5 * pi * 10.0, 1),
+        (&start, json!({"direction": [5, 5, 0]}), 4.5 * pi * 20.0 * std::f64::consts::SQRT_2, 1),
+        (&edge, json!({"direction": [0, 1, 0]}), 2.25 * pi * 20.0, 1),
+        // Along the top, and straight into the side the spot also lies on.
+        (&edge, json!({"direction": [1, 0, 0]}), 4.5 * pi * 60.0, 0),
+        // Straight in, given or not.
+        (&start, json!({"direction": [0, 0, -1]}), 9.0 * pi * 10.0, 0),
+        (&start, json!({"direction": null}), 9.0 * pi * 10.0, 0),
+        (&start, json!({}), 9.0 * pi * 10.0, 0),
+        // Out of the part: the hole's own warning says it removes nothing.
+        (&start, json!({"direction": [0, 0, 1]}), 0.0, 0),
+    ] {
+        let mut p = json!({"position": position, "diameter": 6});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let check = |s: &Session, reply: &Value, how: &str| {
+            assert_eq!(said_along_face(reply), notes, "{how} {p}: {reply}");
+            let left = volume(s);
+            assert!((left - (60.0 * 40.0 * 10.0 - removed)).abs() < 1e-6, "{how} {p}: {left}");
+            let kept = s.model.result(reply["feature"].as_u64().unwrap()).unwrap().warning.clone().unwrap_or_default();
+            assert!(!kept.contains(ALONG_FACE), "{how} {p}: the feature keeps no such warning: {kept}");
+        };
+        let mut s = crate::session();
+        plate(&mut s);
+        let made = run(&mut s, "solid.hole", p.clone());
+        check(&s, &made, "solid.hole");
+
+        let mut s = crate::session();
+        plate(&mut s);
+        run(&mut s, "solid.hole", json!({"position": [30, 20, 10], "diameter": 4, "name": "H"}));
+        let edit = json!({"feature": "H", "command": "solid.hole", "params": p.clone()});
+        let edited = run(&mut s, "timeline.redefine", edit.clone());
+        check(&s, &edited, "timeline.redefine");
+        // What the warning says to do: without a direction the hole goes straight in.
+        let plain = json!({"feature": "H", "command": "solid.hole", "params": {"position": [30, 20, 10], "diameter": 6}});
+        let plain = run(&mut s, "timeline.redefine", plain);
+        assert_eq!(said_along_face(&plain), 0, "{plain}");
+        assert!((volume(&s) - (24000.0 - 90.0 * pi)).abs() < 1e-6, "{p}: {}", volume(&s));
+
+        run(&mut s, "timeline.roll_to_start", json!({}));
+        let edited = run(&mut s, "timeline.redefine", edit);
+        assert_eq!(said_along_face(&edited), notes, "behind the marker {p}: {edited}");
+    }
+}
+
+/// The direction is measured against the face's own normal at the start: on a face at a slant, on
+/// a round wall, and not at all for holes at several sketch points, which go by the sketch.
+#[test]
+fn a_direction_along_a_slanted_or_round_face_is_named_and_a_grazing_one_is_not() {
+    let pi = std::f64::consts::PI;
+    let (cos, sin) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
+    // The plate turned 30 degrees about Y, and the middle of its top face with it.
+    let slanted = |direction: Value| {
+        let mut s = crate::session();
+        plate(&mut s);
+        run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [0, 1, 0], "angle": 30}));
+        let at = [30.0 * cos + 10.0 * sin, 20.0, -30.0 * sin + 10.0 * cos];
+        let made = run(&mut s, "solid.hole", json!({"position": at, "diameter": 6, "direction": direction}));
+        (made, s.model.state().body("Plate").unwrap().volume().unwrap())
+    };
+    let (made, left) = slanted(json!([cos, 0, -sin]));
+    assert_eq!(said_along_face(&made), 1, "{made}");
+    assert!((left - (24000.0 - 135.0 * pi)).abs() < 1e-6, "{left}");
+    let (made, left) = slanted(json!([-sin, 0, -cos]));
+    assert_eq!(said_along_face(&made), 0, "{made}");
+    assert!((left - (24000.0 - 90.0 * pi)).abs() < 1e-6, "{left}");
+    // Into the face at a small angle: a hole someone means, not a direction along the face.
+    for degrees in [0.01_f64, 1.0, 5.0, 45.0] {
+        let a = (30.0 + degrees).to_radians();
+        let (made, _) = slanted(json!([a.det_cos(), 0, -a.det_sin()]));
+        assert_eq!(said_along_face(&made), 0, "{degrees} degrees: {made}");
+    }
+
+    // On a round wall, along its axis or a tangent. Along the axis the diameter 6 drill takes the
+    // part of its circle inside the radius 10 one, over the 20 above the start.
+    let (r, big) = (3.0_f64, 10.0_f64);
+    let lens =
+        r * r * (r / (2.0 * big)).det_acos() + big * big * (1.0 - r * r / (2.0 * big * big)).det_acos() - 0.5 * r * (4.0 * big * big - r * r).sqrt();
+    for (direction, notes, removed) in
+        [(json!([0, 0, 1]), 1, Some(20.0 * lens)), (json!([0, 1, 0]), 1, None), (json!([-1, 0, 0]), 0, None), (json!([-1, 0, -1]), 0, None)]
+    {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Rod"}));
+        let made = run(&mut s, "solid.hole", json!({"position": [10, 0, 20], "diameter": 6, "direction": direction}));
+        assert_eq!(said_along_face(&made), notes, "{direction}: {made}");
+        let left = s.model.state().body("Rod").unwrap().volume().unwrap();
+        assert!(removed.is_none_or(|removed| (left - (4000.0 * pi - removed)).abs() < 1e-5), "{direction}: {left}");
+    }
+
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "name": "Spots"}));
+    run(&mut s, "sketch.point", json!({"point": [15, 20]}));
+    run(&mut s, "sketch.point", json!({"point": [45, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.hole", json!({"sketch": "Spots", "diameter": 6, "direction": [1, 0, 0]}));
+    assert_eq!(said_along_face(&made), 0, "{made}");
+    let left = s.model.state().body("Plate").unwrap().volume().unwrap();
+    assert!((left - (24000.0 - 180.0 * pi)).abs() < 1e-6, "{left}");
+}
+
 /// A through hole whose counterbore or head clearance is as deep as the plate, or deeper, is a
 /// plain hole as wide as that recess, from `solid.hole` and from every edit that makes it so
 /// (#32267; #9088 refused it).
