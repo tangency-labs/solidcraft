@@ -1635,6 +1635,35 @@ fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Ve
     Some((mid, hit.point))
 }
 
+/// How far a recognized sheet's volume may lie from its body's, as a part of it, and be the same:
+/// what rounded coordinates and a relief's fitted curves leave. With a face more or less than the
+/// body, something is missing, however small: [`SAME_BUT_FACES`].
+const SAME_VOLUME: f64 = 1e-6;
+const SAME_BUT_FACES: f64 = 1e-8;
+
+/// "1.250 mm³ more" or "1.250 mm³ less".
+fn more_or_less(more: f64) -> String {
+    format!("{:.3} mm³ {}", more.abs(), if more > 0.0 { "more" } else { "less" })
+}
+
+/// Refuses a recognized sheet that keeps flanges set back from a corner (`kept_ends`) and is, at
+/// the body's own sizes (`made`), another body than `body`: the flanges meet there all the same,
+/// their bends one over the other in the flat, or their walls touching, and the sheet can't have
+/// both.
+fn refuse_unlike(body: &Body, made: &Body) -> Result<()> {
+    let (was, now) = (kernel::measure(body)?, kernel::measure(made)?);
+    let more = now.volume - was.volume;
+    let same = if now.merged.faces == was.merged.faces { SAME_VOLUME } else { SAME_BUT_FACES };
+    if more.abs() <= was.volume.abs() * same {
+        return Ok(());
+    }
+    Err(DocError::Invalid(format!(
+        "Cannot recognise sheet metal: the sheet would have {} than the body. A flange set back from a corner meets its neighbour there: \
+         their bends overlap when laid flat, or their walls touch. The solid is unchanged.",
+        more_or_less(more)
+    )))
+}
+
 /// Rebuild a sheet body's solid from its model.
 pub(super) fn replace_sheet_body(mb: &mut ModelBody, body: Body) {
     let mut next = ModelBody::new(mb.name.clone(), body, mb.feature);
@@ -1710,16 +1739,11 @@ fn convert_to_sheet(
     let to_world = doc.model_body_offset(&mb).map(|offset| crate::mat_mul(&placement, offset)).unwrap_or(placement);
     let plain = crate::sheet_plain_threads::plain_threads(&mb);
     let source = plain.as_ref().map_or(&mb, |(p, _)| p);
-    let conversion = crate::sheet_surface_convert::convert_surfaces_checked(
-        source,
-        &values,
-        &picks,
-        faces,
-        engrave,
-        direction == "outside",
-        &to_world,
-        f.require_sheet_faces,
-    )?;
+    let convert = |values: &dyn Fn(Option<f64>) -> Result<crate::ConvertRule>| {
+        let outward = direction == "outside";
+        crate::sheet_surface_convert::convert_surfaces_checked(source, values, &picks, faces, engrave, outward, &to_world, f.require_sheet_faces)
+    };
+    let conversion = convert(&values)?;
     for note in &conversion.notes {
         append_warning(warning, note.clone());
     }
@@ -1741,13 +1765,35 @@ fn convert_to_sheet(
     // and the conversion has them already.
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(1.0);
     let as_ruled = |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(_, r)| same(*r, conversion.rule_radius));
+    let own_rule = conversion.own_thickness.is_some_and(as_ruled);
+    // The sheet `sheet` of the conversion `c` at the body's own thickness `own` and bends, with
+    // what the body has cut in it.
+    let read_back = |sheet: &crate::SurfaceSheet, c: &crate::SurfaceConversion, own: f64| {
+        let mut as_modelled = sheet.as_modelled(own, &c.modelled_radii);
+        let built = as_modelled.build()?;
+        crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body)
+    };
+    // Flanges kept set back from a corner have to give the body back. Where the rule's gap cuts
+    // others back, that is seen at the body's own gap.
+    let holds = |made: &Body, own: f64| match conversion.own_gap.filter(|_| !conversion.cut_corners.is_empty()) {
+        _ if conversion.kept_ends.is_empty() => Ok(()),
+        None => refuse_unlike(&source.body, made),
+        Some(gap) => {
+            let c = convert(&|t| values(t).map(|rule| crate::ConvertRule { gap, ..rule }))?;
+            let (sheet, _) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &c, f.id, &names)?;
+            refuse_unlike(&source.body, &read_back(&sheet, &c, own)?.1)
+        }
+    };
     let (sheet, solid) = match conversion.own_thickness {
         None => (sheet, solid),
-        Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?,
+        Some(own) if as_ruled(own) => {
+            let (sheet, solid) = crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?;
+            holds(&solid, own)?;
+            (sheet, solid)
+        }
         Some(own) => {
-            let mut as_modelled = sheet.as_modelled(own, &conversion.modelled_radii);
-            let built = as_modelled.build()?;
-            let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body)?;
+            let (read, made) = read_back(&sheet, &conversion, own)?;
+            holds(&made, own)?;
             let mut sheet = sheet;
             sheet.recesses = read.recesses;
             sheet.countersinks = read.countersinks;
@@ -1762,8 +1808,9 @@ fn convert_to_sheet(
     {
         let n = conversion.cut_corners.len();
         let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
-        let less = source.body.volume_at(0.0).zip(solid.volume_at(0.0)).map(|(was, now)| was - now).filter(|d| *d > 1e-6);
-        let less = less.map_or(String::new(), |d| format!(": {d:.3} mm³ less"));
+        // Another thickness or radius changes the volume too: only what is less is the cut's then.
+        let more = source.body.volume_at(0.0).zip(solid.volume_at(0.0)).map(|(was, now)| now - was).filter(|d| *d < -1e-6 || own_rule && *d > 1e-6);
+        let less = more.map_or(String::new(), |d| format!(": {}", more_or_less(d)));
         append_warning(
             warning,
             format!(
@@ -1771,6 +1818,22 @@ fn convert_to_sheet(
                 conversion.reliefs.gap
             ),
         );
+    }
+    // Under a rule with the body's own thickness and bends, the sheet is the body: where neither
+    // the corners cut above nor those cut on a diagonal tell of another volume, say so. A corner the
+    // body has sharp is rounded by its bend, another volume by itself.
+    let sharp = |(j, joint): (usize, &solidcraft_feature_sheet_metal::Joint)| {
+        matches!(joint.kind, solidcraft_feature_sheet_metal::JointKind::Bend(_)) && !conversion.modelled_radii.iter().any(|(m, _)| *m == j)
+    };
+    if keep_body.is_none()
+        && !conversion.sheet.joints.iter().enumerate().any(sharp)
+        && !conversion.diagonals
+        && conversion.cut_corners.is_empty()
+        && own_rule
+        && let (Some(was), Some(now)) = (source.body.volume_at(0.0), solid.volume_at(0.0))
+        && (now - was).abs() > was.abs() * SAME_VOLUME
+    {
+        append_warning(warning, format!("the sheet has {} than the body: check its corners and where its walls touch", more_or_less(now - was)));
     }
     // Its faces named from the faces of the body its panels were (see `PanelMade::Converted`).
     let none = vec![None; source.body.face_count()];

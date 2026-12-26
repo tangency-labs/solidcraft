@@ -990,6 +990,111 @@ fn a_rule_gap_a_hair_off_the_bodys_own_at_a_corner_is_recognized() {
     }
 }
 
+/// A flange of [`set_back_plate`]: its side of the plate, height, angle and set-back.
+type SetBack = (usize, f64, f64, f64);
+
+/// The rule of [`set_back_plate`]: 2 mm, R 4.
+fn set_back_rule() -> Value {
+    json!({"name": "T", "thickness": 2.0, "bend_radius": 4.0, "k_factor": 0.44, "active": true})
+}
+
+/// A 100 x 80 plate 2 thick with `flanges` on its sides, each set back at both ends.
+fn set_back_plate(flanges: &[SetBack]) -> Session {
+    let mids = [[100.0, 40.0], [50.0, 80.0], [0.0, 40.0], [50.0, 0.0]];
+    let mut a = Session::default();
+    run(&mut a, "sheet.manage_rules", set_back_rule());
+    run(&mut a, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut a, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut a, "sketch.finish", json!({}));
+    run(&mut a, "sheet.flange", json!({"type": "base", "sketch": "Plate", "flip": true}));
+    for &(side, height, angle, back) in flanges {
+        let [x, y] = mids[side];
+        let edge = json!({"type": "edge", "edges": [[x, y, -2.0]], "height": height, "angle": angle, "position": "material_outside",
+            "start_setback": back, "end_setback": back});
+        run(&mut a, "sheet.flange", edge);
+    }
+    a
+}
+
+/// What `a` holds, written to STEP and read into a new design with [`set_back_rule`]; and its body.
+fn set_back_import(a: &mut Session, tag: &str) -> (Session, String) {
+    let path = std::env::temp_dir().join(format!("solidcraft-set-back-{tag}-{}.step", std::process::id()));
+    run(a, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    run(&mut s, "sheet.manage_rules", set_back_rule());
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
+    (s, body)
+}
+
+/// #40025: a 100 x 80 plate with flanges on edges that meet at its corners, each set back at both
+/// ends, written to STEP and recognized under its own rule (R 4, K 0.44, reliefs T wide and T/2
+/// deep): the same sheet comes back. The two bends at a corner were run to where their tangent
+/// lines cross, 6 mm set back or not: the 60° and 120° pair lost 180.384 mm³ without a word, the
+/// 90° pair was refused ("leaves a recess reaching into a bend"). A bend turning θ starts
+/// x = R tan(θ/2) inside the edge and its outer sharp lies s = (R + T) tan(θ/2) before the wall's
+/// flat, so a flange w wide and h high takes w x and two reliefs T (x + T/2) from the plate and
+/// adds θ/2 ((R + T)² − R²) w of bend and T w (h − s) of wall.
+#[test]
+fn flanges_set_back_from_a_corner_keep_their_bends_when_recognized() {
+    let (t, r): (f64, f64) = (2.0, 4.0);
+    let pair = [(0, 30.0, 60.0, 6.0), (1, 25.0, 120.0, 6.0)];
+    let square = [(0, 30.0, 90.0, 8.0), (1, 25.0, 90.0, 8.0)];
+    let round = [(0, 30.0, 60.0, 8.0), (1, 25.0, 120.0, 8.0), (2, 30.0, 60.0, 8.0), (3, 25.0, 120.0, 8.0)];
+    for (n, flanges) in [&pair[..], &square[..], &round[..]].into_iter().enumerate() {
+        let mut a = set_back_plate(flanges);
+        let (mut want, mut widths) = (t * 100.0 * 80.0, Vec::new());
+        for &(side, height, angle, back) in flanges {
+            let (turn, tan) = (angle.to_radians(), (angle / 2.0).to_radians().det_tan());
+            let w = if side % 2 == 0 { 80.0 } else { 100.0 } - 2.0 * back;
+            want -= t * (w * r * tan + 2.0 * t * (r * tan + t / 2.0));
+            want += turn / 2.0 * ((r + t) * (r + t) - r * r) * w + t * w * (height - (r + t) * tan);
+            widths.push(w);
+        }
+        widths.sort_by(|x, y| y.total_cmp(x));
+        let made = flat(&mut a);
+        let (mut s, body) = set_back_import(&mut a, &format!("flanges-{n}"));
+        let before = volume(&mut s);
+        assert!(rel(before, want) < 1e-9, "{n}: the plate made is {before}, not {want}");
+        let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T"}));
+        assert!(out["warning"].is_null(), "{n}: {out}");
+        assert!(rel(volume(&mut s), want) < 1e-9, "{n}: {} for {want}", volume(&mut s));
+        let bends = bend_lengths(&mut s);
+        assert!(bends.len() == widths.len() && bends.iter().zip(&widths).all(|(b, w)| (b - w).abs() < 1e-6), "{n}: {bends:?} for {widths:?}");
+        let sizes = |f: &Value| -> Vec<f64> {
+            let mut v: Vec<f64> = f["flat_size_mm"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let (was, now) = (sizes(&made), sizes(&flat(&mut s)));
+        assert!(was.len() == 3 && was.iter().zip(&now).all(|(x, y)| (x - y).abs() < 1e-5), "{n}: {now:?} for {was:?}");
+    }
+}
+
+/// #40025: flanges that meet at a corner though one is set back are no sheet, and never come back
+/// as another body without a word. A 120° wall that runs to the plate's end leans over the plate
+/// and stands against the inner face of the 90° wall set back 6 mm beside it: refused, as it was,
+/// and the body stays. Two 90° flanges set back 2 mm, less than the 4 mm a bend starts inside the
+/// edge: each bend runs 2 mm past the other's tangent line, one over the other in the flat. The
+/// sheet ends both on the lines, 2 · 2 (π / 4) (6² − 4²) = 20 π = 62.832 mm³ less: said, where it
+/// was silent.
+#[test]
+fn flanges_that_meet_though_set_back_are_refused_or_said() {
+    let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 120.0, 0.0), (1, 25.0, 90.0, 6.0)]), "touch");
+    let before = volume(&mut s);
+    let e = s.execute("sheet.recognize", &json!({"body": body, "rule": "T"})).unwrap_err().to_string();
+    assert!(e.contains("mm³ less than the body") && e.contains("their walls touch"), "{e}");
+    assert!(s.model.state().surface_sheets.is_empty() && volume(&mut s) == before, "the body stays");
+
+    let (mut s, body) = set_back_import(&mut set_back_plate(&[(0, 30.0, 90.0, 2.0), (1, 25.0, 90.0, 2.0)]), "overlap");
+    let before = volume(&mut s);
+    let out = run(&mut s, "sheet.recognize", json!({"body": body, "rule": "T"}));
+    let less = before - volume(&mut s);
+    assert!((less - 20.0 * std::f64::consts::PI).abs() < 1e-4, "{less}");
+    assert!(out["warning"].as_str().is_some_and(|w| w.contains("the sheet has 62.832 mm³ less than the body")), "{out}");
+}
+
 /// The same tube with a straight seam and its top cut by a plane tilted 0.00005 rad from square
 /// (review of #32848): the cut rim is an ellipse's arc that rises and falls 150 · 0.00005 =
 /// 0.0075 mm round the tube, inside the band a coil's seam is taken for a straight line in. A

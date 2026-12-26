@@ -577,6 +577,13 @@ bend or a roll as in Convert, its inside radius measured in the body's own thick
 that a STEP file writes in pieces (a hole as two half-cylinders) are one circle each. The sheet
 is still the rule's: the rule's thickness, taken into the material from the surface side, and
 the rule's bend radius, whatever the body's, and the feature's warning says where they differ.
+A flange set back from the end of its edge keeps its ends where the body has them, and its corner
+stays open. Where such flanges meet all the same, their bends overlapping in the flat or their
+walls touching, no sheet has the body's shape: Recognize refuses the body, or closes the corner and
+warns. Where the body has all its bends rounded, and under a rule with its own thickness and bend
+radius, a warning says how much volume
+the sheet has more or less than the body; where corners of an opening are cut on the diagonal, it
+gives the volume of those cuts alone.
 To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a rule of the
 body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
