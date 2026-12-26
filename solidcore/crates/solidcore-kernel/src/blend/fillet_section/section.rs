@@ -176,6 +176,24 @@ impl UnprovedRounds {
 /// level 6 builds, to the same volumes, but one that took it three minutes. Level 0 lost two more.
 pub const GN_SHORT_FINEST: u32 = 2;
 
+/// The finest level a span is cut to in the first [`GN_COARSE_ROUNDS`] rounds of halving, on a face
+/// that is a blend by its definition: 2^2 = 4 pieces (#41207). The face's own definition
+/// is enclosed over every piece there, which costs many times what a piece costs on a NURBS face,
+/// and a span four pieces do not prove is proved sooner by its halves.
+const GN_COARSE_FINEST: u32 = 2;
+
+/// The rounds of halving a proof on such a face cuts its spans coarsely for
+/// ([`GN_COARSE_FINEST`]). Four levels of halving cut a span into the 64 pieces of the
+/// certificate's own finest level, at up to [`GN_HALVINGS_PER_SPAN`] halvings per first span, which
+/// the budget is raised by. A span still over its target then is cut to the certificate's own
+/// level, so a round that needs that level gets it.
+const GN_COARSE_ROUNDS: u32 = 4;
+
+/// The most first spans a proof is cut coarsely for. The coarse rounds leave up to 16 spans of
+/// each, and the certificate's own budget allows 15 halvings of each and [`GN_HALVING_BUDGET`]
+/// more: on 128 first spans that is 4,096 spans together, where [`GN_MAX_STATIONS`] stops it.
+const GN_COARSE_SPANS: usize = 128;
+
 /// The pieces the short proofs ([`GnSectionFsg::proving_shortly`]) of one fillet enclose before
 /// they are given up, all its edges and tries together ([`crate::blend::fillet_law::ProofWork`]).
 /// The three-edge chain #32976 reports needs 2,262, its hardest single edge 1,870. Of the 165
@@ -2366,7 +2384,8 @@ impl GnSectionFsg {
     /// Returns the stations, the largest bound, the number of spans, and the span
     /// certifications made and spans halved. A round of halvings that would pass the budget
     /// ([`GN_HALVINGS_PER_SPAN`] per first span plus `self.halving_budget`,
-    /// [`GN_HALVING_BUDGET`]), or a certificate past
+    /// [`GN_HALVING_BUDGET`]; the halvings of its coarse rounds besides, [`GN_COARSE_ROUNDS`]), or
+    /// a certificate past
     /// [`GN_MAX_STATIONS`], is refused: [`BlendFailure::NotCertified`].
     #[allow(clippy::too_many_arguments)]
     fn certify(
@@ -2723,17 +2742,20 @@ impl GnSectionFsg {
             }
         }
         let mut vary = varying(n, r, &stations, equal_area);
-        // a span's certificate worked out ahead ([`SpanAhead`]): without definitions to
-        // enclose (whose faces keep what they solved, as the pieces worked out ahead)
-        let ahead_on = !uncertified && !any_defs;
+        // a span's certificate worked out ahead ([`SpanAhead`]). A face that is a blend by its
+        // definition keeps the stations it solved, each at the middle of a piece of its net and so
+        // the same whichever span asks first: a span ahead solves them on a copy of its own
+        let ahead_on = !uncertified;
+        let defs_ahead = any_defs.then(|| defs.clone());
         let certify_ahead = |wk: &Kernel, a: &GnStation, b: &GnStation, item: &AheadItem<'_>| {
             let before = wk.blend_counts.get();
             let mut copy = equal_area.then(|| item.vary.clone());
+            let mut own_defs = defs_ahead.clone();
             let mut reuse = SpanReuse {
                 inherit: item.inherit,
                 start: item.start,
                 over_is_halved: true,
-                finest: self.short.map(|_| GN_SHORT_FINEST),
+                finest: item.finest,
                 ..SpanReuse::default()
             };
             let bound = gn_certify_span_reusing(
@@ -2750,7 +2772,7 @@ impl GnSectionFsg {
                 target,
                 copy.as_mut(),
                 law,
-                None,
+                own_defs.as_mut(),
                 &mut reuse,
             );
             SpanAhead {
@@ -2771,11 +2793,15 @@ impl GnSectionFsg {
         let mut unproved_rounds = UnprovedRounds::default();
         // the span certifications made, and the spans halved (against the budget)
         let (mut certifications, mut halvings) = (0_usize, 0_usize);
+        let coarse_first = any_defs && bounds.len() <= GN_COARSE_SPANS;
+        // (the first of them may be a coarse one, which does not count)
+        let most_stalled = MAX_STALLED_HALVINGS + u32::from(coarse_first);
         // whether every span certified so far was with room ([`with_room`]): no sample is
         let mut room = !uncertified;
         let budget = bounds
             .len()
             .saturating_mul(GN_HALVINGS_PER_SPAN)
+            .saturating_mul(if coarse_first { 2 } else { 1 })
             .saturating_add(self.halving_budget);
         // for each span: its parent's bound (none for a span not halved from another) and how
         // many halvings in a row, itself included once certified, left a bound no better than
@@ -2787,18 +2813,29 @@ impl GnSectionFsg {
         loop {
             let mut all = true;
             let mut unproved = 0_usize;
+            // the finest level span `j` is cut to this round: not coarsely where the halving
+            // before it left its bound stalled, which a finer level may still bring down
+            let coarse = coarse_first && rounds < GN_COARSE_ROUNDS;
+            let finest_of = |stalled: u32| {
+                if coarse && stalled == 0 {
+                    Some(GN_COARSE_FINEST)
+                } else {
+                    self.short.map(|_| GN_SHORT_FINEST)
+                }
+            };
             // a span's first level tried, where it inherits none (not the fork's, which
             // tries every level from 0): one coarser than the span before first proved
             let mut hint = 0_u32;
             // this round's spans to certify, with the levels they inherit, and their
             // certificates worked out ahead, beside each other
-            let todo: Vec<(usize, Option<Arc<CertifiedLevel>>)> = if ahead_on {
+            let todo: Vec<SpanToDo> = if ahead_on {
                 bounds
                     .iter()
                     .zip(&levels)
+                    .zip(&stalled)
                     .enumerate()
-                    .filter(|&(_, (&bj, _))| bj < 0.0)
-                    .map(|(j, (_, lj))| (j, lj.clone()))
+                    .filter(|&(_, ((&bj, _), _))| bj < 0.0)
+                    .map(|(j, ((_, lj), &uj))| (j, lj.clone(), finest_of(uj)))
                     .collect()
             } else {
                 Vec::new()
@@ -2873,7 +2910,7 @@ impl GnSectionFsg {
                         inherit: lj.as_deref(),
                         start: hint,
                         over_is_halved: true,
-                        finest: self.short.map(|_| GN_SHORT_FINEST),
+                        finest: finest_of(stalled.get(j).copied().unwrap_or(0)),
                         ..SpanReuse::default()
                     };
                     let reads = reuse.reads_start(a.s, b.s);
@@ -2945,7 +2982,7 @@ impl GnSectionFsg {
                             _ => false,
                         };
                         *count = if stalled_here { *count + 1 } else { 0 };
-                        if *bj > target && *count >= MAX_STALLED_HALVINGS {
+                        if *bj > target && *count >= most_stalled {
                             // the halving did not converge: a typed failure, the rounds it took
                             return Err(SolidError::NotConverged {
                                 operation: OP_CERTIFY,
@@ -2994,7 +3031,10 @@ impl GnSectionFsg {
                 .count();
             // the certificate's work budget, or the fork's stop: refused, not certified
             // ("the blend could not be certified within its tolerance")
-            if halvings + over > budget || stations.len() > GN_MAX_STATIONS {
+            // The raised budget of a coarse proof reaches past the stop on its own, so its stations
+            // are counted with those this round adds (#41207).
+            let added = if coarse_first { over } else { 0 };
+            if halvings + over > budget || stations.len() + added > GN_MAX_STATIONS {
                 return Err(SolidError::blend(
                     OP_CERTIFY,
                     BlendFailure::NotCertified {
@@ -3218,11 +3258,15 @@ struct SpanAhead {
     counts: BlendCounts,
 }
 
-/// One span to work out ahead: the level it inherits, the start guessed and the
+/// A span a round certifies: its number, the level it inherits and its finest level.
+type SpanToDo = (usize, Option<Arc<CertifiedLevel>>, Option<u32>);
+
+/// One span to work out ahead: the level it inherits, the start guessed, its finest level and the
 /// thumbweight's enclosures of I to copy.
 struct AheadItem<'a> {
     inherit: Option<&'a CertifiedLevel>,
     start: u32,
+    finest: Option<u32>,
     vary: &'a GnVarying,
 }
 
@@ -3274,14 +3318,14 @@ fn work_ahead(
     ahead: &mut BTreeMap<usize, Vec<(SpanAhead, Counted)>>,
     j: usize,
     hint: u32,
-    todo: &[(usize, Option<Arc<CertifiedLevel>>)],
+    todo: &[SpanToDo],
     stations: &[GnStation],
     vary: &GnVarying,
     certify: &(impl Fn(&Kernel, &GnStation, &GnStation, &AheadItem<'_>) -> SpanAhead + Sync),
 ) -> bool {
     let mut items: Vec<(usize, &GnStation, &GnStation, AheadItem<'_>)> = Vec::new();
     let mut guess = hint;
-    for (i, inherit) in todo.iter().filter(|(i, _)| *i >= j) {
+    for (i, inherit, finest) in todo.iter().filter(|(i, ..)| *i >= j) {
         let (Some(a), Some(b)) = (stations.get(*i), stations.get(i + 1)) else {
             continue;
         };
@@ -3301,6 +3345,7 @@ fn work_ahead(
                 AheadItem {
                     inherit,
                     start: guess,
+                    finest: *finest,
                     vary,
                 },
             ));
