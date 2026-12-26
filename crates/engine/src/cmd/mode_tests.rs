@@ -233,3 +233,34 @@ fn assemble_cancel_puts_back_moves_not_captured() {
     assert_eq!(origin(&s, free), [0.0, 0.0, 0.0], "Cancel takes the move back");
     assert!(s.pending_moves.is_empty());
 }
+
+/// Hiding a weld changes no geometry, so Assemble mode lets it through, as it does hiding a body;
+/// the commands that make or change a weld still wait (#36094).
+#[test]
+fn assemble_mode_hides_and_shows_a_weld() {
+    let (mut s, _, b) = crate::tests::two_welds();
+    run(&mut s, "assemble.begin", json!({}));
+    assert_eq!(verdict(&s, spec("weld.create")), Verdict::Blocked);
+    for (visible, want) in [(false, (false, false)), (true, (true, true))] {
+        run(&mut s, "weld.symbol.visibility", json!({"ids": [b], "visible": visible, "beads": true}));
+        assert_eq!(crate::tests::welds_shown(&s), [(true, true), want], "visible={visible}");
+    }
+    assert!(s.assembling(), "the mode stays open");
+}
+
+/// The one step a finished mode leaves takes back the beads hidden in it with the symbols, also
+/// where its first step hid a symbol alone (#36094).
+#[test]
+fn a_finished_modes_step_undoes_a_hidden_weld_with_its_bead() {
+    let (mut s, a, b) = crate::tests::two_welds();
+    for (begin, finish) in [("annotation.begin", "annotation.finish"), ("assemble.begin", "assemble.finish")] {
+        run(&mut s, begin, json!({}));
+        run(&mut s, "weld.symbol.visibility", json!({"ids": [a], "visible": false}));
+        run(&mut s, "weld.symbol.visibility", json!({"ids": [b], "visible": false, "beads": true}));
+        assert_eq!(run(&mut s, finish, json!({}))["steps"], json!(2), "{finish}");
+        for (command, want) in [("edit.undo", [(true, true); 2]), ("edit.redo", [(true, false), (false, false)]), ("edit.undo", [(true, true); 2])] {
+            run(&mut s, command, json!({}));
+            assert_eq!(crate::tests::welds_shown(&s), want, "{finish}, {command}");
+        }
+    }
+}

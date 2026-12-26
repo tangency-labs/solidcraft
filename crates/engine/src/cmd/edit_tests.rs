@@ -6863,6 +6863,23 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
     }
 }
 
+/// Going back to a checkpoint puts back a weld's bead with its symbol, hidden or shown since
+/// (#36094).
+#[test]
+fn a_checkpoint_brings_back_a_welds_bead_with_its_symbol() {
+    let (mut s, _, b) = crate::tests::two_welds();
+    for shown in [true, false] {
+        run(&mut s, "weld.symbol.visibility", json!({"ids": [b], "visible": shown, "beads": true}));
+        let steps = s.undo.len();
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+        run(&mut s, "weld.symbol.visibility", json!({"ids": [b], "visible": !shown, "beads": true}));
+        assert_eq!(crate::tests::welds_shown(&s), [(true, true), (!shown, !shown)]);
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+        assert_eq!(crate::tests::welds_shown(&s), [(true, true), (shown, shown)]);
+        assert_eq!(s.undo.len(), steps);
+    }
+}
+
 #[test]
 fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
     // A sheet lofted straight between two curves, its left side the line from (0, 0, 0) to

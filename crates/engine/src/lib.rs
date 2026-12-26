@@ -1138,6 +1138,10 @@ pub struct Snapshot {
     pub numbers: Vec<(u64, solidcraft_doc::bom::View)>,
     /// The Section Analysis before a step that changed it (none: the step left it alone).
     pub section: Option<SectionState>,
+    /// The welds whose beads were hidden before a step that hid or showed some
+    /// ([`Session::hidden_weld_beads`]; none: the step left them alone). View state, as the
+    /// section: a weld's symbol is in `visibility`, so the two come back together.
+    pub hidden_weld_beads: Option<std::collections::BTreeSet<u64>>,
     /// The component the step switched to, when it did: see [`ActiveSwitch`].
     pub(crate) active_switch: Option<ActiveSwitch>,
     /// The model's evaluation at this step, for the newest steps only
@@ -1172,6 +1176,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            hidden_weld_beads: None,
             active_switch: None,
             evaluated: None,
         }
@@ -1199,6 +1204,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            hidden_weld_beads: None,
             active_switch: None,
             evaluated: None,
         }
@@ -1227,6 +1233,7 @@ impl Snapshot {
             part: self.part,
             numbers: self.numbers.clone(),
             section: self.section.clone(),
+            hidden_weld_beads: self.hidden_weld_beads.clone(),
             active_switch: self.active_switch.clone(),
             evaluated: None,
         }
@@ -1611,9 +1618,11 @@ impl ComputedCommands {
             }
         }
         let steps = self.computed.undo.iter().map(|s| s.steps).sum::<usize>().max(1);
+        // The welds' beads as they were hidden before the first step that hid or showed any.
+        let hidden_weld_beads = self.computed.undo.iter().find_map(|step| step.hidden_weld_beads.clone());
         self.computed.undo.truncate(1);
         if let Some(first) = self.computed.undo.first_mut() {
-            *first = Snapshot { part, numbers, steps, ..Snapshot::of(&self.source, label) };
+            *first = Snapshot { part, numbers, steps, hidden_weld_beads, ..Snapshot::of(&self.source, label) };
         }
     }
 
@@ -2054,6 +2063,9 @@ pub struct Session {
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
+    /// The welds whose beads a copy hides, once it hid or showed some of its own: a command
+    /// evaluated ahead leaves the beads of the session it copies as they are.
+    copy_hidden_weld_beads: std::sync::Mutex<Option<std::collections::BTreeSet<u64>>>,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
@@ -2302,6 +2314,8 @@ pub(crate) struct Checkpoint {
     pub redo: Vec<Snapshot>,
     redo_watch: Option<RedoWatch>,
     pub section: SectionState,
+    /// The welds whose beads were hidden then ([`Session::hidden_weld_beads`]).
+    hidden_weld_beads: std::collections::BTreeSet<u64>,
     pub internal: bool,
 }
 
@@ -2330,6 +2344,7 @@ impl std::fmt::Debug for Checkpoint {
             .field("redo", &self.redo)
             .field("redo_watch", &self.redo_watch)
             .field("section", &self.section)
+            .field("hidden_weld_beads", &self.hidden_weld_beads)
             .finish()
     }
 }
@@ -3215,6 +3230,7 @@ impl Session {
             play_preview: None,
             world_cache: Default::default(),
             weld_beads: Default::default(),
+            copy_hidden_weld_beads: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -6539,6 +6555,7 @@ impl Session {
         let design_before = self.design_revision.clone();
         let identity_before = self.document_id.clone();
         let section_before = self.section_state();
+        let weld_beads_before = self.hidden_weld_beads();
         // Where new geometry goes: not in the design, but a replay needs it (component.activate).
         let active_before = (self.active_component, self.active_occurrence_path.clone());
         let replacements = self.replacements;
@@ -6777,6 +6794,14 @@ impl Session {
         if sectioned {
             before.section = Some(section_before);
         }
+        // So is whether a weld's beads show, beside its symbol's in `visibility`.
+        // A copy with no set of its own changed none: it reads the live session's, which may change
+        // while the command runs here.
+        let own_beads = !self.is_copy || self.copy_hidden_weld_beads().is_some();
+        let beads_shown = own_beads && self.replacements == replacements && self.hidden_weld_beads() != weld_beads_before;
+        if beads_shown {
+            before.hidden_weld_beads = Some(weld_beads_before);
+        }
         let result = match r {
             Ok((v, live_edit)) => {
                 let mut v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
@@ -6896,7 +6921,7 @@ impl Session {
                     if spec.id != "edit.restore_checkpoint" {
                         self.note_redo_changes(&previous_doc, hidden);
                     }
-                } else if sectioned && spec.undoable {
+                } else if (sectioned || beads_shown) && spec.undoable {
                     let part = before.part;
                     self.undo.push(before);
                     self.trim_undo_history();
@@ -6978,6 +7003,9 @@ impl Session {
                 }
                 if let Some(section) = before.section.take() {
                     self.set_section_state(section);
+                }
+                if let Some(hidden) = before.hidden_weld_beads.take() {
+                    self.set_hidden_weld_beads(hidden);
                 }
                 if changed
                     || hidden
@@ -7187,6 +7215,7 @@ impl Session {
             redo: self.redo.iter().map(Snapshot::clone_without_evaluated).collect(),
             redo_watch: self.redo_watch.clone(),
             section: self.section_state(),
+            hidden_weld_beads: self.hidden_weld_beads(),
             internal,
         });
         if self.checkpoints.iter().filter(|c| c.internal == internal).count() > MAX_CHECKPOINTS
@@ -7266,6 +7295,9 @@ impl Session {
         self.redo_watch = c.redo_watch;
         if self.section_state() != c.section {
             self.set_section_state(c.section);
+        }
+        if self.hidden_weld_beads() != c.hidden_weld_beads {
+            self.set_hidden_weld_beads(c.hidden_weld_beads);
         }
         self.clear_selection();
         self.prune_sheet_sketch_edit();
@@ -7444,6 +7476,7 @@ impl Session {
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             weld_beads: self.weld_beads.clone(),
+            copy_hidden_weld_beads: std::sync::Mutex::new(self.copy_hidden_weld_beads.lock().ok().and_then(|own| own.clone())),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
             joint_issues: self.joint_issues.clone(),
@@ -7630,6 +7663,7 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             weld_beads: Default::default(),
+            copy_hidden_weld_beads: Default::default(),
             is_copy: true,
             copied_at: StepId::next(),
             parameter_edits: Default::default(),
@@ -8518,7 +8552,19 @@ impl Session {
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
             rebase_hidden(&mut before.visibility.hidden_joint_origins, &live.hidden_joint_origins, &start.hidden_joint_origins);
+            rebase_hidden(&mut before.visibility.hidden_weld_symbols, &live.hidden_weld_symbols, &start.hidden_weld_symbols);
             rebase_hidden(&mut before.visibility.hidden_routes, &live.hidden_routes, &start.hidden_routes);
+        }
+        // The welds' beads the copy hid or showed, with their symbols. Its first step that changed
+        // any holds them as they were when it did; without one (a plugin's transaction keeps no
+        // steps) the copy's own are taken as they are.
+        if let Some(ran) = computed.copy_hidden_weld_beads() {
+            let live = self.hidden_weld_beads();
+            let start = computed.undo.iter().find_map(|step| step.hidden_weld_beads.clone()).unwrap_or_else(|| live.clone());
+            for step in computed.undo.iter_mut().filter_map(|step| step.hidden_weld_beads.as_mut()) {
+                *step = merged_beads(&live, &start, step);
+            }
+            self.set_hidden_weld_beads(merged_beads(&live, &start, &ran));
         }
         // The rest of what is shown, in the copy's names, before the remap below takes this
         // session's hidden bodies into it.
@@ -9188,7 +9234,7 @@ fn merge_hidden<T: Eq + std::hash::Hash + Clone>(live: &mut Vec<T>, start: &[T],
 }
 
 /// What a computation that began at `start` and ended at `ran` changed of the sketches, origin
-/// items, joints, profiles, dimensions, locks and Isolate, on top of `live`'s own.
+/// items, joints, weld symbols, profiles, dimensions, locks and Isolate, on top of `live`'s own.
 /// [`Session::accept_computed`] merges the hidden bodies, placements, folders and opacity itself.
 fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     merge_hidden(&mut live.hidden_origin, &start.hidden_origin, &ran.hidden_origin);
@@ -9215,6 +9261,7 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     live.hidden_sketches.extend(ran.hidden_sketches.iter().filter(|id| moved.contains(id)));
     live.shown_sketches.extend(ran.shown_sketches.iter().filter(|id| moved.contains(id)));
     merge_hidden(&mut live.hidden_joints, &start.hidden_joints, &ran.hidden_joints);
+    merge_hidden(&mut live.hidden_weld_symbols, &start.hidden_weld_symbols, &ran.hidden_weld_symbols);
     merge_hidden(&mut live.hidden_routes, &start.hidden_routes, &ran.hidden_routes);
     merge_hidden(&mut live.shown_component_origins, &start.shown_component_origins, &ran.shown_component_origins);
     merge_hidden(&mut live.hidden_profiles, &start.hidden_profiles, &ran.hidden_profiles);
@@ -9236,6 +9283,16 @@ fn rebase_hidden<T: Eq + std::hash::Hash + Clone>(step: &mut Vec<T>, live: &[T],
     let mut rebased = live.to_vec();
     merge_hidden(&mut rebased, start, step);
     *step = rebased;
+}
+
+/// [`merge_hidden`] for the welds whose beads are hidden: `live`, with what a computation that
+/// began at `start` and ended at `ran` hid or showed.
+fn merged_beads(
+    live: &std::collections::BTreeSet<u64>,
+    start: &std::collections::BTreeSet<u64>,
+    ran: &std::collections::BTreeSet<u64>,
+) -> std::collections::BTreeSet<u64> {
+    live.iter().filter(|&id| !start.contains(id) || ran.contains(id)).chain(ran.difference(start)).copied().collect()
 }
 
 pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension_values: &DimensionValues) -> std::borrow::Cow<'a, Document> {
