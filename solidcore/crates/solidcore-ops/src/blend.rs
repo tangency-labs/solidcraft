@@ -4109,9 +4109,6 @@ fn blend_impl(
 /// round's rail can leave a curve that later steps do not get on with. Where that is refused
 /// too, the first refusal stands.
 fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
-    if in_closed_try() {
-        return run();
-    }
     let ends = |e: &Error| {
         matches!(
             e,
@@ -5252,7 +5249,7 @@ fn trace_try() -> TraceTry {
 }
 
 /// Whether this thread is in a refused blend's second try ([`or_with_trace_ends_closed`]), in
-/// which no other retry starts: each would multiply its work.
+/// which only the retries that need it start: each multiplies its work.
 fn in_closed_try() -> bool {
     trace_try() == TraceTry::Closed
 }
@@ -5299,9 +5296,10 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 ///
 /// The second try is kept short, as most refused blends stay refused:
 /// - It comes only after a refusal it can cure ([`trace_ends_can_cure`]).
-/// - Of the retries inside a blend it runs only the one at a looser tolerance
-///   ([`or_at_a_looser_tolerance`]), which some rounds need beside it; the others find
-///   [`in_closed_try`] and leave their refusal as it is.
+/// - Of the retries inside a blend it runs only the two some rounds need beside it, at a looser
+///   tolerance ([`or_at_a_looser_tolerance`]) and without stops at knot lines
+///   ([`or_without_knot_stops`]); the others find [`in_closed_try`] and leave their refusal as it
+///   is.
 /// - It ends after [`CLOSED_TRY_POLLS`] checks of the kernel, and at once on a cancellation.
 fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if trace_try() != TraceTry::Outside {
