@@ -2186,6 +2186,9 @@ mod tests {
             "patch" => {
                 run(&mut s, "surface.patch", json!({"body": "Tube", "edges": at, "body_name": "Made"}));
             }
+            "pipe" => {
+                run(&mut s, "solid.pipe", json!({"path_body": "Tube", "path_edges": at, "diameter": 2, "operation": "new", "body_name": "Made"}));
+            }
             _ => {
                 run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "T"}));
                 run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
@@ -2221,15 +2224,29 @@ mod tests {
         }
     }
 
-    /// #38869: a point along the seam still takes it, and so does its end picked with such a point: a
-    /// strip 5 wide and 20 high.
+    /// #38869: a point along the seam still takes it, and so does its end picked with such a point, and so
+    /// do its two ends picked together: a strip 5 wide and 20 high. A pipe of radius 1 along it is 20π. One
+    /// end given twice is the rim still, a ring of 125π.
     #[test]
     fn a_point_along_a_tubes_seam_takes_the_seam() {
-        for at in [json!([[10, 0, 10]]), json!([[10, 0, 10], [10, 0, 20]]), json!([[10, 0, 20], [10, 0, 10]])] {
+        let seam = [
+            json!([[10, 0, 10]]),
+            json!([[10, 0, 10], [10, 0, 20]]),
+            json!([[10, 0, 20], [10, 0, 10]]),
+            json!([[10, 0, 20], [10, 0, 0]]),
+            json!([[10, 0, 0], [10, 0, 20]]),
+        ];
+        for at in seam {
             for tool in ["ruled", "sweep"] {
                 let got = area(&made_from_a_tubes_rim(tool, at.clone()), "Made");
                 assert!((got - 100.0).abs() < 1e-6, "{tool} {at}: {got}");
             }
+            let got = volume(&made_from_a_tubes_rim("pipe", at.clone()), "Made") / std::f64::consts::PI;
+            assert!((got - 20.0).abs() < 1e-6, "pipe {at}: {got}π");
+        }
+        for tool in ["ruled", "sweep"] {
+            let got = area(&made_from_a_tubes_rim(tool, json!([[10, 0, 20], [10, 0, 20]])), "Made") / std::f64::consts::PI;
+            assert!((got - 125.0).abs() < 1e-6, "{tool}, one end twice: {got}π");
         }
     }
 

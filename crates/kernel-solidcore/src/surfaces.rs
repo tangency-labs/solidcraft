@@ -766,12 +766,17 @@ fn edge_from_point(e: &b::Edge, p: Vec3, on: f64) -> Option<(f64, bool)> {
 /// The edges of a body the points `at` pick, one per point: each the edge nearest its point
 /// ([`edge_near`]), but at a point where a face's own seam ends on an open edge of the sheet (where a
 /// round tube's seam meets its rim, [r, 0, h]) that open edge, as [`rim_at_seam_end`] finds it. Such a
-/// point stays on the seam where another of the points picks the same seam along its length.
+/// point stays on the seam where another of the points picks the same seam along its length or at its other
+/// end: the rims at its two ends are no one chain.
 pub(crate) fn edges_picked(body: &Body, at: &[Vec3]) -> Vec<Option<usize>> {
     let on = body.size() * 1e-9 + 1e-9;
     let nearest: Vec<Option<usize>> = at.iter().map(|p| edge_near(body, *p)).collect();
     let rims: Vec<Option<usize>> = nearest.iter().zip(at).map(|(e, p)| rim_at_seam_end(body.record(), on, *p, (*e)?)).collect();
-    let along = |seam: usize| nearest.iter().zip(&rims).any(|(e, rim)| *e == Some(seam) && rim.is_none());
+    let along = |seam: usize| {
+        let mut on_seam = nearest.iter().zip(&rims).zip(at).filter(|((e, _), _)| **e == Some(seam)).map(|((_, rim), p)| (rim, *p));
+        let Some((rim, first)) = on_seam.next() else { return false };
+        rim.is_none() || on_seam.any(|(rim, p)| rim.is_none() || p.dist(first) > 2.0 * on)
+    };
     nearest
         .iter()
         .zip(&rims)
@@ -824,7 +829,8 @@ pub(crate) fn picked_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
 }
 
 /// [`picked_chain`] of rims: a pick where a seam meets a rim is the rim's ([`nearest_rim_edge`]), but
-/// the seam's where another of the picks takes that seam along its length (#38869).
+/// the seam's where another of the picks takes that seam along its length (#38869). Picks at both ends of
+/// one seam mean the seam where the rims there are not one chain.
 pub(crate) fn picked_rim_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
     let (record, reach) = (body.record(), body.size() * 0.05 + 1e-6);
     let picked = at
@@ -835,14 +841,23 @@ pub(crate) fn picked_rim_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)
     // On an edge: within a billionth of the body's size.
     let on = body.size() * 1e-9 + 1e-9;
     let is_on = |e: usize, p: Vec3| record.edges.get(e).and_then(|e| edge_from_point(e, p, on)).is_some_and(|(d, _)| d <= on);
-    let mut edges: Vec<usize> = Vec::new();
-    for (p, e) in at.iter().zip(picked) {
-        let e = seams.iter().copied().find(|&seam| is_on(seam, *p)).unwrap_or(e);
-        if !edges.contains(&e) {
-            edges.push(e);
+    let chain = |seams: &[usize]| {
+        let mut edges: Vec<usize> = Vec::new();
+        for (p, e) in at.iter().zip(&picked) {
+            let e = seams.iter().copied().find(|&seam| is_on(seam, *p)).unwrap_or(*e);
+            if !edges.contains(&e) {
+                edges.push(e);
+            }
         }
-    }
-    chained(body, edges)
+        chained(body, edges)
+    };
+    chain(&seams).or_else(|refused| {
+        let picked_at = |v: u32| record.vertices.get(v as usize).is_some_and(|v| at.iter().any(|p| v3(v.point).dist(*p) <= on));
+        let at_both_ends = |e: &b::Edge| e.vertices[0] != e.vertices[1] && e.vertices.iter().all(|&v| picked_at(v));
+        let ends = record.edges.iter().enumerate().filter(|&(i, e)| at_both_ends(e) && crate::smooth_edges::runs_down_its_face(record, i));
+        let ends: Vec<usize> = ends.map(|(i, _)| i).collect();
+        if ends.is_empty() { Err(refused) } else { chain(&ends).map_err(|_| refused) }
+    })
 }
 
 /// [`picked_chain`] where a pick takes the whole edge the user sees: every piece a seam of a
