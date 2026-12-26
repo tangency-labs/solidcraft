@@ -8327,7 +8327,7 @@ fn a_boss_overhanging_a_frustums_rim_by_exactly_the_tolerance_joins() {
 /// that stops level with that top, its rim from 0.037 mm inside the round's end to 0.017 mm outside
 /// it, on the round's seam and away from it. The rim's arc on the round ends on the round's own seam,
 /// where its trace stopped 1e-7 short of the seam and added that much as a span of its own, whose
-/// control points lie on one another ("Bad Repeated CPts"). The cylinder does not rise above the
+/// control points lie on one another (`Bad Repeated CPts`). The cylinder does not rise above the
 /// disc's top, so it removes its own section times the disc's thickness and no more.
 #[test]
 fn a_cylinder_level_with_a_rounds_end_cuts_where_its_rim_reaches_the_rounds_seam() {
