@@ -930,7 +930,7 @@
     "ui.crash_card.copy_details": "დეტალების კოპირება",
     "ui.crash_card.nothing_lost": "არაფერი დაკარგულა",
     "ui.crash_card.panic": "{command} მოულოდნელად შეჩერდა",
-    "ui.crash_card.report": "შეტყობინება",
+    "ui.crash_card.report": "პრობლემის შეტყობინება",
     "ui.crash_card.restored": "{command} ვერ შესრულდა, თქვენი პროექტი აღდგენილია",
     "ui.crash_card.running": "შესრულებისას: {command}",
     "ui.crash_card.times": "მოხდა {count}-ჯერ",

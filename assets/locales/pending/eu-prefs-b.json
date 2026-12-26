@@ -168,7 +168,7 @@
     "prefs.render_legacy_memory_admission": "Erabili errenderizazioaren aurreko memoria-egiaztapenak",
     "prefs.render_previous_geometry_budget": "Erabili errenderizazio-aurrebistaren aurreko geometria-aurrekontua",
     "prefs.reports": "Arazo-txostenak",
-    "prefs.reports.github": "«Eman akats baten berri» aukerak GitHub-eko zirriborro publiko bat irekitzen du",
+    "prefs.reports.github": "«Eman arazo baten berri» aukerak GitHub-eko zirriborro publiko bat irekitzen du",
     "prefs.reports.github_help": "Desaktibatuta: akats baten berri emateak txartel bat sortzen du tickets.solidcraft.io-n. Aktibatuta: GitHub-eko gai-zirriborro publiko bat irekitzen du, lehen bezala.",
     "prefs.reports_saved": "{n} gordeta",
     "prefs.reuse_imports": "Berrerabili lehen ireki ditudan inportazioak",

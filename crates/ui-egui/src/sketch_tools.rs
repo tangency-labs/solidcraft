@@ -273,7 +273,7 @@ fn analysis(app: &mut SolveApp, cmd: &str, p: Value) {
     }
 }
 
-/// Mass Center's marker label: the centre's coordinates in the design's units, written as
+/// Center of Mass's marker label: the centre's coordinates in the design's units, written as
 /// Design Properties writes them.
 fn center_label(app: &SolveApp, c: Vec3) -> String {
     let at = |v: f64| crate::prefs::show_mm_bare(app, v);

@@ -1451,7 +1451,7 @@
         "ui.crash_card.copy_details": "Копіювати деталі",
         "ui.crash_card.nothing_lost": "нічого не втрачено",
         "ui.crash_card.panic": "{command} неочікувано зупинився",
-        "ui.crash_card.report": "Повідомити",
+        "ui.crash_card.report": "Повідомити про проблему",
         "ui.crash_card.restored": "{command} не вдався, ваш проєкт відновлено",
         "ui.crash_card.running": "під час виконання {command}",
         "ui.crash_card.times": "сталося {count} разів",

@@ -53,7 +53,7 @@ function askBody(asks) {
   if (asks.includes('paste')) {
     return [
       'Thanks for the report! It arrived empty: when a report is too long for the link, SolidCraft copies it to the clipboard instead.',
-      'Please paste it here (or use **Report an Issue** again and paste before submitting).',
+      'Please paste it here (or use **Report a problem** again and paste before submitting).',
       '',
       `If we don't hear back within ${INFO_DAYS} days this is closed; reopen it any time.`,
     ].join('\n');

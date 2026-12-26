@@ -107,7 +107,7 @@ and help is welcome: see [CONTRIBUTING.md](../CONTRIBUTING.md).
 - **Desktop app** (egui + wgpu): toolbar with workspace tabs, browser, timeline, 3D viewport with
   axis view and navigation bar, sketch tools, feature dialogs, command palette, and a JSON-lines
   control channel so agents and tests can drive it.
-  Feature errors and Help can open an editable **Create Issue** draft with relevant context
+  Feature errors and Help can open an editable **Report a problem** draft with relevant context
   and an optional reviewed screenshot; opening GitHub does not submit the report.
 - **Headless CLI** `solidcraft-cli`: run command scripts, measure (volume, area, centre of mass,
   face/edge/vertex counts), export, render PNG snapshots and replay reference recipes.

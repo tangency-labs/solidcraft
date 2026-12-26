@@ -56,6 +56,11 @@ fn keywords(id: &str) -> &'static str {
         "file.export_urdf" | "file.export_urdf_options" => "robot ros simulation",
         "file.export_sdf" => "gazebo model simulation world texture",
         "file.export_mjcf" => "mujoco robot simulation",
+        // What these were called on the ribbon and in their window before (#39154).
+        "inspect.center_of_mass" => "mass center centre",
+        "parts.resize" => "resize part",
+        "solid.bounding_solid" => "stock",
+        "diagnostics.report_issue" => "report an issue bug github",
         "sketch.arc.tangent" => "tangentialbogen",
         "sketch.rectangle.rounded" => "abgerundetes rechteck",
         "sketch.constraint.tangent" => "g1 tangency continuity smooth",
@@ -74,6 +79,31 @@ fn keyword_score(q: &str, keywords: &str) -> u32 {
     }
     let words = || keywords.split_whitespace();
     if q.split_whitespace().all(|w| words().any(|k| k.starts_with(w))) { 700 } else { 0 }
+}
+
+/// The names a command had before (#39154), as message ids: each is searched for in English and in
+/// the current language, so a name learned from an older version, a video or a forum still finds it.
+fn former_names(id: &str) -> &'static [&'static str] {
+    match id {
+        "sketch.create" => &["ui.create_sketch"],
+        "sketch.construction_line" => &["command.former.construction_line"],
+        "sketch.inspect" => &["command.former.sketch_inspect"],
+        "view.save" => &["command.former.view_save"],
+        "pointcloud.insert" => &["command.former.pointcloud_insert"],
+        "diagnostics.report_issue" => &["command.former.report_bug", "command.former.create_issue"],
+        _ => &[],
+    }
+}
+
+/// How well `q` matches a former name of the command `id`: a little less than its name now.
+fn former_score(q: &str, id: &str) -> u32 {
+    let names = former_names(id);
+    if names.is_empty() || q.is_empty() {
+        return 0;
+    }
+    let english = solidcraft_ui_text::Locale::for_language("en");
+    let names = names.iter().flat_map(|name| [english.text(name), solidcraft_ui_text::tr_by_id(name)]);
+    names.map(|name| command_score(q, name) * 9 / 10).max().unwrap_or(0)
 }
 
 /// Longer queries need a contiguous match or a close spelling, not just scattered letters.
@@ -105,8 +135,9 @@ fn available_in_workspace(app: &SolveApp, id: &str) -> bool {
 /// Commands matching `q`, best first. With an empty query, recent commands come first, then
 /// everything by name.
 ///
-/// The query matches the label, tab and panel in the current language and in English, and the
-/// id, so a name typed in either language, or an id, finds the command in every language.
+/// The query matches the label, the ribbon button's label, the tab and the panel in the current
+/// language and in English, the id and the command's former names, so a name typed in either
+/// language, an id or an older name finds the command in every language.
 fn ranked(app: &SolveApp, q: &str) -> Vec<(CatalogCommand, SearchMatch)> {
     let q = q.trim().to_lowercase();
     // The window refreshes the left-out commands once per revision (`refresh_hidden`); a caller
@@ -172,12 +203,16 @@ impl Ranking {
                     solidcraft_ui_text::tr_label(crate::workspace::tab_label(home_tab)),
                     solidcraft_ui_text::tr_label(home_panel),
                 );
+                // The ribbon's name for the command ("Save View"), where its button shortens it.
+                let button = crate::workspace::ribbon_button_label(c);
                 let place = (!home_tab.is_empty()).then_some((tab, panel));
                 let s = command_score(&q, label)
                     .max(command_score(&q, c.label))
                     .max(command_score(&q, info.label))
                     .max(command_score(&q, c.id) * 9 / 10)
+                    .max(command_score(&q, solidcraft_ui_text::tr_command(c.id, button)).max(command_score(&q, button)) * 3 / 4)
                     .max(keyword_score(&q, keywords(c.id)))
+                    .max(former_score(&q, c.id))
                     .max(command_score(&q, tab).max(command_score(&q, home_tab)) / 3)
                     .max(command_score(&q, panel).max(command_score(&q, home_panel)) / 3);
                 let recent = recent.iter().position(|r| r == c.id).map_or(0, |i| 2000u32.saturating_sub(i.min(2000) as u32));

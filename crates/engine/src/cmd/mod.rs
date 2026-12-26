@@ -908,11 +908,7 @@ pub fn always(_: &Session) -> std::result::Result<(), String> {
 }
 
 pub fn in_sketch(s: &Session) -> std::result::Result<(), String> {
-    if s.sheet_sketching() || s.active_sketch.is_some() {
-        Ok(())
-    } else {
-        Err("no sketch is being edited (Create Sketch or Edit Sketch first)".into())
-    }
+    if s.sheet_sketching() || s.active_sketch.is_some() { Ok(()) } else { Err("no sketch is being edited (New Sketch or Edit Sketch first)".into()) }
 }
 
 /// Lifecycle actions address the one active edit even when its owning tile is not focused.

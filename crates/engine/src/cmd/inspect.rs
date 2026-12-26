@@ -156,7 +156,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              document_id (as document.revision), version (the SolidCraft version that answers this, \
              from its running build). In a plugin run: the design the run started on, as it was before the run. Read-only",
         ),
-    CommandSpec::new("sketch.inspect", "Inspect Sketch", crate::checked!("sketch.inspect", sketch_inspect))
+    CommandSpec::new("sketch.inspect", "Sketch Report", crate::checked!("sketch.inspect", sketch_inspect))
         .at("SKETCH", "INSPECT")
         .icon("inspect")
         .noundo().read_only()

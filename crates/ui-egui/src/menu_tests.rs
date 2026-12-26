@@ -424,7 +424,7 @@ fn right_click_on_a_face_of_a_selected_body_keeps_the_bodies() {
     app.viewport.hover = Some(Hit::Face { body: first.clone(), index: 0, point: Vec3::new(9.0, 9.0, 9.0) });
     context_menu::open(&mut app, pos2(400.0, 300.0), Default::default());
     assert_eq!(app.session.selection, both, "the right-click keeps the bodies it is about");
-    assert!(!context_menu::items(&app, &Target::Viewport).iter().any(|i| i.label == "Create Sketch"), "the bodies' menu, not the face menu");
+    assert!(!context_menu::items(&app, &Target::Viewport).iter().any(|i| i.label == "New Sketch"), "the bodies' menu, not the face menu");
     // An edge and a vertex of a selected body count the same way.
     app.viewport.hover = Some(Hit::Edge { body: first.clone(), index: 0, mid: Vec3::new(9.0, 9.0, 9.0), point: Vec3::new(9.0, 9.0, 9.0) });
     context_menu::open(&mut app, pos2(400.0, 300.0), Default::default());
@@ -446,7 +446,7 @@ fn face_menu_hides_and_finds_the_body() {
     let b = body(&app);
     app.run("select.set", json!({"items": [{"type": "face", "body": b, "index": 0, "point": [0, 0, 0]}]})).unwrap();
     let items = context_menu::items(&app, &Target::Viewport);
-    for l in ["Create Sketch", "Offset Plane", "Press Pull", "Extrude", "Measure", "Find in Browser", "Find in Timeline"] {
+    for l in ["New Sketch", "Offset Plane", "Press Pull", "Extrude", "Measure", "Find in Browser", "Find in Timeline"] {
         assert!(find(&items, l).enabled, "{l}");
     }
     assert!(find(&items, "Appearance").enabled);
@@ -475,12 +475,12 @@ fn face_menu_lists_only_what_acts_on_the_faces() {
         items.into_iter().map(|i| i.label).collect::<Vec<_>>()
     };
     let one = labels(&mut app, vec![face(flat[0])]);
-    for l in ["Create Sketch", "Extrude", "Offset Plane", "Look At", "Print Face", "Press Pull", "Export Face as DXF…"] {
+    for l in ["New Sketch", "Extrude", "Offset Plane", "Look At", "Print Face", "Press Pull", "Export Face as DXF…"] {
         assert!(one.iter().any(|x| x == l), "no `{l}` for a flat face in {one:?}");
     }
     for faces in [vec![face(curved)], vec![face(flat[0]), face(flat[1])]] {
         let got = labels(&mut app, faces);
-        for l in ["Create Sketch", "Extrude", "Offset Plane", "Print Face", "Export Face as DXF…"] {
+        for l in ["New Sketch", "Extrude", "Offset Plane", "Print Face", "Export Face as DXF…"] {
             assert!(!got.iter().any(|x| x == l), "`{l}` in {got:?}");
         }
         assert_eq!(got.iter().filter(|x| *x == "Press Pull").count(), 1, "{got:?}");
@@ -510,7 +510,7 @@ fn export_face_as_dxf_writes_the_face_to_the_file_picked() {
     h.app.run("face.delete", json!({"faces": [[20, 15, 20]], "heal": false})).unwrap();
     h.app.run("select.set", json!({"items": [{"type": "face", "body": "Plate", "point": [20, 0, 10]}]})).unwrap();
     let items = context_menu::items(&h.app, &Target::Viewport);
-    assert!(items.iter().any(|i| i.label == "Create Sketch"), "a flat face is selected");
+    assert!(items.iter().any(|i| i.label == "New Sketch"), "a flat face is selected");
     assert!(!items.iter().any(|i| i.label == "Export Face as DXF…"), "offered for a surface body");
 }
 
@@ -1863,7 +1863,7 @@ fn menus_follow_fusion_order() {
     order(
         &face,
         &[
-            "Create Sketch",
+            "New Sketch",
             "Extrude",
             "Offset Plane",
             "Shell",
@@ -2274,7 +2274,7 @@ fn start_view_set_home_captures_the_screen_camera() {
 #[test]
 fn named_views_save_restore_rename_and_delete() {
     let mut app = sample_app();
-    act(&mut app, &Target::NamedViews, "New Named View");
+    act(&mut app, &Target::NamedViews, "Save Named View");
     assert_eq!(app.session.doc.named_views.len(), 1);
     let saved = app.cam;
     app.cam.set_view(solidcraft_viewport::StandardView::Top);
@@ -2658,7 +2658,7 @@ fn construction_plane_row_opens_its_menu() {
     let labels: Vec<&str> = menu["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).filter(|l| !l.is_empty()).collect();
     assert_eq!(
         labels,
-        ["Create Sketch", "Section View", "Edit Feature", "Reset Size", "Delete", "Rename", "Show/Hide", "Zoom to Selection", "Find in Timeline"]
+        ["New Sketch", "Section View", "Edit Feature", "Reset Size", "Delete", "Rename", "Show/Hide", "Zoom to Selection", "Find in Timeline"]
     );
     let reset = menu["items"].as_array().unwrap().iter().find(|i| i["label"] == "Reset Size").unwrap();
     assert_eq!(reset["enabled"], false, "a plane never resized has no size to reset: {reset}");
@@ -2702,11 +2702,11 @@ fn right_click_on_a_plane_offers_a_sketch_on_it() {
         let menu = h.call("ui.menu", json!({}))["result"].clone();
         let items = menu["items"].as_array().unwrap();
         let labels: Vec<&str> = items.iter().filter_map(|i| i["label"].as_str()).filter(|l| !l.is_empty()).collect();
-        assert_eq!(labels[..5], ["Select Other…", "Create Sketch", "Look At", "Section View", "Pan"], "{plane}: {labels:?}");
-        let sketch = items.iter().find(|i| i["label"] == "Create Sketch").unwrap();
+        assert_eq!(labels[..5], ["Select Other…", "New Sketch", "Look At", "Section View", "Pan"], "{plane}: {labels:?}");
+        let sketch = items.iter().find(|i| i["label"] == "New Sketch").unwrap();
         assert_eq!(sketch["params"], json!({"plane": plane}));
         assert!(h.app.session.selection.is_empty(), "the right-click leaves the plane unselected");
-        assert_eq!(h.call("ui.menuPick", json!({"item": "Create Sketch"}))["ok"], true);
+        assert_eq!(h.call("ui.menuPick", json!({"item": "New Sketch"}))["ok"], true);
         assert!(h.app.session.active_sketch.is_some(), "{plane}: picking it starts a sketch");
         assert!(normal(&h).dot(axis).abs() > 0.999, "{plane}: sketched on {:?}", normal(&h));
     }
@@ -2729,7 +2729,7 @@ fn right_click_on_a_plane_offers_a_sketch_on_it() {
     // The toolbar's Create Sketch is already waiting for a plane: the menu's replaces it.
     h.app.start("sketch.create");
     assert!(h.app.dialog.is_some());
-    act(&mut h.app, &t, "Create Sketch");
+    act(&mut h.app, &t, "New Sketch");
     h.frames(3);
     assert!(h.app.dialog.is_none(), "no Create Sketch dialog is left waiting for a plane");
     assert!(normal(&h).dot(Vec3::Y).abs() > 0.999);
@@ -2737,7 +2737,7 @@ fn right_click_on_a_plane_offers_a_sketch_on_it() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "Cut"})).unwrap();
     let id = h.app.session.doc.find_feature("Cut").map(|f| f.id).unwrap();
-    act(&mut h.app, &Target::Plane { id }, "Create Sketch");
+    act(&mut h.app, &Target::Plane { id }, "New Sketch");
     h.frames(3);
     let sketch = h.app.session.active_sketch.and_then(|s| h.app.session.world_state().unwrap().sketch(s).map(|s| s.plane.origin.z));
     assert_eq!(sketch, Some(25.0), "the sketch is on the construction plane");
@@ -2771,19 +2771,19 @@ fn empty_space_leads_with_create_sketch() {
     let mut app = sample_app();
     let items = context_menu::items(&app, &Target::Viewport);
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).filter(|l| !l.is_empty()).collect();
-    assert_eq!(labels[..3], ["Create Sketch", "Move/Copy", "Pan"], "{labels:?}");
-    assert_eq!(items.first().map(|i| i.label.as_str()), Some("Create Sketch"), "first, as on a plane");
+    assert_eq!(labels[..3], ["New Sketch", "Move/Copy", "Pan"], "{labels:?}");
+    assert_eq!(items.first().map(|i| i.label.as_str()), Some("New Sketch"), "first, as on a plane");
     assert!(items.get(1).is_some_and(|i| i.id == "-"), "then a separator, as on a plane");
-    assert_eq!(labels.iter().filter(|l| **l == "Create Sketch").count(), 1, "{labels:?}");
-    let sketch = find(&items, "Create Sketch");
+    assert_eq!(labels.iter().filter(|l| **l == "New Sketch").count(), 1, "{labels:?}");
+    let sketch = find(&items, "New Sketch");
     assert!(sketch.enabled && sketch.params.is_none(), "{sketch:?}");
     // A plane under the cursor: still one Create Sketch, first, on that plane.
     app.menu.plane = Some("XY".into());
     let on_plane = context_menu::items(&app, &Target::Viewport);
-    let sketches: Vec<&Item> = on_plane.iter().filter(|i| i.label == "Create Sketch").collect();
+    let sketches: Vec<&Item> = on_plane.iter().filter(|i| i.label == "New Sketch").collect();
     assert_eq!(sketches.len(), 1);
     assert_eq!(sketches[0].params, Some(json!({"plane": "XY"})));
-    assert_eq!(on_plane.first().map(|i| i.label.as_str()), Some("Create Sketch"));
+    assert_eq!(on_plane.first().map(|i| i.label.as_str()), Some("New Sketch"));
     // Picking the empty-space one starts the toolbar's Create Sketch, waiting for a plane.
     app.menu.plane = None;
     context_menu::run_item(&mut app, &sketch, pos2(0.0, 0.0));
@@ -2802,8 +2802,8 @@ fn create_sketch_from_empty_space_sketches_on_the_plane_clicked_next() {
     h.call("ui.menu", json!({"x": corner[0], "y": corner[1]}));
     let menu = h.call("ui.menu", json!({}))["result"].clone();
     let first = menu["items"].as_array().unwrap().iter().find_map(|i| i["label"].as_str().filter(|l| !l.is_empty()));
-    assert_eq!(first, Some("Create Sketch"), "{menu}");
-    assert_eq!(h.call("ui.menuPick", json!({"item": "Create Sketch"}))["ok"], true);
+    assert_eq!(first, Some("New Sketch"), "{menu}");
+    assert_eq!(h.call("ui.menuPick", json!({"item": "New Sketch"}))["ok"], true);
     assert!(h.app.session.active_sketch.is_none(), "it waits for a plane or face");
     let p = h.at(&json!({"plane": "XY"})).unwrap();
     h.call("ui.click", json!({"x": p[0], "y": p[1]}));

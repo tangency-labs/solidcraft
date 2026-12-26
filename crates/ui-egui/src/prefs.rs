@@ -8179,7 +8179,7 @@ mod tests {
         let y = |key: &str| h.widgets(key).iter().map(|centre| centre[1]).fold(f64::NAN, f64::max);
         let ys: Vec<(&str, f64)> = ["V3", "1", "10", "11", "12", "Esc"].into_iter().map(|key| (key, y(key))).collect();
         assert!(ys.windows(2).all(|pair| pair[0].1 < pair[1].1), "the rows in this order: {ys:?}");
-        assert!(h.widget("Create Sketch").is_some(), "key 1's command");
+        assert!(h.widget("New Sketch").is_some(), "key 1's command");
         let h = space_mouse_buttons_page("hid 046d:c62b", None);
         assert!(h.widget("4").is_some(), "the Pro's key 4, which has no job");
     }

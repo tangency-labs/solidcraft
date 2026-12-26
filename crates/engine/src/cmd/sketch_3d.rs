@@ -188,11 +188,11 @@ fn needs_3d(sk: &solidcraft_sketch::Sketch, cmd: &str) -> Result<()> {
 /// The 3D Line, Spline, Control Point Spline, Arc, Blend Curve and Point buttons start interactive tools, so they are only offered
 /// while a 3D sketch is being edited; otherwise the tools could only fail on their first click.
 fn in_sketch_3d(s: &Session) -> std::result::Result<(), String> {
-    let id = sketch_store::active(s).ok_or("no sketch is being edited (Create Sketch or Edit Sketch first)")?;
+    let id = sketch_store::active(s).ok_or("no sketch is being edited (New Sketch or Edit Sketch first)")?;
     match sketch_store::read(&s.doc, id) {
         Ok(sk) if sk.view.three_d => Ok(()),
         Ok(_) => Err("turn on 3D Sketch (sketch.options sketch_3d: true) to draw 3D curves".into()),
-        Err(_) => Err("no sketch is being edited (Create Sketch or Edit Sketch first)".into()),
+        Err(_) => Err("no sketch is being edited (New Sketch or Edit Sketch first)".into()),
     }
 }
 

@@ -41,6 +41,121 @@ fn quick_measurement_is_searchable_by_name_and_task() {
     assert_eq!(search(&app, "measure").first().map(|row| row.0), Some("inspect.measure"));
 }
 
+/// A name read on a ribbon button finds its command, where the button shortens it, and so do
+/// the names a button or window had before (#39154).
+#[test]
+fn a_ribbon_button_name_and_a_former_name_find_the_command() {
+    let app = app();
+    let finds = |query: &str, id: &str| {
+        let rows = search(&app, query);
+        assert!(rows.iter().any(|row| row.0 == id), "{query:?} finds {id}: {rows:?}");
+    };
+    for (query, id) in [
+        ("Constr. Line", "sketch.construction_line"),
+        ("Save View", "view.save"),
+        ("Sketch Report", "sketch.inspect"),
+        ("New Sketch", "sketch.create"),
+        ("Mass Center", "inspect.center_of_mass"),
+        ("Resize Part", "parts.resize"),
+        ("Stock", "solid.bounding_solid"),
+    ] {
+        finds(query, id);
+    }
+    // The command's own name still comes first.
+    assert_eq!(search(&app, "extrude").first().map(|row| row.0), Some("solid.extrude"));
+}
+
+/// The names #39154 decided: the ribbon button, its tooltip, menus and command search say the same,
+/// and a name the command had before still finds it, in English and in the window's language.
+fn one_name(id: &str, name: &str, button: &str, former: &[&str]) {
+    let app = app();
+    let command = solidcraft_engine_app::find_command(id).unwrap();
+    assert_eq!(command.label, name, "{id}: the name in tooltips, menus and search");
+    let family = crate::sketch_families::family(id).filter(|family| family.commands.first() == Some(&id));
+    let shown = family.map_or_else(|| crate::workspace::ribbon_button_label(command), crate::workspace::ribbon_family_label);
+    assert_eq!(shown, button, "{id}: the ribbon button");
+    for query in [name, button].iter().chain(former) {
+        let rows = search(&app, query);
+        assert!(rows.iter().take(3).any(|row| row.0 == id && row.1 == name), "{query:?} finds {id}: {:?}", rows.iter().take(5).collect::<Vec<_>>());
+    }
+    // In every language the row is headed by the command's own name, and English finds it there too.
+    for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+        let _language = solidcraft_ui_text::scope(language);
+        let shown = solidcraft_ui_text::tr_command(id, name);
+        for query in former {
+            let rows = search(&app, query);
+            assert!(rows.iter().any(|row| row.0 == id && row.1 == shown), "{language}: {query:?} finds {id}");
+        }
+    }
+}
+
+fn found_in_german(query: &str, id: &str) {
+    let app = app();
+    let _german = solidcraft_ui_text::scope("de");
+    assert!(search(&app, query).iter().any(|row| row.0 == id), "{query:?} finds {id}");
+}
+
+#[test]
+fn new_sketch_has_one_name() {
+    one_name("sketch.create", "New Sketch", "New Sketch", &["Create Sketch"]);
+    // The first row, as scripts and habits press Enter after the old name.
+    assert_eq!(search(&app(), "Create Sketch").first().map(|row| row.0), Some("sketch.create"));
+    found_in_german("Neue Skizze", "sketch.create");
+    found_in_german("Skizze erstellen", "sketch.create");
+}
+
+/// The button has no room for "Save Named View", so it says Save View, as its neighbour says
+/// Restore View.
+#[test]
+fn save_named_view_has_one_name() {
+    one_name("view.save", "Save Named View", "Save View", &["New Named View"]);
+    found_in_german("Neue benannte Ansicht", "view.save");
+}
+
+/// The button has no room for "Construction", so it abbreviates it.
+#[test]
+fn construction_line_has_one_name() {
+    one_name("sketch.construction_line", "Construction Line", "Constr. Line", &["X-Lines"]);
+    found_in_german("Hilfslinien", "sketch.construction_line");
+}
+
+#[test]
+fn sketch_report_has_one_name() {
+    one_name("sketch.inspect", "Sketch Report", "Sketch Report", &["Inspect Sketch"]);
+    found_in_german("Skizze prüfen", "sketch.inspect");
+}
+
+/// It had the name of another command, Point Clouds, which lists them.
+#[test]
+fn point_cloud_has_one_name() {
+    one_name("pointcloud.insert", "Point Cloud", "Point Cloud", &["Insert Point Cloud"]);
+    assert_eq!(solidcraft_engine_app::find_command("pointcloud.list").unwrap().label, "Point Clouds");
+    found_in_german("Punktwolke einfügen", "pointcloud.insert");
+}
+
+/// The title bar, Help, Home, a failed command, the crash window and the report's own window say
+/// "Report a problem", in every language they are written in.
+#[test]
+fn report_a_problem_has_one_name() {
+    one_name("diagnostics.report_issue", "Report a Problem", "Report a Problem", &["Report a bug", "Report an Issue", "Create Issue"]);
+    for language in ["en", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+        let locale = solidcraft_ui_text::Locale::for_language(language);
+        let name = |id: &str| locale.text(id).trim_matches('…').to_lowercase();
+        for id in [
+            "ui.report_a_bug",
+            "home.report_issue",
+            "report.report_action",
+            "crash.report",
+            "ui.crash_card.report",
+            "Create Issue…",
+            "Report an Issue…",
+            "cmd.diagnostics_report_issue",
+        ] {
+            assert_eq!(name(id), name("report.title"), "{language}: {id}");
+        }
+    }
+}
+
 #[test]
 fn the_same_query_reuses_its_ranking_until_what_it_reads_changes() {
     let mut app = app();

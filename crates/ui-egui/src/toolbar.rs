@@ -331,7 +331,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                     tip: if crate::issue_report::ticket::enabled(app) {
                         tr!("report.pill_tip")
                     } else {
-                        solidcraft_ui_text::tr_label("Report a bug — review a screenshot and open a GitHub draft")
+                        solidcraft_ui_text::tr_label("Report a problem — review a screenshot and open a GitHub draft")
                     },
                     icon_only: app.header.report == ReportButton::Icon,
                 },
@@ -5828,7 +5828,7 @@ mod header_report_tests {
             assert!(crate::scenario::handle_at(gone).is_none(), "{gone} is no longer in the title bar");
         }
         let at = |name: &str| crate::scenario::handle_at(name).unwrap_or_else(|| panic!("{name}")).x;
-        let [report, _] = h.widget("Report a bug").unwrap();
+        let [report, _] = h.widget("Report a problem").unwrap();
         let file = h.widget("File").expect("the File menu has a label");
         assert_eq!(file[0] as f32, at("appbar:file"));
         assert_eq!(APP_BAR_HEIGHT, 34.0);
@@ -5974,7 +5974,7 @@ mod header_report_tests {
             "one gap precedes the window buttons; no room is kept for the version"
         );
         assert_eq!(rect("appbar:help").size(), vec2(app_bar::ITEM_HEIGHT, app_bar::ITEM_HEIGHT));
-        assert!(h.widget("Report a bug").is_some(), "the icon keeps its accessible name");
+        assert!(h.widget("Report a problem").is_some(), "the icon keeps its accessible name");
         assert!(crate::scenario::handle_at("titlebar:version").is_none(), "the version left the bar");
         // The ribbon's tabs run to its end.
         let card = rect("ribbon:card");
@@ -6075,12 +6075,12 @@ mod header_report_tests {
             h.call("ui.resize", json!({"width":width,"height":720}));
             h.frames(3);
             let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
-            if h.widget("Report a bug").is_none() {
+            if h.widget("Report a problem").is_none() {
                 h.step(&json!({"click":{"handle":"appbar:overflow"}})).unwrap();
                 h.frames(2);
                 assert!(crate::scenario::rect_of("menu:appbar:overflow:report").is_some(), "Report is reachable in More at {width}");
             }
-            let point = h.widget("Report a bug").expect("bar and overflow buttons retain an accessible name");
+            let point = h.widget("Report a problem").expect("bar and overflow buttons retain an accessible name");
             h.step(&json!({"click":point})).unwrap();
             assert!(h.app.issue_report.draft.is_some(), "width {width}: header click must reach the report");
             assert!(crate::issue_report::pending(&h.app));
@@ -6127,7 +6127,7 @@ mod header_report_tests {
         }
         h.step(&json!({"text":"30 mm"})).unwrap();
         let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
-        h.step(&json!({"widget":"Report a bug"})).unwrap();
+        h.step(&json!({"widget":"Report a problem"})).unwrap();
         h.frames(3);
         assert!(h.app.issue_report.draft.is_some() && crate::dim_view::editing());
         captured_frame(&mut h);

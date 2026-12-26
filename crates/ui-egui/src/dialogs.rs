@@ -339,7 +339,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::OffsetFace { distance, .. }) {
             distance: String = "2 mm".into() => shown_expr(distance, ValueKind::Length),
         } => json!({"distance": distance});
-        Stock("solid.bounding_solid", "STOCK", [("Bodies (all if none)", selection::BODY_OR_FEATURE, true)],
+        Stock("solid.bounding_solid", "cmd.solid_bounding_solid", [("Bodies (all if none)", selection::BODY_OR_FEATURE, true)],
             FeatureKind::BoundingSolid { margin, .. }) {
             margin: String = "2 mm".into() => shown_expr(margin, ValueKind::Length),
         } => json!({"margin": margin});
@@ -7426,7 +7426,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                     let enabled = solidcraft_engine_app::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
                     fields.push(Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"));
                 }
-                fields.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
+                fields.push(Field::action("issue", "Report a problem…", true, &mut report).target("dialog:create_issue"));
             }
             let rect = render_region(ui, fields);
             if let Some(list) = &listed {
@@ -19529,6 +19529,38 @@ mod right_click_tests {
         right_click(&mut h, json!({"world": [25, 15, 20]}));
         assert!(h.app.viewport.context_menu.is_some());
         assert!(hint(&h).is_none());
+    }
+}
+
+#[cfg(test)]
+mod window_name_tests {
+    use super::{Kind, title};
+    use crate::{dialogs_plastic::Pl, dialogs_sheet::Sm, dialogs_surface::Surf};
+    use solidcraft_ui_text::Locale;
+
+    fn window(id: &str) -> Option<&'static str> {
+        Kind::simple_start(id)
+            .map(|(kind, _)| title(&kind))
+            .or_else(|| Sm::simple_start(id).map(|(kind, _)| kind.title()))
+            .or_else(|| Surf::simple_start(id).map(|(kind, _)| kind.title()))
+            .or_else(|| Pl::simple_start(id).map(|(kind, _)| kind.title()))
+    }
+
+    /// The window of a command is headed by the command's name, as the menu, the tooltip and
+    /// command search give it (#39154); headings may be stored in capitals.
+    #[test]
+    fn a_described_dialog_is_headed_by_its_commands_name() {
+        crate::i18n::install();
+        let english = Locale::for_language("en");
+        let mut checked = 0;
+        for command in solidcraft_engine_app::command_specs() {
+            let Some(heading) = window(command.id) else { continue };
+            assert_eq!(english.label(heading).to_lowercase(), command.label.to_lowercase(), "{}", command.id);
+            checked += 1;
+        }
+        assert!(checked >= 25, "only {checked} windows read");
+        // The translations follow, from the command's own entry.
+        assert_eq!(window("solid.bounding_solid").map(|heading| Locale::for_language("de").label(heading)), Some("Begrenzender Körper"));
     }
 }
 

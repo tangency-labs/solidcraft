@@ -1,7 +1,7 @@
 # Problem reports
 
-Report a bug (the title bar's button), Help › Report an Issue, a dialog's Create Issue and the
-Crash Reports window open **Report a problem**: an in-app form for a ticket on
+**Report a problem** in the title bar, in Help, in a dialog that failed and in the Crash Reports
+window opens an in-app form for a ticket on
 [tickets.solidcraft.io](https://tickets.solidcraft.io). Only the reporter, triagers and admins
 can see a ticket unless the reporter makes it public.
 
@@ -95,7 +95,7 @@ they go to their own service, never the ticket server ([Privacy](privacy.md)).
 
 The dialog's "Or open a public GitHub issue instead" link switches it to the public GitHub issue
 draft the button opened before, with the same title and description.
-Preferences › Security › "Report a bug opens a public GitHub draft instead"
+Preferences › Security › "Report a problem opens a public GitHub draft instead"
 (`report_on_github`) makes every report the GitHub draft, as before.
 
 ## Server API

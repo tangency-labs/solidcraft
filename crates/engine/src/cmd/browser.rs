@@ -118,7 +118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CERTIFY_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentCertifyGeometryResult>)
         .params("on: bool (the design's blends, corner patches and offset sheets built with their bounds proved; off, the default, samples them, several times faster)"),
-    CommandSpec::new("view.save", "New Named View", crate::checked!("view.save", view_save))
+    CommandSpec::new("view.save", "Save Named View", crate::checked!("view.save", view_save))
         .icon("camera")
         .contract(&VIEW_SAVE_CONTRACT)
         .output(output_schema_for::<ViewSaved>)

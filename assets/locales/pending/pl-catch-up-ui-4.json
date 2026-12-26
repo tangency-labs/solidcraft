@@ -210,7 +210,7 @@
     "ui.crash_card.copy_details": "Kopiuj szczegóły",
     "ui.crash_card.nothing_lost": "nic nie zostało utracone",
     "ui.crash_card.panic": "{command} nieoczekiwanie się zatrzymało",
-    "ui.crash_card.report": "Zgłoś",
+    "ui.crash_card.report": "Zgłoś problem",
     "ui.crash_card.restored": "{command} nie powiodło się, projekt został przywrócony",
     "ui.crash_card.running": "podczas wykonywania {command}",
     "ui.crash_card.times": "wystąpiło razy: {count}",

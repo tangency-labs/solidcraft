@@ -1,4 +1,4 @@
-# Blank issues stay on: the app's Report an Issue opens issues/new?title=…&body=… with the report
+# Blank issues stay on: the app's Report a problem opens issues/new?title=…&body=… with the report
 # filled in (crates/ui-egui/src/issue_report.rs), which GitHub drops when blank issues are off.
 blank_issues_enabled: true
 contact_links:
