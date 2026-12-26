@@ -1452,6 +1452,61 @@ fn a_cut_across_a_bend_from_the_flats_edge_at_a_slant_or_short_of_through_is_ref
     assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "combine: the sheet changed");
 }
 
+/// A slot between the sheet's two faces, open at its edge, from side to side or at neither, is
+/// refused and says why: it was cut right through before, without a word (#40801). So is one that
+/// opens to a face and runs on under it. The sheet stays as it was, and takes the next cut.
+#[test]
+fn a_gap_between_a_sheets_two_faces_is_refused_not_cut_through() {
+    let slot =
+        |corner: [f64; 3], size: [f64; 3]| json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"});
+    let cases = [
+        ("into the edge", slot([0.0, 20.0, 0.5], [20.0, 10.0, 1.0])),
+        ("from side to side", slot([40.0, 0.0, 0.5], [20.0, 60.0, 1.0])),
+        ("closed", slot([40.0, 20.0, 0.5], [20.0, 20.0, 1.0])),
+    ];
+    // Checked at the end only, as the app does, and at each step, where the sheet is weighed too.
+    for each_step in [false, true] {
+        for bent in [false, true] {
+            for (what, cut) in &cases {
+                let what = format!("{what}, bent {bent}, each step {each_step}");
+                let mut s = plate();
+                if !each_step {
+                    s.set_validation(Session::default().validation());
+                }
+                if bent {
+                    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, T]], "height": 20}));
+                }
+                let v = exact_volume(&s);
+                let e = s.execute("solid.box", cut).err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(e.contains("leaves a gap inside the thickness of"), "{what}: {e}");
+                assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "{what}: the sheet changed");
+                assert!(pockets(&mut s).is_empty(), "{what}");
+            }
+        }
+    }
+    let mut s = plate();
+    engrave(&mut s, "Mouth", T, [30.0, 20.0], [60.0, 40.0], 1.5, true);
+    let v = exact_volume(&s);
+    let e = s.execute("solid.box", &slot([20.0, 20.0, 0.5], [50.0, 20.0, 0.5])).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("leaves a gap inside the thickness of"), "under a face: {e}");
+    assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "under a face: the sheet changed");
+    engrave(&mut s, "Next", T, [70.0, 20.0], [80.0, 40.0], 1.0, true);
+    assert_eq!(pockets(&mut s).len(), 2);
+}
+
+/// Recesses from both faces over the same place leave a web between them, however thin: both
+/// are kept, with their depths.
+#[test]
+fn recesses_from_both_faces_over_one_place_are_kept() {
+    let mut s = plate();
+    engrave(&mut s, "Top", T, [30.0, 20.0], [60.0, 40.0], 1.2, true);
+    engrave(&mut s, "Bottom", 0.0, [40.0, 10.0], [70.0, 30.0], 0.7, false);
+    assert_eq!(pockets(&mut s).len(), 2);
+    let want = 100.0 * 60.0 * T - 30.0 * 20.0 * (1.2 + 0.7);
+    let v = exact_volume(&s);
+    assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+}
+
 /// What a cut takes from a sheet doesn't depend on the cuts before it, their order, or whether
 /// the sheet was folded or laid out flat when each was made. On the R 10 bend: two slots through
 /// the bend from the plate into the flange (their ends on the same planes), a drill through the

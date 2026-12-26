@@ -777,6 +777,33 @@ fn apart(regions: &[Region2], tol: f64) -> bool {
         .all(|(i, (a, ah))| boxes.iter().skip(i + 1).all(|(b, bh)| clear(a, b) || bh.iter().any(|h| within(a, h)) || ah.iter().any(|h| within(b, h))))
 }
 
+/// The area over which a panel `t` thick has a gap inside its thickness, with material on both sides
+/// of it, or None without one. The floors, each with its depth from the face it is seen from, say
+/// so exactly: a recess from each face over the same place leaves material between them, so their
+/// depths together are less than `t`. Where they are more, by over `level`, the two floors are the
+/// two sides of one gap (#40801).
+fn gap_between(near: &[(f64, Region2)], far: &[(f64, Region2)], t: f64, level: f64, tol: f64) -> std::result::Result<Option<f64>, String> {
+    let mut gap = 0.0;
+    for (from_near, a) in near {
+        let box_a = loop_box(&a.outer);
+        for (from_far, b) in far {
+            let box_b = loop_box(&b.outer);
+            let apart = box_a.max.x < box_b.min.x || box_b.max.x < box_a.min.x || box_a.max.y < box_b.min.y || box_b.max.y < box_a.min.y;
+            if apart || from_near + from_far <= t + level {
+                continue;
+            }
+            let shared =
+                planar_regions_boolean(std::slice::from_ref(a), std::slice::from_ref(b), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+            let shared_area = area(&shared);
+            // A zero test on a computed area (a sliver along a shared edge), not a tolerance.
+            if shared_area > tol * 10.0 * perimeter(&shared).max(1.0) {
+                gap += shared_area;
+            }
+        }
+    }
+    Ok((gap > 0.0).then_some(gap))
+}
+
 fn area(regions: &[Region2]) -> f64 {
     regions.iter().map(Region2::area).sum()
 }
@@ -3005,6 +3032,14 @@ fn onto_panels(
             Ok(kept)
         };
         let (near_floors, far_floors) = (floors(after.near_floors)?, floors(after.far_floors)?);
+        if let Some(gap) = gap_between(&near_floors, &far_floors, t, level, tol)?
+            && gap_between(&before.near_floors, &before.far_floors, t, level, tol)?.is_none_or(|old| gap > old + slack)
+        {
+            return Err(format!(
+                "leaves a gap inside the thickness of {}, with material on both sides of it: a sheet can't hold that. Cut in from one of its faces, or right through",
+                panel.name
+            ));
+        }
         // Faces with the same loops see material at the same places: square walls, unless one
         // leans.
         let same_faces = !leaning && same_regions(&near, &far, if slight { tol * 10.0 } else { tol });
