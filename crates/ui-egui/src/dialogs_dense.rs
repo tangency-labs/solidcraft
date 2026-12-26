@@ -3143,7 +3143,7 @@ fn measure_rows(
     );
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
         // An angle's row clicked again puts it away; a distance is always shown.
-        *show = Some(*selection).filter(|_| angle_shown != Some(*selection));
+        *show = (angle_shown != Some(*selection)).then_some(*selection);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
 }
