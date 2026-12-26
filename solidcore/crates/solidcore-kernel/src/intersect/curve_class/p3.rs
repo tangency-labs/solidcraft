@@ -3528,7 +3528,7 @@ const RUN_ALONG_PIECES: usize = 1024;
 /// the other (their Hausdorff distance); decided on enclosures, never on samples.
 ///
 /// The two are cut into pieces paired end to end, the curve's start with the end of `other`
-/// whose point is nearer to it; a pair is proved by [`pieces_apart_bound`] (each piece within
+/// whose point is nearer to it ([`runs_reversed`]); a pair is proved by [`pieces_apart_bound`] (each piece within
 /// its enclosure's distance from its chord, the chords within their end gaps). A pair
 /// whose bound is not below `tol` is halved: the curve at its middle parameter, `other` at the
 /// drop of the curve's middle point onto its piece. The drop only chooses where `other` is
@@ -3555,11 +3555,47 @@ pub(crate) fn curve_runs_along(
     other_interval: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
+    let reversed = runs_reversed(k, curve, interval, other, other_interval)?;
+    curve_runs_along_way(k, curve, interval, other, other_interval, reversed, tol)
+}
+
+/// Whether the start of `curve` over `interval` is nearer the end of `other` over
+/// `other_interval` than its start. Two closed curves have one point at both ends, so for them
+/// this says nothing of the way they run.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn runs_reversed(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    other: &Curve,
+    other_interval: &Extent1d,
+) -> Result<bool> {
+    let start = curve.evaluate_point(k, interval.min())?;
+    let to_end = start.distance(other.evaluate_point(k, other_interval.max())?);
+    let to_start = start.distance(other.evaluate_point(k, other_interval.min())?);
+    Ok(to_end < to_start)
+}
+
+/// [`curve_runs_along`] with the way the two run given: the start of `curve` paired with the
+/// end of `other` where `reversed`, else with its start.
+///
+/// # Errors
+///
+/// Those of [`curve_runs_along`].
+fn curve_runs_along_way(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    other: &Curve,
+    other_interval: &Extent1d,
+    reversed: bool,
+    tol: f64,
+) -> Result<bool> {
     let (t0, t1) = (interval.min(), interval.max());
     let (u0, u1) = (other_interval.min(), other_interval.max());
-    let start = curve.evaluate_point(k, t0)?;
-    let reversed =
-        start.distance(other.evaluate_point(k, u1)?) < start.distance(other.evaluate_point(k, u0)?);
     let (s0, s1) = if reversed { (u1, u0) } else { (u0, u1) };
     let mut pending = vec![(t0, t1, s0, s1)];
     let mut bounded = 0_usize;
@@ -4774,7 +4810,9 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
 /// its ends choose the stretch, and [`curve_runs_along`] proves the whole pair on enclosures.
 /// If the ends of a short piece drop onto the same point of an open edge, that point is
 /// used in the proof.
-/// `closed` says the edge has one vertex at both ends, so a stretch may pass through its seam.
+/// `closed` says the edge has one vertex at both ends, so a stretch may pass through its seam,
+/// end there or go all the way round from there, whichever way the two curves run
+/// ([`runs_from_closed_edge_vertex`]).
 ///
 /// # Errors
 ///
@@ -4786,7 +4824,116 @@ pub fn curve_within_edge(
     closed: bool,
     tol: f64,
 ) -> Result<bool> {
-    curve_matches_edge(k, curve, edge_crv, |_| Ok(Some((*edge_ivl, closed))), tol)
+    if curve_matches_edge(k, curve, edge_crv, |_| Ok(Some((*edge_ivl, closed))), tol)? {
+        return Ok(true);
+    }
+    Ok(closed && runs_from_closed_edge_vertex(k, curve, (edge_crv, edge_ivl), tol)?)
+}
+
+/// Whether a trimmed curve with an end within `tol` of the one vertex of a closed edge runs along
+/// that edge from there. The vertex is at both ends of the edge's interval, so neither the drop
+/// of a point beside it nor the distance to the interval's ends says on which side of it the
+/// curve lies:
+/// - a curve with both ends there goes all the way round, the way its ends do not choose
+///   ([`curve_matches_edge`] tried the other);
+/// - a curve with one end there lies on the edge's piece on either side of the other end's drop.
+///
+/// Each is proved as a whole ([`curve_runs_along`]). `false` for a curve with neither end there.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the drops.
+fn runs_from_closed_edge_vertex(
+    k: &Kernel,
+    (curve, interval): (&Curve, &Extent1d),
+    (edge_crv, edge_ivl): (&Curve, &Extent1d),
+    tol: f64,
+) -> Result<bool> {
+    let vertex = edge_crv.evaluate_point(k, edge_ivl.min())?;
+    let start = curve.evaluate_point(k, interval.min())?;
+    let end = curve.evaluate_point(k, interval.max())?;
+    let far = match (start.distance(vertex) <= tol, end.distance(vertex) <= tol) {
+        (true, true) => {
+            let reversed = !runs_reversed(k, curve, interval, edge_crv, edge_ivl)?;
+            return curve_runs_along_way(k, curve, interval, edge_crv, edge_ivl, reversed, tol);
+        }
+        (true, false) => end,
+        (false, true) => start,
+        (false, false) => return Ok(false),
+    };
+    let drop = edge_crv.drop_point(k, edge_ivl, far, None, tol, None, SolverOperation::Minimize)?;
+    let (e0, s, e1) = (edge_ivl.min(), drop.parameter, edge_ivl.max());
+    if !(drop.success && e0 < s && s < e1) {
+        return Ok(false);
+    }
+    for side in [Extent1d::from_min_max(e0, s), Extent1d::from_min_max(s, e1)] {
+        if curve_runs_along(k, curve, interval, edge_crv, &side, tol)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Prove that a trimmed curve stays within `tol` of trimmed edges taken together: the whole of it
+/// on one of them ([`curve_within_edge`]), or cut where the edges' ends lie on it (within `tol`)
+/// and each stretch between two cuts on one of them. So a curve that runs on past the last of the
+/// edges, or over a gap between two, is not on them, and a closed curve may start anywhere on
+/// them. The drops only choose the cuts: every stretch is proved as a whole. Each edge comes with
+/// whether it is closed (one vertex at both ends).
+///
+/// # Errors
+///
+/// Those of [`curve_within_edge`] and of dropping the edges' ends; a cancelled call.
+pub fn curve_within_edges(
+    k: &Kernel,
+    (curve, interval): (&Curve, &Extent1d),
+    edges: &[(&Curve, &Extent1d, bool)],
+    tol: f64,
+) -> Result<bool> {
+    let on_one = |stretch: &Extent1d| -> Result<bool> {
+        for &(edge_crv, edge_ivl, closed) in edges {
+            k.check_cancelled("curve_within_edges")?;
+            if curve_within_edge(k, (curve, stretch), (edge_crv, edge_ivl), closed, tol)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if on_one(interval)? {
+        return Ok(true);
+    }
+    let mut cuts = Vec::new();
+    for t in [interval.min(), interval.max()] {
+        cuts.push((t, curve.evaluate_point(k, t)?));
+    }
+    for &(edge_crv, edge_ivl, _) in edges {
+        for s in [edge_ivl.min(), edge_ivl.max()] {
+            let end = edge_crv.evaluate_point(k, s)?;
+            let drop =
+                curve.drop_point(k, interval, end, None, tol, None, SolverOperation::Minimize)?;
+            if !(drop.success && drop.distance <= tol) {
+                continue;
+            }
+            // two ends of edges that meet are one cut, and so is one at the curve's own end
+            let at = curve.evaluate_point(k, drop.parameter)?;
+            if cuts.iter().all(|(_, cut)| cut.distance(at) > tol) {
+                cuts.push((drop.parameter, at));
+            }
+        }
+    }
+    if cuts.len() == 2 {
+        return Ok(false);
+    }
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for pair in cuts.windows(2) {
+        let [(from, _), (to, _)] = pair else {
+            continue;
+        };
+        if !on_one(&Extent1d::from_min_max(*from, *to))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Resolve the target only after measuring the distance between the curve ends. The
@@ -6620,6 +6767,108 @@ mod tests {
             2.4,
         );
         (boss, edge)
+    }
+
+    /// The circle of radius `r` round (0, 0, `z`) in the plane square to z, starting at `from`
+    /// degrees and running on round +z, or round -z where `down`.
+    fn rim(k: &Kernel, r: f64, z: f64, from: f64, down: bool) -> Curve {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        let (s, c) = (det::sin(from.to_radians()), det::cos(from.to_radians()));
+        let way = if down { -1.0 } else { 1.0 };
+        Curve::from(
+            Ellipse::new_circle(
+                k,
+                Point3::new(0.0, 0.0, z),
+                Vec3::new(c, s, 0.0),
+                Vec3::new(-s * way, c * way, 0.0),
+                Extent1d::from_raw(0.0, 360.0),
+                r,
+                &EllipseOptions::default(),
+            )
+            .expect("circle"),
+        )
+    }
+
+    /// A closed curve lies on a closed edge whichever way each runs, from the edge's own vertex
+    /// (to rounding too, 1e-9 degrees round it) or from elsewhere on it, and so do its halves; one
+    /// 1e-3 wider or higher does not, nor does the whole on half the edge.
+    #[test]
+    fn a_closed_curve_is_on_a_closed_edge_whichever_way_each_runs() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let all = Extent1d::from_min_max(0.0, 360.0);
+        let edge = rim(&k, 10.0, 0.0, 0.0, false);
+        let on = |curve: &Curve, piece: &Extent1d| {
+            curve_within_edges(&k, (curve, piece), &[(&edge, &all, true)], tol).expect("proof")
+        };
+        for down in [false, true] {
+            for from in [0.0, 1e-9, -1e-9, 90.0, 200.0] {
+                let curve = rim(&k, 10.0, 0.0, from, down);
+                assert!(on(&curve, &all), "from {from}, down {down}");
+                for (a, b) in [(0.0, 180.0), (180.0, 360.0), (0.0, 100.0), (100.0, 300.0)] {
+                    let piece = Extent1d::from_min_max(a, b);
+                    assert!(on(&curve, &piece), "from {from}, down {down}, {a} to {b}");
+                }
+                for (r, z) in [(10.001, 0.0), (10.0, 1e-3)] {
+                    let off = rim(&k, r, z, from, down);
+                    assert!(!on(&off, &all), "from {from}, down {down}, {r} at {z}");
+                }
+                let half = Extent1d::from_min_max(0.0, 180.0);
+                assert!(
+                    !curve_within_edges(&k, (&curve, &all), &[(&edge, &half, false)], tol)
+                        .expect("proof"),
+                    "from {from}, down {down}, on half the edge"
+                );
+            }
+            // from the edge's vertex, one edge alone decides it
+            let curve = rim(&k, 10.0, 0.0, 0.0, down);
+            assert!(
+                curve_within_edge(&k, (&curve, &all), (&edge, &all), true, tol).expect("proof"),
+                "down {down}"
+            );
+        }
+    }
+
+    /// A line from 0 to 20 lies on edges that cover it together, in any order and running either
+    /// way, one of them reaching past it; not where they leave a gap of 1e-3, stop short of its
+    /// end, or cover its two ends only.
+    #[test]
+    fn a_curve_is_on_edges_together_only_where_they_cover_all_of_it() {
+        let k = Kernel::default();
+        let line = |a: f64, b: f64| {
+            Curve::from(Line::from_points(
+                Point3::new(0.0, 0.0, a),
+                Point3::new(0.0, 0.0, b),
+                3,
+            ))
+        };
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let curve = line(0.0, 20.0);
+        let on = |spans: &[(f64, f64)]| {
+            let lines: Vec<Curve> = spans.iter().map(|&(a, b)| line(a, b)).collect();
+            let edges: Vec<_> = lines.iter().map(|l| (l, &unit, false)).collect();
+            curve_within_edges(&k, (&curve, &unit), &edges, 1e-5).expect("proof")
+        };
+        let covered: [&[(f64, f64)]; 5] = [
+            &[(0.0, 20.0)],
+            &[(-5.0, 25.0)],
+            &[(0.0, 10.0), (10.0, 20.0)],
+            &[(25.0, 10.0), (-5.0, 10.0)],
+            &[(12.0, 20.0), (5.0, 0.0), (5.0, 12.0)],
+        ];
+        for spans in covered {
+            assert!(on(spans), "{spans:?}");
+        }
+        let short: [&[(f64, f64)]; 5] = [
+            &[],
+            &[(0.0, 10.0)],
+            &[(0.0, 10.0), (10.001, 20.0)],
+            &[(0.0, 5.0), (15.0, 20.0)],
+            &[(-5.0, 10.0), (10.0, 19.0)],
+        ];
+        for spans in short {
+            assert!(!on(spans), "{spans:?}");
+        }
     }
 
     /// The boss's arc about its apex (its point farthest from the edge's centre) and the edge's
