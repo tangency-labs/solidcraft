@@ -3,15 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_values::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::ARMS;
-use solidcraft_doc::drawing::view::ResolvedView;
+use solidcraft_doc::drawing::view::{Cut, ResolvedView};
 use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
+use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::Font;
@@ -491,14 +492,52 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
         if body.body.is_mesh() {
             continue;
         }
-        edges.extend(circular_edges(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?);
+        // A section view marks only what its cut keeps. A part drawn uncut keeps all of it.
+        let cut = view.cut.as_ref().filter(|cut| !item.reference && drawing_view::not_cut_yet_kind(cut.line.kind()).is_none());
+        let mut found = circular_edges(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
+        found.retain(|edge| cut_keeps(cut, view.basis.offset(edge.depth).to_world(edge.center)));
+        edges.extend(found);
         if edges.len() > MAX_GROUP_EDGES {
             return Err(bad(CMD, format!("more than {MAX_GROUP_EDGES} automatic-mark edges to group")));
         }
-        lines.extend(axis_lines(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?);
+        let mut found = axis_lines(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
+        found.retain(|line| cut_keeps_part(cut, line.ends));
+        lines.extend(found);
     }
     let marks = group_candidates(&edges).map_err(|e| bad(CMD, e.to_string()))?;
     Ok((edges, marks, lines))
+}
+
+/// How near, in millimetres, a point and a cutting line count as the same place.
+const ON_CUT_MM: f64 = 1e-6;
+
+/// Whether a section view's `cut` keeps the model point `at`: it lies on the arrows' side of the
+/// cutting line, or on the line. Without a cut everything is kept.
+fn cut_keeps(cut: Option<&Cut>, at: Vec3) -> bool {
+    let Some(cut) = cut else { return true };
+    let p = cut.parent.to_local(at);
+    let mut around = Aabb2::EMPTY;
+    around.add(p);
+    let Ok(region) = cut.line.kept(around) else { return true };
+    region.contains(p) || region.outer.segs.iter().any(|seg| p.dist(seg.point_at(seg.closest_param(p))) <= ON_CUT_MM)
+}
+
+/// Whether `cut` keeps any part of the axis from one of `ends` to the other. An axis seen from the side
+/// runs along the cutting line's legs, so what is kept of it changes only level with the line's corners:
+/// each stretch between two corners is asked at its middle.
+fn cut_keeps_part(cut: Option<&Cut>, ends: [Vec3; 2]) -> bool {
+    let Some(of) = cut else { return true };
+    if ends.iter().any(|end| cut_keeps(cut, *end)) {
+        return true;
+    }
+    let [a, b] = ends.map(|end| of.parent.to_local(end));
+    let axis = Seg2::Line { a, b };
+    let mut at: Vec<f64> = of.line.points().iter().map(|corner| axis.closest_param(*corner)).collect();
+    at.sort_by(f64::total_cmp);
+    at.windows(2).any(|w| match w {
+        [from, to] => cut_keeps(cut, of.parent.to_world(axis.point_at((from + to) * 0.5))),
+        _ => false,
+    })
 }
 
 /// The common paper construction for manual marks and later automatic marks.
