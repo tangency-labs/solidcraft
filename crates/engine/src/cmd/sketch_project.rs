@@ -1677,7 +1677,7 @@ fn world_to_sketch(s: &Session, doc: &Document, id: u64) -> Option<solidcraft_do
 }
 
 /// Link a model reference and return its included wire, projected curve, or projected point.
-fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
+pub(super) fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
     // The edge or vertex is picked in the world: into the sketch's frame first ([`world_to_sketch`]).
     let mut framed = v.clone();
     if let (Some(m), Some(o)) = (world_to_sketch(s, doc, id), framed.as_object_mut()) {

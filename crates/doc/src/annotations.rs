@@ -35,10 +35,12 @@ use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standard, Zone};
 use solidcraft_sketch::Sketch;
 
-use crate::drawing::dimension::{check_edge, check_face};
+use crate::drawing::dimension::{check_edge, check_face, gone};
 use crate::drawing::gdt::{Attention, check_letters, next_letter};
 use crate::format::MAX_REAL;
 use crate::model_ref::{ModelEdge, ModelFace, Reference, Status};
+use crate::naming::strip_edge_piece;
+use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::{DocError, Document, Model, PlaneRef, Result};
 
 /// The most annotation planes a design may have.
@@ -139,6 +141,48 @@ impl ModelControls {
     }
 }
 
+/// Which annotation of a design this is, for a list outside it such as an inspection report:
+/// `frame/7`, `datum/5` or `dimension/4/k1` (the plane, then the dimension on it).
+///
+/// Made of the ids the design saves and nothing else, so it is the same after a step is moved, a body
+/// renamed, an annotation edited or the design saved and opened, and it needs no list of its own.
+/// Ids aren't given twice, so a deleted annotation's never means another one. It holds inside one
+/// design.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AnnotationId {
+    Frame(u64),
+    Datum(u64),
+    Dimension { plane: u64, constraint: String },
+}
+
+impl AnnotationId {
+    /// The id that `text` writes, as [`AnnotationId`]'s `Display` does. `None` for any other text.
+    pub fn parse(text: &str) -> Option<AnnotationId> {
+        let (kind, rest) = text.split_once('/')?;
+        let id = match kind {
+            "frame" => AnnotationId::Frame(rest.parse().ok()?),
+            "datum" => AnnotationId::Datum(rest.parse().ok()?),
+            "dimension" => {
+                let (plane, constraint) = rest.split_once('/')?;
+                AnnotationId::Dimension { plane: plane.parse().ok()?, constraint: constraint.to_owned() }
+            }
+            _ => return None,
+        };
+        // Only the one way it is written: no `+7` or `007`.
+        (id.to_string() == text).then_some(id)
+    }
+}
+
+impl std::fmt::Display for AnnotationId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AnnotationId::Frame(id) => write!(f, "frame/{id}"),
+            AnnotationId::Datum(id) => write!(f, "datum/{id}"),
+            AnnotationId::Dimension { plane, constraint } => write!(f, "dimension/{plane}/{constraint}"),
+        }
+    }
+}
+
 /// A feature control frame on the model: the drawing frame's content, hosted on a plane.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +229,38 @@ pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
         [face] => Some(*face),
         _ => None,
     }
+}
+
+/// How the face, edge or corner called `name` stands on `model` when it isn't found: suppressed when
+/// a feature its name holds, or `maker` (the one that made its body), is suppressed or rolled back,
+/// failed when one failed, else lost, because `lost`. A suppressed one comes back with its feature,
+/// so there is nothing to pick again. What a deleted feature made doesn't, nor what was picked on the
+/// deleted placement `path` of its part, and is lost whatever else is suppressed.
+pub fn missing(doc: &Document, model: &Model, name: &str, path: &[u64], maker: Option<u64>, lost: String) -> Status {
+    if is_deleted(model, name) || is_unplaced(doc, path) {
+        return Status::lost(lost);
+    }
+    let makers: Vec<FeatureId> = features_named(name).into_iter().chain(maker).map(FeatureId).collect();
+    gone(model, &makers, lost)
+}
+
+/// Whether a feature that made the face, edge or corner called `name` is no longer in the timeline.
+/// Those that made the faces around a piece don't count: the piece is found without them.
+fn is_deleted(model: &Model, name: &str) -> bool {
+    features_named(&strip_edge_piece(name)).iter().any(|id| model.results.iter().all(|r| r.id != *id))
+}
+
+/// Whether the placement `path`, its occurrences from the top, is no longer in the design. One that a
+/// pattern leaves out for now still is.
+fn is_unplaced(doc: &Document, path: &[u64]) -> bool {
+    let placed = |parent: u64, id: &u64| doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent).map(|o| o.component);
+    path.iter().try_fold(0, placed).is_none()
+}
+
+/// The features the face, edge or corner name `name` holds, each once in order: what made it, and
+/// for an edge or a corner what made each of its faces. Empty for a name that doesn't read.
+pub fn features_named(name: &str) -> BTreeSet<u64> {
+    EdgeName::parse(name).map_or_else(|_| BTreeSet::new(), |read| read.faces.iter().flat_map(FaceName::features).map(|f| f.0).collect())
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -389,20 +465,14 @@ pub fn check_controls(plane: &AnnotationPlane, controls: &ModelControls) -> Resu
 impl Document {
     /// Where annotation plane `plane` stands with the model now: a face it lies on that is no
     /// longer found as one face, or a plane that no longer resolves, is lost (the plane stays where
-    /// it was last found, with its annotations).
+    /// it was last found, with its annotations). A face a suppressed feature made is suppressed.
     pub fn annotation_plane_status(&self, model: &Model, plane: &AnnotationPlane) -> Status {
         // A plane whose component was deleted is kept for recovery, and reads lost.
         if plane.component != 0 && !self.components.iter().any(|c| c.id == plane.component) {
             return Status::lost(format!("component {} is gone", plane.component));
         }
         match &plane.on {
-            PlaneSource::Face { face, .. } => {
-                if self.finds_one(model, Reference::Face(face)) {
-                    Status::Ok
-                } else {
-                    Status::lost(format!("face `{}` is not found as one face", face.name))
-                }
-            }
+            PlaneSource::Face { face, .. } => self.annotated_face_status(model, face),
             PlaneSource::Plane { plane: at } => {
                 let st = model.state();
                 match self.resolve_plane_in(&self.evaluation_values(), at, 0, plane.component, Some(&st)) {
@@ -411,6 +481,15 @@ impl Document {
                 }
             }
         }
+    }
+
+    /// Where a face an annotation names stands with the model now: found as one face, away with a
+    /// suppressed or failed feature ([`missing`]), or lost.
+    fn annotated_face_status(&self, model: &Model, face: &ModelFace) -> Status {
+        if self.finds_one(model, Reference::Face(face)) {
+            return Status::Ok;
+        }
+        missing(self, model, &face.name, &face.path, Some(face.origin_feature), format!("face `{}` is not found as one face", face.name))
     }
 
     /// Annotation plane `plane`'s plane now, in the design's frame: what it lies on, resolved
@@ -432,14 +511,14 @@ impl Document {
     /// leader ends on when it ends on one: an edge's middle (or `along` it), a face's picked point.
     pub fn resolve_model_controls(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> (Status, Option<Vec3>) {
         match controls {
-            ModelControls::Edge { edge, along } => self.edge_along(model, edge, *along),
-            ModelControls::Face { face, at } => {
-                if self.finds_one(model, Reference::Face(face)) {
-                    (Status::Ok, Some(*at))
-                } else {
-                    (Status::lost(format!("face `{}` is not found as one face", face.name)), Some(*at))
+            ModelControls::Edge { edge, along } => match self.edge_along(model, edge, *along) {
+                // As a face is ([`missing`]).
+                (Status::Suppressed | Status::Failed(_), _) if is_deleted(model, &edge.name) || is_unplaced(self, &edge.path) => {
+                    (Status::lost(format!("edge `{}` no longer exists", edge.name)), None)
                 }
-            }
+                found => found,
+            },
+            ModelControls::Face { face, at } => (self.annotated_face_status(model, face), Some(*at)),
             ModelControls::Dimension { constraint } => {
                 if plane.sketch.constraints.iter().any(|c| &c.id == constraint) {
                     (Status::Ok, None)

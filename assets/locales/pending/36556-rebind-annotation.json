@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.annotation.rebind": "Repair Annotation Reference"
+  },
+  "ar": {
+    "cmd.annotation.rebind": "إصلاح مرجع التعليق"
+  },
+  "de": {
+    "cmd.annotation.rebind": "Anmerkungsbezug reparieren"
+  },
+  "he": {
+    "cmd.annotation.rebind": "תיקון הפניה של הערה"
+  },
+  "ja": {
+    "cmd.annotation.rebind": "注記の参照を修復"
+  },
+  "ko": {
+    "cmd.annotation.rebind": "주석 참조 복구"
+  },
+  "vi": {
+    "cmd.annotation.rebind": "Sửa tham chiếu chú thích"
+  },
+  "zh": {
+    "cmd.annotation.rebind": "修复标注参照"
+  }
+}
