@@ -10,6 +10,7 @@
 //! rotation alone. 3D models are authored for the front and get a half turn about X on a back
 //! footprint, which also puts them below the board.
 
+use cad_geom::aabb2::Aabb2;
 use cad_geom::annotation;
 use cad_geom::det;
 use cad_geom::det::DetMath;
@@ -3341,7 +3342,7 @@ fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, cente
     for (cutout, frame) in region.holes.iter().zip(boxes) {
         if frame.is_none_or(|frame| boxes_meet(at, frame)) && reached(cutout) {
             let Some((lo, hi)) = loop_frame(cutout) else { return CutoutCut::Failed };
-            around = (Vec2::new(around.0.x.min(lo.x), around.0.y.min(lo.y)), Vec2::new(around.1.x.max(hi.x), around.1.y.max(hi.y)));
+            around = box_around(around, (lo, hi));
             near.push(cutout.clone());
         } else {
             far.push(cutout.clone());
@@ -3371,7 +3372,7 @@ fn cut_at_cutouts(region: &Region2, boxes: &[Option<Box2>], drill: &Loop2, cente
             if meet {
                 tools.push((solid(hole), *hole_frame, Some(*hole)));
                 if let Some((lo, hi)) = *hole_frame {
-                    around = (Vec2::new(around.0.x.min(lo.x), around.0.y.min(lo.y)), Vec2::new(around.1.x.max(hi.x), around.1.y.max(hi.y)));
+                    around = box_around(around, (lo, hi));
                 }
             }
             !meet
@@ -5453,6 +5454,12 @@ fn boxes_meet(a: Box2, b: Box2) -> bool {
     a.0.x <= b.1.x && b.0.x <= a.1.x && a.0.y <= b.1.y && b.0.y <= a.1.y
 }
 
+/// The box round two boxes.
+fn box_around(a: Box2, b: Box2) -> Box2 {
+    let both = Aabb2 { min: a.0, max: a.1 }.union(&Aabb2 { min: b.0, max: b.1 });
+    (both.min, both.max)
+}
+
 /// The board as copper is cut to it: its regions with their cutouts, without the drills (but for
 /// an island the drills take away whole, which is not there), and the drills by themselves, each
 /// with a box so that a cut only sees what is near it. The cuts are the kernel's exact planar
@@ -5496,7 +5503,7 @@ impl BoardCutter {
         // Drills that together are smaller than the island cannot cover it, which settles every
         // real board without a cut.
         let covered: f64 = self.drills_near(frame).map(|drill| (drill.size[0] * drill.size[1]).abs()).sum();
-        let area = region.outer.signed_area().abs() - region.holes.iter().map(|hole| hole.signed_area().abs()).sum::<f64>();
+        let area = region.area();
         if covered < area {
             return false;
         }
