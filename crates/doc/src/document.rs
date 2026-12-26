@@ -8594,6 +8594,11 @@ pub struct Document {
     /// read from the bend. Off until asked for (`sheet.bend_notes.add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bend_notes: Vec<crate::bend_notes::BendNote>,
+    /// How the design's bend notes read their angles, in its flat patterns' DXFs, its drawings and
+    /// beside its bends: as bend angles (how far the sheet turns from flat) or included angles
+    /// (left between a bend's two sides, as a press brake is set). Saved only when included.
+    #[serde(default, skip_serializing_if = "crate::sheet::AngleDisplay::is_bend")]
+    pub bend_note_angles: crate::sheet::AngleDisplay,
     /// Design notes (#33142): whether each Assistant turn that changes the design is recorded,
     /// and the entries. Off and empty until `design_notes.record` turns it on.
     #[serde(default, skip_serializing_if = "crate::design_notes::DesignNotes::is_empty", deserialize_with = "crate::design_notes::deserialize")]
@@ -9265,6 +9270,7 @@ impl Document {
             weld_symbol_look: None,
             weld_execution_class: None,
             bend_notes: Vec::new(),
+            bend_note_angles: Default::default(),
             design_notes: Default::default(),
             visibility: Visibility::default(),
             hidden_sketch_copies: Default::default(),
@@ -9758,6 +9764,7 @@ impl Document {
             weld_execution_class,
             weld_symbol_look,
             bend_notes,
+            bend_note_angles,
             design_notes,
             visibility,
             hidden_sketch_copies,
@@ -9794,6 +9801,7 @@ impl Document {
             && *weld_symbol_look == other.weld_symbol_look
             && *weld_sequence == other.weld_sequence
             && *bend_notes == other.bend_notes
+            && *bend_note_angles == other.bend_note_angles
             && *design_notes == other.design_notes
             && *timeline_groups == other.timeline_groups
             && *marker == other.marker

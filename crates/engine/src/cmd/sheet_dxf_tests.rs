@@ -673,13 +673,13 @@ fn the_drawing_writes_its_coordinates_in_the_units_it_is_asked_for() {
 }
 
 #[test]
-fn a_bend_note_gives_the_included_angle_when_the_rule_reads_it_so() {
+fn a_bend_note_gives_the_included_angle_when_the_design_reads_it_so() {
     // The included angle is 180° less the bend angle: 122° for a 58° bend, 90° for a 90° one.
     for (deg, included) in [(58.0, 122.0), (90.0, 90.0)] {
         let mut plain = Vec::new();
         for display in ["bend", "included"] {
             let mut s = sheet_of_2mm();
-            run(&mut s, "sheet.manage_rules", json!({"name": "Sheet2", "angle_display": display}));
+            run(&mut s, "sheet.bend_notes.angles", json!({"display": display}));
             let mut s = plate_in(s, &[]);
             run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": format!("{deg} deg")}));
             let dxf = export(&mut s, json!({"bend_notes": true}));
@@ -727,25 +727,6 @@ fn the_markings_option_leaves_the_letters_and_the_notes_out() {
     run(&mut p, "solid.extrude", json!({"sketch": "Marks", "distance": 1, "operation": "cut"}));
     assert!(export(&mut p, json!({})).contains("ETCH"));
     assert!(!export(&mut p, json!({"markings": false})).contains("ETCH"));
-}
-
-/// A body whose base flange names its rule keeps that rule's notes whichever rule is active when
-/// the DXF is written, and a bend down reads its included angle the same way.
-#[test]
-fn a_bend_note_follows_the_bodys_own_rule_and_bends_down_too() {
-    let mut s = sheet_of_2mm();
-    run(&mut s, "sheet.manage_rules", json!({"name": "Sheet2", "angle_display": "included"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "sheet.flange", json!({"sketch": "Base", "rule": "Sheet2"}));
-    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "58 deg", "flip": true}));
-    let notes = |s: &mut Session| -> Vec<String> {
-        entities(&export(s, json!({"bend_notes": true}))).iter().filter(|e| e.0 == "TEXT").map(encoded_text).collect()
-    };
-    assert_eq!(notes(&mut s), ["B1 DOWN 122%%d R1"]);
-    run(&mut s, "sheet.manage_rules", json!({"name": "Other", "thickness": "2 mm", "angle_display": "bend", "active": true}));
-    assert_eq!(notes(&mut s), ["B1 DOWN 122%%d R1"], "another active rule does not change this body's notes");
 }
 
 /// Two sheet bodies: a lid and, 200 mm away, a side wall with one bend.
@@ -1687,7 +1668,7 @@ mod byte_regressions {
 
     fn rule_plate(display: &str) -> Session {
         let mut s = sheet_of_2mm();
-        run(&mut s, "sheet.manage_rules", json!({"name": "Sheet2", "angle_display": display}));
+        run(&mut s, "sheet.bend_notes.angles", json!({"display": display}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -1811,13 +1792,6 @@ mod byte_regressions {
 
         for display in ["bend", "included"] {
             let mut s = rule_plate(display);
-            let before = export(&mut s, json!({"bend_notes": true}));
-            run(
-                &mut s,
-                "sheet.manage_rules",
-                json!({"name": "Other", "thickness": "2 mm", "angle_display": if display == "bend" { "included" } else { "bend" }, "active": true}),
-            );
-            assert_eq!(export(&mut s, json!({"bend_notes": true})), before, "the named body's rule wins over the active rule");
             for curves in ["exact", "arcs"] {
                 for (bend_lines, layers) in [(true, "roles"), (false, "single")] {
                     let dxf = export(&mut s, json!({"curves": curves, "bend_notes": true, "bend_lines": bend_lines, "layers": layers}));

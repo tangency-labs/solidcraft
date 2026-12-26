@@ -641,7 +641,7 @@ script_fields! {
     handled: [
         name, format, format_pending, units, certify_geometry, metadata, params, text_params, user_parameter_groups,
         features, marker, components, occurrences, assembly, sheet, plastic, parts, links, configs, favorites, param_comments,
-        materials, user_materials, body_components, body_offsets,
+        materials, user_materials, body_components, body_offsets, bend_note_angles,
     ],
     reported: [
         appearances, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
@@ -779,6 +779,9 @@ fn timeline_steps(
     }
     if let Some(active) = doc.sheet.active.as_deref().filter(|a| !doc.sheet.rules.iter().any(|r| r.name == *a)) {
         out.push(step("sheet.manage_rules", json!({"name": active, "active": true})));
+    }
+    if !doc.bend_note_angles.is_bend() {
+        out.push(step("sheet.bend_notes.angles", json!({"display": doc.bend_note_angles.name()})));
     }
     for rule in &doc.plastic.rules {
         let mut p = serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?;

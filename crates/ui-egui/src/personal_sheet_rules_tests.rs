@@ -124,7 +124,7 @@ fn a_personal_rule_saved_in_one_design_is_added_to_another_by_ok() {
             "sheet.manage_rules".to_string(),
             json!({"name":"CRS 1.6","active":true,"thickness":"1.6 mm","k_factor":"0.42","bend_radius":"1.6 mm","relief_width":"Thickness",
                 "relief_depth":"Thickness * 0.5","corner_relief":"Thickness * 4.0","hem_gap":"0.01 mm","gap":"Thickness",
-                "corner_relief_shape":"notch","bend_relief_shape":"rectangular","angle_display":"bend","unfold_method":"k_factor"})
+                "corner_relief_shape":"notch","bend_relief_shape":"rectangular","unfold_method":"k_factor"})
         )]
     );
     other.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
@@ -168,6 +168,29 @@ fn a_personal_rule_keeps_its_bend_deduction_and_its_unit() {
     // In mm: T = R = 1.5875, BD90 = 2.794, BA90 = 2·3.175 − 2.794 = 3.556, K = (3.556/(π/2) − 1.5875)/1.5875.
     let k = (3.556 / std::f64::consts::FRAC_PI_2 - 1.5875) / 1.5875;
     assert!((values.k_factor - k).abs() < 1e-9, "K {} vs {k}", values.k_factor);
+}
+
+/// Every version on a computer shares the personal rules, and 0.72 and older skip a rule that doesn't
+/// say how bend notes read their angles. That is the design's setting now, so a rule is saved with
+/// their default, and what a saved rule says is neither read nor taken for a newer version's value.
+#[test]
+fn a_personal_rule_is_saved_so_that_older_versions_still_read_it() {
+    let mut without = row("Shop");
+    without.as_object_mut().unwrap().remove("angle_display");
+    for says in [None, Some(json!("bend")), Some(json!("included")), Some(json!(null))] {
+        let mut saved = without.clone();
+        if let Some(says) = &says {
+            saved["angle_display"] = says.clone();
+        }
+        let library: Library = serde_json::from_value(json!([saved])).unwrap();
+        assert!(library.0[0].unknown.is_empty(), "{says:?}");
+        assert_eq!(serde_json::to_value(&library).unwrap(), json!([row("Shop")]), "{says:?}");
+        let mut h = manager("mm");
+        let doc = h.app.session.doc.clone();
+        assert_eq!(library.0[0].recall(sm(&mut h), &doc), Ok(()), "{says:?}");
+    }
+    let text = serde_json::to_string(&serde_json::from_value::<Library>(json!([without])).unwrap()).unwrap();
+    assert!(text.contains(r#""angle_display":"bend""#), "{text}");
 }
 
 #[test]

@@ -350,6 +350,10 @@ pub fn pending_names() -> Vec<String> {
 /// them.
 const UNIT_WORD_PARAMS: &str = "unit_word_params";
 
+/// Where the step that gave the design its `bend_note_angles` lists the sheet metal rules whose
+/// parts' bend notes read their angles the other way before it, for [`Told`] to name. Never saved.
+const BEND_NOTES_READ_OTHERWISE: &str = "bend_notes_read_otherwise";
+
 /// List under [`UNIT_WORD_PARAMS`] which of `words` name a parameter, a text parameter or a
 /// feature input of `v`, in the order of `words`, after the names an earlier step listed (a
 /// damaged list is refused, as `read` refuses it). The names are read once, each looked up in
@@ -673,6 +677,7 @@ pub fn read(s: &str) -> Result<Document> {
         let marked = |s: &str| [FACES_RENUMBERED, EDGES_KEPT].map(|mark| s.strip_prefix('{').is_some_and(|fields| fields.starts_with(mark)));
         // The file's own fields of these names, if it has them, say nothing.
         let own = marked(s);
+        let own_rules = s.contains(BEND_NOTES_READ_OTHERWISE);
         let s = &*upgrade_features(s, &steps, header.applied.as_deref())?;
         let drawings = match &parsed_drawings {
             None => Vec::new(),
@@ -697,7 +702,8 @@ pub fn read(s: &str) -> Result<Document> {
             crate::old_cap_names::mark(&mut d);
         }
         let [renumbered, kept] = marked(s);
-        Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
+        let read_otherwise = if own_rules { Vec::new() } else { Told::read_otherwise(s) };
+        Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1], read_otherwise }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
     let mut v = value_to_upgrade(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)?;
@@ -1062,12 +1068,31 @@ const EDGES_KEPT: &str = "\"patch_edges_kept\":true,";
 pub(crate) struct Told {
     faces_renumbered: bool,
     edges_kept: bool,
+    /// [`BEND_NOTES_READ_OTHERWISE`]
+    read_otherwise: Vec<String>,
 }
 
 impl Told {
+    /// The rules listed under [`BEND_NOTES_READ_OTHERWISE`] in a design's text.
+    fn read_otherwise(text: &str) -> Vec<String> {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            #[serde(default)]
+            bend_notes_read_otherwise: Vec<String>,
+        }
+        if !text.contains(BEND_NOTES_READ_OTHERWISE) {
+            return Vec::new();
+        }
+        serde_json::from_str::<Listed>(text).map(|l| l.bend_notes_read_otherwise).unwrap_or_default()
+    }
+
     fn take(v: &mut Value) -> Told {
-        let mut has = |key: &str| v.as_object_mut().is_some_and(|design| design.remove(key).is_some());
-        Told { faces_renumbered: has("faces_renumbered"), edges_kept: has("patch_edges_kept") }
+        let mut take = |key: &str| v.as_object_mut().and_then(|design| design.remove(key));
+        Told {
+            faces_renumbered: take("faces_renumbered").is_some(),
+            edges_kept: take("patch_edges_kept").is_some(),
+            read_otherwise: take(BEND_NOTES_READ_OTHERWISE).and_then(|rules| serde_json::from_value(rules).ok()).unwrap_or_default(),
+        }
     }
 
     fn tell(&self, d: &mut Document) {
@@ -1077,6 +1102,13 @@ impl Told {
                 "The edges picked on a Patch by an older version could not be matched to its edges now. Check the features and joints on it, and pick their edges again where needed."
                     .into(),
             );
+        }
+        if !self.read_otherwise.is_empty() {
+            d.load_warnings.push(format!(
+                "Sheet metal: a design's bend notes all read their angles one way now, here as {} angles. The parts of these rules read them the other way: {}",
+                d.bend_note_angles.name(),
+                self.read_otherwise.join(", ")
+            ));
         }
     }
 }
@@ -4412,7 +4444,7 @@ mod tests {
             })
             .collect();
         let saved = format!(
-            r#"{{"format":"solidcraft/98","name":"Large","units":"mm","params":[],"features":[{}],"next_id":{}}}"#,
+            r#"{{"format":"solidcraft/98","name":"Large","units":"mm","params":[],"features":[{}],"next_id":{},"sheet":{{"rules":[{{"name":"Shop","thickness":"2 mm","k_factor":"0.5","bend_radius":"1 mm","angle_display":"included"}}],"active":"Shop"}}}}"#,
             features.join(","),
             SKETCHES + 1
         );
@@ -4423,6 +4455,7 @@ mod tests {
 
         let opened = read(&saved).unwrap();
         assert_eq!(opened.features.len(), SKETCHES);
+        assert_eq!(opened.bend_note_angles.name(), "included", "a step on the design's text (`sheet-bend-note-angles`) ran");
         for id in 1..=SKETCHES as u64 {
             let sketch = opened.sketch(id).unwrap();
             assert_eq!((sketch.points.len(), sketch.curves.len()), (2 * LINES + 1, LINES));
@@ -4496,10 +4529,15 @@ mod tests {
         assert!(whole.is_empty(), "give these an EACH_FEATURE (src/format/pending/README.md): {whole:?}");
         assert!(DESIGN.each_feature_steps(last, None).is_some());
         // A step that takes the design's text could build the whole of it unseen: only these do, and each has a test
-        // that opens a design too large for that (`a_large_design_with_a_patch_saved_by_0_69_0_opens`).
+        // that opens a design too large for that (`a_large_design_with_a_patch_saved_by_0_69_0_opens`,
+        // `a_large_design_an_older_release_saved_opens`).
         let on_text: Vec<&str> =
             FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING).filter(|p| p.text_step.is_some()).map(|p| p.name).collect();
-        assert_eq!(on_text, ["patch-3d-loop-arc-names"], "rewrite features one by one instead, or open a large design in a test and name it here");
+        assert_eq!(
+            on_text,
+            ["patch-3d-loop-arc-names", "sheet-bend-note-angles"],
+            "rewrite features one by one instead, or open a large design in a test and name it here"
+        );
     }
 
     /// A design 0.69.0 saved with a large field this build doesn't know opens without building it;

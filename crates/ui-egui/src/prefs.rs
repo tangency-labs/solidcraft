@@ -9578,7 +9578,10 @@ mod tests {
         duplicate["name"] = json!("crs 1.6");
         let p = super::lenient(&json!({"length_decimals":4,"personal_sheet_rules":[null,good,oversized,duplicate,{"name":"incomplete"}]}));
         assert_eq!(p.length_decimals, 4);
-        assert_eq!(serde_json::to_value(&p.personal_sheet_rules).unwrap(), json!([personal_sheet_rule_row("CRS 1.6")]));
+        // How bend notes read their angles is the design's now: older versions get their default.
+        let mut kept = personal_sheet_rule_row("CRS 1.6");
+        kept["angle_display"] = json!("bend");
+        assert_eq!(serde_json::to_value(&p.personal_sheet_rules).unwrap(), json!([kept]));
         let corrupt = super::lenient(&json!({"length_decimals":3,"personal_sheet_rules":{"unexpected":true}}));
         assert_eq!(corrupt.length_decimals, 3);
         assert_eq!(serde_json::to_value(corrupt.personal_sheet_rules).unwrap(), json!([]));
@@ -9593,7 +9596,6 @@ mod tests {
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         super::set(&mut app, &json!({"personal_sheet_rules":[personal_sheet_rule_row("CRS 1.6")]})).unwrap();
         let expected = serde_json::to_value(&app.preferences.personal_sheet_rules).unwrap();
-        assert_eq!(expected[0]["angle_display"], "included");
         for page in 0..super::PAGES.len() {
             super::reset_preferences(&mut app.preferences, page);
         }
