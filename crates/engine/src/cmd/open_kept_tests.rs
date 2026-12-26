@@ -1483,22 +1483,44 @@ fn undo_and_redo_steps_during_rebuild_never_bring_a_doubled_body_back() {
     };
 
     // 1. Rebuilt body differs (height 40 vs saved 30): the saved copy stays and hides the rebuilt
-    //    one at the intermediate undo step too (Remove Block is inserted there as well).
+    //    one at the intermediate undo step too (Remove Block is inserted there as well), and no
+    //    synthetic Remove feature reuses an id already issued to First or Second (#28014).
     {
         let dir = tempfile::tempdir().unwrap();
         let path = saved_by_a_version_that_cant_read_it(dir.path(), 40.0, |_| {});
         let mut s = windowed();
         s.execute("doc.open", &json!({"path": path})).unwrap();
-        s.execute("solid.box", &json!({"body_name": "First", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}))
+        let first_id = s
+            .execute("solid.box", &json!({"body_name": "First", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
             .unwrap();
-        s.execute("solid.box", &json!({"body_name": "Second", "corner": [200, 0, 0], "length": 6, "width": 6, "height": 6, "operation": "new"}))
+        let second_id = s
+            .execute("solid.box", &json!({"body_name": "Second", "corner": [200, 0, 0], "length": 6, "width": 6, "height": 6, "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
             .unwrap();
         s.settle_recheck(true);
+        let check_remove_ids = |s: &Session, what: &str| {
+            let remove_ids: Vec<u64> =
+                s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Remove { .. })).map(|f| f.id).collect();
+            assert!(!remove_ids.is_empty(), "{what}: expected Remove feature in {:?}", s.doc.features);
+            for id in remove_ids {
+                assert!(
+                    id != first_id && id != second_id && id < s.issued_ids,
+                    "{what}: synthetic Remove id {id} must not reuse First ({first_id}) or Second ({second_id}) and must stay below issued_ids ({})",
+                    s.issued_ids
+                );
+            }
+        };
         holds(&s, &[("Block", 6000.0), ("First", 125.0), ("Second", 216.0)], "differing: after settle");
+        check_remove_ids(&s, "differing: after settle");
         s.execute("edit.undo", &json!({})).unwrap();
         holds(&s, &[("Block", 6000.0), ("First", 125.0)], "differing: after first undo");
+        check_remove_ids(&s, "differing: after first undo");
         s.execute("edit.undo", &json!({})).unwrap();
         holds(&s, &[("Block", 6000.0)], "differing: after second undo");
+        check_remove_ids(&s, "differing: after second undo");
         s.execute("edit.redo", &json!({})).unwrap();
         holds(&s, &[("Block", 6000.0), ("First", 125.0)], "differing: after first redo");
         s.execute("edit.redo", &json!({})).unwrap();
@@ -1526,22 +1548,37 @@ fn undo_and_redo_steps_during_rebuild_never_bring_a_doubled_body_back() {
     }
 
     // 3. Edit made and undone before the first rebuild ends (so doc matches opened and redo holds
-    //    the edited design): Redo after settle shows Block once.
-    {
+    //    the edited design): Redo after settle shows Block once (same height and differing height,
+    //    with no synthetic Remove reusing First's id).
+    for height in [30.0, 40.0] {
         let dir = tempfile::tempdir().unwrap();
-        let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+        let path = saved_by_a_version_that_cant_read_it(dir.path(), height, |_| {});
         let mut s = windowed();
         s.execute("doc.open", &json!({"path": path})).unwrap();
-        s.execute("solid.box", &json!({"body_name": "First", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}))
+        let first_id = s
+            .execute("solid.box", &json!({"body_name": "First", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
             .unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
         s.settle_recheck(true);
         holds(&s, &[("Block", 6000.0)], "redo-only: after settle");
+        for f in &s.doc.features {
+            if matches!(f.kind, solidcraft_doc::FeatureKind::Remove { .. }) {
+                assert_ne!(f.id, first_id, "redo-only h={height}: Remove on opened must not reuse First ({first_id})");
+            }
+        }
         s.execute("edit.redo", &json!({})).unwrap();
         holds(&s, &[("Block", 6000.0), ("First", 125.0)], "redo-only: after redo");
+        for f in &s.doc.features {
+            if matches!(f.kind, solidcraft_doc::FeatureKind::Remove { .. }) {
+                assert_ne!(f.id, first_id, "redo-only h={height}: Remove on redo step must not reuse First ({first_id})");
+            }
+        }
     }
 
-    // 4. Two edits and one undo before the rebuild ends (both undo and redo hold pre-settle docs).
+    // 4. Two edits and one undo before the rebuild ends (both undo and redo hold pre-settle docs),
+    //    plus an unchanged intermediate step where Box1 is suppressed while Block Saved Model stays active.
     {
         let dir = tempfile::tempdir().unwrap();
         let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
@@ -1560,6 +1597,21 @@ fn undo_and_redo_steps_during_rebuild_never_bring_a_doubled_body_back() {
         holds(&s, &[("Block", 6000.0), ("First", 125.0)], "mixed: after undo to First");
         s.execute("edit.undo", &json!({})).unwrap();
         holds(&s, &[("Block", 6000.0)], "mixed: after undo to opened");
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let box_id = s.doc.features.iter().find(|f| f.name == "Box1").unwrap().id;
+        s.execute("timeline.suppress", &json!({"feature": box_id, "suppressed": true})).unwrap();
+        s.execute("timeline.suppress", &json!({"feature": box_id, "suppressed": false})).unwrap();
+        s.settle_recheck(true);
+        holds(&s, &[("Block", 6000.0)], "suppressed-step: after settle");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0)], "suppressed-step: after undo to suppressed Box1");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0)], "suppressed-step: after undo to opened");
     }
 
     // 5. Control: a file intentionally saved with both the kept body and its rebuilt one keeps
