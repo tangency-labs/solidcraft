@@ -145,7 +145,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     );
     crate::scenario::publish_handle("forms_merge_keep", r.rect.center());
     // What the preview did comes before the help, which is what scrolls away in a low window.
-    if let Some(report) = pull_panel::shown(state) {
+    if let Some(report) = shown_report(state) {
         for line in lines(app, report) {
             ui.add(egui::Label::new(line).wrap());
         }
@@ -249,7 +249,7 @@ mod tests {
         assert!(preview(&mut app, &mut state), "{:?}", state.error);
         (merged[0], merged[3]) = ([-4.5, low, 0.0], [-4.5, high, 0.0]);
         assert_eq!(points(&app), merged);
-        assert_eq!(lines(&app, pull_panel::shown(&state).unwrap()), ["Points merged: 2. Largest gap closed: 11.000 mm."]);
+        assert_eq!(lines(&app, shown_report(&state).unwrap()), ["Points merged: 2. Largest gap closed: 11.000 mm."]);
         app.forms_prototype.tool_panel = Some(state);
         assert!(run(&mut app, "form.prototype.tool.apply", json!({})));
         // Moving the points was the first undo step.
@@ -289,7 +289,7 @@ mod tests {
         // moves up to 6.
         assert!(preview(&mut app, &mut state), "{:?}", state.error);
         assert_eq!(points(&app)[4..], [[10.0, -10.0, 0.0], [5.0, 5.0, 0.0], [-10.0, 10.0, 0.0]]);
-        assert_eq!(lines(&app, pull_panel::shown(&state).unwrap()), ["Points merged: 1. Largest gap closed: 14.142 mm."]);
+        assert_eq!(lines(&app, shown_report(&state).unwrap()), ["Points merged: 1. Largest gap closed: 14.142 mm."]);
     }
 
     #[test]
@@ -379,7 +379,7 @@ mod tests {
         }
         merged.extend([[0.0, 17.0, 0.0], [-10.0, 17.0, 0.0], [10.0, 17.0, 0.0]]);
         assert_eq!(points(&app), merged);
-        assert_eq!(lines(&app, pull_panel::shown(&state).unwrap()), ["Points merged: 3. Largest gap closed: 2.000 mm."]);
+        assert_eq!(lines(&app, shown_report(&state).unwrap()), ["Points merged: 3. Largest gap closed: 2.000 mm."]);
     }
 
     #[test]
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(offered(&app), [lower]);
         let mut state = app.forms_prototype.tool_panel.take().unwrap();
         assert!(preview(&mut app, &mut state), "{:?}", state.error);
-        assert_eq!(lines(&app, pull_panel::shown(&state).unwrap())[0], "Points merged: 4. Largest gap closed: 6.000 mm.");
+        assert_eq!(lines(&app, shown_report(&state).unwrap())[0], "Points merged: 4. Largest gap closed: 6.000 mm.");
         app.run("form.prototype.tool.apply", json!({})).unwrap();
         let mut heights: Vec<i64> = points(&app).iter().map(|p| (p[2] * 1000.0).round() as i64).collect();
         heights.sort_unstable();
