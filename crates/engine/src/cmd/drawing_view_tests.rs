@@ -6744,6 +6744,50 @@ fn a_section_views_letter_is_given() {
     assert_eq!(letters, ["A", "B"]);
 }
 
+/// A section view's automatic centre marks are only for what its cut keeps: a blind hole on the face
+/// the cut takes away has no mark, whichever way the arrows point, and the one on the face it keeps does.
+/// Centre lines follow the same rule, and a bore the cut runs through along its axis keeps its line.
+#[test]
+fn a_section_view_marks_no_hole_the_cut_takes_away() {
+    let mut s = block();
+    for (name, x, radius) in [("Near", 90, 4), ("Far", -1, 3)] {
+        let p = json!({"radius": radius, "height": 11, "base": [x, 25, 10], "axis": "X", "operation": "cut", "targets": ["Block"], "name": name});
+        run(&mut s, "solid.cylinder", p);
+    }
+    for (name, x) in [("Cut through", 50), ("Upright", 80)] {
+        let p = json!({"radius": 5, "height": 22, "base": [x, 25, -1], "operation": "cut", "targets": ["Block"], "name": name});
+        run(&mut s, "solid.cylinder", p);
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let base = run(&mut s, BASE, json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [100, 150]}));
+    // Seen along the arrows: left looks at -X and keeps x < 50 (Far's face); right keeps x > 50.
+    for (arrows, kept_radius, kept_lines) in [("left", 3.0, vec![50.0]), ("right", 4.0, vec![50.0, 80.0])] {
+        let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": arrows});
+        let made = run(&mut s, SECTION, json!({"parent": base["view"], "line": line, "place": {"at": [260.0, 150.0]}}));
+        let id = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true}));
+        let (marks, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+        let radii: Vec<f64> = marks.iter().map(|mark| mark.radius).collect();
+        assert!(radii.len() == 1 && (radii[0] - kept_radius).abs() < 1e-9, "{arrows}: {radii:?}");
+        let mut axes: Vec<f64> = lines.iter().map(|line| line.ends[0].x).collect();
+        axes.sort_by(f64::total_cmp);
+        let near = axes.iter().zip(&kept_lines).all(|(a, b)| (a - b).abs() < 1e-9);
+        assert!(axes.len() == kept_lines.len() && near, "{arrows}: {axes:?}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // An offset line stepping past x = 50 for z 2 to 6 only: it keeps that stretch of the bore there,
+    // neither of its ends nor its middle, and the bore still has its centre line.
+    let points = json!([[40, -10], [40, 2], [60, 2], [60, 6], [40, 6], [40, 30]]);
+    let line = json!({"kind": "offset", "points": points, "arrows": "left"});
+    let made = run(&mut s, SECTION, json!({"parent": base["view"], "line": line, "place": {"at": [260.0, 150.0]}}));
+    let id = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": made["view"], "enabled": true}));
+    let (_, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+    assert!(lines.len() == 1 && (lines[0].ends[0].x - 50.0).abs() < 1e-9, "offset: {lines:?}");
+}
+
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.
 fn cutting(kind: &str, points: Value, arrows: &str) -> Value {
     json!({"kind": kind, "points": points, "arrows": arrows})
@@ -7326,16 +7370,59 @@ fn a_cut_tapped_hole_draws_its_thread_over_the_hatching() {
     assert!(ends.iter().any(|(p, q)| p.x.min(q.x) < 2.0 && p.x.max(q.x) > 2.0), "the root line lies on the hatching: {ends:?}");
 }
 
-/// A plate 0.5 mm thick, cut across: its cut face is 0.25 mm wide on paper at 1:2, too thin for a
-/// hatch line, so it is painted solid.
+/// The 0.5 mm plate is 0.25 mm wide at 1:2. It takes solid paint by default and
+/// clipped strokes when thin-face hatching is explicitly selected.
 #[test]
 fn a_thin_cut_face_is_filled() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 0.5, "body_name": "Plate"}));
-    let (s, cut) = front_section(s, &[[20.0, -10.0], [20.0, 10.0]]);
+    let (mut s, cut) = front_section(s, &[[20.0, -10.0], [20.0, 10.0]]);
     let (set, hatches) = drawn_hatches(&s, cut);
     let plate = hatch_of(&set, &hatches, "Plate");
-    assert!(plate.filled && plate.strokes.is_empty() && plate.regions.len() == 1, "{plate:?}");
+    assert_eq!(plate.regions.len(), 1);
+    assert!(plate.filled && plate.strokes.is_empty(), "{plate:?}");
+
+    let steps = s.undo.len();
+    let edited = edit_view(&mut s, cut, json!({"hatch_thin_faces": true}));
+    assert!(edited["changed"].as_array().unwrap().contains(&json!("hatch_thin_faces")));
+    assert_eq!(s.undo.len(), steps + 1);
+    let (set, hatches) = drawn_hatches(&s, cut);
+    let plate = hatch_of(&set, &hatches, "Plate");
+    assert!(!plate.filled && !plate.strokes.is_empty(), "{plate:?}");
+    assert_hatching_inside(plate);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], false);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], true);
+}
+
+#[test]
+fn thin_section_hatches_are_local_to_each_copy_and_unavailable_on_offset_views() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 0.5, "height": 20, "body_name": "Plate"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    let cut = with_section(&mut s, front);
+    let half = section_of(&mut s, front, SectionKind::Half, &[[-5.0, 2.0], [40.0, 2.0], [40.0, 22.0]], ArrowSide::Right);
+    let offset = section_of(&mut s, front, SectionKind::Offset, &[[-5.0, 2.0], [40.0, 2.0], [40.0, 8.0], [110.0, 8.0]], ArrowSide::Right);
+    for other in [front, offset] {
+        assert!(inspect_view(&mut s, other).get("hatch_thin_faces").is_none());
+        assert!(edit_refused(&mut s, other, json!({"hatch_thin_faces": true})).contains("non-offset section"));
+    }
+    edit_view(&mut s, half, json!({"hatch_thin_faces": true}));
+    let (set, hatches) = drawn_hatches(&s, half);
+    assert!(!hatch_of(&set, &hatches, "Plate").strokes.is_empty());
+    for other in [cut, offset] {
+        let (set, hatches) = drawn_hatches(&s, other);
+        assert!(hatch_of(&set, &hatches, "Plate").filled);
+    }
+    edit_view(&mut s, cut, json!({"hatch_thin_faces": true}));
+    let copy = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(cut), "sheet": "Sheet 1"})))[0];
+    assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], true);
+    edit_view(&mut s, copy, json!({"hatch_thin_faces": false}));
+    assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], false);
+    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], true);
 }
 
 /// Only the bodies the section cuts are hatched: not a mesh body, which is drawn whole, nor a
