@@ -1278,6 +1278,10 @@ What the port does today:
   the sliver between them open. An edge both operands share across the band, such as the end of a
   ring cut in two, must be shared from one crossing to the other. And both operands must be
   solids: a split slices with an open wall, and wants the pieces on both sides of it.
+  Faces outside the band can still be read by the sectors in a way that does not go with it (a
+  torus whose seam circle runs beside the band's middle, cut by a ring of rectangular section, was
+  an open shell). Where the answer does not stand, `settling_contacts` does the operation once
+  more with every piece left to the radial sector (`ContactReadings::by_sectors`), as before.
   Not yet: a ball against a torus whose crossing circles the intersection does not find.
   Two walls whose axes part by more than a hundredth of the contact tolerance over their own size
   do not cross in circles and are left to the radial sector, and so is a ball whose poles are off

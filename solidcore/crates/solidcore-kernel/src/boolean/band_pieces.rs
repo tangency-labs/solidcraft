@@ -53,6 +53,11 @@
 //! either wall that lies in the band beside the other wall is proved too
 //! ([`Between::all_proved`]).
 //!
+//! **Another try.** Faces outside the band can still be read by the sectors in a way that does
+//! not go with it, and the result is an open shell or bounds no material. An operation whose
+//! answer does not stand is then done once more with every piece left to the sectors
+//! ([`ContactReadings::by_sectors`](crate::kernel::ContactReadings::by_sectors)).
+//!
 //! **Solids only.** A sheet has no material, so the bands of a solid and a sheet bound no sliver:
 //! a split slices with an open wall, whichever body that is from, and wants the pieces on both
 //! sides of it. Without a solid region in both operands no piece is proved.
@@ -519,7 +524,8 @@ impl Between {
 /// wall of `opposite` cross past touching by a hair, and so is every other face of either wall
 /// that lies in that band (the module's proof): the region of `opposite` it lies in, the one
 /// that wall bounds on the piece's side; `None` where that is not proved, or where an operand is
-/// a sheet, which has no material for the bands of the two walls to bound.
+/// a sheet, which has no material for the bands of the two walls to bound, or where the pieces are
+/// left to the radial sectors.
 ///
 /// # Errors
 ///
@@ -530,6 +536,9 @@ pub(crate) fn piece_region(
     f: FaceId,
     opposite: Operand<'_>,
 ) -> Result<Option<RegionId>> {
+    if k.contact_readings().reads_by_sectors() {
+        return Ok(None);
+    }
     // (a split slices with an open wall)
     if !has_solid_region(source.brep)? || !has_solid_region(opposite.brep)? {
         return Ok(None);
@@ -556,7 +565,11 @@ pub(crate) fn piece_region(
         if !all {
             return Ok(None);
         }
-        return between.region_beside(k, opposite.brep, g, middle, out);
+        let region = between.region_beside(k, opposite.brep, g, middle, out)?;
+        if region.is_some() {
+            k.contact_readings().note_band_piece();
+        }
+        return Ok(region);
     }
     Ok(None)
 }
