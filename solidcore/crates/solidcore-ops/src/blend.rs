@@ -5252,11 +5252,20 @@ fn or_with_corner_splits_out<T>(
         Err(e) if !corner_splits_out() => e,
         made => return made,
     };
+    // Read the edit count after the first build is refused: a refused first build restores the
+    // body's geometry but may have bumped the edit count via internal reads/restores.
+    let edits = body.edits_now();
     // the first refusal keeps its own code and words, whatever is asked or tried after it
     let failed = crate::session::failed_so_far();
-    if !picks_part_at_a_vertex(body, order, edges)? {
+    let parted = crate::body::expecting_unchanged(body, edits, || {
+        picks_part_at_a_vertex(body, order, edges)
+    })?;
+    if !parted {
         crate::session::failure_back(failed);
         return Err(refused);
+    }
+    if body.edits_now() != edits {
+        return Err(Error::ChangedMeanwhile);
     }
     let was = CORNER_SPLITS_OUT.try_with(|c| c.replace(true));
     let again = build();
