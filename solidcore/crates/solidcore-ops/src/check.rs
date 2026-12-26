@@ -92,6 +92,28 @@ pub struct Crossing {
     pub at: [f64; 3],
 }
 
+/// A face of a body that passes through another ([`Body::faces_through_others`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceCrossing {
+    /// The face asked about, by its index in the body's record.
+    pub face: usize,
+    /// The face it passes through, by its index in the body's record.
+    pub through: usize,
+    /// A point where they cross, inside both, in mm.
+    pub at: [f64; 3],
+}
+
+/// What [`Body::faces_through_others`] finds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FacesThrough {
+    /// The crossings, one for each curve in which two faces cross.
+    pub crossings: Vec<FaceCrossing>,
+    /// The pairs of faces (by record index) whose intersection could not be computed.
+    pub unread: Vec<(usize, usize)>,
+}
+
+impl crate::session::Answer for FacesThrough {}
+
 /// Why [`Body::check`] could not run.
 enum Refusal {
     /// A test the kernel has not ported (its [`SolidError::Unported`]).
@@ -197,6 +219,45 @@ impl Body {
                 face: order.faces.iter().position(|f| *f == c.face),
                 at: [c.at.x, c.at.y, c.at.z],
             }))
+        })
+    }
+
+    /// Where each of the record faces `faces` passes through another face of the body, a sheet's
+    /// included ([`solidcore::topology::brep::validation::crossing::faces_through_others`]): one
+    /// for each curve in which two of them cross. Faces that share an edge, touch, or end on one
+    /// another do not cross. It costs a surface/surface solve for each pair whose boxes meet, so
+    /// it is asked for the faces an operation changed, not after every feature for all.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the record's faces; those of the session's call on
+    /// the body, a stop among them.
+    pub fn faces_through_others(&self, order: &Order, faces: &[usize]) -> Result<FacesThrough> {
+        let ids = faces
+            .iter()
+            .map(|&f| crate::order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("faces through others", self, |k, b| {
+            let found =
+                solidcore::topology::brep::validation::crossing::faces_through_others(k, b, &ids)?;
+            let index = |f: FaceId| order.faces.iter().position(|x| *x == f);
+            Ok(FacesThrough {
+                crossings: found
+                    .crossings
+                    .iter()
+                    .filter_map(|c| {
+                        Some(FaceCrossing {
+                            face: index(c.face)?,
+                            through: index(c.through)?,
+                            at: [c.at.x, c.at.y, c.at.z],
+                        })
+                    })
+                    .collect(),
+                unread: found
+                    .unread
+                    .iter()
+                    .filter_map(|(f, g)| Some((index(*f)?, index(*g)?)))
+                    .collect(),
+            })
         })
     }
 
