@@ -5117,6 +5117,45 @@ mod tests {
         assert!((off - taken).abs() < 1e-4, "{case}: {off} for {taken}");
     }
 
+    /// #40914: the front rim of a window whose tool had its corners rounded before the cut, one side
+    /// of the window past the end of the flat front, which runs on into the block's rounded upright
+    /// edge. The rim's eight edges are pieces of one closed curve. Picked from the corner arc that
+    /// ends where the curve closes, that arc's end was looked up at the curve's start, and the round
+    /// was refused.
+    ///
+    /// What each round takes is the closed form of `window_rim` in solidcore-ops'
+    /// `tangent_rollover.rs`: the depth of the ball below the front, summed over the band it sweeps.
+    #[test]
+    fn a_window_rim_cut_as_one_closed_curve_rounds_past_the_flat() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 120.0)).unwrap();
+        let block = fillet(&block, &[Vec3::new(40.0, 0.0, 60.0)], 15.0).unwrap();
+        // the window's side, the round, what it takes
+        for (xe, r, taken) in [
+            (22.1, 3.0, 277.851_856),
+            (23.0, 3.0, 287.399_317),
+            (24.0, 3.0, 308.152_480),
+            (24.9, 3.0, 333.878_989),
+            (24.0, 1.1, 37.661_082),
+            (24.0, 2.0, 129.054_517),
+            (24.0, 5.0, 1_013.792_414),
+        ] {
+            let tool = crate::box_solid(Vec3::new(8.0, -10.0, 30.0), Vec3::new(xe, 50.0, 90.0)).unwrap();
+            let uprights = [(8.0, 30.0), (8.0, 90.0), (xe, 30.0), (xe, 90.0)].map(|(x, z)| Vec3::new(x, 20.0, z));
+            let tool = fillet(&tool, &uprights, 5.0).unwrap();
+            let body = crate::boolean(&block, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+            let near = 5.0 * (1.0 - 0.5_f64.sqrt());
+            for pick in [Vec3::new(8.0, 0.0, 60.0), Vec3::new(xe - near, 0.0, 90.0 - near)] {
+                let from_pick = |b: &Body, rim: &[Vec3], r: f64| {
+                    let mut rim = rim.to_vec();
+                    let first = rim.iter().position(|p| (p.x - pick.x).abs() + (p.z - pick.z).abs() < 1e-6).unwrap();
+                    rim.swap(0, first);
+                    fillet(b, &rim, r)
+                };
+                assert_rim_blend(&format!("side at {xe}, r {r}, from {pick:?}"), &body, pick, taken, |b, e| from_pick(b, e, r));
+            }
+        }
+    }
+
     /// Every case of #32012: the rim of a ball's pocket and of a hole open at the plate's side,
     /// blended past that side, on either side of the plate. After STEP the blend was refused where
     /// the rim's split lies on the stretch past the side (y > 0); the other side built.

@@ -1351,6 +1351,37 @@ impl FilletBrep {
                         .start
                         .param(0)?;
 
+                    // Not upstream (solidcraft#40914): the edge may be one piece of a longer curve
+                    // whose ends meet (a window's rim cut in one go) and end where they do. The
+                    // foot of a point there may be found at the curve's other end, before the
+                    // whole edge, and the points would be traced in the wrong order: the foot on
+                    // the edge itself is taken where it is as near.
+                    let past_edge = edge_ivl.filter(|on_edge| {
+                        b3d_test
+                            && !is_closed_solver_edge
+                            && (t < on_edge.min() || t > on_edge.max())
+                    });
+                    if let Some(on_edge) = past_edge {
+                        let feet = curve.global_point_solve::<NoObject>(
+                            k,
+                            &on_edge,
+                            SolverOperation::Minimize,
+                            pnt,
+                            tol,
+                            SolutionRequested::Single,
+                            &GlobalPointSolveOptions::default(),
+                        )?;
+                        if let Some(foot) = feet.get(0) {
+                            let foot = foot.start.param(0)?;
+                            let away = |t: f64| -> Result<f64> {
+                                Ok(curve.evaluate_point(k, t)?.distance(pnt))
+                            };
+                            if away(foot)? <= away(t)? + tolerance {
+                                t = foot;
+                            }
+                        }
+                    }
+
                     if ivl.is_value_on_boundary(t, EFF_ZERO).0 {
                         let pv = curve.evaluate(k, t, 1, true, true)?;
                         let (p0, p1) = match pv.as_slice() {
