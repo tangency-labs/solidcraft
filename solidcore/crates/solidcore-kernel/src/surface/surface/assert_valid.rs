@@ -2561,9 +2561,10 @@ fn generator_scale_tolerance(line_scale: f64, half_angle: f64) -> f64 {
 ///   `|tan(a + e) - tan(a)| <= (1 + tan^2 a) |e| / (1 - |tan a| |e|)`;
 /// - `height`, `tan` and their product, 4 roundings. The sum with `r` is exact where it is near 0.
 ///
-/// It is 0 at height 0, where the radius is `r` as stored, and where it does not stay under the
-/// radius's whole change along the cone (or is not finite): there the angle says nothing about
-/// the apex, and only `EFF_ZERO` is allowed.
+/// It is 0 at height 0, where the radius is `r` as stored, and where the angle does not hold the
+/// apex, so that only `EFF_ZERO` is allowed: where the bound is not finite, is not under the
+/// radius's whole change along the cone, or passes `EFF_ZERO_SQRT (1 + r)`, within which
+/// `Cone::new_bounded` takes the angle it steps for the cone asked for.
 fn end_radius_rounding(cone: &Cone, half_angle: f64, height: f64) -> f64 {
     let span = cone.rev().step_uv_domain().v_interval().length();
     let slope = det::tan(half_angle).abs();
@@ -2571,7 +2572,8 @@ fn end_radius_rounding(cone: &Cone, half_angle: f64, height: f64) -> f64 {
     let left = 1.0 - slope * turn;
     let rounding =
         height.abs() * (turn * (1.0 + slope * slope) / left + gamma(4) * slope) * (1.0 + gamma(8));
-    if left > 0.0 && rounding < slope * span {
+    let held = EFF_ZERO_SQRT * (1.0 + cone.base_radius().abs());
+    if left > 0.0 && rounding < slope * span && rounding <= held {
         rounding
     } else {
         0.0
@@ -5551,8 +5553,9 @@ mod tests {
     /// The rounding allowed at a cone's apex is the angle's and the height's, and nothing where
     /// they have none to give (tangency-labs/solidcraft#41119): not at the base, whose radius is
     /// stored (-1e-10 there is a cone through its apex however wide the other end is), and not
-    /// where the angle does not place the apex within the cone (a slope of 5e14 with the apex half
-    /// way up, half a turn, an angle that is not a number).
+    /// where the angle does not hold the apex (a slope of 5e14 with the apex half way up; a cone of
+    /// radius 1e6 asked to end at -1 within 1e-3, where one step of the angle moves the end by
+    /// about a quarter; half a turn; an angle that is not a number).
     #[test]
     fn a_cone_through_its_apex_is_not_taken_for_rounding() {
         let k = Kernel::default();
@@ -5561,7 +5564,8 @@ mod tests {
         };
         let base = between(-1e-10, 1.0e6, 1.0e6);
         let steep = between(-2.5e14, 2.5e14, 1.0);
-        for cone in [base, steep] {
+        let flat = between(1.0e6, -1.0, 1.0e-3);
+        for cone in [base, steep, flat] {
             let (_, failed) = failed_tests(&k, &Surface::from(cone));
             for test in [0, 6] {
                 assert!(failed.contains(&(CONE_TYPE, test)), "{test}: {failed:?}");
