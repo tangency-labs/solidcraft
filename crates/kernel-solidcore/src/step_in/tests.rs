@@ -3296,7 +3296,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert!(!check.is_valid(), "the check fails it");
     let summary = crate::validation::check_failure_of(&check).unwrap().to_string();
     let issue = imp.report.issues.iter().find(|i| i.kind == IssueKind::NeedsRepair).unwrap_or_else(|| panic!("{:?}", imp.warnings));
-    assert_eq!(issue.detail, format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {summary}"));
+    assert_eq!(issue.detail, format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {summary}{REBUILD_FACES}"));
     assert!(imp.warnings.contains(&issue.detail), "{:?}", imp.warnings);
     assert!(summary.starts_with(&format!("{} failed test", check.failures)), "{summary}");
     assert!(summary.contains(" on edge"), "the summary names the edges: {summary}");
@@ -3312,6 +3312,98 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert_eq!((b.face_count(), b.edge_count(), b.vertex_count()), (6, 13, 9), "the same topology with the edge on its face");
     assert!(clean.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
     assert!(clean.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", clean.warnings);
+}
+
+/// What the import's warning ends with for a part refused for its edges' tolerances.
+const REBUILD_FACES: &str =
+    "; its edges lie too far off their faces: in the program that made the file, rebuild the faces there so that they meet, then export it again";
+
+/// [`bezier_block`] (split at 1 µm) with the top's edge from (0, 0, 10) to (20, 0, 10) bowed `bow`
+/// mm above the flat top at its middle, its ends on it: a cubic with control heights (0, h, h, 0)
+/// is 3/4 h high there, so h = 4/3 `bow`. The wall y = 0 holds the bowed edge exactly.
+fn block_with_a_bowed_rim(bow: f64) -> String {
+    let z = 10.0 + bow * 4.0 / 3.0;
+    bezier_block("20.", 1e-3)
+        .lines()
+        .map(|l| match l.rsplit_once(',') {
+            Some((head, _)) if ["#1041=", "#1042="].iter().any(|p| l.starts_with(p)) => format!("{head},{z:.17E}));\n"),
+            _ => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// A cylinder of radius 5 mm, 8 mm high, whose wall's surface has a radius `wall` mm larger than
+/// its two rims, and whose top plane stands `top` mm above its rim.
+fn cylinder_off_its_rims(wall: f64, top: f64) -> String {
+    let mut t = String::from(HEAD);
+    t += "#10=CARTESIAN_POINT('',(0.,0.,0.));\n#11=CARTESIAN_POINT('',(0.,0.,8.));\n#12=DIRECTION('',(0.,0.,1.));\n#13=DIRECTION('',(1.,0.,0.));\n";
+    t += "#14=AXIS2_PLACEMENT_3D('',#10,#12,#13);\n#15=AXIS2_PLACEMENT_3D('',#11,#12,#13);\n";
+    t += &format!("#16=CARTESIAN_POINT('',(0.,0.,{:.17E}));\n#17=AXIS2_PLACEMENT_3D('',#16,#12,#13);\n", 8.0 + top);
+    t += &format!("#18=CYLINDRICAL_SURFACE('',#14,{:.17E});\n#19=PLANE('',#14);\n#20=PLANE('',#17);\n", 5.0 + wall);
+    // The bottom rim (#25) and the top rim (#35), each a whole circle.
+    for (k, z, axes) in [(20, "0.", 14), (30, "8.", 15)] {
+        t += &format!("#{}=CARTESIAN_POINT('',(5.,0.,{z}));\n#{}=VERTEX_POINT('',#{});\n", k + 1, k + 2, k + 1);
+        t += &format!("#{}=CIRCLE('',#{axes},5.);\n#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", k + 3, k + 5, k + 2, k + 2, k + 3);
+    }
+    // The wall's two loops, the top's and the bottom's.
+    for (k, edge, sense) in [(40, 25, ".T."), (50, 35, ".F."), (60, 35, ".T."), (70, 25, ".F.")] {
+        t += &format!("#{}=ORIENTED_EDGE('',*,*,#{edge},{sense});\n#{}=EDGE_LOOP('',(#{}));\n", k, k + 1, k);
+        t += &format!("#{}=FACE_OUTER_BOUND('',#{},.T.);\n", k + 2, k + 1);
+    }
+    t += "#80=ADVANCED_FACE('',(#42,#52),#18,.T.);\n#81=ADVANCED_FACE('',(#62),#20,.T.);\n#82=ADVANCED_FACE('',(#72),#19,.F.);\n";
+    t += "#83=CLOSED_SHELL('',(#80,#81,#82));\n#84=MANIFOLD_SOLID_BREP('Cyl',#83);\n#85=SHAPE_REPRESENTATION('',(#84),#100);\n";
+    t += &context(100, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += TAIL;
+    t
+}
+
+/// #37379: the advice for edges too far off their faces comes with the refusal, and only with it.
+/// The check takes edge tolerances under 1000 times the part's accuracy (1e-6 mm here), and what
+/// an edge has for its gap depends on the edge and its face:
+/// - a straight edge off a plane four times, once it is trimmed: from 1000 / 4 on, 2.5e-4 mm, the
+///   part is given the coarser accuracy that takes (#38418), up to 1000 / 3, 3.33e-4 mm;
+/// - a circle off a plane four times too, but from 2.5e-4 mm on the reader's upper bound on its gap
+///   is past 3.33e-4 mm already, so the part keeps its accuracy and is refused;
+/// - a circle off a cylinder's wall three times: 1000 / 3, 3.33e-4 mm;
+/// - a spline bowed off a plane twice: 1000 / 2, 5e-4 mm (a fillet or shell trims this edge and is
+///   refused from 2.5e-4 mm, which the import's check doesn't see).
+///
+/// The gap in the reader's note is no measure of it: it is an upper bound on a circle (up to 1.5 times
+/// the gap) and on a bowed spline (up to 1.2 times), so advice given from it named parts that are fine.
+#[test]
+fn a_part_refused_for_its_gaps_says_what_to_change_in_the_file() {
+    let flat = |gap: f64| ("a spline edge off a plane", gap, lifted_bezier_block(gap));
+    let wall = |gap: f64| ("a cylinder's wall", gap, cylinder_off_its_rims(gap, 0.0));
+    let top = |gap: f64| ("a cylinder's top", gap, cylinder_off_its_rims(0.0, gap));
+    let bowed = |gap: f64| ("a bowed spline rim", gap, block_with_a_bowed_rim(gap));
+    let parts = [
+        (flat(2.4e-4), false),
+        (flat(2.49e-4), false),
+        (flat(2.51e-4), false),
+        (flat(3.2e-4), false),
+        (flat(3.4e-4), true),
+        (wall(1.75e-4), false),
+        (wall(2.51e-4), false),
+        (wall(3.32e-4), false),
+        (wall(3.34e-4), true),
+        (top(2e-4), false),
+        (top(2.49e-4), false),
+        (top(2.51e-4), true),
+        (top(3.4e-4), true),
+        (bowed(2.4e-4), false),
+        (bowed(5.2e-4), true),
+    ];
+    for ((what, gap, text), refused) in parts {
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{what}, {gap}: {:?}", imp.warnings);
+        assert!(imp.warnings.iter().any(|w| w.contains("lie off their faces' surfaces")), "{what}, {gap}: {:?}", imp.warnings);
+        let needs_repair: Vec<&str> = imp.report.issues.iter().filter(|i| i.kind == IssueKind::NeedsRepair).map(|i| i.detail.as_str()).collect();
+        assert_eq!(needs_repair.len(), usize::from(refused), "{what}, {gap}: {:?}", imp.warnings);
+        assert!(needs_repair.iter().all(|d| d.ends_with(REBUILD_FACES)), "{what}, {gap}: {:?}", imp.warnings);
+        // Said once, and never of a part that is not refused.
+        let advised = imp.warnings.iter().filter(|w| w.contains("then export it again")).count();
+        assert_eq!(advised, usize::from(refused), "{what}, {gap}: {:?}", imp.warnings);
+    }
 }
 
 /// The pocket rim lies 0.3 mm from the floor, inside its 0.45 mm edge zone.
@@ -3420,12 +3512,18 @@ fn a_placement_that_scales_a_part_is_checked_as_placed() {
     assert_eq!(rigid.bodies.len(), 2, "{:?}", rigid.warnings);
     let own = crate::validation::failing_check(&rigid.bodies[0].body).unwrap().into_failure().expect("the lifted block fails the check");
     assert_eq!(crate::validation::failing_check(&rigid.bodies[1].body).unwrap().failure(), Some(&own), "moved, it fails the same tests");
-    assert_eq!(checked(&rigid.warnings), [format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {own} (×2)")]);
+    assert_eq!(
+        checked(&rigid.warnings),
+        [format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {own}{REBUILD_FACES} (×2)")]
+    );
     let scaled = step_import(&with_scaled_instance(&fails, (10.0, 10.0, 10.0))).unwrap();
     assert_eq!(scaled.bodies.len(), 2, "{:?}", scaled.warnings);
     assert!((z_extent(&scaled.bodies[1].body) - 100.0).abs() < 1e-9);
     let large = crate::validation::failing_check(&scaled.bodies[1].body).unwrap().into_failure().expect("scaled, it still fails");
-    let mut want = vec![format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {own}"), format!("{label}{large}")];
+    let mut want = vec![
+        format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {own}{REBUILD_FACES}"),
+        format!("{label}{large}{REBUILD_FACES}"),
+    ];
     want.sort();
     assert_eq!(checked(&scaled.warnings), want);
 }

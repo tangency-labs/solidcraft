@@ -833,11 +833,13 @@ enum Next {
 /// `load_checked` with the command's input options. `next` is what the caller does first. With the
 /// session, what came out differently in its design ([`note_rebuilt_differently`]).
 fn load_with(path: &str, options: InputOptions, next: Next) -> Result<(Session, Vec<String>), String> {
-    let (mut s, other_build) = read_input(path, options)?;
+    let (mut s, other_build, said) = read_input(path, options)?;
     settle_import_checks_before(&mut s, next);
     // The reader's own warnings stopped the load in `read_input`. SMLib's check of the parts
-    // ends only here, after the read: a part it fails or healed is an import warning too.
-    if options.fail_on_import_warnings && is_import_file(path) && print_import_check_warnings(path, &s) {
+    // ends only here, after the read: a part it fails is said with or without the option, and
+    // with it a part it healed is an import warning too.
+    let warned = is_import_file(path) && print_import_check_warnings(path, &s, &said, options.fail_on_import_warnings);
+    if warned && options.fail_on_import_warnings {
         return Err(import_warnings_stop(path));
     }
     // After the checks: a part one healed is another body, and the one the command goes on with.
@@ -882,7 +884,7 @@ fn read_session(
     check: solidcraft_engine::schema::ParamCheck,
     validation: solidcraft_engine::kernel::Validation,
 ) -> Result<Session, String> {
-    read_input(path, InputOptions { check, validation, fail_on_import_warnings: false }).map(|(s, _)| s)
+    read_input(path, InputOptions { check, validation, fail_on_import_warnings: false }).map(|(s, ..)| s)
 }
 
 /// Say on stderr, one line each, what came out differently in the design `s` as this build
@@ -912,11 +914,11 @@ fn report_rebuilt_differently(out: &mut Value, differs: &[String]) {
 
 /// The session the input file at `path` gives, and the model another build saved in it, which the
 /// session does not use: `None` for a file without one, such as one this build saved, a signed one
-/// or plain JSON.
+/// or plain JSON. Last, the import warnings it printed.
 fn read_input(
     path: &str,
     InputOptions { check, validation, fail_on_import_warnings }: InputOptions,
-) -> Result<(Session, Option<solidcraft_engine::doc::SavedModel>), String> {
+) -> Result<(Session, Option<solidcraft_engine::doc::SavedModel>, Vec<String>), String> {
     // Designs with a newer format or cyclic links still open. Keep stdout for the caller.
     let warn = |warning: &str| solidcraft_engine::note!("{path}: warning: {warning}");
     let mut s = Session::default();
@@ -931,7 +933,8 @@ fn read_input(
         if warned && fail_on_import_warnings {
             return Err(import_warnings_stop(path));
         }
-        return Ok((s, None));
+        let said = opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        return Ok((s, None, said));
     }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
     if solidcraft_engine::io::is_design_container(&bytes) {
@@ -946,7 +949,7 @@ fn read_input(
         // was read from the file, on the command line as in the window (#30605).
         session.disk = solidcraft_engine::io::design_lock::stamp(path);
         session.param_check = check;
-        return Ok((session, solidcraft_engine::io::read_stale_model(&bytes)));
+        return Ok((session, solidcraft_engine::io::read_stale_model(&bytes), Vec::new()));
     }
     if says_design(&bytes).map_err(|e| format!("{path}: {e}"))? {
         s.set_answers_import_checks(false);
@@ -959,7 +962,7 @@ fn read_input(
         let script = script_of(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?;
         run_script_warning(&mut s, path, &script)?;
     }
-    Ok((s, None))
+    Ok((s, None, Vec::new()))
 }
 
 /// The command script `v` is: itself, or the script an oracle recipe (`features`, no `commands`)
@@ -1003,14 +1006,16 @@ fn print_file_warnings(path: &str, reply: &Value) -> bool {
 }
 
 /// What the imports' checks found once they ended, on stderr as the reader's own warnings are
-/// ([`print_file_warnings`]): each part that needs repair or was repaired. `doc.open`'s reply
-/// holds none of this, for a file it read as for an import reused from an earlier run. Returns
-/// whether there was one.
-fn print_import_check_warnings(path: &str, s: &Session) -> bool {
+/// ([`print_file_warnings`]): each part that needs repair and, with `repaired`, each that was
+/// repaired, but none the reader `said` already. [`read_input`] leaves this out of `doc.open`'s
+/// reply, for a file it read as for an import reused from an earlier run. Returns whether there
+/// was one.
+fn print_import_check_warnings(path: &str, s: &Session, said: &[String], repaired: bool) -> bool {
     use solidcraft_engine::kernel::IssueKind;
     let mut warned = false;
     for report in s.model.results.iter().filter_map(|r| r.import_report.as_ref()) {
-        for issue in report.current().issues.iter().filter(|issue| matches!(issue.kind, IssueKind::NeedsRepair | IssueKind::Repaired)) {
+        let told = |kind: IssueKind| kind == IssueKind::NeedsRepair || (repaired && kind == IssueKind::Repaired);
+        for issue in report.current().issues.iter().filter(|issue| told(issue.kind) && !said.contains(&issue.detail)) {
             solidcraft_engine::note!("{path}: warning: {}", issue.detail);
             warned = true;
         }
@@ -3373,7 +3378,11 @@ mod tests {
             };
             end(kind.map(found).into_iter().collect());
             super::settle_import_checks(&mut s);
-            assert_eq!(super::print_import_check_warnings(&file, &s), kind.is_some(), "{kind:?}");
+            assert_eq!(super::print_import_check_warnings(&file, &s, &[], true), kind.is_some(), "{kind:?}");
+            // Without the option only a part that needs repair is said, and not twice.
+            let needs_repair = kind == Some(IssueKind::NeedsRepair);
+            assert_eq!(super::print_import_check_warnings(&file, &s, &[], false), needs_repair, "{kind:?}");
+            assert!(!super::print_import_check_warnings(&file, &s, &["solid 'Box': found".to_string()], true), "{kind:?}");
         }
     }
 

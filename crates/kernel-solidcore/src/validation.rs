@@ -529,6 +529,15 @@ fn matches_named_test(name: &str, list: &[&str]) -> bool {
     list.iter().any(|t| name.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
 }
 
+/// The test of an edge's tolerance against the body's: it fails an edge that lies too far off its
+/// faces for the part.
+const EDGE_TOLERANCE_TESTS: &[&str] = &["SmBrep::Test #59 Tolerance"];
+
+/// Whether `failure` refuses the body for the tolerance of an edge ([`EDGE_TOLERANCE_TESTS`]).
+pub(crate) fn fails_edge_tolerance(failure: &CheckFailure) -> bool {
+    failure.tests.iter().any(|t| matches_named_test(&t.name, EDGE_TOLERANCE_TESTS))
+}
+
 /// Whether `failure` fails a test that makes the body unusable: one that is neither a warning
 /// about a curve's shape ([`WARNING_TESTS`]) nor about how a curve is stored ([`STORAGE_TESTS`]).
 /// Those alone leave a valid edge (a boolean takes a part that comes in with them), so a body

@@ -199,10 +199,10 @@ pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
 /// is measured at the samples, as before, as a vertex past [`VERTEX_GROWTH_RATIO`] keeps its
 /// tolerance.
 pub(crate) const EDGE_GROWTH_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
-/// The gap, in body tolerances, from which the record check refuses an edge off its face: the
-/// check takes no edge tolerance of `LARGE_SMALL_SIZE_RATIO` times the body's or more (`SmBrep`
-/// Test #59), and the reader gives such an edge [`pcurve::SURFACE_GAP_MARGIN`] times its gap.
-pub(crate) const REFUSED_GAP_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO / pcurve::SURFACE_GAP_MARGIN;
+/// The gap, in body tolerances, from which an edge's tolerance passes what the record check allows
+/// where the reader gives it [`pcurve::SURFACE_GAP_MARGIN`] times its gap: the check takes no edge
+/// tolerance of `LARGE_SMALL_SIZE_RATIO` times the body's or more (`SmBrep` Test #59).
+const REFUSED_GAP_RATIO: f64 = solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO / pcurve::SURFACE_GAP_MARGIN;
 
 /// An edge's record tolerance over its gap once the kernel attaches a trim to it: twice the
 /// trim's distance as the kernel holds it (`trim_raise_distance`), which is half the record's.
@@ -1193,8 +1193,8 @@ impl<'t> Assembly<'t> {
     /// that the check takes it as read and refuses it once the kernel attaches a trim, which
     /// raises it ([`TRIMMED_GAP_FACTOR`]; tangency-labs/solidcraft#38418). That is from a quarter to
     /// a third of `LARGE_SMALL_SIZE_RATIO` times the file's tolerance, so the body's grows by about a
-    /// third at most. From [`REFUSED_GAP_RATIO`] on the note asks for a better file, and the body
-    /// keeps the file's. So it does where the raised edge would pass [`MAX_TOLERANCE`], the most a
+    /// third at most. From [`REFUSED_GAP_RATIO`] on a body that much coarser would not help, and it
+    /// keeps the file's tolerance. So it does where the raised edge would pass [`MAX_TOLERANCE`], the most a
     /// record may hold: a coarser body can't help there, and steps that work at the file's tolerance
     /// were refused. In a file that states 0.001 mm the range starts at that very gap, 0.25 mm.
     ///
@@ -1211,9 +1211,8 @@ impl<'t> Assembly<'t> {
     }
 
     /// What the body's notes say of the edges off their faces' surfaces: how many, the largest gap
-    /// and where that edge runs. From a gap of [`REFUSED_GAP_RATIO`] times the body's tolerance on,
-    /// the tolerance the reader gives the edge is one the check refuses: the faces themselves have
-    /// to be put right, and the note says so.
+    /// and where that edge runs. It does not say whether the part can be modelled on: the largest
+    /// gap may be a proved upper bound, and only the check of the finished body decides (#37379).
     fn raised_edges_note(&self) -> Option<String> {
         // The first edge of the largest gap.
         let (&worst, &most) = self.raised_edges.iter().reduce(|a, b| if b.1 > a.1 { b } else { a })?;
@@ -1222,20 +1221,11 @@ impl<'t> Assembly<'t> {
             let [a, b] = e.vertices;
             Some(format!(", the edge from ({}) to ({})", at(a)?, at(b)?))
         });
-        let mut note = format!(
+        Some(format!(
             "{} edges lie off their faces' surfaces (up to {most:.3e} mm{}): their tolerances cover the gaps",
             self.raised_edges.len(),
             place.unwrap_or_default()
-        );
-        let limit = REFUSED_GAP_RATIO * self.tol;
-        let past = self.raised_edges.values().filter(|&&gap| gap >= limit).count();
-        if past > 0 {
-            note += &format!(
-                "; {past} of them by {limit:.2e} mm or more, too far for a part accurate to {} mm: in the program that made the file, rebuild the faces there so that they meet, then export it again",
-                self.tol
-            );
-        }
-        Some(note)
+        ))
     }
 
     /// The edges and vertices of `bound` hold `deviation` (mm): how far, as their producer states

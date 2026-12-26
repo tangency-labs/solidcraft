@@ -9651,17 +9651,17 @@ fn vertices_shared_by_raised_boundary_edges_hold_the_larger_tolerance() {
 
 /// #19756: the note on edges off their faces gives the gap itself, not the tolerance that covers
 /// it with a margin, and where the widest is. The kernel's check takes no edge tolerance of 1000
-/// times the body's or more (`LARGE_SMALL_SIZE_RATIO`), and the import gives an edge off a plane
-/// three times its gap (`SURFACE_GAP_MARGIN`), so in a file that states 1e-5 mm the check refuses
-/// from a gap of 1000 / 3 x 1e-5 = 0.0033333 mm. From there the note says what to change in the
-/// file. 0.0033 mm is just below (tolerance 0.0099 mm, under the limit of 0.01) and 0.00337 mm
-/// just above (0.01011 mm). 5e-6 mm is under the stated 1e-5 mm and noted all the same, as three
-/// times it is over: the note must not say that the gap is more than the file states. The plane
-/// of the block's wall at x = 10 stands the whole gap off the wall's four edges.
+/// times the body's or more (`LARGE_SMALL_SIZE_RATIO`), and the record has three times the gap
+/// (`SURFACE_GAP_MARGIN`), so in a file that states 1e-5 mm the check refuses it from a gap of
+/// 1000 / 3 x 1e-5 = 0.0033333 mm: 0.0033 mm is just below (tolerance 0.0099 mm, under the limit
+/// of 0.01) and 0.00337 mm just above (0.01011 mm). The note says the same on both sides: that a
+/// part is refused, and what to do then, is for the check's caller to say (#37379). 5e-6 mm is
+/// under the stated 1e-5 mm and noted all the same, as three times it is over: the note must not
+/// say that the gap is more than the file states. The plane of the block's wall at x = 10 stands
+/// the whole gap off the wall's four edges.
 #[test]
-fn the_note_on_edges_off_their_faces_gives_the_gap_and_says_what_to_change() {
+fn the_note_on_edges_off_their_faces_gives_the_gap_and_leaves_the_verdict_to_the_check() {
     let relative = "Edge tolerance relative to brep tolerance";
-    let advice = "rebuild the faces there so that they meet, then export it again";
     for (off, held) in [(5e-6, true), (7.5e-5, true), (0.0033, true), (0.00337, false), (0.02, false)] {
         let s = one_solid(&block_with_a_wall_at(10.0 + off, [0.0; 4], [false; 4], false));
         let note = s.notes.iter().find(|n| n.contains("edges lie off their faces' surfaces")).unwrap_or_else(|| panic!("{off}: {:?}", s.notes));
@@ -9669,9 +9669,7 @@ fn the_note_on_edges_off_their_faces_gives_the_gap_and_says_what_to_change() {
         let gap: f64 = note.split("(up to ").nth(1).and_then(|t| t.split(" mm").next()).unwrap().parse().unwrap();
         assert!(gap >= off * 0.999 && gap <= off * 1.01, "the gap of {off} mm, not its tolerance: {note}");
         assert!(note.contains("the edge from (10.000, 0.000, 0.000) to (10.000, 10.000, 0.000)"), "an edge of the wall: {note}");
-        assert_eq!(note.contains(advice), !held, "{note}");
-        assert_eq!(note.contains("; 4 of them by 3.33e-3 mm or more, too far for a part accurate to 0.00001 mm"), !held, "{note}");
-        // The advice is given where the kernel's check refuses the edges, and only there.
+        assert!(note.ends_with("): their tolerances cover the gaps"), "no verdict on the part: {note}");
         let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
         let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
         assert!(!held || check.is_valid(), "{off}: {check}");
