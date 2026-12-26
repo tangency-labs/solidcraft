@@ -1988,6 +1988,29 @@ fn split_from_before(
     }
 }
 
+/// What a pass again asks of the `pieces` of `p`'s edges, each edge's of its radius in `radii`:
+/// the pieces, their radii and their turns.
+fn pieces_asked(
+    pieces: &[Vec<EdgeId>],
+    radii: &[f64],
+    p: &Pass<'_>,
+) -> (Vec<EdgeId>, Vec<f64>, Vec<(EdgeId, EdgeEndTurns)>) {
+    let mut edges = Vec::new();
+    let mut sizes = Vec::new();
+    let mut turns = Vec::new();
+    for ((each, &radius), &e) in pieces.iter().zip(radii).zip(p.edges) {
+        let turn = p.edge_turns.iter().find(|(x, _)| *x == e).map(|&(_, t)| t);
+        for &piece in each {
+            edges.push(piece);
+            sizes.push(radius);
+            if let Some(t) = turn {
+                turns.push((piece, t));
+            }
+        }
+    }
+    (edges, sizes, turns)
+}
+
 /// The pass `p`, a constant round, run again with each of its edges split where its ball's
 /// contact crosses a tangent seam of the faces it rolls on
 /// ([`solidcore::blend::contact_crossings`]): a vertex on the edge there, no geometry changed.
@@ -2020,19 +2043,7 @@ fn pass_split_at_contact_crossings(
             if pieces.iter().all(|each| each.len() < 2) {
                 return Ok(None);
             }
-            let mut edges = Vec::new();
-            let mut sizes = Vec::new();
-            let mut turns = Vec::new();
-            for ((each, &radius), &e) in pieces.iter().zip(radii).zip(p.edges) {
-                let turn = p.edge_turns.iter().find(|(x, _)| *x == e).map(|&(_, t)| t);
-                for &piece in each {
-                    edges.push(piece);
-                    sizes.push(radius);
-                    if let Some(t) = turn {
-                        turns.push((piece, t));
-                    }
-                }
-            }
+            let (edges, sizes, turns) = pieces_asked(&pieces, radii, p);
             let again = Pass {
                 edges: &edges,
                 section: Section::Round(&sizes),
