@@ -637,6 +637,46 @@ fn a_view_of_many_lines_draws_as_its_snapshot() {
     assert!(ours.records() > 20 && same_within(ours, &snapped.groups[0], 1e-9), "{ours:?} {:?}", snapped.groups[0]);
 }
 
+/// A hole seen at an angle takes about as many of its sheet's records as one seen face on (#38735): the
+/// isometric view of a 150 mm sheet with 21 x 21 holes 5 across, 7 apart, keeps each rim as curves.
+/// Cut into chords, as its snapshot still gives it, a hole is about 88 records. Each stroke starts and
+/// ends where its chords do, and runs through every corner of them.
+#[test]
+fn a_perforated_sheets_tilted_holes_stay_curves_on_its_drawing() {
+    const HOLES: usize = 21 * 21;
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": 1.5, "bend_radius": 2, "k_factor": 0.44, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [150, 0], [150, 150], [0, 150]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "P"}));
+    run(&mut s, "sheet.perforate", json!({"diameter": 5, "pitch": 7, "margin": 2, "pattern": "square", "body": "Body1", "cut": "model"}));
+    let p = json!({"view": "iso_front_right", "scale": "1:1", "position_mm": [200.0, 150.0], "scene": true});
+    let snapped: Scene = serde_json::from_value(run(&mut s, "drawing.view.snapshot", p)["scene"].clone()).unwrap();
+    let chords = &snapped.groups[0];
+    assert!(chords.records() > 60 * HOLES, "{}", chords.records());
+
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let p = json!({"sheet": ids::encode(sheet), "view": "iso_front_right", "scale": "1:1", "position_mm": [200.0, 150.0]});
+    let view = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let state = scene.views.iter().find(|v| v.view == view).unwrap();
+    assert_eq!(state.status, Status::Drawn, "{state:?}");
+    let ours = scene.scene.groups.iter().find(|g| g.object == view).unwrap();
+    // At most four strokes a hole, each at most three segments and itself.
+    assert!(ours.records() < 16 * HOLES + 100, "{} records", ours.records());
+    assert_eq!(ours.items.len(), chords.items.len());
+    for (curve, chord) in ours.items.iter().zip(&chords.items).take(100) {
+        let ((curve, ..), (chord, ..)) = (stroke_path(curve), stroke_path(chord));
+        assert!(curve[0].start().dist(chord[0].start()) < 1e-9 && curve.last().unwrap().end().dist(chord.last().unwrap().end()) < 1e-9);
+        for corner in chord.iter().map(Seg2::start) {
+            let off = curve.iter().map(|seg| seg.distance_to(corner)).fold(f64::INFINITY, f64::min);
+            assert!(off < 1e-6, "{corner:?} is {off} off {curve:?}");
+        }
+    }
+}
+
 /// A sheet's title block is drawn last, over its views, as its layout draws it, the sheet its
 /// object, and the command's reply still matches its schema. Taking it away is a new scene from the
 /// provider, and projects no view again.

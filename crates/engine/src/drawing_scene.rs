@@ -118,7 +118,7 @@ use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
     CHORD_MM, Choice, DrawnView, KeptKind, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles,
-    Unmeasured, ViewSessions, copy_for, drawn_view, paper_lines,
+    Unmeasured, ViewSessions, copy_for, drawn_view, paper_lines, sheet_lines,
 };
 use crate::occurrences::DesignHidden;
 use crate::params::bad;
@@ -2011,7 +2011,10 @@ fn draw(
     });
     match lines {
         Ok((lines, rect, hatched, phantom, outlines)) => {
-            let (mut group, mut drew) = paper_lines(&lines, id, view.line_group.value);
+            // A detail's window and a view's breaks cut each segment by itself, and take its chords.
+            let cut_up = view.detail.is_some() || view.breaks.is_some();
+            let (mut group, mut drew) =
+                if cut_up { paper_lines(&lines, id, view.line_group.value) } else { sheet_lines(&lines, id, view.line_group.value) };
             // These edges bound the hatched material but have no surviving model edge to pick.
             drew.extend(std::iter::repeat_n(None, outlines.len()));
             group.items.extend(outlines);

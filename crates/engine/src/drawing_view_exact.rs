@@ -29,7 +29,7 @@ use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
-use super::lines::{LineRequest, Piece, ViewLine, continues, flatten_paper_arc, joined_sweep, on_arc, paper_arc_fits, within};
+use super::lines::{LineRequest, Piece, ViewLine, continues, flatten_paper_arc, joined_sweep, on_arc, paper_arc_fits, paper_conic_fits, within};
 use super::{SectionEdges, ShownSet};
 use crate::mesh_lines::{self, Index, KeptMeshes, Placed, Scene, Stage};
 
@@ -757,7 +757,8 @@ impl Calls<'_> {
                 };
                 for (run, chorded) in runs {
                     let (path, accuracy) = on_paper(&run, piece.accuracy, self.frame, self.request.chord_mm, chorded);
-                    pieces.push(Piece { visibility, path, accuracy });
+                    let curves = curves_on_paper(&run, self.frame, self.request.chord_mm, path.len());
+                    pieces.push(Piece { visibility, path, curves, accuracy });
                 }
             }
             if !pieces.is_empty() {
@@ -1168,6 +1169,24 @@ fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord
         }
     };
     (path, accuracy)
+}
+
+/// The path [`on_paper`] makes of `geometry`, in `chords` segments, with each conic it cuts into chords
+/// left whole when the sheet takes it: `None` when that takes no fewer segments.
+fn curves_on_paper(geometry: &[Seg2], frame: &ViewFrame, chord: f64, chords: usize) -> Option<Vec<Seg2>> {
+    if chords <= geometry.len() || !geometry.iter().any(|seg| matches!(seg, Seg2::Conic { .. })) {
+        return None;
+    }
+    let mut path: Vec<Seg2> = Vec::with_capacity(geometry.len());
+    for seg in geometry {
+        // Its accuracy is said with its chords: only its segments count here.
+        let (own, _) = on_paper(std::slice::from_ref(seg), CurveAccuracy::Analytic, frame, chord, false);
+        match frame.seg_to_paper(seg) {
+            conic @ Seg2::Conic { .. } if own.len() > 2 && paper_conic_fits(&conic) => path.push(conic),
+            _ => own.into_iter().for_each(|seg| joined(&mut path, seg)),
+        }
+    }
+    (path.len() < chords).then_some(path)
 }
 
 /// `seg` added to the end of `path`, joined to the arc before it when it goes on along its circle.
@@ -1648,6 +1667,31 @@ mod tests {
             assert!(near <= 0.01 + 1e-12, "{p:?} is {near} off");
         }
         assert!(!chords(ellipse, 1e-12, 0, &mut Vec::new()));
+    }
+
+    /// Two quarters of an ellipse stay the two conics they are beside their chords (#38735); a circle,
+    /// which is one arc already, and a conic its chord already draws, gain nothing.
+    #[test]
+    fn a_tilted_circles_chords_come_with_its_curves() {
+        let basis = solidcraft_geom::drawing_view::NamedView::Front.basis();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+        let half = |ry: f64, w: f64| {
+            let (right, top, left) = (Vec2::new(30.0, 0.0), Vec2::new(0.0, ry), Vec2::new(-30.0, 0.0));
+            [Seg2::Conic { a: right, apex: Vec2::new(30.0, ry), b: top, w }, Seg2::Conic { a: top, apex: Vec2::new(-30.0, ry), b: left, w }]
+        };
+        let curves = |geometry: &[Seg2]| {
+            let (path, _) = on_paper(geometry, CurveAccuracy::Analytic, &frame, 0.01, false);
+            (path.len(), curves_on_paper(geometry, &frame, 0.01, path.len()))
+        };
+        let ellipse = half(10.0, FRAC_1_SQRT_2);
+        let (chords, kept) = curves(&ellipse);
+        assert!(chords > 16, "{chords}");
+        let kept = kept.unwrap();
+        assert_eq!(kept, ellipse.map(|seg| frame.seg_to_paper(&seg)));
+        assert!(solidcraft_geom::paper::check_path(&kept, false).is_ok());
+        assert_eq!(curves(&half(30.0, FRAC_1_SQRT_2)), (1, None));
+        let flat = Seg2::Conic { a: Vec2::ZERO, apex: Vec2::new(3.0, 1e-3), b: Vec2::new(6.0, 0.0), w: 0.9 };
+        assert_eq!(curves(&[flat]), (1, None));
     }
 
     /// The quarters of one circle join into one arc, up to a whole turn; an arc of another circle,
