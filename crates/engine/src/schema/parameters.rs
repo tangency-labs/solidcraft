@@ -623,6 +623,15 @@ pub struct ParamChanged {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// One line for each assembly joint (mate) that held before the change and no longer does:
+    /// its name, the occurrences it joins and how far off it is, in the design's length unit.
+    /// The change itself is kept. Left out when every joint still holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mate_warnings: Vec<String>,
+    /// The sketch constraints and dimensions that were on copies a sketch pattern no longer makes
+    /// after the change: they went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<super::sketch_modify::LostWithCopy>,
 }
 
 /// The shapes of a `parameters.change` reply.
@@ -1135,6 +1144,11 @@ pub struct ParamImportResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// One line for each assembly joint (mate) that held before the import and no longer does:
+    /// its name, the occurrences it joins and how far off it is, in the design's length unit.
+    /// The import itself is kept. Left out when every joint still holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mate_warnings: Vec<String>,
 }
 
 /// What `expr.evaluate` takes, as the handler reads it: see [`ExprEvaluateParams`].

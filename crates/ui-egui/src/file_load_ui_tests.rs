@@ -418,7 +418,7 @@ fn reloading_a_point_cloud_runs_off_the_window_thread() {
     assert_eq!(points(&h.app), 3);
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Reload Point Cloud done"));
     // The open card folds its edits from here on, so an edit does not take the reload with it.
-    assert_eq!(h.app.tree.cloud_panel.as_ref().map(|p| p.depth), Some(h.app.session.undo.len()));
+    assert!(h.app.tree.cloud_panel.as_ref().is_some_and(|p| p.start.first_step(&h.app.session.undo).is_none()));
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(points(&h.app), 2);
 
@@ -1977,6 +1977,45 @@ fn an_opened_files_import_warnings_are_said_on_the_web_as_on_the_desktop() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(desktop.app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((warned.as_str(), false)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The status line has room for the first warning only: the others are read in Messages, after
+/// a web or desktop open and after a drawing goes into a sketch.
+#[test]
+fn every_import_warning_is_kept_in_messages() {
+    let dir = scratch("every-warning");
+    let path = dir.join("triangle.obj");
+    std::fs::write(&path, "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 1 nope 2\nf 1 2 3\nl 1 2\n").unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let second = "1 line (l) element(s) are not faces and were left out";
+    let kept = |w: &Win, text: &str| w.app.messages.iter().any(|m| m.text == text);
+    let units = json!({"units": "mm"});
+
+    let mut web = Win::new();
+    web.app.open_path_with(&path, units.as_object().unwrap()).unwrap();
+    assert!(kept(&web, second), "web open");
+
+    let mut desktop = Win::new();
+    desktop.app.open_path_async_with_options(&path, units);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while desktop.app.file_load.busy() || desktop.app.session.model.state().bodies.is_empty() {
+        desktop.frame(vec![]);
+        assert!(std::time::Instant::now() < deadline, "the open finishes");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(kept(&desktop, second), "desktop open");
+
+    let svg = concat!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20mm\" height=\"20mm\" viewBox=\"0 0 20 20\">",
+        "<rect width=\"5\" height=\"5\"/><image width=\"1\" height=\"1\" href=\"p.png\"/><use href=\"#nothing\"/></svg>"
+    );
+    let drawing = dir.join("drawing.svg");
+    std::fs::write(&drawing, svg).unwrap();
+    let mut sketch = Win::new();
+    sketch.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    sketch.app.run("sketch.insert_svg", json!({"path": drawing.to_string_lossy()})).unwrap();
+    assert!(kept(&sketch, "1 <use> element(s) point at an id the file does not hold and were left out"), "sketch.insert_svg");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

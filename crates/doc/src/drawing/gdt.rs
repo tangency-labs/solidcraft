@@ -3,9 +3,14 @@
 //!
 //! - **What it controls** ([`Controls`]): a line of a view's model, saved by name as a dimension's
 //!   reference is: an edge (a face seen edge-on is drawn by one), or the outline of a curved face (a
-//!   cylinder seen side on); or a size dimension of the drawing, whose feature of size it controls.
-//!   An edge or an outline is a surface; a size dimension is a derived feature of size. That is the
-//!   only thing that decides [`gdt::Feature`], so the frame's grammar follows its pick.
+//!   cylinder seen side on); or a size dimension of the drawing, whose feature of size it controls;
+//!   or the axis of a whole round hole or boss, picked by its rim or its wall (#35507).
+//!   An edge or an outline is a surface; a size dimension and an axis are derived features of size,
+//!   except that runout on a diameter dimension ([`is_diameter`]) controls the surface of revolution
+//!   the diameter measures (#35504). That is the only thing that decides [`gdt::Feature`], so the
+//!   frame's grammar follows its pick.
+//!   A frame takes an axis only for position or concentricity ([`axis_takes`]); a datum feature
+//!   takes none.
 //! - **The place** is on paper, in millimetres from its view's centre, as a balloon's is: it moves
 //!   with the view, not with the model. A frame's place is its lower-left corner; a datum's is the
 //!   middle of its box's lower side, where the leader to its triangle starts.
@@ -63,15 +68,66 @@ pub enum Controls {
     /// A size dimension of the same view: its feature of size. A frame sits by the dimension with no
     /// leader of its own; a datum's triangle goes on the dimension line.
     Dimension(#[serde(with = "crate::ids")] u64),
+    /// The axis of a whole round hole or boss, picked by a rim or its wall: its derived feature of
+    /// size, as its size dimension's is, with the leader of the edge or outline it was picked by.
+    /// Frames only ([`axis_takes`]).
+    Axis(AxisPick),
 }
+
+/// What an axis was picked by: a rim of its hole or boss, or the outline of its wall, each with its
+/// leader as [`Controls::Edge`] and [`Controls::Face`] have it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AxisPick {
+    Edge {
+        edge: ModelEdge,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        along: Option<f64>,
+    },
+    Face {
+        face: ModelFace,
+        end: [f64; 2],
+    },
+}
+
+/// Whether a frame of `characteristic` takes a hole's or boss's axis: position, and concentricity
+/// (ISO's coaxiality), which control a derived feature of size and no surface. Symmetry controls a
+/// median plane, not an axis; orientation and straightness also control the surface the same pick
+/// shows, so those stay on its size dimension.
+pub fn axis_takes(characteristic: Characteristic) -> bool {
+    matches!(characteristic, Characteristic::Position | Characteristic::Concentricity)
+}
+
+/// Why a frame refuses an axis for its characteristic ([`axis_takes`]).
+pub const AXIS_TAKES_ONLY: &str = "a hole's or boss's axis takes position or concentricity only";
 
 impl Controls {
     /// The model reference it keeps, if it keeps one.
     pub fn reference(&self) -> Option<Reference<'_>> {
         match self {
-            Controls::Edge { edge, .. } => Some(Reference::Edge(edge)),
-            Controls::Face { face, .. } => Some(Reference::Face(face)),
+            Controls::Edge { edge, .. } | Controls::Axis(AxisPick::Edge { edge, .. }) => Some(Reference::Edge(edge)),
+            Controls::Face { face, .. } | Controls::Axis(AxisPick::Face { face, .. }) => Some(Reference::Face(face)),
             Controls::Dimension(_) => None,
+        }
+    }
+
+    /// The edge or outline it was picked by, read as that surface: an axis's own pick, anything
+    /// else as it is.
+    pub fn surface(&self) -> Controls {
+        match self {
+            Controls::Axis(AxisPick::Edge { edge, along }) => Controls::Edge { edge: edge.clone(), along: *along },
+            Controls::Axis(AxisPick::Face { face, end }) => Controls::Face { face: face.clone(), end: *end },
+            other => other.clone(),
+        }
+    }
+
+    /// The axis an edge or an outline picks, if it is a rim or the wall of a whole round hole or
+    /// boss (the caller checks that, [`Document::whole_round`]); anything else as it is.
+    pub fn axis(&self) -> Controls {
+        match self {
+            Controls::Edge { edge, along } => Controls::Axis(AxisPick::Edge { edge: edge.clone(), along: *along }),
+            Controls::Face { face, end } => Controls::Axis(AxisPick::Face { face: face.clone(), end: *end }),
+            other => other.clone(),
         }
     }
 
@@ -83,10 +139,13 @@ impl Controls {
         }
     }
 
-    /// What its grammar treats it as: a surface, or a size dimension's derived feature of size.
+    /// What its grammar treats it as without looking at its dimension's kind: a surface, an axis's
+    /// derived feature of size, or a dimension's size, taken as a diameter.
+    /// [`Drawing::controlled_feature`] looks at the kind.
     pub fn feature(&self) -> Feature {
         match self {
-            Controls::Dimension(_) => Feature::DerivedFeatureOfSize,
+            Controls::Dimension(_) => Feature::DiameterOfSize,
+            Controls::Axis(_) => Feature::DerivedFeatureOfSize,
             Controls::Edge { .. } | Controls::Face { .. } => Feature::Surface,
         }
     }
@@ -96,6 +155,13 @@ impl Controls {
 /// sets of dimensions do not.
 pub fn is_size(kind: &DimensionKind) -> bool {
     !matches!(kind, DimensionKind::Angle { .. } | DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. })
+}
+
+/// Whether a dimension of `kind` gives the diameter of a cylinder or of a circular edge: the sizes a
+/// runout frame can sit at. A radius, a length, a sphere's or a cone's size and a cut-out of a flat
+/// pattern do not.
+pub fn is_diameter(kind: &DimensionKind) -> bool {
+    matches!(kind, DimensionKind::Cylinder { .. } | DimensionKind::Radial { diameter: true, .. })
 }
 
 /// One feature control frame on a view.
@@ -124,7 +190,23 @@ impl Record for FeatureFrame {
 }
 
 impl FeatureFrame {
-    /// The frame as [`gdt`] reads it, in `standard`.
+    /// Why the frame's grammar refuses it in `standard`, if it does: an axis for a characteristic
+    /// that takes none ([`axis_takes`]), then [`gdt::Frame::validate`]'s reasons. Its dimension's
+    /// kind is not looked at here: [`Drawing::check_frame`] does, so a frame whose dimension changed
+    /// is still drawn.
+    pub fn check(&self, standard: Standard) -> std::result::Result<(), String> {
+        self.check_as(self.controls.feature(), standard)
+    }
+
+    /// [`FeatureFrame::check`], with what it controls read as `feature`.
+    fn check_as(&self, feature: Feature, standard: Standard) -> std::result::Result<(), String> {
+        if matches!(self.controls, Controls::Axis(_)) && !axis_takes(self.characteristic) {
+            return Err(AXIS_TAKES_ONLY.into());
+        }
+        gdt::Frame { feature, ..self.frame(standard) }.validate().map_err(|e| e.0.to_string())
+    }
+
+    /// The frame as [`gdt`] writes and draws it, in `standard`.
     pub fn frame(&self, standard: Standard) -> gdt::Frame {
         gdt::Frame {
             standard,
@@ -231,15 +313,28 @@ impl Drawing {
         self.feature_frames.iter().filter(|f| f.datums.iter().any(|d| d.identifier == letters)).map(|f| f.id).collect()
     }
 
+    /// What `controls` is to a frame's grammar: a surface, a diameter dimension, or another size (an
+    /// axis's among them).
+    pub fn controlled_feature(&self, controls: &Controls) -> Feature {
+        match controls {
+            Controls::Dimension(id) if !self.dimension(*id).is_some_and(|d| is_diameter(&d.kind)) => Feature::DerivedFeatureOfSize,
+            other => other.feature(),
+        }
+    }
+
+    /// Whether the drawing's standard and what `frame` controls allow it, and why not.
+    pub fn check_frame(&self, frame: &FeatureFrame) -> std::result::Result<(), String> {
+        frame.check_as(self.controlled_feature(&frame.controls), self.gdt_standard_in_use())
+    }
+
     /// What needs attention in the drawing's GD&T apart from lost references, in id order: frames
     /// naming a letter no datum feature has, frames whose grammar their standard or pick refuses,
     /// and datum features repeating a letter.
     pub fn gdt_findings(&self) -> Vec<Attention> {
-        let standard = self.gdt_standard_in_use();
         let mut out = Vec::new();
         for frame in &self.feature_frames {
-            if let Err(why) = frame.frame(standard).validate() {
-                out.push(Attention::InvalidFrame { frame: frame.id, why: why.0.into() });
+            if let Err(why) = self.check_frame(frame) {
+                out.push(Attention::InvalidFrame { frame: frame.id, why });
             }
             for datum in &frame.datums {
                 if self.datum_lettered(&datum.identifier).is_none() {
@@ -269,20 +364,23 @@ impl Drawing {
             })
         })?;
         self.datum_features.check(MAX_DATUM_FEATURES, "datum feature", |d| {
+            require(!matches!(d.controls, Controls::Axis(_)), || {
+                "a datum feature is on an edge, an outline or a size dimension, not an axis".into()
+            })?;
             self.check_controls(d.view, &d.controls)?;
             check_at(d.at)?;
             check_letters(&d.letters)
         })
     }
 
-    fn check_controls(&self, view: u64, controls: &Controls) -> Result<()> {
+    pub(super) fn check_controls(&self, view: u64, controls: &Controls) -> Result<()> {
         require(self.view(view).is_some(), || format!("it is on view {}, which the drawing doesn't have", ids::encode(view)))?;
         match controls {
-            Controls::Edge { edge, along } => {
+            Controls::Edge { edge, along } | Controls::Axis(AxisPick::Edge { edge, along }) => {
                 check_edge(edge)?;
                 require(along.is_none_or(|t| (0.0..=1.0).contains(&t)), || "where its leader ends along its edge is a part of it from 0 to 1".into())
             }
-            Controls::Face { face, end } => {
+            Controls::Face { face, end } | Controls::Axis(AxisPick::Face { face, end }) => {
                 check_face(face)?;
                 check_at(*end)
             }
@@ -322,6 +420,23 @@ impl Document {
                 Some(_) => (Status::Ok, None),
                 None => (Status::lost(format!("dimension {} is gone", ids::encode(*id))), None),
             },
+            // Still the rim or wall of a whole round hole or boss, never read as a surface again; then
+            // where its leader ends, as its pick's. A rim a later change splits is still that axis,
+            // but has no one place along it: ambiguous, as a split edge is for a balloon, until it is
+            // picked again.
+            Controls::Axis(pick) => {
+                let reference = match pick {
+                    AxisPick::Edge { edge, .. } => Reference::Edge(edge),
+                    AxisPick::Face { face, .. } => Reference::Face(face),
+                };
+                match self.whole_round(model, reference) {
+                    Ok(()) => match pick {
+                        AxisPick::Edge { edge, along } => self.edge_along(model, edge, *along),
+                        AxisPick::Face { .. } => (Status::Ok, None),
+                    },
+                    Err(status) => (status, None),
+                }
+            }
         }
     }
 }
@@ -378,7 +493,7 @@ pub fn choices(standard: Standard, feature: Feature, characteristic: Characteris
     Choices { characteristics, diameter, material, projected, datums, needs_datum }
 }
 
-fn check_at([x, y]: [f64; 2]) -> Result<()> {
+pub(super) fn check_at([x, y]: [f64; 2]) -> Result<()> {
     require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))
 }
 

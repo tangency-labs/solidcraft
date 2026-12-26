@@ -80,6 +80,29 @@ or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
 This applies to a positional input file or `--in`. Imports inside scripts keep
 their normal behavior.
 
+## A design another build saved
+
+A design file usually keeps the model it was saved with. When another build of SolidCraft computed that
+model (another version that builds designs in another way, or the same version on another operating
+system), `run`, `eval` and the other commands that read a design rebuild it, and go on with the rebuilt bodies.
+(The app, and a `doc.open` step in a script, keep a body as it was saved when its rebuild differs,
+except one from a linked design.) When a body came out differently, stderr has a line for it: what
+differs, both volumes, and that the rebuilt body is used. Nothing is compared when the file keeps no
+model, is signed, or keeps a model that this build takes as its own.
+
+```text
+part.sc: warning: L came out differently when this version of SolidCraft rebuilt the design (…; volume 337166.154 mm³ saved, 337190.318 mm³ rebuilt): the rebuilt body is used
+```
+
+Press-in hardware in a sheet metal body that came out the same has a line of its own when its length
+changed, such as a stud's or a standoff's. That line gives both lengths instead of volumes, and ends with
+"it is shown as rebuilt".
+
+The JSON report of `run` and `eval` has the same lines in `rebuilt_differently`, a list that is there
+only when something differs. When `run --results` prints a plain list of results (without `--timings` or
+`--profile`, and with no failed step), the list has no room for it: read stderr there. The exit status
+stays the same.
+
 ## A step that fails
 
 A script stops at its first step that fails, and `solidcraft-cli run` exits with 1 without

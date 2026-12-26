@@ -41,22 +41,29 @@
 //! `ClosureTraversal` (WR-584). Its `std::unordered_map` side table becomes a vector indexed by face-use
 //! arena slot (lookups only, as the fork; no iteration).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use cad_geom::interval::Ivl;
+
+use crate::curve::curve::CurveKind;
 use crate::error::topology::TopologyFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::axis2_placement::axes_are_orthonormal;
 use crate::geom::context::{MarkLock, MarkType};
 use crate::kernel::Kernel;
-use crate::math::Vec3;
+use crate::math::{Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::crv_deviation::norm_up;
+use crate::nurbs::math::{NOW, NOZ};
 use crate::query::edge::edge_faces;
 use crate::surface::surface::p8::HeldSolveCache;
+use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face;
 use crate::topology::topology::Topology;
 use crate::topology::{
-    shell, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, ShellId, VertexId,
-    VertexuseId,
+    shell, vertex, vertexuse, Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, LoopuseId,
+    LoopuseStart, ShellId, VertexId, VertexuseId, VertexuseOwner,
 };
 
 const OP: &str = "topology::topology_traverser";
@@ -78,12 +85,111 @@ pub enum Entity {
     Shell(ShellId),
 }
 
+/// Maximum entries kept in compact sparse storage per entity kind inside [`Marks`] before
+/// promoting to arena-indexed dense storage.
+const MARKS_SPARSE_LIMIT: usize = 32;
+
+/// Per-kind mark storage inside [`Marks`]: small walks stay compact in a structure-of-arrays
+/// sparse table (avoiding ~128-byte-per-slot dense resizes up to the arena high-water mark),
+/// while larger walks promote once to arena-indexed dense storage for O(1) lookups.
+#[derive(Debug, Clone)]
+enum MarkTable {
+    Sparse {
+        keys: Vec<usize>,
+        records: Vec<Topology>,
+    },
+    Dense(Vec<Option<Topology>>),
+}
+
+impl Default for MarkTable {
+    fn default() -> Self {
+        Self::Sparse {
+            keys: Vec::new(),
+            records: Vec::new(),
+        }
+    }
+}
+
+impl MarkTable {
+    #[inline]
+    fn get(&self, i: usize) -> Option<&Topology> {
+        match self {
+            Self::Dense(table) => table.get(i)?.as_ref(),
+            Self::Sparse { keys, records } => {
+                let pos = keys.iter().position(|&k| k == i)?;
+                records.get(pos)
+            }
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_mut(&mut self, i: usize) -> Option<&mut Topology> {
+        let sparse_pos = match self {
+            Self::Dense(table) => {
+                if table.len() <= i {
+                    let min_len = i.checked_add(1)?;
+                    let new_len = min_len.max(table.len().saturating_mul(2));
+                    table.resize(new_len, None);
+                }
+                return Some(table.get_mut(i)?.get_or_insert_with(Topology::default));
+            }
+            Self::Sparse { keys, .. } => {
+                let pos = keys.iter().position(|&k| k == i);
+                if pos.is_none() && keys.len() >= MARKS_SPARSE_LIMIT {
+                    None
+                } else {
+                    Some(pos)
+                }
+            }
+        };
+        match sparse_pos {
+            Some(Some(pos)) => {
+                if let Self::Sparse { records, .. } = self {
+                    records.get_mut(pos)
+                } else {
+                    None
+                }
+            }
+            Some(None) => {
+                if let Self::Sparse { keys, records } = self {
+                    keys.push(i);
+                    records.push(Topology::default());
+                    records.last_mut()
+                } else {
+                    None
+                }
+            }
+            None => {
+                let mut dense = Vec::new();
+                if let Self::Sparse { keys, records } = self {
+                    let max_idx = keys.iter().copied().fold(i, usize::max);
+                    dense.resize(max_idx.checked_add(1)?, None);
+                    for (idx, rec) in std::mem::take(keys)
+                        .into_iter()
+                        .zip(std::mem::take(records))
+                    {
+                        if let Some(slot) = dense.get_mut(idx) {
+                            *slot = Some(rec);
+                        }
+                    }
+                }
+                *self = Self::Dense(dense);
+                if let Self::Dense(table) = self {
+                    Some(table.get_mut(i)?.get_or_insert_with(Topology::default))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// Topology mark records for one B-rep; retain across calls using the same context.
 ///
-/// One optional record per arena slot of each entity kind, as upstream keeps the
-/// record in the object: lookups are indexed, not searched.
+/// Small walks stay compact in a sparse table per entity kind, promoting once to an
+/// arena-indexed dense vector when a walk touches more than [`MARKS_SPARSE_LIMIT`] slots.
 #[derive(Debug, Clone, Default)]
-pub struct Marks([Vec<Option<Topology>>; 6]);
+pub struct Marks([MarkTable; 6]);
 
 /// Mark access shared by face traversal and a production topology record store.
 /// Implementations must retain marks across calls under the same kernel context.
@@ -105,6 +211,7 @@ impl FaceTraversalMarks for Marks {
 
 impl Marks {
     /// The kind table and arena index of `entity`.
+    #[inline]
     fn slot(entity: Entity) -> (usize, usize) {
         match entity {
             Entity::Face(x) => (0, x.index() as usize),
@@ -117,13 +224,10 @@ impl Marks {
     }
 
     /// The record of `entity`, made default first if it has none.
+    #[inline]
     fn record_mut(&mut self, entity: Entity) -> Option<&mut Topology> {
         let (kind, i) = Self::slot(entity);
-        let table = self.0.get_mut(kind)?;
-        if table.len() <= i {
-            table.resize(i + 1, None);
-        }
-        Some(table.get_mut(i)?.get_or_insert_with(Topology::default))
+        self.0.get_mut(kind)?.get_or_insert_mut(i)
     }
 
     /// Import the caller's persistent topology record before traversal.
@@ -134,22 +238,25 @@ impl Marks {
     }
 
     /// The updated topology record, including marks written before an error.
+    #[inline]
     #[must_use]
     pub fn record(&self, entity: Entity) -> Option<&Topology> {
         let (kind, i) = Self::slot(entity);
-        self.0.get(kind)?.get(i)?.as_ref()
+        self.0.get(kind)?.get(i)
     }
 
     /// Whether `entity` carries the kernel's current `mark` value.
+    #[inline]
     #[must_use]
     pub fn is_marked(&self, k: &Kernel, entity: Entity, mark: MarkType) -> bool {
-        self.record(entity)
-            .copied()
-            .unwrap_or_default()
-            .is_marked(&k.context, mark)
+        match self.record(entity) {
+            Some(r) => r.is_marked(&k.context, mark),
+            None => k.context.current_mark(mark) == 0,
+        }
     }
 
     /// Set `entity` to the kernel's current `mark` value.
+    #[inline]
     pub fn mark(&mut self, k: &Kernel, entity: Entity, mark: MarkType) {
         if let Some(r) = self.record_mut(entity) {
             r.mark(Some(&k.context), mark);
@@ -340,6 +447,60 @@ pub fn collect_wire_edges(
     Ok(())
 }
 
+/// Walks the edge uses of `lu` in CCW order without allocating, stopping early when
+/// `visit` returns `Ok(false)`. Mirrors `loopuse::ccw_walk`'s cycle guard and errors.
+fn for_each_loopuse_edgeuse(
+    b: &Brep,
+    lu: LoopuseId,
+    mut visit: impl FnMut(EdgeuseId) -> Result<bool>,
+) -> Result<()> {
+    let start = match b.loopuse(lu)?.start {
+        LoopuseStart::Edgeuse(Some(eu)) => eu,
+        LoopuseStart::Edgeuse(None) | LoopuseStart::Vertexuse(_) | LoopuseStart::Unknown => {
+            return Ok(());
+        }
+    };
+    let limit = b.edgeuses().len();
+    let mut visited = 0usize;
+    let mut eu = Some(start);
+    while let Some(cur) = eu {
+        if visited > limit {
+            return Err(SolidError::invalid_input(
+                "topology::loopuse",
+                "loop use CCW chain does not close",
+            ));
+        }
+        visited += 1;
+        if !visit(cur)? {
+            return Ok(());
+        }
+        eu = b.edgeuse(cur)?.ccw;
+        if eu == Some(start) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Walks the vertex uses of `lu` without allocating, stopping early when `visit` returns
+/// `Ok(false)`. Mirrors `loopuse::vertexuses(b, lu, None)`.
+fn for_each_loopuse_vertexuse(
+    b: &Brep,
+    lu: LoopuseId,
+    mut visit: impl FnMut(Option<VertexuseId>) -> Result<bool>,
+) -> Result<()> {
+    match b.loopuse(lu)?.start {
+        LoopuseStart::Vertexuse(vu) => {
+            let _ = visit(vu)?;
+            Ok(())
+        }
+        LoopuseStart::Edgeuse(Some(_)) => {
+            for_each_loopuse_edgeuse(b, lu, |cur| visit(b.edgeuse(cur)?.vertexuse))
+        }
+        LoopuseStart::Edgeuse(None) | LoopuseStart::Unknown => Ok(()),
+    }
+}
+
 /// Traverse radial face-use connections. The mark is not incremented.
 /// Without `faceuses`, stop before marking the first mate of the seed.
 /// Returns whether the shell is closed, or a missing-link/id/`NoMark` error.
@@ -372,13 +533,14 @@ pub fn faceuse_traversal(
         }
         marks.mark(k, Entity::Faceuse(fu), mark);
         for &lu in &b.faceuse(fu)?.loopuses {
-            for edgeuse in eu::loopuse_edgeuses(b, lu)? {
+            for_each_loopuse_edgeuse(b, lu, |edgeuse| {
                 let radial = link(eu::radial(b, edgeuse)?, NO_RADIAL)?;
                 let neighbor = link(eu::faceuse(b, radial)?, NO_RADIAL_FACEUSE)?;
                 if !marks.is_marked(k, Entity::Faceuse(neighbor), mark) {
                     stack.push(neighbor);
                 }
-            }
+                Ok(true)
+            })?;
         }
     }
     Ok(closed)
@@ -387,16 +549,46 @@ pub fn faceuse_traversal(
 /// `SmFace::HasLaminaEdge` (CO-PORTED from `topology.face_p3`): whether any edge of the
 /// face is lamina.
 ///
+/// Streams loop uses without allocating an intermediate edge vector and alternates from the
+/// back and front of the face use's loop list so sequential gluing in either direction finds
+/// an unglued lamina loop in O(1).
+///
 /// # Errors
 ///
 /// Those of [`face_edges`] and the lamina test.
 pub fn has_lamina_edge(b: &Brep, f: FaceId) -> Result<bool> {
-    for e in face_edges(b, f)? {
-        if eu::edge_is_lamina(b, e)? {
-            return Ok(true);
-        }
+    let Some(fu) = b.face(f)?.faceuse else {
+        return Ok(false);
+    };
+    let loopuses = &b.faceuse(fu)?.loopuses;
+    let mut lo = 0usize;
+    let mut hi = loopuses.len();
+    let mut from_back = true;
+    let mut found = false;
+    while lo < hi {
+        let lu = if from_back {
+            hi -= 1;
+            loopuses.get(hi).copied()
+        } else {
+            let item = loopuses.get(lo).copied();
+            lo += 1;
+            item
+        };
+        from_back = !from_back;
+        let Some(lu) = lu else {
+            continue;
+        };
+        for_each_loopuse_edgeuse(b, lu, |edgeuse| {
+            let e = b.edgeuse(edgeuse)?.edge.ok_or_else(|| {
+                SolidError::invalid_input("topology::face::p4", "GetEdges: edge use without edge")
+            })?;
+            if !found && eu::edge_is_lamina(b, e)? {
+                found = true;
+            }
+            Ok(true)
+        })?;
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Check lamina edges before advancing the mark and traversing the face uses.
@@ -475,8 +667,9 @@ pub fn closure_traversal_from_both_sides(b: &Brep, start: FaceuseId) -> Result<b
 
             // for every faceuse->loopuse->edgeuse: the edgeuse's radial neighbour's faceuse
             let mut found = Vec::new();
+            let mut met = false;
             for &lu in &b.faceuse(fu)?.loopuses {
-                for edgeuse in eu::loopuse_edgeuses(b, lu)? {
+                for_each_loopuse_edgeuse(b, lu, |edgeuse| {
                     // a missing link fails, as in faceuse_traversal (the fork skips it)
                     let radial = link(eu::radial(b, edgeuse)?, NO_RADIAL)?;
                     let neighbor = link(eu::faceuse(b, radial)?, NO_RADIAL_FACEUSE)?;
@@ -486,9 +679,16 @@ pub fn closure_traversal_from_both_sides(b: &Brep, start: FaceuseId) -> Result<b
                             found.push(neighbor);
                         }
                         // the two searches meet: the mate is reachable, the shell is open
-                        Some(other) if other != k => return Ok(false),
+                        Some(other) if other != k => {
+                            met = true;
+                            return Ok(false);
+                        }
                         Some(_) => {}
                     }
+                    Ok(true)
+                })?;
+                if met {
+                    return Ok(false);
                 }
             }
             if let Some(q) = queue.get_mut(k) {
@@ -793,10 +993,10 @@ impl Meeting {
 /// deleting the faces inside a union of a body of 10,000 faces walked it again for each
 /// face. With none asked the order is upstream's, which the lists of edge and face
 /// uses it fills keep.
-fn shell_connectivity(
+fn shell_connectivity<M: FaceTraversalMarks + ?Sized>(
     k: &Kernel,
     b: &Brep,
-    marks: &mut (impl FaceTraversalMarks + ?Sized),
+    marks: &mut M,
     start: VertexuseId,
     shell: ShellId,
     mark: MarkType,
@@ -807,12 +1007,44 @@ fn shell_connectivity(
     marks.mark(k, Entity::Vertexuse(start), mark);
     let breadth_first = !asked.is_empty();
     let mut stack = VecDeque::from([start]);
-    while let Some(vu) = if breadth_first {
-        stack.pop_front()
-    } else {
-        stack.pop_back()
-    } {
+    // For early-exit vertex-reachability walks (`breadth_first`), expand the current
+    // vertex use's own loop immediately and defer a multi-loop face's other loops until
+    // the immediate edge/vertex/own-loop frontier drains. This avoids scanning hundreds of
+    // unrelated inner hole loops on a perforated face when all `asked` vertices sit on
+    // the same local loop, while preserving exact reachability over the full shell.
+    let mut deferred_faces: VecDeque<FaceuseId> = VecDeque::new();
+    let mut expanded_loops: BTreeSet<LoopuseId> = BTreeSet::new();
+    let push_loop_vertexuses =
+        |lu: LoopuseId, marks: &mut M, stack: &mut VecDeque<VertexuseId>| -> Result<()> {
+            for_each_loopuse_vertexuse(b, lu, |next| {
+                let next = link(next, NO_LOOP_VERTEXUSE)?;
+                if !marks.is_marked(k, Entity::Vertexuse(next), mark)
+                    && vertexuse::shell(b, next)? == Some(shell)
+                {
+                    marks.mark(k, Entity::Vertexuse(next), mark);
+                    stack.push_back(next);
+                }
+                Ok(true)
+            })
+        };
+    loop {
+        let Some(vu) = (if breadth_first {
+            stack.pop_front()
+        } else {
+            stack.pop_back()
+        }) else {
+            if let Some(fu) = deferred_faces.pop_front() {
+                for &lu in &b.faceuse(fu)?.loopuses {
+                    if expanded_loops.insert(lu) {
+                        push_loop_vertexuses(lu, marks, &mut stack)?;
+                    }
+                }
+                continue;
+            }
+            break;
+        };
         let mut propagate = Vec::new();
+        let mut own_lu: Option<LoopuseId> = None;
         let fu = if vertexuse::is_edge_vertexuse(b, vu)? {
             let e = link(vertexuse::edgeuse(b, vu)?, NO_EDGEUSE)?;
             if let Some(out) = edgeuses {
@@ -826,12 +1058,14 @@ fn shell_connectivity(
                     stack.push_back(mate_vu);
                 }
             }
-            if eu::is_loop_edgeuse(b, e)? {
+            if let EdgeuseOwner::Loopuse(lu) = b.edgeuse(e)?.owner {
+                own_lu = lu;
                 vertexuse::faceuse(b, vu)?
             } else {
                 None
             }
-        } else if vertexuse::is_loop_vertexuse(b, vu)? {
+        } else if let VertexuseOwner::Loopuse(lu) = b.vertexuse(vu)?.owner {
+            own_lu = lu;
             vertexuse::faceuse(b, vu)?
         } else {
             None
@@ -856,7 +1090,7 @@ fn shell_connectivity(
             if asked.remove(&v) && asked.is_empty() {
                 return Ok(());
             }
-            for next in vertex::vertexuses(b, v)? {
+            for &next in &b.vertex(v)?.vertexuses {
                 if !marks.is_marked(k, Entity::Vertexuse(next), mark)
                     && vertexuse::shell(b, next)? == Some(shell)
                 {
@@ -865,16 +1099,28 @@ fn shell_connectivity(
                 }
             }
         }
-        for fu in propagate {
-            for &lu in &b.faceuse(fu)?.loopuses {
-                for next in face::loopuse_vertexuses(b, lu)? {
-                    let next = link(next, NO_LOOP_VERTEXUSE)?;
-                    if !marks.is_marked(k, Entity::Vertexuse(next), mark)
-                        && vertexuse::shell(b, next)? == Some(shell)
-                    {
-                        marks.mark(k, Entity::Vertexuse(next), mark);
-                        stack.push_back(next);
+        if breadth_first {
+            if let Some(lu) = own_lu {
+                if expanded_loops.insert(lu) {
+                    push_loop_vertexuses(lu, marks, &mut stack)?;
+                }
+            }
+            for fu in propagate {
+                let loopuses = &b.faceuse(fu)?.loopuses;
+                if loopuses.len() == 1 {
+                    if let Some(&lu) = loopuses.first() {
+                        if expanded_loops.insert(lu) {
+                            push_loop_vertexuses(lu, marks, &mut stack)?;
+                        }
                     }
+                } else if !loopuses.is_empty() {
+                    deferred_faces.push_back(fu);
+                }
+            }
+        } else {
+            for fu in propagate {
+                for &lu in &b.faceuse(fu)?.loopuses {
+                    push_loop_vertexuses(lu, marks, &mut stack)?;
                 }
             }
         }
@@ -883,7 +1129,7 @@ fn shell_connectivity(
 }
 
 /// Outcome of bidirectional connectivity check between two vertices in a shell after
-/// removing a wire edge between them (not upstream; indexed-mark deletion path only).
+/// removing a wire edge between them (not upstream).
 pub(crate) enum WireSplitCheck {
     /// `v1` and `v2` remain connected in `shell`.
     Connected,
@@ -1016,11 +1262,13 @@ pub(crate) fn shell_wire_split_check(
             }
         }
         for fu in propagate {
+            let mut connected = false;
             for &lu in &b.faceuse(fu)?.loopuses {
-                for next in face::loopuse_vertexuses(b, lu)? {
+                for_each_loopuse_vertexuse(b, lu, |next| {
                     let next = link(next, NO_LOOP_VERTEXUSE)?;
                     if seen_vu.get(other).is_some_and(|s| s.contains(&next)) {
-                        return Ok(WireSplitCheck::Connected);
+                        connected = true;
+                        return Ok(false);
                     }
                     if !seen_vu.get(side).is_some_and(|s| s.contains(&next))
                         && vertexuse::shell(b, next)? == Some(shell)
@@ -1032,6 +1280,10 @@ pub(crate) fn shell_wire_split_check(
                             q.push_back(next);
                         }
                     }
+                    Ok(true)
+                })?;
+                if connected {
+                    return Ok(WireSplitCheck::Connected);
                 }
             }
         }
@@ -1117,7 +1369,7 @@ fn shell_walk(
     }
     lock.new_mark(std::slice::from_mut(&mut k.context))?;
     check_mark(lock.mark_type())?;
-    for vu in vertex::vertexuses(b, start)? {
+    for &vu in &b.vertex(start)?.vertexuses {
         if vertexuse::shell(b, vu)? == Some(shell) {
             // the meeting walk when it can read every link it meets; else, and with nothing
             // asked, the walk from `start` alone, as before
@@ -1187,10 +1439,565 @@ fn line_parameters(
         .collect())
 }
 
+/// Edge-pairing state inside [`certified_planar_is_inner_shell`].
+enum PlanarEdgePairing {
+    One {
+        fu_idx: usize,
+        start: VertexId,
+        end: VertexId,
+        orient: OrientType,
+    },
+    Two,
+}
+
+#[inline]
+fn ivl_vec_exact(v: Vec3) -> [Ivl; 3] {
+    [Ivl::from(v.x), Ivl::from(v.y), Ivl::from(v.z)]
+}
+
+#[inline]
+fn ivl_vec_sub(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn ivl_vec_widen(v: [Ivl; 3], radius: f64) -> [Ivl; 3] {
+    let band = Ivl::new(-radius, radius);
+    [v[0] + band, v[1] + band, v[2] + band]
+}
+
+#[inline]
+fn ivl_vec_dot(a: [Ivl; 3], b: [Ivl; 3]) -> Ivl {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn ivl_vec_cross(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn vec3_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn dsu_find(parent: &mut [usize], mut x: usize) -> Option<usize> {
+    let mut root = x;
+    for _ in 0..parent.len() {
+        let p = *parent.get(root)?;
+        if p == root {
+            break;
+        }
+        root = p;
+    }
+    for _ in 0..parent.len() {
+        let slot = parent.get_mut(x)?;
+        if *slot == root {
+            break;
+        }
+        let next = *slot;
+        *slot = root;
+        x = next;
+    }
+    Some(root)
+}
+
+/// Certified polyhedral signed-volume shortcut for [`is_inner_shell`].
+///
+/// Admits only a single connected, closed 2-manifold shell of distinct planar faces bounded
+/// solely by straight-line or clamped non-rational degree-1 B-spline edges whose vertices and
+/// control points lie within `face.tol + edge.tol + vertex.tol` of each face plane and whose
+/// oriented loops enclose strictly positive area about each face-use normal.
+///
+/// Computes `6 * V_outward = sum_f ((v0_f - c) . n_f) * (2 * Area_f)` in outward-rounded
+/// interval arithmetic ([`Ivl`]), widening vertex coordinates and plane offsets by
+/// `face.tol + edge.tol + vertex.tol`. Returns `Some(true)` (inward normals) when `vol.hi < 0`,
+/// `Some(false)` (outward normals) when `vol.lo > 0`, and `None` otherwise so [`is_inner_shell`]
+/// falls back to ray casting.
+#[allow(clippy::too_many_lines)]
+fn certified_planar_is_inner_shell(
+    k: &Kernel,
+    b: &Brep,
+    faceuses: &[FaceuseId],
+) -> Result<Option<bool>> {
+    let n_fus = faceuses.len();
+    if n_fus < 4 {
+        return Ok(None);
+    }
+
+    let mut seen_fus: HashSet<FaceuseId> = HashSet::new();
+    let mut seen_faces: HashSet<FaceId> = HashSet::new();
+    let mut edge_uses: HashMap<EdgeId, PlanarEdgePairing> = HashMap::new();
+    let mut parent: Vec<usize> = (0..n_fus).collect();
+    let mut merges: usize = 0;
+
+    let max_eu_steps = b.edgeuses().len();
+    let mut shift_origin: Option<Vec3> = None;
+    let mut vol_6x = Ivl::from(0.0);
+
+    for (fu_idx, &fu_id) in faceuses.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        if !seen_fus.insert(fu_id) {
+            return Ok(None);
+        }
+        let Ok(fu) = b.faceuse(fu_id) else {
+            return Ok(None);
+        };
+        let fu_sign = match fu.orientation {
+            OrientType::Same => 1.0,
+            OrientType::Opposite => -1.0,
+            OrientType::Unknown => return Ok(None),
+        };
+        let Some(face_id) = fu.face else {
+            return Ok(None);
+        };
+        if !seen_faces.insert(face_id) {
+            return Ok(None);
+        }
+        let Ok(face) = b.face(face_id) else {
+            return Ok(None);
+        };
+        let face_tol = face.tolerance;
+        if !face_tol.is_finite() || face_tol < 0.0 {
+            return Ok(None);
+        }
+        let u_len = face.uv_domain.u_interval().length();
+        let v_len = face.uv_domain.v_interval().length();
+        if !(u_len.is_finite() && v_len.is_finite() && u_len > EFF_ZERO && v_len > EFF_ZERO) {
+            return Ok(None);
+        }
+        let Some(surf) = face.surface.as_ref() else {
+            return Ok(None);
+        };
+        if surf.owner().is_none() {
+            return Ok(None);
+        }
+        let SurfaceKind::Plane(plane) = surf.kind() else {
+            return Ok(None);
+        };
+        let scale = plane.uv_scale();
+        if !(scale.x.is_finite()
+            && scale.y.is_finite()
+            && scale.x.abs() > EFF_ZERO
+            && scale.y.abs() > EFF_ZERO)
+        {
+            return Ok(None);
+        }
+        let pos = plane.position();
+        let plane_origin = pos.origin();
+        let x_axis = pos.x_axis();
+        let y_axis = pos.y_axis();
+        if !vec3_finite(plane_origin) || !axes_are_orthonormal(x_axis, y_axis) {
+            return Ok(None);
+        }
+        let z_raw = ivl_vec_cross(ivl_vec_exact(x_axis), ivl_vec_exact(y_axis));
+        let z_len = ivl_vec_dot(z_raw, z_raw).sqrt();
+        if !z_len.is_finite() || z_len.lo <= 0.5 {
+            return Ok(None);
+        }
+        let n_ivl = [
+            (z_raw[0] / z_len).mul_f64(fu_sign),
+            (z_raw[1] / z_len).mul_f64(fu_sign),
+            (z_raw[2] / z_len).mul_f64(fu_sign),
+        ];
+        if !(n_ivl[0].is_finite() && n_ivl[1].is_finite() && n_ivl[2].is_finite()) {
+            return Ok(None);
+        }
+        let plane_origin_ivl = ivl_vec_exact(plane_origin);
+
+        if fu.loopuses.is_empty() {
+            return Ok(None);
+        }
+
+        let mut face_origin: Option<Vec3> = None;
+        let mut face_origin_dev = Ivl::from(0.0);
+        let mut max_face_tol = face_tol;
+        let mut area_2x = Ivl::from(0.0);
+
+        for &lu_id in &fu.loopuses {
+            let Ok(lu) = b.loopuse(lu_id) else {
+                return Ok(None);
+            };
+            let LoopuseStart::Edgeuse(Some(start_eu)) = lu.start else {
+                return Ok(None);
+            };
+            let mut cur_eu = start_eu;
+            let mut steps = 0usize;
+            loop {
+                k.check_cancelled(OP)?;
+                steps += 1;
+                if steps > max_eu_steps {
+                    return Ok(None);
+                }
+                let Ok(eu_rec) = b.edgeuse(cur_eu) else {
+                    return Ok(None);
+                };
+                let Some(next_eu) = eu_rec.ccw else {
+                    return Ok(None);
+                };
+                let Some(edge_id) = eu_rec.edge else {
+                    return Ok(None);
+                };
+                let eu_orient = eu_rec.orientation;
+                if eu_orient == OrientType::Unknown {
+                    return Ok(None);
+                }
+                let Some(start_vu) = eu_rec.vertexuse else {
+                    return Ok(None);
+                };
+                let Some(start_v_id) = b.vertexuse(start_vu).ok().and_then(|r| r.vertex) else {
+                    return Ok(None);
+                };
+                let Some(end_vu) = b.edgeuse(next_eu).ok().and_then(|r| r.vertexuse) else {
+                    return Ok(None);
+                };
+                let Some(end_v_id) = b.vertexuse(end_vu).ok().and_then(|r| r.vertex) else {
+                    return Ok(None);
+                };
+
+                let (Ok(v_start), Ok(v_end)) = (b.vertex(start_v_id), b.vertex(end_v_id)) else {
+                    return Ok(None);
+                };
+                let (p_start, t_start) = (v_start.point, v_start.tolerance);
+                let (p_end, t_end) = (v_end.point, v_end.tolerance);
+                if !vec3_finite(p_start)
+                    || !vec3_finite(p_end)
+                    || !t_start.is_finite()
+                    || t_start < 0.0
+                    || !t_end.is_finite()
+                    || t_end < 0.0
+                {
+                    return Ok(None);
+                }
+
+                let Ok(edge_rec) = b.edge(edge_id) else {
+                    return Ok(None);
+                };
+                let edge_tol = edge_rec.tolerance;
+                if !edge_tol.is_finite() || edge_tol < 0.0 {
+                    return Ok(None);
+                }
+                let ivl_min = edge_rec.interval.min();
+                let ivl_max = edge_rec.interval.max();
+                if !ivl_min.is_finite() || !ivl_max.is_finite() || ivl_min > ivl_max {
+                    return Ok(None);
+                }
+
+                let r_start = face_tol + edge_tol + t_start;
+                let r_end = face_tol + edge_tol + t_end;
+                let r_edge = face_tol + edge_tol;
+                if !r_start.is_finite() || !r_end.is_finite() {
+                    return Ok(None);
+                }
+                max_face_tol = max_face_tol.max(r_start).max(r_end);
+
+                // Verify both endpoints lie within `face.tol + edge.tol + vertex.tol` of the plane.
+                let dev_start =
+                    ivl_vec_dot(ivl_vec_sub(ivl_vec_exact(p_start), plane_origin_ivl), n_ivl);
+                let dev_end =
+                    ivl_vec_dot(ivl_vec_sub(ivl_vec_exact(p_end), plane_origin_ivl), n_ivl);
+                if !dev_start.is_finite()
+                    || !dev_end.is_finite()
+                    || dev_start.mag() > r_start
+                    || dev_end.mag() > r_end
+                {
+                    return Ok(None);
+                }
+
+                if shift_origin.is_none() {
+                    shift_origin = Some(p_start);
+                }
+                let v0 = if let Some(v0) = face_origin {
+                    v0
+                } else {
+                    face_origin = Some(p_start);
+                    face_origin_dev = dev_start;
+                    p_start
+                };
+                let v0_ivl = ivl_vec_exact(v0);
+
+                // Record 2-manifold edge pairing and face-use connectivity.
+                match edge_uses.get_mut(&edge_id) {
+                    None => {
+                        edge_uses.insert(
+                            edge_id,
+                            PlanarEdgePairing::One {
+                                fu_idx,
+                                start: start_v_id,
+                                end: end_v_id,
+                                orient: eu_orient,
+                            },
+                        );
+                    }
+                    Some(slot) => {
+                        let PlanarEdgePairing::One {
+                            fu_idx: prev_fu,
+                            start: prev_start,
+                            end: prev_end,
+                            orient: prev_orient,
+                        } = *slot
+                        else {
+                            return Ok(None);
+                        };
+                        if prev_fu == fu_idx
+                            || prev_start != end_v_id
+                            || prev_end != start_v_id
+                            || prev_orient == eu_orient
+                        {
+                            return Ok(None);
+                        }
+                        *slot = PlanarEdgePairing::Two;
+                        let Some(ra) = dsu_find(&mut parent, prev_fu) else {
+                            return Ok(None);
+                        };
+                        let Some(rb) = dsu_find(&mut parent, fu_idx) else {
+                            return Ok(None);
+                        };
+                        if ra != rb {
+                            let Some(slot_rb) = parent.get_mut(rb) else {
+                                return Ok(None);
+                            };
+                            *slot_rb = ra;
+                            merges += 1;
+                        }
+                    }
+                }
+
+                // Helper closure for one straight segment `a -> b` widened by `(r_a, r_b)`.
+                let mut add_segment = |a: Vec3, r_a: f64, b_pt: Vec3, r_b: f64| -> Option<()> {
+                    let da = ivl_vec_widen(ivl_vec_sub(ivl_vec_exact(a), v0_ivl), r_a);
+                    let db = ivl_vec_widen(ivl_vec_sub(ivl_vec_exact(b_pt), v0_ivl), r_b);
+                    let contrib = ivl_vec_dot(ivl_vec_cross(da, db), n_ivl);
+                    if !contrib.is_finite() {
+                        return None;
+                    }
+                    area_2x = area_2x + contrib;
+                    Some(())
+                };
+
+                let Some(curve) = edge_rec.curve.as_ref() else {
+                    return Ok(None);
+                };
+                match curve.kind() {
+                    CurveKind::Line(line) => {
+                        let p_min = line.evaluate_point(ivl_min);
+                        let p_max = line.evaluate_point(ivl_max);
+                        if !vec3_finite(p_min) || !vec3_finite(p_max) {
+                            return Ok(None);
+                        }
+                        let (c_start, c_end) = match eu_orient {
+                            OrientType::Same => (p_min, p_max),
+                            OrientType::Opposite => (p_max, p_min),
+                            OrientType::Unknown => return Ok(None),
+                        };
+                        let (Some(ds), Some(de)) = (
+                            norm_up(
+                                c_start.x - p_start.x,
+                                c_start.y - p_start.y,
+                                c_start.z - p_start.z,
+                            ),
+                            norm_up(c_end.x - p_end.x, c_end.y - p_end.y, c_end.z - p_end.z),
+                        ) else {
+                            return Ok(None);
+                        };
+                        if ds > t_start + edge_tol || de > t_end + edge_tol {
+                            return Ok(None);
+                        }
+                        if add_segment(p_start, r_start, p_end, r_end).is_none() {
+                            return Ok(None);
+                        }
+                    }
+                    CurveKind::BSpline(bs) => {
+                        let Some(nurb) = bs.gw_nurb() else {
+                            return Ok(None);
+                        };
+                        if nurb.degree() != 1
+                            || bs.dim() != 3
+                            || bs.is_rational().ok() != Some(false)
+                        {
+                            return Ok(None);
+                        }
+                        let cpts = nurb.cpts();
+                        let knots = nurb.knots();
+                        if cpts.len() < 2 || knots.len() != cpts.len() + 2 {
+                            return Ok(None);
+                        }
+                        let (u0, um) = nurb.param_bounds();
+                        if !u0.is_finite()
+                            || !um.is_finite()
+                            || knots.first() != knots.get(1)
+                            || knots.last() != knots.get(knots.len() - 2)
+                            || !knots.iter().all(|k| k.is_finite())
+                            || !knots.windows(2).all(|w| w.first() <= w.get(1))
+                        {
+                            return Ok(None);
+                        }
+                        if cpts.len() == 2 {
+                            if ivl_min < u0 || ivl_max > um {
+                                return Ok(None);
+                            }
+                            let (Ok(p_min), Ok(p_max)) =
+                                (bs.evaluate_point(ivl_min), bs.evaluate_point(ivl_max))
+                            else {
+                                return Ok(None);
+                            };
+                            if !vec3_finite(p_min) || !vec3_finite(p_max) {
+                                return Ok(None);
+                            }
+                            let (c_start, c_end) = match eu_orient {
+                                OrientType::Same => (p_min, p_max),
+                                OrientType::Opposite => (p_max, p_min),
+                                OrientType::Unknown => return Ok(None),
+                            };
+                            let (Some(ds), Some(de)) = (
+                                norm_up(
+                                    c_start.x - p_start.x,
+                                    c_start.y - p_start.y,
+                                    c_start.z - p_start.z,
+                                ),
+                                norm_up(c_end.x - p_end.x, c_end.y - p_end.y, c_end.z - p_end.z),
+                            ) else {
+                                return Ok(None);
+                            };
+                            if ds > t_start + edge_tol || de > t_end + edge_tol {
+                                return Ok(None);
+                            }
+                            if add_segment(p_start, r_start, p_end, r_end).is_none() {
+                                return Ok(None);
+                            }
+                        } else {
+                            // Multi-segment degree-1 polyline: require full unclamped span and
+                            // sum every control-polygon segment (never collapse to endpoints).
+                            if ivl_min != u0 || ivl_max != um {
+                                return Ok(None);
+                            }
+                            let cp_pt = |idx: usize| -> Option<Vec3> {
+                                let cp = cpts.get(idx)?;
+                                if (cp.w != NOW && cp.w != 1.0) || cp.z == NOZ {
+                                    return None;
+                                }
+                                let p = Vec3::new(cp.x, cp.y, cp.z);
+                                vec3_finite(p).then_some(p)
+                            };
+                            let n_cpts = cpts.len();
+                            let idx_at = |step: usize| -> usize {
+                                if eu_orient == OrientType::Same {
+                                    step
+                                } else {
+                                    n_cpts - 1 - step
+                                }
+                            };
+                            let (Some(first_cp), Some(last_cp)) =
+                                (cp_pt(idx_at(0)), cp_pt(idx_at(n_cpts - 1)))
+                            else {
+                                return Ok(None);
+                            };
+                            let (Some(ds), Some(de)) = (
+                                norm_up(
+                                    first_cp.x - p_start.x,
+                                    first_cp.y - p_start.y,
+                                    first_cp.z - p_start.z,
+                                ),
+                                norm_up(
+                                    last_cp.x - p_end.x,
+                                    last_cp.y - p_end.y,
+                                    last_cp.z - p_end.z,
+                                ),
+                            ) else {
+                                return Ok(None);
+                            };
+                            if ds > t_start + edge_tol || de > t_end + edge_tol {
+                                return Ok(None);
+                            }
+                            let mut prev_pt = p_start;
+                            let mut prev_r = r_start;
+                            for step in 1..n_cpts {
+                                let (next_pt, next_r) = if step + 1 == n_cpts {
+                                    (p_end, r_end)
+                                } else {
+                                    let Some(p) = cp_pt(idx_at(step)) else {
+                                        return Ok(None);
+                                    };
+                                    let dev = ivl_vec_dot(
+                                        ivl_vec_sub(ivl_vec_exact(p), plane_origin_ivl),
+                                        n_ivl,
+                                    );
+                                    if !dev.is_finite() || dev.mag() > r_edge {
+                                        return Ok(None);
+                                    }
+                                    (p, r_edge)
+                                };
+                                if add_segment(prev_pt, prev_r, next_pt, next_r).is_none() {
+                                    return Ok(None);
+                                }
+                                prev_pt = next_pt;
+                                prev_r = next_r;
+                            }
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+
+                if next_eu == start_eu {
+                    break;
+                }
+                cur_eu = next_eu;
+            }
+        }
+
+        // Every planar face use in a properly oriented shell must enclose strictly positive area
+        // about its face-use normal; an inverted or degenerate loop falls back to ray casting.
+        if !area_2x.is_finite() || area_2x.lo <= 0.0 {
+            return Ok(None);
+        }
+        let (Some(v0), Some(c)) = (face_origin, shift_origin) else {
+            return Ok(None);
+        };
+        let h_raw =
+            ivl_vec_dot(ivl_vec_sub(ivl_vec_exact(v0), ivl_vec_exact(c)), n_ivl) - face_origin_dev;
+        let h_ivl = h_raw + Ivl::new(-max_face_tol, max_face_tol);
+        if !h_ivl.is_finite() {
+            return Ok(None);
+        }
+        vol_6x = vol_6x + h_ivl * area_2x;
+        if !vol_6x.is_finite() {
+            return Ok(None);
+        }
+    }
+
+    // Require every edge to be shared by exactly two face uses with opposite directions and
+    // require all face uses to form one single connected component.
+    if edge_uses.is_empty()
+        || !edge_uses
+            .values()
+            .all(|pairing| matches!(pairing, PlanarEdgePairing::Two))
+        || merges + 1 != n_fus
+    {
+        return Ok(None);
+    }
+
+    if vol_6x.hi < 0.0 {
+        Ok(Some(true))
+    } else if vol_6x.lo > 0.0 {
+        Ok(Some(false))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Classify a closed shell by parity of forward and backward ray intersections.
 /// Errors propagate from face sampling and the ray/face intersections (whose other
 /// failures skip the face, as upstream).
 /// An empty or inconclusive set returns the upstream `SM_ERR`.
+///
+/// (Not upstream) For a single connected, closed 2-manifold shell of planar faces with straight
+/// (or degree-1 B-spline) edges, the signed volume is certified first via Gauss's divergence
+/// theorem in outward-rounded interval arithmetic ([`certified_planar_is_inner_shell`]); any
+/// curved, open, non-manifold, disconnected or near-zero-volume shell falls back to ray casting.
 ///
 /// (Not upstream) A ray with a counted hit that is a limit root
 /// ([`crate::geom::solution_array::Solution::limit_root`]: a crossing of a leaf whose
@@ -1216,6 +2023,13 @@ pub fn is_inner_shell(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> R
     if faceuses.is_empty() {
         return Err(SolidError::topology(OP, TopologyFailure::NoFaceUses));
     }
+    if let Some(inner) = certified_planar_is_inner_shell(k, b, faceuses)? {
+        return Ok(inner);
+    }
+    is_inner_shell_rays(k, b, faceuses)
+}
+
+fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> Result<bool> {
     let mut samples = 3;
     if faceuses.len() < 6 {
         samples *= 2;
@@ -1873,8 +2687,7 @@ mod tests {
             })
             .unwrap();
         b.vertex_mut(v6).unwrap().vertexuses.push(vu_face);
-        b.loopuse_mut(lu_id).unwrap().start =
-            crate::topology::LoopuseStart::Vertexuse(Some(vu_face));
+        b.loopuse_mut(lu_id).unwrap().start = LoopuseStart::Vertexuse(Some(vu_face));
         b.faceuse_mut(fu_id).unwrap().loopuses.push(lu_id);
         assert!(matches!(
             shell_wire_split_check(&mut k, &b, v0, v3, shell, &lock).unwrap(),
@@ -1913,5 +2726,427 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn has_lamina_edge_matches_face_edges_scan() {
+        use crate::curve::curve::Curve;
+        use crate::math::Point3;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_primitives::create_box;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        // Closed manifold box: no face has a lamina edge.
+        let closed = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        for &f in closed.face_list() {
+            assert!(!has_lamina_edge(&closed, f).unwrap());
+        }
+
+        // Open planar plate with multiple holes: all edges are lamina.
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Curve> {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            pts.windows(2)
+                .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+                .collect()
+        };
+        let mut curves = rect(0.0, 0.0, 30.0, 30.0);
+        curves.extend(rect(2.0, 2.0, 6.0, 6.0));
+        curves.extend(rect(10.0, 2.0, 14.0, 6.0));
+        curves.extend(rect(20.0, 2.0, 24.0, 6.0));
+        let open = create_planar_faces(&mut k, &curves).unwrap();
+        let f = open.face_list()[0];
+        assert!(has_lamina_edge(&open, f).unwrap());
+
+        // Dangling face id returns NotFound, matching face_edges.
+        assert!(has_lamina_edge(&open, FaceId::from_index(u32::MAX)).is_err());
+    }
+
+    #[test]
+    fn marks_sparse_to_dense_promotion_preserves_records_and_high_indices() {
+        let mut k = Kernel::default();
+        let lock = MarkLock::new(
+            std::slice::from_mut(&mut k.context),
+            0,
+            crate::geom::context::ALL_MARKS,
+        )
+        .unwrap();
+        lock.new_mark(std::slice::from_mut(&mut k.context)).unwrap();
+        let mark = lock.mark_type();
+
+        let mut marks = Marks::default();
+        // Sparse path with high arena index stays in Sparse storage without allocating a dense table.
+        let high = Entity::Vertexuse(VertexuseId::from_index(50_000));
+        marks.mark(&k, high, mark);
+        assert!(matches!(marks.0[4], MarkTable::Sparse { .. }));
+        assert!(marks.is_marked(&k, high, mark));
+        assert!(!marks.is_marked(&k, Entity::Vertexuse(VertexuseId::from_index(49_999)), mark));
+
+        // Insert a custom record and more than MARKS_SPARSE_LIMIT entries to trigger Dense promotion.
+        let mut custom = Topology::default();
+        custom.set_user_index1(42);
+        marks.set_record(Entity::Vertex(VertexId::from_index(7)), custom);
+        for i in 0..=(MARKS_SPARSE_LIMIT as u32 + 10) {
+            marks.mark(&k, Entity::Vertex(VertexId::from_index(i)), mark);
+        }
+        assert!(matches!(marks.0[2], MarkTable::Dense(_)));
+        assert_eq!(
+            marks
+                .record(Entity::Vertex(VertexId::from_index(7)))
+                .map(Topology::user_index1),
+            Some(42)
+        );
+        for i in 0..=(MARKS_SPARSE_LIMIT as u32 + 10) {
+            assert!(marks.is_marked(&k, Entity::Vertex(VertexId::from_index(i)), mark));
+        }
+        assert!(!marks.is_marked(
+            &k,
+            Entity::Vertex(VertexId::from_index(MARKS_SPARSE_LIMIT as u32 + 99)),
+            mark
+        ));
+    }
+
+    #[test]
+    fn shell_traversal_to_vertices_defers_unrelated_loops_and_falls_back_across_face() {
+        use crate::curve::curve::Curve;
+        use crate::math::Point3;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Curve> {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            pts.windows(2)
+                .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+                .collect()
+        };
+        let mut curves = rect(0.0, 0.0, 100.0, 100.0);
+        for i in 0..12 {
+            let x0 = 2.0 + f64::from(i) * 7.0;
+            curves.extend(rect(x0, 10.0, x0 + 4.0, 14.0));
+        }
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let fu = b.face(f).unwrap().faceuse.unwrap();
+        let shell = b.faceuse(fu).unwrap().shell.unwrap();
+        let loopuses = b.faceuse(fu).unwrap().loopuses.clone();
+        assert_eq!(loopuses.len(), 13);
+
+        let loop_verts = |lu: LoopuseId| -> Vec<VertexId> {
+            face::loopuse_vertexuses(&b, lu)
+                .unwrap()
+                .into_iter()
+                .map(|vu| b.vertexuse(vu.unwrap()).unwrap().vertex.unwrap())
+                .collect()
+        };
+        let hole0_verts = loop_verts(loopuses[1]);
+        let hole5_verts = loop_verts(loopuses[6]);
+        let start = hole0_verts[0];
+
+        let lock = MarkLock::new(
+            std::slice::from_mut(&mut k.context),
+            0,
+            crate::geom::context::ALL_MARKS,
+        )
+        .unwrap();
+
+        // Case 1: asked vertices all live on hole0 -> exits without expanding unrelated loops,
+        // so Marks::Vertexuse stays in compact Sparse storage (<< 52 total face vertexuses).
+        let mut marks = Marks::default();
+        let mut asked: BTreeSet<VertexId> = hole0_verts.iter().copied().collect();
+        shell_traversal_to_vertices(&mut k, &b, &mut marks, start, shell, &mut asked, &lock)
+            .unwrap();
+        assert!(asked.is_empty());
+        for &v in &hole0_verts {
+            assert!(marks.is_marked(&k, Entity::Vertex(v), lock.mark_type()));
+        }
+        assert!(
+            matches!(marks.0[4], MarkTable::Sparse { .. }),
+            "local loop walk must stay sparse and avoid scanning unrelated hole loops"
+        );
+        assert!(
+            !marks.is_marked(&k, Entity::Vertex(hole5_verts[0]), lock.mark_type()),
+            "unrelated hole loop should not be visited when local loop satisfies asked"
+        );
+
+        // Case 2: asked includes a vertex on a different loop of the same face -> deferred_faces
+        // expands the remaining loops and reaches it.
+        let mut marks2 = Marks::default();
+        let mut asked2: BTreeSet<VertexId> = BTreeSet::from([start, hole5_verts[0]]);
+        shell_traversal_to_vertices(&mut k, &b, &mut marks2, start, shell, &mut asked2, &lock)
+            .unwrap();
+        assert!(asked2.is_empty());
+        assert!(marks2.is_marked(&k, Entity::Vertex(hole5_verts[0]), lock.mark_type()));
+
+        // Case 3: unreachable stray vertex exhausts the full shell and leaves only stray.
+        let mut marks3 = Marks::default();
+        let stray = VertexId::from_index(u32::MAX);
+        let mut asked3: BTreeSet<VertexId> = BTreeSet::from([start, stray]);
+        shell_traversal_to_vertices(&mut k, &b, &mut marks3, start, shell, &mut asked3, &lock)
+            .unwrap();
+        assert_eq!(asked3, BTreeSet::from([stray]));
+        for &v in &hole5_verts {
+            assert!(marks3.is_marked(&k, Entity::Vertex(v), lock.mark_type()));
+        }
+    }
+
+    #[test]
+    fn certified_planar_is_inner_shell_matches_rays_on_box_holed_box_and_far_origin() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        // 1. Standard box: outer (infinite region) shell -> false, solid shell -> true.
+        let mut box_b = create_box(&mut k, Vec3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let shells = crate::topology::brep::p1::shells(&mut k, &box_b, None).unwrap();
+        assert_eq!(shells.len(), 2);
+        let mut results = Vec::new();
+        for s in shells {
+            let fus = box_b.shell(s).unwrap().get_faceuses().unwrap();
+            let fast = certified_planar_is_inner_shell(&k, &box_b, &fus).unwrap();
+            let rays = is_inner_shell_rays(&mut k, &mut box_b, &fus).unwrap();
+            assert_eq!(fast, Some(rays));
+            results.push(rays);
+        }
+        results.sort_unstable();
+        assert_eq!(results, vec![false, true]);
+
+        // 2. Box with through-hole (multi-loop planar top/bottom faces): both shells certified.
+        let outer = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let cutter = create_box(&mut k, Vec3::new(3.0, 3.0, -2.0), 4.0, 4.0, 14.0).unwrap();
+        let mut holed = boolean_difference(&mut k, outer, cutter).unwrap();
+        let holed_shells = crate::topology::brep::p1::shells(&mut k, &holed, None).unwrap();
+        assert_eq!(holed_shells.len(), 2);
+        let mut holed_res = Vec::new();
+        for s in holed_shells {
+            let fus = holed.shell(s).unwrap().get_faceuses().unwrap();
+            let fast = certified_planar_is_inner_shell(&k, &holed, &fus).unwrap();
+            let rays = is_inner_shell_rays(&mut k, &mut holed, &fus).unwrap();
+            assert_eq!(fast, Some(rays));
+            holed_res.push(rays);
+        }
+        holed_res.sort_unstable();
+        assert_eq!(holed_res, vec![false, true]);
+
+        // 3. Hollow box with interior void cavity (4 shells: 2 outer, 2 inner cavity).
+        let outer2 = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let cavity = create_box(&mut k, Vec3::new(2.0, 2.0, 2.0), 6.0, 6.0, 6.0).unwrap();
+        let mut hollow = boolean_difference(&mut k, outer2, cavity).unwrap();
+        let hollow_shells = crate::topology::brep::p1::shells(&mut k, &hollow, None).unwrap();
+        assert_eq!(hollow_shells.len(), 4);
+        let mut hollow_res = Vec::new();
+        for s in hollow_shells {
+            let fus = hollow.shell(s).unwrap().get_faceuses().unwrap();
+            let fast = certified_planar_is_inner_shell(&k, &hollow, &fus).unwrap();
+            let rays = is_inner_shell_rays(&mut k, &mut hollow, &fus).unwrap();
+            assert_eq!(fast, Some(rays));
+            hollow_res.push(rays);
+        }
+        hollow_res.sort_unstable();
+        assert_eq!(hollow_res, vec![false, false, true, true]);
+
+        // 4. Box shifted far from the origin: still cleanly certified without cancellation.
+        let mut far = create_box(&mut k, Vec3::new(1.0e8, -2.0e8, 3.0e8), 2.0, 3.0, 4.0).unwrap();
+        for s in crate::topology::brep::p1::shells(&mut k, &far, None).unwrap() {
+            let fus = far.shell(s).unwrap().get_faceuses().unwrap();
+            let fast = certified_planar_is_inner_shell(&k, &far, &fus).unwrap();
+            let rays = is_inner_shell_rays(&mut k, &mut far, &fus).unwrap();
+            assert_eq!(fast, Some(rays));
+        }
+
+        // 5. Cancellation is propagated from the planar-shell certificate.
+        let cancel = crate::kernel::CancelToken::new();
+        cancel.cancel();
+        k.set_cancel_token(cancel);
+        let fus0 = far
+            .shell(crate::topology::brep::p1::shells(&mut k, &far, None).unwrap()[0])
+            .unwrap()
+            .get_faceuses()
+            .unwrap();
+        assert!(matches!(
+            is_inner_shell(&mut k, &mut far, &fus0),
+            Err(SolidError::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn certified_planar_is_inner_shell_falls_back_on_non_planar_open_thin_and_disconnected() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+        let s0_fus = b.shell(shells[0]).unwrap().get_faceuses().unwrap();
+        let s1_fus = b.shell(shells[1]).unwrap().get_faceuses().unwrap();
+
+        // Open shell (missing one faceuse) must fall back.
+        assert_eq!(
+            certified_planar_is_inner_shell(&k, &b, &s0_fus[..5]).unwrap(),
+            None
+        );
+
+        // Duplicate faceuse must fall back.
+        let mut dup = s0_fus.clone();
+        dup.push(s0_fus[0]);
+        assert_eq!(certified_planar_is_inner_shell(&k, &b, &dup).unwrap(), None);
+
+        // Disconnected two-shell union (outward + inward) must fall back so volumes can't cancel.
+        let mut both = s0_fus.clone();
+        both.extend_from_slice(&s1_fus);
+        assert_eq!(
+            certified_planar_is_inner_shell(&k, &b, &both).unwrap(),
+            None
+        );
+
+        // Curved shell (cylinder) must fall back.
+        let cyl = create_cylinder(&mut k, Vec3::ZERO, 5.0, 10.0).unwrap();
+        for s in crate::topology::brep::p1::shells(&mut k, &cyl, None).unwrap() {
+            let fus = cyl.shell(s).unwrap().get_faceuses().unwrap();
+            assert_eq!(
+                certified_planar_is_inner_shell(&k, &cyl, &fus).unwrap(),
+                None
+            );
+        }
+
+        // Paper-thin box smaller than vertex/face/edge tolerances must fall back.
+        let thin = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 1.0e-7).unwrap();
+        for s in crate::topology::brep::p1::shells(&mut k, &thin, None).unwrap() {
+            let fus = thin.shell(s).unwrap().get_faceuses().unwrap();
+            assert_eq!(
+                certified_planar_is_inner_shell(&k, &thin, &fus).unwrap(),
+                None
+            );
+        }
+
+        // Inverted faceuse orientation (negative 2D loop area) must fall back.
+        let orig_orient = b.faceuse(s0_fus[0]).unwrap().orientation;
+        b.faceuse_mut(s0_fus[0]).unwrap().orientation = match orig_orient {
+            OrientType::Same => OrientType::Opposite,
+            _ => OrientType::Same,
+        };
+        assert_eq!(
+            certified_planar_is_inner_shell(&k, &b, &s0_fus).unwrap(),
+            None
+        );
+        b.faceuse_mut(s0_fus[0]).unwrap().orientation = orig_orient;
+
+        // Multi-segment degree-1 non-rational B-spline edge: off-plane bend must fall back,
+        // while a collinear/in-plane multi-segment polyline is summed segment-by-segment.
+        let e0 = b.edge_list()[0];
+        let v_a = b.edge(e0).unwrap().vertices[0];
+        let v_b = b.edge(e0).unwrap().vertices[1];
+        let pa = b.vertex(v_a).unwrap().point;
+        let pb = b.vertex(v_b).unwrap().point;
+        let mid = (pa + pb) * 0.5;
+        let off_plane = mid + Vec3::new(0.5, 0.5, 0.5);
+        let mk_poly = |m: Vec3| {
+            let cpts = vec![
+                CPoint::new(pa.x, pa.y, pa.z, NOW),
+                CPoint::new(m.x, m.y, m.z, NOW),
+                CPoint::new(pb.x, pb.y, pb.z, NOW),
+            ];
+            let nl = NlCurve::new(cpts, 1, vec![0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nl, 3, false))
+        };
+        b.edge_mut(e0).unwrap().curve = Some(mk_poly(off_plane));
+        b.edge_mut(e0).unwrap().interval = crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0);
+        assert_eq!(
+            certified_planar_is_inner_shell(&k, &b, &s0_fus).unwrap(),
+            None
+        );
+
+        b.edge_mut(e0).unwrap().curve = Some(mk_poly(mid));
+        assert!(certified_planar_is_inner_shell(&k, &b, &s0_fus)
+            .unwrap()
+            .is_some());
+
+        // has_lamina_edge must still report a missing edge link on loop 0 even when the last
+        // loop has a lamina edge.
+        let mut sheet_curves = Vec::new();
+        for pts in [
+            [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(20.0, 0.0, 0.0),
+                Vec3::new(20.0, 20.0, 0.0),
+                Vec3::new(0.0, 20.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+            ],
+            [
+                Vec3::new(5.0, 5.0, 0.0),
+                Vec3::new(10.0, 5.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+                Vec3::new(5.0, 10.0, 0.0),
+                Vec3::new(5.0, 5.0, 0.0),
+            ],
+        ] {
+            for w in pts.windows(2) {
+                sheet_curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        }
+        let mut sheet = create_planar_faces(&mut k, &sheet_curves).unwrap();
+        let sheet_f = sheet.face_list()[0];
+        assert!(has_lamina_edge(&sheet, sheet_f).unwrap());
+        let up_fu = sheet.face(sheet_f).unwrap().faceuse.unwrap();
+        let lu0 = sheet.faceuse(up_fu).unwrap().loopuses[0];
+        let LoopuseStart::Edgeuse(Some(eu0)) = sheet.loopuse(lu0).unwrap().start else {
+            panic!("expected edge loop");
+        };
+        sheet.edgeuse_mut(eu0).unwrap().edge = None;
+        assert!(has_lamina_edge(&sheet, sheet_f).is_err());
+    }
+
+    #[test]
+    fn mark_table_sparse_to_dense_promotion_preserves_marks() {
+        let mut k = Kernel::default();
+        let lock = MarkLock::new(
+            std::slice::from_mut(&mut k.context),
+            0,
+            MarkType::Mark.code(),
+        )
+        .unwrap();
+        let mt = lock.mark_type();
+        let mut marks = Marks::default();
+        let ids: Vec<FaceId> = (0..(MARKS_SPARSE_LIMIT + 25) as u32)
+            .map(|i| FaceId::from_index(i * 3))
+            .collect();
+
+        // Populate up to sparse limit (including duplicate re-marks) without promoting.
+        for &f in &ids[..MARKS_SPARSE_LIMIT] {
+            assert!(!marks.is_marked(&k, Entity::Face(f), mt));
+            marks.mark(&k, Entity::Face(f), mt);
+            marks.mark(&k, Entity::Face(f), mt);
+            assert!(marks.is_marked(&k, Entity::Face(f), mt));
+        }
+        assert!(matches!(marks.0[0], MarkTable::Sparse { .. }));
+
+        // Next distinct insert triggers promotion to Dense and preserves all earlier marks.
+        for &f in &ids[MARKS_SPARSE_LIMIT..] {
+            assert!(!marks.is_marked(&k, Entity::Face(f), mt));
+            marks.mark(&k, Entity::Face(f), mt);
+            assert!(marks.is_marked(&k, Entity::Face(f), mt));
+        }
+        assert!(matches!(marks.0[0], MarkTable::Dense(_)));
+        for &f in &ids {
+            assert!(marks.is_marked(&k, Entity::Face(f), mt));
+        }
+        assert!(!marks.is_marked(&k, Entity::Face(FaceId::from_index(1)), mt));
     }
 }

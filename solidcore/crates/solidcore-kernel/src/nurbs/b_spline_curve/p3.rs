@@ -1371,6 +1371,105 @@ fn enclosed_bounds(
     any.then_some(bounds)
 }
 
+/// The most pieces [`curve_box_diagonal`] halves on one curve.
+const BOX_HALVINGS: usize = 256;
+
+/// How far, relative to the control box's diagonal, a piece's enclosure may pass the box
+/// known to be reached by the curve before [`curve_box_diagonal`] halves the piece.
+const BOX_SLACK: f64 = 1e-6;
+
+/// Not upstream (tangency-labs/solidcraft#29630): the diagonal of the box of `curve` itself
+/// over `domain`, where `control_diagonal` is that of its control points' box. The control
+/// points' box depends on how the curve is written: raising the degree or inserting a knot
+/// changes it and leaves the curve as it is, so a length read from it gives one shape two
+/// answers. A parabola `x = L (2 t - 1)^2` has `x` in `[0, L]`, but written with degree 4 its
+/// control points run from `-L / 3` to `L`.
+///
+/// The result is never below the true diagonal: every piece of the curve is enclosed in
+/// rounded intervals
+/// ([`curve_derivs_over_centred`](crate::nurbs::curve_enclosure::curve_derivs_over_centred)),
+/// and the box holds every enclosure. A piece is halved while its enclosure passes the box
+/// the curve is proved to reach (the enclosures of its points at the pieces' ends and middles)
+/// by more than [`BOX_SLACK`], up to [`BOX_HALVINGS`] halvings. It is never above
+/// `control_diagonal`, which is returned where the curve cannot be enclosed.
+fn curve_box_diagonal(curve: &BSplineCurve, domain: &Extent1d, control_diagonal: f64) -> f64 {
+    enclosed_box_diagonal(curve, domain, control_diagonal * BOX_SLACK)
+        .filter(|d| d.is_finite())
+        .map_or(control_diagonal, |d| d.min(control_diagonal))
+}
+
+/// [`curve_box_diagonal`]'s enclosure; `None` when the curve has no NURBS data, a degree the
+/// searches cannot take, or an enclosure fails.
+fn enclosed_box_diagonal(curve: &BSplineCurve, domain: &Extent1d, slack: f64) -> Option<f64> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::nurbs::curve_enclosure::{curve_derivs_over_centred, NurbsCurve};
+    let mut cn = NurbsCurve::of(curve).ok()?;
+    // `of` merges knots within the knot tolerance; the radius search reads them as stored, and
+    // the box has to be that curve's
+    let stored = curve.nurb_ref().ok()?.knots();
+    if stored.len() != cn.u.len() {
+        return None;
+    }
+    cn.u = stored.to_vec();
+    if cn.p >= crate::nurbs::nurbs_crv::MAX_DEGREE {
+        return None;
+    }
+    let (lo, hi) = (domain.min(), domain.max());
+    // the curve's coordinates over a piece of the knot span `k`
+    let over = |k: usize, a: f64, b: f64| -> Option<[Ivl; 3]> {
+        let d = curve_derivs_over_centred(&cn, Ivl::new(a, b), 0, Some(k)).ok()?;
+        let p = d.first()?;
+        let c = [p.x, p.y, p.z];
+        c.iter()
+            .all(|i| i.lo.is_finite() && i.hi.is_finite())
+            .then_some(c)
+    };
+    // per axis: values the curve is proved to go down to and up to
+    let mut reached = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    let reach = |reached: &mut [(f64, f64); 3], point: [Ivl; 3]| {
+        for (r, c) in reached.iter_mut().zip(point) {
+            *r = (r.0.min(c.hi), r.1.max(c.lo));
+        }
+    };
+    let mut pieces = std::collections::VecDeque::new();
+    for k in cn.p..cn.n {
+        let (&u0, &u1) = (cn.u.get(k)?, cn.u.get(k + 1)?);
+        // a repeated knot has no span; a span outside the domain is not the curve's
+        if u0.is_nan() || u1.is_nan() || u0 >= u1 || u1 <= lo || u0 >= hi {
+            continue;
+        }
+        let (a, b) = (u0.max(lo), u1.min(hi));
+        reach(&mut reached, over(k, a, a)?);
+        reach(&mut reached, over(k, b, b)?);
+        pieces.push_back((k, a, b));
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    let mut held = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    let mut halvings = 0usize;
+    while let Some((k, a, b)) = pieces.pop_front() {
+        let piece = over(k, a, b)?;
+        let passes = piece
+            .iter()
+            .zip(&reached)
+            .any(|(c, r)| c.lo < r.0 - slack || c.hi > r.1 + slack);
+        let m = 0.5 * (a + b);
+        if passes && halvings < BOX_HALVINGS && a < m && m < b {
+            halvings += 1;
+            reach(&mut reached, over(k, m, m)?);
+            pieces.push_back((k, a, m));
+            pieces.push_back((k, m, b));
+            continue;
+        }
+        for (h, c) in held.iter_mut().zip(piece) {
+            *h = (h.0.min(c.lo), h.1.max(c.hi));
+        }
+    }
+    let [x, y, z] = held.map(|(lo, hi)| hi - lo);
+    Some(Vec3::new(x, y, z).length())
+}
+
 /// The distance from the origin to the triangle `a, b, c` (any of them may coincide): to
 /// its plane where the origin projects inside it, else to the nearest of its sides (the
 /// triangle's Voronoi regions; Ericson, *Real-Time Collision Detection*, 5.1.5).
@@ -1534,6 +1633,17 @@ impl BSplineCurve {
     /// Those of the degeneracy test; `InvalidInput` for an unclamped knot vector
     /// (upstream reads outside the control points).
     pub fn has_internal_pole(&self, k: &Kernel, tol: f64) -> Result<bool> {
+        self.has_pole_span(k, tol, |_| Ok(true))
+    }
+
+    /// [`BSplineCurve::has_internal_pole`], a span with coincident control points counting
+    /// only where `confirm`, given the index of its first control point, holds too.
+    fn has_pole_span(
+        &self,
+        k: &Kernel,
+        tol: f64,
+        confirm: impl Fn(usize) -> Result<bool>,
+    ) -> Result<bool> {
         let mut rtn = false;
 
         // no work - no BSplineCurve representation
@@ -1565,6 +1675,9 @@ impl BSplineCurve {
         // for every knot span - seek sets of coincident control points
         let mut ii = 0usize;
         while ii + 1 < unique_knots.len() && !rtn {
+            if ii % 1024 == 0 {
+                k.check_cancelled(OP_POLE)?;
+            }
             knot_count += mults
                 .get(ii)
                 .copied()
@@ -1586,10 +1699,36 @@ impl BSplineCurve {
             }
 
             // remember when ivl is degenerate
-            rtn |= test;
+            rtn |= test && confirm(cp_index)?;
             ii += 1;
         }
         Ok(rtn)
+    }
+
+    /// Whether the `degree + 1` control points of this UV trim from index `first` are
+    /// within `tol` of one another's first on `surface`. `true` where the surface cannot
+    /// be evaluated at one (the caller's own measure stands).
+    fn span_is_a_point_on(
+        &self,
+        k: &Kernel,
+        surface: &Surface,
+        first: usize,
+        tol: f64,
+    ) -> Result<bool> {
+        let Some(cur) = self.nurb.as_ref() else {
+            return Ok(true);
+        };
+        let mut start: Option<Point3> = None;
+        for &pw in cur.cpts().iter().skip(first).take(cur.degree() + 1) {
+            let uv = to_euclid(pw);
+            let Some(image) = ignored(surface.evaluate_point(k, Point2::new(uv.x, uv.y)))? else {
+                return Ok(true);
+            };
+            if !start.get_or_insert(image).closer_than(tol, image) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The first-fundamental-form Cholesky factor `[a, b, c]` used to map a 2D UV trim's
@@ -2853,7 +2992,10 @@ impl BSplineCurve {
 
             // The solution value is not necessarily the length of the first
             // derivative, so evaluate it at the solution parameter.
-            for start in &solutions {
+            for (n, start) in solutions.iter().enumerate() {
+                if n % 1024 == 0 {
+                    k.check_cancelled(OP_ASSERT)?;
+                }
                 // solution parameter value
                 let param = start.param(0)?;
 
@@ -2964,6 +3106,19 @@ impl BSplineCurve {
                         radius_sep,
                     )?
                 };
+                // Not upstream (#29630): the control points' box is at least the curve's, so
+                // a radius that clears its tolerance clears the curve's own. One that does
+                // not is held to the curve's own size, which is the same however the curve
+                // is written ([`curve_box_diagonal`]).
+                if bounded && sols.iter().any(|s| s.solution_value < radius_tol) {
+                    let control = if has_metric {
+                        mapped_size.unwrap_or(size_xyz)
+                    } else {
+                        size_xyz
+                    };
+                    let size = curve_box_diagonal(copy_curve, &domain, control);
+                    radius_tol = bounded_radius_tol(size, size_t);
+                }
                 radii = radii_ok;
                 rtn &= report(
                     &mut list,
@@ -3050,7 +3205,10 @@ impl BSplineCurve {
                 }
                 // the whole trim, certified once
                 let mut whole_clears: Option<bool> = None;
-                for (s, &p) in solutions.iter().zip(&params) {
+                for (n, (s, &p)) in solutions.iter().zip(&params).enumerate() {
+                    if n % 1024 == 0 {
+                        k.check_cancelled(OP_ASSERT)?;
+                    }
                     let growth = (p - domain.min()).abs() <= stretch[0]
                         || (p - domain.max()).abs() <= stretch[1];
                     let smooth_on_surface = match on_surface {
@@ -3118,10 +3276,18 @@ impl BSplineCurve {
         if let Some(l) = trim_metric(k, self, ovr.bounded, ovr.trim_surface, &interval)? {
             pole_curve = mapped_trim(self, l);
         }
-        let has_internal_pole = pole_curve
-            .as_ref()
-            .unwrap_or(self)
-            .has_internal_pole(k, pole_tol)?;
+        // Not upstream (#37500): that metric is the surface's at the trim's middle. A short
+        // span elsewhere, on a faster part of the surface (the strip between two knot lines a
+        // hair apart), is a point only if its control points are one on the surface too.
+        let mapped_on = ovr.trim_surface.filter(|_| pole_curve.is_some());
+        let has_internal_pole = pole_curve.as_ref().unwrap_or(self).has_pole_span(
+            k,
+            pole_tol,
+            |first| match mapped_on {
+                Some(surface) => self.span_is_a_point_on(k, surface, first, pole_tol),
+                None => Ok(true),
+            },
+        )?;
         rtn &= report(
             &mut list,
             key,
@@ -3470,6 +3636,71 @@ mod tests {
                 assert_eq!(list.len(), 1, "{list:?}");
             }
             assert!(!c.assert_valid(&k, None, true, ObjectKey(42)).unwrap());
+        }
+    }
+
+    /// The parabola `x = y^2 / (2 radius)`, `x` from 0 to `length`, whose least radius of
+    /// curvature is `radius`, at its tip: written with degree 2, or raised to degree 4.
+    fn tip_parabola(dim: u64, length: f64, radius: f64, quartic: bool) -> BSplineCurve {
+        let (l, h) = (length, (2.0 * radius * length).sqrt());
+        let mut c = if quartic {
+            // c1 = (b0 + b1) / 2, c2 = (b0 + 4 b1 + b2) / 6, c3 = (b1 + b2) / 2 of the
+            // quadratic's b0, b1, b2
+            curve(
+                4,
+                &[
+                    [l, -h, 0.0],
+                    [0.0, -h / 2.0, 0.0],
+                    [-l / 3.0, 0.0, 0.0],
+                    [0.0, h / 2.0, 0.0],
+                    [l, h, 0.0],
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            )
+        } else {
+            curve(
+                2,
+                &[[l, -h, 0.0], [-l, 0.0, 0.0], [l, h, 0.0]],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+        };
+        c.dim = dim;
+        c
+    }
+
+    /// #29630: a radius is held to a ten-thousandth of the size of the curve, not of its
+    /// control points' box. The tip is the reported cut's: 2.3931 long with a radius of
+    /// 7.55 * 0.0002 / 4.7862 = 3.1549e-4. Its box has the diagonal
+    /// sqrt(2.3931^2 + 8 * 3.1549e-4 * 2.3931) = 2.3944, so it is held to 2.3944e-4; the
+    /// degree 4 control points are 4/3 as long and gave 3.1918e-4. A tip of radius 2.3e-4 is
+    /// below its curve's own 2.3940e-4 and is reported, with that tolerance, in both forms.
+    #[test]
+    fn issue_29630_a_radius_is_held_to_the_curves_own_size() {
+        let k = Kernel::default();
+        let length = 2.3931;
+        for (dim, test_index) in [(2, 13), (3, 14)] {
+            for quartic in [false, true] {
+                let c = tip_parabola(dim, length, 7.55 * 0.0002 / 4.7862, quartic);
+                let mut list = AssertArray::new();
+                let ok = c.assert_valid(&k, Some(&mut list), true, ObjectKey(1));
+                assert!(ok.unwrap() && list.is_empty(), "{dim}D: {list:?}");
+
+                let radius = 2.3e-4;
+                let c = tip_parabola(dim, length, radius, quartic);
+                let ok = c.assert_valid(&k, Some(&mut list), true, ObjectKey(1));
+                assert!(!ok.unwrap(), "{dim}D, quartic {quartic}");
+                let [report] = list.reports() else {
+                    panic!("{list:?}")
+                };
+                assert_eq!(report.test_index, test_index);
+                assert!((report.value - radius).abs() < 1e-6 * radius, "{report:?}");
+                let tol = (length * length + 8.0 * radius * length).sqrt() / 1e4;
+                // the box is certified from above, to a millionth of the control box a side
+                assert!(
+                    report.tol3d >= tol * (1.0 - 1e-12) && report.tol3d < tol * (1.0 + 1e-5),
+                    "{report:?} against {tol}"
+                );
+            }
         }
     }
 
@@ -4166,6 +4397,60 @@ mod tests {
         let (trim, plane) = circle_trim_on_plane((2250.0, 2250.0, 0.003), (4500.0, 4500.0));
         let idx = failed_tests(&k, &trim, Some(&plane));
         assert!(!idx.contains(&15), "{idx:?}");
+    }
+
+    /// #37500: a trim is measured by the metric at its middle, which says nothing of a
+    /// short span on a faster strip of the surface. The sheet's `x` is `10 u` up to `u = 1`,
+    /// rises by `width` over the next `4e-8` of `u` (37.5 per `u` for 1.5e-6), and reaches
+    /// 20 at `u = 2`. The trim's linear pieces are at `u` = 0.2, 1, 1 + 4e-8, 1.8 with
+    /// parameters 0, 2, 2.5, 3, so its middle (1.5) is before the strip, where the speed 10
+    /// maps the middle piece to `10 * 4e-8 = 4e-7`, under the pole tolerance 1e-6. On the
+    /// sheet that piece is `width` long: a pole for 5e-7, none for 1.5e-6.
+    #[test]
+    fn a_trims_short_span_on_a_fast_strip_is_measured_on_that_strip() {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let k = Kernel::default();
+        let gap = 4e-8;
+        let control: Vec<Vec3> = [0.2, 1.0, 1.0 + gap, 1.8]
+            .iter()
+            .map(|&u| Vec3::new(u, 0.5, 0.0))
+            .collect();
+        let trim = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 1,
+            control_points: &control,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 1, 1, 2],
+            knots: &[0.0, 2.0, 2.5, 3.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        for (width, pole) in [(5e-7, true), (1.5e-6, false)] {
+            let rows: Vec<Vec<CPoint>> = [0.0, 10.0, 10.0 + width, 20.0]
+                .iter()
+                .map(|&x| {
+                    [0.0, 10.0]
+                        .iter()
+                        .map(|&y| CPoint::new(x, y, 0.0, 1.0))
+                        .collect()
+                })
+                .collect();
+            let net = NlSurface::new(
+                rows,
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0 + gap, 2.0, 2.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+            let idx = failed_tests(&k, &trim, Some(&sheet));
+            assert_eq!(idx.contains(&15), pole, "width {width}: {idx:?}");
+        }
     }
 
     /// [`radius_clears_on_surface`] bounds the radius of the trim's image: on a plane

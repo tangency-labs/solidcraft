@@ -212,7 +212,7 @@ shape that gives it a volume. It still adds no mass.
 
 ## Linked sub-assemblies
 
-A component linked to another document (`component.link`) is one block by default. With
+A component linked to another document (`component.insert_design`) is one block by default. With
 `expand_linked: true` the export reads the child document through the same linked-document loader
 and folder scope as the rest of the app, and puts the child's links and joints in the tree. The
 child is joined to the placement link by a fixed joint, and every child element is named

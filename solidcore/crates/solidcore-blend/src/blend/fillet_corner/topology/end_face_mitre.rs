@@ -17,11 +17,11 @@
 
 use super::{defect, missing_defect, new_corner_vertex, Nx2TopologyEnv, NO_PRIMARY_EU, OP_NX2};
 use crate::blend::blend_corner::end_face_mitre::{
-    classify, end_face_ring, refused, EndFaceMitre, OP_CLASSIFY,
+    classify, end_face_ring, refused, run_on_past_wall, EndFaceMitre, OP_CLASSIFY,
 };
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_geom::p1::{
-    CornerLookup, FilletCornerId, FilletEdgeType, FilletVertexType,
+    CornerLookup, FilStatus, FilletCornerId, FilletEdgeType, FilletVertexType,
 };
 use crate::error::{EntityRef, Result};
 use crate::intersect::point_class::PointClassType;
@@ -38,6 +38,13 @@ impl FilletCorner {
     /// Q-A and Q-B (each round's end rib on F, `SM_FE_FILLET_X_SIDE_FACE`, imprinted on F),
     /// in that order: the ribs are built between placed ends, so after the mitre's Q. The
     /// rounds run on past the vertex and there is no corner face: a bevel, not blending.
+    ///
+    /// Where the crease leaves one round before F ([`run_on_past_wall`]), the other round runs
+    /// on alone: that round's rail end (A or B) is X, inside its other face, where the crease
+    /// ends, and Q is on the side edge between that face and F. The edges are then P-X (the
+    /// mitre) and the other round's two ribs, X-Q on the face left and Q to its own rail end
+    /// on F. X is placed by
+    /// [`crate::blend::blend_corner::end_face_mitre::place_run_on`], once P is.
     ///
     /// The corner is refused, before anything is made, where it is not this mitre
     /// ([`classify`]): a side edge of the other convexity, or rails that do not cross
@@ -107,9 +114,11 @@ impl FilletCorner {
                  other rail is on",
             ));
         }
+        let run_on = run_on_past_wall(k, target, vertex, &ring, solvers, self.approx_tol_3d)?;
         self.end_face_mitre = Some(EndFaceMitre {
             ring,
             wall_rails: on_wall,
+            run_on,
         });
 
         // both rounds run on past the vertex to their crease and to F: no corner face
@@ -126,19 +135,37 @@ impl FilletCorner {
         }
         self.vertices.push(p);
         let mut rail_ends = [p, p];
-        for (slot, side) in rail_ends.iter_mut().zip(ring.sides) {
+        for (i, ((slot, side), wall)) in rail_ends
+            .iter_mut()
+            .zip(ring.sides)
+            .zip(ring.walls)
+            .enumerate()
+        {
             let fv = new_corner_vertex(k, pseudo, corner)?;
             {
                 let vertex = pseudo.fillet_vertex_mut(fv)?;
-                vertex.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side)));
-                vertex.set_fillet_vertex_type(FilletVertexType::RailXEdgeuse);
+                if run_on.is_some_and(|run_on| run_on.left == i) {
+                    vertex.set_point_class(PointClassType::Face, Some(EntityRef::Face(wall)));
+                    vertex.set_fillet_vertex_type(FilletVertexType::Precomputed);
+                } else {
+                    vertex.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side)));
+                    vertex.set_fillet_vertex_type(FilletVertexType::RailXEdgeuse);
+                }
             }
             self.vertices.push(fv);
             *slot = fv;
         }
         let [a, b] = rail_ends;
         let q = new_corner_vertex(k, pseudo, corner)?;
-        {
+        if let Some(run_on) = run_on {
+            pseudo.set_vertex_point(q, run_on.on_side_edge)?;
+            let side = if run_on.left == 0 { side0 } else { side1 };
+            let fv = pseudo.fillet_vertex_mut(q)?;
+            fv.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side)));
+            fv.set_original_t_param(run_on.side_parameter);
+            fv.set_fillet_vertex_type(FilletVertexType::Precomputed);
+            fv.set_status(FilStatus::Processed);
+        } else {
             let fv = pseudo.fillet_vertex_mut(q)?;
             fv.set_point_class(PointClassType::Face, Some(EntityRef::Face(ring.end_face)));
             fv.set_fillet_vertex_type(FilletVertexType::Precomputed);
@@ -163,8 +190,16 @@ impl FilletCorner {
             )?;
         }
 
-        // edges: the mitre P-Q, then each round's end rib on F, Q-A and Q-B
-        let mitre = pseudo.make_fillet_edge(Some(p), Some(q), Some(corner))?;
+        // edges: the mitre P-Q, then each round's end rib on F, Q-A and Q-B; or the mitre to X,
+        // where the crease leaves a round, and the other round's ribs X-Q and Q to its rail end
+        let on_f = Some(ring.end_face);
+        let [wall0, wall1] = ring.walls;
+        let (crease_end, ribs) = match run_on {
+            None => (q, [(q, a, g0, on_f), (q, b, g1, on_f)]),
+            Some(run_on) if run_on.left == 0 => (a, [(a, q, g1, Some(wall0)), (q, b, g1, on_f)]),
+            Some(_) => (b, [(b, q, g0, Some(wall1)), (q, a, g0, on_f)]),
+        };
+        let mitre = pseudo.make_fillet_edge(Some(p), Some(crease_end), Some(corner))?;
         let primary =
             eu1::primary_edgeuse(pseudo.brep(), mitre)?.ok_or_else(|| nul(NO_PRIMARY_EU))?;
         let mate = eu1::mate(pseudo.brep(), primary)?.ok_or_else(|| nul(NO_PRIMARY_EU))?;
@@ -174,14 +209,14 @@ impl FilletCorner {
             .fillet_edge_mut(mitre)?
             .set_fillet_edge_type(FilletEdgeType::FilletXFillet);
         self.edges.push(mitre);
-        for (rail_end, geom) in [(a, g0), (b, g1)] {
-            let rib = pseudo.make_fillet_edge(Some(q), Some(rail_end), Some(corner))?;
+        for (from, to, geom, face) in ribs {
+            let rib = pseudo.make_fillet_edge(Some(from), Some(to), Some(corner))?;
             let primary =
                 eu1::primary_edgeuse(pseudo.brep(), rib)?.ok_or_else(|| nul(NO_PRIMARY_EU))?;
             pseudo.set_edgeuse_fillet_geom(primary, Some(geom))?;
             let edge = pseudo.fillet_edge_mut(rib)?;
             edge.set_fillet_edge_type(FilletEdgeType::FilletXSideFace);
-            edge.set_original_face(Some(ring.end_face));
+            edge.set_original_face(face);
             self.edges.push(rib);
         }
         Ok(())

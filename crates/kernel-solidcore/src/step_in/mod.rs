@@ -8,6 +8,7 @@
 //! warning rather than a failure wherever the rest of the file is still usable.
 
 mod checks;
+mod free_curves;
 pub mod p21;
 mod parallel;
 mod pmi;
@@ -325,9 +326,28 @@ struct MappedItem {
     target: u64,
 }
 
+/// The side of a surface a style is looked for on: a file can style a face's outside and its
+/// inside apart (`SURFACE_STYLE_USAGE`'s `.POSITIVE.` and `.NEGATIVE.`, `.BOTH.` for the two).
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Outside,
+    /// The inside's style too, for an item that has no other.
+    Any,
+}
+
+impl Side {
+    /// Whether what `e` leads to styles only the other side.
+    fn leaves_out(self, e: &Entity) -> bool {
+        matches!(self, Side::Outside) && e.name() == "SURFACE_STYLE_USAGE" && e.params().first().and_then(Param::as_enum) == Some("NEGATIVE")
+    }
+}
+
 struct Reader {
     ex: Arc<Exchange>,
     units: HashMap<u64, Units>,
+    /// Contexts whose angle unit cannot be read: the warning not yet given (no item of theirs
+    /// has read an angle so far) and the entities looked at for one.
+    angle_notes: HashMap<u64, (Option<String>, HashSet<u64>)>,
     warnings: BTreeMap<String, Noted>,
     /// Representation → its items and context.
     reps: HashMap<u64, (Vec<u64>, Option<u64>)>,
@@ -458,6 +478,7 @@ impl Reader {
         Self {
             ex,
             units: HashMap::new(),
+            angle_notes: HashMap::new(),
             warnings: BTreeMap::new(),
             reps: HashMap::new(),
             rep_links: HashMap::new(),
@@ -569,6 +590,7 @@ impl Reader {
         let mut repeated = false;
         let mut solid_items = 0;
         let mut faced: Vec<u64> = Vec::new(); // tessellated solids and shells
+        let mut outside_coloured: HashSet<u64> = HashSet::new(); // items with an outside colour
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
             if solidcore_step::topology::is_solid_item(e.name()) || (tessellated::is_item(e) && !tessellated::is_piece(e)) {
@@ -632,15 +654,22 @@ impl Reader {
                         self.styled_items.insert(id, item);
                     }
                     if let Some(item) = rf(2)
-                        && let Some((c, name)) = self.find_colour(p.get(1))
+                        && let Some((c, name, side)) =
+                            [Side::Outside, Side::Any].into_iter().find_map(|side| self.find_colour(p.get(1), side).map(|(c, name)| (c, name, side)))
                     {
-                        if !self.colors.contains_key(&item)
-                            && let Some(name) = name
-                        {
-                            self.color_names.insert(item, name);
+                        if !self.colors.contains_key(&item) {
+                            if let Some(name) = name {
+                                self.color_names.insert(item, name);
+                            }
+                            if side == Side::Outside {
+                                outside_coloured.insert(item);
+                            }
                         }
                         self.colors.entry(item).or_insert(c);
-                        if let Some(t) = self.find_transparency(p.get(1)) {
+                        // An outside colour is not made see-through by another style's inside.
+                        if (side == Side::Outside || !outside_coloured.contains(&item))
+                            && let Some(t) = self.find_transparency(p.get(1), side)
+                        {
                             self.opacity.entry(item).or_insert((1.0 - t).clamp(0.0, 1.0));
                         }
                     }
@@ -797,9 +826,8 @@ impl Reader {
         }
     }
 
-    /// First colour reachable from a style list (bounded search).
-    /// SURFACE_STYLE_TRANSPARENT under a style list (0 = opaque, 1 = invisible).
-    fn find_transparency(&self, styles: Option<&Param>) -> Option<f32> {
+    /// SURFACE_STYLE_TRANSPARENT under a style list, on `side` (0 = opaque, 1 = invisible).
+    fn find_transparency(&self, styles: Option<&Param>, side: Side) -> Option<f32> {
         let mut queue: Vec<u64> = styles?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
         let mut seen = HashSet::new();
         while let Some(id) = queue.pop() {
@@ -810,7 +838,7 @@ impl Reader {
             if e.name() == "SURFACE_STYLE_TRANSPARENT" {
                 return e.params().first().and_then(Param::as_f64).filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0) as f32);
             }
-            if e.name() == "COLOUR_RGB" {
+            if e.name() == "COLOUR_RGB" || side.leaves_out(e) {
                 continue;
             }
             for r in &e.records {
@@ -826,8 +854,9 @@ impl Reader {
         None
     }
 
-    /// The surface colour a style list gives, with its name in the file when it has one.
-    fn find_colour(&self, styles: Option<&Param>) -> Option<([f32; 3], Option<String>)> {
+    /// The surface colour a style list gives on `side`, with its name in the file when it has one:
+    /// the first one reached (bounded search).
+    fn find_colour(&self, styles: Option<&Param>, side: Side) -> Option<([f32; 3], Option<String>)> {
         let mut queue: Vec<u64> = styles?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
         let mut seen = HashSet::new();
         while let Some(id) = queue.pop() {
@@ -851,7 +880,8 @@ impl Reader {
                     | "SURFACE_STYLE_SEGMENTATION_CURVE"
                     | "SURFACE_STYLE_CONTROL_GRID"
                     | "SURFACE_STYLE_PARAMETER_LINE"
-            ) {
+            ) || side.leaves_out(e)
+            {
                 continue;
             }
             if e.name() == "COLOUR_RGB" {
@@ -903,7 +933,22 @@ impl Reader {
         {
             self.note(IssueKind::File, None, 0, format!("representation context #{id}: {why}"));
         }
+        self.note_angle_unit(rep, ctx);
         context_units(&self.ex, ctx, &mut self.units)
+    }
+
+    /// A context's angle unit that the file leaves out or cannot be read is said once, and only
+    /// when an item of one of its representations reads an angle.
+    fn note_angle_unit(&mut self, rep: u64, ctx: Option<u64>) {
+        let (Some(id), Some((items, _))) = (ctx, self.reps.get(&rep)) else { return };
+        let ex = &self.ex;
+        let (pending, seen) = self.angle_notes.entry(id).or_insert_with(|| (solidcore_step::units::angle_unit_note(ex, id), HashSet::new()));
+        if pending.is_some()
+            && solidcore_step::units::reads_angle(ex, items, seen)
+            && let Some(why) = pending.take()
+        {
+            self.warn(format!("representation context #{id}: {why}"));
+        }
     }
 
     /// The placement an item states: an AXIS2_PLACEMENT's frame, or a
@@ -2794,6 +2839,12 @@ impl LiveReading {
         if let Some(warning) = solidcore_record::step::protocol::declared(&ex.schemas).warning {
             rd.warn(warning);
         }
+        // Curves on their own are left out: the import takes solids and surfaces only.
+        let free = free_curves::find(&ex, rd.reps.values().map(|(items, _)| items.as_slice()));
+        let note = free.as_ref().map(|free| format!("{} not imported: curves that belong to no face or edge can't be imported yet", free.counted()));
+        if let Some(note) = &note {
+            rd.warn(note.clone());
+        }
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
         let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
         let mut report = rd.report(&warnings, single_root);
@@ -2833,8 +2884,12 @@ impl LiveReading {
                 .filter(|issue| matches!(issue.kind, IssueKind::NotImported | IssueKind::Refused))
                 .map(|issue| issue.detail.as_str())
                 .collect();
-            let why = if failures.is_empty() {
-                warnings.into_iter().next().unwrap_or_else(|| "the file has no solids".into())
+            let only_curves = free.filter(|free| free.only && rd.plan.is_empty());
+            let why = if let Some(free) = only_curves {
+                format!("the file holds only free curves, which can't be imported yet: {}", free.counted())
+            } else if failures.is_empty() {
+                // The note on free curves is not why nothing was built.
+                warnings.into_iter().find(|w| note.as_ref() != Some(w)).unwrap_or_else(|| "the file has no solids".into())
             } else {
                 failures.join("; ")
             };

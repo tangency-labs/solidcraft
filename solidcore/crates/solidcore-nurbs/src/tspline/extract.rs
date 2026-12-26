@@ -1,11 +1,13 @@
 //! Conversions: a tensor NURBS surface as a T-spline and back (a T-mesh without T-junctions is
 //! a tensor B-spline; 2003 §3 and §5), and Bézier extraction — the surface as rational Bézier
-//! patches over the rectangles where every blending function is one polynomial.
+//! patches over the rectangles where every blending function is one polynomial, each with the
+//! rounding bound of its coefficients. Both read the domain inside each side's own frame.
 
 use super::mesh::{Grid, TMesh};
-use super::{frame, invalid, Blend, SplineError, SplineResult, TSpline};
+use super::{invalid, sheet_frames, Blend, SplineError, SplineResult, TSpline};
 use crate::parameter_line::{basis_bezier, check_knots};
 use cad_geom::bezier::{bezier_point, HPoint};
+use cad_geom::interval::UNIT;
 use cad_values::Vec3;
 
 /// Most unit-edge marks and coefficient products in one Bézier extraction.
@@ -102,6 +104,10 @@ pub struct BezierPatch {
     pub t: [f64; 2],
     pub degree: [usize; 2],
     pub ctrl: Vec<HPoint>,
+    /// The most the homogeneous coordinates of `ctrl` can be off the exact Bernstein coefficients
+    /// of the T-spline over the patch by the rounding of the extraction: `[x·w, y·w and z·w, w]`
+    /// (derived where [`TSpline::bezier_elements`] computes it).
+    pub rounding: [f64; 2],
 }
 
 impl BezierPatch {
@@ -144,7 +150,8 @@ impl TSpline {
     /// mesh is knot `i + (p+1)/2` of the knot vector, so the blending function at a vertex is
     /// the B-spline basis function of that control point (rays that leave the mesh repeat the
     /// boundary line, 2003 §3). Knot vectors whose first and last `(p+1)/2 + 1` knots are not
-    /// equal are clamped first (same surface on the same domain).
+    /// equal are clamped first (same surface on the same domain). Every side is a sheet side,
+    /// with its `(p−1)/2` frame lines.
     pub fn from_tensor(n: &Tensor) -> SplineResult<TSpline> {
         n.count()?;
         let degree = n.degree;
@@ -176,13 +183,36 @@ impl TSpline {
         TSpline::from_homogeneous(mesh, degree, n.ctrl)
     }
 
-    /// The T-spline as a tensor NURBS surface, when its mesh has no T-junctions.
+    /// The T-spline as a tensor NURBS surface, when its mesh has no T-junctions and every side
+    /// is a sheet side. Each end of a knot vector repeats its outermost line `(p+1)/2` more
+    /// times, as rays that leave the mesh do; that is the tensor's whole space only where the
+    /// side has its frame. A side with no frame lines is one to be joined: the functions there
+    /// read on into the neighbour, which is part of the tensor form (the extended chart), so such a
+    /// T-spline has none of its own, and an atlas has none.
     pub fn to_tensor(&self) -> SplineResult<Tensor> {
+        if self.atlas.is_some() {
+            return Err(SplineError::Unsupported(
+                "a cage of several charts as one tensor surface".into(),
+            ));
+        }
         if !self.mesh.is_regular() {
             return Err(SplineError::Unsupported(
                 "a T-mesh with T-junctions as one tensor surface".into(),
             ));
         }
+        if self.frames() != sheet_frames(self.degree) {
+            return Err(SplineError::Unsupported(
+                "a T-spline with a side to be joined as one tensor surface of its own".into(),
+            ));
+        }
+        self.tensor_form()
+    }
+
+    /// The tensor whose knot vectors are the grid's lines with each end repeated `(p+1)/2` more
+    /// times, as rays that leave the mesh repeat the end line, and whose controls are the
+    /// T-spline's: the T-spline itself when its mesh has no T-junctions, whatever its frames (an
+    /// extended chart's cut sides read the same repeated line; the `atlas` module notes).
+    pub(super) fn tensor_form(&self) -> SplineResult<Tensor> {
         let pad = |k: &[f64], p: usize| -> Vec<f64> {
             let h = p.div_ceil(2);
             let (first, last) = (
@@ -209,20 +239,27 @@ impl TSpline {
     /// functions (each function's s-knots across its t-support and t-knots across its
     /// s-support) are marked on the index grid and the domain's cells are gathered into
     /// rectangles that no marked line crosses. Each function's Bernstein coefficients on a
-    /// rectangle come from knot insertion ([`basis_bezier`]). Patches tile the domain and meet
-    /// at T-points where their corners land on a neighbour's side.
+    /// rectangle come from knot insertion ([`basis_bezier`]). Patches tile the domain (inside
+    /// each side's own frame) and meet at T-points where their corners land on a neighbour's
+    /// side. Each patch carries the rounding bound of its coefficients
+    /// ([`BezierPatch::rounding`]).
     pub fn bezier_elements(&self) -> SplineResult<Vec<BezierPatch>> {
+        if self.atlas.is_some() {
+            return Err(SplineError::Unsupported(
+                "the Bézier elements of a cage of several charts are not yet built".into(),
+            ));
+        }
         let g = &self.mesh.grid;
         let marks = knot_lines(g, &self.blends)?;
-        let [cs, ct] = frame(self.degree);
+        let [s0f, s1f, t0f, t1f] = g.frames;
         let (ns, nt) = (g.ns(), g.nt());
-        let (ci_end, cj_end) = (ns - 1 - cs, nt - 1 - ct);
+        let (ci_end, cj_end) = (ns - 1 - s1f, nt - 1 - t1f);
         let mut taken = vec![false; ns * nt];
         let is_taken =
             |taken: &[bool], i: usize, j: usize| taken.get(j * ns + i).copied().unwrap_or(true);
         let mut rects = Vec::new();
-        for cj in ct..cj_end {
-            for ci in cs..ci_end {
+        for cj in t0f..cj_end {
+            for ci in s0f..ci_end {
                 if is_taken(&taken, ci, cj) {
                     continue;
                 }
@@ -257,6 +294,9 @@ impl TSpline {
                 continue;
             }
             let mut ctrl = vec![HPoint::ZERO; (ps + 1) * (pt + 1)];
+            // The terms summed into each coefficient and the sums of their sizes (of x·w, y·w
+            // and z·w, and of w), for the rounding bound; they do not enter the coefficients.
+            let (mut terms, mut size, mut weight) = (0usize, 0.0f64, 0.0f64);
             for (b, c) in self.blends.iter().zip(&self.ctrl) {
                 let [[bs0, bs1], [bt0, bt1]] = b.support();
                 if !(s1.min(bs1) > s0.max(bs0) && t1.min(bt1) > t0.max(bt0)) {
@@ -277,6 +317,9 @@ impl TSpline {
                         }
                     }
                 }
+                terms += 1;
+                size += c.x.abs().max(c.y.abs()).max(c.z.abs());
+                weight += c.w.abs();
             }
             if ctrl.iter().any(|h| !h.is_finite() || !(h.w > 0.0)) {
                 return invalid("a Bézier patch has a non-positive weight");
@@ -286,10 +329,61 @@ impl TSpline {
                 t: [t0, t1],
                 degree: self.degree,
                 ctrl,
+                rounding: [
+                    extraction_rounding(self.degree, terms, size),
+                    extraction_rounding(self.degree, terms, weight),
+                ],
             });
         }
         Ok(out)
     }
+}
+
+/// The rounding bound of a Bézier patch's coefficients ([`TSpline::bezier_elements`]): how far a
+/// homogeneous coordinate can be from the exact Bernstein coefficient, for `terms` blending
+/// functions summed whose control points' sizes in that coordinate add up to `size` (computed;
+/// the largest of `x·w`, `y·w` and `z·w`, or `w`).
+///
+/// Derivation (Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1: `γ_n = n u /
+/// (1 − n u)` bounds a chain of `n` rounded operations; definitions-and-certificates.md §4.4):
+///
+/// 1. One function's Bernstein coefficient on the patch ([`basis_bezier`]) is a sum of leaves,
+///    each a product of split factors `(x − a)/(b − a)` in `[0, 1]` (three roundings each, or an
+///    exact 1) taken one per knot insertion. Along any path of the insertion tree each insertion
+///    of the patch's low end drops a knot below it or one above it, and each insertion of its
+///    high end one above it or one below it, from `p + 2` knots: at most `m = 2p + 4` insertions,
+///    so `4m` roundings a leaf, and at most `L = 2^m` leaves (two children an insertion), whose
+///    non-negative sum adds `L` more. So the coefficient `β` is computed as `β (1 + θ)`, `|θ| ≤
+///    γ_(4m + L)`, and `0 ≤ β ≤ 1` (convex knot insertion of a function at most 1).
+/// 2. The patch's coefficient `Σ_b c_b (β_i β_j)` adds two products a term and `terms` sums, so a
+///    coordinate is off by at most `γ_K Σ_b |c_b| β_i β_j ≤ γ_K Σ_b |c_b|` (`c_b` that coordinate
+///    of the control point), with `K = 4m_s + L_s + 4m_t + L_t + 2 + terms`.
+/// 3. `size`, the computed `Σ_b |c_b|`, is the exact sum times at most `1 + γ_terms`.
+///
+/// So the bound is `γ_K · size · (1 + γ_terms)`. It is infinite where `K u` reaches 1, which no
+/// degree up to [`crate::MAX_SPLINE_DEGREE`] does.
+fn extraction_rounding(degree: [usize; 2], terms: usize, size: f64) -> f64 {
+    let gamma = |n: f64| {
+        let nu = n * UNIT;
+        if nu < 1.0 {
+            nu / (1.0 - nu)
+        } else {
+            f64::INFINITY
+        }
+    };
+    // `4m + L` for one direction of degree `p`, as a float (`2^m` outgrows `usize` on 32 bits; an
+    // exact power of two below `2^64`, infinite past it).
+    let one = |p: usize| {
+        let m = 2 * p + 4;
+        let leaves = u32::try_from(m)
+            .ok()
+            .and_then(|m| 1u64.checked_shl(m))
+            .map_or(f64::INFINITY, |l| l as f64);
+        4.0 * m as f64 + leaves
+    };
+    let [ps, pt] = degree;
+    let k = one(ps) + one(pt) + 2.0 + terms as f64;
+    gamma(k) * size * (1.0 + gamma(terms as f64))
 }
 
 /// The unit edges of the index grid that carry a knot line of some blending function: each

@@ -174,6 +174,49 @@ pub(crate) fn label_of(id: &str) -> Option<String> {
     solidcraft_engine::find_command(id).map(|spec| short(spec.label).to_string())
 }
 
+/// Localize the editor's tool names without changing the catalog or saved tool IDs.
+fn localized_tool_label<'a>(id: &str, label: &'a str) -> &'a str {
+    match id {
+        "repeat" => tr!("ui.repeat"),
+        "delete" => tr!("ui.delete"),
+        "undo" => tr!("ui.undo"),
+        "ui.fit" => tr!("ui.fit"),
+        "ui.home" => tr!("ui.homeView"),
+        "ui.lookAt" => tr!("ui.look_at"),
+        "ui.finishSketch" => tr!("ui.finish_sketch"),
+        "ui.workspace.design" => tr!("tab_strip.workspace_design"),
+        "ui.clear" => tr!("cmd.select_clear"),
+        _ => solidcraft_ui_text::tr_command(id, label),
+    }
+}
+
+/// Index reordered captions once per locale so a partial query can match the original
+/// words even when egui needs a different order. The picker still draws the same label.
+fn reading_labels(ui: &egui::Ui) -> std::sync::Arc<BTreeMap<String, &'static str>> {
+    let locale = solidcraft_ui_text::locale();
+    let catalog = locale.catalog();
+    let key = egui::Id::unique(("gesture_reading_labels", catalog.id));
+    ui.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(key, || {
+            let mut labels = BTreeMap::new();
+            for (id, reading) in catalog.messages() {
+                if solidcraft_ui_text::bidi::has_rtl(reading) {
+                    let shown = locale.text(id);
+                    if shown != reading.as_str() {
+                        labels.insert(shown.to_owned(), reading.as_str());
+                    }
+                }
+            }
+            std::sync::Arc::new(labels)
+        })
+        .clone()
+    })
+}
+
+fn localized_label_of(id: &str) -> Option<String> {
+    label_of(id).map(|label| localized_tool_label(id, &label).to_owned())
+}
+
 /// The tool `id` as a menu item (its state follows the design), or none for an unknown id.
 pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
     match id {
@@ -698,7 +741,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                         .size(t.font_small)
                         .color(t.text_dim),
                     );
-                    let tool_labels: Vec<_> = list.iter().filter_map(|tool| label_of(tool)).collect();
+                    let tool_labels: Vec<_> = list.iter().filter_map(|tool| localized_label_of(tool)).collect();
                     let tool_labels: Vec<_> = tool_labels.iter().map(String::as_str).collect();
                     let columns = [
                         crate::ui_kit::Column::new(solidcraft_ui_text::tr_label("Position"), 0.0),
@@ -714,7 +757,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                         for (i, tool) in list.iter().enumerate() {
                             table.row(ui, &i.to_string(), false, |row| {
                                 row.cell(|ui| crate::ui_kit::text(ui, &(i + 1).to_string(), crate::ui_kit::Text::Cell));
-                                let shown = label_of(tool).unwrap_or_default();
+                                let shown = localized_label_of(tool).unwrap_or_default();
                                 row.cell(|ui| {
                                     let picker = crate::ui_kit::dropdown_menu_with_close_behavior(
                                         ui,
@@ -727,17 +770,22 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                                             crate::ui_kit::text_field(ui, &mut filter, solidcraft_ui_text::tr_label("Filter…"));
                                             ui.data_mut(|d| d.insert_temp(filter_id, filter.clone()));
                                             let needle = filter.trim().to_lowercase();
+                                            let readings = solidcraft_ui_text::bidi::has_rtl(&needle).then(|| reading_labels(ui));
                                             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                                                 for (id, label) in &catalog {
+                                                    let localized = localized_tool_label(id, label);
+                                                    let reading = readings.as_ref().and_then(|map| map.get(localized));
                                                     if !needle.is_empty()
                                                         && !label.to_lowercase().contains(&needle)
+                                                        && !localized.to_lowercase().contains(&needle)
                                                         && !id.to_lowercase().contains(&needle)
+                                                        && !reading.is_some_and(|text| text.to_lowercase().contains(&needle))
                                                     {
                                                         continue;
                                                     }
                                                     let taken = list.contains(id) && *id != list[i];
                                                     let r = ui
-                                                        .add_enabled_ui(!taken, |ui| crate::ui_kit::list_picker(ui, id, label, *id == list[i]))
+                                                        .add_enabled_ui(!taken, |ui| crate::ui_kit::list_picker(ui, id, localized, *id == list[i]))
                                                         .inner;
                                                     if r.clicked() {
                                                         op = Some(Op::Set(i, id.clone()));
@@ -1106,6 +1154,96 @@ mod tests {
         h.frame_with(pointer(egui::pos2(20.0, 400.0), false));
         h.frames(2);
         assert!(!egui::Popup::is_any_open(&h.ctx), "clicking outside dismisses the picker");
+    }
+
+    #[test]
+    fn gesture_tool_labels_are_localized() {
+        use crate::scenario::Harness;
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "de".into();
+        h.call("ui.resize", json!({"width":1400,"height":900}));
+        let tools = ["surface.loft", "repeat", "delete", "undo", "ui.workspace.design"];
+        h.app.preferences.mouse_gestures.set_tools(Studio::Surface, tools.iter().map(|id| id.to_string()).collect());
+        h.app.gesture.editor.open = true;
+        h.app.gesture.editor.studio = Studio::Surface;
+        h.frames(6);
+
+        let german = solidcraft_ui_text::Locale::for_language("de");
+        let loft = german.text("cmd.surface_loft");
+        assert_ne!(loft, "Surface Loft");
+        for label in [loft, "Wiederholen", "Löschen", "Rückgängig", "Design-Arbeitsbereich"] {
+            assert!(h.widget(label).is_some(), "missing localized tool {label}");
+        }
+        assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Surface), tools);
+
+        h.app.preferences.language = "en".into();
+        h.frames(3);
+        for label in ["Surface Loft", "Repeat", "Delete", "Undo", "Design workspace"] {
+            assert!(h.widget(label).is_some(), "missing English tool {label}");
+        }
+        assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Surface), tools);
+    }
+
+    #[test]
+    fn gesture_tool_search_matches_localized_labels() {
+        check_tool_search("de", "surface.loft", "cmd.surface_loft", "Surface Loft");
+    }
+
+    #[test]
+    fn gesture_tool_search_matches_hebrew_reading_order() {
+        check_tool_search("he", "ui.home", "ui.homeView", "Home View");
+    }
+
+    fn check_tool_search(language: &str, id: &str, key: &str, english: &str) {
+        use crate::scenario::{Harness, handle_at};
+        use crate::test_support::{click, pointer};
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = language.into();
+        h.call("ui.resize", json!({"width":1400,"height":900}));
+        h.app.preferences.mouse_gestures.set_tools(Studio::Surface, vec!["undo".into(), "surface.extrude".into()]);
+        h.app.gesture.editor.open = true;
+        h.app.gesture.editor.studio = Studio::Surface;
+        h.frames(6);
+        click(&mut h, "gestures:tool:0");
+
+        let locale = solidcraft_ui_text::Locale::for_language(language);
+        let placeholder = locale.label("Filter…");
+        let shown = locale.text(key);
+        let reading = locale.reading(key).expect("translated tool label");
+        assert_ne!(shown, english);
+        if language == "he" {
+            assert_ne!(reading, shown);
+        }
+        let search = h
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == placeholder => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            })
+            .expect("the picker displays its localized search field");
+
+        for query in [reading, shown, english, id] {
+            h.frame_with(pointer(search, true));
+            h.frame_with(pointer(search, false));
+            h.frames(2);
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":query})).unwrap();
+            h.frames(2);
+            assert!(handle_at(&format!("dialog:list:{id}")).is_some(), "search matches {query}");
+            assert!(handle_at("dialog:list:solid.box").is_none(), "unmatched tools are filtered out");
+            assert!(h.widget(shown).is_some(), "the picker displays the localized label");
+        }
+
+        click(&mut h, &format!("dialog:list:{id}"));
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert_eq!(h.app.preferences.mouse_gestures.tools(Studio::Surface), [id, "surface.extrude"]);
     }
 
     #[test]

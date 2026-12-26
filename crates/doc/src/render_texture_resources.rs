@@ -328,7 +328,7 @@ pub(crate) fn check_json_budget(text: &str) -> Result<()> {
         render: Render,
     }
     let Design { render: Render { texture_resources: () } } =
-        serde_json::from_str(text).map_err(|e| invalid(format!("texture resource admission: {e}")))?;
+        serde_json::from_str(text).map_err(|e| crate::render_resources::unreadable_or(e, "texture resource admission"))?;
     Ok(())
 }
 fn budgets<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<(), D::Error> {

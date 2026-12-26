@@ -1,0 +1,26 @@
+{
+  "en": {
+    "motion.no_moving_joint": "This design has no joint that can move. Create a joint first."
+  },
+  "ar": {
+    "motion.no_moving_joint": "لا يحتوي هذا التصميم على مفصل يمكنه التحرك. أنشئ مفصلًا أولًا."
+  },
+  "de": {
+    "motion.no_moving_joint": "Dieses Design hat kein Gelenk, das sich bewegen kann. Erstellen Sie zuerst ein Gelenk."
+  },
+  "he": {
+    "motion.no_moving_joint": "בתכן הזה אין מפרק שיכול לזוז. צרו מפרק קודם."
+  },
+  "ja": {
+    "motion.no_moving_joint": "この設計には動かせるジョイントがありません。先にジョイントを作成してください。"
+  },
+  "ko": {
+    "motion.no_moving_joint": "이 디자인에는 움직일 수 있는 관절이 없습니다. 먼저 관절을 만드세요."
+  },
+  "vi": {
+    "motion.no_moving_joint": "Thiết kế này không có khớp nối nào có thể chuyển động. Hãy tạo một khớp nối trước."
+  },
+  "zh": {
+    "motion.no_moving_joint": "此设计中没有可运动的接头。请先创建接头。"
+  }
+}

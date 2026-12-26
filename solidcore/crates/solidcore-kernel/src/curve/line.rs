@@ -2300,8 +2300,12 @@ impl Line {
     }
 
     /// Scales (about the origin, per axis) and then rotates and moves the line
-    /// (`Transform`); point, unit vector and scale are rebuilt from the images of the
-    /// STEP points at 0 and 1, and an existing NURB is transformed.
+    /// (`Transform`), and transforms an existing NURB. A line used only between its STEP
+    /// points at 0 and 1 is rebuilt from their images: each of its points is a mean of the
+    /// two, so no further off than they are. Not upstream (tangency-labs/solidcraft#34135):
+    /// any other line has its point moved as a point and its step as a vector. Upstream takes
+    /// the images there too, and at step `t` their rounding, an ulp of the coordinates, comes
+    /// `|1 - t| + |t|` times over (1e-11 at 2e5 grew to 2e-8 on a cone's generator).
     ///
     /// # Errors
     ///
@@ -2315,14 +2319,16 @@ impl Line {
             return Ok(());
         }
 
-        // Get Anal StartPoint and Line(1.0) point.
+        // Get Anal StartPoint and Line(1.0) point, and the step between them.
         let mut start = self.point;
         let mut end = self.evaluate_step_point(1.0);
+        let mut step = self.scale * self.vector;
 
-        // scale the points
+        // scale them
         if let Some(s) = scale {
             start = start.multiply(s);
             end = end.multiply(s);
+            step = step.multiply(s);
         }
 
         // rotate and move the points
@@ -2330,8 +2336,13 @@ impl Line {
         end = rotate_n_move.transform_point(end);
 
         // reset the analytic parameters
+        let between_the_points = self.anal_domain.min() >= 0.0 && self.anal_domain.max() <= 1.0;
         self.point = start;
-        self.vector = end - start;
+        self.vector = if between_the_points {
+            end - start
+        } else {
+            rotate_n_move.transform_vector(step)
+        };
         self.scale = self.vector.length();
         self.vector = self.vector.unitize_or_z();
 
@@ -2448,6 +2459,31 @@ impl Line {
             )?;
             Ok(Some(new_curve))
         }
+    }
+
+    /// The same segment read over `interval`: its ends keep their places and its natural
+    /// interval becomes `interval` (the NURB is rebuilt). Not upstream:
+    /// [`Self::deform_to_end_point_targets`] leaves the moved line on `[0, 1]`, where a
+    /// caller holds other curves of the line on its former parameters. A line of no length,
+    /// one turned inside out, or an `interval` with no finite length changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Those of rebuilding the NURB.
+    pub(crate) fn read_over(&mut self, interval: Extent1d) -> Result<()> {
+        let length = interval.length();
+        let own = self.anal_domain;
+        if self.inside_out || own == interval || own.length() <= 0.0 {
+            return Ok(());
+        }
+        if !length.is_finite() || length <= EFF_ZERO {
+            return Ok(());
+        }
+        let start = self.evaluate_step_point(own.min());
+        self.scale *= own.length() / length;
+        self.point = start - interval.min() * self.scale * self.vector;
+        self.anal_domain = interval;
+        self.make_nurb_owned(None)
     }
 
     /// Trims the line to `trim_interval` (NURB domain, not snapped) (`Trim`): the
@@ -3124,6 +3160,59 @@ mod tests {
         let n = l.reverse_parameterization(&Extent1d::from_min_max(3.0, 5.0));
         assert_eq!(n, Extent1d::from_min_max(3.0, 5.0));
         assert_eq!(l.line_vector(), Vec3::new(-1.0, 0.0, 0.0));
+    }
+
+    /// tangency-labs/solidcraft#34135: a move turns an unbounded line's direction and leaves
+    /// its length, however far the line is from the origin: a translation keeps both, and a
+    /// quarter turn about z takes `(-0.6 c, -0.6 s, 0.8)` to `(0.6 s, -0.6 c, 0.8)`. Read off
+    /// the moved points at 0 and 1, the direction was 1e-11 off here.
+    #[test]
+    fn a_move_far_from_the_origin_keeps_the_direction() {
+        let (c, s) = (det::cos(0.6131), det::sin(0.6131));
+        let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        let dir = Vec3::new(-0.6 * c, -0.6 * s, 0.8);
+        let line = Line::infinite(far, 1.25 * dir, 3, false);
+
+        let mut along = Axis2Placement::IDENTITY;
+        along.translate(Vec3::new(1.7, -2.9, 3.3));
+        let mut turn = Axis2Placement::IDENTITY;
+        turn.rotate_about_axis_at_point(
+            std::f64::consts::FRAC_PI_2,
+            far + dir,
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        for (what, by, want) in [
+            ("translated", along, dir),
+            ("turned", turn, Vec3::new(0.6 * s, -0.6 * c, 0.8)),
+        ] {
+            let mut moved = line.copy();
+            moved.transform(&by, None).unwrap();
+            let off = (moved.line_vector() - want).length();
+            assert!(off < 1e-15, "{what}: direction {off:e} off");
+            let scale = (moved.line_scale() - 1.25).abs();
+            assert!(scale < 1e-15, "{what}: scale {scale:e} off");
+        }
+
+        // scaled as well: twice the length along the same direction, the mirror image in z = 0,
+        // and x and y halved, which takes `(-0.6 c, -0.6 s, 0.8)` to `(-0.3 c, -0.3 s, 0.8)`
+        let flat = Vec3::new(-0.3 * c, -0.3 * s, 0.8);
+        let short = 0.73_f64.sqrt();
+        for (by, dir, scale) in [
+            (Vec3::new(2.0, 2.0, 2.0), dir, 2.5),
+            (
+                Vec3::new(1.0, 1.0, -1.0),
+                Vec3::new(dir.x, dir.y, -0.8),
+                1.25,
+            ),
+            (Vec3::new(0.5, 0.5, 1.0), flat / short, 1.25 * short),
+        ] {
+            let mut moved = line.copy();
+            moved.transform(&along, Some(by)).unwrap();
+            let off = (moved.line_vector() - dir).length();
+            assert!(off < 1e-15, "scaled by {by:?}: direction {off:e} off");
+            let off = (moved.line_scale() - scale).abs();
+            assert!(off < 1e-15, "scaled by {by:?}: scale {off:e} off");
+        }
     }
 
     #[test]

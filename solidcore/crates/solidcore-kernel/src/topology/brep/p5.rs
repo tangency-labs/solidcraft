@@ -2210,7 +2210,8 @@ fn glue_with_notification_identity(
         use_.vertex_face_gap.reset();
     }
     remove_owned_vertex(b, deleted);
-    destroy_topology_record(b, crate::error::EntityRef::Vertex(deleted))?;
+    // `deleted` was just removed from `b.vertex_list` above, so avoid a redundant O(V) rescan.
+    b.remove_vertex_record_unlisted(deleted)?;
     if let Some(first) = first.filter(|&first| first != last) {
         if let Some(vu) = shell_vertexuse(b, last)? {
             let vertex = b
@@ -2868,6 +2869,7 @@ fn make_manifold_in(
         if regions.is_empty() {
             return Err(named(TopologyFailure::NoFiniteRegion));
         }
+        let mut marks = crate::topology::topology_traverser::Marks::default();
         for face in brep_faces(b)? {
             let (first, last) = face_shells(b, face)?;
             let r1 = b
@@ -2883,7 +2885,7 @@ fn make_manifold_in(
             if r1 != r2 && (keep1 != keep2 || (keep_interior_faces && keep1)) {
                 continue;
             }
-            delete_face(k, b, Some(&mut *env), face, false, true, None)?;
+            delete_face_with_marks(k, b, Some(&mut *env), &mut marks, face, false, true, None)?;
         }
         for edge in brep_edges(b)? {
             if crate::topology::edge::is_wire(b, edge)? {
@@ -3019,6 +3021,32 @@ fn delete_face(
     nest: bool,
     keep_region: Option<RegionId>,
 ) -> Result<()> {
+    let mut marks = crate::topology::topology_traverser::Marks::default();
+    delete_face_with_marks(
+        k,
+        b,
+        notifications,
+        &mut marks,
+        face,
+        delete_edges_vertices,
+        nest,
+        keep_region,
+    )
+}
+
+/// [`delete_face`] reusing a caller-owned [`crate::topology::topology_traverser::Marks`]
+/// across a batch of face deletions so mark tables are not reallocated per face.
+#[allow(clippy::too_many_arguments)]
+fn delete_face_with_marks(
+    k: &mut Kernel,
+    b: &mut Brep,
+    notifications: Option<&mut EditNotifyEnv<'_>>,
+    marks: &mut crate::topology::topology_traverser::Marks,
+    face: FaceId,
+    delete_edges_vertices: bool,
+    nest: bool,
+    keep_region: Option<RegionId>,
+) -> Result<()> {
     use crate::topology::brep::p3 as brep_p3;
     let options = brep_p3::DeleteFaceOptions {
         delete_edges_vertices,
@@ -3026,8 +3054,7 @@ fn delete_face(
         region_to_keep: keep_region,
     };
     with_p3_notifications(k, b, notifications, |k, b, env| {
-        let mut marks = crate::topology::topology_traverser::Marks::default();
-        brep_p3::delete_face(k, b, env, &mut marks, face, options).map(drop)
+        brep_p3::delete_face(k, b, env, marks, face, options).map(drop)
     })
 }
 fn set_region_is_void(b: &mut Brep, region: RegionId, is_void: bool) -> Result<()> {
@@ -3409,6 +3436,7 @@ fn remove_faces_in(
     let result = (|| {
         let mut all_edges = Vec::new();
         let mut all_vertices = Vec::new();
+        let mut marks = crate::topology::topology_traverser::Marks::default();
         for &face in faces {
             b.face(face)?;
             for edge in face_edges(b, face)? {
@@ -3421,7 +3449,7 @@ fn remove_faces_in(
                     all_vertices.push(vertex);
                 }
             }
-            delete_face(k, b, Some(&mut *env), face, false, true, None)?;
+            delete_face_with_marks(k, b, Some(&mut *env), &mut marks, face, false, true, None)?;
         }
         for edge in all_edges {
             if crate::topology::edge::is_wire(b, edge)? {
