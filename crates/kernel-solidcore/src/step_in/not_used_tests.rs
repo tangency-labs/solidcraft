@@ -32,7 +32,9 @@ const EIGHT_KINDS: &str = "\
 #9060=PRODUCT('REQ-1','max. mass','',(#1));
 #9061=PRODUCT_RELATED_PRODUCT_CATEGORY('requirement','',(#9060));
 #9062=REQUIREMENT_ASSIGNMENT('','');
-#9063=ASSIGNED_REQUIREMENT(#9062,(#1));
+#9063=ASSIGNED_REQUIREMENT(#9062,(#9065));
+#9064=PRODUCT_DEFINITION_FORMATION('1','',#9060);
+#9065=PRODUCT_DEFINITION('','',#9064,#1);
 #9070=POINT_CLOUD_DATASET('scan',((0.,0.,0.),(1.,0.,0.)));
 ";
 
@@ -116,6 +118,60 @@ fn a_kind_without_its_main_record_is_still_counted() {
     let [other] = &links[..] else { panic!("{links:?}") };
     assert_eq!((other.kind, other.count), (NotUsedKind::Other, 3));
     assert_eq!(other.records, ["KINEMATIC_LINK", "HARNESS_NODE"]);
+}
+
+/// Two records are one thing only when the file ties them, not because they are of one kind: a
+/// joint without a pair, a hole that is only defined, a document without a file and an assignment
+/// without its requirement count beside others that have theirs.
+#[test]
+fn records_of_a_kind_are_one_thing_only_when_the_file_ties_them() {
+    use NotUsedKind::{Document, HoleFeature, Joint, Requirement};
+    let joints = "\
+#1=KINEMATIC_JOINT('a',$,$);
+#2=KINEMATIC_JOINT('b',$,$);
+#3=REVOLUTE_PAIR('','',$,$,#1);
+";
+    assert_eq!(counts(joints), [(Joint, 2)]);
+    // A hole of a part, one made in the assembly, and their one definition with its bore.
+    let holes = "\
+#1=EXPLICIT_ROUND_HOLE('','',$,$,$,$);
+#2=COUNTERBORE_HOLE_DEFINITION('M6','',$,(#1),$,$,$,$,.T.);
+#3=COUNTERBORE_HOLE_OCCURRENCE('','',$,.T.,#2);
+#4=COUNTERBORE_HOLE_OCCURRENCE_IN_ASSEMBLY('','',$,.T.,#2,($));
+";
+    assert_eq!(counts(holes), [(HoleFeature, 2)]);
+    // Another definition that nobody places, and its bore.
+    let defined = format!("{holes}#5=COUNTERBORE_HOLE_DEFINITION('M8','',$,(#6),$,$,$,$,.T.);\n#6=EXPLICIT_ROUND_HOLE('','',$,$,$,$);\n");
+    assert_eq!(counts(&defined), [(HoleFeature, 3)]);
+    // A document that the product with the file is, by its definition, its version or itself.
+    let document = |tie: &str| {
+        format!(
+            "#1=DOCUMENT_FILE('a.pdf','','',$,'',$);\n#2=DOCUMENT('A','','',$);\n#3=PRODUCT('A','','',($));\n\
+             #4=PRODUCT_DEFINITION_FORMATION('1','',#3);\n#5=PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('','',#4,$,(#1));\n{tie}"
+        )
+    };
+    assert_eq!(counts(&document("")), [(Document, 2)]);
+    for to in ["#3", "#4", "#5"] {
+        assert_eq!(counts(&document(&format!("#6=DOCUMENT_PRODUCT_EQUIVALENCE('','',#2,{to});"))), [(Document, 1)], "{to}");
+        let parts = format!("#6=(DOCUMENT_PRODUCT_ASSOCIATION('','',#2,{to})DOCUMENT_PRODUCT_EQUIVALENCE());");
+        assert_eq!(counts(&document(&parts)), [(Document, 1)], "{to}");
+    }
+    // About the product, or of another one: a document of its own.
+    for other in ["#6=DOCUMENT_PRODUCT_ASSOCIATION('','',#2,#3);", "#6=DOCUMENT_PRODUCT_EQUIVALENCE('','',#2,#7);\n#7=PRODUCT('B','','',($));"] {
+        assert_eq!(counts(&document(other)), [(Document, 2)], "{other}");
+    }
+    let requirements = "\
+#1=PRODUCT('REQ-1','','',($));
+#2=PRODUCT_RELATED_PRODUCT_CATEGORY('requirement','',(#1));
+#3=PRODUCT_DEFINITION_FORMATION('1','',#1);
+#4=PRODUCT_DEFINITION('','',#3,$);
+#5=REQUIREMENT_ASSIGNMENT('','');
+#6=ASSIGNED_REQUIREMENT(#5,(#4));
+#7=REQUIREMENT_ASSIGNMENT('','');
+#8=(ASSIGNED_REQUIREMENT((#4))GROUP_ASSIGNMENT(#7));
+";
+    assert_eq!(counts(requirements), [(Requirement, 1)]);
+    assert_eq!(counts(&format!("{requirements}#9=REQUIREMENT_ASSIGNMENT('','');\n")), [(Requirement, 2)]);
 }
 
 /// A saved view is a camera with a name; a requirement is a product, once however many categories

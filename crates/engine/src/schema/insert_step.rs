@@ -231,7 +231,8 @@ pub struct InsertStepKeys {
     pub body_index: Option<usize>,
     /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
     /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
-    /// new annotation plane), as `file.export_step` with `pmi: true` writes it. Default: false.
+    /// new annotation plane), as `file.export_step` with `pmi: true` writes it. With
+    /// `split_to_files` none comes in and `not_used` lists it. Default: false.
     #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub pmi: Option<bool>,
@@ -501,7 +502,7 @@ pub struct NotUsed {
     /// Its id: `joint`, `hole_feature`, `form_feature`, `wire_harness`, `ply_table`,
     /// `additive_setup`, `process_plan`, `requirement`, `point_cloud`, `analysis_model`,
     /// `saved_view`, `document`, `pmi` (not with `pmi: true`, which says itself what it did not
-    /// read) or `other`.
+    /// read, unless the parts were split to files) or `other`.
     pub kind: String,
     /// The same in plain words, as `hole features`.
     pub name: String,

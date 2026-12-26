@@ -595,3 +595,20 @@ fn not_used_names_the_kinds_the_import_left_and_is_absent_for_a_plain_part() {
         assert_eq!(opened["not_used"], expected, "{opened}");
     }
 }
+
+/// The files a split writes hold no PMI, so `split_to_files` lists it as not used also when
+/// `pmi: true` asked for it: it isn't lost without a word (#40678).
+#[test]
+fn a_split_lists_the_pmi_it_was_asked_for() {
+    let dir = folder("split-pmi");
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let mut s = Session::default();
+    for pmi in [false, true] {
+        let split = json!({"path": sample, "pmi": pmi, "split_to_files": true, "split_folder": dir.to_string_lossy(), "overwrite": true});
+        let reply = s.execute("file.insert_step", &split).unwrap();
+        matches(&reply);
+        let listed: Vec<_> = reply["not_used"].as_array().unwrap().iter().map(|n| (&n["kind"], &n["count"])).collect();
+        assert_eq!((listed, reply.get("pmi")), (vec![(&json!("pmi"), &json!(6))], None), "{reply}");
+        assert!(!s.doc.annotations.has_pmi());
+    }
+}

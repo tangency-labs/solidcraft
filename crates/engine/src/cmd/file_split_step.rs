@@ -77,6 +77,8 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
     // into the top assembly's child placements (and into a single-product leaf) when that file is written.
     let mut import_options = options.clone();
     import_options.y_up = false;
+    // The files hold bodies only, so PMI would be read and lost: it stays in `not_used`.
+    import_options.pmi = false;
     // Seed each imported component with the product metadata the file gives it; the split copies
     // it into the `.sc` files it writes.
     import_options.seed_metadata = true;
