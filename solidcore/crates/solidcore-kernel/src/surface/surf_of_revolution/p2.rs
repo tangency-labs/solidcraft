@@ -50,8 +50,12 @@
 
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::fit_projection::{bezier_scalar_range, homogeneous_controls};
 use crate::curve::line::Line;
-use crate::error::{ignore_status, ignored, Failure, Result, SolidError, SM_ERR_OUTSIDE_OF_DOMAIN};
+use crate::curve::spline_projection::bezier_spans;
+use crate::error::{
+    ignore_status, ignored, native_failure, Failure, Result, SolidError, SM_ERR_OUTSIDE_OF_DOMAIN,
+};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::{line_point_distance, StartPlanePoint};
@@ -60,7 +64,7 @@ use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, Solution
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
-use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQRT};
+use crate::math::{Vec2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::LocationType;
@@ -73,8 +77,8 @@ use crate::surface::surface::p2::{
 };
 
 use super::p1::{
-    gen_adjust_step_interval, gen_base, gen_base_mut, gen_max_analytic_domain, gen_step_interval,
-    not_b_spline, SurfOfRevolution, SweepIsoFn,
+    gen_adjust_step_interval, gen_base, gen_base_mut, gen_ensure_nurb, gen_max_analytic_domain,
+    gen_step_interval, not_b_spline, SurfOfRevolution, SweepIsoFn,
 };
 use super::p3::{intersect_revolved_into, revolved_contact_tol};
 
@@ -874,6 +878,11 @@ impl SurfOfRevolution {
     /// non-degenerate sweep circle of the surface. The offset surface has the STEP
     /// domain of this one with the offset generator's STEP interval.
     ///
+    /// Right only for a generator in the frame's x-z plane ([`Self::planar_generator`]): the
+    /// surface's normal lies in the plane through the axis and the point.
+    /// [`Surface::create_offset_surface`](crate::surface::surface::Surface::create_offset_surface)
+    /// offsets any other by the surface's own normals and does not call this.
+    ///
     /// # Errors
     ///
     /// `SM_ERR_NULL_POINTER` without generator; those of the directrices, the generator
@@ -924,11 +933,17 @@ impl SurfOfRevolution {
             1.0
         };
 
+        // Not upstream: the direction from the axis the generator lies in. The surface's normal
+        // turns with it, so for a generator behind the axis the side of the offset and the half
+        // plane kept below are those of -x ([`generator_side`], read from the whole generator).
+        let gen = self.gen()?;
+        let facing = generator_side(k, gen, self.position.origin(), self.position.x_axis())?;
+        let x_axis = self.position.x_axis() * facing;
+
         // Gen curve is in our (local) x-z plane, so the plane normal is our y axis.
-        let plane_norm = (-self.position.y_axis()) * sign;
+        let plane_norm = (-self.position.y_axis()) * (sign * facing);
 
         // CreateSimpleOffset() preserves SmLines and SmCircles.
-        let gen = self.gen()?;
         let tol = approx_tol_3d / 10.0;
         let mut off_curve = match gen.kind() {
             CurveKind::Line(l) => {
@@ -1008,7 +1023,6 @@ impl SurfOfRevolution {
                     // radius along the frame's x axis); upstream keeps the longer part
                     let low_mid = off_curve.evaluate_point(k, 0.5 * (domain.min() + param))?;
                     let high_mid = off_curve.evaluate_point(k, 0.5 * (param + domain.max()))?;
-                    let x_axis = self.position.x_axis();
                     let keep_high =
                         (high_mid - origin).dot(x_axis) > (low_mid - origin).dot(x_axis);
                     if keep_high {
@@ -1025,7 +1039,7 @@ impl SurfOfRevolution {
                 &domain,
                 sols.as_slice(),
                 origin,
-                self.position.x_axis(),
+                x_axis,
                 approx_tol_3d,
             )? {
                 // (not upstream, solidcraft#28696) a generator from the axis back to the
@@ -1417,6 +1431,83 @@ impl SurfOfRevolution {
         ignore_status(surf.reparameterize(k, &tgt.natural_uv_domain()))?;
         Ok(Some(surf))
     }
+}
+
+/// Not upstream: `-1` where the generator `gen` lies behind the axis through `origin`, somewhere
+/// past it on the side `-x` points to (by more than `EFF_ZERO` of its size) and nowhere past it on
+/// the side `x` points to; `1` otherwise: ahead of the axis, on both sides of it, or on it. Read
+/// from the whole generator, not from points of it, in two steps ([`side_from_controls`]):
+///
+/// - its NURB's control points, at any degree: with positive weights the generator lies within
+///   their extent along `x`. None past the axis on the `-x` side gives `1`; none past it on the
+///   `x` side, and one past it on the `-x` side, gives `-1`.
+/// - only for control points on both sides, each Bezier span's range from
+///   [`bezier_scalar_range`], an outer bound within a quarter of that zero of a value the span
+///   takes. A generator whose range comes within a quarter of the zero of either limit is read
+///   as the bound says, so one that only grazes the axis there may read as touching it.
+///
+/// A line or conic without its NURB has it made for this ([`gen_ensure_nurb`]).
+///
+/// Where neither step can answer, the side is `1`, as the offset took it before it read the side:
+/// a generator kind not derived from `SmBSplineCurve` (which the offset then refuses, as it did),
+/// a NURB that cannot be made, a weight that is not positive, a number that is not finite, a
+/// degree or a count of controls past what the ranges take, their work or depth run out. So a
+/// generator the offset built on before is never refused here; one of those whose control points
+/// lie on both sides of the axis while the generator lies behind it keeps that side. Only the
+/// errors the kernel passes up from every fallback ([`native_failure`]: a cancelled run, spent
+/// fuel, an unported path) are passed on.
+///
+/// # Errors
+///
+/// Those [`native_failure`] passes on, from making the generator's NURB.
+pub(crate) fn generator_side(k: &Kernel, gen: &Curve, origin: Point3, x: Point3) -> Result<f64> {
+    Ok(native_failure(side_from_controls(k, gen, origin, x))?
+        .flatten()
+        .unwrap_or(1.0))
+}
+
+/// The side [`generator_side`] reads: `Some` where the control points or the spans' ranges
+/// answer, `None` where the weights or numbers do not let the control points bound the
+/// generator; an error where a step refuses.
+fn side_from_controls(k: &Kernel, gen: &Curve, origin: Point3, x: Point3) -> Result<Option<f64>> {
+    let made;
+    let gen = if gen_base(gen)?.nurb_ref().is_ok() {
+        gen
+    } else {
+        let mut own = gen.clone();
+        gen_ensure_nurb(k, &mut own)?;
+        made = own;
+        &made
+    };
+    let base = gen_base(gen)?;
+    let (points, weights) = base.control_polygon()?;
+    let nurb = base.nurb_ref()?;
+    let along: Vec<f64> = points.iter().map(|p| (*p - origin).dot(x)).collect();
+    if along.iter().any(|a| !a.is_finite()) || weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+        return Ok(None);
+    }
+    let size = points.iter().fold(0.0_f64, |m, p| m.max(p.max_dimension()));
+    let zero = EFF_ZERO * (1.0 + size);
+    let lo = along.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = along.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if lo >= -zero {
+        return Ok(Some(1.0));
+    }
+    if hi <= zero {
+        return Ok(Some(-1.0));
+    }
+    let along: Vec<Vec2> = along.into_iter().map(|a| Vec2::new(a, 0.0)).collect();
+    let controls = homogeneous_controls(&along, &weights)?;
+    let spans = bezier_spans(nurb.degree(), nurb.knots(), &controls)?;
+    // the work [`linear_image`](crate::curve::fit_projection::linear_image) allows its spans
+    let mut work = (64 * spans.len() + 4096) * (nurb.degree() + 1).pow(2);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for span in &spans {
+        let [a, b] = bezier_scalar_range(span, zero / 4.0, &mut work)?;
+        lo = lo.min(a);
+        hi = hi.max(b);
+    }
+    Ok(Some(if lo < -zero && hi <= zero { -1.0 } else { 1.0 }))
 }
 
 #[cfg(test)]

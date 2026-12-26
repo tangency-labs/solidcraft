@@ -1365,18 +1365,36 @@ impl BSplineSurface {
                 let origin_of_sweep = sweep_frame.origin();
                 let mut scale = radius / sweep_radius;
 
-                // Check for inverted circle.  [B505] This creates a transform with a
-                // negative scale, which creates an SmCircle with a negative radius. That
-                // works though, and the circle is transient (only its control points
-                // are used).
-                if x_vec.dot(sweep_frame.x_axis()) < 0.0 {
-                    scale *= -1.0;
-                }
-
-                // = -dScale * rOrigin + sCenter (translate to the current origin)
-                let move_vec = (-scale) * origin_of_sweep + center;
+                // Not upstream (B505): the copy starts at the control point, so it is turned
+                // about the axis from the given circle's own start to the control point's
+                // direction. Upstream only flips it, and where the control point faces away
+                // from the circle's X axis: the start of the sweep need not lie on that axis
+                // (a piece from 190 to 250 degrees), nor the control points in one plane
+                // through the axis.
+                let nurb = sweep_ellipse.base();
+                let from = nurb.evaluate_point(nurb.natural_interval().min())? - origin_of_sweep;
+                let (along, across) = (from.dot(x_vec), axis_dir.dot(from.cross(x_vec)));
                 let mut move_frame = Axis2Placement::IDENTITY;
-                move_frame.translate(move_vec);
+                if across.abs() > scaled_zero * from.length() {
+                    let length = crate::math::det::hypot(along, across);
+                    let (cos, sin) = (along / length, across / length);
+                    let turn = |v: Vec3| {
+                        v * cos
+                            + axis_dir.cross(v) * sin
+                            + axis_dir * (axis_dir.dot(v) * (1.0 - cos))
+                    };
+                    let at = center - turn(scale * origin_of_sweep);
+                    move_frame = Axis2Placement::new(at, turn(Vec3::X), turn(Vec3::Y));
+                } else {
+                    // on the line of the start's direction: as it is, or half a turn round (a
+                    // negative scale makes an SmCircle with a negative radius, which works:
+                    // the circle is transient, only its control points are used)
+                    if along < 0.0 {
+                        scale *= -1.0;
+                    }
+                    // = -dScale * rOrigin + sCenter (translate to the current origin)
+                    move_frame.translate((-scale) * origin_of_sweep + center);
+                }
                 // (the status is ignored upstream: SmEllipse::Transform refuses a scale
                 // below SM_EFF_ZERO before changing anything, so the copy is used as it is)
                 ignore_status(cir.transform(k, &move_frame, Some(Vec3::new(scale, scale, scale))))?;
