@@ -893,6 +893,42 @@ fn dialog_hook_loops_traps_and_edit_attempts_stop_without_changing_the_host() {
     }
 }
 
+/// #31381: a dialog hook's fuel is the fuel its entry asks for, within the host ceiling, and not
+/// a fixed 10,000,000 that no setting reaches. A stop then names a budget that Max plugin fuel or
+/// an approved request can raise, as the stop's own message says.
+#[test]
+fn dialog_hook_fuel_follows_its_request_and_the_ceiling() {
+    let bytes = dialog_component("0.2.0", "(loop $forever br $forever)", "{}");
+    let mut manifest = hook_manifest();
+    manifest.runtime.as_mut().unwrap().limits.fuel = 12_000_000;
+    let (_, result) = crate::dialog_fields(App::default(), &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "fuel".into(), allowed: 12_000_000 });
+    // The ceiling still holds it: 12,000,000 asked, 77 allowed by the host.
+    let (_, result) = crate::dialog_fields(
+        App::default(),
+        &manifest,
+        &bytes,
+        "make",
+        &json!({}),
+        craft_plugin::HostLimits { max_fuel: 77, ..craft_plugin::HostLimits::default() },
+    );
+    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "fuel".into(), allowed: 77 });
+}
+
+#[test]
+fn a_job_entrys_dialog_hook_stops_at_the_dialog_deadline() {
+    let bytes = dialog_component("0.2.0", "(loop $forever br $forever)", "{}");
+    let mut manifest = hook_manifest();
+    manifest.runtime.as_mut().unwrap().entries[0].job = true;
+    manifest.runtime.as_mut().unwrap().limits.deadline_ms = 5000;
+    manifest.runtime.as_mut().unwrap().limits.fuel = u64::MAX / 2;
+    // A job entry alone runs up to the job deadline (600 s by default); its dialog hook must
+    // still stop at the dialog deadline of 250 ms.
+    let (_, result) =
+        crate::dialog_fields(App { real_clock: true, ..App::default() }, &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "deadline_ms".into(), allowed: 250 });
+}
+
 #[test]
 fn dialog_hook_uses_its_own_fuel_ceiling_and_stops_memory_growth() {
     let bytes = dialog_component("0.2.0", "(loop $forever br $forever)", "{}");

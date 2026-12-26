@@ -1,0 +1,56 @@
+{
+  "en": {
+    "thread.automatic_tip": "Keep the size in step with the face: a designation made by this dialog follows its diameter. Turn it off to keep the designation you typed.",
+    "thread.class_tip": "The tolerance class of the thread, such as 6H for an internal metric thread or 6g for an external one. None leaves it unspecified.",
+    "thread.designation_tip": "The thread's name as written on a drawing, such as M8, M8x1 or 1/4-20 UNC. Type it here or pick a size above; the series, size and pitch follow it.",
+    "thread.extent_tip": "How far along the face the thread runs: a given length, its whole length, or up to a chosen face.",
+    "thread.modeled_tip": "Cut the thread's helix into the body. Off, the thread is only noted on the face, which is much quicker to rebuild.",
+    "thread.series_tip": "The standard the thread belongs to, such as ISO metric or UNC. The series decides which sizes the Size list offers.",
+    "thread.size_tip": "The nominal size of the thread in the chosen series, for example M8 for a metric thread. Its pitch and tap drill follow from it."
+  },
+  "ar": {
+    "thread.automatic_tip": "يُبقي المقاس متوافقًا مع الوجه: التسمية التي ينشئها هذا الحوار تتبع قطره. أوقفه للاحتفاظ بالتسمية التي كتبتها.",
+    "thread.class_tip": "فئة تفاوت السن، مثل 6H للسن المترية الداخلية أو 6g للخارجية. «بلا» يتركها غير محددة.",
+    "thread.designation_tip": "اسم السن كما يُكتب على المخطط، مثل M8 أو M8x1 أو 1/4-20 UNC. اكتبه هنا أو اختر مقاسًا أعلاه؛ تتبعه السلسلة والمقاس والخطوة.",
+    "thread.extent_tip": "إلى أي مدى يمتد السن على طول الوجه: طول محدد، أو طوله كله، أو حتى وجه مختار.",
+    "thread.modeled_tip": "يقطع حلزون السن في الجسم. عند الإيقاف يُسجَّل السن على الوجه فقط، وهذا أسرع بكثير في إعادة البناء.",
+    "thread.series_tip": "المعيار الذي ينتمي إليه السن، مثل ISO المترية أو UNC. تحدد السلسلة المقاسات التي تعرضها قائمة المقاس.",
+    "thread.size_tip": "المقاس الاسمي للسن في السلسلة المختارة، مثل M8 للسن المترية. تتبعه الخطوة وثقب التسنين."
+  },
+  "he": {
+    "thread.automatic_tip": "שומר על הגודל מתואם עם הפאה: ייעוד שנוצר בתיבת דו-שיח זו עוקב אחר הקוטר שלה. כבה כדי לשמור את הייעוד שהקלדת.",
+    "thread.class_tip": "מחלקת הסבולת של הברגה, כמו 6H להברגה מטרית פנימית או 6g לחיצונית. «ללא» משאיר אותה לא מוגדרת.",
+    "thread.designation_tip": "שם ההברגה כפי שהוא נכתב בשרטוט, כמו M8, M8x1 או 1/4-20 UNC. הקלידו אותו כאן או בחרו גודל למעלה; הסדרה, הגודל והגובה עוקבים אחריו.",
+    "thread.extent_tip": "עד כמה לאורך הפאה ההברגה נמשכת: אורך נתון, כל אורכה, או עד פאה שנבחרה.",
+    "thread.modeled_tip": "חותך את הסליל של ההברגה בגוף. כשהאפשרות כבויה, ההברגה רק מצוינת על הפאה, וזה מהיר בהרבה לבנייה מחדש.",
+    "thread.series_tip": "התקן שאליו שייכת ההברגה, כמו ISO מטרי או UNC. הסדרה קובעת אילו גדלים מציעה רשימת הגודל.",
+    "thread.size_tip": "הגודל הנומינלי של ההברגה בסדרה שנבחרה, למשל M8 להברגה מטרית. הגובה ומקדח ההברגה נגזרים ממנו."
+  },
+  "ja": {
+    "thread.automatic_tip": "サイズを面に合わせます。このダイアログで作られた呼びは面の直径に追従します。オフにすると入力した呼びを保持します。",
+    "thread.class_tip": "ねじの公差等級です。たとえば、メートルめねじは 6H、おねじは 6g です。「なし」にすると指定しません。",
+    "thread.designation_tip": "図面に書かれるねじの呼びです。M8、M8x1、1/4-20 UNC など。ここに入力するか、上でサイズを選ぶと、規格・サイズ・ピッチが連動します。",
+    "thread.extent_tip": "ねじを面のどこまで切るかです。指定した長さ、全長、または選んだ面までを選べます。",
+    "thread.modeled_tip": "ねじのらせんをボディに切り込みます。オフの場合、ねじは面に注記されるだけなので、再生成がはるかに速くなります。",
+    "thread.series_tip": "ねじが属する規格です。たとえば ISO メートルや UNC。規格によって、サイズ一覧に出るサイズが決まります。",
+    "thread.size_tip": "選んだ規格でのねじの呼び径です。たとえばメートルねじなら M8。ピッチと下穴径はこれに従います。"
+  },
+  "vi": {
+    "thread.automatic_tip": "Giữ kích thước khớp với mặt: ký hiệu do hộp thoại này tạo ra sẽ theo đường kính của mặt. Tắt đi để giữ ký hiệu bạn đã nhập.",
+    "thread.class_tip": "Cấp dung sai của ren, ví dụ 6H cho ren hệ mét trong hoặc 6g cho ren ngoài. «Không» để không chỉ định.",
+    "thread.designation_tip": "Tên ren như ghi trên bản vẽ, ví dụ M8, M8x1 hoặc 1/4-20 UNC. Nhập ở đây hoặc chọn kích thước phía trên; dòng ren, kích thước và bước ren sẽ theo đó.",
+    "thread.extent_tip": "Ren chạy dọc theo mặt đến đâu: một chiều dài cho trước, toàn bộ chiều dài, hoặc đến một mặt được chọn.",
+    "thread.modeled_tip": "Cắt đường xoắn ốc của ren vào thân. Khi tắt, ren chỉ được ghi chú trên mặt, nên dựng lại nhanh hơn nhiều.",
+    "thread.series_tip": "Tiêu chuẩn mà ren thuộc về, ví dụ ISO hệ mét hoặc UNC. Dòng ren quyết định danh sách Kích thước hiển thị những cỡ nào.",
+    "thread.size_tip": "Kích thước danh nghĩa của ren trong dòng ren đã chọn, ví dụ M8 cho ren hệ mét. Bước ren và mũi khoan ren suy ra từ đó."
+  },
+  "zh": {
+    "thread.automatic_tip": "使尺寸与面保持一致:本对话框生成的标记随该面的直径变化。关闭后保留你输入的标记。",
+    "thread.class_tip": "螺纹的公差等级,例如公制内螺纹用 6H,外螺纹用 6g。选“无”则不指定。",
+    "thread.designation_tip": "图纸上标注的螺纹名称,例如 M8、M8x1 或 1/4-20 UNC。可在此输入,或在上方选择尺寸;系列、尺寸和螺距会随之变化。",
+    "thread.extent_tip": "螺纹沿面延伸的范围:给定长度、整个长度,或直到所选的面。",
+    "thread.modeled_tip": "将螺纹的螺旋线切入实体。关闭时,螺纹仅在面上作标注,重建速度快得多。",
+    "thread.series_tip": "螺纹所属的标准,例如 ISO 公制或 UNC。系列决定“尺寸”列表提供哪些尺寸。",
+    "thread.size_tip": "所选系列中螺纹的公称尺寸,例如公制螺纹的 M8。螺距和底孔直径由此得出。"
+  }
+}

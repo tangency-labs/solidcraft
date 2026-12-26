@@ -642,11 +642,12 @@ fn liftable(sk: &solidcraft_sketch::Sketch, c: &solidcraft_sketch::Curve, cmd: &
             return Ok(Lifted { ids: vec![Some(*a), None, Some(*b)], fit: vec![start, mid, end], arc: true });
         }
         CurveKind::Spline { .. } => "a control-point or closed spline",
-        CurveKind::Circle { .. } => "a circle",
+        // A whole circle leaves the plane as one exact circle (`lift`); its centre alone cannot.
+        CurveKind::Circle { .. } => return Err(bad(cmd, format!("`{}` is a circle: move the whole circle to take it off the sketch plane", c.id))),
         CurveKind::Ellipse { .. } => "an ellipse",
         CurveKind::Conic { .. } => "a conic",
     };
-    Err(bad(cmd, format!("`{}` is {what}: only lines, arcs, fit-point splines and lone points can leave the sketch plane", c.id)))
+    Err(bad(cmd, format!("`{}` is {what}: only lines, arcs, circles, fit-point splines and lone points can leave the sketch plane", c.id)))
 }
 
 /// `sketch.move3d` with `point`: the lines, arcs and fit-point splines through a point on the sketch
@@ -1332,10 +1333,14 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
                 sk.angle_kind(a, b).ok_or_else(|| bad(cmd, "an angle needs two drawn 3D lines"))?
             }
             ([arc], None, None) if matches!(ty.as_str(), "auto" | "radius") => WireConstraintKind::Radius { arc: arc.clone(), value: 0.0 },
+            ([arc], None, None) if ty == "diameter" => WireConstraintKind::Diameter { arc: arc.clone(), value: 0.0 },
+            ([arc], None, None) if matches!(ty.as_str(), "arc_length" | "arclength") => {
+                WireConstraintKind::ArcLength { arc: arc.clone(), value: 0.0 }
+            }
             _ => {
                 return Err(bad(
                     cmd,
-                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), two drawn 3D lines (angle), a drawn 3D arc (radius), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
+                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), two drawn 3D lines (angle), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
                 ));
             }
         }
@@ -1421,9 +1426,9 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
         // A value the dimension cannot take, said of the value (the dimension has no id yet).
         if let Some(v) = vals.get(&pname) {
             let v = v.to_kind(unit_kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
-            let mut with = kind.clone();
-            with.set_value(v);
-            sk.validate_wire_constraint(&with).map_err(|e| bad(cmd, format!("value: {e}")))?;
+            // Added with the value asked for: the size it has now may be one no dimension takes.
+            kind.set_value(v);
+            sk.validate_wire_constraint(&kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
         }
         let cid = sk.add_wire_dimension(kind, Some(pname.clone()), false).map_err(|e| bad(cmd, e.to_string()))?;
         Ok((cid, Some(pname)))
@@ -1462,6 +1467,8 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
         _ if to_plane.is_some() => "plane_distance".into(),
         _ if is_angle => "angle".into(),
         _ if ents.len() == 1 && ents.first().is_some_and(|e| sk.is_drawn_line(e)) => "length".into(),
+        "diameter" => ty.clone(),
+        "arc_length" | "arclength" => "arc_length".into(),
         _ if ents.len() == 1 => "radius".into(),
         _ => "distance".into(),
     };
@@ -1612,7 +1619,8 @@ fn round6(v: f64) -> f64 {
 /// Turn the curves `curves` of the target 3D sketch into drawn 3D curves through the same places,
 /// moved by `offset` (world). The points `points` move by `offset` too, each on its own: a lone
 /// point becomes a drawn 3D point, and the lines, arcs and fit-point splines through one that isn't on
-/// a moved curve become drawn 3D curves with just that point moved. Returns the new drawn curves.
+/// a moved curve become drawn 3D curves with just that point moved. A moved circle stays one exact
+/// circle off the plane (as world Move/Copy carries it), keeping its id. Returns the new drawn curves.
 pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], points: &[String], offset: Vec3) -> Result<(Vec<String>, Value)> {
     let id = sketch_store::target(s, p, cmd)?;
     let st = s.world_state()?;
@@ -1620,6 +1628,8 @@ pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], poi
     let inverse = inverse_owner_frame(s, p, cmd)?;
     let comp = move |q: Vec2| solidcraft_doc::apply_point(&inverse, plane.to_world(q));
     let shift = solidcraft_doc::apply_vector(&inverse, offset);
+    // The plane in the owner component's coordinates, which an exact circle off it is kept in.
+    let own_plane = s.model.state().sketch(id).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "the sketch has no plane"))?;
     edit(s, p, cmd, false, |sk, doc| {
         needs_3d(sk, cmd)?;
         let mut which = Vec::new();
@@ -1655,12 +1665,21 @@ pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], poi
         let moved = which.len();
         let mut all = which.clone();
         all.extend(in_place.iter().copied());
-        // Each curve as a drawn 3D curve, with its fit points in component space.
-        let mut lifted: Vec<(Lifted, Vec<Vec3>)> = Vec::new();
-        for &ci in &all {
-            let curve = liftable(sk, &sk.curves[ci], cmd)?;
+        // Each curve as a drawn 3D curve, with its fit points in component space, and whether it
+        // moves. A moved circle has no points to carry its plane: it goes as its exact circle.
+        let mut lifted: Vec<(Lifted, Vec<Vec3>, bool)> = Vec::new();
+        let mut circles = Vec::new();
+        for (n, &ci) in all.iter().enumerate() {
+            let c = &sk.curves[ci];
+            if n < moved && matches!(c.kind, CurveKind::Circle { .. }) {
+                let mut circle = super::sketch_modify::spatial_move::promote_curve(sk, ci, &c.id, own_plane, false)?;
+                circle.map(|q| q + shift, |v| v);
+                circles.push(circle);
+                continue;
+            }
+            let curve = liftable(sk, c, cmd)?;
             let fit = curve.fit.iter().map(|q| comp(*q)).collect();
-            lifted.push((curve, fit));
+            lifted.push((curve, fit, n < moved));
         }
         sk.remove_curves(&all);
         let gone: Vec<usize> = alone.iter().filter_map(|(id, _)| sk.point_index(id)).collect();
@@ -1668,12 +1687,16 @@ pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], poi
         let mut made = Vec::new();
         // Where each point moved on its own sits on the drawn curves (curve id, fit index).
         let mut placed: Vec<(usize, String, usize)> = Vec::new();
-        for (n, (curve, fit)) in lifted.iter().enumerate() {
-            let fit: Vec<Vec3> = if n < moved { fit.iter().map(|q| *q + shift).collect() } else { fit.clone() };
+        for circle in circles {
+            made.push(circle.id.clone());
+            sk.wires.push(circle);
+        }
+        for (curve, fit, moves) in &lifted {
+            let fit: Vec<Vec3> = if *moves { fit.iter().map(|q| *q + shift).collect() } else { fit.clone() };
             let w = curve.add(sk, &fit)?;
             for (k, q) in curve.ids.iter().enumerate() {
                 if let Some(q) = q
-                    && n >= moved
+                    && !moves
                     && on_curves.contains(q)
                 {
                     placed.push((*q, w.clone(), k));
@@ -1697,6 +1720,7 @@ pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], poi
             }
         }
         join_in(sk, doc, id, &made)?;
+        sk.validate_wires()?;
         Ok(made)
     })
 }
@@ -1734,7 +1758,20 @@ fn edit_drawn(
 ) -> Result<(usize, Value)> {
     edit(s, p, cmd, false, |sk, _| {
         let mut moves = Vec::new();
+        let mut exact = 0;
         for (wire, index) in picks {
+            // A whole exact curve (a circle taken off the plane) is carried rigidly and stays exact.
+            if let Some(w) =
+                sk.wire_index(wire).and_then(|w| sk.wires.get_mut(w)).filter(|w| w.fit.is_empty() && !w.exact.is_empty() && w.link.is_none())
+            {
+                if index.is_some() {
+                    return Err(bad(cmd, format!("`{wire}` is an exact curve: move the whole curve")));
+                }
+                let space = w.space;
+                carry_exact(w, cmd, |q| transform(space, q))?;
+                exact += 1;
+                continue;
+            }
             let drawn = sk
                 .wire_index(wire)
                 .and_then(|w| sk.wires.get(w))
@@ -1752,7 +1789,7 @@ fn edit_drawn(
                 which.into_iter().filter_map(|i| drawn.fit.get(i).map(|q| (i, *q))).map(|(i, q)| (i, transform(drawn.space, q))).collect();
             moves.extend(moved.into_iter().map(|(i, to)| (wire.clone(), i, to)));
         }
-        let moved = move_drawn_points_checked(sk, cmd, &moves)?;
+        let moved = move_drawn_points_checked(sk, cmd, &moves)? + exact;
         if factor != 1.0 {
             for (id, _) in picks {
                 if let Some(w) = sk.wires.iter_mut().find(|w| w.id == *id) {
@@ -1762,6 +1799,17 @@ fn edit_drawn(
         }
         Ok(moved)
     })
+}
+
+/// Carries the exact wire `w` (no fit points) by the rigid motion `point`, whose linear part moves
+/// its directions, so a circle stays one exact circle.
+pub(super) fn carry_exact(w: &mut solidcraft_sketch::Wire, cmd: &str, point: impl Fn(Vec3) -> Vec3) -> Result<()> {
+    let origin = point(Vec3::ZERO);
+    w.map(&point, |v| point(v) - origin);
+    if w.exact.is_empty() {
+        return Err(bad(cmd, format!("`{}` cannot be moved: its exact curve cannot be carried", w.id)));
+    }
+    Ok(())
 }
 
 /// Apply simultaneous fit/control point moves with the same constraints as sketch Move/Copy.

@@ -196,9 +196,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "visible: bool; items?: [sketch id (a number) or name | body name | construction name | joint name | joint origin name | O|X|Y|Z|XY|XZ|YZ] (text is a name first, so a body named 1 is that body; text that names nothing is read as an id); \
          or joints?: [joint id or name | joint origin name | {origin: name}] (glyphs only. A joint takes precedence over a joint origin of the same name); \
+         or routes?: [cable route id or name] (their centrelines; their Cable bodies stay as they are); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
-         or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
@@ -208,7 +209,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Otherwise the sketch just before the history marker is drawn anyway, unless it was hidden with items. \
          Showing a used sketch with items keeps it drawn until it is hidden. \
          Saved with the design and undone like any other change (the camera is not). \
-         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, canvas, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
+         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, cable route, canvas, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
     ),
     CommandSpec::new("browser.opacity", "Opacity", crate::checked!("browser.opacity", opacity))
         .icon("style_translucent")
@@ -250,7 +251,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Ctrl+Shift+U")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
-        .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
+        .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, cable route, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
     CommandSpec::new("browser.swap_visibility", "Swap Shown and Hidden", crate::checked!("browser.swap_visibility", swap_visibility))
         .icon("eye")
         .key("Ctrl+Shift+B")
@@ -259,7 +260,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "origin_shown?: bool (whether the design's Origin folder shows while the design keeps no choice of its own: the app's Origin \
          preference; default true). Everything Show All would show (bodies, placements, sketches and their copies on other placements, \
-         construction geometry, origin items, joints) is hidden if it shows now and shown if it is hidden, in one undo step; what \
+         construction geometry, origin items, joints, cable routes) is hidden if it shows now and shown if it is hidden, in one undo step; what \
          shows is judged with its folders and placements. Ends any Isolate. Run again with nothing changed in between, it puts \
          back the view exactly as it was",
     ),
@@ -695,6 +696,8 @@ enum Shown {
     Occurrence(Vec<u64>),
     /// The triad of a named joint origin.
     JointOrigin(String),
+    /// A saved cable route's centreline, by route id.
+    Route(u64),
     /// A canvas, by id: its eye is kept in the design, not in `Visibility`.
     Canvas(ObjectId),
 }
@@ -884,7 +887,7 @@ pub(crate) fn tree_folder_key(k: &str) -> bool {
     let scope_ok =
         scope == "c0" || scope.strip_prefix("o:").is_some_and(|ids| ids.split('/').count() <= 64 && ids.split('/').all(|i| i.parse::<u64>().is_ok()));
     let last_ok = FOLDERS.contains(&last)
-        || ["joints", "canvases", "point_clouds"].contains(&last)
+        || ["joints", "routes", "canvases", "point_clouds"].contains(&last)
         || last.strip_prefix('g').is_some_and(|g| g.parse::<u64>().is_ok());
     k.len() <= 2048 && scope_ok && last_ok
 }
@@ -898,7 +901,7 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if !visible {
         return Err(bad(cmd, "isolate requires visible:true"));
     }
-    if ["folder", "features", "joints"].iter().any(|k| p.get(*k).is_some()) {
+    if ["folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad(cmd, "isolate takes `paths` or `items` (bodies)"));
     }
     let keys = item_keys(p, cmd)?;
@@ -1200,6 +1203,8 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|n| (n.to_string(), origin_folder && !s.visibility.hidden_origin.iter().any(|h| h == n)))
         .collect();
     let joints: Vec<(u64, bool)> = s.doc.assembly.joints.iter().map(|j| (j.id, s.joint_drawn(j.id))).collect();
+    let routes_folder = !s.folder_hidden("c0/routes");
+    let routes: Vec<(u64, bool)> = s.doc.cable_routes.iter().map(|r| (r.id, routes_folder && !s.visibility.hidden_routes.contains(&r.id))).collect();
 
     // Each placement: does it draw anything, and does everything drawn in it show now? One pass
     // over the items and their paths' prefixes, not one over the items for each placement.
@@ -1271,6 +1276,9 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, shown) in &joints {
         (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Joint(*id));
     }
+    for (id, shown) in &routes {
+        (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Route(*id));
+    }
     let show_origin = origin.iter().any(|(_, shown)| !shown);
 
     let v = &mut s.visibility;
@@ -1308,7 +1316,10 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if !visible {
         return Err(bad(cmd, "unisolate requires visible:true"));
     }
-    if ["items", "folder", "features", "joints", "paths", "tree_folders", "isolate", "path"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if ["items", "folder", "features", "joints", "routes", "paths", "tree_folders", "isolate", "path"]
+        .iter()
+        .any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+    {
         return Err(bad(cmd, "unisolate takes no targets"));
     }
     // Isolate hides bodies and placements only, so with none on record that is what comes back:
@@ -1401,8 +1412,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`path` goes with `features`; use `paths` to show or hide occurrences"));
     }
     if let Some(value) = p.get("tree_folders") {
-        if ["items", "folder", "features", "joints", "paths"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
-            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `features`, `joints` or `paths`, not several"));
+        if ["items", "folder", "features", "joints", "routes", "paths"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `features`, `joints`, `routes` or `paths`, not several"));
         }
         let keys = value
             .as_array()
@@ -1456,8 +1467,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
-        if ["items", "folder", "features", "joints"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
-            return Err(bad(cmd, "give `paths`, `items`, `folder`, `features` or `joints`, not several"));
+        if ["items", "folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `paths`, `items`, `folder`, `features`, `joints` or `routes`, not several"));
         }
         let paths = placement_paths(s, value, cmd)?;
         if isolate {
@@ -1542,16 +1553,18 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if isolate {
         return isolate_bodies(s, p, visible);
     }
+    // A target given as null is not given, as the typed parameters take it.
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     let items: Vec<Shown> = match (str_(p, "folder"), p.get("items")) {
         _ if p.get("features").is_some() => {
-            if ["items", "folder", "joints"].iter().any(|k| p.get(*k).is_some()) {
-                return Err(bad(cmd, "give `features`, `items`, `folder` or `joints`, not several"));
+            if ["items", "folder", "joints", "routes"].iter().any(|k| given(k)) {
+                return Err(bad(cmd, "give `features`, `items`, `folder`, `joints` or `routes`, not several"));
             }
             feature_items(s, p, cmd)?
         }
         _ if p.get("joints").is_some() => {
-            if p.get("items").is_some() || p.get("folder").is_some() {
-                return Err(bad(cmd, "give `joints`, `items` or `folder`, not several"));
+            if ["items", "folder", "routes"].iter().any(|k| given(k)) {
+                return Err(bad(cmd, "give `joints`, `routes`, `items` or `folder`, not several"));
             }
             let list = p
                 .get("joints")
@@ -1560,23 +1573,36 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, "`joints` must list 1..10000 joints or joint origins"))?;
             list.iter().map(|j| shown_joint(s, j, cmd)).collect::<Result<_>>()?
         }
+        _ if given("routes") => {
+            if given("items") || given("folder") {
+                return Err(bad(cmd, "give `routes`, `items` or `folder`, not several"));
+            }
+            let list = p
+                .get("routes")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty() && a.len() <= 10_000)
+                .ok_or_else(|| bad(cmd, "`routes` must list 1..10000 cable route ids or names"))?;
+            list.iter().map(|r| super::motion::route_id(s, r, cmd).map(Shown::Route)).collect::<Result<_>>()?
+        }
         (Some(_), Some(_)) => return Err(bad(cmd, "give `items` or `folder`, not both")),
         (Some("bodies"), None) => s.world_state()?.bodies.iter().map(|b| Shown::Body(b.name.clone())).collect(),
         (Some("sketches"), None) => s.model.state().sketches.iter().map(|x| Shown::Sketch(x.feature)).collect(),
         (Some("construction"), None) => s.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| Shown::Origin(f.name.clone())).collect(),
         (Some("origin"), None) => crate::origins::ITEMS.iter().map(|o| Shown::Origin(o.to_string())).collect(),
         (Some("joints"), None) => joint_items(s).collect(),
+        (Some("routes"), None) => s.doc.cable_routes.iter().map(|r| Shown::Route(r.id)).collect(),
         // Everything at once, for a single "show all" step: every body, sketch, construction
-        // item, origin item, joint and joint origin.
+        // item, origin item, joint, joint origin and cable route.
         (Some("all"), None) => {
             let mut all: Vec<Shown> = s.world_state()?.bodies.iter().map(|b| Shown::Body(b.name.clone())).collect();
             all.extend(s.model.state().sketches.iter().map(|x| Shown::Sketch(x.feature)));
             all.extend(s.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| Shown::Origin(f.name.clone())));
             all.extend(crate::origins::ITEMS.iter().map(|o| Shown::Origin(o.to_string())));
             all.extend(joint_items(s));
+            all.extend(s.doc.cable_routes.iter().map(|r| Shown::Route(r.id)));
             all
         }
-        (Some(f), None) => return Err(bad(cmd, format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, all)"))),
+        (Some(f), None) => return Err(bad(cmd, format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, routes, all)"))),
         (None, Some(_)) => {
             let keys = item_keys(p, cmd)?;
             if keys.is_empty() {
@@ -1640,6 +1666,7 @@ struct OwnStates {
     shown_sketches: Vec<u64>,
     joints: Vec<u64>,
     joint_origins: Vec<String>,
+    routes: Vec<u64>,
     folders: Vec<String>,
     component_origins: Vec<Vec<u64>>,
     weld_symbols: Vec<u64>,
@@ -1657,6 +1684,7 @@ impl OwnStates {
             shown_sketches: v.shown_sketches.clone(),
             joints: v.hidden_joints.clone(),
             joint_origins: v.hidden_joint_origins.clone(),
+            routes: v.hidden_routes.clone(),
             folders: v.hidden_folders.clone(),
             component_origins: v.shown_component_origins.clone(),
             weld_symbols: v.hidden_weld_symbols.clone(),
@@ -1664,7 +1692,7 @@ impl OwnStates {
         }
     }
 
-    /// How many bodies, placements, construction and origin items, joints, sketches, browser
+    /// How many bodies, placements, construction and origin items, joints, cable routes, sketches, browser
     /// folders and groups and weld symbols are hidden or shown in `v` and were not before, each
     /// counted once.
     fn changed(&self, v: &crate::Visibility) -> usize {
@@ -1689,6 +1717,7 @@ impl OwnStates {
             + sketches.len()
             + moved(&self.joints, &v.hidden_joints).len()
             + moved(&self.joint_origins, &v.hidden_joint_origins).len()
+            + moved(&self.routes, &v.hidden_routes).len()
             + moved(&self.folders, &v.hidden_folders).len()
             + moved(&self.component_origins, &v.shown_component_origins).len()
             + moved(&self.weld_symbols, &v.hidden_weld_symbols).len()
@@ -1756,6 +1785,13 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
                     v.hidden_joints.retain(|x| x != id);
                 } else if !v.hidden_joints.contains(id) {
                     v.hidden_joints.push(*id);
+                }
+            }
+            Shown::Route(id) => {
+                if visible {
+                    v.hidden_routes.retain(|x| x != id);
+                } else if !v.hidden_routes.contains(id) {
+                    v.hidden_routes.push(*id);
                 }
             }
             Shown::Occurrence(path) => {
@@ -2548,6 +2584,16 @@ fn collect_component_keys(
             keys.add_closed("namedviews".into())?;
             keys.add_closed("origin".into())?;
         }
+        // Named Selections and Exploded Views start open: Expand All and Collapse All fold them
+        // like the other root folders (#35493). Expand All Visible leaves them as they are.
+        if !visible_only {
+            if !s.doc.named_selections.is_empty() {
+                keys.open.insert("namedselections".into());
+            }
+            if !s.doc.assembly.exploded.is_empty() || !s.exploded.is_empty() {
+                keys.open.insert("explodedviews".into());
+            }
+        }
         if !s.doc.canvases.is_empty() {
             keys.add_open_or_close("canvases".into(), !visible_only || !s.folder_hidden("c0/canvases"))?;
         }
@@ -2781,7 +2827,26 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, kind) in rewritten {
         s.doc_mut().feature_mut(id).ok_or_else(|| bad(cmd, "missing feature"))?.kind = kind;
     }
-    s.doc_mut().preserve_configuration_units(&old, &kept);
+    let scale = match solidcraft_doc::expr::unit_info(&old) {
+        Some((solidcraft_doc::expr::Kind::Length, scale)) => Some(scale),
+        _ => None,
+    };
+    let with_unit = |cell: &str, values: &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>| {
+        use solidcraft_doc::expr;
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+        // `w / (n + 1)` with `n` a length: a unit after the whole would leave the 1 to the design's.
+        // `w * (n + 1)` with `n` a count: right in every unit, also when `n` is 0 now and 1 later.
+        let stays = if expr::eval_with(cell, &look).ok()?.unitless() {
+            expr::differs_between_design_units(cell, &look)
+        } else {
+            expr::eval_with_units_given(cell, &look).is_some()
+        };
+        if stays {
+            return None;
+        }
+        super::clipboard_foreign::length_with_unit(cell, &old, scale?, values)
+    };
+    s.doc_mut().preserve_configuration_units(&old, &kept, &with_unit);
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
     }
@@ -3683,6 +3748,14 @@ fn validate_body_rename(s: &Session, cmd: &str, old: &str, name: &str, live_has:
 /// renames (`A -> X`, `B -> A`) double-remapping a reference that typed/anchor remapping
 /// already rewrote.
 fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BTreeMap<String, String>, has_chain: bool) -> Result<()> {
+    // A consumed tool is absent from the live bodies, but Combine still needs its name on replay.
+    // Compare both sides after the simultaneous rename, including when a tool itself moves aside.
+    if let FeatureKind::Combine { target, tools, .. } = &f.kind {
+        let renamed = renames.get(&target.0).unwrap_or(&target.0);
+        if tools.iter().any(|tool| tool != target && renames.get(&tool.0).unwrap_or(&tool.0) == renamed) {
+            return Err(bad(cmd, format!("`{renamed}` would be both target and tool of Combine feature `{}`; choose a different body name", f.name)));
+        }
+    }
     // The bodies a join/cut/intersect may change (a primitive's `targets`) are kept beside
     // the feature's kind, not in it (#1108).
     for b in &mut f.participants {
@@ -4387,6 +4460,14 @@ pub(crate) fn only_lost_before(before: &solidcraft_doc::Model, trial: &Session, 
     earlier && trial.model.failed_sketch_shown(&trial.doc, id).is_some()
 }
 
+/// Validated placement and explicit-plane frame shared by `redefine_sketch`, `redefine_in_place`,
+/// and `redefine_after` so invalid inputs fail before any timeline reorder runs.
+struct RedefineTarget {
+    author_path: Vec<u64>,
+    frame: Option<&'static str>,
+    placement: solidcraft_doc::Mat,
+}
+
 fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.redefine";
     let key = match p.get("sketch") {
@@ -4401,14 +4482,20 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("plane").is_none() {
         return Err(bad(cmd, "`plane` is required"));
     }
+    let feature = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
+    let component = feature.component;
+    let author_path = super::sketch::author_path_for_rebind(s, feature, p, cmd)?;
+    let frame = super::sketch::plane_frame(p, cmd)?;
+    let placement = solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), component, &author_path)?;
+    let target = RedefineTarget { author_path, frame, placement };
     let later = later_plane(s, id, p, cmd)?;
-    let out = match redefine_in_place(s, id, p, cmd) {
+    let out = match redefine_in_place(s, id, p, cmd, &target) {
         Ok(out) => out,
         // A construction plane made after the sketch may be built from features that come after
         // the sketch too, which redefine can't see where the sketch is (#14675). The sketch moves
         // to just after the plane first, in the same step.
         Err(error) => match later {
-            Some(plane) => redefine_after(s, id, plane, p, cmd)?,
+            Some(plane) => redefine_after(s, id, plane, p, cmd, &target)?,
             None => return Err(error),
         },
     };
@@ -4427,7 +4514,7 @@ fn later_plane(s: &Session, id: u64, p: &Value, cmd: &str) -> Result<Option<u64>
 /// Redefine sketch `id` onto construction plane `plane`, which comes after it: the sketch moves to
 /// just after the plane in the timeline, then goes on it. Refused, with why, when the plane uses
 /// the sketch or the move breaks a feature that worked.
-fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str) -> Result<RedefineSketchResult> {
+fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str, target: &RedefineTarget) -> Result<RedefineSketchResult> {
     let name = |s: &Session, id: u64| s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let (sketch, plane_name) = (name(s, id), name(s, plane));
     let to = s.doc.feature_index(plane).ok_or_else(|| bad(cmd, "plane disappeared"))?;
@@ -4462,7 +4549,7 @@ fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str) ->
             ),
         ));
     }
-    let mut out = redefine_in_place(&mut moved, id, p, cmd)?;
+    let mut out = redefine_in_place(&mut moved, id, p, cmd, target)?;
     s.doc = moved.doc;
     s.pending_moves = moved.pending_moves;
     s.exploded = moved.exploded;
@@ -4475,13 +4562,9 @@ fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str) ->
 }
 
 /// Redefine sketch `id` where it is in the timeline: its new plane may only use what comes before it.
-fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<RedefineSketchResult> {
-    let feature = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
-    let component = feature.component;
+fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &RedefineTarget) -> Result<RedefineSketchResult> {
+    let component = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?.component;
     let index = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
-    let author_path = super::sketch::author_path_for_rebind(s, feature, p, cmd)?;
-    let frame = super::sketch::plane_frame(p, cmd)?;
-    let placement = solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), component, &author_path)?;
     let marker = s.doc.marker;
     let mut baseline = s.scratch();
     baseline.doc_mut().marker = Some(index + 1);
@@ -4490,7 +4573,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     let evaluated_plane = baseline.model.state().sketch(id).map(|resolved| resolved.plane);
     let mut trial = s.scratch();
     trial.active_component = component;
-    trial.active_occurrence_path = (!author_path.is_empty()).then_some(author_path);
+    trial.active_occurrence_path = (!target.author_path.is_empty()).then(|| target.author_path.clone());
     // A new attachment may only depend on geometry preceding this sketch.
     trial.doc_mut().marker = Some(index);
     trial.refresh();
@@ -4556,6 +4639,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     }
     if let Some(FeatureKind::Sketch { plane: slot, sketch }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
         *slot = plane;
+        sketch.plane_translation = None;
         // Somebody has picked this plane: a sketch started by 3D Sketch now draws on it.
         sketch.view.no_plane_chosen = false;
     }
@@ -4582,8 +4666,8 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
         }
         _ => None,
     });
-    let note = frame.and_then(|f| super::sketch::frame_note(Some(f), &placement)).map(str::to_string);
-    let frame = frame.and_then(PlaneFrame::from_name);
+    let note = target.frame.and_then(|f| super::sketch::frame_note(Some(f), &target.placement)).map(str::to_string);
+    let frame = target.frame.and_then(PlaneFrame::from_name);
     let flip = flipped.map(|about_y| if about_y { FlipAxis::Y } else { FlipAxis::X });
     Ok(RedefineSketchResult { sketch: id, attachment, flip, frame, note, created: None, param_warnings: Vec::new() })
 }
@@ -5203,6 +5287,50 @@ mod tests {
             Ok(_) => s.model.results.last().and_then(|r| r.error.clone()).expect("the join fails once its check is settled"),
         };
         assert!(error.contains("SMLib's check refuses the result"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A window's cut that the check refuses is tried again beside the window, not by the frame
+    /// that settles the check: that frame evaluates nothing, and a later one takes what was made.
+    #[test]
+    fn a_windows_refused_cut_is_tried_again_beside_the_session() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-retry-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.step");
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            assert!(!s.doc.certify_geometry);
+            let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+            let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
+            s.model.result(id).and_then(|f| f.import_report.clone()).expect("the import's check").settled().expect("the check ends");
+            s.set_background_checks(true);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [15, 25, 5], "operation": "cut", "targets": ["Bloco"]}),
+            );
+            if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
+                return; // One core: the checks run in line.
+            }
+            assert!(s.model.checking_features(), "the cut's check runs beside the window");
+            assert!(s.model.settle_feature_checks(true), "it refuses the cut");
+            let before = s.evaluations;
+            assert!(!s.settle_feature_checks(false), "this frame only starts the second try");
+            let began = std::time::Instant::now();
+            loop {
+                assert!(s.evaluations == before && s.model.checking_features(), "nothing is evaluated here while it runs");
+                if s.settle_feature_checks(false) {
+                    break;
+                }
+                assert!(began.elapsed().as_secs() < 300);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!s.model.checking_features() && !s.settle_feature_checks(false), "it is not tried without end");
+            let error = s.model.results.last().and_then(|r| r.error.clone()).expect("the certified try is refused too");
+            assert!(error.contains("SMLib's check refuses the result"), "{error}");
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6071,6 +6199,25 @@ mod tests {
             solidcraft_doc::FeatureKind::Remove { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect(),
             other => panic!("{remove} is not a Remove feature: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rename_body_cannot_turn_a_combine_tool_into_its_target() {
+        let mut s = Session::default();
+        for x in [0, 5] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Body2"], "operation": "join", "name": "JoinBoxes"}));
+        assert_eq!(names(&s), ["Body1"]);
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        for params in [json!({"body": "Body1", "name": "Body2"}), json!({"bodies": ["Body1"], "name": "Body2"})] {
+            let error = s.execute("body.rename", &params).unwrap_err().to_string();
+            assert!(error.contains("JoinBoxes") && error.contains("Body2"), "{error}");
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+            assert_eq!(names(&s), ["Body1"]);
+        }
+        run(&mut s, "body.rename", json!({"body": "Body1", "name": "Joined"}));
+        assert_eq!(names(&s), ["Joined"]);
     }
 
     /// A body takes the name of a body a Remove feature removed (#28147): the removed body moves
@@ -7008,6 +7155,61 @@ mod tests {
         assert!(e.contains("Extrude1"), "{e}");
         assert_eq!(order(&s), before, "nothing moved");
         assert_eq!(s.doc.marker, Some(0));
+    }
+
+    #[test]
+    fn redefine_onto_a_later_plane_rejects_ambiguous_author_path_before_reordering() {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "parent": 0}));
+        let first = part["occurrence"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sketch4"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Sketch4", "distance": 5, "name": "Extrude1"}));
+        let path = line_sketch(&mut s, "Sketch5", json!("XZ"), [0.0, 0.0], [0.0, 40.0]);
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Sketch5", "curve": path}, "t": 0.5, "name": "Plane5"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [20, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let before = order(&s);
+
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5"})).unwrap_err().to_string();
+        assert!(err.contains("sketch author placement is ambiguous"), "{err}");
+        assert!(!err.contains("Extrude1") && !err.contains("comes after"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
+
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5", "author_path": [999_999]})).unwrap_err().to_string();
+        assert!(err.contains("the placement no longer exists"), "{err}");
+        assert!(!err.contains("Extrude1") && !err.contains("comes after"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
+
+        // With a valid author_path, validation succeeds and the later-plane reorder check runs.
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5", "author_path": [first]})).unwrap_err().to_string();
+        assert!(err.contains("Plane5") && err.contains("comes after Sketch4") && err.contains("Extrude1"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
+    }
+
+    #[test]
+    fn redefine_onto_a_later_plane_rejects_invalid_frame_before_reordering() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sketch4"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Sketch4", "distance": 5, "name": "Extrude1"}));
+        let path = line_sketch(&mut s, "Sketch5", json!("XZ"), [0.0, 0.0], [0.0, 40.0]);
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Sketch5", "curve": path}, "t": 0.5, "name": "Plane5"}));
+        let before = order(&s);
+
+        // Rejected by PlaneFrame::deserialize at contract check time.
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5", "frame": "bogus"})).unwrap_err().to_string();
+        assert!(err.contains("`frame` must be \"world\" or \"component\""), "{err}");
+        assert!(!err.contains("Extrude1") && !err.contains("comes after"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
+
+        // Passes contract check, rejected by super::sketch::plane_frame before later_plane/redefine_after.
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5", "frame": "component"})).unwrap_err().to_string();
+        assert!(err.contains("`frame` is for an explicit plane {origin, x_dir, y_dir}"), "{err}");
+        assert!(!err.contains("Extrude1") && !err.contains("comes after"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
     }
 
     #[test]

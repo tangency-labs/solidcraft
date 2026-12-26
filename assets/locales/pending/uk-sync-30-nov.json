@@ -817,7 +817,7 @@
         "measure.spacing_hint": "виберіть три або більше круглих ребер чи отворів",
         "measure.spacing_none": "{count} елементів не на одній лінії чи колі",
         "measure.spacing_option": "Крок між кількома отворами",
-        "measure.spacing_pcd": "Ø кола розташування",
+        "measure.spacing_pcd": "⌀ кола розташування",
         "measure.spacing_row": "Ряд із {count}",
         "measure.spacing_span": "Розмах",
         "measure.spacing_uneven": "Нерівні проміжки",

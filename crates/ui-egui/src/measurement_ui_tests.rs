@@ -541,6 +541,41 @@ fn measure_lists_a_faces_perimeter_after_its_area() {
     assert!(plain[1].starts_with("Perimeter  "), "{plain:?}");
 }
 
+/// #37691: a flat face's second moments of area are folded away at first; opened, they show with the
+/// centroid and the axes. A round face has none.
+#[test]
+fn measure_folds_a_flat_faces_second_moments_of_area() {
+    const HEADER: &str = "dialog:section:Second moments of area";
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 2;
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [10, 5, 5], "diameter": 4})).unwrap();
+    let face = |h: &Harness, x: f64, y: f64, z: f64| {
+        let point = cad_values::Vec3::new(x, y, z);
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let index = solidcraft_engine::doc::appearance::face_index_at(st.body("Plate").unwrap(), point).unwrap();
+        Sel::Face { body: "Plate".into(), index, point }
+    };
+    h.app.session.selection = vec![face(&h, 3.0, 3.0, 5.0)];
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    assert!(!painted_text(&mut h).iter().any(|s| s.contains("mm⁴")), "folded at first");
+    h.step(&json!({"click": {"handle": HEADER}})).unwrap();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    for want in ["1654.10 mm⁴", "6654.10 mm⁴", "Centroid  10.00 mm, 5.00 mm, 5.00 mm", "X axis  1.0000, 0.0000, 0.0000"] {
+        assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
+    }
+    let wall = face(&h, 12.0, 5.0, 2.5);
+    let mut d = h.app.dialog.take().unwrap();
+    d.inputs[0].items = vec![wall];
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert!(crate::scenario::rect_of(HEADER).is_none(), "a hole's wall isn't flat");
+}
+
 /// Snap points (#5912): hovering each hole's rim wakes its centre, and clicking the
 /// centres measures centre to centre: 30 mm between Ø6 and Ø8 holes at x = 15 and x = 45.
 #[test]
@@ -825,7 +860,7 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     let sp = result(&h)["spacing"].clone();
     assert_eq!((&sp["pattern"], &sp["even"]), (&json!("line"), &json!(true)), "{sp}");
     // Picked 200, 22.5, 111.25: items 1, 2, 3. The row runs from the end picked first: 1, 3, 2.
-    for want in ["Row of 3", "Gap 1–3  88.75 mm", "Gap 3–2  88.75 mm", "Span  177.50 mm", "Even spacing  88.75 mm", "Item 3  Ø  3.00 mm"] {
+    for want in ["Row of 3", "Gap 1–3  88.75 mm", "Gap 3–2  88.75 mm", "Span  177.50 mm", "Even spacing  88.75 mm", "Item 3  ⌀  3.00 mm"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
     assert_eq!(text.iter().filter(|s| *s == "88.75 mm").count(), 2, "each gap is labelled in the view: {text:?}");

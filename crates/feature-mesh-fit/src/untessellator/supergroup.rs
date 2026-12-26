@@ -17,6 +17,8 @@ use super::par::par_map;
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
 use cad_geom::det::DetMath;
+use cad_geom::round_step::{RoundStep, coarsest_step, finest_circles};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 /// A group lies on a surface when every vertex is within this many times its own fit's largest deviation of it (it
@@ -328,14 +330,91 @@ fn lies_on(g: &Group, s: &Surface, mesh: &Mesh) -> bool {
             || ((g.kind == Some(s.kind()) || worst_distance(&g.tris, mesh, s, mesh.exact()) <= mesh.exact()) && faces_along_coarse(&g.tris, mesh, s)))
 }
 
-/// For each candidate, the groups lying on it.
+/// For each candidate, the groups lying on it: a flat face only where it is a chord of it (`Chords`).
 fn holdings(mesh: &Mesh, groups: &[Group], candidates: &[Surface], watch: &Watch) -> Vec<Vec<usize>> {
+    let chords = Chords::of(mesh, groups);
     par_map(candidates.len(), |c| {
         if watch.cancelled() {
             return Vec::new();
         }
-        (0..groups.len()).filter(|&g| lies_on(&groups[g], &candidates[c], mesh)).collect()
+        let s = &candidates[c];
+        let chords = chords.round(s);
+        (0..groups.len()).filter(|&g| lies_on(&groups[g], s, mesh) && !chords.too_coarse(&groups[g])).collect()
     })
+}
+
+/// A flat face is no facet of a curved surface when it turns over WIDER times as far round it as any facet of the
+/// part's own cylinders and cones does round its own, stands over HIGHER times as far off it, and is over LONGER times
+/// as long. A mesher keeps one angle, one height of its chords or one length of them (OpenSCAD's `$fs`) for the whole
+/// part, so a small hole meshed by its height or its length turns further with each step than the outside does, and one
+/// meshed by its length stands further off too. HIGHER and LONGER leave room for rounding to whole steps.
+const WIDER: f64 = 1.25;
+const HIGHER: f64 = 2.0;
+const LONGER: f64 = 1.1;
+
+/// How coarsely the part's round faces are meshed: the most a facet turns round a cylinder or cone it is on, stands off
+/// it and is long round it. The six flats of a nut have their corners on a cylinder too, about the axis of its bore,
+/// but turn 60 degrees each where the bore's facets turn a few.
+pub(crate) struct Chords<'a> {
+    mesh: &'a Mesh,
+    most: RoundStep,
+}
+
+impl<'a> Chords<'a> {
+    /// Of the cylinders and cones among `groups` that hold their own facets exactly, each of more than one flat's.
+    pub(crate) fn of(mesh: &'a Mesh, groups: &[Group]) -> Chords<'a> {
+        let most = groups.iter().fold(RoundStep::default(), |most, g| match g.fit.map(|f| f.surface) {
+            Some(s) if s.kind() != Kind::Plane && g.max_deviation <= mesh.exact() && g.tris.len() > 2 => most.most(step(&g.tris, mesh, &s)),
+            _ => most,
+        });
+        Chords { mesh, most }
+    }
+
+    /// To judge the flat faces on `s` by.
+    pub(crate) fn round<'s>(&'s self, s: &'s Surface) -> ChordsRound<'s> {
+        ChordsRound { chords: self, s, part: OnceCell::new() }
+    }
+}
+
+/// What the flat faces on one surface are judged by.
+pub(crate) struct ChordsRound<'a> {
+    chords: &'a Chords<'a>,
+    s: &'a Surface,
+    part: OnceCell<RoundStep>,
+}
+
+impl ChordsRound<'_> {
+    /// The part's round faces, or where none is found yet (a shaft and the round at its end can be one patch until it
+    /// is split) the finest circles of the mesh round the surface's axis.
+    fn part(&self) -> RoundStep {
+        *self.part.get_or_init(|| {
+            let Chords { mesh, most } = *self.chords;
+            if most.turn > 0.0 { most } else { finest_circles(facets(0..mesh.count, mesh), &self.s.analytic(), mesh.exact(), WIDER) }
+        })
+    }
+
+    /// Whether the flat face `g` is no facet of the cylinder or cone: coarser every way (WIDER, HIGHER, LONGER) than
+    /// what the part tells. Never where there is nothing to tell by.
+    pub(crate) fn too_coarse(&self, g: &Group) -> bool {
+        if g.kind != Some(Kind::Plane) || !matches!(self.s, Surface::Cylinder { .. } | Surface::Cone { .. }) {
+            return false;
+        }
+        let (part, own) = (self.part(), step(&g.tris, self.chords.mesh, self.s));
+        part.turn > 0.0
+            && own.turn > WIDER * part.turn
+            && own.height > (HIGHER * part.height).max(self.chords.mesh.exact())
+            && own.length > LONGER * part.length
+    }
+}
+
+/// The corners of each of `tris` that is a facet.
+fn facets(tris: impl IntoIterator<Item = usize>, mesh: &Mesh) -> impl Iterator<Item = [V3; 3]> {
+    tris.into_iter().filter(move |&t| !mesh.degenerate[t]).map(move |t| [0, 1, 2].map(|k| mesh.corner(t, k)))
+}
+
+/// The coarsest step of `tris` round `s`; nothing on a surface that is no cylinder or cone.
+fn step(tris: &[usize], mesh: &Mesh, s: &Surface) -> RoundStep {
+    coarsest_step(facets(tris.iter().copied(), mesh), &s.analytic())
 }
 
 /// The supergroups of a painted part (after join_neighbours: what is left are groups apart on one surface).
