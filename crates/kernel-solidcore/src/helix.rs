@@ -69,10 +69,25 @@ fn region_holds_axis(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: V
 /// its attitude relative to the axis, as a screw motion does: SMLib's screw sweep, one wall per
 /// profile segment.
 pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
+    sweep_helix_with(plane, region, axis_origin, axis, pitch, turns, false)
+}
+
+/// [`sweep_helix`], with `continuous_flanks` its spline walls one face each over all the turns;
+/// without, a face each half turn. A wall parallel to the axis is an exact cylinder, a face each
+/// half turn either way.
+pub(crate) fn sweep_helix_with(
+    plane: &Plane,
+    region: &Region2,
+    axis_origin: Vec3,
+    axis: Vec3,
+    pitch: f64,
+    turns: f64,
+    continuous_flanks: bool,
+) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_helix");
     let (k, profile) = helix_profile(region, axis_origin, axis, pitch, turns)?;
     check_turns(plane, &profile, axis_origin, k, pitch, turns, true)?;
-    crate::smlib_sweeps::screw(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns)
+    crate::smlib_sweeps::screw(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns, continuous_flanks)
 }
 
 /// The turns to sweep a profile over ([`sweep_helix`]) along a helix that a path traces: about
@@ -87,10 +102,12 @@ pub fn path_helix_turns(plane: &Plane, region: &Region2, axis_origin: Vec3, axis
     whole_turns(plane, region, axis_origin, axis, pitch, turns)
 }
 
-/// [`sweep_helix`] along a helix that a path traces, over its [`path_helix_turns`].
+/// [`sweep_helix`] along a helix that a path traces, over its [`path_helix_turns`]. A spline wall is
+/// one face, as the sweep along any other path makes it: Offset Face and Fillet take a thread's
+/// flank as a whole, and refuse one of its half turns (#36997).
 fn sweep_along_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
     let turns = path_helix_turns(plane, region, axis_origin, axis, pitch, turns)?;
-    sweep_helix(plane, region, axis_origin, axis, pitch, turns)
+    sweep_helix_with(plane, region, axis_origin, axis, pitch, turns, true)
 }
 
 /// How far from a whole turn's end a sweep's last section still counts as there, in the model's
@@ -158,9 +175,11 @@ pub(crate) fn screw_along_path(plane: &Plane, region: &Region2, path: &[crate::P
         return None;
     }
     let (origin, axis, pitch, turns) = helical_path(path)?;
-    if !cad_geom::helix::along_axis([direction.x, direction.y, direction.z], [axis.x, axis.y, axis.z], 1e-6) {
-        return None;
-    }
+    // The axis read back from the path's points is off the direction by what the fit leaves (1e-11
+    // on three turns, 4e-7 on a twentieth of one): the sweep turns about the direction itself. At
+    // 1e-11, a round between the start's face and a cylinder wall is refused.
+    let axis = cad_geom::helix::direction_as_axis([direction.x, direction.y, direction.z], [axis.x, axis.y, axis.z], 1e-6)?;
+    let axis = Vec3::new(axis[0], axis[1], axis[2]);
     match sweep_along_helix(plane, region, origin, axis, pitch, turns) {
         Ok(body) => Some(body),
         Err(e) => {

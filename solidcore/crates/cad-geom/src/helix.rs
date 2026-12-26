@@ -558,6 +558,19 @@ pub fn along_axis(direction: [f64; 3], axis: [f64; 3], sine: f64) -> bool {
     }
 }
 
+/// `direction` as the axis itself: its unit, turned the way `axis` runs, where it runs along `axis`
+/// ([`along_axis`]). An axis read back from a curve's points is off the direction the curve was
+/// drawn about by what reading it leaves; this is the direction it was drawn about. `None` where
+/// `direction` does not run along `axis`.
+#[must_use]
+pub fn direction_as_axis(direction: [f64; 3], axis: [f64; 3], sine: f64) -> Option<[f64; 3]> {
+    if !along_axis(direction, axis, sine) {
+        return None;
+    }
+    let d = unit(direction)?;
+    Some(if dot(d, axis) < 0.0 { d.map(|c| -c) } else { d })
+}
+
 /// A plane `[origin, x, y]` (its axes unit and square to each other) square to a curve's tangent
 /// `drawn` at `at`, turned about `at` with the tangent to `tangent`: its axes keep their attitude
 /// to the tangent and to `axis`, so a plane whose x axis is square to `axis` keeps it so. For a
@@ -1244,6 +1257,12 @@ mod tests {
         assert!(along_axis([0.0, 0.0, -3.0], axis, 1e-6));
         assert!(!along_axis([0.0, 1e-3, 1.0], axis, 1e-6));
         assert!(!along_axis([0.0; 3], axis, 1e-6));
+        // Read back a hair off, the axis is the direction given, the way it was read.
+        let read = [1e-9, 0.0, 2.0];
+        for given in [[0.0, 0.0, 3.0], [0.0, 0.0, -3.0]] {
+            assert_eq!(direction_as_axis(given, read, 1e-6), Some([0.0, 0.0, 1.0]));
+        }
+        assert_eq!(direction_as_axis([0.0, 1e-3, 1.0], read, 1e-6), None);
         // One point 1e-3 off, in points 60 across: within 1e-3 of their size, not 1e-6.
         let mut moved = right.clone();
         moved[20][0] += 1e-3;

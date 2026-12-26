@@ -1466,3 +1466,66 @@ fn a_bead_of_one_turn_taller_than_its_pitch_joins_its_cylinder() {
         assert!((got - want).abs() < 1e-8 * want, "{name}: {got} vs {want}");
     }
 }
+
+/// A bead 2 mm square at radius 15, three turns of pitch 5, swept along the helix of an equation
+/// curve or the Helix of a cylinder's face. Each flank is one face, so the next feature takes it
+/// whole, as on a sweep along any other path: moved out 0.1 mm it adds 0.1 times its area, 2π · 3 ·
+/// ∫ √(r² + (5/2π)²) dr. The start's face, pulled 0.5 mm, adds 0.5 times its area; a round of 0.2 mm
+/// along its four edges takes off (1 − π/4) · 0.2² times their length, but for its corners. In half
+/// turns, the flank was refused ("a blend on a moved face whose section is no circle", #36997).
+#[test]
+fn a_flank_and_an_end_of_a_bead_swept_along_a_helix_take_the_next_feature() {
+    let (turns, rise) = (3.0, 5.0 / (2.0 * PI));
+    let bead = 4.0 * 2.0 * PI * 15.0 * turns;
+    let slant = |r: f64| r.det_hypot(rise);
+    let flank = 2.0 * PI * turns * 2.0 / 6.0 * (slant(14.0) + 4.0 * slant(15.0) + slant(16.0));
+    // On the bead 1.25 turns up, at angle 90°, outside the cylinder: its lower and its upper flank.
+    let on_flank = |z: f64| json!([[0, 15.5, 5.0 + 5.0 * 1.25 + z]]);
+    let steps = [
+        ("the lower flank", "solid.offset_face", json!({"faces": on_flank(-1.0), "distance": 0.1}), 0.1 * flank, 1e-3 * flank),
+        ("the upper flank", "solid.offset_face", json!({"faces": on_flank(1.0), "distance": 0.1}), 0.1 * flank, 1e-3 * flank),
+        ("the start", "solid.press_pull", json!({"face": [15.5, 0, 5.5], "distance": 0.5}), 2.0, 1e-2),
+        ("the start's edges", "solid.fillet", json!({"faces": [[15.5, 0, 5.5]], "radius": 0.2}), -(1.0 - PI / 4.0) * 0.04 * 8.0, 1e-2),
+    ];
+    for equation in [true, false] {
+        for (what, command, params, adds, within) in &steps {
+            let mut s = crate::session();
+            if equation {
+                run(&mut s, "sketch.create3d", json!({"name": "H"}));
+                run(
+                    &mut s,
+                    "sketch.equation_curve",
+                    json!({"sketch": "H", "x": "15 * cos(t * 360)", "y": "15 * sin(t * 360)", "z": "5 + 5 * t", "start": 0, "end": turns}),
+                );
+            } else {
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"base": [0, 0, 5], "radius": 15, "height": 5.0 * turns, "operation": "new", "body_name": "Bar"}),
+                );
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+                run(&mut s, "sketch.helix", json!({"face": [15, 0, 5.0 + 2.5 * turns], "input": "turns", "turns": turns}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(
+                &mut s,
+                "sketch.create",
+                json!({"plane": {"origin": [0, 0, 0], "normal": [0, -1, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C"}),
+            );
+            run(&mut s, "sketch.line", json!({"points": [[14, 4], [16, 4], [16, 6], [14, 6]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.sweep",
+                json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "new", "orientation": [0, 0, 1], "body_name": "Bead"}),
+            );
+            let before = measure(&s, "Bead").volume;
+            assert!((before - bead).abs() < 1e-8 * bead, "{before} vs {bead}");
+            s.execute(command, params).unwrap_or_else(|e| panic!("equation curve {equation}, {what}: {e}"));
+            let v = solidcraft_kernel::validity(&s.world_state().unwrap().body("Bead").unwrap().body);
+            assert!(v.ok(), "equation curve {equation}, {what}: {v:?}");
+            let got = measure(&s, "Bead").volume - before;
+            assert!((got - adds).abs() < *within, "equation curve {equation}, {what}: adds {got} vs {adds}");
+        }
+    }
+}

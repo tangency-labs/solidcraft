@@ -26159,7 +26159,7 @@ fn sweep_along_equation_helix(
     let vec = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
     let swept = |r: &Region2| {
         let turns = kernel::path_helix_turns(&plane, r, vec(origin), vec(axis), pitch, turns)?;
-        kernel::sweep_helix(&plane, r, vec(origin), vec(axis), pitch, turns)
+        kernel::sweep_along_helix(&plane, r, vec(origin), vec(axis), pitch, turns)
     };
     let screw = |r: &Region2| match swept(r) {
         Ok(body) => Some(body),
