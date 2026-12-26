@@ -10,7 +10,7 @@ use crate::validation::Origin;
 use crate::{ExchangeError, HiddenShapes, Refused, assembly, decode};
 
 /// What [`records_of`] returns: the records, the decoder's warnings and the bodies refused.
-pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>);
+pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, Vec<usize>);
 
 /// A model cadmpeg's codec `codec` decoded from `bytes` (the contents of file `name`), read into
 /// records written by the program `system` names, with what cadmpeg could not bring over: a FreeCAD
@@ -33,7 +33,7 @@ pub(crate) fn records_of(
     hidden: HiddenShapes,
 ) -> Result<Read, ExchangeError> {
     let mut warnings = Vec::new();
-    decode::settle_freecad(name, &mut ir, hidden, &mut warnings);
+    let (_, kept) = decode::settle_freecad(name, &mut ir, hidden, true, &mut warnings);
     // A Creo assembly holds no geometry of its own: its parts are in the files it places.
     let placed_files = externals.is_some() && crate::creo::places_files(&ir);
     if !report.geometry_transferred() && !placed_files {
@@ -66,7 +66,8 @@ pub(crate) fn records_of(
             records = solidcraft_kernel::records_noted(records, &imp, notes).map_err(|e| ExchangeError::Unreadable(e.to_string()))?.0;
         }
     }
-    Ok((records, warnings, refused))
+    let unbuilt = origins.iter().enumerate().filter(|(_, origin)| kept.contains(origin.body.as_str())).map(|(i, _)| i).collect();
+    Ok((records, warnings, refused, unbuilt))
 }
 
 /// [`traced_records_with`], with no Creo assembly's files to read.

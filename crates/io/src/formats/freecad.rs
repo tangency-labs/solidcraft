@@ -55,8 +55,11 @@ pub(super) fn read(file: &SourceFile<'_>, options: &ReadOptions) -> Result<Impor
     } else {
         restated(file.bytes, file.path, options.names, options.hidden)?.0
     };
-    if options.hidden == HiddenShapes::Include {
-        build_hidden(&mut feature);
+    if options.hidden == HiddenShapes::Include
+        && let solidcraft_doc::FeatureKind::Import { skip, .. } = &mut feature.kind
+    {
+        // The shapes the file hides are built too, and start hidden ([`StepFeature::invisible`]).
+        skip.clear();
     }
     Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
 }
@@ -65,13 +68,26 @@ pub(super) fn read(file: &SourceFile<'_>, options: &ReadOptions) -> Result<Impor
 /// them were left out.
 pub(crate) fn restated(bytes: &[u8], file: &str, names: StepNames, hidden: HiddenShapes) -> Result<(StepFeature, LeftOut)> {
     let read = crate::native_cad::native_cad_restated(bytes, file, hidden).map_err(IoError::Invalid)?;
-    Ok((crate::restated_import_feature(read.step, read.warnings, bytes, file, names, None)?, read.left_out))
+    let mut feature = crate::restated_import_feature(read.step, read.warnings, bytes, file, names, None)?;
+    hide_places(&mut feature, &read.hidden_places);
+    Ok((feature, read.left_out))
 }
 
-/// Build the shapes the file hides too, which start hidden ([`StepFeature::invisible`]).
-fn build_hidden(feature: &mut StepFeature) {
-    if let solidcraft_doc::FeatureKind::Import { skip, .. } = &mut feature.kind {
-        skip.clear();
+/// Start the bodies hidden that the placements named `hidden` hold, there alone
+/// ([`StepFeature::invisible`]).
+fn hide_places(feature: &mut StepFeature, hidden: &std::collections::HashSet<String>) {
+    if hidden.is_empty() {
+        return;
+    }
+    let mut next: Vec<_> = feature.import.tree.iter().map(|node| (node, false)).collect();
+    while let Some((node, above)) = next.pop() {
+        let hides = above || node.occurrence.as_ref().is_some_and(|name| hidden.contains(name));
+        for body in node.bodies.iter().filter(|_| hides) {
+            if let Some(invisible) = feature.invisible.get_mut(*body) {
+                *invisible = true;
+            }
+        }
+        next.extend(node.children.iter().map(|child| (child, hides)));
     }
 }
 

@@ -2,6 +2,7 @@
 //! input, and the clean-up the model gets before its bodies are read: the model validated (a FreeCAD compound's loose edges and points left out where they
 //! alone make it invalid), and the program an IGES file names as its writer.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 
 use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodePolicy, ResourceLimits, View};
@@ -117,7 +118,7 @@ fn hide_binders(ir: &mut CadIr) -> std::collections::HashSet<String> {
         .and_then(|n| n.arenas().get("objects"))
         .into_iter()
         .flatten()
-        .filter(|r| r.field("type_name").and_then(|t| t.as_str().map(|t| t.ends_with("ShapeBinder"))).unwrap_or(false))
+        .filter(|r| r.field("type_name").is_some_and(|t| t.as_str().is_some_and(hidden::is_binder)))
         .filter_map(|r| r.field("name").and_then(|n| n.as_str().map(str::to_string)))
         .collect();
     if binders.is_empty() {
@@ -133,15 +134,21 @@ fn hide_binders(ir: &mut CadIr) -> std::collections::HashSet<String> {
 }
 
 /// Settle what a FreeCAD file's import brings in, before the model is checked and read: what the
-/// file hides, by both of its statements ([`hidden::mark_hidden_by_document`]), its binders left
-/// out ([`hide_binders`]), its PartDesign Bodies folded into the document
-/// ([`fold_freecad_bodies`]), and its hidden shapes as `hidden` asks ([`hidden::leave_out`]).
-/// Another format's model is left as it is.
-pub(crate) fn settle_freecad(name: &str, ir: &mut CadIr, hidden: HiddenShapes, warnings: &mut Vec<String>) -> LeftOut {
-    let by_document = hidden::mark_hidden_by_document(ir);
+/// file hides ([`hidden::mark_hidden`]), its binders left out ([`hide_binders`]), its PartDesign
+/// Bodies folded into the document ([`fold_freecad_bodies`]), and its hidden shapes as `hidden`
+/// asks, `meshes` among them where the import reads those ([`hidden::leave_out`]). Another format's
+/// model is left as it is.
+pub(crate) fn settle_freecad(
+    name: &str,
+    ir: &mut CadIr,
+    hidden: HiddenShapes,
+    meshes: bool,
+    warnings: &mut Vec<String>,
+) -> (LeftOut, HashSet<String>) {
+    let marked = hidden::mark_hidden(ir, hidden);
     let binders = hide_binders(ir);
     fold_freecad_bodies(ir);
-    hidden::leave_out(name, ir, &binders, &by_document, hidden, warnings)
+    hidden::leave_out(name, ir, &binders, &marked, hidden, meshes, warnings)
 }
 
 /// Fold each FreeCAD PartDesign Body back into the document, so a FreeCAD file's solids come in

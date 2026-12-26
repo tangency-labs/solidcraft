@@ -935,18 +935,16 @@ pub fn usd_import_feature(bytes: &[u8], file: &str, names: StepNames) -> Result<
     let _span = solidcraft_profile::span("import", "usd_import_feature");
     limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
     let (records, warnings, y_up) = usd_records(bytes, file).map_err(IoError::Invalid)?;
-    let read = RecordsRead { records, warnings, freecad: false, preprocessor: String::new(), description: String::new() };
+    let read = RecordsRead { records, warnings, unbuilt: Vec::new(), preprocessor: String::new(), description: String::new() };
     Ok((records_import_feature(read, file, names)?, y_up))
 }
 
 /// A file read with [`StepReader::Cadmpeg`] (FreeCAD, Rhino or STEP) into an Import feature that
-/// keeps the B-rep records cadmpeg's neutral model was read into (no STEP text). A FreeCAD body's
-/// hidden intermediate shapes (each pad and pocket, the tool shapes, sketch faces, which FreeCAD
-/// shows only through its body's own shape) are not built, unless nothing else is; a Rhino file's
-/// hidden objects are its user's own choice, so they are built and start hidden. The format is
-/// the one cadmpeg detects in the contents, not the file's name.
+/// keeps the B-rep records cadmpeg's neutral model was read into (no STEP text). What the read says
+/// is not to be built ([`RecordsRead::unbuilt`]) is not, unless nothing else is; every other hidden
+/// body is built and starts hidden.
 pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
-    let RecordsRead { records, warnings: decode_warnings, freecad, preprocessor, description } = read;
+    let RecordsRead { records, warnings: decode_warnings, unbuilt, preprocessor, description } = read;
     design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     let mut imp = solidcraft_kernel::records_import_shared(&records)?;
     // The rest of a STEP header, which the records do not keep, as a STEP import has it: with the
@@ -968,13 +966,10 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
     let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
-    // A FreeCAD part placed both in sight and out of it (an object and a link to it) is one body
-    // of the design: it is shown, not left out with the hidden placement.
-    let shown: std::collections::HashSet<u64> =
-        if freecad { imp.bodies.iter().filter(|b| !b.hidden).map(|b| b.source_item).collect() } else { Default::default() };
-    let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden && !shown.contains(&b.source_item)).collect();
-    let skip: Vec<u64> = if freecad { invisible.iter().zip(0u64..).filter(|(hidden, _)| **hidden).map(|(_, i)| i).collect() } else { Vec::new() };
+    let unbuilt: std::collections::HashSet<u64> = unbuilt.into_iter().map(|i| i as u64).collect();
+    let skip: Vec<u64> = imp.bodies.iter().zip(0u64..).filter(|(b, _)| unbuilt.contains(&b.source_item)).map(|(_, i)| i).collect();
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
+    let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     // As a STEP import's: the root product's name; else the only body's name; else the file name.
     let name = match (imp.tree.as_slice(), body_names.as_slice()) {
         ([root], _) if !generic_name(&root.name) => root.name.clone(),

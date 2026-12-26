@@ -223,8 +223,9 @@ pub struct InsertStepKeys {
     #[serde(default)]
     pub history: Option<HistoryParam>,
     /// For a FreeCAD file whose solids come in as an Import feature: true brings in the shapes the
-    /// file hides too, hidden. Default: false: they are left out, and a warning says how many,
-    /// unless the file shows no solid or surface at all.
+    /// file hides too, hidden. Default: false: they are left out, and a warning says how many; a
+    /// file that shows no solid or surface at all brings in every one, hidden. Of a file saved
+    /// without a window only the shapes another one was made from count as hidden.
     #[serde(default, deserialize_with = "include_hidden_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub include_hidden: Option<bool>,

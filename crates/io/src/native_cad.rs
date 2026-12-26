@@ -105,8 +105,9 @@ pub struct RecordsRead {
     pub records: solidcraft_kernel::ImportRecords,
     /// What cadmpeg could not bring over.
     pub warnings: Vec<String>,
-    /// Whether the contents are a FreeCAD design.
-    pub freecad: bool,
+    /// The bodies of `records`, by their place there, that are not to be built
+    /// ([`solidcraft_cadmpeg::Imported::unbuilt`]).
+    pub unbuilt: Vec<usize>,
     /// A STEP file's FILE_NAME preprocessor version and FILE_DESCRIPTION text, as SolidCraft's
     /// own reader reads them (with the program, they say whether the file has Y up); empty for
     /// other files.
@@ -518,8 +519,8 @@ fn extension(name: &str) -> String {
 /// `imported` as an import kept as B-rep records, with what cadmpeg could not bring over.
 fn records_read(imported: solidcraft_cadmpeg::Imported) -> RecordsRead {
     RecordsRead {
-        freecad: imported.format == solidcraft_cadmpeg::Format::FreeCad,
         records: imported.records,
+        unbuilt: imported.unbuilt,
         warnings: imported.warnings,
         preprocessor: String::new(),
         description: String::new(),
@@ -528,9 +529,8 @@ fn records_read(imported: solidcraft_cadmpeg::Imported) -> RecordsRead {
 
 /// Read a FreeCAD, Rhino or Creo file (`file` is its name; its path, for a Creo assembly whose
 /// parts are read from beside it) into an import kept as B-rep records, with what cadmpeg could
-/// not bring over, and whether its contents are a FreeCAD design: the contents say which format
-/// it is (a Rhino file can be called `.FCStd`), the name only where they do not. Panics inside
-/// cadmpeg or the reader become errors.
+/// not bring over: the contents say which format it is (a Rhino file can be called `.FCStd`), the
+/// name only where they do not. Panics inside cadmpeg or the reader become errors.
 pub fn native_cad_records(bytes: &[u8], file: &str) -> Result<RecordsRead, String> {
     native_cad_records_with(bytes, file, crate::HiddenShapes::default())
 }
@@ -622,7 +622,7 @@ fn step_records(name: &str, bytes: &[u8]) -> Result<RecordsRead, String> {
     let prepared = normalize_step_file_schema(bytes);
     let producer = step_producer(&prepared);
     let (records, warnings) = solidcraft_cadmpeg::staged::step_records(name, &prepared, &producer.system, limit)?;
-    Ok(RecordsRead { records, warnings, freecad: false, preprocessor: producer.preprocessor, description: producer.description })
+    Ok(RecordsRead { records, warnings, unbuilt: Vec::new(), preprocessor: producer.preprocessor, description: producer.description })
 }
 
 /// Read an IGES file (`file` is its name) with cadmpeg's IGES decoder into an import kept as

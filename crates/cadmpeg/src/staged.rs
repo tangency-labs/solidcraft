@@ -32,6 +32,9 @@ pub struct Restated {
     pub warnings: Vec<String>,
     /// The hidden shapes left out.
     pub left_out: LeftOut,
+    /// The names of the placements a FreeCAD file hides, which its STEP text does not say in a way
+    /// SolidCraft's STEP reader reads: only a body is hidden there, wherever it is placed.
+    pub hidden_places: std::collections::HashSet<String>,
 }
 
 /// A FreeCAD or Rhino file (`name`, its extension `.fcstd` or `.3dm`) restated as STEP AP214 by
@@ -43,7 +46,8 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64, hidden: HiddenS
     let (format, decoded) = decode(name, &ext, bytes, &["fcstd", "rhino"], max_bytes)?;
     let (mut ir, report, fidelity) = decoded.into_parts();
     let mut warnings = Vec::new();
-    let left_out = crate::decode::settle_freecad(name, &mut ir, hidden, &mut warnings);
+    let (left_out, _) = crate::decode::settle_freecad(name, &mut ir, hidden, false, &mut warnings);
+    let hidden_places = crate::hidden::hidden_places(&ir);
     restate_swept_surfaces(&mut ir);
     if !report.geometry_transferred() {
         return Err(format!("{name}: no geometry could be read from this {format} file"));
@@ -64,7 +68,7 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64, hidden: HiddenS
     let mut out = Vec::new();
     plan.write_to(&mut out).map_err(|e| e.to_string())?;
     let step = String::from_utf8(out).map_err(|e| e.to_string())?;
-    Ok(Restated { step: name_unnamed_products(step, name), warnings, left_out })
+    Ok(Restated { step: name_unnamed_products(step, name), warnings, left_out, hidden_places })
 }
 
 /// cadmpeg's STEP writer calls a product it has no name for `cadmpeg_model`; name it after the
@@ -119,7 +123,7 @@ pub fn step_records(name: &str, bytes: &[u8], system: &str, max_bytes: u64) -> R
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let (codec, decoded) = decode(name, &ext, bytes, &["step"], max_bytes)?;
     let (ir, report, _) = decoded.into_parts();
-    let (records, warnings, _) =
+    let (records, warnings, ..) =
         records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false, None, HiddenShapes::default())
             .map_err(|e| e.to_string())?;
     Ok((records, warnings))

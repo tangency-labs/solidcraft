@@ -216,11 +216,14 @@ pub fn detect(bytes: &[u8]) -> Option<Format> {
     solidcraft_kernel::guard("cadmpeg detect", || Ok(decode::contents_format(bytes))).ok().flatten()
 }
 
-/// What an import does with the shapes a FreeCAD file hides.
+/// What an import does with the shapes a FreeCAD file hides. Of a file saved without a window those
+/// are the hidden ones another shape of it was made from; the others may never have had a window to
+/// be shown in, and are read as the shown ones are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HiddenShapes {
     /// They are left out, a warning saying how many, unless the file shows no shape at all: then
-    /// all of them are read, shown.
+    /// all of them are read and marked hidden. A shown shape in a part that is hidden, and the
+    /// place a hidden link gives a shown one, are read and marked hidden too.
     #[default]
     LeaveOut,
     /// They are read as the others are, and marked hidden.
@@ -230,7 +233,8 @@ pub enum HiddenShapes {
 /// The hidden shapes [`HiddenShapes::LeaveOut`] left out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeftOut {
-    /// The solids and surfaces, and the meshes that are parts of their own.
+    /// The solids and surfaces, and the meshes that are parts of their own where the import reads
+    /// those.
     pub shapes: usize,
     /// The objects of the file they belong to.
     pub objects: usize,
@@ -317,6 +321,9 @@ pub struct Imported {
     /// OpenUSD bodies the kernel refused that came in as their mesh. A body read here that the
     /// kernel refuses when it builds the records is reported by that build, not here.
     pub refused: Vec<Refused>,
+    /// The bodies of `records`, by their place there, that an import is not to build: a FreeCAD
+    /// file's hidden shapes that something else in the file names, which could not be left out.
+    pub unbuilt: Vec<usize>,
     /// Whether the file says Y is up (an OpenUSD layer, when it does not say Z).
     pub y_up: bool,
     /// The design history, when asked for ([`ImportOptions::history`]) of a FreeCAD file; the
@@ -402,7 +409,7 @@ pub(crate) fn read_nested(
     }
     // A Creo assembly's parts are files of their own, read as it places them.
     let externals = (format == Format::Creo).then(|| creo::Externals::new(&name, options, chain));
-    let (records, mut warnings, refused, y_up) = if options.bodies {
+    let (records, mut warnings, refused, unbuilt, y_up) = if options.bodies {
         read_bodies(bytes, format, options, &name, externals.as_ref()).map_err(|e| match (e, &externals) {
             (ExchangeError::NothingToImport(why), Some(externals)) => {
                 let more = externals.unsaid(&[&why]);
@@ -411,7 +418,7 @@ pub(crate) fn read_nested(
             (e, _) => e,
         })?
     } else {
-        (solidcraft_kernel::ImportRecords::new(Vec::new(), Vec::new(), Vec::new(), String::new()), Vec::new(), Vec::new(), false)
+        (solidcraft_kernel::ImportRecords::new(Vec::new(), Vec::new(), Vec::new(), String::new()), Vec::new(), Vec::new(), Vec::new(), false)
     };
     // The history and the meshes come from decodes of their own, so each reads whether or not
     // the bodies do.
@@ -423,13 +430,14 @@ pub(crate) fn read_nested(
         warnings.extend(more);
     }
     let sources = externals.map(|e| e.take_sources(records.bodies.len())).unwrap_or_default();
-    Ok((Imported { format, records, warnings, refused, y_up, history, meshes }, sources))
+    Ok((Imported { format, records, warnings, refused, unbuilt, y_up, history, meshes }, sources))
 }
 
-type Bodies = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, bool);
+type Bodies = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, Vec<usize>, bool);
 
-/// The bodies of `bytes`, a file called `name` of `format`: its records, warnings, refused bodies
-/// and whether it says Y is up. A Creo assembly's parts are read through `externals`.
+/// The bodies of `bytes`, a file called `name` of `format`: its records, warnings, refused bodies,
+/// bodies not to build and whether it says Y is up. A Creo assembly's parts are read through
+/// `externals`.
 fn read_bodies(
     bytes: &[u8],
     format: Format,
@@ -454,7 +462,7 @@ fn read_bodies(
     // B-rep a mesh to show it with, a B-rep that cannot be read comes in as that mesh.
     let (colours, shown) = (matches!(format, Format::Iges | Format::Usd | Format::Creo), format == Format::Usd);
     // The program that wrote the file, named as SolidCraft's own readers name it.
-    let (records, warnings, refused) = records::records_of(
+    let (records, warnings, refused, unbuilt) = records::records_of(
         name,
         format.codec(),
         ir,
@@ -478,7 +486,7 @@ fn read_bodies(
     {
         externals.set_faces(faces);
     }
-    Ok((records, warnings, refused, y_up))
+    Ok((records, warnings, refused, unbuilt, y_up))
 }
 
 /// Why a FreeCAD file is not written.
