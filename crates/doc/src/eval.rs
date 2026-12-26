@@ -26838,6 +26838,34 @@ pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &Featur
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
+/// [`edge_path_names`] for points sent again (`timeline.edit`): a point sent as it was saved (one
+/// of `saved`, named in `names`) keeps its edge's name while that name finds an edge of the body,
+/// for another edge may lie at the point by now, or none. Any other point names the edge it picks.
+pub fn resent_edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &FeatureKind, saved: &[Vec3], names: &[String]) -> Vec<String> {
+    let mut out = edge_path_names(doc, st, comp, kind);
+    let Some((body, edges)) = kind.edge_path() else { return out };
+    let Ok(b) = edge_path_body(doc, st, comp, body) else { return out };
+    out.resize(edges.len(), String::new());
+    for (slot, (p, kept)) in out.iter_mut().zip(edges.iter().zip(saved_edge_path_names(kind, saved, names))) {
+        if !kept.is_empty() && crate::name_lookup::locate_projected_edge(&b, &kept, p.0).is_ok() {
+            *slot = kept;
+        }
+    }
+    if out.iter().all(String::is_empty) { Vec::new() } else { out }
+}
+
+/// The saved name of each point of `kind`'s edge path that was sent as it was saved (one of
+/// `saved`, named in `names`), and an empty one for any other point.
+pub fn saved_edge_path_names(kind: &FeatureKind, saved: &[Vec3], names: &[String]) -> Vec<String> {
+    let Some((_, edges)) = kind.edge_path() else { return Vec::new() };
+    let kept = |p: Vec3| {
+        // The nearest of them: two edges may be picked closer together than the reading of a number.
+        let near = saved.iter().enumerate().map(|(k, q)| (k, q.dist(p))).filter(|(_, d)| *d < 1e-9);
+        near.min_by(|a, b| a.1.total_cmp(&b.1)).and_then(|(k, _)| names.get(k)).cloned().unwrap_or_default()
+    };
+    edges.iter().map(|p| kept(p.0)).collect()
+}
+
 /// The points of a path on a body's edges, each moved onto the edge its stored name finds on `b`
 /// now (#35212): an edge that an earlier feature moved, further than a pick reaches, is still the
 /// edge the path follows. A point whose name is missing or finds no edge stays where it is, as the
