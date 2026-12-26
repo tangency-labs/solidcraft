@@ -6041,7 +6041,8 @@ mod tests {
     /// 9 to 11 high, 10 · (8 + 10) = 180. Up to z = 10 + 0.2 (x + y - 10), through the rim's corner:
     /// 8 to 10 and 10 to 12, 10 · (9 + 11) = 200.
     ///
-    /// The tube's wall at x = 0 picked alone lies past the plane, and is refused.
+    /// A rim that lies wholly past the target is refused: a wall at x = 0 alone, whose end is at
+    /// z = 10 where the tube's plane is at 9, and the L up to z = 9.
     #[test]
     fn a_target_crossing_the_picked_rim_ends_every_wall_on_it() {
         let v = Vec2::new;
@@ -6064,8 +6065,12 @@ mod tests {
             assert!(rel(area(&out), want) < 1e-9, "{label}: {} vs {want}", area(&out));
             assert_eq!(out.face_count(), sheet.face_count(), "{label}");
         }
-        let e = opts_err(&tube, &tops[3..], &with(ExtendMode::Natural, ExtendLimit::UpTo(&across), true));
-        assert!(e.contains("the target crosses the sheet itself"), "{e}");
+        let low = walls(&[v(0.0, 0.0), v(0.0, 10.0)]);
+        let level = slope(Vec3::new(0.0, 0.0, 9.0), 0.0, 0.0);
+        for (label, sheet, at, target) in [("one wall", &low, &tops[3..], &across), ("a whole L", &ell, &tops[..2], &level)] {
+            let e = opts_err(sheet, at, &with(ExtendMode::Natural, ExtendLimit::UpTo(target), true));
+            assert!(e.contains("the target crosses the sheet itself"), "{label}: {e}");
+        }
     }
 
     /// Up to a target that crosses the sheet itself, an extension never makes the sheet shorter
