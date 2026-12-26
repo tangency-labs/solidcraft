@@ -17,6 +17,7 @@ use solidcraft_engine::{
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
+use super::centre_mark::markable;
 use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
@@ -32,10 +33,22 @@ pub(super) struct Hover {
     /// since, as Update draws a held drawing's, may show other lines there.
     drawn: u64,
     at: Vec2,
+    want: Want,
     /// Whether places of a flat pattern view's flat were picked too ([`pick_with_flat`]).
     flat: bool,
     prefer_hidden: bool,
     hit: Option<(u64, Picked)>,
+}
+
+/// Which of the strokes within the pick band a pick takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Want {
+    /// The nearest.
+    Nearest,
+    /// The nearest circle or arc with a centre to mark ([`markable`]), or when there is
+    /// none the nearest stroke: a filleted edge draws several strokes almost on top of each other,
+    /// and the nearest may be an outline.
+    Centre,
 }
 
 /// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
@@ -66,6 +79,9 @@ pub(crate) struct Picked {
     /// the outline's own length runs between their centres. None for an edge, a hover, or a face
     /// without exactly two.
     pub(super) ends: Option<[usize; 2]>,
+    /// For the outline of a torus or of part of a cylinder, the edge it traces where it was clicked
+    /// ([`Picked::traced_edge`]), read once at the click ([`with_traced`]).
+    pub(super) traced: Option<usize>,
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
@@ -152,12 +168,32 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": edge}, "path": self.path})
     }
 
-    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
-    /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
-    /// engine measures but no centre to measure from.
-    pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
+    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model, or, on
+    /// `view`, the view draws it as a whole circle, by the same `whole_arc` test with the view's
+    /// basis that `drawing.dimension.add` falls back to for a `{centre}` pick (#35510), such as a
+    /// cross hole's rim seen along the hole. With no view (the Center Mark and Center Line tools,
+    /// whose commands want a centre in the model), only the model's circles and arcs.
+    pub(super) fn has_centre(&self, app: &SolveApp, view: Option<u64>) -> bool {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
+        let resolved = view.and_then(|view| app.session.drawing("drawing.inspect").ok()?.resolve_view(view).ok());
+        app.session.doc.edge_has_centre(&app.session.model, &pick, &self.path, resolved.as_ref().map(|r| &r.basis))
+    }
+
+    /// The outermost point of this pick's circle or arc along `axis`, a direction on `view`'s own
+    /// axes (the farthest that way with `high`), as `drawing.dimension.add` takes a corner of a
+    /// dimension measured along `axis`: named by the edge and the side, so another corner or arc
+    /// at that point doesn't take its place. `None` when the edge doesn't reach it.
+    pub(super) fn extreme(&self, app: &SolveApp, view: u64, axis: Vec2, high: bool) -> Option<Value> {
+        solidcraft_engine::cmd::drawing_picked_extreme(&app.session, view, &self.body, self.index(), &self.path, axis, high)?;
+        let side = if high { "high" } else { "low" };
+        Some(json!({"extreme": {"body": self.body, "index": self.index()}, "side": side, "path": self.path}))
+    }
+
+    /// The flat face beside this pick's edge that is square to `axis`, a direction on `view`'s own
+    /// axes, as `drawing.dimension.add` takes a face.
+    pub(super) fn face_across(&self, app: &SolveApp, view: u64, axis: Vec2) -> Option<Value> {
+        let face = solidcraft_engine::cmd::drawing_picked_face_across(&app.session, view, &self.body, self.index(), &self.path, axis)?;
+        Some(json!({"body": self.body, "index": face, "path": self.path}))
     }
 
     /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
@@ -195,15 +231,23 @@ impl Picked {
     }
 
     /// Whether `other` is this pick again: the same edge, or the same outline line (a cylinder's two
-    /// outline lines share their face, so their strokes tell them apart).
+    /// outline lines share their face, so their strokes tell them apart), or the same line taken as
+    /// the edge it traces.
     pub(super) fn same(&self, other: &Picked) -> bool {
-        self.body == other.body && self.of == other.of && self.path == other.path && (!self.is_outline() || self.stroke == other.stroke)
+        self.body == other.body && self.path == other.path && (self.stroke == other.stroke || (self.of == other.of && !self.is_outline()))
+    }
+
+    /// This outline pick as the edge it traces, drawn or not (#33716): what a tool takes when the
+    /// outline itself makes no dimension. None for an edge, or an outline that traces none.
+    pub(super) fn traced_edge(&self) -> Option<Picked> {
+        self.traced.map(|index| Picked { of: Of::Edge(index), outline: None, round: None, ends: None, traced: None, ..self.clone() })
     }
 
     /// One end of a straight edge as a corner: named by the edges of this body that meet there
     /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
     /// start point if no unique edge set names an end, or to the circle's centre when the edge is
-    /// a round edge seen edge-on (#25581). In detail view `view`, an end its region shows (#37054).
+    /// a round edge seen edge-on (#25581), or one `view` draws round ([`Picked::has_centre`]). In
+    /// detail view `view`, an end its region shows (#37054).
     pub(super) fn end(&self, app: &SolveApp, view: u64) -> Option<Value> {
         let ends = solidcraft_engine::cmd::drawing_ends_to_measure(&app.session, view, &self.body, self.index(), &self.path);
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
@@ -216,7 +260,7 @@ impl Picked {
         {
             return Some(json!({"point": [at.x, at.y, at.z], "path": self.path}));
         }
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
+        self.has_centre(app, Some(view)).then(|| self.centre())
     }
 }
 
@@ -228,6 +272,20 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
     pick_line(app, sheet, point, band, draw, false)
 }
 
+/// [`pick`], taking among the lines within `band` the one `want` says.
+pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, want: Want) -> Result<Option<(u64, Picked)>, String> {
+    if want == Want::Nearest {
+        return pick(app, sheet, point, band, draw);
+    }
+    let hits = drawing_scene::lines_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
+    let mut hits = hits.into_iter().map(picked);
+    let Some(nearest) = hits.next() else { return Ok(None) };
+    if markable(app, nearest.0, &nearest.1) {
+        return Ok(Some(nearest));
+    }
+    Ok(Some(hits.find(|(view, line)| markable(app, *view, line)).unwrap_or(nearest)))
+}
+
 fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, prefer_hidden: bool) -> Result<Option<(u64, Picked)>, String> {
     let line = if prefer_hidden {
         drawing_scene::line_preferring_hidden(&mut app.session, sheet, point, band, draw)
@@ -236,12 +294,16 @@ fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool,
     } else {
         drawing_scene::line_shown_at(&mut app.session, sheet, point, band)
     };
-    let Some(hit) = line.map_err(|error| error.to_string())? else { return Ok(None) };
+    Ok(line.map_err(|error| error.to_string())?.map(picked))
+}
+
+/// The view a line was found on, and the line as the drawing tools name it.
+fn picked(hit: drawing_scene::LineHit) -> (u64, Picked) {
     let of = match hit.source {
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
     };
-    Ok(Some((
+    (
         hit.view,
         Picked {
             body: hit.body.body,
@@ -253,8 +315,9 @@ fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool,
             outline: None,
             round: None,
             ends: None,
+            traced: None,
         },
-    )))
+    )
 }
 
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
@@ -276,6 +339,7 @@ pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: 
             outline: None,
             round: None,
             ends: None,
+            traced: None,
         };
         (hit.view, picked)
     }))
@@ -290,6 +354,19 @@ pub(super) fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked 
     let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
     let read = at.and_then(|at| solidcraft_engine::cmd::drawing_picked_outline(&app.session, view, &picked.body, face, &picked.path, at));
     Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ends: read.and_then(|r| r.ends), ..picked }
+}
+
+/// `picked`, read by [`with_outline`], with the edge its outline traces at `point`, where it was
+/// clicked ([`Picked::traced`]).
+pub(super) fn with_traced(app: &SolveApp, view: u64, picked: Picked, point: Vec2) -> Picked {
+    let Of::Outline(face) = picked.of else { return picked };
+    // Only these trace an edge a dimension can use instead: a whole cylinder's outline lines run
+    // along none, and a cone's or a sphere's outline is its own size.
+    if picked.round != Some(RoundFace::Torus) && !picked.is_part_of_cylinder() {
+        return picked;
+    }
+    let traced = solidcraft_engine::cmd::drawing_traced_edge(&app.session, view, &picked.body, face, &picked.path, &picked.stroke, point, false);
+    Picked { traced, ..picked }
 }
 
 /// Paints a picked edge's stroke, so the picks show.
@@ -308,15 +385,21 @@ pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, pa
 /// The edge a click at `point` would pick, kept while the pointer rests there. None when the tool
 /// picks nothing more (`more` false), where a click places what it picked instead.
 pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
-    hovered_in(app, at, sheet, point, band, more, false)
+    hovered_want(app, at, sheet, point, band, more, Want::Nearest)
+}
+
+/// [`hovered`], taking among the lines within `band` the one `want` says.
+pub(super) fn hovered_want(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, want: Want) -> Option<(u64, Picked)> {
+    hovered_in(app, at, sheet, point, band, more, want, false)
 }
 
 /// [`hovered`], with a flat pattern view's places too ([`pick_with_flat`]): the Dimension tool's.
 pub(super) fn hovered_with_flat(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
-    hovered_in(app, at, sheet, point, band, more, true)
+    hovered_in(app, at, sheet, point, band, more, Want::Nearest, true)
 }
 
-fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, flat: bool) -> Option<(u64, Picked)> {
+#[allow(clippy::too_many_arguments)]
+fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, want: Want, flat: bool) -> Option<(u64, Picked)> {
     if !more {
         app.drawing_workspace.edge_hover = None;
         return None;
@@ -333,6 +416,7 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
         // as drawn when it was picked.
         .filter(|h| {
             h.sheet == sheet
+                && h.want == want
                 && h.revision == revision
                 && h.drawn == drawn
                 && h.flat == flat
@@ -340,8 +424,9 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
                 && h.hit.is_some()
                 && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
-    let looked_up = |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick(app, sheet, point, band, false) };
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
+    let looked_up =
+        |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick_want(app, sheet, point, band, false, want) };
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, want, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);
     hit

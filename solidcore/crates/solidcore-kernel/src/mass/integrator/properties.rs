@@ -708,6 +708,26 @@ fn face_properties_in(
         .surface
         .as_ref()
         .ok_or_else(|| SolidError::mass(OP, MassFailure::FaceWithoutSurface))?;
+    let mut domain = b.face(f)?.uv_domain;
+    // a plane whose trims lie far out in its domain: integrated where they are near its
+    // uv origin (#38453)
+    let near = near_plane(surface, &trims)?;
+    let surface = match &near {
+        Some((by, plane)) => {
+            for c in &mut trims {
+                shifted(k, c, by)?;
+            }
+            let o = by.origin();
+            domain = Extent2d::from_bounds(
+                domain.u_min() + o.x,
+                domain.v_min() + o.y,
+                domain.u_max() + o.x,
+                domain.v_max() + o.y,
+            );
+            plane
+        }
+        None => surface,
+    };
     // set for the integration alone (after the face's box, which may fill the surface's
     // caches), and restored when the guard drops, on every path
     let _unclamped = if closed {
@@ -719,7 +739,7 @@ fn face_properties_in(
         k,
         surface,
         &trims,
-        &b.face(f)?.uv_domain,
+        &domain,
         &fbox,
         orientation,
         accuracy,
@@ -730,24 +750,9 @@ fn face_properties_in(
         rough,
     )
 }
-/// Not upstream: the move by whole periods that puts a face's `trims` onto its B-spline
-/// surface's knot range along a direction it closes in, where their control points' box lies a
-/// whole period or more off it (a face whose trims a builder left a period round); `None` where
-/// none is needed or none puts them all on it. The surface is the same there, but the integral
-/// over trims off the range is taken on its clamped or continued evaluation, which is not: the
-/// face's integration and its closure ([`gap_closure`]) both run on the trims moved
-/// ([`shifted`]).
-///
-/// The move is the one that puts the box's low end on the range, taken only where it puts the
-/// whole box there (to a billionth of the period): a trim lies within its control points' box
-/// (positive weights), so then every trim does. Trims across the seam, or a box wider than the
-/// range, are left where they are. The direction must close exactly ([`closes_exactly`]).
-fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placement>> {
-    use crate::surface::surface::SurfaceKind;
-    let SurfaceKind::BSpline(base) = surface.kind() else {
-        return Ok(None);
-    };
-    let domain = base.natural_uv_domain();
+/// The box `(low, high)` of the control points of `trims`, which holds every trim: `None`
+/// where a trim is not a B-spline or has a weight that is not positive.
+fn trims_control_box(trims: &[Curve]) -> Result<Option<([f64; 2], [f64; 2])>> {
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for c in trims {
@@ -770,6 +775,30 @@ fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placem
             }
         }
     }
+    Ok(Some((lo, hi)))
+}
+
+/// Not upstream: the move by whole periods that puts a face's `trims` onto its B-spline
+/// surface's knot range along a direction it closes in, where their control points' box lies a
+/// whole period or more off it (a face whose trims a builder left a period round); `None` where
+/// none is needed or none puts them all on it. The surface is the same there, but the integral
+/// over trims off the range is taken on its clamped or continued evaluation, which is not: the
+/// face's integration and its closure ([`gap_closure`]) both run on the trims moved
+/// ([`shifted`]).
+///
+/// The move is the one that puts the box's low end on the range, taken only where it puts the
+/// whole box there (to a billionth of the period): a trim lies within its control points' box
+/// (positive weights), so then every trim does. Trims across the seam, or a box wider than the
+/// range, are left where they are. The direction must close exactly ([`closes_exactly`]).
+fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placement>> {
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::BSpline(base) = surface.kind() else {
+        return Ok(None);
+    };
+    let domain = base.natural_uv_domain();
+    let Some((lo, hi)) = trims_control_box(trims)? else {
+        return Ok(None);
+    };
     let mut shift = Vec3::new(0.0, 0.0, 0.0);
     let ranges = [
         (domain.u_min(), domain.u_max(), SurfParamType::U),
@@ -875,7 +904,80 @@ fn closes_exactly(
     Ok(true)
 }
 
-/// A 2D trim moved by a [`period_shift`].
+/// How far, in multiples of the size of its trims' box, a plane face's trims may lie from
+/// its uv origin before [`face_properties_in`] integrates it on the plane moved to them
+/// ([`near_plane`]): [`FAR_SIZES`], for the reason a body is moved to the world origin there.
+///
+/// A trim point at uv distance `d` from the origin is rounded to about `EPSILON * d`, and so
+/// is the iso-u integral up to it, while the error each piece of the integral along the trim
+/// is held to scales with the face's own size. A disc 3e-5 across in the middle of the
+/// 79322-wide domain of a block's face (#38453) has trim points rounded to 7.3e-12, a
+/// quarter of a millionth of the disc: the integral along its trim is no more exact than
+/// that, a few hundred times what the step control asks of a piece at the finest accuracy
+/// (1e-9), and the pieces are halved until there are too many of them (status 1022),
+/// wherever the body is: moving it to the world origin moves no uv.
+const NEAR_PLANE_SIZES: f64 = FAR_SIZES;
+
+/// Not upstream (#38453): for a plane face whose `trims` lie more than [`NEAR_PLANE_SIZES`] of
+/// their box's size from its uv origin, the move of the trims that puts their box's middle on
+/// it (for [`shifted`]) and the same plane parametrised from there: its origin the point at
+/// that middle, its axes and scales the same (its placement copied), its analytic domain moved
+/// with the trims and its evaluation flags kept. Every trim point and iso-u integral is then as exact, relative to the
+/// face, as on a face near the origin. `None` for any other surface, trims near enough, or a
+/// trim that is not a B-spline with positive weights or does not move by itself
+/// ([`Curve::transforms_by_itself`]).
+///
+/// The box is that of the trims' control points ([`trims_control_box`]). The moved trims are the same curves: their control points lie within a factor of two of
+/// the middle (the box is far narrower than its distance from the origin), so each
+/// subtraction of it is exact. The new origin is rounded once, to the precision of a point
+/// at the middle, as every point of the face was before: the face moves by that rounding as
+/// a whole, not at each sample.
+fn near_plane(surface: &Surface, trims: &[Curve]) -> Result<Option<(Axis2Placement, Surface)>> {
+    use crate::surface::plane::Plane;
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    if trims.is_empty() || !trims.iter().all(Curve::transforms_by_itself) {
+        return Ok(None);
+    }
+    let Some(([u0, v0], [u1, v1])) = trims_control_box(trims)? else {
+        return Ok(None);
+    };
+    let size = (u1 - u0).max(v1 - v0);
+    let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let reach = u.abs().max(v.abs());
+    if !(size.is_finite() && reach.is_finite() && size > 0.0 && reach > NEAR_PLANE_SIZES * size) {
+        return Ok(None);
+    }
+    let base = plane.base();
+    let domain = plane.step_uv_domain();
+    let mut position = *plane.position();
+    position.set_origin(plane.evaluate_point_fast(crate::math::Point2::new(u, v)));
+    let mut moved = Plane::from_stored(
+        position,
+        plane.uv_scale(),
+        Extent2d::from_bounds(
+            domain.u_min() - u,
+            domain.v_min() - v,
+            domain.u_max() - u,
+            domain.v_max() - v,
+        ),
+        crate::nurbs::b_spline_surface::BSplineSurface::new(),
+    );
+    moved.set_out_of_bounds_enabled(base.is_out_of_bounds_enabled());
+    moved
+        .base()
+        .set_continues_past_domain_in_place(base.continues_past_domain());
+    let by = Axis2Placement::new(
+        Point3::new(-u, -v, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    Ok(Some((by, Surface::from(moved))))
+}
+
+/// A 2D trim moved by a [`period_shift`] or a [`near_plane`].
 fn shifted(k: &Kernel, c: &mut Curve, by: &Axis2Placement) -> Result<()> {
     c.transform(k, by, None)?;
     c.convert_to_2d(k)
@@ -1115,7 +1217,9 @@ fn trim_integrand(
         .into_iter()
         .chain(core::iter::once(hi))
     {
-        let eval = iso.piece(k, p0.x, v0, v1)?;
+        let line = iso.piece(k, p0.x, v0, v1)?;
+        let span = line.knot_span(0.5 * (v0 + v1));
+        let eval = line.with_knot_span(span.as_ref());
         let mut integrand = |v: f64, g: &mut [f64]| -> Result<()> {
             eval.evaluate(v, scratch)?;
             for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
@@ -1327,7 +1431,9 @@ where
     use crate::mass::integrator::{OP_INTEGRAND, OP_STEP_CONTROL};
     let mut kronrod = vec![0.0; n];
     let mut gauss = vec![0.0; n];
-    let mut dy = vec![0.0; n];
+    // (the values at `-x` and at `x` of a node)
+    let mut below = vec![0.0; n];
+    let mut above = vec![0.0; n];
     let mut centre = vec![0.0; n];
     // the pieces still to integrate, the leftmost last (depth with each)
     let mut stack = vec![(a, b, 0_u32)];
@@ -1345,31 +1451,27 @@ where
         // (the centre node first, as the weights' order has it)
         centre.fill(0.0);
         integrand(mid, &mut centre)?;
-        if !centre.iter().all(|v| v.is_finite()) {
+        if !all_finite(&centre) {
             return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
         }
+        let mut accepted = true;
         for (i, &x) in nodes.iter().enumerate().skip(1) {
             let wk = kronrod_weights.get(i).copied().unwrap_or(0.0);
             let wg = gauss_weights.get(i).copied().unwrap_or(0.0);
-            for side in [-1.0, 1.0] {
+            for (side, dy) in [(-1.0, &mut below), (1.0, &mut above)] {
                 dy.fill(0.0);
-                integrand(mid + side * x * half, &mut dy)?;
-                if !dy.iter().all(|v| v.is_finite()) {
+                integrand(mid + side * x * half, dy)?;
+                if !all_finite(dy) {
                     return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
                 }
-                for (((kv, gv), d), c) in kronrod
-                    .iter_mut()
-                    .zip(gauss.iter_mut())
-                    .zip(&dy)
-                    .zip(&centre)
-                {
-                    let off = *d - *c;
-                    *kv += wk * off;
-                    *gv += wg * off;
-                }
+            }
+            // (values so far apart that their difference overflows meet no accuracy)
+            accepted &= add_node(&mut kronrod, wk, &below, &above, &centre);
+            // (off the Gauss nodes the weight is zero, and adds nothing to a finite sum)
+            if wg != 0.0 {
+                add_node(&mut gauss, wg, &below, &above, &centre);
             }
         }
-        let mut accepted = true;
         for (i, ((kv, gv), c)) in kronrod
             .iter_mut()
             .zip(gauss.iter_mut())
@@ -1399,6 +1501,26 @@ where
     }
     Ok(())
 }
+
+/// Whether every value is finite, without a branch at each.
+fn all_finite(values: &[f64]) -> bool {
+    values.iter().fold(true, |all, v| all & v.is_finite())
+}
+
+/// Adds one node `±x` of a [`kronrod_parts_with`] piece to a rule's `sums`: `weight` times
+/// each component's value about the `centre` node's, first at `-x` (`below`), then at `x`
+/// (`above`). Whether every one of those differences is finite.
+fn add_node(sums: &mut [f64], weight: f64, below: &[f64], above: &[f64], centre: &[f64]) -> bool {
+    let mut finite = true;
+    let nodes = below.iter().zip(above).zip(centre);
+    for (sum, ((b, a), c)) in sums.iter_mut().zip(nodes) {
+        let (b, a) = (*b - *c, *a - *c);
+        finite &= b.is_finite() & a.is_finite();
+        *sum = (*sum + weight * b) + weight * a;
+    }
+    finite
+}
+
 /// Not upstream (tangency-labs/solidcore#3325): the integral of `integrand` (writing `dy` at
 /// `x`) from `a` to `b` added into `y`, by one piece of the 3-point Gauss rule embedded in
 /// [`KRONROD_NODES`] (nodes `0, ±sqrt(3/5)`), exact on polynomials of degree 5: no error
@@ -1798,7 +1920,9 @@ fn integrate_piece(
                 // (the band's height, piece by piece between any v knots inside it)
                 let mut v0 = *lo;
                 for v1 in v_knots.iter().copied().chain(core::iter::once(*hi)) {
-                    let eval = iso.piece(k, u, v0, v1)?;
+                    let line = iso.piece(k, u, v0, v1)?;
+                    let span = line.knot_span(0.5 * (v0 + v1));
+                    let eval = line.with_knot_span(span.as_ref());
                     let integrand = |v: f64, g: &mut [f64]| {
                         eval.evaluate(v, &mut scratch)?;
                         for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {

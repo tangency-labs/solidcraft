@@ -305,6 +305,10 @@ pub enum WireConstraintKind {
     },
     /// The radius of a drawn 3D arc.
     Radius { arc: String, value: f64 },
+    /// The diameter of a drawn 3D arc.
+    Diameter { arc: String, value: f64 },
+    /// The length of a drawn 3D arc along its curve.
+    ArcLength { arc: String, value: f64 },
     /// Two drawn 3D lines parallel (either way round).
     Parallel { a: String, b: String },
     /// Two drawn 3D lines square to each other (they need not meet).
@@ -391,7 +395,9 @@ impl WireConstraintKind {
             WireConstraintKind::AlongAxis { line, .. } => ends(line).to_vec(),
             WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => vec![a.clone(), b.clone()],
             WireConstraintKind::Angle { a, b, .. } => ends(a).into_iter().chain(ends(b)).collect(),
-            WireConstraintKind::Radius { arc, .. } => (0..3).map(|index| WirePoint { wire: arc.clone(), index }).collect(),
+            WireConstraintKind::Radius { arc, .. } | WireConstraintKind::Diameter { arc, .. } | WireConstraintKind::ArcLength { arc, .. } => {
+                (0..3).map(|index| WirePoint { wire: arc.clone(), index }).collect()
+            }
             WireConstraintKind::Parallel { a, b } | WireConstraintKind::Perpendicular { a, b } | WireConstraintKind::Collinear { a, b } => {
                 ends(a).into_iter().chain(ends(b)).collect()
             }
@@ -423,7 +429,9 @@ impl WireConstraintKind {
             WireConstraintKind::AlongAxis { line, .. } => vec![line],
             WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => vec![&a.wire, &b.wire],
             WireConstraintKind::Angle { a, b, .. } => vec![a, b],
-            WireConstraintKind::Radius { arc, .. } => vec![arc],
+            WireConstraintKind::Radius { arc, .. } | WireConstraintKind::Diameter { arc, .. } | WireConstraintKind::ArcLength { arc, .. } => {
+                vec![arc]
+            }
             WireConstraintKind::Parallel { a, b }
             | WireConstraintKind::Perpendicular { a, b }
             | WireConstraintKind::Collinear { a, b }
@@ -487,6 +495,8 @@ impl WireConstraintKind {
             | WireConstraintKind::AxisDistance { value, .. }
             | WireConstraintKind::Angle { value, .. }
             | WireConstraintKind::Radius { value, .. }
+            | WireConstraintKind::Diameter { value, .. }
+            | WireConstraintKind::ArcLength { value, .. }
             | WireConstraintKind::PlaneDistance { value, .. }
             | WireConstraintKind::PlaneAngle { value, .. } => Some(*value),
             _ => None,
@@ -500,6 +510,8 @@ impl WireConstraintKind {
             | WireConstraintKind::AxisDistance { value, .. }
             | WireConstraintKind::Angle { value, .. }
             | WireConstraintKind::Radius { value, .. }
+            | WireConstraintKind::Diameter { value, .. }
+            | WireConstraintKind::ArcLength { value, .. }
             | WireConstraintKind::PlaneDistance { value, .. }
             | WireConstraintKind::PlaneAngle { value, .. } => *value = v,
             _ => {}
@@ -544,13 +556,18 @@ impl WireConstraintKind {
                 let (u, v) = (directed(p(0), p(1), *a_reversed), directed(p(2), p(3), *b_reversed));
                 u.cross(v).len().det_atan2(u.dot(v))
             }
-            WireConstraintKind::Radius { .. } => {
+            WireConstraintKind::Radius { .. } | WireConstraintKind::Diameter { .. } | WireConstraintKind::ArcLength { .. } => {
                 let (a, b, c) = (p(0), p(1), p(2));
                 let twice_area = (b - a).cross(c - a).len();
                 if twice_area <= 1e-12 * (a.dist(b) * c.dist(a)).max(1e-300) {
                     return None;
                 }
-                a.dist(b) * b.dist(c) * c.dist(a) / (2.0 * twice_area)
+                let radius = a.dist(b) * b.dist(c) * c.dist(a) / (2.0 * twice_area);
+                match self {
+                    WireConstraintKind::Diameter { .. } => 2.0 * radius,
+                    WireConstraintKind::ArcLength { .. } => constraint::arc_length::<f64>(dual::of(a), dual::of(b), dual::of(c)),
+                    _ => radius,
+                }
             }
             WireConstraintKind::PlaneDistance { plane, reversed, .. } => {
                 let (o, n) = plane.frame()?;
@@ -610,6 +627,8 @@ impl WireConstraintKind {
                 // The circle through the arc's three points: |ab| |bc| |ca| / (2 |ab × ac|).
                 out.push(circumradius(p(0), p(1), p(2)) - T::num(*value));
             }
+            WireConstraintKind::Diameter { value, .. } => out.push(circumradius(p(0), p(1), p(2)) * T::num(2.0) - T::num(*value)),
+            WireConstraintKind::ArcLength { value, .. } => out.push(constraint::arc_length(p(0), p(1), p(2)) - T::num(*value)),
             // Directions are compared as units, then weighed by the lines' size (a constant of the
             // step, so shrinking a line gains nothing): residuals in mm, so a direction weighs as
             // much as a length at any size.
@@ -737,7 +756,9 @@ impl WireConstraintKind {
             (Distance { a, b, .. }, Distance { a: c, b: d, .. }) => pair(a, b, c, d),
             (AxisDistance { a, b, axis, .. }, AxisDistance { a: c, b: d, axis: e, .. }) => axis == e && pair(a, b, c, d),
             (Angle { a, b, .. }, Angle { a: c, b: d, .. }) => (a == c && b == d) || (a == d && b == c),
-            (Radius { arc, .. }, Radius { arc: other, .. }) => arc == other,
+            // A radius and a diameter give the same size.
+            (Radius { arc, .. } | Diameter { arc, .. }, Radius { arc: other, .. } | Diameter { arc: other, .. })
+            | (ArcLength { arc, .. }, ArcLength { arc: other, .. }) => arc == other,
             (PlaneDistance { p, plane, .. }, PlaneDistance { p: q, plane: r, .. }) => p == q && plane.same_target(r),
             (PlaneAngle { line, plane, .. }, PlaneAngle { line: m, plane: q, .. }) => line == m && plane.same_target(q),
             _ => false,
@@ -1171,6 +1192,15 @@ impl Sketch {
         if k.model_plane().is_some() && k.wires().iter().any(|id| ids.wires.get(id).is_some_and(|w| w.space == crate::WireSpace::World)) {
             return None;
         }
+        // Equal's arcs stand by three points each, a fixed circle's among them.
+        if let WireConstraintKind::Equal { a, b, arcs: true } = k {
+            let (mut ops, second) = (self.curve_operand(ids, a)?, self.curve_operand(ids, b)?);
+            if ops.len() != 3 || second.len() != 3 {
+                return None;
+            }
+            ops.extend(second);
+            return Some(ops);
+        }
         let mut ops: Vec<Op> = k.points().iter().map(|p| self.operand(ids, p)).collect::<Option<_>>()?;
         match k {
             WireConstraintKind::PointOnCurve { curve, .. } => {
@@ -1454,13 +1484,18 @@ impl Sketch {
         None
     }
 
-    /// An Equal between two drawn 3D lines or two drawn 3D arcs.
+    /// An Equal between two lines (their lengths) or two circles or arcs (their radii), at least
+    /// one of them drawn in 3D. The other may be an included model edge or a 2D curve.
     pub fn equal_kind(&self, a: &str, b: &str) -> Option<WireConstraintKind> {
-        if self.is_drawn_line(a) && self.is_drawn_line(b) {
+        if (self.is_drawn_line(a) && self.is_line_operand(b)) || (self.is_line_operand(a) && self.is_drawn_line(b)) {
             return Some(WireConstraintKind::Equal { a: a.to_string(), b: b.to_string(), arcs: false });
         }
-        let arc = |id: &str| self.drawn_wire(id).is_some_and(|w| w.arc.is_some());
-        (arc(a) && arc(b)).then(|| WireConstraintKind::Equal { a: a.to_string(), b: b.to_string(), arcs: true })
+        let round = |id: &str| self.is_curve_operand(id) && !self.is_line_operand(id);
+        ((self.is_drawn_arc(a) && round(b)) || (round(a) && self.is_drawn_arc(b))).then(|| WireConstraintKind::Equal {
+            a: a.to_string(),
+            b: b.to_string(),
+            arcs: true,
+        })
     }
 
     /// What a 3D dimension measures now.
@@ -2282,6 +2317,22 @@ impl Sketch {
         if k.model_plane().is_some() && k.wires().iter().any(|id| ids.wires.get(id).is_some_and(|w| w.space == crate::WireSpace::World)) {
             return None;
         }
+        if let WireConstraintKind::Equal { a, b, arcs: true } = k {
+            let mut refs = Vec::with_capacity(6);
+            for curve in [a, b] {
+                let ops = self.curve_operand(ids, curve)?;
+                if ops.len() != 3 {
+                    return None;
+                }
+                for (index, op) in ops.iter().enumerate() {
+                    refs.push(match op {
+                        Op::Moving(_) => Ref::Slot(slot(&WirePoint { wire: curve.clone(), index })?),
+                        Op::Fixed(at) => Ref::At(*at),
+                    });
+                }
+            }
+            return Some(refs);
+        }
         let mut refs: Vec<Ref> = k
             .points()
             .iter()
@@ -2355,7 +2406,9 @@ impl Sketch {
 fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> Result<()> {
     let bad = |m: String| Err(SketchError::Invalid(m));
     let drawn = |id: &str| ids.drawn(id);
-    for p in k.points() {
+    // The curves of an Equal between arcs are checked by kind below.
+    let points = if matches!(k, WireConstraintKind::Equal { arcs: true, .. }) { Vec::new() } else { k.points() };
+    for p in points {
         let known = drawn(&p.wire).and_then(|w| w.fit.get(p.index)).is_some()
             || ids.linked(&p.wire).is_some_and(|w| p.index == 0 || (p.index == 1 && w.pts.len() > 1))
             || (p.index <= 1
@@ -2429,7 +2482,9 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         WireConstraintKind::Angle { a, b, .. } if a == b || !line(a) || !line(b) => {
             return bad("an angle needs two different drawn 3D lines".into());
         }
-        WireConstraintKind::Radius { arc, .. } if !drawn(arc).is_some_and(|w| w.arc.is_some()) => {
+        WireConstraintKind::Radius { arc, .. } | WireConstraintKind::Diameter { arc, .. } | WireConstraintKind::ArcLength { arc, .. }
+            if !drawn(arc).is_some_and(|w| w.arc.is_some()) =>
+        {
             return bad(format!("`{arc}` is not a drawn 3D arc"));
         }
         WireConstraintKind::Parallel { a, b } | WireConstraintKind::Perpendicular { a, b } | WireConstraintKind::Collinear { a, b }
@@ -2438,9 +2493,17 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
             return bad("this needs two different drawn 3D lines".into());
         }
         WireConstraintKind::Equal { a, b, arcs } => {
-            let arc = |id: &str| drawn(id).is_some_and(|w| w.arc.is_some());
+            // A 2D curve is checked by kind: its place needs the sketch's plane, resolved later.
+            let arc = |id: &str| {
+                sk.curve_operand(ids, id).is_some_and(|points| points.len() == 3)
+                    || ids
+                        .curves
+                        .get(id)
+                        .and_then(|i| sk.curves.get(*i))
+                        .is_some_and(|c| matches!(c.kind, crate::model::CurveKind::Circle { .. } | crate::model::CurveKind::Arc { .. }))
+            };
             if a == b || !if *arcs { arc(a) && arc(b) } else { line(a) && line(b) } {
-                return bad("Equal needs two different drawn 3D lines, or two different drawn 3D arcs".into());
+                return bad("Equal needs two different lines, or two different circles or arcs, at least one of them drawn in 3D".into());
             }
         }
         WireConstraintKind::Tangent { line: l, arc, line_end, arc_end }
@@ -2490,7 +2553,9 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
             let ok = match k {
                 WireConstraintKind::Angle { .. } => (0.0..=std::f64::consts::PI).contains(&v),
                 WireConstraintKind::PlaneAngle { .. } => (0.0..=std::f64::consts::FRAC_PI_2).contains(&v),
-                WireConstraintKind::Radius { .. } => v > 1e-9 && v <= MAX_WIRE_LENGTH,
+                WireConstraintKind::Radius { .. } | WireConstraintKind::Diameter { .. } | WireConstraintKind::ArcLength { .. } => {
+                    v > 1e-9 && v <= MAX_WIRE_LENGTH
+                }
                 WireConstraintKind::AxisDistance { .. } | WireConstraintKind::PlaneDistance { .. } => v.abs() <= MAX_WIRE_LENGTH,
                 _ => (MIN_WIRE_DISTANCE..=MAX_WIRE_LENGTH).contains(&v),
             };
@@ -2500,6 +2565,8 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
                     WireConstraintKind::PlaneAngle { .. } => "an angle to a plane must be between 0 and 90 degrees".to_string(),
                     WireConstraintKind::PlaneDistance { .. } => format!("a distance from a plane must be at most {MAX_WIRE_LENGTH} mm either way"),
                     WireConstraintKind::Radius { .. } => format!("a 3D radius must be above 0 and at most {MAX_WIRE_LENGTH} mm"),
+                    WireConstraintKind::Diameter { .. } => format!("a 3D diameter must be above 0 and at most {MAX_WIRE_LENGTH} mm"),
+                    WireConstraintKind::ArcLength { .. } => format!("a 3D arc length must be above 0 and at most {MAX_WIRE_LENGTH} mm"),
                     WireConstraintKind::AxisDistance { .. } => format!("a 3D distance along an axis must be at most {MAX_WIRE_LENGTH} mm either way"),
                     _ => format!(
                         "a 3D distance must be above 0 and at most {MAX_WIRE_LENGTH} mm (make two points coincident to put them at one place)"
@@ -2890,7 +2957,7 @@ struct FilletArc<'a> {
 }
 
 /// Drawn 3D arcs tangent to two distinct lines (at `arc_end == 0` and `arc_end == 2`), with
-/// their target radius from `Radius`, propagated across `Equal { arcs: true }`, or the arc's
+/// their target radius from `Radius` or `Diameter`, propagated across `Equal { arcs: true }`, or the arc's
 /// current radius.
 fn collect_fillets<'a>(sk: &'a Sketch, cons: &[(&str, &'a WireConstraintKind, Vec<Ref>)]) -> Vec<FilletArc<'a>> {
     let mut radii: HashMap<&'a str, f64> = HashMap::new();
@@ -2898,17 +2965,27 @@ fn collect_fillets<'a>(sk: &'a Sketch, cons: &[(&str, &'a WireConstraintKind, Ve
     let mut eq_adj: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
     let mut tangents: HashMap<&'a str, (Option<(&'a str, usize)>, Option<(&'a str, usize)>)> = HashMap::new();
 
-    for (_, k, _) in cons {
+    for (_, k, refs) in cons {
         match k {
-            WireConstraintKind::Radius { arc, value } => {
+            WireConstraintKind::Radius { arc, value } | WireConstraintKind::Diameter { arc, value } => {
                 if !radii.contains_key(arc.as_str()) {
                     seeds.push(arc.as_str());
                 }
-                radii.insert(arc.as_str(), *value);
+                let radius = if matches!(k, WireConstraintKind::Diameter { .. }) { *value / 2.0 } else { *value };
+                radii.insert(arc.as_str(), radius);
             }
             WireConstraintKind::Equal { a, b, arcs: true } => {
                 eq_adj.entry(a.as_str()).or_default().push(b.as_str());
                 eq_adj.entry(b.as_str()).or_default().push(a.as_str());
+                // A fixed circle gives the radius it has.
+                for (curve, points) in [a, b].into_iter().zip(refs.as_chunks::<3>().0) {
+                    if let [Ref::At(p), Ref::At(q), Ref::At(r)] = points
+                        && !radii.contains_key(curve.as_str())
+                    {
+                        radii.insert(curve.as_str(), circumradius::<f64>(dual::of(*p), dual::of(*q), dual::of(*r)));
+                        seeds.push(curve.as_str());
+                    }
+                }
             }
             WireConstraintKind::Tangent { line, arc, line_end, arc_end } => {
                 let ends = tangents.entry(arc.as_str()).or_insert((None, None));
@@ -2947,7 +3024,7 @@ fn collect_fillets<'a>(sk: &'a Sketch, cons: &[(&str, &'a WireConstraintKind, Ve
 }
 
 /// Drawn 3D points directly referenced by a point-level constraint (excluding curve-level
-/// `Tangent`, `Radius`, and `Equal { arcs: true }`).
+/// `Tangent`, the arc dimensions, and `Equal { arcs: true }`).
 fn collect_point_constrained(cons: &[(&str, &WireConstraintKind, Vec<Ref>)]) -> HashSet<WirePoint> {
     let mut set = HashSet::new();
     for (_, k, _) in cons {
@@ -2957,6 +3034,8 @@ fn collect_point_constrained(cons: &[(&str, &WireConstraintKind, Vec<Ref>)]) -> 
                 | WireConstraintKind::TangentCurve { .. }
                 | WireConstraintKind::TangentToPlane { .. }
                 | WireConstraintKind::Radius { .. }
+                | WireConstraintKind::Diameter { .. }
+                | WireConstraintKind::ArcLength { .. }
                 | WireConstraintKind::Equal { arcs: true, .. }
         ) {
             set.extend(k.points());

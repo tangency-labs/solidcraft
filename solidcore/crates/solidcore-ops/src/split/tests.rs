@@ -165,6 +165,39 @@ fn body_missed_by_the_tool() {
     assert!(rel(volume(&back), 1000.0) < 1e-9 && rel(volume(&front), 1000.0) < 1e-9);
 }
 
+/// tangency-labs/solidcraft#40732: a cavity the tool passes by stays in the part whose material
+/// is round it, and the other part has no trace of it. The cube has a ball of radius 1 in its
+/// middle, inside the tool, and a box of 1 x 1 x 2 in a corner, outside it.
+#[test]
+fn body_with_cavities_the_tool_passes_by() {
+    use crate::boolean::{boolean, BooleanOp};
+    let (b, _) = cube();
+    let ball = crate::make_sphere([5.0; 3], 1.0).unwrap();
+    let hollow = boolean(b, ball, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = make_box([1.0, 1.0, 4.0], [1.0, 1.0, 2.0]).unwrap();
+    let hollow = boolean(hollow, corner, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = hollow.counts().unwrap();
+    let pi = std::f64::consts::PI;
+    let (core, ball) = (90.0 * pi, 4.0 / 3.0 * pi);
+    let (back, front) = split_body(&hollow, &cylinder_3()).unwrap().unwrap();
+    valid("back", &back);
+    valid("front", &front);
+    assert!(rel(volume(&back), core - ball) < 1e-9, "{}", volume(&back));
+    assert!(
+        rel(volume(&front), 1000.0 - core - 2.0) < 1e-9,
+        "{}",
+        volume(&front)
+    );
+    // the core's side and two ends with the ball's face; the cube's six faces, the hole's side
+    // and the box's six
+    assert_eq!(back.counts().unwrap()[0], 4);
+    assert_eq!(front.counts().unwrap()[0], 13);
+    // the body itself is as it was
+    assert_eq!(hollow.counts().unwrap(), before);
+}
+
 #[test]
 fn bad_asks_are_refused() {
     let (b, o) = cube();
@@ -226,6 +259,27 @@ fn bad_asks_are_refused() {
         split_faces(&b, &o, &[0], &[skew]).err(),
         Some(Error::ToolStopsShort),
         "a skew tool that stops short"
+    );
+}
+
+#[test]
+fn a_contact_search_refuses_a_plane_that_is_none() {
+    let (b, _) = cube();
+    for (origin, normal) in [
+        ([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [f64::INFINITY, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    ] {
+        let refused = touch_on_plane(&b, origin, normal).err();
+        assert!(
+            matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
+            "{origin:?} {normal:?}: {refused:?}"
+        );
+    }
+    // a box touches itself nowhere
+    assert_eq!(
+        touch_on_plane(&b, [5.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        Ok(None)
     );
 }
 

@@ -13,7 +13,10 @@
 use std::collections::BTreeSet;
 
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::blend::run_out::{bars, RunOut, RunOutKind};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::p5::remove_topological_edges_and_vertices;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result};
@@ -28,7 +31,9 @@ pub struct Consume {
     /// Those of `beyond` across a picked edge that no other picked edge runs on from, on that face,
     /// at both its ends: such a pick is answered only by a new edge of the face. One that others
     /// run on from (the top of a corner cut between two picked rims) is answered by their meeting.
-    pub answer: Vec<FaceId>,
+    /// With each such pick, what its own round takes over its own length, where that is known: a
+    /// pick the blend leaves nothing of there is gone with its face, and needs no answer.
+    pub answer: Vec<(FaceId, Option<RunOut>)>,
     /// A point on each picked edge not on a swallowed face, its middle: found again on the part
     /// with the faces taken out.
     pub kept: Vec<Point3>,
@@ -71,7 +76,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
         return Ok(None);
     }
     let mut beyond = BTreeSet::new();
-    let mut answer = BTreeSet::new();
+    let mut answer = Vec::new();
     let mut kept = Vec::new();
     let mut lines = Vec::new();
     for &e in picked {
@@ -81,7 +86,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
             for f in faces.into_iter().filter(|f| !swallowed.contains(f)) {
                 beyond.insert(f);
                 if !runs_on(b, e, f, picked, &swallowed)? {
-                    answer.insert(f);
+                    answer.push((f, own_round(k, b, e, size)?));
                 }
             }
             continue;
@@ -92,12 +97,9 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
         let interval = edge::interval(b, e)?;
         kept.push(curve.evaluate_point(k, interval.evaluate(0.5))?);
     }
-    let part = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
-        .size()
-        .length();
-    if !(part > 0.0 && part.is_finite()) {
+    let Some(part) = part_size(k, b)? else {
         return Ok(None);
-    }
+    };
     let tolerance = (part * 1e-9).max(1e-9);
     let mut sharp = Vec::new();
     for e in b.edge_list().to_vec() {
@@ -120,12 +122,102 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
     Ok(Some(Consume {
         swallowed: swallowed.into_iter().collect(),
         beyond: beyond.into_iter().collect(),
-        answer: answer.into_iter().collect(),
+        answer,
         kept,
         sharp,
         tolerance,
-        outside: part * part * part * 1e-12,
+        outside: nothing_of(part),
     }))
+}
+
+/// Takes the slits out of the flat faces of `b`: the lines with one face on both sides that end within
+/// it. The heal leaves one of a line that split a neighbour of a swallowed face: the neighbour runs
+/// on past where the line stopped, at the edge that is gone, and its two pieces are one face.
+///
+/// # Errors
+/// The kernel's, reading the edges and taking them out.
+pub fn take_slits_out(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    let mut keep = Vec::new();
+    let mut slits = false;
+    for e in b.edge_list().to_vec() {
+        if is_slit(b, e)? {
+            slits = true;
+        } else {
+            keep.push(e);
+        }
+    }
+    if !slits {
+        return Ok(());
+    }
+    let mut ends = Vec::new();
+    for &e in &keep {
+        ends.extend(edge::start_vertex(b, e)?);
+        ends.extend(edge::end_vertex(b, e)?);
+    }
+    remove_topological_edges_and_vertices(k, b, Some(&keep), Some(&ends))?;
+    b.refresh_cached_topology();
+    Ok(())
+}
+
+/// Whether `e` has one flat face on both sides and an end where no other edge is.
+fn is_slit(b: &mut Brep, e: EdgeId) -> Result<bool> {
+    let faces = edge::faces(b, e, None)?;
+    let Some(&face) = faces.first() else {
+        return Ok(false);
+    };
+    let flat = b
+        .face(face)?
+        .surface
+        .as_ref()
+        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+    if !flat || faces.iter().any(|&f| f != face) {
+        return Ok(false);
+    }
+    for v in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?] {
+        let Some(v) = v else {
+            return Ok(false);
+        };
+        if vertex::edges(b, v, None)?.iter().all(|&x| x == e) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The size of `b`, its box's diagonal; `None` where it has none.
+///
+/// # Errors
+/// The kernel's errors from the bounding box.
+pub fn part_size(k: &Kernel, b: &mut Brep) -> Result<Option<f64>> {
+    let part = calculate_bounding_box(k, b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    Ok((part > 0.0 && part.is_finite()).then_some(part))
+}
+
+/// The volume read as none on a part of size `part` ([`part_size`]): a trillionth of its cube.
+#[must_use]
+pub fn nothing_of(part: f64) -> f64 {
+    part * part * part * 1e-12
+}
+
+/// What the round of radius `size` of `e` takes off, from where the edge starts to where it ends;
+/// `None` where that is no prism ([`bars`]).
+///
+/// # Errors
+/// The kernel's errors from the edge's curve, its faces and its ends.
+pub fn own_round(k: &Kernel, b: &mut Brep, e: EdgeId, size: f64) -> Result<Option<RunOut>> {
+    let Some([start, _, end]) = points_on(k, b, e)? else {
+        return Ok(None);
+    };
+    let Some(mut p) = bars(k, b, &[e], RunOutKind::Round, &[size])?.and_then(|mut p| p.pop())
+    else {
+        return Ok(None);
+    };
+    let along = p.x.cross(p.y);
+    let [a, z] = [start, end].map(|q| (q - p.origin).dot(along));
+    [p.from, p.to] = [a.min(z), a.max(z)];
+    Ok(Some(p))
 }
 
 /// Where `e` starts, its middle and where it ends; `None` without a curve or an end vertex.

@@ -1,7 +1,8 @@
-//! Edit a T-spline Surface (#446) on the canvas. Its cage is drawn over the sheet in the Forms
-//! editor's colours: the cage points, the cage's lines and its squares. Hovering one lights it up;
-//! a click picks it, Shift or Ctrl+click adds or takes out, a box picks the points in it, through
-//! the viewport's own selection. The triad on the picks moves their points; a right-click opens the
+//! Edit a T-spline Surface (#446) on the canvas. Its cage (the cage points, the cage's lines and
+//! its squares) is drawn, picked and moved by the shared cage editor ([`crate::cage_edit`]), here
+//! through the viewport's own selection. Hovering a part lights it up; a click picks it, Shift or
+//! Ctrl+click adds or takes out, a box picks the points in it, and the triad on the picks moves
+//! their points. What is the T-spline's own is here. A right-click opens the
 //! cage's menu (Split in Four, Split Lengthwise, Split Crosswise, Merge Squares, Attach Side,
 //! Finish, Cancel). There is no card: Enter finishes, Escape cancels, as the view's corner buttons
 //! do. Each change is one command, undoable on its own: `surface.tspline.move_points` when a drag
@@ -71,23 +72,20 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::doc::tspline_surface::is_shaped;
 use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
-use solidcraft_kernel::form_maths::{self, Projection};
+use solidcraft_kernel::form_maths;
 use solidcraft_kernel::tspline::{MAX_WEIGHT, MIN_WEIGHT};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::continuity;
 
 use crate::{
     SolveApp,
+    cage_edit::{self, Cage, CageEditor, Grab, Kinds, POINT_REACH, Part, Picks},
     dialogs::{Dialog, Kind},
     selection::{SelInput, SelectionExt as _},
     tspline_rim::{self, Marker, RimDrag},
     viewport::{Hit, Proj},
 };
 
-/// How near a cage point a press takes it, on screen.
-pub(crate) const POINT_REACH: f32 = 9.0;
-/// How near a cage line a press takes it, on screen.
-const LINE_REACH: f32 = 6.0;
 /// How long a flip widget's arrow is drawn, on screen.
 const FLIP_LENGTH: f32 = 22.0;
 /// Half the width of a weight ring's hatched band, on screen.
@@ -119,13 +117,11 @@ const EDGE_ORDER: &str = "surface.tspline.edge_order";
 const WEIGHT: &str = "surface.tspline.weight";
 const WEIGHT_RANGE: &str = "surface.tspline.weight_range";
 
-/// A pick of the cage: a point, a line, a square, a flip widget or an attached chain's edge marker,
-/// by its index in the net.
+/// What a view handle stands for: a part of the cage, a flip widget or an attached chain's edge
+/// marker, by its index in the net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pick {
-    Point(usize),
-    Line(usize),
-    Square(usize),
+    Part(Part),
     Flip(usize),
     Edge(usize),
 }
@@ -137,18 +133,18 @@ impl Pick {
         } else if handle >= FLIPS {
             Pick::Flip(handle - FLIPS)
         } else if handle >= SQUARES {
-            Pick::Square(handle - SQUARES)
+            Pick::Part(Part::Square(handle - SQUARES))
         } else if handle >= LINES {
-            Pick::Line(handle - LINES)
+            Pick::Part(Part::Line(handle - LINES))
         } else {
-            Pick::Point(handle)
+            Pick::Part(Part::Point(handle))
         }
     }
     fn handle(self) -> usize {
         match self {
-            Pick::Point(k) => k,
-            Pick::Line(k) => LINES + k,
-            Pick::Square(k) => SQUARES + k,
+            Pick::Part(Part::Point(k)) => k,
+            Pick::Part(Part::Line(k)) => LINES + k,
+            Pick::Part(Part::Square(k)) => SQUARES + k,
             Pick::Flip(k) => FLIPS + k,
             Pick::Edge(k) => EDGES + k,
         }
@@ -358,9 +354,7 @@ pub struct WeightDrag {
 pub struct Edit {
     pub feature: u64,
     /// The picked cage points, lines and squares, by index.
-    pub points: BTreeSet<usize>,
-    pub lines: BTreeSet<usize>,
-    pub squares: BTreeSet<usize>,
+    pub(crate) picks: Picks,
     /// The saved definition when the editor opened: Cancel puts it back.
     pub original: Value,
     /// The attached sides when the editor opened, as saved (an empty list for none): Cancel puts
@@ -442,9 +436,7 @@ pub fn open(app: &mut SolveApp, feature: u64) {
     let opening = OPENINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut e = Edit {
         feature,
-        points: BTreeSet::new(),
-        lines: BTreeSet::new(),
-        squares: BTreeSet::new(),
+        picks: Picks::default(),
         original,
         original_attached,
         original_start,
@@ -497,9 +489,7 @@ fn refresh(app: &SolveApp, e: &mut Edit) {
     }
     let Ok(n) = solidcraft_engine::cmd::tspline_net(&app.session, e.feature) else {
         e.net = Net { revision: Some(revision), ..Net::default() };
-        e.points.clear();
-        e.lines.clear();
-        e.squares.clear();
+        e.picks = Picks::default();
         return;
     };
     // What attaching adds to the reply is read as the command gives it: the locked points, the
@@ -581,9 +571,7 @@ fn refresh(app: &SolveApp, e: &mut Edit) {
         fill_rim: n.fill_rim.iter().map(|line| line.iter().map(|p| v(*p)).collect()).collect(),
     };
     if net.points.len() != e.net.points.len() || net.lines.len() != e.net.lines.len() || net.squares.len() != e.net.squares.len() {
-        e.points.clear();
-        e.lines.clear();
-        e.squares.clear();
+        e.picks = Picks::default();
         e.weighting = None;
     }
     if e.menu_flip.is_some_and(|k| k >= net.flips.len()) {
@@ -705,11 +693,12 @@ fn line_sides(lines: &[[usize; 2]], squares: &[Square]) -> Vec<Option<Side>> {
 /// The star point the picks are at: the one in whose rings a picked square lies, else a picked
 /// point that is a star point.
 fn picked_star(e: &Edit) -> Option<usize> {
-    e.squares
+    e.picks
+        .squares
         .iter()
         .filter_map(|k| e.net.squares.get(*k))
         .find_map(|q| q.star)
-        .or_else(|| e.points.iter().copied().find(|k| e.net.stars.iter().any(|(p, _)| p == k)))
+        .or_else(|| e.picks.points.iter().copied().find(|k| e.net.stars.iter().any(|(p, _)| p == k)))
 }
 
 /// A square as a split or merge names it: chart 0's as a plain `[s, t]`, as before charts; another
@@ -722,13 +711,13 @@ fn square_value(q: &Square) -> Value {
 /// first the net lists.
 fn star_square(e: &Edit, star: usize) -> Option<Value> {
     let at_star = |q: &&Square| q.star == Some(star);
-    let picked = e.squares.iter().filter_map(|k| e.net.squares.get(*k)).find(at_star);
+    let picked = e.picks.squares.iter().filter_map(|k| e.net.squares.get(*k)).find(at_star);
     picked.or_else(|| e.net.squares.iter().find(at_star)).map(square_value)
 }
 
 /// The side of the sheet every picked line lies on, when they all lie on one.
 fn picked_side(e: &Edit) -> Option<SheetSide> {
-    let mut sides = e.lines.iter().map(|k| e.net.sides.get(*k).copied().flatten());
+    let mut sides = e.picks.lines.iter().map(|k| e.net.sides.get(*k).copied().flatten());
     let first = sides.next()??;
     sides.all(|s| s == Some(first)).then_some(first)
 }
@@ -810,6 +799,90 @@ fn later_tip(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, e: &Edit) {
     }
 }
 
+/// The T-spline Surface editor's cage.
+struct Tspline;
+
+impl CageEditor for Tspline {
+    const HANDLES: &'static str = "tspline";
+
+    fn cage<R>(app: &SolveApp, with: impl FnOnce(&Cage) -> R) -> Option<R> {
+        let e = app.dialog.as_ref().and_then(edit)?;
+        let net = &e.net;
+        let squares: Vec<&[usize]> = net.squares.iter().map(|q| q.outline.as_slice()).collect();
+        Some(with(&Cage {
+            points: &net.points,
+            shown: &|k| !net.hidden.get(k).copied().unwrap_or(true),
+            locked: &|k| net.locked(k),
+            pick_locked: false,
+            behind: &|_, _| false,
+            pickable: Kinds::ALL,
+            closed: false,
+            lines: &net.lines,
+            squares: &squares,
+            preview: e.dragging.unwrap_or(Vec3::ZERO),
+        }))
+    }
+
+    fn picks(app: &SolveApp) -> Picks {
+        app.dialog.as_ref().and_then(edit).map(|e| e.picks.clone()).unwrap_or_default()
+    }
+
+    fn set_picks(app: &mut SolveApp, picks: Picks) {
+        if let Some(e) = edit_mut(app) {
+            e.picks = picks;
+        }
+    }
+
+    fn hovered(app: &SolveApp) -> Option<Part> {
+        match hovered(app) {
+            Some(Pick::Part(part)) => Some(part),
+            _ => None,
+        }
+    }
+
+    /// Arrows only. None while the editor picks edges, and while a weight ring is dragged.
+    fn triad(app: &SolveApp, middle: Vec3) -> Option<crate::gizmo::Triad> {
+        let e = app.dialog.as_ref().and_then(edit)?;
+        let free = app.applying.is_none() && e.stage.is_none() && e.weighting.is_none();
+        free.then(|| crate::gizmo::Triad::world(middle, true, false))
+    }
+
+    /// Its opening's own ([`Edit::opening`]).
+    fn triad_id(app: &SolveApp, _ui: &egui::Ui) -> egui::Id {
+        egui::Id::unique("sc_tspline_triad").with(app.dialog.as_ref().and_then(edit).map_or(0, |e| e.opening))
+    }
+
+    fn moved(app: &mut SolveApp, grab: Grab) {
+        let Some(e) = edit_mut(app) else { return };
+        if let crate::gizmo::Change::Translate(by) = grab.drag.change {
+            e.dragging = Some(by);
+        }
+        if !grab.drag.done {
+            return;
+        }
+        let by = e.dragging.take().unwrap_or(Vec3::ZERO);
+        if by == Vec3::ZERO {
+            return;
+        }
+        let points: Vec<[f64; 3]> = grab.points.iter().filter_map(|k| e.net.points.get(*k)).map(|p| [p.x, p.y, p.z]).collect();
+        let params = json!({"feature": e.feature, "points": points, "by": [by.x, by.y, by.z]});
+        beside(app, |app| {
+            run(app, "surface.tspline.move_points", params);
+        });
+    }
+
+    fn menu() -> Option<crate::context_menu::Target> {
+        Some(crate::context_menu::Target::TsplineCage)
+    }
+}
+
+/// Do what a drag that ends asks for, as from no dialog; the editor stays open whatever it does.
+fn beside(app: &mut SolveApp, change: impl FnOnce(&mut SolveApp)) {
+    let editor = app.dialog.take();
+    change(app);
+    app.dialog = editor;
+}
+
 fn screen(proj: &Proj, p: Vec3) -> Option<Pos2> {
     proj.to_screen(p).filter(|s| s.is_finite())
 }
@@ -830,10 +903,8 @@ fn flip_arrow(proj: &Proj, f: &Flip) -> Option<(Pos2, Pos2)> {
     Some((foot, tip))
 }
 
-/// The flip widget, chain edge marker, cage point, line or square under `pos`: a flip widget
-/// first, then an edge marker, then a point (not a locked one), then a line, then a square. The
-/// screen maths is the shared one: the viewport's glyph pick, the Forms editor's segment hit, the
-/// selection's polygon test.
+/// The view handle of what is under `pos`: a flip widget first, then an edge marker, then a part of
+/// the cage.
 pub(crate) fn hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<usize> {
     let e = app.dialog.as_ref().and_then(edit)?;
     if !proj.rect.contains(pos) || crate::shell::covered(app, pos) {
@@ -848,104 +919,33 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<usize> {
     if let Some((h, _)) = crate::selection::nearest_glyph(edges, pos, POINT_REACH) {
         return Some(h);
     }
-    let at = |k: usize| net.points.get(k).and_then(|p| screen(proj, *p));
-    let points = (0..net.points.len())
-        .filter(|k| !net.hidden.get(*k).copied().unwrap_or(true) && !net.locked(*k))
-        .filter_map(|k| at(k).map(|s| (Pick::Point(k).handle(), s)));
-    if let Some((h, _)) = crate::selection::nearest_glyph(points, pos, POINT_REACH) {
-        return Some(h);
-    }
-    let projection = Projection { matrix: proj.vp.0, origin: [proj.rect.left(), proj.rect.top()], size: [proj.rect.width(), proj.rect.height()] };
-    let line = net
-        .lines
-        .iter()
-        .enumerate()
-        .filter_map(|(k, [a, b])| {
-            let (d2, _) = form_maths::segment_hit(projection, [pos.x, pos.y], [*net.points.get(*a)?, *net.points.get(*b)?])?;
-            (d2 <= LINE_REACH * LINE_REACH).then_some((k, d2))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((k, _)) = line {
-        return Some(Pick::Line(k).handle());
-    }
-    net.squares
-        .iter()
-        .position(|q| crate::selection::inside_polygon(pos, &q.outline.iter().filter_map(|k| at(*k)).collect::<Vec<_>>()))
-        .map(|k| Pick::Square(k).handle())
+    cage_edit::hit::<Tspline>(app, proj, pos).map(|part| Pick::Part(part).handle())
 }
 
-/// The cage points a box takes: each one whose marker lies in it, but a locked one.
-pub(crate) fn boxed(app: &SolveApp, proj: &Proj, takes: impl Fn(Pos2) -> bool) -> Vec<usize> {
-    let Some(e) = app.dialog.as_ref().and_then(edit) else { return Vec::new() };
-    let net = &e.net;
-    (0..net.points.len())
-        .filter(|k| !net.hidden.get(*k).copied().unwrap_or(true) && !net.locked(*k))
-        .filter(|k| net.points.get(*k).and_then(|p| screen(proj, *p)).is_some_and(&takes))
-        .map(|k| Pick::Point(k).handle())
-        .collect()
+/// The view handles of the cage points a box takes.
+pub(crate) fn boxed(app: &SolveApp, proj: &Proj, region: &crate::selection::BoxSel) -> Vec<usize> {
+    cage_edit::boxed::<Tspline>(app, proj, region).into_iter().map(|part| Pick::Part(part).handle()).collect()
 }
 
 /// Pick the cage handles `handles`: replace the picks, add them, or toggle each one. A flip
 /// widget is not picked: a click on it turns it to the other face ([`flip`]). An edge marker is not
 /// picked either, and a click on it keeps the picks: its menu is its own.
 pub(crate) fn apply_picks(app: &mut SolveApp, handles: impl Iterator<Item = usize>, add: bool, toggle: bool) {
-    let handles: Vec<usize> = handles.collect();
-    if let Some(k) = handles.iter().find_map(|h| if let Pick::Flip(k) = Pick::of(*h) { Some(k) } else { None }) {
+    let picked: Vec<Pick> = handles.map(Pick::of).collect();
+    if let Some(k) = picked.iter().find_map(|p| if let Pick::Flip(k) = p { Some(*k) } else { None }) {
         flip(app, k, false);
         return;
     }
-    if handles.iter().any(|h| matches!(Pick::of(*h), Pick::Edge(_))) {
+    if picked.iter().any(|p| matches!(p, Pick::Edge(_))) {
         return;
     }
-    let Some(e) = edit_mut(app) else { return };
-    if !add {
-        e.points.clear();
-        e.lines.clear();
-        e.squares.clear();
-    }
-    for h in handles {
-        let (set, k) = match Pick::of(h) {
-            Pick::Point(k) => (&mut e.points, k),
-            Pick::Line(k) => (&mut e.lines, k),
-            Pick::Square(k) => (&mut e.squares, k),
-            Pick::Flip(_) | Pick::Edge(_) => continue,
-        };
-        if toggle && !set.insert(k) {
-            set.remove(&k);
-        } else {
-            set.insert(k);
-        }
-    }
+    let parts = picked.into_iter().filter_map(|p| if let Pick::Part(part) = p { Some(part) } else { None });
+    cage_edit::pick::<Tspline>(app, parts, add, toggle);
 }
 
-/// The cage points the picks move: the picked points, the ends of the picked lines and the
-/// outlines of the picked squares, but the locked ones.
-fn moving(e: &Edit) -> BTreeSet<usize> {
-    let mut out = e.points.clone();
-    out.extend(e.lines.iter().filter_map(|k| e.net.lines.get(*k)).flatten());
-    out.extend(e.squares.iter().filter_map(|k| e.net.squares.get(*k)).flat_map(|q| q.outline.iter().copied()));
-    out.retain(|k| !e.net.locked(*k));
-    out
-}
-
-/// The triad on the picks: at the middle of the points they move, arrows only. None while the
-/// editor picks edges, and while a weight ring is dragged.
-pub(crate) fn triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::Triad> {
-    let e = edit(d)?;
-    if app.applying.is_some() || e.stage.is_some() || e.weighting.is_some() {
-        return None;
-    }
-    let picked: Vec<Vec3> = moving(e).iter().filter_map(|k| e.net.points.get(*k).copied()).collect();
-    if picked.is_empty() {
-        return None;
-    }
-    let sum = picked.iter().fold(Vec3::ZERO, |a, p| a + *p);
-    Some(crate::gizmo::Triad::world(sum / picked.len() as f64 + e.dragging.unwrap_or(Vec3::ZERO), true, false))
-}
-
-/// The triad's id: its opening's own ([`Edit::opening`]).
-fn triad_id(d: &Dialog) -> egui::Id {
-    egui::Id::unique("sc_tspline_triad").with(edit(d).map_or(0, |e| e.opening))
+/// The triad on the picks.
+pub(crate) fn triad(app: &SolveApp) -> Option<crate::gizmo::Triad> {
+    cage_edit::triad::<Tspline>(app)
 }
 
 /// The hovered cage handle, if the view's hover is one.
@@ -956,73 +956,53 @@ fn hovered(app: &SolveApp) -> Option<Pick> {
     }
 }
 
-/// Draw the cage and the triad, and move the points when a drag ends.
-pub(crate) fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+/// Draw the cage, the editor's own marks round it and the triad, and run what a drag that ends asks
+/// for. The editor is `app.dialog`.
+pub(crate) fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
+    let Some(mut d) = app.dialog.take() else { return };
+    if let Kind::TsplineEdit(e) = &mut d.kind {
+        refresh(app, e);
+    }
+    app.dialog = Some(d);
+    cage_edit::draw::<Tspline>(app, painter, proj);
+    star_rings(app, painter, proj);
+    let shown_triad = triad(app);
+    let Some(mut d) = app.dialog.take() else { return };
+    let marked = marks(app, ui, painter, proj, &mut d, shown_triad.as_ref());
+    app.dialog = Some(d);
+    cage_edit::drag::<Tspline>(app, ui, painter, proj);
+    if let Some(params) = marked {
+        run_mark(app, params);
+    }
+}
+
+/// A ring round each star point, in the point's own colour.
+fn star_rings(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let Some(e) = app.dialog.as_ref().and_then(edit) else { return };
+    let dots = cage_edit::dots::<Tspline>(app, proj, e.net.stars.iter().map(|(k, _)| *k));
+    for (n, (dot, (k, _))) in dots.into_iter().zip(&e.net.stars).enumerate() {
+        let Some(dot) = dot.filter(|_| !e.net.hidden.get(*k).copied().unwrap_or(true)) else { continue };
+        painter.circle_stroke(dot.at, dot.radius + 3.0, Stroke::new(1.5, dot.fill));
+        crate::scenario::publish_handle(&format!("tspline:star:{n}"), dot.at);
+    }
+}
+
+/// Draw and drag the T-spline's own marks: the star points' tip, the flip widgets, the chain edges'
+/// markers, the bands, a fill's rim markers and the weight rings. Gives the mark command's
+/// parameters when a rim marker is let go.
+fn marks(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    d: &mut Dialog,
+    shown_triad: Option<&crate::gizmo::Triad>,
+) -> Option<Value> {
     let hover = hovered(app);
-    let shown_triad = triad(app, d);
-    let Kind::TsplineEdit(e) = &mut d.kind else { return };
-    refresh(app, e);
+    let Kind::TsplineEdit(e) = &mut d.kind else { return None };
     let t = Tokens::get();
-    let offset = e.dragging.unwrap_or(Vec3::ZERO);
-    let moved = moving(e);
-    let at = |k: usize| e.net.points.get(k).map(|p| if moved.contains(&k) { *p + offset } else { *p }).and_then(|p| screen(proj, p));
-    // The squares lit up: picked, then hovered.
-    for (k, q) in e.net.squares.iter().enumerate() {
-        let lit = if e.squares.contains(&k) {
-            Some(t.sel_face.gamma_multiply(0.45))
-        } else if hover == Some(Pick::Square(k)) {
-            Some(t.body_selected.gamma_multiply(0.35))
-        } else {
-            None
-        };
-        let outline: Vec<Pos2> = q.outline.iter().filter_map(|v| at(*v)).collect();
-        if let Some(fill) = lit
-            && outline.len() == q.outline.len()
-        {
-            painter.add(Shape::convex_polygon(outline.clone(), fill, Stroke::NONE));
-        }
-        if let Some(c) = outline.first().map(|_| outline.iter().fold(egui::Vec2::ZERO, |a, p| a + p.to_vec2()) / outline.len() as f32) {
-            crate::scenario::publish_handle(&format!("tspline:square:{k}"), c.to_pos2());
-        }
-    }
-    for (k, [a, b]) in e.net.lines.iter().enumerate() {
-        let (Some(a), Some(b)) = (at(*a), at(*b)) else { continue };
-        let stroke = if e.lines.contains(&k) {
-            Stroke::new(2.5, t.sel_edge)
-        } else if hover == Some(Pick::Line(k)) {
-            Stroke::new(2.5, t.hover_edge)
-        } else {
-            // The body's own edge ink: it stands out on the sheet in light and dark themes.
-            Stroke::new(1.0, t.body_edge)
-        };
-        painter.line_segment([a, b], stroke);
-        crate::scenario::publish_handle(&format!("tspline:line:{k}"), a + (b - a) * 0.5);
-    }
-    for k in 0..e.net.points.len() {
-        if e.net.hidden.get(k).copied().unwrap_or(true) {
-            continue;
-        }
-        let Some(s) = at(k) else { continue };
-        let picked = moved.contains(&k);
-        let r = if picked || hover == Some(Pick::Point(k)) { 5.0 } else { 3.5 };
-        // A point an attached side holds: in the locked colour, as a fixed sketch point is.
-        let fill = if picked {
-            t.sel_vertex
-        } else if e.net.locked(k) {
-            t.sketch_locked
-        } else {
-            t.body_edge
-        };
-        painter.circle(s, r, fill, Stroke::new(1.0, t.viewport_top));
-        crate::scenario::publish_handle(&format!("tspline:point:{k}"), s);
-        // A star point: a ring round the point, in its own colour.
-        if let Some(n) = e.net.stars.iter().position(|(p, _)| *p == k) {
-            painter.circle_stroke(s, r + 3.0, Stroke::new(1.5, fill));
-            crate::scenario::publish_handle(&format!("tspline:star:{n}"), s);
-        }
-    }
     // A hovered star point names its lines, at the pointer, while nothing is held down.
-    if let Some(Pick::Point(k)) = hover
+    if let Some(Pick::Part(Part::Point(k))) = hover
         && let Some(&(_, valence)) = e.net.stars.iter().find(|(p, _)| *p == k)
         && !ui.input(|i| i.pointer.any_down())
     {
@@ -1048,37 +1028,13 @@ pub(crate) fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pain
     }
     chain_edge_marks(app, ui, painter, proj, e, hover);
     band_strips(app, ui, painter, proj, e);
-    let (marked, escaped) = rim_marks(app, ui, painter, proj, e, shown_triad.as_ref());
+    let (marked, escaped) = rim_marks(app, ui, painter, proj, e, shown_triad);
     if escaped {
         app.esc_handled = true;
     }
     later_tip(app, ui, painter, e);
-    let feature = e.feature;
-    weight_rings(app, ui, painter, proj, d);
-    let mut run: Option<Value> = None;
-    if let Some(tr) = triad(app, d)
-        && let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id(d), &tr, 0.0)
-        && let Kind::TsplineEdit(e) = &mut d.kind
-    {
-        if let crate::gizmo::Change::Translate(v) = g.change {
-            e.dragging = Some(v);
-        }
-        if g.done {
-            let by = e.dragging.take().unwrap_or(Vec3::ZERO);
-            if by != Vec3::ZERO {
-                let points: Vec<[f64; 3]> = moving(e).iter().filter_map(|k| e.net.points.get(*k)).map(|p| [p.x, p.y, p.z]).collect();
-                run = Some(json!({"feature": feature, "points": points, "by": [by.x, by.y, by.z]}));
-            }
-        }
-    }
-    if let Some(params) = run
-        && let Err(error) = app.run("surface.tspline.move_points", params)
-    {
-        app.set_status(crate::friendly_error("surface.tspline.move_points", &error), true);
-    }
-    if let Some(params) = marked {
-        run_mark(app, params);
-    }
+    weight_rings(app, ui, painter, proj, d, shown_triad);
+    marked
 }
 
 /// A fill's rim markers (`tspline_rim`): its marks, and its layout's corners and turns as built.
@@ -1249,7 +1205,7 @@ fn weight_of(net: &Net, k: usize) -> f64 {
 
 /// The picked cage points a weight ring changes: the picked points, but hidden and locked ones.
 fn weighable(e: &Edit) -> Vec<usize> {
-    e.points.iter().copied().filter(|k| !e.net.hidden.get(*k).copied().unwrap_or(true) && !e.net.locked(*k)).collect()
+    e.picks.points.iter().copied().filter(|k| !e.net.hidden.get(*k).copied().unwrap_or(true) && !e.net.locked(*k)).collect()
 }
 
 /// The picked point whose weight ring's band is under `pos` (its circle within [`RING_REACH`]), by
@@ -1266,15 +1222,14 @@ fn ring_under(e: &Edit, proj: &Proj, pos: Pos2) -> Option<usize> {
 /// navigation and picking: while one is dragged, and over a ring's band or a marker where the triad
 /// has no handle (the triad's arrows keep the press where they cross a ring).
 pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
-    let Some(d) = app.dialog.as_ref() else { return false };
-    let Some(e) = edit(d) else { return false };
+    let Some(e) = app.dialog.as_ref().and_then(edit) else { return false };
     if app.applying.is_some() || e.stage.is_some() {
         return false;
     }
     if e.weighting.is_some() || e.rim_drag.is_some() {
         return true;
     }
-    let on_triad = triad(app, d).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p));
+    let on_triad = triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p));
     !on_triad && (ring_under(e, proj, p).is_some() || tspline_rim::under(proj, &fill_markers(proj, e), p).is_some())
 }
 
@@ -1311,7 +1266,14 @@ fn pointer_tip(ui: &egui::Ui, painter: &egui::Painter, id: egui::Id, handle: &st
 /// all by one factor, the grabbed ring following the pointer, held at the ends of that range; let
 /// go, one `surface.tspline.weight` runs (one undo step), and Escape drops it. The weight shows in a
 /// tooltip while a ring is hovered or dragged; hovering a locked point says why it has no ring.
-fn weight_rings(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+fn weight_rings(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    d: &mut Dialog,
+    shown_triad: Option<&crate::gizmo::Triad>,
+) {
     let Kind::TsplineEdit(e) = &d.kind else { return };
     if app.applying.is_some() || e.stage.is_some() {
         return;
@@ -1323,8 +1285,7 @@ fn weight_rings(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
     let picked = weighable(e);
     // egui starts a drag once the pointer has moved: the ring under the press, as the triad does.
     let (pointer, press) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten()));
-    let shown_triad = triad(app, d);
-    let on_triad = |p: Pos2| shown_triad.as_ref().is_some_and(|tr| crate::gizmo::contains_pointer(proj, tr, p));
+    let on_triad = |p: Pos2| shown_triad.is_some_and(|tr| crate::gizmo::contains_pointer(proj, tr, p));
     let hovered = match (drag, press.or(pointer)) {
         (None, Some(p)) if !on_triad(p) => ring_under(e, proj, p),
         _ => None,
@@ -1472,20 +1433,7 @@ pub(crate) fn open_menu(app: &mut SolveApp, at: Pos2) -> bool {
             _ => None,
         };
     }
-    if let Some(p) = hover
-        && let Some(e) = app.dialog.as_ref().and_then(edit)
-    {
-        let picked = match p {
-            Pick::Point(k) => e.points.contains(&k),
-            Pick::Line(k) => e.lines.contains(&k),
-            Pick::Square(k) => e.squares.contains(&k),
-            Pick::Flip(_) | Pick::Edge(_) => true,
-        };
-        if !picked {
-            apply_picks(app, std::iter::once(p.handle()), false, false);
-        }
-    }
-    crate::context_menu::open_for(app, at, crate::context_menu::Target::TsplineCage);
+    cage_edit::open_menu::<Tspline>(app, at);
     true
 }
 
@@ -1500,7 +1448,7 @@ pub(crate) fn marks_menu(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     if ui.rect_contains_pointer(egui::Rect::from_center_size(at, egui::Vec2::splat(1.0))) && open_mark_menu(app, at) {
         return;
     }
-    let on_mark = app.dialog.as_ref().is_some_and(|d| edit(d).is_some_and(|e| !under_marks(e, proj, triad(app, d).as_ref(), at)));
+    let on_mark = app.dialog.as_ref().and_then(edit).is_some_and(|e| !under_marks(e, proj, triad(app).as_ref(), at));
     // Not through a menu or a window that lies over the mark.
     if !on_mark || !ui.rect_contains_pointer(egui::Rect::from_center_size(at, egui::Vec2::splat(1.0))) {
         return;
@@ -1718,10 +1666,10 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         return v;
     }
     let mut v = vec![
-        act("ui.tsplineSplit", tr!(app, "ui.tspline.split_four"), "surface_tspline_split").on(!e.squares.is_empty()),
-        act("ui.tsplineSplitLengthwise", tr!(app, "ui.tspline.split_lengthwise"), "surface_tspline_split_lengthwise").on(!e.squares.is_empty()),
-        act("ui.tsplineSplitCrosswise", tr!(app, "ui.tspline.split_crosswise"), "surface_tspline_split_crosswise").on(!e.squares.is_empty()),
-        act("ui.tsplineMerge", tr!(app, "ui.tspline.merge"), "surface_tspline_merge").on(e.squares.len() >= 2),
+        act("ui.tsplineSplit", tr!(app, "ui.tspline.split_four"), "surface_tspline_split").on(!e.picks.squares.is_empty()),
+        act("ui.tsplineSplitLengthwise", tr!(app, "ui.tspline.split_lengthwise"), "surface_tspline_split_lengthwise").on(!e.picks.squares.is_empty()),
+        act("ui.tsplineSplitCrosswise", tr!(app, "ui.tspline.split_crosswise"), "surface_tspline_split_crosswise").on(!e.picks.squares.is_empty()),
+        act("ui.tsplineMerge", tr!(app, "ui.tspline.merge"), "surface_tspline_merge").on(e.picks.squares.len() >= 2),
     ];
     // At a star point: its rings split or merged as one. Whether a merge is the
     // inverse of an earlier ring split is the command's to say: a refusal names the star point.
@@ -1984,7 +1932,7 @@ fn round_star(app: &mut SolveApp, id: &str) {
 /// given; a refusal goes to the status line.
 fn on_squares(app: &mut SolveApp, id: &str, fewest: usize, cut: Option<&str>) {
     let Some(e) = app.dialog.as_ref().and_then(edit) else { return };
-    let squares: Vec<Value> = e.squares.iter().filter_map(|k| e.net.squares.get(*k)).map(square_value).collect();
+    let squares: Vec<Value> = e.picks.squares.iter().filter_map(|k| e.net.squares.get(*k)).map(square_value).collect();
     if squares.len() < fewest {
         return;
     }
@@ -2171,6 +2119,121 @@ mod tests {
         assert_eq!(Side::parse("u0"), None);
     }
 
+    /// Four plain clicks round a picked rim mark it four times, whether the preview has shown the
+    /// turns its layout chose by then or not: a click on a turn did nothing, so the marks made
+    /// depended on how fast the preview was (four with a slow one, one with a fast one). A click on
+    /// the mark a turn became adds none.
+    #[test]
+    fn a_click_on_a_turn_of_the_fill_marks_the_rim_there() {
+        let marks = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Tspline(k)) => k.marks.clone(),
+            _ => Vec::new(),
+        };
+        // Which clicks wait for the preview: none, each one alone, all.
+        for waits in [0b0000u32, 0b0001, 0b0010, 0b0100, 0b1000, 0b1111] {
+            let mut h = crate::scenario::Harness::new();
+            for (id, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Round"})),
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Round", "distance": "10 mm", "name": "Pipe", "body_name": "Pipe"})),
+            ] {
+                h.app.run(id, p).unwrap();
+            }
+            h.call("ui.view", json!({"view": "home"}));
+            h.app.start("surface.tspline");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+            h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+            let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+            let at = [(r, r), (-r, r), (-r, -r), (r, -r)];
+            for (k, (x, y)) in at.into_iter().enumerate() {
+                if waits & (1 << k) != 0 {
+                    h.frames_after_preview(12);
+                    assert!(h.app.preview.answer().is_some_and(|a| a.is_ok()), "the preview answered: {:?}", h.app.preview.answer());
+                }
+                if waits == 0b1111 && k > 0 {
+                    // Marked at one point, the layout turns at the other three.
+                    h.step(&json!({"expect": {"shown_handles": ["tspline_fill:turn:0"], "errors": 0}})).unwrap();
+                }
+                h.step(&json!({"click": {"world": [x, y, 10]}})).unwrap();
+                h.frames(2);
+                let m = marks(&h);
+                assert_eq!(m.len(), k + 1, "waits {waits:04b}, click {k}: {m:?}, {:?}", h.app.status);
+                let (p, corner) = m[k];
+                assert!(corner && (p.x - x).abs() < 1e-3 && (p.y - y).abs() < 1e-3, "marked where clicked: {m:?}");
+            }
+            h.frames_after_preview(12);
+            assert_eq!(marks(&h).len(), 4, "the preview keeps the four marks: {:?}", h.app.status);
+            h.step(&json!({"click": {"world": [r, r, 10]}})).unwrap();
+            h.frames_after_preview(4);
+            assert_eq!(marks(&h).len(), 4, "a click on a mark adds none");
+        }
+    }
+
+    /// While a fill is being made, a right-click on a marker of its rim opens the marker's menu, as
+    /// in the fill's cage editor: the marker's drag took the click, and nothing opened. On a round
+    /// rim, Remove takes a mark away and Corner pins a turn the layout chose; on a square one,
+    /// Straight and Corner change a corner of the rim to and fro. A right-click off the markers
+    /// opens no marker menu.
+    #[test]
+    fn a_right_click_on_a_marker_of_the_opening_opens_its_menu() {
+        let marks = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Tspline(k)) => k.marks.iter().map(|m| m.1).collect::<Vec<bool>>(),
+            _ => Vec::new(),
+        };
+        let row = |h: &mut crate::scenario::Harness, marker: &str, row: &str| {
+            h.step(&json!({"move": {"handle": marker}})).unwrap();
+            h.step(&json!({"click": {"handle": marker}, "button": "right"})).unwrap();
+            h.frames(4);
+            h.step(&json!({"click": {"handle": format!("menu:ui.tsplineRim{row}")}})).unwrap_or_else(|e| panic!("{marker}, {row}: {e}"));
+            h.frames_after_preview(12);
+        };
+        let opening = |sketch: (&str, serde_json::Value), rim: [f64; 3]| {
+            let mut h = crate::scenario::Harness::new();
+            for (id, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Rim"})),
+                sketch,
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Rim", "distance": "10 mm", "name": "Tube", "body_name": "Tube"})),
+            ] {
+                h.app.run(id, p).unwrap();
+            }
+            h.call("ui.view", json!({"view": "home"}));
+            h.app.start("surface.tspline");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.fill_smoothness"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.fill_smoothness:Position (G0)"}})).unwrap();
+            h.step(&json!({"click": {"world": rim}})).unwrap();
+            h.frames_after_preview(12);
+            assert!(h.app.preview.answer().is_some_and(|a| a.is_ok()), "the fill previews: {:?}", h.app.preview.answer());
+            h
+        };
+
+        let mut h = opening(("sketch.circle.center", json!({"center": [0, 0], "radius": 10})), [10.0, 0.0, 10.0]);
+        let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        h.step(&json!({"click": {"world": [r, r, 10]}})).unwrap();
+        h.frames_after_preview(12);
+        assert_eq!(marks(&h), [true]);
+        row(&mut h, "tspline_fill:turn:0", "Corner");
+        assert_eq!(marks(&h), [true, true], "Corner pins a turn");
+        row(&mut h, "tspline_fill:mark:0", "Remove");
+        assert_eq!(marks(&h), [true], "Remove takes one mark away");
+        h.step(&json!({"click": {"world": [0, 0, 10]}, "button": "right"})).unwrap();
+        h.frames(4);
+        assert!(h.at(&json!({"handle": "menu:ui.tsplineRimRemove"})).is_err(), "no marker menu off the markers");
+
+        let square = json!({"p0": [-10, -10], "p1": [10, 10]});
+        let mut h = opening(("sketch.rectangle.two_point", square), [10.0, 0.0, 10.0]);
+        row(&mut h, "tspline_fill:corner:0", "Straight");
+        assert_eq!(marks(&h), [false], "Straight marks a corner of the rim straight");
+        row(&mut h, "tspline_fill:mark:0", "Corner");
+        assert_eq!(marks(&h), [true], "and Corner makes the mark a corner again");
+    }
+
     /// A fill's rim markers, as a person uses them (marks once went only to a few fixed points, and
     /// could not be moved). In the Opening tool, a round tube's top rim is picked
     /// with one click; a plain click on it again marks the rim where clicked, the edge staying
@@ -2218,6 +2281,16 @@ mod tests {
         let m = marks(&h);
         assert!(m.len() == 1 && near(m[0].0, -r, r), "the mark dragged along the rim: {m:?}, {:?}", h.app.status);
         assert_eq!(picked(&h), 1, "a drag picks nothing");
+        // The rim cleared takes its marks with it: picked again, it has none.
+        crate::dialogs::clear_input(h.app.dialog.as_mut().unwrap(), 0);
+        h.settle();
+        assert!(picked(&h) == 0 && marks(&h).is_empty(), "no rim, no marks: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+        h.settle();
+        assert!(picked(&h) == 1 && marks(&h).is_empty(), "the rim picked again starts unmarked: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [-r, r, 10]}})).unwrap();
+        h.settle();
+        assert_eq!(marks(&h).len(), 1, "and can be marked again");
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
         assert!(h.app.dialog.is_none(), "the fill is made: {:?}", h.app.status);
@@ -2250,12 +2323,21 @@ mod tests {
         let m = saved(&h);
         assert_eq!(h.app.session.undo.len(), steps + 1, "one Undo step: {:?}", h.app.status);
         assert!(m.len() == 2 && m.iter().any(|q| near(Vec3::new(q.at[0], q.at[1], q.at[2]), 8.0, -6.0)), "a mark where clicked: {m:?}");
-        // The first mark dragged along the rim: moved, one Undo step.
+        // The first mark dragged along the rim, a free point moved again: the mark is moved, one Undo
+        // step, and it tells of the point put back.
+        let e = edit(h.app.dialog.as_ref().unwrap()).unwrap();
+        let free = (0..e.net.points.len()).find(|k| !e.net.locked(*k) && !e.net.hidden[*k]).unwrap();
+        let p = e.net.points[free];
+        h.app.run("surface.tspline.move_points", json!({"feature": id, "points": [[p.x, p.y, p.z]], "by": [0, 0, 1]})).unwrap();
+        h.settle();
+        let steps = h.app.session.undo.len();
+        h.app.status = None;
         let first = m.iter().position(|q| near(Vec3::new(q.at[0], q.at[1], q.at[2]), -r, r)).unwrap();
         h.step(&json!({"drag": [{"handle": format!("tspline:fill_mark:{first}")}, {"world": [-r, -r, 10]}], "steps": 8})).unwrap();
         h.settle();
         let m = saved(&h);
-        assert_eq!(h.app.session.undo.len(), steps + 2, "one Undo step: {:?}", h.app.status);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one Undo step: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_some_and(|s| format!("{s:?}").contains(&reset)), "says the point is back: {:?}", h.app.status);
         let at = |q: &solidcraft_engine::schema::surface_tspline::TsplineFillMark| Vec3::new(q.at[0], q.at[1], q.at[2]);
         assert!(m.len() == 2 && m.iter().any(|q| near(at(q), -r, -r)) && !m.iter().any(|q| near(at(q), -r, r)), "moved: {m:?}");
         assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::TsplineEdit(_))), "the editor stays open");
@@ -2265,7 +2347,7 @@ mod tests {
         // changes it, and Cancel puts the fill back as it was opened: its marks and continuity.
         let e = edit_mut(&mut h.app).unwrap();
         let line = e.net.sides.iter().position(Option::is_some).unwrap();
-        e.lines = BTreeSet::from([line]);
+        e.picks.lines = BTreeSet::from([line]);
         let checked = |h: &crate::scenario::Harness, menu: &str| {
             let items = menu_items(&h.app);
             assert!(!items.iter().any(|i| i.id == "ui.tsplineAttach" || i.id == "ui.tsplineDetach"), "a fill's side stays attached");

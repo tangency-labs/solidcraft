@@ -4968,6 +4968,30 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
     assert!((a.to_degrees() - lo).abs() < 1e-9 && (b.to_degrees() - hi).abs() < 1e-9, "{a} {b}");
 }
 
+/// A side whose search ran out of work says how far it was checked and leaves its field as it was:
+/// the last value checked clear is no limit.
+#[test]
+fn an_unfinished_limit_is_named_and_not_filled_in() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run("joint.create", json!({"type": "slider", "a": {"occurrence": a, "face": [20, 10, 5]}, "b": {"occurrence": b, "face": [30, 10, 5]}}))
+        .unwrap();
+    let doc = app.session.doc.clone();
+    app.dialog = edit_joint(&app, doc.assembly.joints[0].id);
+    let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the joint's dialog") };
+    let before = f.limits.clone();
+    let unfinished = json!({"values": [{"index": 0, "value": 0, "min": -3, "max": 4, "min_by": "budget", "max_by": "budget"}]});
+    fill_limits(&doc, f, Ok(unfinished));
+    assert_eq!(f.limits, before, "the last checked values are not joint limits");
+    let lines: Vec<&str> = f.found[0].lines().collect();
+    assert!(lines.len() == 2 && lines[0].contains("-3") && lines[1].contains('4'), "{:?}", f.found);
+    // The side that was found is filled in beside one that was not; the row is not ticked.
+    let half = json!({"values": [{"index": 0, "value": 0, "min": -3, "max": 4, "min_by": "budget", "max_by": {"a": "A:1", "b": "B:1"}}]});
+    fill_limits(&doc, f, Ok(half));
+    let (on, lo, hi) = &f.limits[0];
+    assert!(on == &before[0].0 && lo == &before[0].1 && hi.starts_with('4'), "{:?}", f.limits);
+}
+
 /// The search runs on the joint as the dialog has it, not as saved: a door edited to swing the
 /// other way (flipped) before Find Limits gets that door's limits, which OK then applies with it.
 /// A slider whose way out is free leaves that side's field as it was and the row unticked.
@@ -5986,7 +6010,8 @@ fn the_edit_dialog_sets_and_shows_a_joints_dynamics() {
     let mut d = edit_joint(&app, id).unwrap();
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
         f.dynamics[0][0] = "12.5".into();
-        f.dynamics[0][2] = "0.1".into();
+        // A decimal comma is a number too, as in the length fields (#1347).
+        f.dynamics[0][2] = "0,1".into();
     }
     for (id, p) in apply_commands(&app, &d).unwrap() {
         app.run(&id, p).unwrap();
@@ -6002,6 +6027,75 @@ fn the_edit_dialog_sets_and_shows_a_joints_dynamics() {
         app.run(&id, p).unwrap();
     }
     assert!(app.session.doc.assembly.joints[0].dynamics.is_empty());
+}
+
+/// The armature and drive `joint.dynamics` saves have no fields in Edit Joint, so OK keeps
+/// them, whatever it changes of the fields it shows.
+#[test]
+fn the_edit_dialog_keeps_a_joints_armature_and_drive() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run(
+        "joint.create",
+        json!({"type": "revolute", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}, "name": "J"}),
+    )
+    .unwrap();
+    app.run("joint.dynamics", json!({"joint": "J", "armature": 0.002, "drive_stiffness": 6.0, "drive_damping": 0.1, "drive_target": 0.2})).unwrap();
+    let id = app.session.doc.assembly.joints[0].id;
+    for effort in ["", "3"] {
+        let mut d = edit_joint(&app, id).unwrap();
+        if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+            f.dynamics[0][0] = effort.into();
+        }
+        for (id, p) in apply_commands(&app, &d).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let saved = app.session.doc.assembly.joints[0].dynamics[0].unwrap();
+        assert_eq!(saved.armature, Some(0.002), "{effort}");
+        let drive = saved.drive.unwrap_or_else(|| panic!("the drive is gone ({effort})"));
+        assert_eq!((drive.stiffness, drive.damping, drive.target), (6.0, 0.1, 0.2));
+    }
+}
+
+/// A joint changed to another type in Edit Joint keeps the armature and the drive of a value both
+/// types have, wherever it is among them, and loses those of a value the new type has not: a drive
+/// in N m/rad is never saved as one in N/m.
+#[test]
+fn a_joints_drive_goes_with_the_value_it_drives_when_the_type_changes() {
+    // The type, the value driven, the new type, and the value that has the drive after it.
+    for (from, index, to, kept) in [
+        ("revolute", 0, "slider", None),
+        ("slider", 0, "revolute", None),
+        ("slider", 0, "cylindrical", Some(1)),
+        ("revolute", 0, "cylindrical", Some(0)),
+        ("cylindrical", 1, "slider", Some(0)),
+    ] {
+        let mut app = two_boxes();
+        let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+        app.run(
+            "joint.create",
+            json!({"type": from, "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}, "name": "J"}),
+        )
+        .unwrap();
+        let dynamics = json!({"joint": "J", "index": index, "armature": 0.002, "drive_stiffness": 6.0, "drive_damping": 0.1, "drive_target": 0.2});
+        app.run("joint.dynamics", dynamics).unwrap();
+        let id = app.session.doc.assembly.joints[0].id;
+        let mut d = edit_joint(&app, id).unwrap();
+        if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+            f.select_kind(TYPES.iter().position(|t| *t == to).unwrap(), &app.session.doc);
+        }
+        for (id, p) in apply_commands(&app, &d).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let joint = &app.session.doc.assembly.joints[0];
+        assert_eq!(joint.kind, JointKind::parse(to).unwrap());
+        let driven: Vec<usize> = joint.dynamics.iter().enumerate().filter(|(_, d)| d.is_some()).map(|(i, _)| i).collect();
+        assert_eq!(driven, kept.into_iter().collect::<Vec<_>>(), "{from} to {to}: {:?}", joint.dynamics);
+        for d in joint.dynamics.iter().flatten() {
+            assert_eq!(d.armature, Some(0.002), "{from} to {to}");
+            assert_eq!(d.drive.map(|d| (d.stiffness, d.damping, d.target)), Some((6.0, 0.1, 0.2)), "{from} to {to}");
+        }
+    }
 }
 
 #[test]
@@ -6698,6 +6792,7 @@ fn interference_window_copies_its_results() {
 /// points as their picks. Ruled, Match, Fair, Morph and Surface Sweep went the same way, and
 /// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
 /// align points, a Patch's point off the faces and an Extend's up-to point off its target.
+/// Surface Loft and Boundary Surface on edges were refused, or went to another edge (#40102).
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
@@ -6828,6 +6923,22 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
                     .unwrap()["feature"]
                     .as_u64()
                     .unwrap()
+            }),
+        ),
+        (
+            "surface.loft",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.loft", json!({"sections": [side(20), side(0)]}))(h)
+            }),
+        ),
+        (
+            "surface.boundary",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.boundary", json!({"u": [side(20), side(0)]}))(h)
             }),
         ),
         (
@@ -7064,6 +7175,28 @@ fn edit_surface_fillet_saved_by_0_70_0_on_a_moved_part_opens_and_rounds_the_corn
         };
         assert!(*picks_on_bodies, "{file}: the points are kept on their bodies");
     }
+}
+
+/// Edit Feature of a two-distance Surface Chamfer saved by 0.70.0 in a part tilted 90 degrees, 3 mm
+/// along the wall and 1.5 along the floor (#38421): OK on the unchanged form leaves them there, the
+/// floor 40 by 13.5 with a bevel 40 long, 3 down.
+#[test]
+fn edit_surface_chamfer_saved_by_0_70_0_in_a_tilted_part_keeps_its_sides() {
+    use solidcraft_engine::doc::FeatureKind;
+    let mut h = crate::scenario::Harness::new();
+    let file = "../engine/src/tests/fixtures/surface-chamfer-tilted-part-0.70.0.sc";
+    h.app.run("doc.open", json!({ "path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file) })).unwrap();
+    h.app.session.settle_recheck(true);
+    let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::SurfaceChamfer { .. })).unwrap().id;
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().expect("no dialog");
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let FeatureKind::SurfaceChamfer { picks_on_bodies, up, .. } = &h.app.session.doc.feature(id).unwrap().kind else { panic!() };
+    assert!(*picks_on_bodies && up.is_none(), "edited, its rule kept: {up:?}");
+    let state = h.app.session.world_state().unwrap();
+    let floor = state.bodies.iter().find(|b| b.name == "Floor").unwrap();
+    let m = solidcraft_engine::kernel::measure(&floor.body).unwrap();
+    assert!((m.area - (540.0 + 40.0 * 11.25_f64.sqrt())).abs() < 1e-3 && (m.bbox.min.z + 3.0).abs() < 1e-3, "{} {:?}", m.area, m.bbox);
 }
 
 /// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
@@ -7555,4 +7688,20 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
     h.frames(2);
     assert!(h.app.session.occurrence_hidden(&[occ_a]), "V must hide A:1 after selecting it in Browser with both components picked");
     assert_eq!(angle_text(&h), "0 deg", "Angle must stay 0 deg when toggling visibility for Alignments");
+}
+
+#[test]
+fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.torus", &json!({"center": [10, 20, 30], "major": 8, "minor": 2, "body_name": "T"})).unwrap();
+    let st = s.world_state().unwrap();
+    let b = st.body("T").unwrap();
+    let index = (0..b.body.face_count())
+        .find(|&i| matches!(solidcraft_engine::kernel::face_surface(&b.body, i), Some(solidcraft_engine::kernel::FaceSurface::Torus { .. })))
+        .unwrap();
+    let snap = crate::dialogs_assembly::snap_of(&s, &Sel::Face { body: "T".into(), index, point: Vec3::new(20.0, 20.0, 30.0) }).unwrap();
+    assert_eq!(snap.kind, SnapKind::CircleCenter);
+    assert!(snap.at.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-6, "at={:?}", snap.at);
+    assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
+    assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
 }
