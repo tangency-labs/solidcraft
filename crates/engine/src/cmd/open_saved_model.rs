@@ -1440,8 +1440,18 @@ fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str, used: &BTre
 ///   saved body, or of one joined into a saved body since. The pieces of a body that a kept one only
 ///   cuts are that body's;
 /// - what a later step separates or copies from such a piece: that step had no body to work on;
-/// - a copy a step built then too, called otherwise now because a piece has its name.
-fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebuilt: &ModelState) -> BTreeMap<String, String> {
+/// - a copy a step built then too, called otherwise now because a piece has its name;
+/// - a body a step built then too makes now and that lies in one of the bodies `differing` from their
+///   rebuild, or would had it been moved with it ([`moved_with`]): that step parts the body now.
+///   Where it lies says whose it is, since the pieces of one body are named after another where it
+///   was parted before, and after none by a join (#38620).
+fn made_of_saved(
+    doc: &Document,
+    built: &BTreeSet<u64>,
+    saved: &ModelState,
+    rebuilt: &ModelState,
+    differing: &[&ModelBody],
+) -> BTreeMap<String, String> {
     let mut held: BTreeMap<&str, &str> = saved.bodies.iter().map(|body| (body.name.as_str(), body.name.as_str())).collect();
     for step in doc.features.iter().rev().filter(|step| built.contains(&step.id)) {
         if let FeatureKind::Combine { target, tools, .. } = &step.kind
@@ -1482,10 +1492,35 @@ fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebu
         let more: Vec<_> =
             new.iter().filter(|body| !found.contains_key(&body.name)).filter_map(|body| Some((body.name.clone(), holder(body)?))).collect();
         if more.is_empty() {
-            return found;
+            break;
         }
         found.extend(more);
     }
+    for body in new.iter().filter(|body| built.contains(&body.feature)) {
+        let holds = |whole: &&&ModelBody| {
+            let Some(there) = moved_with(body, rebuilt.body(&whole.name).unwrap_or(whole)) else { return false };
+            lies_in(&there, &whole.body) && solidcraft_kernel::interiors_disjoint(&there, &whole.body) != Some(true)
+        };
+        // The one it was found to be of, where that holds it too.
+        let mut held_by = differing.iter().filter(holds);
+        let Some(first) = held_by.next() else { continue };
+        if !found.get(&body.name).is_some_and(|name| first.name == *name || held_by.any(|whole| whole.name == *name)) {
+            found.insert(body.name.clone(), first.name.clone());
+        }
+    }
+    found
+}
+
+/// `piece` where it would be had each Move made of `whole` since moved it too: a Move names the
+/// bodies it moves, and the one that moved the saved whole leaves a piece the rebuild parts from it
+/// where it was. `None` where it can't be moved.
+fn moved_with(piece: &ModelBody, whole: &ModelBody) -> Option<solidcraft_kernel::Body> {
+    let (from, to) = (piece.support_frame(), whole.support_frame());
+    if from == to {
+        return Some(piece.body.clone());
+    }
+    let since = solidcraft_doc::mat_mul(&to, &solidcraft_doc::mat_inverse(&from)?);
+    solidcraft_kernel::transform_matrix(&piece.body, since).ok()
 }
 
 /// [`keep_saved_model`] for the design `s`, edited since it opened. Of the bodies that came out
@@ -1698,7 +1733,8 @@ fn keep_bodies(
     }
     // A step edited since the design opened makes what the edit asks for, not what was saved.
     let steps: BTreeSet<u64> = model.built_features().into_iter().filter(|id| opened.feature(*id) == before.doc.feature(*id)).collect();
-    let mut of_saved = made_of_saved(&before.doc, &steps, saved_state, &rebuilt);
+    let to_keep: Vec<&ModelBody> = candidates.iter().map(|(body, ..)| *body).collect();
+    let mut of_saved = made_of_saved(&before.doc, &steps, saved_state, &rebuilt, &to_keep);
     of_saved.retain(|name, _| !used.iter().any(|(_, bodies)| bodies.contains(name)));
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
@@ -1709,8 +1745,10 @@ fn keep_bodies(
         let mut failed: Vec<usize> = Vec::new();
         for (i, (body, why, still_built, frozen)) in candidates.iter().enumerate() {
             // Replacing the saved whole must also remove pieces that exist only
-            // because this rebuild separated it. Bodies already saved separately stay.
+            // because this rebuild separated it. Bodies already saved separately stay, and a piece
+            // that lies in another saved body goes with that one.
             let mut removed = with_pieces(saved_state, &rebuilt, &body.name, &all_used);
+            removed.retain(|name| of_saved.get(name).is_none_or(|holder| *holder == body.name));
             removed.extend(of_saved.iter().filter(|(_, holder)| **holder == body.name).map(|(name, _)| name.clone()));
             if !*still_built {
                 removed.remove(&body.name);

@@ -1,0 +1,1 @@
+boolean: a hollow whose surface has a sliver of two faces a hair apart is told from the solid by its other faces; most parts saved with the hollow added are shown rebuilt on opening, with a message, as their saved hollow faces the wrong way and is turned right when read back (#39525)

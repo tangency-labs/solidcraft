@@ -1146,7 +1146,7 @@ fn a_revision_tables_page_adds_edits_and_removes_rows_one_undo_step_each() {
 }
 
 /// A row added in the revision table's window is dated today. A row's Date opens a calendar: a day
-/// picked there, or a date typed above it and entered, is the row's date, one undo step each.
+/// picked there, a date typed above it and entered, or Today, is the row's date, one undo step each.
 #[test]
 fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     let (mut h, table) = sheet_with_revision_table(1);
@@ -1175,6 +1175,14 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     h.frames(3);
     assert_eq!(dates(&h)[0], "01/02/2027", "the date typed");
     assert_eq!(h.app.session.undo.len(), undo + 2);
+
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:today")}})).unwrap();
+    h.frames(3);
+    assert_eq!(dates(&h)[0], crate::revision_dialog::today_text(), "Today picks today from another month");
+    assert_eq!(h.app.session.undo.len(), undo + 3);
+    assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:today")).is_none(), "and closes the calendar");
 }
 
 /// A double-click on a parts list on the sheet opens its tool card, as on main: the table window is
@@ -2324,8 +2332,8 @@ fn fillets_meeting_at_a_corner() -> (Harness, String) {
 /// lines. Seen along the left fillet's axis, as the front view sees it, those lines lie on that
 /// fillet's circle, centre (2, 8) in the model and (127, 183) on paper. The tool picks the curve
 /// as round, and places the radius the engine measures for it. In the model the curve is no
-/// circle, so it has no centre to measure from: the box's bottom edge, on paper at y = 175, is
-/// refused as a second pick, with the reason, and the first pick stays.
+/// circle, but the view reads one, so it has that circle's centre to measure from (#35510): with
+/// the box's bottom edge, at z = 0 and on paper at y = 175, it makes the distance across, 8.
 #[test]
 fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
     let (mut h, sheet) = fillets_meeting_at_a_corner();
@@ -2339,9 +2347,15 @@ fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
     let picked = picked_shapes(&h.app);
     assert!(matches!(picked[..], [Shape::Round(c)] if c.dist(Vec2::new(127.0, 183.0)) < 1e-3), "{picked:?}");
     click_paper(&mut h, 140.0, 175.0);
-    assert_eq!(picked_shapes(&h.app), picked, "the bottom edge is not taken");
-    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-    assert!(status.contains("make no dimension together"), "{status}");
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 115.0, 179.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["linear"].is_object(), "{read}");
+    assert!((number(&read["value"]) - 8.0).abs() < 1e-3, "{read}");
+
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 125.586, 184.414);
+    assert_eq!(picked_shapes(&h.app), picked);
     click_paper(&mut h, 115.0, 195.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
@@ -9962,7 +9976,7 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     h.frames(4);
     assert!(h.widget("Untick a body or a component to leave it out of this view.").is_some(), "the list shows");
     assert!(h.widget("Carcass").is_some(), "with every body of the source, the drawn ones too");
-    assert!(h.widget("ⓘ From the parent view").is_some(), "and says the list is the parent's");
+    assert!(h.widget("From the parent view").is_some(), "and says the list is the parent's");
     let tick = h.widget("Door").expect("the door has a row");
     h.step(&json!({"click": tick})).unwrap();
     h.frames(2);
@@ -9973,7 +9987,7 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     assert_eq!(hidden_bodies(&h, top), Some(Vec::new()), "the projected view's own list hides none");
     assert_eq!(hidden_bodies(&h, view), Some(vec![door]), "its parent still leaves the door out");
     assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
-    assert!(h.widget("ⓘ From the parent view").is_none(), "the list is the view's own now");
+    assert!(h.widget("From the parent view").is_none(), "the list is the view's own now");
 
     // Unticking the carcass in the base view leaves it out on its own, the door already being out.
     crate::drawing_workspace::edit_object(&mut h.app, "view", view);

@@ -1646,6 +1646,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             Vec::new(),
             solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(edges)),
         ),
+        FeatureKind::SheetPath { edge, body, .. } => (
+            Vec::new(),
+            solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, std::slice::from_ref(&edge.0)),
+        ),
         // A hole's reference edges (#37) are edges of the body it is drilled into.
         FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
             let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
@@ -1669,6 +1673,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
         }
         _ => (Vec::new(), Vec::new()),
+    };
+    // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
+    // the edit window never moves it by sending its saved points back (#31498).
+    let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+        Some(old) => super::edit::sheet_pick_names(old, &kind, names),
+        None => names,
     };
     let face_names = {
         let pts = kind.face_points();
@@ -4644,7 +4654,13 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             let start =
                 p.get("start").and_then(vec3).ok_or_else(|| bad(cmd, "a variable fillet needs `start`: [x,y,z] near the end that takes `radius`"))?;
             let mut mid = Vec::new();
-            for m in p.get("mid").and_then(Value::as_array).into_iter().flatten().take(100) {
+            // A `mid` or a knot that cannot be read would build another shape if skipped.
+            let entries = match p.get("mid") {
+                None | Some(Value::Null) => &[][..],
+                Some(Value::Array(a)) => a,
+                Some(_) => return Err(bad(cmd, "`mid` is a list of [position, radius] entries")),
+            };
+            for m in entries.iter().take(100) {
                 let (Some(t), Some(r)) = (m.get(0).and_then(Value::as_f64), m.get(1)) else {
                     return Err(bad(cmd, "`mid` entries are [position, radius]"));
                 };
@@ -4667,7 +4683,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 .get("start")
                 .and_then(vec3)
                 .ok_or_else(|| bad(cmd, "a spline fillet needs `start`: [x,y,z] near the end its positions start from"))?;
-            let knots: Vec<f64> = p.get("knots").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64).collect();
+            let knots: Vec<f64> = p
+                .get("knots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(Value::as_f64)
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad(cmd, "a spline fillet's `knots` are numbers"))?;
             let mut radii = Vec::new();
             for r in p.get("radii").and_then(Value::as_array).into_iter().flatten().take(100) {
                 let r = match r {
@@ -10284,8 +10307,9 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// loft `command` (`solid.loft` or `surface.loft`) would make with `params`, worked out on a
 /// scratch copy of the session, so a dialog's preview and an existing feature's parameters both
 /// give it. With `edited`, the loft those parameters redefine, it is spaced as that one stays
-/// ([`super::edit::keep_loft_spacing`]), and the connectors they leave as they were are taken as
-/// the edit takes them. Nothing in `s` changes.
+/// ([`super::edit::keep_loft_spacing`]), the connectors they leave as they were are taken as the
+/// edit takes them, and a surface loft keeps whether it builds construction curves when the
+/// parameters leave that out ([`super::edit::keep_edited_omit_construction`]). Nothing in `s` changes.
 pub(crate) fn loft_handles(
     s: &Session,
     command: &str,
@@ -10302,6 +10326,7 @@ pub(crate) fn loft_handles(
     if let Some(old) = edited.and_then(|name| s.doc.find_feature(name)) {
         super::edit::keep_loft_spacing(&old.kind, &mut kind);
         super::edit::keep_connectors_nearest_for_the_same_points(&old.kind, &mut kind);
+        super::edit::keep_edited_omit_construction(&old.kind, params, &mut kind);
     }
     // A section given as a body face is a sketch the copy made: evaluate it.
     scratch.refresh();
@@ -11414,6 +11439,82 @@ mod corner_tests {
         let m = solidcraft_kernel::measure(&body).unwrap();
         assert!((m.volume - want).abs() < 1e-9 * want, "{} vs roll_past {want}", m.volume);
         assert!((m.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
+    }
+
+    /// The volume a 40 mm long top edge loses to a round of `r` = 8 on a 6 mm wall, each way, and
+    /// how far in the wall's bottom edge moves where it rolls past. Keeping the edge, the ball of
+    /// centre `(xc, 6 - r)`, `xc = sqrt(r² - (r - 6)²)`, touches the top and passes through the
+    /// bottom edge: the section loses `r xc - ∫₀^xc sqrt(r² - u²) du`. Rolling past, its centre
+    /// is `(r, 6 - r)` and it crosses the wall's bottom at `xm = r - xc`: the section loses
+    /// `6 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`.
+    fn lost_to_r8_on_a_6_mm_wall() -> (f64, f64, f64) {
+        let r: f64 = 8.0;
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+        let xc = (r * r - (r - 6.0) * (r - 6.0)).sqrt();
+        let xm = r - xc;
+        (40.0 * (r * xc - q(xc)), 40.0 * (6.0 * xm + r * (r - xm) - q(r - xm)), xm)
+    }
+
+    /// A round made keeping edges that an Offset Face makes bigger than the face
+    /// beside it is rolled again keeping the far edge (#30685): the 40 x 30 x 10 box's top front
+    /// edge rounded r 8, saved and opened, then the top offset by -4. The twin that rolls past
+    /// does so as before. Two such rounds, on the front and the back, each keep their own edge.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn an_offset_face_rolls_a_keep_edges_round_again_keeping_the_edge() {
+        let (kept, past, xm) = lost_to_r8_on_a_6_mm_wall();
+        let dir = tempfile::tempdir().unwrap();
+        let offset = json!({"faces": [[20, 20, 10]], "distance": -4});
+        for (overflow, lost, front) in [("keep_edges", kept, 0.0), ("roll_past", past, xm)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+            run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": 8, "overflow": overflow}));
+            let path = dir.path().join(format!("{overflow}.sc"));
+            run(&mut s, "file.save_as", &json!({"path": path}));
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", &json!({"path": path}));
+            run(&mut opened, "solid.offset_face", &offset);
+            let body = opened.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            let m = solidcraft_kernel::measure(&body).unwrap();
+            let want = 7200.0 - lost;
+            assert!((m.volume - want).abs() < 1e-9 * want, "{overflow}: {} vs {want}", m.volume);
+            assert!((m.bbox.min.y - front).abs() < 1e-9, "{overflow}: the bottom edge is at y = {front}");
+            assert_eq!(m.faces, 6, "{overflow}");
+        }
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+        run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": 8}));
+        run(&mut s, "solid.fillet", &json!({"edges": [[20, 30, 10]], "radius": 8}));
+        run(&mut s, "solid.offset_face", &offset);
+        let body = s.world_state().unwrap().body("B").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let m = solidcraft_kernel::measure(&body).unwrap();
+        let want = 7200.0 - 2.0 * kept;
+        assert!((m.volume - want).abs() < 1e-9 * want, "two rounds: {} vs {want}", m.volume);
+    }
+
+    /// SolidCraft 0.70.0 saved `offset-face-past-a-keep-edges-round-0.70.0.sc`: the box and round
+    /// above (keeping edges), then the top offset by -4, which rolled the round past the bottom
+    /// edge. This build keeps the edge (the offset family's pending result version,
+    /// `offset-kept-round-put-back.txt`), so opened, the design is shown as saved, the rebuild says
+    /// the part came out differently and keeps it, and Undo shows it rebuilt.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn an_offset_keep_edges_round_saved_by_0_70_0_says_it_came_out_differently() {
+        let (kept, past, _) = lost_to_r8_on_a_6_mm_wall();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-past-a-keep-edges-round-0.70.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", &json!({"path": path}));
+        let volume = |s: &mut Session| run(s, "inspect.measure", &json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let saved = volume(&mut s);
+        assert!((saved - (7200.0 - past)).abs() < 1e-6, "shown as 0.70.0 saved it: {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+        run(&mut s, "edit.undo", &json!({}));
+        let now = volume(&mut s);
+        assert!((now - (7200.0 - kept)).abs() < 1e-6, "rebuilt: {now} vs {}", 7200.0 - kept);
     }
 
     #[cfg(feature = "solidcore")]
