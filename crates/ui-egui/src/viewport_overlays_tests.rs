@@ -878,6 +878,27 @@ fn draw(ctx: &egui::Context, paint: impl FnMut(&mut egui::Ui)) -> egui::FullOutp
     output
 }
 
+#[test]
+fn swap_visibility_hatches_only_the_edges_of_each_view() {
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_max(egui::pos2(32.0, 40.0), egui::pos2(512.0, 360.0));
+    let inside = rect.shrink(solidcraft_theme::Tokens::view().space_6 + 1.0);
+    let output = draw(&ctx, |ui| crate::ui_kit::present::viewport_overlay::swapped_visibility(ui.painter(), rect));
+    let mut edges = [false; 4];
+    for clipped in &output.shapes {
+        if let Shape::LineSegment { points: [a, b], .. } = &clipped.shape {
+            assert!(rect.contains(*a) && rect.contains(*b));
+            let bounds = egui::Rect::from_two_pos(*a, *b);
+            assert!(!inside.intersects(bounds));
+            edges[0] |= bounds.right() < inside.left();
+            edges[1] |= bounds.left() > inside.right();
+            edges[2] |= bounds.bottom() < inside.top();
+            edges[3] |= bounds.top() > inside.bottom();
+        }
+    }
+    assert_eq!(edges, [true; 4]);
+}
+
 fn sketch_stroke(shape: &Shape, color: Color32) -> bool {
     match shape {
         Shape::LineSegment { stroke, .. } => stroke.color == color,

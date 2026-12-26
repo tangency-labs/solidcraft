@@ -1820,7 +1820,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             || !vis.hidden_joints.is_empty()
             || !vis.hidden_routes.is_empty();
         let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
-        v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
+        // Even if the last item has been shown by hand, Show All still ends the swap.
+        v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden || vis.swapped));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
         v.push(cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
         // The same Unisolate as the toggled Isolate entry on the item menus (#8120).
@@ -4761,10 +4762,12 @@ mod tests {
         let swap = menu.iter().find(|i| i.id == "browser.swap_visibility").expect("Swap Shown and Hidden").clone();
         assert_eq!(swap.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+B"));
         run_item(&mut h.app, &swap, Pos2::ZERO);
+        assert!(h.app.session.visibility.swapped);
         assert!(h.app.session.body_visible("A") && !h.app.session.body_visible("B"));
         assert!(h.app.origin_shown(), "the Origin the preference hid shows");
         // The key starts the same command: swapped back, exactly as before.
         h.app.start("browser.swap_visibility");
+        assert!(!h.app.session.visibility.swapped);
         assert!(!h.app.session.body_visible("A") && h.app.session.body_visible("B"));
         assert!(!h.app.origin_shown());
         h.app.start("browser.show_all");

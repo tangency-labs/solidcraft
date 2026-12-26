@@ -3473,10 +3473,23 @@ impl Session {
         }
     }
 
+    /// The viewport cue participates in undo and swap snapshots but has no file contents.
+    fn visibility_differs(&self) -> bool {
+        let saved = &self.saved_visibility;
+        if self.visibility.swapped == saved.swapped {
+            return self.visibility != *saved;
+        }
+        // A swap normally changed the bodies or placements. Compare those before copying
+        // a potentially large saved view just to disregard the cue.
+        self.visibility.hidden_bodies != saved.hidden_bodies
+            || self.visibility.hidden_occurrences != saved.hidden_occurrences
+            || self.visibility != Visibility { swapped: self.visibility.swapped, ..saved.clone() }
+    }
+
     /// The design has changes not in its file: in the document, in what is hidden, or a
     /// component moved and not captured yet (#9736).
     pub fn is_dirty(&self) -> bool {
-        self.forms_prototype.is_some() || self.document_differs() || self.visibility != self.saved_visibility || self.moved_uncaptured()
+        self.forms_prototype.is_some() || self.document_differs() || self.visibility_differs() || self.moved_uncaptured()
     }
 
     /// A replay also needs pending Form tool commands. Autosave describes
@@ -3491,7 +3504,7 @@ impl Session {
     pub fn unchanged_import(&self) -> bool {
         self.path.is_none()
             && self.opened_import.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &self.doc) || **opened == *self.doc)
-            && self.visibility == self.saved_visibility
+            && !self.visibility_differs()
             && !self.moved_uncaptured()
             && self.forms_prototype.is_none()
     }
@@ -8583,6 +8596,10 @@ impl Session {
         for (i, before) in computed.undo.iter_mut().enumerate() {
             if same_names || (i == 0 && Arc::ptr_eq(&before.doc, &self.doc)) {
                 rebase_hidden(&mut before.visibility.hidden_bodies, &live.hidden_bodies, &start.hidden_bodies);
+                // Keep the cue with the bodies. A snapshot in renamed bodies keeps its own view.
+                if before.visibility.swapped == start.swapped {
+                    before.visibility.swapped = live.swapped;
+                }
                 // The display opacity in the same names: this session's percentages, with what
                 // the computation's earlier steps set.
                 if before.visibility.opacity != start.opacity || live.opacity != start.opacity {
@@ -9299,6 +9316,9 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     merge_hidden(&mut live.hidden_profiles, &start.hidden_profiles, &ran.hidden_profiles);
     merge_hidden(&mut live.shown_dimensions, &start.shown_dimensions, &ran.shown_dimensions);
     merge_hidden(&mut live.locked_bodies, &start.locked_bodies, &ran.locked_bodies);
+    if ran.swapped != start.swapped {
+        live.swapped = ran.swapped;
+    }
     if ran.origin_hidden != start.origin_hidden {
         live.origin_hidden = ran.origin_hidden;
     }

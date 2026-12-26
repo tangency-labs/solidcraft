@@ -1282,6 +1282,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let show_origin = origin.iter().any(|(_, shown)| !shown);
 
     let v = &mut s.visibility;
+    v.swapped = !v.swapped;
     v.hidden_folders = sketch_folders;
     v.before_isolate = None;
     v.hidden_occurrences = hidden_occurrences;
@@ -1623,6 +1624,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             // its row's eye (#24180 W18), and nothing is isolated.
             s.visibility.hidden_folders.clear();
             s.visibility.hidden_weld_symbols.clear();
+            s.visibility.swapped = false;
             s.visibility.before_isolate = None;
         } else {
             let groups: Vec<String> = s
@@ -10516,6 +10518,63 @@ mod tests {
         let mut shown: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect();
         shown.sort();
         shown
+    }
+
+    #[test]
+    fn swap_visibility_clearing_only_the_cue_does_not_dirty_the_file() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "browser.visibility", json!({"folder":"all","visible":false}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.swapped);
+        s.mark_saved();
+        run(&mut s, "browser.show_all", json!({}));
+        assert!(!s.visibility.swapped && !s.is_dirty());
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped && !s.is_dirty());
+        run(&mut s, "edit.redo", json!({}));
+        assert!(!s.visibility.swapped && !s.is_dirty());
+        run(&mut s, "browser.visibility", json!({"items":["A"],"visible":false}));
+        assert!(s.is_dirty());
+    }
+
+    #[test]
+    fn swap_visibility_cue_follows_the_body_view_on_computed_undo() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        let mut worker = s.scratch();
+        run(&mut worker, "body.rename", json!({"body":"A","name":"Peg"}));
+        run(&mut worker, "solid.move", json!({"bodies":["Peg"],"translate":[0,0,5]}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        s.accept_computed(worker).unwrap();
+        assert!(s.visibility.swapped && !s.body_visible("Peg"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.swapped, !s.body_visible("Peg"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped && !s.body_visible("A"));
+    }
+
+    #[test]
+    fn swap_visibility_marks_the_view_until_swap_back_or_show_all() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        assert!(!s.visibility.swapped);
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.swapped);
+        let saved = serde_json::to_value(&s.visibility).unwrap();
+        assert!(!serde_json::from_value::<solidcraft_doc::Visibility>(saved).unwrap().swapped);
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": true}));
+        assert!(s.visibility.swapped);
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(!s.visibility.swapped);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped);
+        run(&mut s, "browser.show_all", json!({}));
+        assert!(!s.visibility.swapped);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped);
+        run(&mut s, "edit.redo", json!({}));
+        assert!(!s.visibility.swapped);
     }
 
     /// Swap Shown and Hidden: what shows is hidden and what is hidden shows, bodies, sketches and

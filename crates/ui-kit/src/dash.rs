@@ -1,5 +1,20 @@
-//! Dashed lines for painters whose points may reach far outside the painted area.
+//! Clipped hatching and dashed lines for painters.
 use egui::{Pos2, Rect, Shape, Stroke, pos2};
+
+/// Diagonal hatching across `r`.
+pub(crate) fn hatch(p: &egui::Painter, r: Rect, stroke: Stroke) {
+    let step = 7.0;
+    // Bound the work even for a bad layout or a position where adding the spacing rounds away.
+    let count = ((r.width() + r.height()) / step).ceil() as usize;
+    for i in 1..count.min(4096) {
+        let x = r.left() - r.height() + i as f32 * step;
+        // The line x + s, bottom - s for s in 0..height, clipped to the rectangle.
+        let (s0, s1) = ((r.left() - x).max(0.0), (r.right() - x).min(r.height()));
+        if s1 > s0 {
+            p.line_segment([pos2(x + s0, r.bottom() - s0), pos2(x + s1, r.bottom() - s1)], stroke);
+        }
+    }
+}
 
 /// [`Shape::dashed_line`] for points projected into the viewport, cut to `clip` (grown by two
 /// dash periods, so the cuts lie off screen). epaint makes one shape per dash and steps along in
