@@ -651,11 +651,12 @@ const DIP_READINGS: u32 = 16;
 fn dips_between(
     k: &Kernel,
     generator: &Curve,
-    heights: &HeightProfile,
+    (heights, plane): (&HeightProfile, &Plane),
     ends: &[f64],
     along: Point3,
     tolerance: f64,
 ) -> Result<Vec<Dip>> {
+    let (origin, normal, _) = plane.is_planar();
     let mut dips = Vec::new();
     for pair in ends.windows(2) {
         let &[a, b] = pair else { continue };
@@ -671,8 +672,10 @@ fn dips_between(
             }
         }
         let at = generator.evaluate_point(k, farthest)? + along;
+        let middle = at - 0.5 * normal.dot(at - origin) * normal;
         dips.push(Dip {
             at: [at.x, at.y, at.z],
+            middle: [middle.x, middle.y, middle.z],
             tolerances: far / tolerance,
         });
     }
@@ -805,7 +808,7 @@ fn rulings(
     ends.extend(contacts);
     ends.push(profile.max());
     let tolerance = approx_tol_3d.unwrap_or(EFF_ZERO_SQRT).max(EFF_ZERO_SQRT);
-    let dips = dips_between(k, &generator, &heights, &ends, along, tolerance)?;
+    let dips = dips_between(k, &generator, (&heights, plane), &ends, along, tolerance)?;
     let curves = section
         .curves_3d
         .into_iter()
@@ -956,10 +959,12 @@ mod tests {
             false,
         ));
         let along = Point3::new(0.0, 7.0, 0.0);
+        // the line is 2 over this plane, so halfway to it is at -1
+        let under = Plane::from_normal(Point3::new(0.0, 0.0, -2.0), Vec3::Z);
         let dips = dips_between(
             &Kernel::default(),
             &line,
-            &profile,
+            (&profile, &under),
             &[0.0, 0.5, 1.0],
             along,
             1e-6,
@@ -969,6 +974,7 @@ mod tests {
         for (dip, at) in dips.iter().zip([0.5 - far / 6.0, 0.5 + far / 6.0]) {
             assert!((dip.at[0] - at).abs() <= 1.0 / 64.0, "{dip:?} against {at}");
             assert_eq!(dip.at[1], 7.0);
+            assert_eq!(dip.middle, [dip.at[0], 7.0, -1.0]);
             assert!((dip.tolerances * 1e-6 - far / 36.0).abs() < 2e-3, "{dip:?}");
         }
         assert_eq!(dips.len(), 2);
