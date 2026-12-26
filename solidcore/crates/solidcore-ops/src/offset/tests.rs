@@ -8599,9 +8599,9 @@ fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
             (25.0, 10.0, 47.0, [4.0, 4.001, 8.0]),
             (10.0, 25.0, 40.0, [-4.0, -4.001, -8.0]),
         ] {
-            let (b, face) = notched_cone(at, base, top, floor);
-            let o = order(&b);
             for d in moves {
+                let (b, face) = notched_cone(at, base, top, floor);
+                let o = order(&b);
                 match offset_faces(&b, &o, &[face], d) {
                     Err(Error::OffsetRefused {
                         face: named,
