@@ -414,7 +414,12 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, objects: &[Sheet
         let feature = d.controlled_feature(&Controls::Dimension(hit.object));
         return Ok(Some(Picked { view: dimension.view, controls: json!({"dimension": ids::encode(hit.object)}), feature, round: false, end: None }));
     }
-    let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|e| e.to_string())? else { return Ok(None) };
+    // As the sheet shows: a click draws no view on the window's thread.
+    let hit = drawing_scene::line_clicked_at(&mut app.session, sheet, point, band).map_err(|e| e.to_string())?;
+    let Some(hit) = hit else {
+        let waiting = drawing_scene::view_waiting_at(&mut app.session, sheet, point, band).map_err(|e| e.to_string())?;
+        return if waiting.is_some() { Err(tr!("ui.drawing_tool_view_waiting").to_owned()) } else { Ok(None) };
+    };
     let centre = app.session.drawing("drawing.inspect").ok().and_then(|d| d.view_centre(hit.view).ok()).unwrap_or(Vec2::ZERO);
     let controls = match hit.source {
         Source::Edge { edge, .. } => json!({"edge": {"body": hit.body.body, "index": edge, "path": hit.body.path}}),

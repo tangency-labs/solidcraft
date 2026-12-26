@@ -131,7 +131,7 @@ fn line(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let sheet = crate::drawing_scene::sheet_id(s.drawing(LINE)?, &request.sheet, LINE)?;
     let found = if request.prefer_hidden {
-        crate::drawing_scene::line_preferring_hidden(s, sheet, request.point_mm.0, request.band_mm, true)?
+        crate::drawing_scene::line_preferring_hidden(s, sheet, request.point_mm.0, request.band_mm, crate::drawing_scene::PickBy::Command)?
     } else {
         crate::drawing_scene::line_at(s, sheet, request.point_mm.0, request.band_mm)?
     };

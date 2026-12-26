@@ -43,6 +43,7 @@ pub(crate) fn on_sheet(
                 Some(rim) => mark(app, view, &rim),
                 None => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
             },
+            Ok(None) if edge_pick::say_if_waiting(app, sheet, point, band) => {}
             Ok(None) => say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
         }

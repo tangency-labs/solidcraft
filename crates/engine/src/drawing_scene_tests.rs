@@ -1,4 +1,5 @@
 use cad_geom::det::DetMath;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -1453,6 +1454,22 @@ fn a_title_block_reads_name_split_properties_through_rename_undo_and_reopen() {
     shown(&mut s, ["C2600102", "Lid_Assembly"]);
     in_the_model(&mut s, "component.metadata.set", json!({"component": component, "name_split": null}));
     shown(&mut s, ["", ""]);
+}
+
+/// A dimension's preview follows the pointer on the window's thread, so it does not draw a view the
+/// page has never drawn: its copy is told there is no box there. A view changed since it was drawn is
+/// left out, to be drawn as the sheet will draw it (#32755).
+#[test]
+fn a_previews_copy_is_told_no_box_for_a_view_never_drawn() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let boxes = |s: &Session| super::preview_cache(s).boxes.map(|(_, boxes)| boxes).unwrap_or_default();
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(boxes(&s), BTreeMap::from([(front, None), (top, None)]), "never drawn");
+    settled(&mut s, sheet);
+    let drawn = boxes(&s);
+    assert!(drawn.values().all(Option::is_some) && drawn.len() == 2, "{drawn:?}");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 200, 0], "operation": "new"}));
+    assert!(boxes(&s).is_empty(), "out of date: drawn by the preview, as the sheet will");
 }
 
 /// A pick that follows the pointer reads the sheet as it shows, drawing nothing: with the views out
@@ -12790,6 +12807,8 @@ fn a_hover_over_another_rows_view_does_not_read_the_rim_under_its_outline() {
     let point = Vec2::new(100.0, 112.0);
     let clicked = line_at(&mut s, sheet, point, 0.5).unwrap().unwrap();
     assert!(matches!(clicked.source, Source::Edge { .. }), "{:?}", clicked.source);
+    // A click in the window draws no view, and names the rim all the same.
+    assert_eq!(super::line_clicked_at(&mut s, sheet, point, 0.5).unwrap().unwrap(), clicked);
     let hovered = line_shown_at(&mut s, sheet, point, 0.5).unwrap().unwrap();
     assert!(matches!(hovered.source, Source::Silhouette { .. }), "{:?}", hovered.source);
     assert_eq!(hovered.path, clicked.path);

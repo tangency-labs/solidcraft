@@ -265,19 +265,20 @@ impl Picked {
 }
 
 /// The line under `point`, picked: on a drawn view, an edge of a body or the outline of its curved face.
-/// A click (`draw`) draws the sheet's views out of date first, so it picks what the model is now;
-/// a hover reads the sheet as it shows, so moving the pointer never draws a view on the window's
-/// thread.
-pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
-    pick_line(app, sheet, point, band, draw, false)
+/// A click (`click`) and a hover both read the sheet as it shows, so neither draws a view on the window's
+/// thread: a view out of date has no lines until it is drawn beside the window ([`say_if_waiting`]).
+/// Only a click may evaluate a copy of the design to name the edge under an outline.
+pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, click: bool) -> Result<Option<(u64, Picked)>, String> {
+    pick_line(app, sheet, point, band, click, false)
 }
 
 /// [`pick`], taking among the lines within `band` the one `want` says.
-pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, want: Want) -> Result<Option<(u64, Picked)>, String> {
+pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, click: bool, want: Want) -> Result<Option<(u64, Picked)>, String> {
     if want == Want::Nearest {
-        return pick(app, sheet, point, band, draw);
+        return pick(app, sheet, point, band, click);
     }
-    let hits = drawing_scene::lines_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
+    let by = if click { drawing_scene::PickBy::Click } else { drawing_scene::PickBy::Hover };
+    let hits = drawing_scene::lines_at(&mut app.session, sheet, point, band, by).map_err(|error| error.to_string())?;
     let mut hits = hits.into_iter().map(picked);
     let Some(nearest) = hits.next() else { return Ok(None) };
     if markable(app, nearest.0, &nearest.1) {
@@ -286,11 +287,12 @@ pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, 
     Ok(Some(hits.find(|(view, line)| markable(app, *view, line)).unwrap_or(nearest)))
 }
 
-fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, prefer_hidden: bool) -> Result<Option<(u64, Picked)>, String> {
+fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, click: bool, prefer_hidden: bool) -> Result<Option<(u64, Picked)>, String> {
     let line = if prefer_hidden {
-        drawing_scene::line_preferring_hidden(&mut app.session, sheet, point, band, draw)
-    } else if draw {
-        drawing_scene::line_at(&mut app.session, sheet, point, band)
+        let by = if click { drawing_scene::PickBy::Click } else { drawing_scene::PickBy::Hover };
+        drawing_scene::line_preferring_hidden(&mut app.session, sheet, point, band, by)
+    } else if click {
+        drawing_scene::line_clicked_at(&mut app.session, sheet, point, band)
     } else {
         drawing_scene::line_shown_at(&mut app.session, sheet, point, band)
     };
@@ -320,14 +322,25 @@ fn picked(hit: drawing_scene::LineHit) -> (u64, Picked) {
     )
 }
 
+/// Says on the status line that the view under `point` is still being drawn, when it is: after a
+/// click there that picked nothing. Whether it said so: when not, the caller may say why nothing
+/// was picked.
+pub(super) fn say_if_waiting(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> bool {
+    let waiting = matches!(drawing_scene::view_waiting_at(&mut app.session, sheet, point, band), Ok(Some(_)));
+    if waiting {
+        app.set_status(tr!("ui.drawing_tool_view_waiting"), false);
+    }
+    waiting
+}
+
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
 /// (#19754): what the Dimension tool picks. The other tools never pick a flat's place.
-pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
+pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, click: bool) -> Result<Option<(u64, Picked)>, String> {
     let prefer_hidden = app.drawing_workspace.prefer_hidden_dimension;
-    if let Some(hit) = pick_line(app, sheet, point, band, draw, prefer_hidden)? {
+    if let Some(hit) = pick_line(app, sheet, point, band, click, prefer_hidden)? {
         return Ok(Some(hit));
     }
-    let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
+    let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, false).map_err(|error| error.to_string())?;
     Ok(flat.map(|hit| {
         let picked = Picked {
             body: hit.body,

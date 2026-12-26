@@ -86,6 +86,10 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                     app.set_status(tr!("ui.drawing_balloon_tool.not_component").to_owned(), true);
                     None
                 }
+                Ok(None) => {
+                    edge_pick::say_if_waiting(app, sheet, point, band);
+                    None
+                }
                 Ok(hit) => hit.filter(|(_, edge)| !edge.is_outline()).map(|(view, picked)| Draft { sheet, revision, view, picked }),
                 Err(error) => {
                     app.set_status(error, true);
