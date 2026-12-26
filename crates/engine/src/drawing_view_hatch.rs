@@ -15,7 +15,8 @@
 //!   heavier line group hatches more openly.
 //! - **The lines come from the drawing's hatcher** ([`Pattern::marks`], #7064), one
 //!   plain family per body. Most outlines are followed to within [`FLATTEN_MM`] on paper as a
-//!   closed polygon. Thin-section strokes can also use the hatcher's exact circular boundaries. A body the hatcher
+//!   closed polygon, with no more sides along a sampled spline than it needs ([`thinned`]).
+//!   Thin-section strokes can also use the hatcher's exact circular boundaries. A body the hatcher
 //!   refuses (a budget, an uncertain contact) is drawn unhatched, and the view says which and why.
 //! - A cut face narrower than its spacing everywhere would get one line at most, so it is painted
 //!   solid by default. A section can opt into clipped lines on these faces.
@@ -258,9 +259,15 @@ fn close_fill_loop(ring: &mut Loop2, tolerance_mm: f64) {
 /// Plain lines at `angle`, `spacing_mm` apart across the cut faces, each followed as a closed
 /// polygon. Offset faces of one body share a phase that gives their boundary vertices clearance.
 fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) -> std::result::Result<Vec<Seg2>, String> {
-    let polygons: Vec<_> = regions.iter().map(polygonal).collect();
+    let polygons: Vec<_> = regions.iter().map(|region| polygonal(&thinned(region))).collect();
     let origin = if offset { offset_hatch_origin(&polygons, angle, spacing_mm) } else { Vec2::ZERO };
-    clipped_lines(&polygons, angle, spacing_mm, origin)
+    let mut out = Vec::new();
+    for (region, polygon) in regions.iter().zip(&polygons) {
+        // Near a sharp tip, or in a sliver, the thinned sides can meet where the full outline's don't.
+        let lines = |boundary: &Region2| clipped_lines(std::slice::from_ref(boundary), angle, spacing_mm, origin);
+        out.extend(lines(polygon).or_else(|_| lines(&polygonal(region)))?);
+    }
+    Ok(out)
 }
 
 /// A full turn or one ordered partition of it. The kernel's arc partition check
@@ -323,15 +330,20 @@ fn thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64, tolerance_m
         }
         // Loop2::polyline joins each edge directly to the next start. Once the gaps are
         // certified, this closes the polygon without adding tiny overlapping return edges.
-        let boundary = circular_boundary(region).unwrap_or_else(|| polygonal(region));
-        let mut lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, Vec2::ZERO)?;
-        if lines.is_empty() {
-            lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, boundary.bounds().center())?;
-        }
-        if lines.is_empty() {
-            return Err("no reliable thin-section hatch could be drawn".into());
-        }
-        all.extend(lines);
+        let across = |boundary: &Region2| {
+            let mut lines = clipped_lines(std::slice::from_ref(boundary), angle, spacing_mm, Vec2::ZERO)?;
+            if lines.is_empty() {
+                lines = clipped_lines(std::slice::from_ref(boundary), angle, spacing_mm, boundary.bounds().center())?;
+            }
+            if lines.is_empty() {
+                return Err(String::from("no reliable thin-section hatch could be drawn"));
+            }
+            Ok(lines)
+        };
+        all.extend(match circular_boundary(region) {
+            Some(boundary) => across(&boundary)?,
+            None => across(&polygonal(&thinned(region))).or_else(|_| across(&polygonal(region)))?,
+        });
     }
     Ok(all)
 }
@@ -360,6 +372,14 @@ fn offset_hatch_origin(polygons: &[Region2], angle: f64, spacing_mm: f64) -> Vec
     });
     let [x, y] = solidcraft_feature_drawing::ops::section_reach::hatch_origin([normal.x, normal.y], starts, spacing_mm);
     Vec2::new(x, y)
+}
+
+/// `region` with each run of straight sides thinned to within [`OUTLINE_MM`]. A spline edge comes as
+/// up to [`MAX_SPLINE_SAMPLES`] sides however flat it is, and the hatcher's work grows with the square
+/// of their number, so two such edges can use up its budget (#39111).
+fn thinned(region: &Region2) -> Region2 {
+    let ring = |l: &Loop2| Loop2 { segs: crate::drawing_scene::simplify_stroke_path(&l.segs, OUTLINE_MM) };
+    Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(ring).collect() }
 }
 
 /// `region` with each loop followed to within [`FLATTEN_MM`] by straight sides, each starting exactly

@@ -213,6 +213,8 @@ pub struct ViewState {
     pub label: Option<LabelState>,
     /// A section view's hatching, per body it hatches ([`crate::drawing_view::hatches`]).
     pub hatches: Vec<HatchState>,
+    /// Each body a section view cuts but draws unhatched, with why ([`crate::drawing_view::Hatching::refused`]).
+    pub unhatched: Vec<String>,
     /// The records its lines count toward the sheet's [`MAX_RECORDS`], when it has lines: whether
     /// they are on the sheet or were refused at that limit.
     pub records: Option<usize>,
@@ -1562,6 +1564,8 @@ struct Drawn {
     why: Option<String>,
     /// A section view's hatching ([`ViewState::hatches`]).
     hatches: Vec<HatchState>,
+    /// The bodies it draws unhatched ([`ViewState::unhatched`]).
+    unhatched: Vec<String>,
     /// Paper chord tolerance (`mm`) used to draw this view's curves, when drawn from model lines.
     /// Used only if the view or its sheet exceeds [`MAX_RECORDS`] to simplify dense polyline runs
     /// to the same paper chord bound used for analytic conics.
@@ -1906,6 +1910,7 @@ fn draw(
         owners: None,
         why: why.clone(),
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
@@ -2032,12 +2037,13 @@ fn draw(
                 let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
                 format!("{name} isn't hatched: {why}")
             });
+            let unhatched: Vec<String> = refused.collect();
             // A body hatched in doubt, too.
             let doubted = hatched.doubted.iter().map(|(at, why)| {
                 let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
                 format!("{name}: {why}")
             });
-            let says = why.clone().into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
+            let says = why.clone().into_iter().chain(unhatched.iter().cloned()).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
             let hatches = hatched
                 .bodies
                 .iter()
@@ -2074,6 +2080,7 @@ fn draw(
                 owners,
                 why: says,
                 hatches,
+                unhatched,
                 chord_mm: Some(request.chord_mm),
                 fonts: Vec::new(),
                 holes: Holes::default(),
@@ -2105,7 +2112,7 @@ fn simplify_view_group(group: &Group, chord_mm: f64) -> Group {
 
 /// Simplifies each maximal contiguous run of connected `Seg2::Line` segments in `path` within
 /// `tol` mm, leaving all other segment kinds untouched.
-fn simplify_stroke_path(path: &[Seg2], tol: f64) -> Vec<Seg2> {
+pub(crate) fn simplify_stroke_path(path: &[Seg2], tol: f64) -> Vec<Seg2> {
     if path.len() < 2 {
         return path.to_vec();
     }
@@ -2405,6 +2412,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         owners: None,
         why: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
@@ -2452,6 +2460,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         owners: None,
         why: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts,
         holes: Holes { count: holes.len(), circles },
@@ -3717,6 +3726,7 @@ fn assemble<D: Borrow<Drawn>>(
             why: drawn.why.clone(),
             label: None,
             hatches: drawn.hatches.clone(),
+            unhatched: drawn.unhatched.clone(),
             records,
             left_out: None,
         });
