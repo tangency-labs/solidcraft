@@ -572,6 +572,62 @@ fn det3(m: &Mat) -> f64 {
         + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0))
 }
 
+/// Inverse-transpose of the upper-left 3x3 of `m` (up to positive scale), using per-column
+/// normalization and `cad_geom` free functions so extreme aspect ratios and tiny mirrored scales
+/// never overflow or underflow.
+fn normal_matrix(m: &Mat) -> cad_geom::affine::Matrix {
+    let zero = [[0.0; 4]; 4];
+    let col = |j: usize| [m[j][0], m[j][1], m[j][2]];
+    let (c0, c1, c2) = (col(0), col(1), col(2));
+    if !c0.iter().chain(&c1).chain(&c2).all(|v| v.is_finite()) {
+        return zero;
+    }
+    let (s0, s1, s2) = (cad_geom::vector::max_dimension(c0), cad_geom::vector::max_dimension(c1), cad_geom::vector::max_dimension(c2));
+    if s0 == 0.0 || s1 == 0.0 || s2 == 0.0 {
+        return zero;
+    }
+    let c0 = c0.map(|v| v / s0);
+    let c1 = c1.map(|v| v / s1);
+    let c2 = c2.map(|v| v / s2);
+    let tp = cad_geom::vector::triple_product(c0, c1, c2);
+    if !tp.is_finite() || tp == 0.0 {
+        return zero;
+    }
+    let s = tp.signum();
+    let s_min = s0.min(s1).min(s2);
+    let r0 = cad_geom::vector::scaled(cad_geom::vector::cross(c1, c2), s * (s_min / s0));
+    let r1 = cad_geom::vector::scaled(cad_geom::vector::cross(c2, c0), s * (s_min / s1));
+    let r2 = cad_geom::vector::scaled(cad_geom::vector::cross(c0, c1), s * (s_min / s2));
+    [[r0[0], r0[1], r0[2], 0.0], [r1[0], r1[1], r1[2], 0.0], [r2[0], r2[1], r2[2], 0.0], [0.0, 0.0, 0.0, 1.0]]
+}
+
+fn transform_normal(nm: &cad_geom::affine::Matrix, n: Vec3) -> Option<Vec3> {
+    let raw = cad_geom::affine::apply_point(nm, [n.x, n.y, n.z]);
+    let (_, unit) = cad_geom::vector::length_and_unit(raw)?;
+    Some(Vec3::new(unit[0], unit[1], unit[2]))
+}
+
+fn triangle_face_normal(positions: &[Vec3], t: [u32; 3]) -> Vec3 {
+    let (Some(&a), Some(&b), Some(&c)) = (positions.get(t[0] as usize), positions.get(t[1] as usize), positions.get(t[2] as usize)) else {
+        return Vec3::Z;
+    };
+    cad_geom::retained_triangle::triangle_unit_normal([a, b, c]).unwrap_or(Vec3::Z)
+}
+
+struct PrimitiveMesh {
+    positions: Vec<Vec3>,
+    tris: Vec<[u32; 3]>,
+    /// Per-vertex normals (1:1 with `positions`), when the primitive supplies a valid `NORMAL` attribute.
+    normals: Option<Vec<Vec3>>,
+}
+
+struct MaterialGroup {
+    material: Option<usize>,
+    positions: Vec<Vec3>,
+    tris: Vec<[u32; 3]>,
+    corner_normals: Vec<[Vec3; 3]>,
+}
+
 fn clean_name(s: &str) -> String {
     s.trim().chars().filter(|c| !c.is_control()).take(128).collect()
 }
@@ -760,11 +816,12 @@ impl<'d> Reader<'d, '_, '_> {
             return Ok(());
         }
         let flip = det3(bake) < 0.0;
+        let nm = normal_matrix(bake);
         // Primitives by material, in the order they first appear.
-        let mut groups: Vec<(Option<usize>, Vec<Vec3>, Vec<[u32; 3]>)> = Vec::new();
+        let mut groups: Vec<MaterialGroup> = Vec::new();
         for (k, prim) in mesh.primitives().enumerate() {
-            let tris = match self.primitive(&prim) {
-                Ok(Some(t)) => t,
+            let prim_mesh = match self.primitive(&prim) {
+                Ok(Some(m)) => m,
                 Ok(None) => continue,
                 Err(e) => {
                     self.skipped.push(format!("mesh `{base}` part {k}: {e}"));
@@ -772,43 +829,61 @@ impl<'d> Reader<'d, '_, '_> {
                 }
             };
             let material = prim.material().index();
-            let at = match groups.iter().position(|g| g.0 == material) {
+            let at = match groups.iter().position(|g| g.material == material) {
                 Some(at) => at,
                 None => {
-                    groups.push((material, Vec::new(), Vec::new()));
+                    groups.push(MaterialGroup { material, positions: Vec::new(), tris: Vec::new(), corner_normals: Vec::new() });
                     groups.len() - 1
                 }
             };
             let Some(group) = groups.get_mut(at) else { continue };
-            let offset = u32::try_from(group.1.len()).map_err(|_| IoError::Invalid("glTF mesh too large".into()))?;
-            group.1.extend(tris.0.iter().map(|p| solidcraft_doc::apply_point(bake, *p)));
-            group.2.extend(tris.1.iter().map(|t| {
-                let t = t.map(|i| i + offset);
-                if flip { [t[0], t[2], t[1]] } else { t }
-            }));
+            let offset = u32::try_from(group.positions.len()).map_err(|_| IoError::Invalid("glTF mesh too large".into()))?;
+            group.positions.extend(prim_mesh.positions.iter().map(|p| solidcraft_doc::apply_point(bake, *p)));
+            let new_tris: Vec<[u32; 3]> = prim_mesh
+                .tris
+                .iter()
+                .map(|t| {
+                    let t = t.map(|i| i + offset);
+                    if flip { [t[0], t[2], t[1]] } else { t }
+                })
+                .collect();
+            if let Some(vnorms) = &prim_mesh.normals {
+                if group.corner_normals.is_empty() && !group.tris.is_empty() {
+                    group.corner_normals.extend(group.tris.iter().map(|&t| [triangle_face_normal(&group.positions, t); 3]));
+                }
+                group.corner_normals.extend(new_tris.iter().map(|&t| {
+                    let fallback = triangle_face_normal(&group.positions, t);
+                    t.map(|c| {
+                        c.checked_sub(offset).and_then(|local| vnorms.get(local as usize)).and_then(|&n| transform_normal(&nm, n)).unwrap_or(fallback)
+                    })
+                }));
+            } else if !group.corner_normals.is_empty() {
+                group.corner_normals.extend(new_tris.iter().map(|&t| [triangle_face_normal(&group.positions, t); 3]));
+            }
+            group.tris.extend(new_tris);
         }
         let several = groups.len() > 1;
-        for (k, (material, positions, triangles)) in groups.into_iter().enumerate() {
-            if triangles.is_empty() {
+        for (k, group) in groups.into_iter().enumerate() {
+            if group.tris.is_empty() {
                 continue;
             }
-            let look = material.and_then(|m| self.doc.materials().nth(m)).map(|m| look_of(&m));
+            let look = group.material.and_then(|m| self.doc.materials().nth(m)).map(|m| look_of(&m));
             let name = if several {
                 let suffix = look.as_ref().map(|l| l.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{}", k + 1));
                 format!("{base} ({suffix})")
             } else {
                 base.clone()
             };
-            if let Err(e) = solidcraft_kernel::mesh_body(&positions, &triangles) {
+            if let Err(e) = solidcraft_kernel::mesh_body_with_normals(&group.positions, &group.tris, &group.corner_normals) {
                 self.skipped.push(format!("mesh `{name}`: {e}"));
                 continue;
             }
             self.meshes.push(MeshData {
                 name,
-                positions: positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
-                triangles: triangles.iter().flatten().copied().collect(),
+                positions: group.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: group.tris.iter().flatten().copied().collect(),
                 color: look.as_ref().map(Look::rgb),
-                corner_normals: Default::default(),
+                corner_normals: group.corner_normals.iter().flatten().flat_map(|n| [n.x, n.y, n.z]).collect(),
                 fan_diagonals: Default::default(),
             });
             self.looks.push(look);
@@ -817,9 +892,9 @@ impl<'d> Reader<'d, '_, '_> {
         Ok(())
     }
 
-    /// A primitive's vertices (file units) and triangles; `None` for points and lines.
-    #[allow(clippy::type_complexity)]
-    fn primitive(&mut self, prim: &gltf::Primitive<'_>) -> std::result::Result<Option<(Vec<Vec3>, Vec<[u32; 3]>)>, String> {
+    /// A primitive's vertices (file units), triangles, and optional per-vertex normals; `None`
+    /// for points and lines.
+    fn primitive(&mut self, prim: &gltf::Primitive<'_>) -> std::result::Result<Option<PrimitiveMesh>, String> {
         let mode = prim.mode();
         if !matches!(mode, Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan) {
             self.non_triangles += 1;
@@ -829,6 +904,16 @@ impl<'d> Reader<'d, '_, '_> {
         let raw = self.accessor(&acc, Dimensions::Vec3)?;
         let positions: Vec<Vec3> = raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect();
         let n = positions.len();
+        let normals: Option<Vec<Vec3>> = match prim.get(&gltf::Semantic::Normals) {
+            Some(nacc) => {
+                if nacc.count() != n {
+                    return Err("NORMAL accessor count does not match POSITION".into());
+                }
+                let raw = self.accessor(&nacc, Dimensions::Vec3)?;
+                Some(raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect())
+            }
+            None => None,
+        };
         let indices: Vec<u32> = match prim.indices() {
             Some(a) => {
                 if !matches!(a.data_type(), DataType::U8 | DataType::U16 | DataType::U32) {
@@ -873,11 +958,16 @@ impl<'d> Reader<'d, '_, '_> {
         // Only the vertices used.
         let mut map: HashMap<u32, u32> = HashMap::new();
         let mut used = Vec::new();
+        let mut used_normals = normals.as_ref().map(|_| Vec::new());
         for t in &mut tris {
             for i in t.iter_mut() {
                 let next = used.len() as u32;
                 *i = *map.entry(*i).or_insert_with(|| {
-                    used.push(positions.get(*i as usize).copied().unwrap_or(Vec3::ZERO));
+                    let idx = *i as usize;
+                    used.push(positions.get(idx).copied().unwrap_or(Vec3::ZERO));
+                    if let (Some(src), Some(dst)) = (normals.as_ref(), used_normals.as_mut()) {
+                        dst.push(src.get(idx).copied().unwrap_or(Vec3::ZERO));
+                    }
                     next
                 });
             }
@@ -887,7 +977,7 @@ impl<'d> Reader<'d, '_, '_> {
         if self.vertices > MAX_VERTICES || self.triangles > MAX_TRIANGLES {
             return Err(format!("more than {MAX_TRIANGLES} triangles or {MAX_VERTICES} vertices in all"));
         }
-        Ok(Some((used, tris)))
+        Ok(Some(PrimitiveMesh { positions: used, tris, normals: used_normals }))
     }
 
     /// An accessor's values (`dims` per element) as numbers; normalized integers as fractions.
