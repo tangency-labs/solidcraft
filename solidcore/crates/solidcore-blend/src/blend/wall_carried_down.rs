@@ -66,7 +66,6 @@ use crate::math::{Point3, Vec3};
 use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
-use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 /// The operation the plan's cancel polls name.
@@ -605,7 +604,7 @@ fn ground_of(k: &Kernel, b: &mut Brep, edges: &[EdgeId], tol: f64) -> Result<Opt
     let Some(&e0) = edges.first() else {
         return Ok(None);
     };
-    'candidates: for f0 in faces_of(b, e0)? {
+    'candidates: for f0 in edge::faces(b, e0, None)? {
         let Some(Support::Plane(level, _)) = support_of(b, f0)? else {
             continue;
         };
@@ -617,7 +616,7 @@ fn ground_of(k: &Kernel, b: &mut Brep, edges: &[EdgeId], tol: f64) -> Result<Opt
         };
         let mut sides = Vec::new();
         for &e in edges {
-            let faces = faces_of(b, e)?;
+            let faces = edge::faces(b, e, None)?;
             let &[first, second] = faces.as_slice() else {
                 continue 'candidates;
             };
@@ -858,7 +857,7 @@ fn tangent_end(
         if g == e || picked.contains(&g) {
             continue;
         }
-        let faces = faces_of(b, g)?;
+        let faces = edge::faces(b, g, None)?;
         let Some(&wall) = faces.iter().find(|&&f| f != top) else {
             continue;
         };
@@ -1079,7 +1078,7 @@ fn goes_on(
         if g == e || picked.contains(&g) {
             continue;
         }
-        let faces = faces_of(b, g)?;
+        let faces = edge::faces(b, g, None)?;
         let Some(&side) = faces.iter().find(|&&f| f != top) else {
             continue;
         };
@@ -1164,23 +1163,6 @@ fn outward_at(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId, t: f64) -> Result<
 fn outward_of(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId) -> Result<Option<Vec3>> {
     let t = b.edge(e)?.interval.evaluate(0.5);
     outward_at(k, b, e, f, t)
-}
-
-/// The faces of edge `e`'s edge uses.
-fn faces_of(b: &Brep, e: EdgeId) -> Result<Vec<FaceId>> {
-    let mut faces = Vec::new();
-    for u in b.edge(e)?.edgeuses.clone() {
-        let face = match eu1::faceuse(b, u)? {
-            Some(fu) => b.faceuse(fu)?.face,
-            None => None,
-        };
-        if let Some(f) = face {
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-    }
-    Ok(faces)
 }
 
 #[cfg(test)]

@@ -246,23 +246,6 @@ fn section_of(ball: f64, lift: f64, rim: f64, foot: [f64; 2]) -> Option<Vec<[f64
     Some(section)
 }
 
-/// The faces of edge `e`'s edge uses.
-fn faces_of(b: &Brep, e: EdgeId) -> Result<Vec<FaceId>> {
-    let mut faces = Vec::new();
-    for u in b.edge(e)?.edgeuses.clone() {
-        let face = match eu1::faceuse(b, u)? {
-            Some(fu) => b.faceuse(fu)?.face,
-            None => None,
-        };
-        if let Some(f) = face {
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-    }
-    Ok(faces)
-}
-
 /// The edges of planar face `plane`'s loops: `Some` only where it has one loop, each of whose
 /// edges is a real one.
 fn one_loop(b: &Brep, plane: FaceId) -> Result<Option<Vec<EdgeId>>> {
@@ -292,7 +275,7 @@ pub fn flat_face(b: &Brep, edges: &[EdgeId]) -> Result<Option<(FaceId, Vec<EdgeI
     let Some(&first) = edges.first() else {
         return Ok(None);
     };
-    for f in faces_of(b, first)? {
+    for f in edge::faces(b, first, None)? {
         if !matches!(support_of(b, f)?, Some(Support::Plane(..))) {
             continue;
         }

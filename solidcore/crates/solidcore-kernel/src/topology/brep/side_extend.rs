@@ -26,6 +26,7 @@ use crate::topology::brep::p4::stitch_faces;
 use crate::topology::brep::sheet::face_on;
 use crate::topology::brep::trim_extend::{build_into, grown, Built, Move};
 use crate::topology::brep::validation::{check_brep_with_keys, CheckLevel};
+use crate::topology::edge;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p4::edges as face_edges;
 use crate::topology::loopuse::notify_ref;
@@ -61,19 +62,6 @@ fn near(b: &Brep) -> f64 {
 /// Whether `p` lies on edge `e` of `b` within `on`.
 pub fn on_edge(k: &Kernel, b: &Brep, e: EdgeId, p: Point3, on: f64) -> bool {
     edge_closest_point(k, b, e, p).is_ok_and(|c| c.closest.distance <= on)
-}
-
-/// The faces edge `e` bounds, each once.
-pub fn faces_of(b: &Brep, e: EdgeId) -> Result<Vec<FaceId>> {
-    let mut out = Vec::new();
-    for eu in crate::topology::edge::edgeuses(b, e, None, None)? {
-        if let Some(f) = crate::topology::edgeuse::p1::face(b, eu)? {
-            if !out.contains(&f) {
-                out.push(f);
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Whether face `f` is on a surface that reaches past its trims (a plane).
@@ -146,7 +134,7 @@ fn curved_of(b: &Brep, f: FaceId, e: EdgeId, on: f64) -> Result<(FaceId, EdgeId)
         if seam == e {
             continue;
         }
-        for g in faces_of(b, seam)? {
+        for g in edge::faces(b, seam, None)? {
             if g == f || is_plane(b, g)? || !shares(ends(b, seam)?) {
                 continue;
             }
@@ -260,7 +248,10 @@ pub fn extended_side(
         let Some(seam) = side_edge(k, b, &surf, &dom, t, &c_edges, on)? else {
             continue;
         };
-        let others: Vec<FaceId> = faces_of(b, seam)?.into_iter().filter(|&g| g != c).collect();
+        let others: Vec<FaceId> = edge::faces(b, seam, None)?
+            .into_iter()
+            .filter(|&g| g != c)
+            .collect();
         let leg = match others.as_slice() {
             [] => continue,
             [g] => *g,

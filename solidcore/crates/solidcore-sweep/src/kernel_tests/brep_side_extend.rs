@@ -11,9 +11,9 @@ use crate::sweep::api_surfaces::create_skin_primitive;
 use crate::topology::brep::p1::edges as brep_edges;
 use crate::topology::brep::p1::faces as brep_faces;
 use crate::topology::brep::side_extend::extended_side;
-use crate::topology::brep::side_extend::faces_of;
 use crate::topology::brep::side_extend::is_plane;
 use crate::topology::brep::side_extend::on_edge;
+use crate::topology::edge;
 use crate::topology::Brep;
 use crate::topology::EdgeId;
 
@@ -83,7 +83,7 @@ fn the_whole_top_rises_from_the_arc_or_a_leg() {
         let mut k = Kernel::default();
         let b = legs_arch(&mut k);
         let e = edge_through(&k, &b, through);
-        let f = faces_of(&b, e).unwrap()[0];
+        let f = edge::faces(&b, e, None).unwrap()[0];
         let out = extended_side(&mut k, &b, f, e, Continuity::Natural, 5.0)
             .unwrap_or_else(|err| panic!("{through:?}: {err:?}"))
             .unwrap_or_else(|| panic!("{through:?}: no extension"));
@@ -128,7 +128,7 @@ fn a_legs_outer_edge_is_refused() {
     let mut k = Kernel::default();
     let b = legs_arch(&mut k);
     let e = edge_through(&k, &b, [5.0, -5.0, 5.0]);
-    let f = faces_of(&b, e).unwrap()[0];
+    let f = edge::faces(&b, e, None).unwrap()[0];
     assert!(matches!(
         extended_side(&mut k, &b, f, e, Continuity::Natural, 5.0),
         Err(SolidError::Unsupported { .. })

@@ -1097,7 +1097,7 @@ pub fn walk_chain(
     b: &crate::topology::Brep,
     chain: &[crate::topology::EdgeId],
 ) -> Result<Walk> {
-    use crate::topology::{edge, edgeuse::p1 as eu};
+    use crate::topology::edge;
     if chain.is_empty() {
         return Err(frames_invalid("an empty chain"));
     }
@@ -1139,25 +1139,14 @@ pub fn walk_chain(
         });
     }
     // the faces every chain edge bounds
-    let faces_of = |e| -> Result<Vec<crate::topology::FaceId>> {
-        let mut out = Vec::new();
-        for u in edge::edgeuses(b, e, None, None)? {
-            if let Some(f) = eu::face(b, u)? {
-                if !out.contains(&f) {
-                    out.push(f);
-                }
-            }
-        }
-        Ok(out)
-    };
     let first = runs
         .first()
         .ok_or_else(|| frames_invalid("an empty chain"))?;
     let middle_t = first.ivl.evaluate(0.5);
     let middle = first.curve.evaluate_point(k, middle_t)?;
-    let mut faces = faces_of(first.edge)?;
+    let mut faces = edge::faces(b, first.edge, None)?;
     for run in runs.iter().skip(1) {
-        let theirs = faces_of(run.edge)?;
+        let theirs = edge::faces(b, run.edge, None)?;
         faces.retain(|f| theirs.contains(f));
     }
     let first_middle = (first.edge, middle_t);
