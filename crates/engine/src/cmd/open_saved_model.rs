@@ -1404,7 +1404,8 @@ fn restore_shifted_body_names(s: &mut Session, saved: &SavedModel, saved_state: 
             }
         }
         let before_state = s.model.state_before(f_id);
-        let mut feature_displaced: Vec<String> = Vec::new();
+        // Reserve non-conflicting unmatched outputs before allocating fresh names for displaced
+        // ones, so a displaced body never steals a sibling output's free name.
         for ((slot, matched), nb) in desired.iter_mut().zip(&matched_was).zip(&now_made) {
             if matched.is_some() {
                 continue;
@@ -1412,16 +1413,21 @@ fn restore_shifted_body_names(s: &mut Session, saved: &SavedModel, saved_state: 
             let keep_own = (unmatched_was_names.contains(nb.name.as_str()) || !all_saved_names.contains(&nb.name))
                 && !chosen.contains(&nb.name)
                 && before_state.body(&nb.name).is_none();
-            let name = if keep_own {
-                nb.name.clone()
-            } else {
-                let taken = |c: &str| used_names.contains(c) || chosen.contains(c) || before_state.body(c).is_some();
-                let fresh = allocate_fresh_body_name(&nb.name, taken);
-                feature_displaced.push(fresh.clone());
-                fresh
-            };
-            chosen.insert(name.clone());
-            *slot = name;
+            if keep_own {
+                chosen.insert(nb.name.clone());
+                *slot = nb.name.clone();
+            }
+        }
+        let mut feature_displaced: Vec<String> = Vec::new();
+        for ((slot, matched), nb) in desired.iter_mut().zip(&matched_was).zip(&now_made) {
+            if matched.is_some() || !slot.is_empty() {
+                continue;
+            }
+            let taken = |c: &str| used_names.contains(c) || chosen.contains(c) || before_state.body(c).is_some();
+            let fresh = allocate_fresh_body_name(&nb.name, taken);
+            feature_displaced.push(fresh.clone());
+            chosen.insert(fresh.clone());
+            *slot = fresh;
         }
         if now_made.iter().zip(&desired).all(|(nb, want)| nb.name == *want) {
             continue;
@@ -1437,9 +1443,13 @@ fn restore_shifted_body_names(s: &mut Session, saved: &SavedModel, saved_state: 
                 .pattern_pins(&desired, &left_out, layout.as_ref())
                 .map_or_else(|| f_mut.body_name_slots_left_out(desired.len(), &left_out), |(_, slots)| slots);
             let old_req_set: BTreeSet<&str> = old_requested.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
-            for ((slot, name), matched) in slots.iter().zip(&desired).zip(&matched_was) {
-                if matched.is_some() && old_req_set.contains(name.as_str()) {
-                    f_mut.set_requested_body_name(*slot, name);
+            for (((slot, name), matched), nb) in slots.iter().zip(&desired).zip(&matched_was).zip(&now_made) {
+                if matched.is_some() {
+                    if old_req_set.contains(name.as_str()) {
+                        f_mut.set_requested_body_name(*slot, name);
+                    } else if nb.name != *name {
+                        f_mut.set_requested_body_name(*slot, "");
+                    }
                 } else if feature_displaced.iter().any(|d| d == name) {
                     f_mut.set_requested_body_name(*slot, "");
                 }
