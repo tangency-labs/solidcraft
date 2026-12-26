@@ -231,9 +231,11 @@ the construction, not a quantity to cover (§8).
 
 A body a stitch produced is checked under `ValidityScope::Stitched` (`check_brep_scoped`, used by the
 stitch's result check only). The rule for every body is unchanged: vertex/edge and vertex/face gaps within
-half the vertex tolerance, the edge/face gap within the edge tolerance. A stitch closes a gap by giving the
-glued entity the tolerance that covers it, so a gap may exceed those and still lie inside the two zones it
-spans. The scoped check takes such a gap, up to τ_v + τ_e (vertex/edge), τ_v + τ_f (vertex/face) or
+half the vertex tolerance, the edge/face gap within the edge tolerance. An update leaves a vertex at exactly
+twice the gap it measured, so a check also takes the rounding of measuring that gap again: 64 roundings of
+1 + the vertex's largest coordinate, and never past the whole tolerance (`checked_half`,
+`assert_valid/brep.rs`). A stitch closes a gap by giving the glued entity the tolerance that covers it, so
+a gap may exceed those and still lie inside the two zones it spans. The scoped check takes such a gap, up to τ_v + τ_e (vertex/edge), τ_v + τ_f (vertex/face) or
 τ_e + τ_f (edge/face), only where the tolerance ball that covers it provably reaches no topology it does
 not bound: the vertex ball by the clearance proof of Test #82 (`vertex_ball_reaches`), the edge tube by
 boxes over pairs of curve and surface pieces against every face and edge not incident to the edge or its
