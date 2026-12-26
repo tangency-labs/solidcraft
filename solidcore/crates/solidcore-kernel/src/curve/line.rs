@@ -2235,9 +2235,9 @@ impl Line {
     }
 
     /// Refreshes the analytic data from the NURB after the NURB was edited
-    /// (`RefreshAnalytics`): domain = NURB domain, point and unit vector from the NURB
-    /// end points (in reverse when `inside_out`), scale = chord / domain length (`1`
-    /// when below `SM_EFF_ZERO`).
+    /// (`RefreshAnalytics`). The point and unit vector come from the NURB endpoints,
+    /// in reverse order when `inside_out`. The STEP interval keeps the NURB interval's
+    /// length and starts at zero when a distant origin would lose endpoint precision.
     ///
     /// # Errors
     ///
@@ -2253,23 +2253,44 @@ impl Line {
             Err(_) => (Vec3::UNDEF, Vec3::UNDEF),
         };
 
-        // switch on m_bInsideOut
-        if self.inside_out {
-            self.vector = start - end;
-            self.scale = self.vector.length() / self.anal_domain.length();
-            if self.scale < EFF_ZERO {
-                self.scale = 1.0;
-            }
-            self.vector = self.vector.unitize_or_z();
-            self.point = end - self.vector * self.scale * self.anal_domain.min();
+        let (anchor, opposite) = if self.inside_out {
+            (end, start)
         } else {
-            self.vector = end - start;
-            self.scale = self.vector.length() / self.anal_domain.length();
-            if self.scale < EFF_ZERO {
-                self.scale = 1.0;
+            (start, end)
+        };
+        let chord = opposite - anchor;
+        let chord_len = chord.length();
+        let domain = self.anal_domain;
+        let domain_len = domain.length();
+        let scale = chord_len / domain_len;
+        self.scale = if scale < EFF_ZERO { 1.0 } else { scale };
+        self.vector = chord.unitize_or_z();
+        self.point = anchor - self.vector * self.scale * domain.min();
+
+        if domain.min() != 0.0
+            && domain.is_bounded()
+            && !is_zero(domain_len)
+            && scale.is_finite()
+            && scale >= EFF_ZERO
+        {
+            // A distant STEP origin can cancel endpoint digits. Bound both ends as in
+            // join_with, using the arithmetic of both line evaluators. Re-anchoring
+            // the STEP interval leaves the NURB knots and its endpoint edit intact.
+            let coord_scale = anchor
+                .max_dimension()
+                .max(opposite.max_dimension())
+                .max(chord_len)
+                .max(1.0);
+            let endpoint_round = gamma(64) * coord_scale;
+            let matches = |t, end| {
+                rescaled_distance(self.evaluate_step_point(t), end) <= endpoint_round
+                    && rescaled_distance(self.point + t * self.scale * self.vector, end)
+                        <= endpoint_round
+            };
+            if !(matches(domain.min(), anchor) && matches(domain.max(), opposite)) {
+                self.anal_domain = Extent1d::from_min_max(0.0, domain_len);
+                self.point = anchor;
             }
-            self.vector = self.vector.unitize_or_z();
-            self.point = start - self.vector * self.scale * self.anal_domain.min();
         }
         Ok(())
     }
