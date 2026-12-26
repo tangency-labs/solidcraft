@@ -308,6 +308,20 @@ fn errors_come_first_and_a_long_list_is_cut() {
     let shown = shown_row(&h.app, &report(&h).groups[Group::Errors as usize][0], true);
     assert_eq!((shown.value.as_str(), shown.help.as_str()), ("Open edge", "Has a face on one side only"));
 
+    // The next answer's list starts at its top, wherever this one was scrolled to.
+    let first = || (scenario::rect_of("dialog:row:errors:0").unwrap(), scenario::rect_of("dialog:list:check_body").unwrap());
+    let over = first().0.center();
+    h.call("ui.scroll", json!({"x": over.x, "y": over.y, "delta": -300}));
+    h.frames(60);
+    let (row, list) = first();
+    assert!(row.bottom() < list.top(), "{row:?} is scrolled out of {list:?}");
+    if let Some(Kind::CheckBody(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        c.report.as_mut().unwrap().started += 1.0;
+    }
+    h.frames(3);
+    let (row, list) = first();
+    assert!(list.contains_rect(row), "{row:?} is in {list:?}");
+
     // The first click scrolls to the button.
     press(&mut h, COPY);
     let mut copied = tap(&mut h, COPY);

@@ -173,7 +173,9 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             });
         }
         Control::Results { id, columns, groups } => results(ui, id, columns, groups, None),
-        Control::PickedResults { id, columns, groups, selected, clicked } => results(ui, id, columns, groups, Some((selected, clicked))),
+        Control::PickedResults { id, answer, columns, groups, selected, clicked } => {
+            ui.push_id(answer, |ui| results(ui, id, columns, groups, Some((selected, clicked))));
+        }
         Control::FocusedExpression { id, label, value, select_all } => {
             return ui_kit::row(ui, label, |ui| {
                 let editor = egui::Id::unique(id);

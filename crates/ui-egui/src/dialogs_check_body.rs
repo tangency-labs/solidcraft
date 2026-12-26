@@ -149,7 +149,6 @@ struct Run {
     shared: Arc<Shared>,
     progress: Arc<Progress>,
     page: Mutex<Option<Page>>,
-    started: f64,
 }
 
 impl Drop for Run {
@@ -160,7 +159,7 @@ impl Drop for Run {
 
 impl std::fmt::Debug for Run {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Run").field("shared", &self.shared).field("started", &self.started).finish_non_exhaustive()
+        f.debug_struct("Run").field("shared", &self.shared).finish_non_exhaustive()
     }
 }
 
@@ -174,6 +173,8 @@ struct Report {
     /// The bodies as they were placed: a finding's point is one of these.
     world: Weak<ModelState>,
     names: Vec<String>,
+    /// When it began, which also tells its list from the one before.
+    started: f64,
     /// While it runs.
     run: Option<Arc<Run>>,
     /// How many bodies were answered.
@@ -302,7 +303,8 @@ fn begin(app: &SolveApp, of: &[Sel], text: &str, tiny: f64, names: Vec<String>) 
         design: Arc::downgrade(&app.session.doc),
         world: Arc::downgrade(&crate::open_meshing::session_world(&app.session)),
         names,
-        run: Some(Arc::new(Run { shared, progress, page: Mutex::new(page), started: crate::now_ms() })),
+        started: crate::now_ms(),
+        run: Some(Arc::new(Run { shared, progress, page: Mutex::new(page) })),
         answered: 0,
         groups: Default::default(),
         errors: 0,
@@ -480,7 +482,7 @@ fn reason(why: &str) -> String {
 /// The answer in one line, or how far the check is.
 fn answer_rows(host: &mut impl ToolBody, report: &Report) {
     if let Some(run) = &report.run {
-        let seconds = format!("{:.0}", ((crate::now_ms() - run.started) / 1000.0).floor().max(0.0));
+        let seconds = format!("{:.0}", ((crate::now_ms() - report.started) / 1000.0).floor().max(0.0));
         let text = if run.progress.is_cancelled() {
             tr!("operations.cancelling").to_owned()
         } else if report.names.len() > 1 {
@@ -560,7 +562,9 @@ fn list(app: &mut SolveApp, host: &mut impl ToolBody, report: &mut Report) {
     let selected = report.row.and_then(|(group, row)| Some((places.iter().position(|p| *p == group)?, row)));
     let mut clicked = None;
     let columns = [tr!("check_body.place"), tr!("check_body.found")];
-    host.show([Field::control("check_body_list", Control::PickedResults { id: "check_body", columns, groups, selected, clicked: &mut clicked })]);
+    let answer = report.started.to_bits();
+    let control = Control::PickedResults { id: "check_body", answer, columns, groups, selected, clicked: &mut clicked };
+    host.show([Field::control("check_body_list", control)]);
     if let Some((group, row)) = clicked
         && let Some(place) = places.get(group)
     {

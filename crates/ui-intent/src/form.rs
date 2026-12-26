@@ -787,9 +787,10 @@ pub enum Control<'a> {
         groups: Vec<ResultGroup>,
     },
     /// [`Control::Results`] whose rows are clicked: each row is named by its group and its place in
-    /// it, both from 0.
+    /// it, both from 0. A list with another `answer` starts at its top.
     PickedResults {
         id: &'a str,
+        answer: u64,
         columns: [&'a str; 2],
         groups: Vec<ResultGroup>,
         selected: Option<(usize, usize)>,
