@@ -7255,7 +7255,11 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
-            // The quit waits for its answer, clean view or not.
+            // Quitting waits for an export, then for its answer, clean view or not. The operations
+            // panel is in the clean view too; the card is there for when it can't show the export.
+            if self.quit_waits_for_export() {
+                file_load::show(self, ui.ctx());
+            }
             update::at_quit::show(self, ui.ctx());
             return;
         }
@@ -7407,15 +7411,17 @@ impl SolveApp {
     }
 
     /// A close nobody chose: the system is stopping, or the graphics device is lost for good.
-    /// It doesn't wait for an export, since unsaved changes have to be kept while there is time.
+    /// It doesn't wait for an export, since unsaved changes have to be kept while there is time,
+    /// nor for an answer about the background programs still at work (`update::at_quit`).
     pub fn force_close(&mut self) {
         self.quit_requested = true;
         self.close_forced = true;
+        update::at_quit::system_quit(self);
     }
 
     /// Quitting the person chose waits for an export still to be written. A close the host forces
     /// doesn't, also one that comes while a chosen quit is waiting.
-    fn quit_waits_for_export(&self) -> bool {
+    pub(crate) fn quit_waits_for_export(&self) -> bool {
         self.quit_requested && self.docs.quit_chosen && !self.close_forced && self.file_load.exporting(self.docs.current_tab())
     }
 
