@@ -3083,7 +3083,8 @@ impl Dialog {
     /// centre as a vertex (`circle_centre_pick`).
     pub(crate) fn edge_is_centre(&self, inp: &SelInput) -> bool {
         !inp.is_axis()
-            && (matches!(self.kind, Kind::Move { .. }) || (matches!(self.kind, Kind::Construct { .. }) && inp.accept & selection::VERTICES != 0))
+            && (matches!(self.kind, Kind::Move { .. })
+                || (matches!(self.kind, Kind::Construct { .. } | Kind::OffsetPlane { .. }) && inp.accept & selection::VERTICES != 0))
     }
 
     /// Does the active input pick component occurrences rather than bodies?
@@ -3425,7 +3426,7 @@ impl Dialog {
         if places {
             return snap?.place_at(centre);
         }
-        Some(if matches!(self.kind, Kind::Construct { .. }) {
+        Some(if matches!(self.kind, Kind::Construct { .. } | Kind::OffsetPlane { .. }) {
             Sel::Edge { body: body.clone(), index: *index, point: *mid }
         } else {
             Sel::Vertex { body: body.clone(), point: centre }
