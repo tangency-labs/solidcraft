@@ -1229,7 +1229,8 @@ fn plane_normal(kernel: &Kernel, body: &Brep, f: FaceId) -> Result<Option<Vec3>>
 /// Two walls whose nearest point is one, on their common edge, leave a mitre beyond the arc about
 /// it. Between two planes the mitre ends on their offsets, so a point `clear` or more behind
 /// either plane is past it and is kept: over a slot, most of the hollow has its nearest point on
-/// an edge of the slot.
+/// an edge of the slot. A point behind neither plane has the edge's convex side to it, as past a
+/// corner where two slots meet, and no mitre lies there: it is kept too.
 fn clear_of_walls(
     kernel: &mut Kernel,
     body: &mut Brep,
@@ -1261,7 +1262,7 @@ fn clear_of_walls(
                     || other.distance(foot) > margin
                     || depth
                         .zip(other_depth)
-                        .is_some_and(|(a, b)| a.max(b) >= clear)
+                        .is_some_and(|(a, b)| a.max(b) >= clear || a.max(b) <= 0.0)
             };
             if near.distance >= clear && feet.iter().all(apart) {
                 feet.push((g, foot, depth));

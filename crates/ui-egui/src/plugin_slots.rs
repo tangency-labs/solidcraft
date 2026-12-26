@@ -521,10 +521,13 @@ pub(crate) fn restore_group_indices(out: &mut crate::ribbon::Out, builtin: usize
     }
 }
 
+/// Takes the running scan's result once its worker has ended: the worker asks for a frame after it
+/// sends the result, and that request must not come later, into frames a test counts.
 #[cfg(test)]
 pub(crate) fn wait_for_discovery(app: &mut SolveApp) {
     if let Some(rx) = app.plugin_slots.discovery.take() {
         discovered(app, rx.recv().unwrap());
+        assert!(rx.recv().is_err(), "a scan sends one result");
     }
 }
 
