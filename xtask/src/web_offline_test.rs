@@ -45,7 +45,8 @@
 //!
 //! Last, the page's own loading screen, with a wasm whose download breaks off halfway: twice, and
 //! the page puts the file together from the next download; every time, and it says so and offers
-//! **Try again**, which starts it once the network is back.
+//! **Try again**, which starts it once the network is back; and once with the file then gone from the
+//! server, and it says that instead.
 //!
 //! The site is a small stand-in app (default) or a real web build (`--site dist/web`, after
 //! `trunk build --release`); a real build must hold the `sw.js` and `build.json` the generator
@@ -1263,12 +1264,29 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     let t = Instant::now();
     cdp.call("Page.navigate", json!({ "url": format!("http://127.0.0.1:{}{PREFIX}?broken=all", server.port) }))?;
     wait_for(&mut cdp, LOADING_STATE_JS, "the loading screen gives up and offers Try again", |s| {
-        s["search"] == "?broken=all" && s["retry"] == true && s["text"].as_str().is_some_and(|text| text.contains("failed to start"))
+        s["search"] == "?broken=all"
+            && s["retry"] == true
+            && s["text"].as_str().is_some_and(|text| text.contains("failed to start: the download broke off"))
     })?;
-    server.set(Mode::Serve(broken));
+    server.set(Mode::Serve(broken.clone()));
     cdp.eval("document.getElementById('solidcraft_retry').click()")?;
     wait_for(&mut cdp, LOADING_STATE_JS, "Try again starts it", |s| s["whole"] == true && s["retry"] == false)?;
     step("it breaks off every time: the page says so, and Try again starts it", t.elapsed());
+
+    let gone = work.0.join("gone");
+    loading_page(root, &gone)?;
+    std::fs::remove_file(gone.join(BREAKING_WASM)).map_err(|e| format!("{BREAKING_WASM}: {e}"))?;
+    server.set(Mode::Breaks(broken, Arc::new(AtomicUsize::new(usize::MAX))));
+    let t = Instant::now();
+    cdp.call("Page.navigate", json!({ "url": format!("http://127.0.0.1:{}{PREFIX}?broken=gone", server.port) }))?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "the loading screen says that it tries again", |s| {
+        s["search"] == "?broken=gone" && s["text"].as_str().is_some_and(|text| text.contains("Trying again"))
+    })?;
+    server.set(Mode::Serve(gone));
+    wait_for(&mut cdp, LOADING_STATE_JS, "the loading screen says what the server answered", |s| {
+        s["search"] == "?broken=gone" && s["retry"] == true && s["text"].as_str().is_some_and(|text| text.contains("the server answered 404"))
+    })?;
+    step("it breaks off and is then gone from the server: the page says what the server answered", t.elapsed());
     println!("web-offline-test: passed");
     Ok(())
 }

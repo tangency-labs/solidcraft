@@ -147,6 +147,10 @@
       const inner = window.fetch, mb = (n) => (n / 1e6).toFixed(1), pauses = [1000, 3000, 8000];
       // `size`: the bytes the app has; `got`: those of the download now running.
       let size = 0, got = 0, total = 0, done = false, drawn = false, failed = false, broken = false, waiting = false;
+      // Why the last download ended, for the message when no pause is left: the network's own errors
+      // read differently in each browser, so only `told` ones are shown as they are.
+      let why = "";
+      const told = (message) => Object.assign(new Error(message), { told: true });
       const draw = () => {
         drawn = false;
         if (!text.isConnected || failed) return;
@@ -172,6 +176,7 @@
         const again = async (error) => {
           for (;;) {
             broken = true;
+            why = error && error.told ? error.message : "the download broke off. Check your connection";
             const pause = pauses.shift();
             if (pause === undefined) throw error;
             waiting = true;
@@ -179,7 +184,7 @@
             await new Promise((resolve) => setTimeout(resolve, pause));
             try {
               const response = await inner(...args);
-              if (!response.ok || !response.body) throw new Error(`the server answered ${response.status}`);
+              if (!response.ok || !response.body) throw told(`the server answered ${response.status}`);
               waiting = false;
               got = 0;
               show();
@@ -198,12 +203,12 @@
                 let part;
                 try {
                   part = await reader.read();
-                  if (part.done && got < size) throw new Error("the file on the server changed");
+                  if (part.done && got < size) throw told("the file on the server changed");
                 } catch (e) {
                   reader = (await again(e)).body.getReader();
                   continue;
                 }
-                if (part.done) { done = true; show(); return controller.close(); }
+                if (part.done) { done = true; broken = false; show(); return controller.close(); }
                 const had = size - got;
                 got += part.value.byteLength;
                 show();
@@ -228,8 +233,8 @@
         if (window.wasmBindings || !text.isConnected || failed) return;
         failed = true;
         bar.hidden = true;
-        const why = broken ? "the download broke off. Check your connection" : String(error && error.message ? error.message : error).replace(/\.+$/, "");
-        text.textContent = `SolidCraft failed to start: ${why}.`;
+        const said = broken ? why : String(error && error.message ? error.message : error).replace(/\.+$/, "");
+        text.textContent = `SolidCraft failed to start: ${said}.`;
         retry.hidden = false;
       };
       addEventListener("error", (e) => fail(e.error || e.message));
