@@ -6244,9 +6244,7 @@ impl Renderer {
             }
         };
         if phase == Phase::AfterSeeThrough {
-            pass.set_bind_group(1, &res.access_bind, &[]);
-            pass.set_bind_group(2, &res.ao.maps.bind, &[]);
-            Self::draw_over(res, pass, sk, h, pv, m, moving, &tris, &lines);
+            Self::draw_over(res, pass, sk, h, pv, m, moving, &tris, &lines, tally);
             return;
         }
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
@@ -6278,43 +6276,6 @@ impl Renderer {
                 b.draw_instanced(pass, InstanceLook::Opaque, counting, smooth, flat, tally);
                 if counting {
                     b.draw_instanced(pass, InstanceLook::Glass, true, smooth, flat, tally);
-                }
-            };
-        // Whole highlighted bodies: the model's own evaluated plan triangles, drawn again in a
-        // highlight colour (the pipeline adds or replaces the vertex colour).
-        let tinted = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, plans: &[Arc<dyn cad_mesh::DisplayPlan>]| {
-            for plan in plans {
-                let address = Arc::as_ptr(plan).cast::<()>() as usize;
-                for d in &m.planned {
-                    let Some(part) = d.part_of(address) else { continue };
-                    pass.set_pipeline(p);
-                    pass.set_vertex_buffer(0, d.mesh.vertices.slice(..));
-                    pass.set_vertex_buffer(1, d.colors.slice(..));
-                    pass.set_index_buffer(d.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(part.indices.clone(), 0, 0..1);
-                }
-            }
-        };
-        // Whole highlighted bodies the model builds on the CPU: their runs of a block's vertex
-        // buffer (a block too large for one vertex buffer has its highlight skipped).
-        let tinted_blocks = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, refs: &[BlockTris]| {
-            for r in refs {
-                let Some(block) = m.blocks.get(&r.block) else { continue };
-                let Some(vertices) = &block.vertices else { continue };
-                pass.set_pipeline(p);
-                pass.set_vertex_buffer(0, vertices.slice(..));
-                for run in &r.tris {
-                    pass.draw(run.clone(), 0..1);
-                    tally.triangles(run.len() as u32, 1);
-                }
-            }
-        };
-        // Whole highlighted bodies the model draws as placements of shared triangles: the same
-        // placements, with the highlight colour on each.
-        let tinted_instanced =
-            |pass: &mut wgpu::RenderPass<'static>, smooth: &wgpu::RenderPipeline, flat: &wgpu::RenderPipeline, list: &[InstancedDraw]| {
-                for d in list.iter().filter(|d| d.look == InstanceLook::Opaque) {
-                    d.draw(pass, smooth, flat, tally);
                 }
             };
         let sectioned = cb.clip[0][..3].iter().map(|c| c * c).sum::<f32>() > 0.25;
@@ -6417,54 +6378,6 @@ impl Renderer {
         in_moving(pass, &|pass, mv| tris(pass, &res.pbr, &mv.pbr));
         block_class(pass, &res.pbr_palette, TriClass::Pbr);
         m.draw_instanced(pass, InstanceLook::Pbr, false, &res.pbr_instanced, &res.pbr_instanced, tally);
-        // Whole-body tints first, so a face or an edge highlighted over the body (in `h.tris`
-        // and `h.lines`) keeps its own colour, as it did when the body's triangles were built
-        // into the same list before them.
-        // The model's own data (blocks, plans, instanced meshes) uses the model palette; the
-        // highlight scene's own geometry uses the highlight palette.
-        tinted(pass, &res.tri_hl_hover, &h.hover_planned);
-        tinted(pass, &res.tri_hl_selected, &h.selected_planned);
-        tinted_blocks(pass, &res.tri_hl_hover_built, &h.hover_blocks);
-        tinted_blocks(pass, &res.tri_hl_selected_built, &h.selected_blocks);
-        pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
-        tinted_instanced(pass, &res.tri_hl_instanced, &res.tri_hl_instanced_flat, &h.hover_instanced);
-        tinted_instanced(pass, &res.tri_hl_instanced, &res.tri_hl_instanced_flat, &h.selected_instanced);
-        // Whole faded or see-through bodies: the model's block vertices, in this palette.
-        for r in &h.recoloured {
-            let Some(block) = m.blocks.get(&r.block) else { continue };
-            let Some(vertices) = &block.vertices else { continue };
-            pass.set_pipeline(&res.tri_hl);
-            pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.draw(r.vertices.clone(), 0..1);
-            tally.triangles(r.vertices.len() as u32, 1);
-        }
-        // Whole lit bodies the highlight evaluates from their plans itself (the model draws no
-        // faces of them to draw again: Wireframe). With the other whole bodies, before the
-        // copied triangles: a face lit over the body keeps its own colour, as above. A whole body
-        // still copied (no plan, or a plan too large for one batch) now comes after an evaluated
-        // one it overlaps, where the old copy order could put it before.
-        for d in &h.planned {
-            pass.set_pipeline(&res.tri_hl_planned);
-            pass.set_vertex_buffer(0, d.mesh.vertices.slice(..));
-            pass.set_vertex_buffer(1, d.colors.slice(..));
-            pass.set_index_buffer(d.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..d.mesh.index_count, 0, 0..1);
-            tally.triangles(d.mesh.index_count, 1);
-        }
-        // The highlight's own feedback triangles: its blocks' (kept while it is unchanged), then
-        // the loose ones.
-        for key in &h.block_order {
-            if let Some(block) = h.blocks.get(key).filter(|b| b.class(TriClass::Opaque).is_some()) {
-                pass.set_pipeline(&res.tri_hl);
-                block.draw(pass, TriClass::Opaque, tally);
-            }
-        }
-        tinted_instanced(pass, &res.tri_hl_instanced, &res.tri_hl_instanced_flat, &h.selected_face_instanced);
-        tris(pass, &res.tri_hl, &h.tris);
-        // Hovered faces of opaque bodies: their own colour and finish, tinted as a whole hovered
-        // body is.
-        tris(pass, &res.tri_hl_hover_built, &h.hover_faces);
-        tinted_instanced(pass, &res.tri_hl_hover_instanced, &res.tri_hl_hover_instanced_flat, &h.hover_face_instanced);
         // Hidden edges before the visible ones, so a visible edge is drawn over them. An edge
         // within a pixel of a nearer face's outline (a face seen edge on beside it) is hidden
         // under part of its own width; drawn after, its light hidden copy covered the visible
@@ -6506,27 +6419,9 @@ impl Renderer {
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         lines(pass, &res.line, &sk.lines);
         lines(pass, &res.ink, &sk.ink);
-        pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
-        // Whole bodies' edges first, so an edge or a face's outline lit over them keeps its own.
-        lit_lines(pass, &res.line_lit, &m.blocks, &h.lit_edges, |e| e.halo, tally);
-        lit_lines(pass, &res.line_lit, &m.blocks, &h.lit_edges, |e| e.core, tally);
-        if let (Some(e), Some(p)) = (&h.lit_shared_edges, &res.edge_pipes) {
-            e.draw(pass, &p.lit_a, tally);
-            e.draw(pass, &p.lit_b, tally);
-        }
-        lines(pass, &res.ink, &h.ink);
-        // Blend subpixel coverage after both opaque ink batches. A closer thin stroke then
-        // shows the depth-tested color beneath it, regardless of which stroke was submitted first.
         if let Some(ink_fractional) = &res.ink_fractional {
-            if sk.ink.is_some() {
-                pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
-                lines(pass, ink_fractional, &sk.ink);
-                pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
-            }
-            lines(pass, ink_fractional, &h.ink);
+            lines(pass, ink_fractional, &sk.ink);
         }
-        lines(pass, &res.line, &h.lines);
-        lines(pass, &res.guide_line, &h.guide_lines);
         pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
         lines(pass, &res.line, &pv.lines);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
@@ -6648,7 +6543,120 @@ impl Renderer {
         tris(pass, &res.faded, &m.trans);
         block_class(pass, &res.faded, TriClass::Faded);
         see_through(pass, InstanceLook::Faded, &res.trans_instanced, m);
-        Self::draw_over(res, pass, sk, h, pv, m, moving, &tris, &lines);
+        Self::draw_over(res, pass, sk, h, pv, m, moving, &tris, &lines, tally);
+    }
+
+    /// Selection and hover highlights (whole bodies, faces, and visible edges), drawn after the
+    /// see-through pass so translucent and faded bodies never composite back over a highlight and
+    /// wash it out, while opaque geometry in front still occludes it via `highlight_depth`.
+    fn draw_highlights(
+        res: &Renderer,
+        pass: &mut wgpu::RenderPass<'static>,
+        m: &Batches,
+        h: &Batches,
+        tris: &dyn Fn(&mut wgpu::RenderPass<'static>, &wgpu::RenderPipeline, &Option<Batch>),
+        lines: &dyn Fn(&mut wgpu::RenderPass<'static>, &wgpu::RenderPipeline, &Option<Batch>),
+        tally: &Tally,
+    ) {
+        // Whole highlighted bodies: the model's own evaluated plan triangles, drawn again in a
+        // highlight colour (the pipeline adds or replaces the vertex colour).
+        let tinted = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, plans: &[Arc<dyn cad_mesh::DisplayPlan>]| {
+            for plan in plans {
+                let address = Arc::as_ptr(plan).cast::<()>() as usize;
+                for d in &m.planned {
+                    let Some(part) = d.part_of(address) else { continue };
+                    pass.set_pipeline(p);
+                    pass.set_vertex_buffer(0, d.mesh.vertices.slice(..));
+                    pass.set_vertex_buffer(1, d.colors.slice(..));
+                    pass.set_index_buffer(d.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(part.indices.clone(), 0, 0..1);
+                }
+            }
+        };
+        // Whole highlighted bodies the model builds on the CPU: their runs of a block's vertex
+        // buffer (a block too large for one vertex buffer has its highlight skipped).
+        let tinted_blocks = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, refs: &[BlockTris]| {
+            for r in refs {
+                let Some(block) = m.blocks.get(&r.block) else { continue };
+                let Some(vertices) = &block.vertices else { continue };
+                pass.set_pipeline(p);
+                pass.set_vertex_buffer(0, vertices.slice(..));
+                for run in &r.tris {
+                    pass.draw(run.clone(), 0..1);
+                    tally.triangles(run.len() as u32, 1);
+                }
+            }
+        };
+        // Whole highlighted bodies the model draws as placements of shared triangles: the same
+        // placements, with the highlight colour on each.
+        let tinted_instanced =
+            |pass: &mut wgpu::RenderPass<'static>, smooth: &wgpu::RenderPipeline, flat: &wgpu::RenderPipeline, list: &[InstancedDraw]| {
+                for d in list.iter().filter(|d| d.look == InstanceLook::Opaque) {
+                    d.draw(pass, smooth, flat, tally);
+                }
+            };
+        // Whole-body tints first, so a face or an edge highlighted over the body (in `h.tris`
+        // and `h.lines`) keeps its own colour, as it did when the body's triangles were built
+        // into the same list before them.
+        // The model's own data (blocks, plans, instanced meshes) uses the model palette; the
+        // highlight scene's own geometry uses the highlight palette.
+        pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
+        tinted(pass, &res.tri_hl_hover, &h.hover_planned);
+        tinted(pass, &res.tri_hl_selected, &h.selected_planned);
+        tinted_blocks(pass, &res.tri_hl_hover_built, &h.hover_blocks);
+        tinted_blocks(pass, &res.tri_hl_selected_built, &h.selected_blocks);
+        pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
+        tinted_instanced(pass, &res.tri_hl_instanced, &res.tri_hl_instanced_flat, &h.hover_instanced);
+        tinted_instanced(pass, &res.tri_hl_instanced, &res.tri_hl_instanced_flat, &h.selected_instanced);
+        // Whole faded or see-through bodies: the model's block vertices, in this palette.
+        for r in &h.recoloured {
+            let Some(block) = m.blocks.get(&r.block) else { continue };
+            let Some(vertices) = &block.vertices else { continue };
+            pass.set_pipeline(&res.tri_hl);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.draw(r.vertices.clone(), 0..1);
+            tally.triangles(r.vertices.len() as u32, 1);
+        }
+        // Whole lit bodies the highlight evaluates from their plans itself (the model draws no
+        // faces of them to draw again: Wireframe). With the other whole bodies, before the
+        // copied triangles: a face lit over the body keeps its own colour, as above. A whole body
+        // still copied (no plan, or a plan too large for one batch) now comes after an evaluated
+        // one it overlaps, where the old copy order could put it before.
+        for d in &h.planned {
+            pass.set_pipeline(&res.tri_hl_planned);
+            pass.set_vertex_buffer(0, d.mesh.vertices.slice(..));
+            pass.set_vertex_buffer(1, d.colors.slice(..));
+            pass.set_index_buffer(d.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..d.mesh.index_count, 0, 0..1);
+            tally.triangles(d.mesh.index_count, 1);
+        }
+        // The highlight's own feedback triangles: its blocks' (kept while it is unchanged), then
+        // the loose ones.
+        for key in &h.block_order {
+            if let Some(block) = h.blocks.get(key).filter(|b| b.class(TriClass::Opaque).is_some()) {
+                pass.set_pipeline(&res.tri_hl);
+                block.draw(pass, TriClass::Opaque, tally);
+            }
+        }
+        tinted_instanced(pass, &res.tri_hl_instanced, &res.tri_hl_instanced_flat, &h.selected_face_instanced);
+        tris(pass, &res.tri_hl, &h.tris);
+        // Hovered faces of opaque bodies: their own colour and finish, tinted as a whole hovered
+        // body is.
+        tris(pass, &res.tri_hl_hover_built, &h.hover_faces);
+        tinted_instanced(pass, &res.tri_hl_hover_instanced, &res.tri_hl_hover_instanced_flat, &h.hover_face_instanced);
+        // Whole bodies' edges first, so an edge or a face's outline lit over them keeps its own.
+        lit_lines(pass, &res.line_lit, &m.blocks, &h.lit_edges, |e| e.halo, tally);
+        lit_lines(pass, &res.line_lit, &m.blocks, &h.lit_edges, |e| e.core, tally);
+        if let (Some(e), Some(p)) = (&h.lit_shared_edges, &res.edge_pipes) {
+            e.draw(pass, &p.lit_a, tally);
+            e.draw(pass, &p.lit_b, tally);
+        }
+        lines(pass, &res.ink, &h.ink);
+        if let Some(ink_fractional) = &res.ink_fractional {
+            lines(pass, ink_fractional, &h.ink);
+        }
+        lines(pass, &res.line, &h.lines);
+        lines(pass, &res.guide_line, &h.guide_lines);
     }
 
     /// What is drawn over the model's see-through surfaces.
@@ -6663,7 +6671,14 @@ impl Renderer {
         moving: Option<&Batches>,
         tris: &dyn Fn(&mut wgpu::RenderPass<'static>, &wgpu::RenderPipeline, &Option<Batch>),
         lines: &dyn Fn(&mut wgpu::RenderPass<'static>, &wgpu::RenderPipeline, &Option<Batch>),
+        tally: &Tally,
     ) {
+        // Restore groups 1 and 2 for the lit highlight pipelines: on `Phase::AfterSeeThrough` the
+        // new render pass has no groups bound, and on `Phase::All` images or ground shadows drawn
+        // earlier leave their own image in group 1 (#27428).
+        pass.set_bind_group(1, &res.access_bind, &[]);
+        pass.set_bind_group(2, &res.ao.maps.bind, &[]);
+        Self::draw_highlights(res, pass, m, h, tris, lines, tally);
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         tris(pass, &res.trans, &sk.trans);
         pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
@@ -11417,5 +11432,144 @@ mod glass_tests {
         assert_eq!(lit_style_line(halo), (PaletteIndex(5), lifted_width(6.0, [[0.0; 3]; 2])), "a lifted halo, faces unknown");
         let only_lit = spilled_lines(&sc, Spill { lit: true, ..Spill::default() }).expect("they spill");
         assert!(only_lit.1.is_empty(), "lit hidden edges that fit stay in their segment buffer");
+    }
+
+    /// Selection and hover highlights on a 50%-opacity body (both glass and faded) must render at
+    /// full strength, matching the highlight on an opaque body, with OIT on and off.
+    #[test]
+    fn translucent_body_selection_and_hover_highlights_render_at_full_strength() {
+        let square = [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
+        let sel_color = [40, 120, 240, 255];
+        let body_rgb = [180, 60, 40];
+        let make_model = |kind: u8| {
+            let mut sc = GpuScene::default();
+            let alpha = if kind == 0 { 255 } else { 128 };
+            let c = sc.color([body_rgb[0], body_rgb[1], body_rgb[2], alpha]);
+            for p in square {
+                match kind {
+                    0 => sc.tri([p[0], p[1], 0.0], [0.0, 0.0, 1.0], c),
+                    1 => sc.glass_tri([p[0], p[1], 0.0], [0.0, 0.0, 1.0], c),
+                    _ => sc.trans_tri([p[0], p[1], 0.0], [0.0, 0.0, 1.0], c),
+                }
+            }
+            sc
+        };
+        let make_sel_face = || {
+            let mut hl = GpuScene::default();
+            let c = hl.color(sel_color);
+            for p in square {
+                hl.tri([p[0], p[1], 0.0], [0.0, 0.0, 1.0], c);
+            }
+            hl
+        };
+        let make_hover_face = |alpha: u8| {
+            let mut hl = GpuScene::default();
+            let c = hl.color([body_rgb[0], body_rgb[1], body_rgb[2], alpha]);
+            for p in square {
+                hl.hover_face_tri([p[0], p[1], 0.0], [0.0, 0.0, 1.0], c);
+            }
+            hl
+        };
+        let make_sel_edge = || {
+            let mut hl = GpuScene::default();
+            let c = hl.color(sel_color);
+            let y = -10.0 / 64.0;
+            hl.line([-5.0, y, 0.0], [5.0, y, 0.0], c, 4.0, false);
+            hl
+        };
+        let render = |model: GpuScene, hl: GpuScene, oit: bool| {
+            middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model, GpuScene::default(), [Some(hl), None], oit, 1, [0.0; 4])
+        };
+        let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2);
+
+        for oit in [true, false] {
+            let Some(opaque_sel) = render(make_model(0), make_sel_face(), oit) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert_eq!(opaque_sel[3], 255);
+            for (label, kind) in [("glass", 1), ("faded", 2)] {
+                let got = render(make_model(kind), make_sel_face(), oit).unwrap();
+                assert!(near(got, opaque_sel), "oit {oit}, {label} selected face washed out: {got:?} vs opaque {opaque_sel:?}");
+                assert_eq!(got[3], 255, "oit {oit}, {label} selected face alpha");
+
+                // Hovering a translucent face keeps full alpha (1.0) and is not washed out by the
+                // body's own see-through pass composited over it.
+                let hover_got = render(make_model(kind), make_hover_face(128), oit).unwrap();
+                let hover_alone = render(GpuScene::default(), make_hover_face(128), oit).unwrap();
+                assert!(near(hover_got, hover_alone), "oit {oit}, {label} hovered face washed out: {hover_got:?} vs alone {hover_alone:?}");
+                assert_eq!(hover_got[3], 255, "oit {oit}, {label} hovered face alpha forced to 1.0");
+
+                let opaque_edge = render(make_model(0), make_sel_edge(), oit).unwrap();
+                let edge_got = render(make_model(kind), make_sel_edge(), oit).unwrap();
+                assert!(near(edge_got, opaque_edge), "oit {oit}, {label} selected edge washed out: {edge_got:?} vs opaque {opaque_edge:?}");
+            }
+        }
+    }
+
+    /// A selected face behind a 50%-opacity body renders on top of the see-through body, while an
+    /// opaque body in front still occludes the highlight normally.
+    #[test]
+    fn highlight_renders_over_see_through_body_but_occluded_by_opaque_body() {
+        let square = [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
+        let sel_color = [40, 120, 240, 255];
+        let occluder_color = [210, 40, 40, 255];
+        let make_sel_at = |z: f32| {
+            let mut hl = GpuScene::default();
+            let c = hl.color(sel_color);
+            for p in square {
+                hl.tri([p[0], p[1], z], [0.0, 0.0, 1.0], c);
+            }
+            hl
+        };
+        let render = |model: GpuScene, hl: GpuScene, oit: bool| {
+            middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model, GpuScene::default(), [Some(hl), None], oit, 1, [0.0; 4])
+        };
+        let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2);
+
+        for oit in [true, false] {
+            let mut base = GpuScene::default();
+            let base_c = base.color([120, 120, 120, 255]);
+            for p in square {
+                base.tri([p[0], p[1], 0.0], [0.0, 0.0, 1.0], base_c);
+            }
+            let Some(expected_sel) = render(base, make_sel_at(0.0), oit) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+
+            // See-through body in front at z = 4.0: highlight at z = 0.0 still renders at full strength.
+            for (label, faded) in [("glass", false), ("faded", true)] {
+                let mut sc = GpuScene::default();
+                let back_c = sc.color([120, 120, 120, 255]);
+                let front_c = sc.color([220, 40, 40, 128]);
+                for p in square {
+                    sc.tri([p[0], p[1], 0.0], [0.0, 0.0, 1.0], back_c);
+                    if faded {
+                        sc.trans_tri([p[0], p[1], 4.0], [0.0, 0.0, 1.0], front_c);
+                    } else {
+                        sc.glass_tri([p[0], p[1], 4.0], [0.0, 0.0, 1.0], front_c);
+                    }
+                }
+                let got = render(sc, make_sel_at(0.0), oit).unwrap();
+                assert!(near(got, expected_sel), "oit {oit}, {label} in front washed out highlight: {got:?} vs {expected_sel:?}");
+            }
+
+            // Opaque body in front at z = 6.0: highlight at z = 0.0 is occluded.
+            let mut occluded_sc = GpuScene::default();
+            let back_c = occluded_sc.color([120, 120, 120, 255]);
+            let front_c = occluded_sc.color(occluder_color);
+            for p in square {
+                occluded_sc.tri([p[0], p[1], 0.0], [0.0, 0.0, 1.0], back_c);
+            }
+            for p in square {
+                occluded_sc.tri([p[0], p[1], 6.0], [0.0, 0.0, 1.0], front_c);
+            }
+            let got_occluded = render(occluded_sc, make_sel_at(0.0), oit).unwrap();
+            assert!(
+                got_occluded[0] > got_occluded[2].saturating_add(60),
+                "oit {oit}: opaque red body in front must occlude blue highlight behind it: {got_occluded:?}"
+            );
+        }
     }
 }

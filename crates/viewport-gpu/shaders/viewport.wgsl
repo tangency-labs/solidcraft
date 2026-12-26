@@ -967,7 +967,8 @@ fn fs_tri(i: TOut) -> @location(0) vec4<f32> {
 fn hover_color(i: TOut) -> vec4<f32> {
     if (clipped(i.wp)) { discard; }
     // An opaque body keeps its finish under the hover; a faded or see-through one stays plain.
-    return lit_color(i, 1.0, vec4<f32>(i.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99);
+    // Force alpha to 1.0 so hovering a see-through body stays at full highlight strength.
+    return lit_color(i, 1.0, vec4<f32>(i.c.rgb + u.tint.rgb, 1.0), i.c.a > 0.99);
 }
 
 /// A hovered body or face, lit over the model in a lifted colour.
@@ -986,8 +987,9 @@ fn fs_hl_hover_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0)
 @fragment
 fn fs_hl_selected(i: TOut) -> @location(0) vec4<f32> {
     if (clipped(i.wp)) { discard; }
-    // The selection colour stays flat and plain, so it reads the same on every finish.
-    return lit_color(i, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
+    // The selection colour stays flat, plain, and opaque so it reads the same on every finish
+    // and opacity.
+    return lit_color(i, 1.0, vec4<f32>(u.sel.rgb, 1.0), false);
 }
 
 /// Reference planes: shaded like `fs_tri`, but never cut by the section plane.
