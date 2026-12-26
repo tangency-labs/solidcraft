@@ -395,7 +395,11 @@ fn along(
             Some(Err(e)) => Err(e),
         };
     // a distance below the side's resolution: none (the blend as it is)
-    let Some(((surface, extension), enclosure)) = solve(&made, &across, &source, distance)? else {
+    // (solidcraft#40953) each ask solves and proves every span it runs over, so the first is near
+    // the answer: the side's whole range would be the round's whole edge made once more
+    let first = source.ask_at_speed(distance);
+    let Some(((surface, extension), enclosure)) = solve(&made, &across, &source, distance, first)?
+    else {
         return Ok(None);
     };
     let surface = surface.ok_or_else(op_err)?;

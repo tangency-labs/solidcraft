@@ -481,7 +481,13 @@ impl Surface {
                 });
             }
         }
-        let solved = match solve(&|e| made(&source, false, e), &across, &source, distance) {
+        let solved = match solve(
+            &|e| made(&source, false, e),
+            &across,
+            &source,
+            distance,
+            None,
+        ) {
             // past the rows' reach: the ruled surface itself (#2878), or the refusal naming
             // the longer of the two forms' distances
             Err(SolidError::ExtendRefused {
@@ -489,7 +495,13 @@ impl Surface {
                 distance: named,
                 ..
             }) if how == Continuity::Ruled && source.has_product_form() => {
-                match solve(&|e| made(&source, true, e), &across, &source, distance) {
+                match solve(
+                    &|e| made(&source, true, e),
+                    &across,
+                    &source,
+                    distance,
+                    None,
+                ) {
                     Err(SolidError::ExtendRefused {
                         refusal: ExtendRefusal::NotExact,
                         distance: reached,
@@ -874,11 +886,15 @@ fn not_exact(distance: Option<f64>) -> SolidError {
 /// scaling stops there. A `d` that step is proved past is below the side's resolution
 /// ([`below_resolution`]): `None`, no extension. At that step a length not proved short of
 /// `d` otherwise meets it, with its own measured enclosure and bound.
+///
+/// `first` is the first ask, where the caller knows one near the answer; else the source's whole
+/// parameter range is made and measured for it.
 fn solve(
     made: &dyn Fn(f64) -> Result<Option<Made>>,
     across: &dyn Fn(&Option<Surface>) -> Result<Option<Across>>,
     source: &Local,
     d: f64,
+    first: Option<f64>,
 ) -> Result<Option<(Made, Across)>> {
     if below_least_step(made, across, source, d)? {
         return Ok(None);
@@ -886,17 +902,19 @@ fn solve(
     let least = source.least_step()?;
     // the first ask: the parameter range times d over the source's length across it
     let range = source.range()?;
-    let whole = made(range)?;
-    let mut ask = match &whole {
-        Some(s) => {
-            let l = across(&s.0)?.map_or(0.0, |b| b.enclosure.mid());
-            if l > 0.0 && l.is_finite() {
-                (range * d / l).max(least)
-            } else {
-                range
+    let mut ask = match first {
+        Some(e) => e.clamp(least, range.max(least)),
+        None => match &made(range)? {
+            Some(s) => {
+                let l = across(&s.0)?.map_or(0.0, |b| b.enclosure.mid());
+                if l > 0.0 && l.is_finite() {
+                    (range * d / l).max(least)
+                } else {
+                    range
+                }
             }
-        }
-        None => range,
+            None => range,
+        },
     };
     // the longest ask below `e` found measured to the stop at its own length, by halving
     // (`made` and the measure at each), stopping early at one that reaches d: its ask, its
@@ -1365,6 +1383,20 @@ impl Local {
 
     fn range(&self) -> Result<f64> {
         Ok(self.end()? - self.start()?)
+    }
+
+    /// The ask that goes `d` past the side at the speed the source's middle row leaves it with;
+    /// `None` where that row stands still there or the speed is no number.
+    fn ask_at_speed(&self, d: f64) -> Option<f64> {
+        let row = self.rows.get(self.rows.len() / 2)?;
+        let [.., before, end] = row.as_slice() else {
+            return None;
+        };
+        let at = |x: &H| Vec3::new(x[0] / x[3], x[1] / x[3], x[2] / x[3]);
+        let span = self.end().ok()? - self.before_end(0).ok()?;
+        let speed = self.p as f64 / span * (before[3] / end[3]) * at(end).distance(at(before));
+        let ask = d / speed;
+        (ask.is_finite() && ask > 0.0).then_some(ask)
     }
 
     /// The shortest extension the side's end knot `b` can carry (its last span `[c, b]`).
