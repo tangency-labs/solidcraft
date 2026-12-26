@@ -46,8 +46,9 @@ fn a_sweep_along_a_shelled_rim_that_0_69_0_bowed_inward_comes_out_whole() {
 /// y = -5 to 5, beside the path's end.
 ///
 /// By hand the end is the square about (1000, 0.0005): y up to 5.0005, two walls a side and two
-/// caps, 10 faces, 20 edges (three squares and eight lengths) and 12 corners. Every section
-/// square to x is the square: 100 x 1000 mm3. The design opens as saved, and Undo shows the
+/// caps, 10 faces, 20 edges (three squares and eight lengths) and 12 corners in the kernel's body
+/// (the counts shown take the two halves of the top, in one plane, for one face, and the
+/// bottom's). Every section square to x is the square: 100 x 1000 mm3. The design opens as saved, and Undo shows the
 /// sweep that ends with its path.
 #[test]
 fn a_sweep_along_hardly_bent_lines_that_0_72_0_ended_beside_its_path_ends_on_it() {
@@ -57,7 +58,7 @@ fn a_sweep_along_hardly_bent_lines_that_0_72_0_ended_beside_its_path_ends_on_it(
     let holds = |s: &mut Session, when: &str, top: f64, counts: [u64; 3]| {
         let m = run(s, "inspect.measure", json!({}));
         let b = &m["bodies"][0];
-        assert_eq!(["faces", "edges", "vertices"].map(|k| b[k].as_u64().unwrap()), counts, "{when}: {b}");
+        assert_eq!(["faces", "edges", "vertices"].map(|k| b["kernel"][k].as_u64().unwrap()), counts, "{when}: {b}");
         let y = b["bbox"]["max"][1].as_f64().unwrap();
         assert!((y - top).abs() < 1e-7, "{when}: up to y = {y}, not {top}");
         assert!(rel(b["volume_mm3"].as_f64().unwrap(), 100_000.0) < 1e-9, "{when}: {b}");
