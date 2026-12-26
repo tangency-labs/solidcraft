@@ -625,6 +625,17 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<solidcraft_ker
     solidcraft_kernel_solidcore::delete_faces_grown(body, faces)
 }
 
+/// `body` with its rounds of radius `limit` (mm) or less taken off, as many as come off (solidcore's
+/// adapter's `delete_rounds`): of the offset family, as [`delete_faces`] is.
+///
+/// # Errors
+/// A mesh body, a limit that is not over 0, a body that cannot be read; a stop. A round that
+/// cannot be taken off is no error.
+pub fn delete_rounds(body: &Body, limit: f64, before: Vec<Option<(usize, Body)>>) -> Result<solidcraft_kernel_solidcore::RoundsOff> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    solidcraft_kernel_solidcore::delete_rounds(body, limit, before)
+}
+
 /// The solid that the faces `faces` of `body` (indices in its face order) stand for: what differs
 /// between the body and the body with those faces deleted and healed ([`delete_faces_grown`]).
 ///

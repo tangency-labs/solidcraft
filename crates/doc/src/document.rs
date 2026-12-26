@@ -2671,6 +2671,12 @@ pub enum FeatureKind {
         /// Face in error in an old design does not start removing faces after an update.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         grow: bool,
+        /// Instead of `faces` (then empty): every round of `body` of this radius or less, with the
+        /// corner patches between them, found again each time the design updates
+        /// (`kernel::delete_rounds`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Largest radius")]
+        rounds_up_to: Option<Expr>,
     },
     /// A box around bodies, grown by a margin.
     BoundingSolid {

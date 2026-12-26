@@ -954,6 +954,13 @@ its `cylinder`: `origin` and `axis` of its axis, and `radius`. A name that is mo
 (the pieces of a split face, or one face of several bodies) is refused; `body` says which body to
 look on.
 
+`face.delete` can also take off every round of a body up to a radius, with the corner patches between
+them: `{"command": "face.delete", "params": {"body": "P", "rounds_up_to": 3}}`. The rounds are found again
+each time the design updates. A round that cannot come off stays, and the warning names it. So does a
+face that turns more than 150 degrees between the faces beside it: the rounded end of a tapered lever
+has that shape too. List it in `faces` to take it off. A smaller arc designed into the part, or a
+bend of a sheet, is taken for a round if its sides run smoothly into it and its radius is within the limit.
+
 **Transform Face** rotates one face about a pivot, then translates it. The surrounding
 faces extend or trim to meet it. On a 10 mm cube, translating the top face up by 2 mm
 makes the cube 12 mm high; sliding the same face along its plane leaves the cube unchanged.

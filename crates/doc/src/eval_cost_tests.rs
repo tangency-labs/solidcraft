@@ -16880,6 +16880,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         slow_cut: None,
         past_hole: None,
         grown: None,
+        rounds_off: None,
         tab_slot: None,
         living_hinge: None,
         mating: None,
@@ -18564,7 +18565,7 @@ fn an_older_patterns_copies_keep_their_names_by_place_for_a_later_pick() {
     // together, the round is made earlier and would be `face:2`, so a design saved on main would
     // pick another face.
     assert_eq!(name, format!("F{pattern}:face:6"), "copy 2's round keeps the name by place main gives it");
-    let unround = FeatureKind::DeleteFace { faces: vec![crate::FacePick(copy3)], body: None, heal: true, grow: false };
+    let unround = FeatureKind::DeleteFace { faces: vec![crate::FacePick(copy3)], body: None, heal: true, grow: false, rounds_up_to: None };
     let unround = doc.add_feature(unround, Some("Unround")).unwrap();
     doc.feature_mut(unround).unwrap().face_names = vec![name.clone()];
     let mut m = Model::new();
@@ -22102,7 +22103,7 @@ fn twin_face_points(doc: &Document, body: &str, z: (f64, f64)) -> Vec<Vec3> {
 /// faces between the heights `z` whose name the pick finds.
 fn twin_add_face_pick(doc: &mut Document, comp: u64, z: (f64, f64)) -> bool {
     for p in twin_face_points(doc, "Screw", z) {
-        let kind = FeatureKind::DeleteFace { faces: vec![crate::FacePick(p)], body: None, heal: true, grow: false };
+        let kind = FeatureKind::DeleteFace { faces: vec![crate::FacePick(p)], body: None, heal: true, grow: false, rounds_up_to: None };
         let mut seed = Model::new();
         seed.evaluate(doc);
         let Ok(names) = face_point_names(doc, &seed.state(), &kind, comp) else { continue };

@@ -89,6 +89,7 @@ mod cylinder_clear;
 #[cfg(test)]
 mod datum_tests;
 mod delete_face;
+mod delete_rounds;
 mod distance;
 mod draft_corners;
 mod eval_geometry;
@@ -447,6 +448,7 @@ pub use curvature_comb::edge_middle_offset;
 pub use curvature_comb::face_min_radius;
 pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown, knowing_earlier_bodies};
+pub use delete_rounds::{RoundSet, RoundsKept, RoundsOff, RoundsUpTo, delete_rounds, rounds_up_to};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;

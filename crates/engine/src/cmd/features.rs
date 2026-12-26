@@ -445,7 +445,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "faces: [[x,y,z] points on the faces, or face names from model.faces]; ",
-            "body?; ",
+            "rounds_up_to?: expr (instead of faces: every round of the body of this radius or less, inner and outer, with the corner patches between them; found again when the design updates. A round that cannot come off stays and is named in the warning, and so is one that turns more than 150 degrees, as a tapered lever's end does); ",
+            "body? (needed with rounds_up_to when the design has more than one); ",
             "heal?: bool (default true closes the gap. Select every round in a tangent chain to restore straight or circular sharp edges. An open chain must end on planar faces. With false, the gap stays open and the remaining faces form a surface body)",
         )),
     CommandSpec::new("solid.offset_face", "Offset Face", crate::checked!("solid.offset_face", offset_face)).begins_edit()
@@ -11038,6 +11039,9 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(limit) = optional_expr(p, "rounds_up_to", "face.delete")? {
+        return delete_rounds(s, p, limit);
+    }
     let faces = face_points(s, p, "face.delete")?;
     let picked = faces_body(s, p, &faces);
     let heal = bool_(p, "heal").unwrap_or(true);
@@ -11046,8 +11050,48 @@ fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {
         &picked,
         s,
         p,
-        FeatureKind::DeleteFace { faces: faces.into_iter().map(FacePick).collect(), body: picked.body.clone().map(BodyName), heal, grow },
+        FeatureKind::DeleteFace {
+            faces: faces.into_iter().map(FacePick).collect(),
+            body: picked.body.clone().map(BodyName),
+            heal,
+            grow,
+            rounds_up_to: None,
+        },
     )
+}
+
+/// Delete Face with `rounds_up_to`: every round of `body` of that radius or less.
+fn delete_rounds(s: &mut Session, p: &Value, limit: Expr) -> Result<Value> {
+    let cmd = "face.delete";
+    // An empty list is what a window or a saved feature with no picks gives.
+    if p.get("faces").is_some_and(|f| !f.is_null() && f.as_array().is_none_or(|a| !a.is_empty())) {
+        return Err(bad(cmd, "give `faces` or `rounds_up_to`, not both"));
+    }
+    if bool_(p, "heal") == Some(false) {
+        return Err(bad(
+            cmd,
+            "`rounds_up_to` closes the gaps the rounds leave: leave out `heal: false`, or list the `faces` to take away and leave open",
+        ));
+    }
+    check_expr(s, &limit, Kind::Length, cmd, "rounds_up_to")?;
+    if !typed_value(&s.doc, &limit, Kind::Length).is_ok_and(|v| v > 0.0) {
+        return Err(bad(cmd, "`rounds_up_to` must be more than 0"));
+    }
+    let state = s.model.state();
+    let body = match (str_(p, "body"), state.bodies.as_slice()) {
+        (Some(name), _) => state.body(name).ok_or_else(|| bad(cmd, format!("there is no body `{name}`")))?,
+        (None, [only]) => only,
+        (None, []) => return Err(bad(cmd, "there is no body")),
+        (None, _) => return Err(bad(cmd, "name the `body` to take the rounds off: the design has more than one")),
+    };
+    let body = BodyName(body.definition_name().to_owned());
+    let kind = FeatureKind::DeleteFace { faces: Vec::new(), body: Some(body), heal: true, grow: false, rounds_up_to: Some(limit) };
+    let mut out = add_feature(s, p, kind)?;
+    let note = out["feature"].as_u64().and_then(|id| s.model.state().rounds_report(id).map(solidcraft_doc::RoundsReport::notice));
+    if let Some(note) = note {
+        out["note"] = note.into();
+    }
+    Ok(out)
 }
 
 fn offset_face(s: &mut Session, p: &Value) -> Result<Value> {

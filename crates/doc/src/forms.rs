@@ -2258,6 +2258,7 @@ mod tests {
                 body: Some(crate::BodyName("Support".into())),
                 heal: false,
                 grow: false,
+                rounds_up_to: None,
             },
             None,
         )

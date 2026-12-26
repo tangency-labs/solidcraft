@@ -6080,11 +6080,21 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("fixed").or_insert_with(|| json!(fixed));
     }
-    // An edit keeps the stored `grow`.
-    if let FeatureKind::DeleteFace { grow, .. } = &old.kind
+    // An edit keeps the stored `grow`, and the rule of one that takes rounds up to a radius unless
+    // it picks faces instead (the window has no row for the radius).
+    if let FeatureKind::DeleteFace { grow, rounds_up_to, body, .. } = &old.kind
         && cid == "face.delete"
         && let Some(parameters) = params.as_object_mut()
     {
+        if let Some(limit) = rounds_up_to
+            && parameters.get("faces").and_then(Value::as_array).is_none_or(Vec::is_empty)
+        {
+            parameters.remove("faces");
+            parameters.entry("rounds_up_to").or_insert_with(|| json!(limit));
+            if let Some(body) = body {
+                parameters.entry("body").or_insert_with(|| json!(body));
+            }
+        }
         parameters.entry("grow").or_insert_with(|| json!(grow));
     }
     if let FeatureKind::Thread { continuous_flanks, cone_tip, start_on_face, .. } = &old.kind

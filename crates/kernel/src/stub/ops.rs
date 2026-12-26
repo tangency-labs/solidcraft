@@ -2551,6 +2551,17 @@ pub fn delete_faces_grown(_body: &Body, _faces: &[usize]) -> Result<Grown> {
     refused("delete faces grown")
 }
 
+/// A body with its rounds up to a radius taken off, over the stub build's body.
+pub type RoundsOff = solidcraft_kernel_api::op_values::RoundsOff<Body>;
+
+/// `body` with its rounds of radius `limit` (mm) or less taken off, as many as come off.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn delete_rounds(_body: &Body, _limit: f64, _before: Vec<Option<(usize, Body)>>) -> Result<RoundsOff> {
+    refused("delete rounds")
+}
+
 /// The solid that the faces `faces` of `body` stand for.
 ///
 /// # Errors

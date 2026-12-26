@@ -1575,6 +1575,55 @@ pub struct Grown<B> {
     pub growth: Option<Growth>,
 }
 
+/// Rounds of a body that come off together ([`RoundsOff`]): joined along smooth edges, with the
+/// corner patches they end in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoundSet {
+    /// Their faces, by index in the body asked about.
+    pub faces: Vec<usize>,
+    /// The smallest and the largest of their radii, mm.
+    pub radii: [f64; 2],
+    /// How many rounds; the corner patches are not counted.
+    pub rounds: usize,
+    /// The sets that share a vertex with it, by index in the list it is in.
+    pub beside: Vec<usize>,
+}
+
+/// The rounds of a body up to a radius (`rounds_up_to`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoundsUpTo {
+    /// The sets to take off.
+    pub sets: Vec<RoundSet>,
+    /// The faces left out because they turn more than 150 degrees, as a tapered part's designed end
+    /// does, each a set of its own.
+    pub wide: Vec<RoundSet>,
+}
+
+/// Rounds up to a radius that could not be taken off ([`RoundsOff`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoundsKept {
+    pub set: RoundSet,
+    /// A point on one of their faces, mm, where the kernel gives one.
+    pub at: Option<Vec3>,
+    /// Why, in the kernel's words.
+    pub why: String,
+}
+
+/// A body with its rounds up to a radius taken off (`delete_rounds`). Generic over the build's
+/// body.
+#[derive(Clone, Debug)]
+pub struct RoundsOff<B> {
+    /// The body after each step, the last one the result; each one's history is over the one
+    /// before it, the first one's over the body given. Empty where nothing came off.
+    pub steps: Vec<B>,
+    /// The rounds taken off.
+    pub taken: Vec<RoundSet>,
+    /// The rounds that could not be.
+    pub kept: Vec<RoundsKept>,
+    /// The faces left as a designed end rather than a round ([`RoundsUpTo::wide`]).
+    pub wide: Vec<RoundsKept>,
+}
+
 /// A uniform prism along a plane's normal, read off a body's record: its levels above the plane
 /// and its section in the plane's coordinates.
 #[derive(Clone, Debug, PartialEq)]
