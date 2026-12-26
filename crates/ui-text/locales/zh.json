@@ -56,6 +56,8 @@
   "nav.touchpad.help": "按住 Shift 并移动指针可平移；按住 Alt/Option 并移动可旋转。无需按鼠标按钮。垂直滚动可缩放。",
   "nav.touchpad.label": "触控板",
   "nav.touchpad.scroll": "触控板使用垂直滚动进行缩放。双指平移设置将保留供其他预设使用。",
+  "nav.touchpad_auto.help": "在触控板上双指滚动、捏合或旋转会切换到触控板预设；滚动鼠标滚轮一格或按下中键会切回上面选择的预设。保存的仍是所选预设。在使用 X11 的 Linux 上无效，因为双指滚动与鼠标滚轮无法区分。",
+  "nav.touchpad_auto.label": "使用触控板时使用触控板预设",
   "nav.upright_orbit_unrolls.help": "当视图绕视线方向倾斜时（正视倾斜平面上的草图，或使用视图导航器的旋转箭头），环绕时视图会在拖动中恢复正立，模型随指针方向转动。关闭：倾斜的视图在环绕时保持倾斜，倒置的视图保持倒置。",
   "nav.upright_orbit_unrolls.label": "环绕时将倾斜的视图恢复正立",
   "nav.zoom_drag_horizontal.label": "水平拖动缩放",

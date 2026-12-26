@@ -56,6 +56,8 @@
   "nav.touchpad.help": "Umschalt gedrückt halten und den Zeiger zum Verschieben bewegen; mit Alt/Option drehen. Keine Maustaste nötig. Vertikales Scrollen zoomt.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "Touchpad verwendet vertikales Scrollen zum Zoomen. Die Zwei-Finger-Verschiebung bleibt für andere Vorgaben gespeichert.",
+  "nav.touchpad_auto.help": "Scrollen mit zwei Fingern, Zusammenziehen oder Drehen auf dem Touchpad wechselt zur Touchpad-Vorgabe; eine Rastung des Mausrads oder ein Druck auf die mittlere Taste wechselt zurück zur oben gewählten Vorgabe. Gespeichert bleibt die gewählte Vorgabe. Unter Linux mit X11 funktioniert das nicht: Dort sieht Scrollen mit zwei Fingern wie ein Mausrad aus.",
+  "nav.touchpad_auto.label": "Touchpad-Vorgabe verwenden, solange das Touchpad benutzt wird",
   "nav.upright_orbit_unrolls.help": "Ist die Ansicht verdreht (durch „Senkrecht auf“ bei einer geneigten Skizze oder die Drehpfeile des Ansichtsnavigators), richtet sie sich beim Drehen um das Modell wieder auf, und das Modell dreht sich in Richtung des Mauszeigers. Aus: Eine verdrehte Ansicht behält ihre Verdrehung, eine auf dem Kopf stehende Ansicht bleibt also auf dem Kopf.",
   "nav.upright_orbit_unrolls.label": "Verdrehte Ansicht beim Drehen um das Modell aufrichten",
   "nav.zoom_drag_horizontal.label": "Horizontaler Ziehzoom",

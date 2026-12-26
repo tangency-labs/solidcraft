@@ -57,6 +57,8 @@
   "nav.touchpad.help": "Hold Shift and move the pointer to pan; hold Alt/Option and move it to orbit. No mouse button is needed. Vertical scroll zooms.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "Touchpad uses vertical scroll to zoom. Your two-finger pan setting is kept for other presets.",
+  "nav.touchpad_auto.help": "A two-finger scroll, pinch or twist on the touchpad switches to the Touchpad preset; a mouse wheel notch or a middle-button press switches back to the preset chosen above. The chosen preset stays the saved one. It doesn't work on Linux with X11, where a two-finger scroll looks like a mouse wheel.",
+  "nav.touchpad_auto.label": "Use the Touchpad preset while the touchpad is in use",
   "nav.upright_orbit_unrolls.help": "When the view is rolled (Look At on a tilted sketch, or the navigator's turn arrows), orbiting stands it upright again as you drag, and the model turns the way the pointer goes. Off: a rolled view keeps its roll while you orbit, so an upside-down view stays upside down.",
   "nav.upright_orbit_unrolls.label": "Orbiting stands a rolled view upright",
   "nav.zoom_drag_horizontal.label": "Horizontal drag zoom",

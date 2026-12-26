@@ -1,1 +1,0 @@
-make: partial revolutions tighten on-axis circular meridian endpoints to exact poles where the arc sweeps no recognised sphere or torus

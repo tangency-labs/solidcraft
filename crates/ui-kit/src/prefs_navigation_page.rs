@@ -238,6 +238,13 @@ fn mouse(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 });
             });
         });
+        check(
+            ui,
+            text("nav.touchpad_auto.label"),
+            &mut s.touchpad_auto_preset,
+            Some(text("nav.touchpad_auto.help")),
+            Some("prefs:touchpad_auto_preset"),
+        );
         if s.nav == "maya" {
             let axis = crate::checkbox(ui, text("nav.zoom_drag_horizontal.label"), &mut s.maya_horizontal_zoom)
                 .backing_on_hover_text(text("nav.maya_horizontal_zoom.help"));

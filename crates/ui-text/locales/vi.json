@@ -56,6 +56,8 @@
   "nav.touchpad.help": "Giữ Shift và di chuyển con trỏ để dời góc nhìn; giữ Alt/Option và di chuyển để xoay quanh tâm. Không cần nhấn nút chuột. Cuộn dọc để thu phóng.",
   "nav.touchpad.label": "Bàn di chuột (Touchpad)",
   "nav.touchpad.scroll": "Bàn rê cảm ứng dùng thao tác cuộn dọc để thu phóng. Cài đặt dời góc nhìn bằng hai ngón tay được giữ cho các cấu hình khác.",
+  "nav.touchpad_auto.help": "Cuộn hai ngón, chụm hoặc xoay trên bàn di chuột sẽ chuyển sang cấu hình Bàn di chuột; một nấc con lăn chuột hoặc nhấn nút giữa sẽ quay lại cấu hình đã chọn ở trên. Cấu hình đã chọn vẫn là cấu hình được lưu. Tính năng này không hoạt động trên Linux với X11, nơi cuộn hai ngón giống hệt con lăn chuột.",
+  "nav.touchpad_auto.label": "Dùng cấu hình Bàn di chuột khi đang dùng bàn di chuột",
   "nav.upright_orbit_unrolls.help": "Khi khung nhìn bị xoay nghiêng (Nhìn thẳng vào phác thảo trên mặt phẳng nghiêng, hoặc các mũi tên xoay của bộ điều hướng khung nhìn), quay quanh sẽ dựng khung nhìn thẳng lại khi bạn kéo, và mô hình xoay theo hướng con trỏ. Tắt: khung nhìn nghiêng giữ độ nghiêng khi quay quanh, nên khung nhìn lộn ngược vẫn lộn ngược.",
   "nav.upright_orbit_unrolls.label": "Quay quanh dựng thẳng khung nhìn bị nghiêng",
   "nav.zoom_drag_horizontal.label": "Thu phóng bằng cách kéo ngang",

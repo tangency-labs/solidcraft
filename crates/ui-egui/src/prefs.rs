@@ -177,7 +177,7 @@ pub const PAGE_PLUGINS: usize = 13;
 pub const PAGE_PRIVACY: usize = 14;
 /// What Preferences accepts for `parameter_list_rows`: `parameters.complete` answers at most 200.
 pub const PARAMETER_LIST_ROWS: std::ops::RangeInclusive<u16> = 5..=200;
-const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
+pub(crate) const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
     prefs_window::Page::Host(prefs_window::HostPage {
         icon: ui_kit::Icon::Kit("prefs_general"),
         label: "ui.general",
@@ -1502,8 +1502,17 @@ impl Snapshot {
     fn take(app: &SolveApp) -> Snapshot {
         let panel_layout = crate::panel_runtime::preferences_value(app);
         let panel_layout_deferred = panel_layout.is_none().then(|| app.panel_layout_preferences.clone());
+        // A Touchpad preset the app borrowed is not a choice (#22442): the settings file keeps the
+        // preset the user chose, so going back to what the dialog found means going back to that
+        // one. A choice made in the dialog ends the borrow on the next frame, and a snapshot of the
+        // borrowed preset would then leave the app on a preset nobody chose. The borrow itself stays
+        // as it was while the dialog is open, so the viewport keeps navigating by touchpad.
+        let mut prefs = app.preferences.clone();
+        if let Some(chosen) = crate::touchpad_auto::saved_nav(app) {
+            prefs.navigation.nav = chosen.to_owned();
+        }
         Snapshot {
-            prefs: app.preferences.clone(),
+            prefs,
             policy_chosen: app.policy.chosen.clone(),
             policy_untouched: app.policy.untouched.clone(),
             panel_layout,
@@ -1564,6 +1573,13 @@ impl Snapshot {
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
+        // A Touchpad preset the app still has borrowed is not a setting, so the snapshot holds the
+        // preset the user chose. Putting the settings back leaves the viewport navigating by
+        // touchpad as it did before the dialog opened; a preset chosen in the dialog has ended the
+        // borrow, and that choice stays.
+        if app.touchpad_borrowed.is_some() && app.preferences.navigation.touchpad_auto_preset {
+            app.preferences.navigation.nav = TOUCHPAD_NAV.into();
+        }
         app.preferences.library_places = library_places;
         app.preferences.my_library_folder = my_library_folder;
         app.preferences.thread_sizes = thread_sizes;
@@ -1654,6 +1670,13 @@ impl Snapshot {
             held.plugin_grants.clone_from(&app.preferences.plugin_grants);
             held.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
+            // A Touchpad preset the app borrowed is not a setting: the snapshot holds the preset the
+            // user chose and the app is navigating by the borrowed one, so neither is something the
+            // dialog has to apply. Only while a borrow is live — a preset chosen in the dialog ends
+            // it, and that choice is a change.
+            if crate::touchpad_auto::saved_nav(app).is_some() {
+                held.navigation.nav.clone_from(&app.preferences.navigation.nav);
+            }
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
             held.thread_sizes.clone_from(&app.preferences.thread_sizes);
@@ -1685,6 +1708,41 @@ impl Snapshot {
             && *toolbar == app.toolbar_custom.prefs()
             && *favourites == app.sbox.pinned
             && *profile == app.settings_profiles.active
+    }
+}
+
+/// Store a choice the Send to Slicer window remembers for its next Send (the slicer, its format,
+/// the design's copy folder, overwrite, separate objects, the app to open) or the list of apps it
+/// alone edits. It goes into the live settings and, while Preferences is open, into what its
+/// Cancel puts back as well: Cancel keeps it and a save while the dialog is open writes it, while
+/// an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
+/// the one of them a policy can recommend, goes through [`remember_send_slicer`].
+pub(crate) fn remember_send_choice(app: &mut SolveApp, set: impl Fn(&mut Prefs)) {
+    set(&mut app.preferences);
+    if let Some(snapshot) = app.prefs_window.shell.snapshot_mut() {
+        set(&mut snapshot.prefs);
+    }
+}
+
+/// The Send's slicer, stored as [`remember_send_choice`] stores a choice. One the person picked is
+/// also marked as their own in the policy's bookkeeping, live and in what Preferences' Cancel puts
+/// back: a recommended slicer then no longer replaces it on the next start, and the open dialog's
+/// snapshot still matches the live settings, so Apply stays off. The organization's recommended
+/// slicer, which the window opens with, is not a pick: while it is untouched the bookkeeping stays
+/// as it is, so it is left out of the saved settings and a later recommendation still applies
+/// (#36109 review). Only this key is marked: an edit made in Preferences and never applied is
+/// still reverted.
+pub(crate) fn remember_send_slicer(app: &mut SolveApp, slicer: &str) {
+    let recommended = matches!(app.policy.untouched.get("send_slicer"), Some(crate::policy::Setting::Text(t)) if t == slicer);
+    remember_send_choice(app, |p| slicer.clone_into(&mut p.send_slicer));
+    if recommended {
+        return;
+    }
+    app.policy.chosen.insert("send_slicer");
+    app.policy.untouched.remove("send_slicer");
+    if let Some(snapshot) = app.prefs_window.shell.snapshot_mut() {
+        snapshot.policy_chosen.insert("send_slicer");
+        snapshot.policy_untouched.remove("send_slicer");
     }
 }
 
@@ -1855,7 +1913,8 @@ fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let options: Vec<_> = values.iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle: Some(handle) }).collect();
     let chosen = ui_kit::named_control(ui, app.tr_label("Interface font"), |ui| {
-        ui_kit::searchable_dropdown(
+        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface);
+        ui_kit::searchable_dropdown_with_painter(
             ui,
             "pref_ui_font",
             &current,
@@ -1863,6 +1922,7 @@ fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
             &options,
             None,
             families.is_none().then(|| solidcraft_ui_text::tr_label("Listing the installed fonts…")),
+            &mut preview,
         )
     });
     if let Some(rect) = crate::scenario::rect_of(&format!("dialog:widget:{}", solidcraft_ui_text::tr_label("Interface font"))) {
@@ -2385,6 +2445,7 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
     let sup = match power {
         2 => "²",
         3 => "³",
+        4 => "⁴",
         _ => "",
     };
     let value = v * k.det_powi(power);
@@ -2408,6 +2469,7 @@ pub(crate) fn show_measure_secondary(app: &SolveApp, v: f64, power: i32) -> Stri
     let sup = match power {
         2 => "²",
         3 => "³",
+        4 => "⁴",
         _ => "",
     };
     format!("{value:.precision$} {suffix}{sup}")
@@ -2882,11 +2944,11 @@ fn panel_restore_banner(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             ui.set_width((ui.available_width() - t.space_2).max(0.0));
             ui.horizontal_wrapped(|ui| {
                 let (icon, _) = ui.allocate_exact_size(egui::vec2(t.space_16, t.space_16), egui::Sense::hover());
-                crate::icons::paint_ink(ui.painter(), icon, "status_warning", t.form_error);
+                crate::icons::paint_ink(ui.painter(), icon, "status_warning", t.error_ink());
                 ui.label(
                     egui::RichText::new(tr!(app, "ui.panel_layout.restore_failed"))
                         .font(crate::ui_kit::type_face::semibold(t.font_label))
-                        .color(t.form_error),
+                        .color(t.error_ink()),
                 );
                 let retry = ui_kit::button(ui, tr!(app, "ui.panel_layout.try_again"), ui_kit::Button::Primary);
                 crate::scenario::publish_target("prefs:panel_restore_retry", retry.rect);
@@ -3925,7 +3987,8 @@ pub fn take_theme_drops(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let files = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-    for f in files.iter().take(8) {
+    // Every file, as in the browser: one the list has no room for says so.
+    for f in &files {
         // The browser reads dropped files only asynchronously: the web shell takes them first and
         // hands a theme's bytes to `import_theme_bytes` (#8226), so none reach this on wasm.
         #[cfg(not(target_arch = "wasm32"))]
@@ -9674,6 +9737,21 @@ mod tests {
         h.frames(2);
         assert!(has(&h, "dropped"));
         assert_eq!(h.app.docs.count(), tabs, "the drop opened no design");
+
+        // Many themes dropped together all import; none is left out unsaid.
+        let many: Vec<egui::DroppedFileHandle> = (0..12)
+            .map(|i| {
+                let file = dir.join(format!("pack-{i}.json"));
+                std::fs::write(&file, theme(&format!("Pack {i}"))).unwrap();
+                std::sync::Arc::new(File(file)) as egui::DroppedFileHandle
+            })
+            .collect();
+        let tile = h.app.prefs_window.import_tile.expect("the Import tile is still drawn");
+        h.frame_with(vec![egui::Event::PointerMoved(tile.center())]);
+        h.drop_files(tile.center(), many);
+        h.frames(2);
+        let missing: Vec<usize> = (0..12).filter(|i| !has(&h, &format!("pack-{i}"))).collect();
+        assert!(missing.is_empty(), "themes not imported: {missing:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -18057,6 +18135,7 @@ mod navigation_file_tests {
         "nav_button_map": {"extra1": "shift+orbit"}, "arcball_orbit": true, "arcball_sensitivity": 3.0,
         "free_orbit_key": "alt", "roll_key": "ctrl", "orbit_around_selection": true, "orbit_keep_selection_centre": true,
         "trackpad_twist_rolls": true, "navigator_turn_around": false, "prefer_option_drag_rotation": true,
+        "touchpad_auto_preset": true,
         "level_key": "K", "navigator_position": "bottom_left"
     }"#;
 
@@ -18091,7 +18170,7 @@ mod navigation_file_tests {
         assert_eq!((n.arcball_orbit, n.arcball_sensitivity), (true, 3.0));
         assert_eq!((n.free_orbit_key.as_str(), n.roll_key.as_str(), p.level_key.as_str()), ("alt", "ctrl", "K"));
         assert!(n.orbit_around_selection && n.orbit_keep_selection_centre && n.trackpad_twist_rolls);
-        assert!(!n.navigator_turn_around && n.prefer_option_drag_rotation);
+        assert!(!n.navigator_turn_around && n.prefer_option_drag_rotation && n.touchpad_auto_preset);
         assert_eq!(p.navigator_position, NavigatorPosition::BottomLeft);
     }
 

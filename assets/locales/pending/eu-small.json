@@ -279,7 +279,7 @@
     "new_linked.existing_title": "Bere planoa hor dago jada",
     "new_linked.open_drawing": "Ireki planoa",
     "cmd.component_mirror": "Ispilatu osagaiak",
-    "file.picker_unavailable": "Sistemak ezin izan du fitxategi-elkarrizketa ireki. Zure diseinua irekita dago oraindik. Saiatu berriro.",
+    "file.picker_unavailable": "Sistemak ezin izan du fitxategi-elkarrizketa ireki. Zure diseinua irekita dago oraindik.",
     "plugin_import.failed_title": "Inportazioak huts egin du",
     "keymap.move_key": "Eraman {key} {from} komandotik {to} komandora",
     "hole.class_band": "{class} klasea: zuloa {low} eta {high} mm artean",

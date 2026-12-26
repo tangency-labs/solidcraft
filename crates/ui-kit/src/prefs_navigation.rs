@@ -747,6 +747,7 @@ pub const FIELDS: &[&str] = &[
     "zoom_stop_at_model",
     "smooth_wheel_zoom",
     "keep_hover_while_navigating",
+    "touchpad_auto_preset",
     "trackpad_pan",
     "trackpad_zoom_modifier",
     "pan_reverse_x",
@@ -852,6 +853,9 @@ pub struct NavigationSettings {
     pub smooth_wheel_zoom: bool,
     /// The hover highlight stays on while navigating.
     pub keep_hover_while_navigating: bool,
+    /// A touchpad scroll or pinch borrows the Touchpad preset; a mouse wheel notch or middle press
+    /// gives the chosen one back (#22442). Off by default: the preset never changes.
+    pub touchpad_auto_preset: bool,
     /// Two-finger trackpad scroll pans.
     pub trackpad_pan: bool,
     /// The modifier that turns vertical scroll into zoom.
@@ -920,6 +924,7 @@ impl Default for NavigationSettings {
             zoom_stop_at_model: false,
             smooth_wheel_zoom: true,
             keep_hover_while_navigating: true,
+            touchpad_auto_preset: false,
             trackpad_pan: true,
             trackpad_zoom_modifier: TrackpadZoomModifier::default(),
             pan_reverse_x: false,
