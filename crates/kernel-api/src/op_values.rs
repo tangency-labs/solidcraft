@@ -297,6 +297,9 @@ pub enum BoundsApart {
     /// A face would lie along an edge of another face that is not where the two were sewn, nor
     /// runs on from there.
     LiesAlong,
+    /// A face of the sheet is held to the others by a corner alone, and sewing the faces back
+    /// along their edges would let it go.
+    HeldByACorner,
     /// The kernel failed sewing them.
     NotSewn {
         /// Why, in the kernel's words.

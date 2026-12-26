@@ -950,9 +950,15 @@ fn sewn_along(body: &Body, out: &Body, along: &[Along], grow: &BTreeMap<usize, B
 
 /// The faces of `r` in the groups that shared edges connect, each in face order.
 fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
+    connected_without(r, &[])
+}
+
+/// [`connected_faces`] with the faces `out` taken out, each a group of its own: what is left of
+/// the sheet's groups between them.
+fn connected_without(r: &brep::Brep, out: &[usize]) -> Vec<Vec<usize>> {
     let mut group: Vec<usize> = (0..r.faces.len()).collect();
     for e in &r.edges {
-        let mut uses = e.uses.iter().map(|u| u.face as usize);
+        let mut uses = e.uses.iter().map(|u| u.face as usize).filter(|f| !out.contains(f));
         let Some(first) = uses.next() else { continue };
         for other in uses {
             let (Some(&keep), Some(&gone)) = (group.get(first), group.get(other)) else { continue };
@@ -2498,6 +2504,9 @@ fn not_sewn_back(why: BoundsApart) -> KernelError {
         BoundsApart::LiesAlong => {
             format!("back on their bounds a face would lie along an edge of another face that it was not sewn to there {ALONE}")
         }
+        BoundsApart::HeldByACorner => {
+            format!("a face of the sheet is held to the others by a corner alone, and sewing the faces back would let it go {ALONE}")
+        }
         BoundsApart::NotSewn { why } => format!("the faces could not be sewn back on their bounds: {why}"),
     })
 }
@@ -2536,10 +2545,19 @@ fn already_on_bounds() -> KernelError {
 /// with a face left trimmed is sewn to it along that edge and runs on free past its end; beside a
 /// face that already reaches as far it is sewn to it all along, and the seam is made one edge
 /// again ([`whole_seams`]). Faces that shared no edge are not sewn. Where the faces are not sewn
-/// as they were ([`not_as_before`]), why: nothing is left apart here ([`back_to_bounds`] does
-/// that, for one face alone).
+/// as they were ([`not_as_before`]), or a face is held to the others by a corner the sewing would
+/// not keep ([`held_by_a_corner`]), why: nothing is left apart here ([`back_to_bounds`] does that,
+/// for one face alone).
 fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<std::result::Result<Body, BoundsApart>> {
     let r = body.record();
+    // Each picked face apart, and the faces kept where edges of theirs still join them.
+    let parts = connected_without(r, faces);
+    let all: Vec<usize> = (0..r.faces.len()).collect();
+    if held_by_a_corner(r, &[all], &parts) {
+        return Ok(Err(BoundsApart::HeldByACorner));
+    }
+    // Where a seam of the body itself is split already, it stays so.
+    let split_before: Vec<[f64; 3]> = split_seams(r, Some, faces).into_iter().filter_map(|v| r.vertices.get(v)).map(|v| v.point).collect();
     let mut alone: BTreeMap<usize, Body> = BTreeMap::new();
     for &f in faces {
         alone.insert(f, untrimmed_in_place(&crate::surfaces::taken(body, r, &[(f, false)])?, 0)?);
@@ -2548,12 +2566,13 @@ fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<std::result::Resu
     for group in connected_faces(r) {
         let mut pieces: Vec<Piece> =
             group.iter().filter_map(|f| alone.get(f).map(|b| (b.record().clone(), vec![record::from_face(0, *f, Change::Modified)]))).collect();
-        let kept: Vec<(usize, bool)> = group.iter().filter(|f| !alone.contains_key(*f)).map(|f| (*f, false)).collect();
-        if !kept.is_empty() {
-            pieces.push(kept_piece(r, &kept)?);
+        // Parts that meet only at a corner between them are pieces of their own: the kernel takes
+        // no record of two sheets on one vertex, and the sewing puts them back on it.
+        for part in parts.iter().filter(|p| p.iter().all(|f| group.contains(f) && !alone.contains_key(f))) {
+            pieces.push(kept_piece(r, &part.iter().map(|f| (*f, false)).collect::<Vec<_>>())?);
         }
         if pieces.len() > 1 {
-            joined.push(whole_seams(crate::surfaces::sewn_split(pieces)?.0, faces)?);
+            joined.push(whole_seams(crate::surfaces::sewn_split(pieces)?.0, faces, &split_before, on_tolerance(body, body))?);
         } else {
             joined.extend(pieces);
         }
@@ -2568,14 +2587,61 @@ fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<std::result::Resu
     })
 }
 
+/// Whether faces of one of the sets `within` of `r` are held to each other at a vertex by the
+/// vertex alone, so that sewing `parts` (its faces in pieces, [`connected_without`]) back along
+/// edges would let one go: the faces round a vertex stay on one vertex only where the edges that
+/// end there and the pieces connect them all. Such are the third sheet on a line two others are
+/// sewn along, held by the line's two ends, and sheets stitched at a point.
+fn held_by_a_corner(r: &brep::Brep, within: &[Vec<usize>], parts: &[Vec<usize>]) -> bool {
+    let set = |faces: &Vec<usize>| faces.iter().copied().collect::<BTreeSet<usize>>();
+    let (within, parts): (Vec<_>, Vec<_>) = (within.iter().map(set).collect(), parts.iter().map(set).collect());
+    // The faces of each edge that ends at a vertex, and each face with a loop that is the vertex.
+    let mut at: BTreeMap<u32, Vec<BTreeSet<usize>>> = BTreeMap::new();
+    for e in &r.edges {
+        for v in e.vertices {
+            at.entry(v).or_default().push(e.uses.iter().map(|u| u.face as usize).collect());
+        }
+    }
+    for (f, face) in r.faces.iter().enumerate() {
+        for l in &face.loops {
+            if let brep::Loop::Vertex { vertex } = l {
+                at.entry(*vertex).or_default().push(BTreeSet::from([f]));
+            }
+        }
+    }
+    let apart = |joined: &[BTreeSet<usize>], round: &BTreeSet<usize>| {
+        let mut reached: BTreeSet<usize> = round.first().copied().into_iter().collect();
+        loop {
+            let before = reached.len();
+            for set in joined.iter().chain(&parts).filter(|set| !set.is_disjoint(round)) {
+                if !set.is_disjoint(&reached) {
+                    reached.extend(set.intersection(round));
+                }
+            }
+            if reached.len() == before {
+                return reached.len() < round.len();
+            }
+        }
+    };
+    at.values().any(|joined| {
+        let round: BTreeSet<usize> = joined.iter().flatten().copied().collect();
+        // A vertex of one or two faces with an edge between them, as most are, is settled at once.
+        !joined.iter().any(|set| set.len() == round.len()) && within.iter().any(|w| apart(joined, &round.intersection(w).copied().collect()))
+    })
+}
+
 /// `piece`, faces sewn back on their bounds, with each seam of a face of `faces` made one edge
 /// where it is split at a vertex only that seam's two edges end at ([`joined_at`]): the corner a
-/// trimmed face had on the side of the face beside it, once both reach past it. The sheet is then
-/// the same whichever order its faces went back in, and the seam keeps the one name it has. A
-/// seam the kernel does not join there (its two edges are not one curve, or joining them would
-/// grow a tolerance) stays split: it is sewn all the same.
-fn whole_seams(piece: Piece, faces: &[usize]) -> Result<Piece> {
-    let at = split_seams(&piece, faces);
+/// trimmed face had on the side of the face beside it, once both reach past it. A split the seam
+/// had before (within `tol` of a point of `split_before`) stays. The sheet is then the same
+/// whichever order its faces went back in, and the seam keeps the one name it has. A seam the
+/// kernel does not join there (its two edges are not one curve, or joining them would grow a
+/// tolerance) stays split: it is sewn all the same.
+fn whole_seams(piece: Piece, faces: &[usize], split_before: &[[f64; 3]], tol: f64) -> Result<Piece> {
+    let (r, histories) = &piece;
+    let mut at = split_seams(r, |f| histories.get(f).and_then(own_face), faces);
+    let spot = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    at.retain(|v| r.vertices.get(*v).is_some_and(|v| split_before.iter().all(|p| spot(p).dist(spot(&v.point)) > tol)));
     if at.is_empty() {
         return Ok(piece);
     }
@@ -2610,11 +2676,11 @@ fn whole_seams(piece: Piece, faces: &[usize]) -> Result<Piece> {
     Ok(piece)
 }
 
-/// The vertices of `piece` where two edges end and no other, both edges of one seam between a
-/// face of `faces` and one other face.
-fn split_seams((r, histories): &Piece, faces: &[usize]) -> Vec<usize> {
+/// The vertices of `r` where two edges end and no other, both edges of one seam between a face of
+/// `faces` and one other face, the faces named by `name`.
+fn split_seams(r: &brep::Brep, name: impl Fn(usize) -> Option<usize>, faces: &[usize]) -> Vec<usize> {
     let mut seam_of = BTreeMap::new();
-    for (pair, edges) in seams(r, |f| histories.get(f).and_then(own_face)) {
+    for (pair, edges) in seams(r, name) {
         if faces.contains(&pair.0) || faces.contains(&pair.1) {
             seam_of.extend(edges.into_iter().filter(|e| r.edges.get(*e).is_some_and(|e| e.uses.len() == 2)).map(|e| (e, pair)));
         }
@@ -2637,16 +2703,17 @@ fn split_seams((r, histories): &Piece, faces: &[usize]) -> Vec<usize> {
 
 /// Why `out` (the faces of `body` sewn back, those of `alone` on their surfaces' bounds, each as
 /// it was untrimmed alone) is not sewn as `body` was, or `None` where it is:
-/// - along each edge two faces shared they are sewn again; else their bounds part there;
-/// - each edge two faces share now lies on one they shared, or on a side of one of the two that
+/// - along the whole of each edge two faces shared they are sewn again; else their bounds part
+///   there, or a third face came to lie on part of it and one of the two was sewn to that instead;
+/// - each edge two faces share now lies on those they shared, or on a side of one of the two that
 ///   went back which holds an edge they shared: the seam runs on past where it ended, along a
 ///   neighbour that already reached further. Else a face came to lie along another's edge (a face
 ///   whose trim ran across its surface, not along its box, lies over the one cut off it), as it
-///   did where it is left open on a seam of two others ([`open_along_a_seam`]).
+///   did where one is left open on a seam of two others ([`open_along_a_seam`]).
 ///
-/// Which edge lies on which is the kernel's proof over the whole edge
-/// ([`solidcore_ops::Body::curve_on_edges`]), not a count: a seam lost and another edge met would
-/// leave the count as it was.
+/// Which edges an edge lies on is the kernel's proof over the whole of it
+/// ([`solidcore_ops::Body::curve_on_edges_together`]), not a count: a seam lost and another edge
+/// met would leave the count as it was.
 fn not_as_before(body: &Body, out: &Body, alone: &BTreeMap<usize, Body>) -> Result<Option<BoundsApart>> {
     let (r, o) = (body.record(), out.record());
     let history = out.history().ok_or_else(|| failed("bounds", "the faces sewn back can't be told apart"))?;
@@ -2663,10 +2730,8 @@ fn not_as_before(body: &Body, out: &Body, alone: &BTreeMap<usize, Body>) -> Resu
         if as_it_was(pair, old, new) {
             continue;
         }
-        let sewn = record_edges(o, new)?;
-        for (i, e) in old.iter().zip(record_edges(r, old)?) {
-            // Held whole by an edge of the seam now, or split along it.
-            if !lies_on(out, new, e, tol)? && !any_lies_on(body, &[*i], &sewn, tol)? {
+        for e in record_edges(r, old)? {
+            if !lies_on(out, new, e, tol)? {
                 return Ok(Some(BoundsApart::Parted));
             }
         }
@@ -2695,12 +2760,15 @@ fn not_as_before(body: &Body, out: &Body, alone: &BTreeMap<usize, Body>) -> Resu
     Ok(open_along_a_seam(body, out, &was, alone, tol)?.then_some(BoundsApart::LiesAlong))
 }
 
-/// Whether a face of `alone`, back on its bounds in `out` (its faces the faces `was` of `body`),
-/// has an open edge lying on an edge two other faces of its part of the sheet share, where it had
-/// none before. That edge has its two faces, so the sewing left the third open on it: the face
-/// lies over one of them, or stands on their seam. The sewing split each of the two edges where
-/// the other ends, so one lies on the other only where both end at the same points, but for a seam
-/// of another face that went back, which may be one edge again since ([`whole_seams`]).
+/// Whether a face of `out` (its faces the faces `was` of `body`) has an open edge lying on an edge
+/// two other faces of its part of the sheet share, where it had none before: a face of `alone`,
+/// back on its bounds, on any such edge, or a face kept, on a seam of one that went back. That edge
+/// has its two faces, so the sewing left the third open on it: the face lies over one of them, or
+/// stands on their seam. Which two of three open edges on one line are sewn is up to the order and
+/// the way the faces were drawn, so the one left over is looked for among all three. The sewing
+/// split each of the two edges where the other ends, so one lies on the other only where both end
+/// at the same points, but for a seam of another face that went back, which may be one edge again
+/// since ([`whole_seams`]).
 fn open_along_a_seam(body: &Body, out: &Body, was: &[usize], alone: &BTreeMap<usize, Body>, tol: f64) -> Result<bool> {
     let (r, o) = (body.record(), out.record());
     let open = |r: &brep::Brep, f: usize, name: &dyn Fn(usize) -> Option<usize>| -> Vec<usize> {
@@ -2709,7 +2777,9 @@ fn open_along_a_seam(body: &Body, out: &Body, was: &[usize], alone: &BTreeMap<us
     };
     let (before, now) = (seams(r, Some), seams(o, |f| was.get(f).copied()));
     for group in connected_faces(r) {
-        for &f in group.iter().filter(|f| alone.contains_key(*f)) {
+        let group: BTreeSet<usize> = group.into_iter().collect();
+        for &f in &group {
+            let went_back = alone.contains_key(&f);
             let others = |pairs: &BTreeMap<(usize, usize), Vec<usize>>| -> Vec<(usize, bool)> {
                 pairs
                     .iter()
@@ -2717,7 +2787,11 @@ fn open_along_a_seam(body: &Body, out: &Body, was: &[usize], alone: &BTreeMap<us
                     .flat_map(|((a, b), edges)| edges.iter().map(|e| (*e, alone.contains_key(a) || alone.contains_key(b))))
                     .collect()
             };
-            let theirs = others(&now);
+            let mut theirs = others(&now);
+            theirs.retain(|(_, back)| went_back || *back);
+            if theirs.is_empty() {
+                continue;
+            }
             let had: Vec<usize> = others(&before).into_iter().map(|(e, _)| e).collect();
             for side in record_edges(o, &open(o, f, &|i| was.get(i).copied()))? {
                 let ends_there = |e: usize| o.edges.get(e).is_some_and(|e| same_ends(o, side, e, tol));
@@ -2749,8 +2823,8 @@ fn record_edges<'a>(r: &'a brep::Brep, of: &[usize]) -> Result<Vec<&'a brep::Edg
     of.iter().map(|e| record_edge(r, *e)).collect()
 }
 
-/// Whether the whole of edge `e` (of any body) lies on one of the edges `on` of `b`, within `tol`
-/// and the edges' own tolerances.
+/// Whether the whole of edge `e` (of any body) lies on the edges `on` of `b`, on one of them or on
+/// several end to end, within `tol` and the edges' own tolerances.
 fn lies_on(b: &Body, on: &[usize], e: &brep::Edge, tol: f64) -> Result<bool> {
     if on.is_empty() {
         return Ok(false);
@@ -2758,10 +2832,10 @@ fn lies_on(b: &Body, on: &[usize], e: &brep::Edge, tol: f64) -> Result<bool> {
     let form = b.ops_body().ok_or_else(|| failed("bounds", "the surface has no solidcore form"))?;
     let (ops, order) = &*form;
     let own = on.iter().filter_map(|i| b.record().edges.get(*i)).map(|e| e.tolerance).fold(e.tolerance, f64::max);
-    ops.curve_on_edges(order, on, e.parameters(), e.interval, tol + own).map_err(|err| failed("bounds", err.to_string()))
+    ops.curve_on_edges_together(order, on, e.parameters(), e.interval, tol + own).map_err(|err| failed("bounds", err.to_string()))
 }
 
-/// Whether one of `edges` lies on one of the edges `on` of `b` ([`lies_on`]).
+/// Whether one of `edges` lies on the edges `on` of `b` ([`lies_on`]).
 fn any_lies_on(b: &Body, on: &[usize], edges: &[&brep::Edge], tol: f64) -> Result<bool> {
     for e in edges.iter().copied() {
         if lies_on(b, on, e, tol)? {
@@ -4551,18 +4625,25 @@ mod tests {
 
     /// Four cubic spans closing smoothly round the origin (the uniform cubic B-spline whose
     /// control points are the square (±10, ±10): its Bézier points are sixths and thirds of
-    /// theirs), as one closed wall from z = `from` to `to`.
-    fn round_wall(from: f64, to: f64) -> Body {
+    /// theirs), as one closed wall from z = `from` to `to`, starting at (20/3, 20/3) and drawn on
+    /// the plane seen from above or, where `below`, on the one seen from below, so that it runs
+    /// round the other way.
+    fn round_wall(from: f64, to: f64, below: bool) -> Body {
         let v = Vec2::new;
+        let plane = if below { Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y * -1.0 } } else { Plane::XY };
+        let (from, to) = if below { (-to, -from) } else { (from, to) };
         let (a, b) = (20.0 / 3.0, 10.0 / 3.0);
         let c = |p0, p1, p2, p3| Seg2::Cubic { p0, p1, p2, p3 };
-        let chain = vec![
+        let mut chain = vec![
             c(v(a, a), v(b, 10.0), v(-b, 10.0), v(-a, a)),
             c(v(-a, a), v(-10.0, b), v(-10.0, -b), v(-a, -a)),
             c(v(-a, -a), v(-b, -10.0), v(b, -10.0), v(a, -a)),
             c(v(a, -a), v(10.0, -b), v(10.0, b), v(a, a)),
         ];
-        let out = crate::extrude_sheet_whole_curves(&Plane::XY, &[chain], from, to, &|_, _| true).unwrap();
+        if below {
+            chain.rotate_right(1);
+        }
+        let out = crate::extrude_sheet_whole_curves(&plane, &[chain], from, to, &|_, _| true).unwrap();
         assert_eq!(counts(&out), (1, 1, 3), "one wall closed on its seam");
         out
     }
@@ -4572,25 +4653,200 @@ mod tests {
     /// one's rim. Back on its bounds it is the whole wall again, its two ends one seam that it
     /// shares with no other face, sewn to the wall below all round: the two walls' areas in one
     /// shell. Edges: two seams, two outer rims and the rim between, one closed edge again: 5.
+    /// The same with either wall drawn from below, its rim running the other way round.
     #[test]
     fn a_closed_face_back_on_its_bounds_is_sewn_all_round() {
-        let (above, below) = (round_wall(0.0, 20.0), round_wall(-10.0, 0.0));
-        let half = crate::trim(&above, &across(Vec3::X, 0.0), Vec3::new(-55.0 / 6.0, 0.0, 5.0)).unwrap();
-        assert!(rel(area(&half), 0.5 * area(&above)) < 1e-7, "{} of {}", area(&half), area(&above));
-        let sewn = sewn_up(&half, &below);
-        assert_eq!(sewn.shell_count(), 1);
-        let (out, said) = back(&sewn, &[Vec3::new(-55.0 / 6.0, 0.0, 20.0)]);
-        let want = area(&above) + area(&below);
-        assert!(rel(area(&out), want) < 1e-7, "{} vs {want}", area(&out));
-        assert_eq!((counts(&out), said), ((2, 1, 5), vec![]));
-        let own_seams = out.record().edges.iter().filter(|e| matches!(e.uses.as_slice(), [a, b] if a.face == b.face)).count();
-        assert_eq!(own_seams, 2, "each wall closes on its own seam");
-        // Beside the half of the wall below, the same: sewn along that half, free round the rest.
-        let low = crate::trim(&below, &across(Vec3::X, 0.0), Vec3::new(-55.0 / 6.0, 0.0, -5.0)).unwrap();
-        let (out, said) = back(&sewn_up(&half, &low), &[Vec3::new(-55.0 / 6.0, 0.0, 20.0)]);
-        let want = area(&above) + area(&low);
-        assert!(rel(area(&out), want) < 1e-7, "{} vs {want}", area(&out));
-        assert_eq!((out.face_count(), out.shell_count(), said), (2, 1, vec![]));
+        for (over, under) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (above, below) = (round_wall(0.0, 20.0, over), round_wall(-10.0, 0.0, under));
+            let half = crate::trim(&above, &across(Vec3::X, 0.0), Vec3::new(-55.0 / 6.0, 0.0, 5.0)).unwrap();
+            assert!(rel(area(&half), 0.5 * area(&above)) < 1e-7, "{} of {}", area(&half), area(&above));
+            let sewn = sewn_up(&half, &below);
+            assert_eq!(sewn.shell_count(), 1);
+            let (out, said) = back(&sewn, &[Vec3::new(-55.0 / 6.0, 0.0, 20.0)]);
+            let want = area(&above) + area(&below);
+            assert!(rel(area(&out), want) < 1e-7, "{over} {under}: {} vs {want}", area(&out));
+            assert_eq!((counts(&out), said), ((2, 1, 5), vec![]), "{over} {under}");
+            let own_seams = out.record().edges.iter().filter(|e| matches!(e.uses.as_slice(), [a, b] if a.face == b.face)).count();
+            assert_eq!(own_seams, 2, "each wall closes on its own seam");
+            // Beside the half of the wall below, the same: sewn along that half, free round the rest.
+            let low = crate::trim(&below, &across(Vec3::X, 0.0), Vec3::new(-55.0 / 6.0, 0.0, -5.0)).unwrap();
+            let (out, said) = back(&sewn_up(&half, &low), &[Vec3::new(-55.0 / 6.0, 0.0, 20.0)]);
+            let want = area(&above) + area(&low);
+            assert!(rel(area(&out), want) < 1e-7, "{over} {under}: {} vs {want}", area(&out));
+            assert_eq!((out.face_count(), out.shell_count(), said), (2, 1, vec![]), "{over} {under}");
+        }
+    }
+
+    /// A flat wall standing on the line x = `at`.x, y = `at`.y, its outline the points `outline`
+    /// (how far from the line towards `to`, z). Drawn in one of the four ways `drawn` (0 to 3) of
+    /// laying the sketch plane's axes: x out from the line or in to it, y up or down.
+    fn standing(at: Vec3, to: Vec3, outline: &[(f64, f64)], drawn: u32) -> Body {
+        let [x, y] = [drawn & 1, (drawn >> 1) & 1].map(|b| if b == 1 { -1.0 } else { 1.0 });
+        let plane = Plane { origin: at, x: to.normalized().unwrap() * x, y: Vec3::Z * y };
+        let points: Vec<Vec2> = outline.iter().map(|(u, z)| Vec2::new(u * x, z * y)).collect();
+        patch_region(&plane, &Region2 { outer: Loop2::polygon(&points), holes: vec![] }).unwrap()
+    }
+
+    /// Three walls standing on the z axis: A in y = 0, 20 wide and 0…30 high, its top slanted down
+    /// to z = 28 at the axis (600 − 8 · 2 / 2 = 592 mm²); B, 20 by 0…20 (400 mm²); C in x = 0, 20
+    /// wide and 10…30 high, its low corner slanted off up to z = 20 at the axis (400 − 5 · 10 / 2
+    /// = 375 mm²). A is sewn to B along z 0…20 and to C along 20…28: 1367 mm², one shell,
+    /// (5 + 1) + 4 + (5 + 1) − 2 = 14 edges.
+    ///
+    /// A and C both back on their bounds, C reaches down to z = 10 and lies on the seam of A and B:
+    /// three sides on 10…20, two of which the sewing joins, which two being up to how the walls
+    /// were drawn. Whichever they are, it is refused; with A and C sewn there, A and B would be
+    /// sewn along half of what they were and B left open on the rest. A alone goes back sewn to both:
+    /// 1375 mm² and 5 + 4 + 5 − 2 = 12 edges. C alone is left apart, 1392 mm² in two shells, with
+    /// a word, as 0.73.0 built it without.
+    #[test]
+    fn a_seam_sewn_back_in_part_is_refused_however_the_walls_are_drawn() {
+        let (slant_a, slant_c) = (Vec3::new(4.0, 0.0, 29.0), Vec3::new(0.0, 2.5, 15.0));
+        for drawn in 0..64 {
+            let a = [(0.0, 0.0), (20.0, 0.0), (20.0, 30.0), (8.0, 30.0), (0.0, 28.0)];
+            let b = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)];
+            let c = [(0.0, 20.0), (5.0, 10.0), (20.0, 10.0), (20.0, 30.0), (0.0, 30.0)];
+            let a = standing(Vec3::ZERO, Vec3::X, &a, drawn & 3);
+            let b = standing(Vec3::ZERO, Vec3::new(-3.0, -4.0, 0.0), &b, (drawn >> 2) & 3);
+            let c = standing(Vec3::ZERO, Vec3::Y, &c, drawn >> 4);
+            let sewn = crate::stitch(&[&a, &b, &c], 0.0).unwrap();
+            assert!(rel(area(&sewn), 1367.0) < 1e-9, "{drawn}: {}", area(&sewn));
+            assert_eq!(counts(&sewn), (3, 1, 14), "{drawn}");
+            let both = extend_surface(&sewn, &[slant_a, slant_c], &with(ExtendMode::Natural, ExtendLimit::Bounds, true));
+            assert!(matches!(both, Err(KernelError::Invalid(_))), "{drawn}: {:?}", both.map(|b| (area(&b), counts(&b))));
+            let (out, said) = back(&sewn, &[slant_a]);
+            assert!(rel(area(&out), 1375.0) < 1e-9, "{drawn}: {}", area(&out));
+            assert_eq!((counts(&out), said), ((3, 1, 12), vec![]), "{drawn}");
+            let (out, said) = back(&sewn, &[slant_c]);
+            assert!(rel(area(&out), 1392.0) < 1e-9, "{drawn}: {}", area(&out));
+            assert_eq!((out.face_count(), out.shell_count(), said.len()), (3, 2, 1), "{drawn}: {said:?}");
+        }
+    }
+
+    /// A wall kept is asked about too. A, 20 wide and 0…20 high in x = 0, its top slanted down to
+    /// z = 10 at the axis (400 − 5 · 10 / 2 = 375 mm²); B in y = 0, 20 by 0…20 (400); K from the
+    /// axis to (20, 10), 10…20 high (10 √500); M joining the far sides of B and K (10 by 0…20,
+    /// 200). Stitched, B is sewn to A along z 0…10 and to K along 10…20; that second seam is
+    /// unstitched, so B and K stand open there on one line. A back on its bounds reaches up along
+    /// both: whichever two the sewing joins, a third is left open on them, so A is left apart with
+    /// a word, 400 + 400 + 200 + 10 √500 mm² in two shells, the same however the walls are drawn.
+    #[test]
+    fn a_kept_wall_left_open_on_a_new_seam_is_seen_however_the_walls_are_drawn() {
+        for drawn in 0..64 {
+            let a = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (5.0, 20.0), (0.0, 10.0)];
+            let rectangle = |wide: f64, low: f64| [(0.0, low), (wide, low), (wide, 20.0), (0.0, 20.0)];
+            let a = standing(Vec3::ZERO, Vec3::Y, &a, drawn & 3);
+            let b = standing(Vec3::ZERO, Vec3::X, &rectangle(20.0, 0.0), (drawn >> 2) & 3);
+            let k = standing(Vec3::ZERO, Vec3::new(2.0, 1.0, 0.0), &rectangle(500f64.sqrt(), 10.0), drawn >> 4);
+            let m = standing(Vec3::new(20.0, 0.0, 0.0), Vec3::Y, &rectangle(10.0, 0.0), 0);
+            let sewn = crate::stitch(&[&a, &b, &m, &k], 0.0).unwrap();
+            let (cut, left) = crate::unstitch_edges(&sewn, &[Vec3::new(0.0, 0.0, 15.0)]).unwrap();
+            let open = left.unwrap();
+            assert_eq!((cut.len(), counts(&open)), (0, (4, 1, 16)), "{drawn}");
+            let (out, said) = back(&open, &[Vec3::new(0.0, 2.5, 15.0)]);
+            let want = 1000.0 + 10.0 * 500f64.sqrt();
+            assert!(rel(area(&out), want) < 1e-9, "{drawn}: {} vs {want}", area(&out));
+            assert_eq!((counts(&out), said.len()), ((4, 2, 16), 1), "{drawn}: {said:?}");
+        }
+    }
+
+    /// Two tubes of radius 10 sewn round the rim they share at z = 0, one 0…20 cut by the plane
+    /// 0.3 x + z = 12 and one −10…0 cut by 0.3 x + z = −6: heights 12 and 6 on average, 2 π 10 · 18
+    /// mm². A cylinder cut so is as high as its cut reaches, 0…15 and −9…0. Both back on their
+    /// bounds: 2 π 10 · 24 mm², one shell, and two seams, two free rims and the shared one, 5
+    /// edges. Each is drawn on the plane seen from above, from below (its circle runs the other
+    /// way round), or turned a quarter (its circle starts elsewhere, so the shared rim is two
+    /// edges, 6 in all). One of them alone: 2 π 10 · 21 mm², sewn as well.
+    #[test]
+    fn closed_walls_go_back_sewn_round_their_rim_whichever_way_each_is_drawn() {
+        let circle = || vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = |from: f64, to: f64, drawn: usize| {
+            let (x, y) = [(Vec3::X, Vec3::Y), (Vec3::X, Vec3::Y * -1.0), (Vec3::Y, Vec3::X * -1.0)][drawn];
+            let (from, to) = if drawn == 1 { (-to, -from) } else { (from, to) };
+            crate::extrude_sheet(&Plane { origin: Vec3::ZERO, x, y }, &[circle()], from, to).unwrap()
+        };
+        let slanted = |z: f64| SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, z), Vec3::new(0.3, 0.0, 1.0)).unwrap());
+        let (high, low) = (Vec3::new(0.0, -10.0, 12.0), Vec3::new(0.0, -10.0, -6.0));
+        for (over, under) in (0..3).flat_map(|a| (0..3).map(move |b| (a, b))) {
+            let a = crate::trim(&tube(0.0, 20.0, over), &slanted(12.0), Vec3::new(-10.0, 0.0, 2.0)).unwrap();
+            let b = crate::trim(&tube(-10.0, 0.0, under), &slanted(-6.0), Vec3::new(10.0, 0.0, -1.0)).unwrap();
+            let sewn = sewn_up(&a, &b);
+            assert!(rel(area(&sewn), 360.0 * PI) < 1e-7, "{over} {under}: {}", area(&sewn));
+            assert_eq!(sewn.shell_count(), 1, "{over} {under}");
+            let (out, said) = back(&sewn, &[high, low]);
+            assert!(rel(area(&out), 480.0 * PI) < 1e-7, "{over} {under}: {}", area(&out));
+            let edges = if (over == 2) == (under == 2) { 5 } else { 6 };
+            assert_eq!((counts(&out), said), ((2, 1, edges), vec![]), "{over} {under}");
+            for one in [high, low] {
+                let (out, said) = back(&sewn, &[one]);
+                assert!(rel(area(&out), 420.0 * PI) < 1e-7, "{over} {under}, {one:?}: {}", area(&out));
+                assert_eq!((out.face_count(), out.shell_count(), said), (2, 1, vec![]), "{over} {under}, {one:?}");
+            }
+        }
+    }
+
+    /// A wall held by corners alone is not let go. Three walls 40 by 20 from the z axis, stitched:
+    /// two share the edge on it and the third is held by that edge's two ends only (one shell, 11
+    /// edges, 8 vertices, whichever two they are). A fourth, 30 by 20, stands on the far side of
+    /// the first with its far top corner cut off (600 − 8 · 8 / 2 = 568 mm²): 2968 mm², 11 + 5 − 1
+    /// = 15 edges, 8 + 5 − 2 = 11 vertices, one shell. That one back on its bounds (3000 mm²) could
+    /// be sewn along its whole side again, but the faces are put side by side in sets that edges
+    /// join, and the third wall would come off the axis's ends without a word. So it is left apart
+    /// itself, with why, as 0.73.0 built it without: two shells, 11 + 4 = 15 edges, 8 + 4 = 12
+    /// vertices. Two faces at once are refused for it.
+    #[test]
+    fn a_wall_held_by_corners_alone_is_not_let_go() {
+        let rectangle = [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)];
+        let slanted = [(0.0, 0.0), (40.0, 0.0), (40.0, 12.0), (32.0, 20.0), (0.0, 20.0)];
+        let cut = [(0.0, 0.0), (30.0, 0.0), (30.0, 12.0), (22.0, 20.0), (0.0, 20.0)];
+        let fourth = standing(Vec3::new(40.0, 0.0, 0.0), Vec3::Y, &cut, 0);
+        let corner = Vec3::new(40.0, 26.0, 16.0);
+        let shape = |b: &Body| (counts(b), b.vertex_count());
+        for order in ORDERS {
+            for drawn in 0..4 {
+                let to = [Vec3::X, Vec3::Y, Vec3::new(-3.0, -4.0, 0.0)];
+                let mut walls: Vec<Body> = order.iter().map(|i| standing(Vec3::ZERO, to[*i], &rectangle, if *i == 1 { drawn } else { 0 })).collect();
+                walls.push(fourth.clone());
+                let sewn = crate::stitch(&walls.iter().collect::<Vec<_>>(), 0.0).unwrap();
+                assert!(rel(area(&sewn), 2968.0) < 1e-9, "{order:?} {drawn}: {}", area(&sewn));
+                assert_eq!(shape(&sewn), ((4, 1, 15), 11), "{order:?} {drawn}");
+                let (out, said) = back(&sewn, &[corner]);
+                assert!(rel(area(&out), 3000.0) < 1e-9, "{order:?} {drawn}: {}", area(&out));
+                assert_eq!(shape(&out), ((4, 2, 15), 12), "{order:?} {drawn}");
+                assert_eq!(said, [ExtendNote::BoundsLeftApart { why: BoundsApart::HeldByACorner }], "{order:?} {drawn}");
+            }
+        }
+        let walls = [
+            standing(Vec3::ZERO, Vec3::X, &rectangle, 0),
+            standing(Vec3::ZERO, Vec3::Y, &slanted, 0),
+            standing(Vec3::ZERO, Vec3::new(-3.0, -4.0, 0.0), &rectangle, 0),
+            fourth,
+        ];
+        let sewn = crate::stitch(&walls.iter().collect::<Vec<_>>(), 0.0).unwrap();
+        let both = extend_surface(&sewn, &[corner, Vec3::new(0.0, 36.0, 16.0)], &with(ExtendMode::Natural, ExtendLimit::Bounds, true));
+        assert!(matches!(&both, Err(KernelError::Invalid(m)) if m.contains("held to the others by a corner alone")), "{:?}", both.err());
+    }
+
+    /// A seam split before stays split there. A, 20 by 0…20 in y = 0 with its top slanted down to
+    /// z = 12 at the axis (400 − 8 · 8 / 2 = 368 mm²), sewn along z 0…12 to B in x = 0, 20 by 0…20,
+    /// whose side has a vertex at z = 5: 768 mm², 6 + 6 − 2 = 10 edges. A back on its bounds: 800
+    /// mm², sewn along 0…5 and 5…20, the split at A's old corner gone and B's own kept: 5 + 5 − 2
+    /// = 8 edges.
+    #[test]
+    fn a_split_the_seam_had_before_stays() {
+        let a = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (8.0, 20.0), (0.0, 12.0)];
+        let b = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, 5.0)];
+        for drawn in 0..16 {
+            let sewn = sewn_up(&standing(Vec3::ZERO, Vec3::X, &a, drawn & 3), &standing(Vec3::ZERO, Vec3::Y, &b, drawn >> 2));
+            assert!(rel(area(&sewn), 768.0) < 1e-9, "{drawn}: {}", area(&sewn));
+            assert_eq!(counts(&sewn), (2, 1, 10), "{drawn}");
+            let (out, said) = back(&sewn, &[Vec3::new(4.0, 0.0, 16.0)]);
+            assert!(rel(area(&out), 800.0) < 1e-9, "{drawn}: {}", area(&out));
+            assert_eq!((counts(&out), said), ((2, 1, 8), vec![]), "{drawn}");
+            for (lo, hi) in [(0.0, 5.0), (5.0, 20.0)] {
+                assert!(edge_between(&out, Vec3::new(0.0, 0.0, lo), Vec3::new(0.0, 0.0, hi), 2), "{drawn}: sewn from {lo} to {hi}");
+            }
+        }
     }
 
     /// One seam lost and another edge met is not a sheet sewn as before, though the faces share

@@ -3514,6 +3514,9 @@ fn left_apart(n: &kernel::ExtendNote) -> Option<String> {
     let why = match why {
         kernel::BoundsApart::Parted => "no longer meets the faces beside it along the edges they shared",
         kernel::BoundsApart::LiesAlong => "would lie along an edge of a face it was not sewn to there",
+        kernel::BoundsApart::HeldByACorner => {
+            "could not be sewn back to the faces beside it without letting go of a face held to the others by a corner alone"
+        }
         kernel::BoundsApart::NotSewn { why } => {
             log::debug!("Surface Extend: the face was not sewn back: {why}");
             "could not be sewn back to the faces beside it"
@@ -3579,6 +3582,10 @@ mod tests {
         for (why, words) in [
             (kernel::BoundsApart::Parted, "no longer meets the faces beside it along the edges they shared"),
             (kernel::BoundsApart::LiesAlong, "would lie along an edge of a face it was not sewn to there"),
+            (
+                kernel::BoundsApart::HeldByACorner,
+                "could not be sewn back to the faces beside it without letting go of a face held to the others by a corner alone",
+            ),
             (kernel::BoundsApart::NotSewn { why: "SMLib stitch: status 7".into() }, "could not be sewn back to the faces beside it"),
         ] {
             let want = format!("the face is back on its bounds but {words}, so it is left apart from the other faces, its edges open");
