@@ -4267,6 +4267,38 @@ mod tests {
         assert_eq!(redefined(&h), params);
     }
 
+    /// Near point takes a component's origin, and the command gets the place it stands at: it
+    /// reads coordinates alone.
+    #[test]
+    fn between_faces_apart_sends_a_component_origin_as_its_place() {
+        solidcraft_engine::kernel::api::asked::with(std::sync::Arc::new(Elsewhere), || {
+            let mut h = Harness::new();
+            let walls = boss_walls(&mut h);
+            let mark =
+                h.app.run("component.create", json!({"name":"Mark","activate":false,"grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+            h.app.run("occurrence.move", json!({"occurrence":mark,"translate":[20,-15,15]})).unwrap();
+            h.app.run("component.capture_position", json!({})).unwrap();
+            h.app.session.selection = walls.to_vec();
+            h.step(&json!({"start":"solid.fillet"})).unwrap();
+            h.frames_after_preview(4);
+            h.step(&json!({"click":{"handle":"dialog:ui.fillet_between_faces"}})).unwrap();
+            h.frames_after_preview(4);
+            let name = solidcraft_engine::origins::key(&[mark], "O");
+            let hit = crate::viewport::Hit::ConstructionPoint { name: name.clone(), feature: None };
+            let d = h.app.dialog.as_mut().unwrap();
+            let near = d.inputs.iter_mut().find(|i| i.label == FILLET_NEAR).unwrap();
+            let picked = near.accepts(&hit, None, |_, _| false).unwrap();
+            assert_eq!(picked, Sel::ConstructionPoint { name, feature: None });
+            near.items = vec![picked];
+            h.frames_after_preview(4);
+            let sent = parameters(&h);
+            assert_eq!(sent["near"], json!([20., -15., 15.]), "{sent}");
+            // Read, and answered by what this build can do.
+            let error = h.app.run("solid.fillet", sent).unwrap_err();
+            assert!(error.contains(solidcraft_engine::kernel::NO_ROUND_BETWEEN_FACES), "{error}");
+        });
+    }
+
     /// The kernel's own reason is shown as it is: the advice about edges would hide the one number
     /// that helps.
     #[test]

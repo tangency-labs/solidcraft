@@ -10934,6 +10934,18 @@ pub(crate) fn fillet_near_input() -> SelInput {
         .follows_control()
 }
 
+/// The place picked into [`FILLET_NEAR`], for the command, which reads coordinates alone: a
+/// construction point or a component's origin is sent as where it stands.
+fn fillet_near(s: &Session, inputs: &[SelInput]) -> Option<Value> {
+    let place = match inputs.iter().find(|i| i.label == FILLET_NEAR)?.items.first()? {
+        Sel::ConstructionPoint { name, feature } => {
+            point_of_pick(s, name, *feature).or_else(|| if feature.is_none() { s.origin_point(name) } else { None })
+        }
+        _ => None,
+    };
+    place.map(pt).or_else(|| object_point(inputs, FILLET_NEAR))
+}
+
 /// The picks a kept start belongs to, as `for_feature` filled them.
 fn kept_start_picks(picks: &[Sel]) -> Value {
     let key = picks.iter().filter_map(|x| match x {
@@ -12457,7 +12469,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     let faces = p.as_object_mut().and_then(|m| m.remove("faces")).ok_or_else(|| tr!("ui.fillet_between_faces_pair").to_string())?;
                     p["between_faces"] = faces;
                     if d.extra.contains_key(FACES_APART)
-                        && let Some(near) = object_point(&d.inputs, FILLET_NEAR)
+                        && let Some(near) = fillet_near(s, &d.inputs)
                     {
                         p["near"] = near;
                     }
