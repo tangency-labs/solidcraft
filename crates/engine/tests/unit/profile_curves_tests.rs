@@ -2798,7 +2798,8 @@ fn a_projection_that_adds_no_regions_keeps_the_points_in_pick_order() {
 
 /// Mirror twins picked by a mixed list (an index beside points) are still the regions under
 /// those picks after a parameter change renumbers the regions: the points are kept as a list of
-/// points keeps them (#22390), not turned into region numbers that name other regions.
+/// points keeps them (#22390, by the sides of their curves since #35324), not turned into region
+/// numbers that name other regions.
 #[test]
 fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
     let mixed = |r: &str| {
@@ -2825,8 +2826,9 @@ fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
     assert_eq!(last_error(&s), None);
     let ProfileSel::Mixed { picks } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
     assert_eq!(picks.len(), 5);
-    // Each point is kept as it is alone in a list; the ellipse's region is saved by its boundary.
-    assert!(matches!(&picks[1..4], [ProfileSel::Points { .. }, ProfileSel::Points { .. }, ProfileSel::Points { .. }]), "{picks:?}");
+    // Each point is kept as it is alone in a list, by the sides of the curves its twin region lies
+    // on (#35324); the ellipse's region is saved by its boundary.
+    assert!(matches!(&picks[1..4], [ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }]), "{picks:?}");
     assert!(matches!(&picks[4], ProfileSel::WholeBoundaries { .. }), "{picks:?}");
     assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved picks reopen");
     assert!((total(&s) - total(&by_points("3.04 mm", &TWIN_PICKS))).abs() < 1e-3);

@@ -3892,7 +3892,7 @@ fn surface_fillet_and_chamfer_sizes_are_lengths_in_the_design_unit() {
 #[test]
 fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
     use crate::dialogs_surface::Surf;
-    use solidcraft_engine::doc::{BodyName, FaceAt, FeatureKind, FilletTrim, IDENTITY, Position};
+    use solidcraft_engine::doc::{BodyName, ChamferReference, FaceAt, FeatureKind, FilletTrim, IDENTITY, Position};
     let mut app = app_with(json!([
         {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"A"}},
         {"command":"solid.box", "params":{"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"B"}},
@@ -3940,12 +3940,13 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         p,
         json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]}, "radius":"3 mm", "trim":"first", "extend":true})
     );
-    let chamfer = FeatureKind::SurfaceChamfer {
+    let mut chamfer = FeatureKind::SurfaceChamfer {
         a,
         b,
         distance: "2 mm".into(),
         distance2: None,
         angle: Some("30 deg".into()),
+        reference: ChamferReference::Upward,
         flip: true,
         trim: FilletTrim::None,
         extend: false,
@@ -3953,13 +3954,28 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         up: None,
     };
     let (k, (id, p)) = edit(&chamfer);
-    assert!(matches!(k, Surf::Chamfer { ctype: 2, flip: true, trim: 2, .. }));
+    assert!(matches!(k, Surf::Chamfer { ctype: 2, reference: 0, flip: true, trim: 2, .. }));
     assert_eq!(id, "surface.chamfer");
     assert_eq!(
         p,
         json!({"a":{"body":"A", "point":[5.0,5.0,10.0]}, "b":{"body":"B", "point":[20.0,5.0,5.0]},
                "distance":"2 mm", "angle":"30 deg", "flip":true, "trim":"none", "extend":false})
     );
+    // The surface the first distance is along comes back, and is sent (#32436).
+    for (saved, index, word) in [(ChamferReference::First, 1, "first"), (ChamferReference::Second, 2, "second")] {
+        if let FeatureKind::SurfaceChamfer { reference, .. } = &mut chamfer {
+            *reference = saved;
+        }
+        let (k, (_, p)) = edit(&chamfer);
+        assert!(matches!(k, Surf::Chamfer { reference, .. } if reference == index), "{k:?}");
+        assert_eq!(p["reference"], json!(word));
+    }
+    // With one distance both sides are alike: none is sent.
+    if let FeatureKind::SurfaceChamfer { angle, .. } = &mut chamfer {
+        *angle = None;
+    }
+    let (k, (_, p)) = edit(&chamfer);
+    assert!(matches!(k, Surf::Chamfer { ctype: 0, reference: 2, .. }) && p.get("reference").is_none(), "{k:?}: {p}");
 }
 
 /// Edit Feature restores a Fair or Match pick on the body it was saved on, even when another
@@ -5978,7 +5994,7 @@ fn midplane_asks_for_two_planes_then_builds_the_one_between_them() {
     h.app.start("construct.plane.midplane");
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Midplane));
+    assert!(matches!(d.kind, Kind::Midplane { other_bisector: false }));
     assert_eq!(d.inputs.len(), 2);
     let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
     assert!(!status.contains("is required"), "{status}");
@@ -5990,6 +6006,34 @@ fn midplane_asks_for_two_planes_then_builds_the_one_between_them() {
         solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|(_, name, _)| name != "Shelf").expect("the midplane");
     assert!(pl.normal().cross(Vec3::Z).len() < 1e-6, "{pl:?}");
     assert!((pl.origin.z - 10.0).abs() < 1e-6, "{pl:?}");
+}
+
+/// #36621: Midplane's Other bisector row previews and builds the plane that halves the larger
+/// angle, and Edit Feature opens with it ticked.
+#[test]
+fn midplane_other_bisector_row_builds_and_reopens() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("construct.plane.at_angle", json!({"base":"XY","axis":"X","angle":"60 deg","name":"Slope"})).unwrap();
+    h.app.start("construct.plane.midplane");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Plane { name: "Slope".into(), feature: None }];
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:checkbox:Other bisector"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let (id, pl) = solidcraft_engine::view::construction_planes(&h.app.session)
+        .into_iter()
+        .find(|(_, name, _)| name != "Slope")
+        .map(|(id, _, pl)| (id, pl))
+        .expect("the midplane");
+    assert!((pl.normal().dot(Vec3::Z).abs() - 0.5).abs() < 1e-9, "60° from XY: {pl:?}");
+    h.app.edit_feature(id);
+    h.settle();
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Midplane { other_bisector: true }));
 }
 
 /// Offset Plane through a point: a vertex picked as well as the plane puts the plane through
@@ -6587,7 +6631,7 @@ fn plane_tool_opens_as_the_method_its_picks_call_for() {
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "Shelf".into(), feature: None });
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Midplane), "a second plane chooses Midplane: {d:?}");
+    assert!(matches!(d.kind, Kind::Midplane { other_bisector: false }), "a second plane chooses Midplane: {d:?}");
     assert_eq!(d.items(), vec![Sel::Plane { name: "XY".into(), feature: None }, Sel::Plane { name: "Shelf".into(), feature: None }]);
     // Clicking Shelf again takes it out: one plane chooses Offset Plane again.
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "Shelf".into(), feature: None });
@@ -6598,7 +6642,7 @@ fn plane_tool_opens_as_the_method_its_picks_call_for() {
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "Shelf".into(), feature: None });
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Midplane), "{d:?}");
+    assert!(matches!(d.kind, Kind::Midplane { other_bisector: false }), "{d:?}");
     let commands = apply_commands(&h.app, d).unwrap();
     assert_eq!(commands[0].0, "construct.plane.midplane", "OK runs the method's own command");
     h.step(&json!({"key":"Enter"})).unwrap();
@@ -7881,6 +7925,52 @@ fn section_stack_takes_the_mesh_and_a_plane_and_sketches_each_section() {
     let d = h.app.dialog.as_ref().expect("the Section Stack dialog again");
     let Kind::MeshSectionStack { spacing, from, to, .. } = &d.kind else { panic!("{:?}", d.kind) };
     assert_eq!((spacing.as_str(), from.as_str(), to.as_str()), ("10 mm", "", ""));
+}
+
+/// Extruding a stack of an open mesh makes no slab where a section does not close: the status
+/// line says how many, and why. The section at the stack's end never has one, and is not reported.
+#[test]
+fn section_stack_says_how_many_sections_it_could_not_extrude() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let body = solidcraft_engine::kernel::box_solid(solidcraft_kernel::api::Vec3::ZERO, solidcraft_kernel::api::Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    for open in [false, true] {
+        // Open: the face at x = 10 is left out, so every section across it is an open outline.
+        let triangles: Vec<u32> = mesh
+            .triangles
+            .iter()
+            .filter(|t| !open || !t.iter().all(|i| mesh.positions.get(*i as usize).is_some_and(|p| (p.x - 10.).abs() < 1e-6)))
+            .flatten()
+            .copied()
+            .collect();
+        let mut doc = Document::default();
+        doc.add_feature(
+            FeatureKind::MeshImport {
+                file: "box.stl".into(),
+                meshes: vec![MeshData {
+                    name: "Mesh".into(),
+                    positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                    triangles: triangles.into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
+                }],
+            },
+            Some("Imported mesh"),
+        )
+        .unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.session = solidcraft_engine_app::session_new(doc);
+        h.app.status = None;
+        let reply = h.app.run("mesh.section_stack", json!({"body": "Mesh", "plane": "XY", "spacing": "10 mm", "extrude": true})).unwrap();
+        let status = h.app.status.clone().map(|(text, _, error)| (text, error));
+        if open {
+            let said = "Section Stack: sections drawn but not extruded: 3. no closed outline to extrude";
+            assert_eq!(status, Some((said.to_string(), false)), "{reply}");
+        } else {
+            assert_eq!(status, None, "{reply}");
+        }
+    }
 }
 
 /// Direct calls, previews and dialog apply all use the one source-bound naming scheme.
@@ -9450,6 +9540,132 @@ fn split_face_edit_restores_named_targets_and_refuses_a_missing_face() {
     let Kind::Surface(kind) = kind else { panic!("expected a surface dialog") };
     assert_eq!(inputs[0].items.len(), 1);
     assert!(crate::dialogs_surface::commands(&app, &kind, &inputs, &extra).is_err());
+}
+
+/// The dialogs of Trim, Split Face and Extend open with the tool face the feature follows, where a
+/// parameter took it, not with the face that lies at the saved point now (#38548).
+#[test]
+fn surface_tool_dialogs_reopen_on_the_face_that_moved() {
+    for (command, params) in [
+        ("surface.trim", json!({"body":"Sheet","tool":{"body":"Tool","point":[40,30,20]},"keep":[10,30,2],"name":"Cut"})),
+        ("solid.split_face", json!({"body":"Sheet","faces":[[10,30,2]],"tool":{"body":"Tool","point":[40,30,20]},"name":"Cut"})),
+        ("surface.extend", json!({"body":"Sheet","edges":[[20,30,2]],"up_to":{"body":"Tool","point":[40,30,20]},"name":"Cut"})),
+    ] {
+        let long = if command == "surface.extend" { 20 } else { 100 };
+        let mut app = app_with(json!([
+            {"command":"parameters.add","params":{"name":"X","expression":"40 mm"}},
+            {"command":"solid.box","params":{"corner":["X",-5,-10],"length":10,"width":70,"height":40,"operation":"new","body_name":"Tool"}},
+            {"command":"sketch.create","params":{"plane":"XY","offset":2,"name":"K"}},
+            {"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[long,60]}},
+            {"command":"sketch.finish","params":{}},
+            {"command":"surface.patch","params":{"sketch":"K","body_name":"Sheet"}},
+            {"command":command,"params":params}
+        ]));
+        app.session.execute("parameters.change", &json!({"name":"X","expression":"30 mm"})).unwrap();
+        let cut = app.session.doc.find_feature("Cut").unwrap().id;
+        let before = app.session.doc.feature_index(cut).unwrap();
+        app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
+        let dialog = crate::dialogs::for_feature(&app, cut, Some(before)).unwrap();
+        let tools: Vec<f64> = dialog
+            .inputs
+            .iter()
+            .flat_map(|input| &input.items)
+            .filter_map(|item| match item {
+                Sel::Face { body, point, .. } if body == "Tool" => Some(point.x),
+                _ => None,
+            })
+            .collect();
+        assert!(tools.len() == 1 && (tools[0] - 30.0).abs() < 1e-6, "{command}: {tools:?}");
+    }
+}
+
+/// Edit Feature and OK without a change keeps the flat tool face of a Trim or a Split Face a face,
+/// with its name, so the feature goes on following it (#38548). The sheet is 60 wide: cut at x = 40,
+/// 30 and 50, its piece from x = 0 is 2400, 1800 and 3000. `W` at 20 mm leaves the tool y -5 to 15,
+/// off the point picked at y = 30, and the face is still sent at a point inside its own edges. The
+/// tool is also in a part shown 7 mm along x, and a design saved without the name gets one on OK. A
+/// face the user picks in the window is a plane, as in a new Trim.
+#[test]
+fn an_unchanged_ok_keeps_the_flat_tool_face_of_a_trim_or_a_split_face() {
+    for (command, params) in [
+        ("surface.trim", json!({"body":"Sheet","tool":{"body":"Tool","point":[40,30,20]},"keep":[10,30,2],"name":"Cut"})),
+        ("solid.split_face", json!({"body":"Sheet","faces":[[10,30,2]],"tool":{"body":"Tool","point":[40,30,20]},"name":"Cut"})),
+    ] {
+        for (shift, named) in [(0.0, true), (7.0, true), (0.0, false)] {
+            let case = format!("{command}, shifted {shift}, named {named}");
+            let at = |x: f64| format!("{} mm", x - shift);
+            let mut steps = vec![
+                json!({"command":"parameters.add","params":{"name":"X","expression":at(40.0)}}),
+                json!({"command":"parameters.add","params":{"name":"W","expression":"70 mm"}}),
+            ];
+            if shift != 0.0 {
+                steps.push(json!({"command":"component.create","params":{"name":"ToolPart","grounded":false}}));
+            }
+            let tool = json!({"corner":["X",-5,-10],"length":10,"width":"W","height":40,"operation":"new","body_name":"Tool"});
+            steps.push(json!({"command":"solid.box","params":tool}));
+            if shift != 0.0 {
+                steps.push(json!({"command":"component.activate","params":{"component":"root"}}));
+                let by = json!({"occurrence":"ToolPart:1","space":"world","translate":[shift,0,0],"capture":true});
+                steps.push(json!({"command":"occurrence.move","params":by}));
+            }
+            steps.extend([
+                json!({"command":"sketch.create","params":{"plane":"XY","offset":2,"name":"K"}}),
+                json!({"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[100,60]}}),
+                json!({"command":"sketch.finish","params":{}}),
+                json!({"command":"surface.patch","params":{"sketch":"K","body_name":"Sheet"}}),
+                json!({"command":command,"params":params.clone()}),
+            ]);
+            let mut app = app_with(serde_json::Value::Array(steps));
+            if !named {
+                let mut saved: serde_json::Value = serde_json::from_str(&app.session.doc.to_json()).unwrap();
+                for feature in saved["features"].as_array_mut().unwrap() {
+                    feature.as_object_mut().unwrap().remove("face_names");
+                }
+                app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&saved.to_string()).unwrap());
+            }
+            let cut = app.session.doc.find_feature("Cut").unwrap().id;
+            let marker = app.session.doc.marker;
+            let before = app.session.doc.feature_index(cut).unwrap();
+            // Trim leaves the piece from x = 0; Split Face leaves it beside the rest of the 100 mm.
+            let cut_at = |app: &mut crate::SolveApp, x: f64| {
+                let faces = app.session.execute("model.faces", &json!({"body":"Sheet"})).unwrap();
+                let areas: Vec<f64> = faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+                let pieces = if command == "surface.trim" { 1 } else { 2 };
+                let piece = areas.iter().copied().fold(f64::INFINITY, f64::min);
+                assert!(areas.len() == pieces && (piece - 60.0 * x).abs() < 1e-6, "{case}, x = {x}: {areas:?}");
+            };
+            cut_at(&mut app, 40.0);
+            for (narrow, x) in [(false, 40.0), (true, 30.0)] {
+                if narrow {
+                    app.session.execute("parameters.change", &json!({"name":"W","expression":"20 mm"})).unwrap();
+                    app.session.execute("parameters.change", &json!({"name":"X","expression":at(x)})).unwrap();
+                }
+                app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
+                let mut dialog = crate::dialogs::for_feature(&app, cut, marker).unwrap();
+                let sent = apply_commands(&app, &dialog).unwrap().remove(0);
+                assert_eq!(sent.0, "timeline.redefine", "{case}");
+                let made = &sent.1["params"];
+                assert!(made.get("plane").is_none() && made.get("_kept_tool").is_none(), "{case}: {made}");
+                assert_eq!(made["tool"]["body"], "Tool", "{case}: {made}");
+                let y = made["tool"]["point"][1].as_f64().unwrap();
+                assert!(!narrow || (y > -5.0 && y < 15.0), "{case}: {made}");
+                dialog.inputs[1].items = vec![crate::dialogs::face_sel_on(&app.session, Some("Tool"), Vec3::new(x, 5.0, 10.0)).unwrap()];
+                let picked = apply_commands(&app, &dialog).unwrap().remove(0).1["params"].clone();
+                assert!(picked.get("tool").is_none() && picked["plane"]["normal"].is_array(), "{case}: {picked}");
+                app.session.execute("timeline.roll_to", &json!({"position":marker})).unwrap();
+                app.session.execute(&sent.0, &sent.1).unwrap();
+                let feature = app.session.doc.feature(cut).unwrap();
+                assert!(feature.face_names.last().is_some_and(|name| !name.is_empty()), "{case}: {:?}", feature.face_names);
+                cut_at(&mut app, x);
+                if !named {
+                    break;
+                }
+            }
+            let r = app.session.execute("parameters.change", &json!({"name":"X","expression":at(50.0)})).unwrap();
+            assert_eq!(r["errors"], json!([]), "{case}: {r}");
+            cut_at(&mut app, 50.0);
+        }
+    }
 }
 
 /// #16400: Plane Through Three Points takes a point on a mesh body's surface, the exact point of

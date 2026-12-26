@@ -122,6 +122,21 @@ ending the sketch clears the references. **Center and midpoint alignment guides*
 guides off, which also leaves the cursor unmoved; the configured snap-suppression modifier
 does the same for that gesture.
 
+### Choosing the snap
+
+Where several curves and points lie close together, a drawing tool snaps to one of them by
+itself. To choose another, press `]`: the snap moves to the next element near the cursor, going
+outwards from the nearest, and lights it up. `[` goes back. The elements are the sketch's points,
+the crossings of two curves, the midpoints of lines and the curves themselves.
+
+The snap you stop at is held. On a line, circle, arc or spline, the point slides along that curve
+as you move, and nothing else takes it. On a point, crossing or midpoint it stays there. Click to
+place the point with the usual constraint. Esc lets go of the snap and keeps the tool, and so does
+moving well away. The keys work in every 2D sketch tool that places points, also while the value
+boxes show, until you type a value: then the box takes them as typing. They are **Next Snap** and **Previous Snap** in Preferences › Keyboard Shortcuts, where
+you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
+`.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then
