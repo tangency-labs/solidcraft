@@ -7659,6 +7659,179 @@ fn a_large_bores_wall_moved_sideways_keeps_its_seam() {
     }
 }
 
+/// `b` turned by 0.7 rad about the x axis and moved to `base`, and where that takes the direction
+/// `d` and the point `p`.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn turned_to(b: &Body, base: [f64; 3], d: [f64; 3], p: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let (s, c) = det::sin_cos(0.7);
+    let turn = |[x, y, z]: [f64; 3]| [x, c * y - s * z, s * y + c * z];
+    let [x, y, z] = base;
+    b.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [x, y, z, 1.0],
+    ])
+    .unwrap();
+    let [px, py, pz] = turn(p);
+    (turn(d), [px + x, py + y, pz + z])
+}
+
+/// The face of `b` through `at`, lying at `start` along `way`, moved `d` along `way`: a solid that
+/// passes the check, with the faces, edges and vertices it had and the volume `expected`.
+fn slides(b: &Body, at: [f64; 3], way: [f64; 3], d: f64, expected: f64) {
+    let o = order(b);
+    let counts = b.counts().unwrap();
+    let round = through(b, &o, at);
+    let [x, y, z] = way;
+    let moved = transform_face(
+        b,
+        &o,
+        round,
+        [x * d, y * d, z * d],
+        at,
+        [0.0, 0.0, 1.0],
+        0.0,
+    );
+    assert_eq!(moved, Ok(true), "moved {d}");
+    b.check_solid().unwrap();
+    assert!(b.is_manifold_solid().unwrap(), "moved {d}");
+    assert_eq!(b.counts().unwrap(), counts, "moved {d}");
+    assert!(
+        rel(volume(b), expected) < 1e-8,
+        "moved {d}: {} {expected}",
+        volume(b)
+    );
+}
+
+/// solidcraft#41254: a pin of radius 3.16 with a half ball on its end, 11.8 up, and the half ball
+/// moved along the pin. The ball touches the pin's side along the circle between them, so the
+/// two do not cross, and every distance was refused. The move only makes the side longer or
+/// shorter: pi r^2 (h + d) + 2 pi r^3 / 3, down to 0.97 of the side's length and up to six radii.
+#[test]
+fn a_half_ball_on_a_pin_moves_along_the_pin() {
+    all_fixes();
+    let (r, h) = (3.16, 11.8);
+    for (base, d) in [
+        ([0.0; 3], -5.9),
+        ([0.0; 3], -0.97 * h),
+        ([0.0; 3], -0.01),
+        ([0.0; 3], 0.5),
+        ([0.0; 3], 6.0 * r),
+        ([2.0e3, -5.0e2, 7.0e2], -5.9),
+        ([2.0e3, -5.0e2, 7.0e2], 6.0 * r),
+    ] {
+        let b = crate::boolean::boolean(
+            make_cylinder([0.0; 3], r, h).unwrap(),
+            make_sphere([0.0, 0.0, h], r).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        // a point of the ball off its pole: (0.6, 0, 0.8) of its radius
+        let at = [0.6 * r, 0.0, h + 0.8 * r];
+        let (way, at) = turned_to(&b, base, [0.0, 0.0, 1.0], at);
+        let expected = PI * r * r * (h + d) + 2.0 * PI * r * r * r / 3.0;
+        slides(&b, at, way, d, expected);
+    }
+}
+
+/// A block 24 x 20 x 30 with a slot 8 wide through it, its bottom half round about the line at
+/// z = 20, and a hole of radius 2 down through the bottom.
+fn round_bottomed_slot() -> Body {
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let round = make_cylinder([0.0; 3], 4.0, 24.0).unwrap();
+    // the cylinder's z axis along y, from y = -12
+    round
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, -12.0, 20.0, 1.0],
+        ])
+        .unwrap();
+    let block = make_box([-12.0, -10.0, 0.0], [24.0, 20.0, 30.0]).unwrap();
+    let block = cut(block, round);
+    let block = cut(
+        block,
+        make_box([-4.0, -12.0, 20.0], [8.0, 24.0, 12.0]).unwrap(),
+    );
+    cut(block, make_cylinder([0.0, 0.0, -1.0], 2.0, 40.0).unwrap())
+}
+
+/// solidcraft#41254: a slot's half-round bottom runs into both sides of the slot smoothly, and into
+/// the block's two ends and a hole through it at an angle. Moved along the slot's sides, it takes
+/// off or adds the slot's floor, 8 x 20 less the hole's circle, times the distance. A move along
+/// the slot too is the same move.
+#[test]
+fn a_half_round_slot_bottom_moves_along_the_slots_sides() {
+    all_fixes();
+    for (base, d, along) in [
+        ([0.0; 3], -9.0, 0.0),
+        ([0.0; 3], -0.01, 0.0),
+        ([0.0; 3], 5.0, 0.0),
+        ([0.0; 3], 9.7, 0.0),
+        ([0.0; 3], 5.0, 0.6),
+        ([2.0e3, -5.0e2, 7.0e2], -9.0, 0.0),
+        ([2.0e3, -5.0e2, 7.0e2], 9.7, 0.0),
+    ] {
+        let b = round_bottomed_slot();
+        let expected = volume(&b) + (160.0 - 4.0 * PI) * d;
+        let (way, at) = turned_to(&b, base, [0.0, along, 1.0], [2.4, 6.0, 16.8]);
+        slides(&b, at, way, d, expected);
+    }
+}
+
+/// solidcraft#41254: a half ball moved out along its pin into a wall, and one moved in past a hole
+/// through the pin's side, are refused, and the body is as it was.
+#[test]
+fn a_half_ball_does_not_move_through_another_face() {
+    all_fixes();
+    let ball_pin = || {
+        crate::boolean::boolean(
+            make_cylinder([0.0, 0.0, -1.0], 3.0, 11.0).unwrap(),
+            make_sphere([0.0, 0.0, 10.0], 3.0).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    // a frame about the pin, its upper bar 2 above the ball
+    let frame = crate::boolean::boolean(
+        make_box([-10.0, -5.0, -4.0], [20.0, 10.0, 24.0]).unwrap(),
+        make_box([-7.0, -6.0, 0.0], [14.0, 12.0, 15.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let framed = crate::boolean::boolean(frame, ball_pin(), crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let holed = crate::boolean::boolean(
+        ball_pin(),
+        make_box([-4.0, -0.5, 7.5], [8.0, 1.0, 1.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    for (b, d) in [
+        (&framed, 3.0),
+        (&framed, 6.0),
+        (&holed, -2.0),
+        (&holed, -7.0),
+    ] {
+        let (o, before) = (order(b), volume(b));
+        let ball = through(b, &o, [1.8, 0.0, 12.4]);
+        let moved = transform_face(b, &o, ball, [0.0, 0.0, d], [0.0; 3], [0.0, 0.0, 1.0], 0.0);
+        assert!(moved.is_err(), "moved {d}: {moved:?}");
+        assert!(rel(volume(b), before) < 1e-12, "moved {d}");
+    }
+}
+
 #[test]
 #[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
 fn transform_face_retrims_two_tangent_step_rounds() {
