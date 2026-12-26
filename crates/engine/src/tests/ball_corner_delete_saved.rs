@@ -74,6 +74,10 @@ fn deleting_a_rim_mitred_over_sharp_uprights_saved_by_0_73_0_reopens_as_the_same
     let mut fresh = Session::default();
     block_rim_deleted(&mut fresh);
     near(cube(&mut fresh), "built here");
+    // The chain removal leaves the upright round the cylinder it was. The heal by extending the
+    // neighbours gave that face as a cone, so this tells which of the two built the block.
+    let m = run(&mut fresh, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["face_types"], json!({"cylinder": 1, "plane": 6}), "{m}");
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-rim-over-a-sharp-upright-0.73.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };

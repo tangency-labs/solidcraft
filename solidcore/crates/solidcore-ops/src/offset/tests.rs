@@ -20664,6 +20664,7 @@ fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
 /// meet at a mitre. The cavity is the same sharp box whichever upright edges are rounded.
 #[test]
 fn shell_with_only_some_uprights_rounded_under_a_thinner_top_round() {
+    use solidcore::surface::procedural_blend::{exact::ExactClass, BlendRef};
     use solidcore::surface::surface::{Surface, SurfaceKind};
 
     all_fixes();
@@ -20737,6 +20738,13 @@ fn shell_with_only_some_uprights_rounded_under_a_thinner_top_round() {
                     "uprights {rounded:?}: missing cavity plane at axis {axis}, coordinate {level}"
                 );
             }
+            // The outside keeps its rounds as they were defined: the rim's toric section
+            // over each rounded upright edge is still an exact round of radius 2.
+            let corner_rounds = surfaces()
+                .filter(|s| matches!(s.procedural_blend(), Some(BlendRef::Exact { round, .. })
+                    if round.class() == ExactClass::Circle && round.radius().to_bits() == 2.0_f64.to_bits()))
+                .count();
+            assert_eq!(corner_rounds, n, "uprights {rounded:?}: outer toric rounds");
         }
 
         // The level sections: up to z = 23 the rectangle less (1 - pi/4) 4^2 at each rounded
@@ -20762,6 +20770,7 @@ fn shell_with_only_some_uprights_rounded_under_a_thinner_top_round() {
 #[test]
 fn shell_of_an_l_block_with_a_sharp_inside_upright_under_a_thinner_top_round() {
     use crate::sweep::{extrude, Curve, DraftCorner};
+    use solidcore::surface::surface::{Surface, SurfaceKind};
 
     all_fixes();
     let outline = [
@@ -20841,6 +20850,29 @@ fn shell_of_an_l_block_with_a_sharp_inside_upright_under_a_thinner_top_round() {
     // ceiling, 18 edges and 12 vertices.
     assert_eq!(b.counts().unwrap(), [31, 73, 45]);
     assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
+    {
+        // The cavity's six walls stand 6 inside the block's, and its ceiling 6 under the top.
+        let brep = b.lock();
+        let surfaces = || brep.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+        for (axis, level) in [
+            (0, wall),
+            (0, 30.0 - wall),
+            (0, 60.0 - wall),
+            (1, wall),
+            (1, 20.0 - wall),
+            (1, 40.0 - wall),
+            (2, 25.0 - wall),
+        ] {
+            assert!(
+                surfaces().map(Surface::kind).any(|s| {
+                    matches!(s, SurfaceKind::Plane(p)
+                        if p.evaluate_normal().to_array()[axis].abs() > 1.0 - 1e-10
+                            && (p.position().origin().to_array()[axis] - level).abs() < 1e-8)
+                }),
+                "missing cavity plane at axis {axis}, coordinate {level}"
+            );
+        }
+    }
 
     // The L moved in by d has the area 1800 - 200 d + 4 d^2: (60 - 2d)(40 - 2d) less the
     // 30 x 20 the notch keeps. The outside is that, less (1 - pi/4)(4 - d)^2 at each of the
