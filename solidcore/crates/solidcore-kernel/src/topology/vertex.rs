@@ -971,6 +971,49 @@ pub fn is_seam_edge(b: &Brep, e: EdgeId) -> Result<bool> {
     Ok(false)
 }
 
+/// Not upstream: whether `v` is on the seam of a closed surface and ends an edge that a face on that
+/// surface has twice in its boundary. [`ends_seam_edge`] reads the topology alone, and an imprint
+/// draws edges into the faces of a body that their face has twice too, on a plane as well
+/// (tangency-labs/solidcraft#40580).
+///
+/// # Errors
+///
+/// Those of [`is_seam_edge`], and of unported or cancelled surface queries.
+pub(crate) fn ends_edge_on_seam(k: &Kernel, b: &Brep, v: VertexId) -> Result<bool> {
+    for e in edges(b, v, None)? {
+        if !is_seam_edge(b, e)? {
+            continue;
+        }
+        for f in crate::topology::edge::faces(b, e, None)? {
+            let Some(surface) = b.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            match on_seam(k, surface, point(b, v)?) {
+                Ok(true) => return Ok(true),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `surface` is closed and `at`, dropped onto it, is on its seam.
+fn on_seam(k: &Kernel, surface: &crate::surface::surface::Surface, at: Point3) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::{p4::NoObject, p5::DropPointOptions};
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let closed = |along| surface.is_closed(k, &domain, along, None, false);
+    if !closed(SurfParamType::U)?.0 && !closed(SurfParamType::V)?.0 {
+        return Ok(false);
+    }
+    let options = DropPointOptions::default();
+    let uv = surface
+        .drop_point::<NoObject>(k, at, &domain, &options)?
+        .result_uv;
+    Ok(surface.is_on_seam(k, uv, None)?.on_seam)
+}
+
 /// Not upstream (#29959): the singular poles of closed faces incident to `v` that `point`
 /// lies on, as `(face, side_bit)`: `point` is within the seam near-miss distance (scaled
 /// with the point's coordinates) of a pole side returned by `GetSingularities` on a

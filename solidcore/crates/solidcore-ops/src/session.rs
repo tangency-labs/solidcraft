@@ -49,8 +49,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, HookTurns,
-    KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
+    AddedCrossings, CancelToken, ClosedEdges, ContactReading, ContactReadings, CornerEnds, Dip,
+    HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
+    UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -287,6 +288,20 @@ fn trying_again<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// [`trying_again`] with the operation done once: no other reading of its contacts, its splits or its
+/// spheres is tried inside it either ([`further_try`]). It is a mark of its own because a later try
+/// that is only [`trying_again`] may still need those readings to build.
+fn trying_once<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FURTHER_TRY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(FURTHER_TRY.with(|c| c.replace(true)));
+    trying_again(f)
+}
+
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
 /// points near poles as before, putting back the thread's own after it, also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
@@ -315,6 +330,14 @@ fn with_readings<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(CONTACTS.with(|c| c.replace(readings)));
     f()
+}
+
+/// Whether this thread's operation is done in a way it was not before there was a choice
+/// ([`settling_choices`], [`ContactReadings::choose_otherwise`]). What it answers then may be valid and
+/// still not what the operation makes, so a caller can ask more of it than of the answer there was
+/// before.
+pub fn done_again_another_way() -> bool {
+    CONTACTS.with(|c| c.borrow().choose_otherwise())
 }
 
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
@@ -391,6 +414,15 @@ fn settling_crossed<T>(
     held: bool,
 ) -> T {
     let second = second_try();
+    // As before short closed edges were kept, and nothing is tried inside it: without the crossings
+    // the first try added, held against what that found of them.
+    let of_choice = FIRST_CROSSINGS.with(|c| c.borrow().clone());
+    let without_than = if second { HELD } else { HELD_WITHOUT };
+    let again = further_try() && deletes_closed_edges();
+    if let Some(found) = of_choice.as_ref().filter(|c| again && c.any()) {
+        let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
+        return refuted(&without, &deeper(&found.dips(), without_than, second)).unwrap_or(without);
+    }
     let crossings = if second {
         AddedCrossings::noting_every_dip()
     } else {
@@ -401,17 +433,17 @@ fn settling_crossed<T>(
         return first;
     }
     let dips = crossings.dips();
-    let deeper = |than: f64| -> Vec<[f64; 3]> {
-        let deep = |d: &&Dip| d.tolerances > than;
-        let points = |d: &Dip| std::iter::once(d.at).chain(second.then_some(d.middle));
-        dips.iter().filter(deep).flat_map(points).collect()
-    };
+    if let Some(found) = of_choice.filter(|_| crossings.any() && !further_try()) {
+        found.note();
+        found.note_dips(&dips);
+    }
+    let deeper = |than| deeper(&dips, than, second);
     let right = stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none();
     if right && !(held && crossings.of_a_wall()) {
         return first;
     }
-    if !crossings.any() {
-        // (made without them already)
+    if !crossings.any() || further_try() {
+        // (made without them already, or not to be done again)
         return refuted(&first, &deeper(HELD)).unwrap_or(first);
     }
     // (its failure's words and code are not the next answer's)
@@ -421,8 +453,15 @@ fn settling_crossed<T>(
         let _ = (take_failure_detail(), take_failure_code());
         return first;
     }
-    let than = if second { HELD } else { HELD_WITHOUT };
-    refuted(&without, &deeper(than)).unwrap_or(without)
+    refuted(&without, &deeper(without_than)).unwrap_or(without)
+}
+
+/// The points of those of `dips` deeper than `than` that an answer is held against: in a second try
+/// (`second`) also the one between each dip and the plane ([`settling_contacts_held`]).
+fn deeper(dips: &[Dip], than: f64, second: bool) -> Vec<[f64; 3]> {
+    let deep = |d: &&Dip| d.tolerances > than;
+    let points = |d: &Dip| std::iter::once(d.at).chain(second.then_some(d.middle));
+    dips.iter().filter(deep).flat_map(points).collect()
 }
 
 /// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the
@@ -432,9 +471,17 @@ fn settled<T>(
     attempt: &mut impl FnMut() -> T,
     stands: &impl Fn(&T) -> bool,
 ) -> (T, Option<bool>) {
-    let by = |reading| ContactReadings::by(reading).with_crossings(crossings);
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let by = |reading| {
+        ContactReadings::by(reading)
+            .with_crossings(crossings)
+            .choosing_as(&own)
+    };
     let mut readings = by(ContactReading::Exact);
     let mut first = reading_contacts(readings.clone(), &mut *attempt);
+    if further_try() {
+        return (first, None);
+    }
     if readings.gave_exact() {
         if stands(&first) {
             return (first, Some(true));
@@ -446,6 +493,91 @@ fn settled<T>(
     }
     let others = readings.others().map(by).collect();
     settling(first, others, attempt, stands)
+}
+
+/// `attempt`, an operation whose booleans choose some ways they did not always go: they look for the
+/// lens two cylinders that cross by a hair cut out of each other's walls
+/// ([`solidcore::kernel::CylinderLenses`], tangency-labs/solidcraft#39510), take the late steps
+/// ([`solidcore::kernel::LateSteps`], tangency-labs/solidcraft#37951, #35339, #40067), and drop a
+/// curve in doubt beside a contact by the angle between the faces
+/// ([`solidcore::kernel::DoubtfulCurves`], tangency-labs/solidcraft#39489). Each lets some booleans
+/// build and makes others fail that built before it. A short closed edge left where vertices were
+/// made one is a choice too ([`solidcore::kernel::ClosedEdges`]), made first as it is by default.
+///
+/// It is done first as before there was a choice ([`ContactReadings::choosing_as_before`]), so what built
+/// then builds the same, in the same time. Where that answer does not stand (`stands`) and a choice
+/// makes a difference in it, it is done again with every choice made, and then with each that came into
+/// it made otherwise, one at a time ([`ContactReadings::other_choices`]). The first answer that stands
+/// is returned. Where none does, it is the first of all, a refusal too, with its own failure's words and
+/// code for [`take_failure_detail`] and [`take_failure_code`]: a caller may act on it, and one that is
+/// right may not stand, where a bound of a face in it can't be proved.
+///
+/// `attempt` is to settle all else in it, how contacts are read for one ([`settling_contacts`]). The
+/// further tries do the operation once, without the other readings of contacts, splits, poles and
+/// spheres, so that the tries don't multiply.
+/// `stands` is asked only where a choice came into it. It is to be `true` for stopped work, which is
+/// then passed on and not tried again.
+pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let mut choosing = |by: &ContactReadings, further: bool| {
+        let readings = own.clone().choosing_as(by);
+        let run = || reading_contacts(readings, &mut attempt);
+        let answer = if further { trying_once(run) } else { run() };
+        // (whether it stands may be asked by work that fails in its own words)
+        (answer, take_failure_detail(), take_failure_code())
+    };
+    let put_back = |(answer, words, code): (T, Option<String>, Option<FailureCode>)| {
+        DETAIL.with(|d| d.replace(words));
+        CODE.with(|c| c.set(code));
+        answer
+    };
+    let before = ContactReadings::choosing_as_before();
+    let _noted = FirstCrossings::noted();
+    let kept = choosing(&before, false);
+    if (!before.chose_apart() && before.other_choices().is_empty()) || stands(&kept.0) {
+        return put_back(kept);
+    }
+    let mut last = before;
+    if last.chose_apart() {
+        last = ContactReadings::default();
+        let made = choosing(&last, true);
+        if stands(&made.0) {
+            return put_back(made);
+        }
+    }
+    for other in last.other_choices() {
+        let made = choosing(&other, true);
+        if stands(&made.0) {
+            return put_back(made);
+        }
+    }
+    put_back(kept)
+}
+
+/// While held, the crossings the first try of [`settling_choices`] adds are noted for its further
+/// tries ([`FIRST_CROSSINGS`]). What was noted before is put back after it, also on a panic.
+struct FirstCrossings(Option<AddedCrossings>);
+
+impl FirstCrossings {
+    fn noted() -> Self {
+        Self(FIRST_CROSSINGS.with(|c| c.replace(Some(AddedCrossings::default()))))
+    }
+}
+
+impl Drop for FirstCrossings {
+    fn drop(&mut self) {
+        FIRST_CROSSINGS.with(|c| c.replace(self.0.take()));
+    }
+}
+
+/// Whether this thread's calls delete short closed edges ([`ClosedEdges::Deleted`]).
+fn deletes_closed_edges() -> bool {
+    CONTACTS.with(|c| c.borrow().closed_edges() == ClosedEdges::Deleted)
+}
+
+/// Whether this thread's calls are a further try of [`settling_choices`], not its first.
+fn further_try() -> bool {
+    FURTHER_TRY.with(Cell::get)
 }
 
 /// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
@@ -480,10 +612,12 @@ fn settled_node_ends<T>(
     attempt: &mut impl FnMut() -> T,
     stands: &impl Fn(&T) -> bool,
 ) -> (T, Option<bool>, bool) {
+    let own = CONTACTS.with(|c| c.borrow().clone());
     let by = |ends| {
         ContactReadings::drawing(ends)
             .turning(turns)
             .with_crossings(crossings)
+            .choosing_as(&own)
     };
     let (straight, paired) = (by(NodeEnds::Straight), by(NodeEnds::Paired));
     let first = reading_contacts(straight.clone(), &mut *attempt);
@@ -661,7 +795,7 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
         (answer, kept_short.any())
     };
     let (first, short) = watched();
-    if ball_reading() != BallReading::USUAL || stands(&first) {
+    if further_try() || ball_reading() != BallReading::USUAL || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
@@ -725,7 +859,8 @@ pub(crate) fn ball_reading() -> BallReading {
 /// where one was moved off an edge whose tolerance covers the seam, or by more than a tenth of that
 /// tolerance ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its
 /// face, and two bodies' walls can run a hair apart.
-/// In a later try of the operation ([`trying_again`]) that is not tried again.
+/// In a later try of the operation ([`trying_again`]), a further try of [`settling_choices`]
+/// among them, that is not tried again.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or a
 /// vertex was moved so.
@@ -762,7 +897,7 @@ pub fn settling_splits_held<T>(
         &stands,
         &refuted,
     );
-    if !split.get() && !left_edge.get() {
+    if further_try() || !split.get() && !left_edge.get() {
         return first;
     }
     // (asked of the answer given, which is not always the last one made)
@@ -1224,6 +1359,11 @@ thread_local! {
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread is in a later try of an operation ([`trying_again`]).
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// The crossings the first try of [`settling_choices`] added, and their dips. `None` outside one
+    /// ([`FirstCrossings`]).
+    static FIRST_CROSSINGS: std::cell::RefCell<Option<AddedCrossings>> = const { std::cell::RefCell::new(None) };
+    /// Whether this thread's calls are a further try of [`settling_choices`] ([`further_try`]).
+    static FURTHER_TRY: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
     /// How this thread's calls read contacts ([`settling_contacts`]).

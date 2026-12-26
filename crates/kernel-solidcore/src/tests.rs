@@ -2007,6 +2007,60 @@ fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
     }
 }
 
+/// #41206: a box with one side 0.00002 beside a ball's axis and the next one a fifth of the radius
+/// away from it leaves two corners on the ball just more than the tolerance apart. They were taken
+/// for one once something was added to the tolerance for rounding, and the cut was refused.
+///
+/// The box takes half the cap past `x = a`, and a slab as thick as the side is off the axis on the
+/// cap's flat middle section.
+#[test]
+fn a_box_side_a_hair_beside_a_balls_axis_builds() {
+    for (r, a, op) in [(100.0_f64, 20.0_f64, BoolOp::Intersect), (300.0, 60.0, BoolOp::Cut), (196.73, 39.346, BoolOp::Intersect)] {
+        let off = 2e-5;
+        let cap = PI * (r - a) * (r - a) * (2.0 * r + a) / 3.0;
+        let section = r * r * (a / r).det_acos() - a * (r * r - a * a).sqrt();
+        let common = cap / 2.0 + off * section;
+        let want = if op == BoolOp::Cut { 4.0 / 3.0 * PI * r * r * r - common } else { common };
+        let ball = sphere(Vec3::ZERO, r).unwrap();
+        let tool = box_solid(Vec3::new(a, -off, -2.5 * r), Vec3::new(2.5 * r, 2.5 * r, 2.5 * r)).unwrap();
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(&ball, &tool, op)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-10, "radius {r}: {got} against {want}");
+    }
+}
+
+/// Two more of these, whose corners are to be taken for one: the same distance apart but for the last
+/// digits, they are refused as two. The boolean's second try adds the rounding.
+#[test]
+fn corners_a_rounding_past_the_tolerance_apart_are_one_in_the_second_try() {
+    let off = 2e-5;
+    // A quarter of a ball, and the slab from its flat side to the box's, half a disc wide.
+    let r = 100.0_f64;
+    let ball = sphere(Vec3::ZERO, r).unwrap();
+    let tool = box_solid(Vec3::new(off - 250.0, 0.0, -250.0), Vec3::new(off, 250.0, 250.0)).unwrap();
+    let want = PI * r * r * r / 3.0 + off * PI * r * r / 2.0;
+    // Half a ball without half of what the test above takes from a whole one.
+    let (s, a) = (60.0_f64, 12.0_f64);
+    let whole = sphere(Vec3::ZERO, s).unwrap();
+    let lower = box_solid(Vec3::new(-150.0, -150.0, -150.0), Vec3::new(150.0, 150.0, 0.0)).unwrap();
+    let half = boolean(&whole, &lower, BoolOp::Cut).unwrap().unwrap();
+    let corner = box_solid(Vec3::new(a, -off, -150.0), Vec3::new(a + 150.0, 150.0 - off, 150.0)).unwrap();
+    let cap = PI * (s - a) * (s - a) * (2.0 * s + a) / 3.0;
+    let section = s * s * (a / s).det_acos() - a * (s * s - a * a).sqrt();
+    let left = 2.0 / 3.0 * PI * s * s * s - (cap / 2.0 + off * section) / 2.0;
+    for (body, tool, op, want) in [(&ball, &tool, BoolOp::Intersect, want), (&half, &corner, BoolOp::Cut, left)] {
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(body, tool, op)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-10, "{op:?}: {got} against {want}");
+    }
+}
+
 /// #41206: an imported block whose edges bow, and a ball with its seam over two of them. Where no
 /// answer stands, the intersection is also made with the vertex beside the seam left on its loose
 /// edge, once: not again with each of the other ways to read the ball.

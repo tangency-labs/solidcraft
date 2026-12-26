@@ -498,6 +498,141 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
     assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
 }
 
+/// Plates whose wavy side crosses the flat side of a bar three times, twice of them close
+/// together, joined with the bar, cut by it or kept where the two meet. The wave between the two
+/// near crossings is so flat that its ends become one corner, with a short closed edge left there.
+/// The last builds where that edge is drawn into the corner, the others were refused so and build
+/// where it is deleted. The wavy side is a cubic whose control points are evenly spaced along the plate, so
+/// its height is a cubic of the length: what the bar leaves of the plate is the area above both
+/// the side and the bar, by the midpoint rule at 1,000,000 points, times the thickness; a join adds
+/// the whole bar, and what the two share is the area under the bar's side down to the waves.
+#[test]
+fn a_wavy_plate_that_crosses_a_bar_twice_in_nearly_one_place_is_combined() {
+    let cases = [
+        (
+            json!({"at": [0.0, 0.0], "x": [1.0, 0.0], "waves": [[0.0, -0.24690533650147717], [2.173799395647666, 0.2691235506342059], [4.347598791295332, -0.2933356990191708], [6.521398186942998, 0.31972018484271336]], "top": 3.3179295397453545, "deep": 1.2985987347108203, "thick": 8.0, "with": "join"}),
+            281.584338,
+        ),
+        (
+            json!({"at": [0.0, 0.0], "x": [1.0, 0.0], "waves": [[0.0, 0.9072745073767396], [1.8792210877529925, -0.26955038470003867], [3.758442175505985, 0.08008201371304002], [5.637663263258976, -0.023791605423545414]], "top": 2.3450906840202768, "deep": 1.4757360592771698, "thick": 0.5, "with": "cut"}),
+            6.117498,
+        ),
+        (
+            json!({"at": [-36.23147241532956, -13.868852987966925], "x": [-0.7126901246403021, -0.7014789991440874], "waves": [[0.0, 0.11818126770664798], [2.9814794666875675, -0.0442177032583989], [5.962958933375135, 0.016519285162711145], [8.944438400062703, -0.006162855726970062]], "top": 3.289296279310762, "deep": 2.980945298342753, "thick": 0.5, "with": "join"}),
+            96.176239,
+        ),
+        (
+            json!({"at": [28.28511203060887, -7.684613711506678], "x": [-0.9825619804734828, -0.1859353503990764], "waves": [[0.0, -1.4291610687306793], [1.5574983252546162, 0.3751933836551189], [3.1149966505092324, -0.09848863210539749], [4.672494975763849, 0.025850845356263807]], "top": 2.6835543189632816, "deep": 3.4901992346080375, "thick": 8.0, "with": "intersect"}),
+            10.578339,
+        ),
+    ];
+    for (part, right) in cases {
+        let mut s = crate::session();
+        let of = |name: &str, i: usize| part[name][i].as_f64().unwrap();
+        let (x0, x1) = (of("x", 0), of("x", 1));
+        let plane = |z: f64| json!({"origin": [of("at", 0), of("at", 1), z], "x_dir": [x0, x1, 0.0], "y_dir": [-x1, x0, 0.0]});
+        let [top, deep, thick] = ["top", "deep", "thick"].map(|n| part[n].as_f64().unwrap());
+        let waves = &part["waves"];
+        let (first, last) = (&waves[0], &waves[3]);
+        let length = last[0].as_f64().unwrap();
+        let steps = json!([
+            {"command": "sketch.create", "params": {"plane": plane(0.0), "name": "A"}},
+            {"command": "sketch.spline.control_point", "params": {"points": waves}},
+            {"command": "sketch.line", "params": {"points": [last, [length, top], [0.0, top], first]}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": "A", "distance": thick, "operation": "new", "body_name": "P"}},
+            {"command": "sketch.create", "params": {"plane": plane(-1.0), "name": "B"}},
+            {"command": "sketch.line", "params": {"points": [[-1.0, -deep], [length + 1.0, -deep], [length + 1.0, 0.0], [-1.0, 0.0]], "closed": true}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": "B", "distance": thick + 2.0, "operation": "new", "body_name": "T"}},
+            {"command": "solid.combine", "params": {"target": "P", "tools": ["T"], "operation": part["with"]}}
+        ]);
+        s.run_script(&steps).unwrap_or_else(|e| panic!("{part}: {e:?}"));
+        let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+        assert!(only.body.validity().is_empty(), "{part}: {:?}", only.body.validity());
+        let v = volume(&s, &only.name);
+        assert!((v - right).abs() < 2e-5, "{part}: {v}");
+    }
+}
+
+/// #40580: a plate with a wavy side cut by a bar whose flat side runs 0.02 mm beside the waves. The
+/// curves of the cut end twice near a corner of the bar, and the corner was taken for the seam of a
+/// closed surface, though the bar has only flat sides: the intersect was refused. The side is one
+/// curve of degree 5 whose control points are evenly spaced along the plate, so its height is a
+/// polynomial of the length. What is left is the area above both it and the bar's side, by the
+/// midpoint rule at 2,000,000 points, times 4.665 mm.
+#[test]
+fn a_wavy_plate_intersected_along_its_waves_builds() {
+    let mut s = crate::session();
+    let plane = |z: f64| json!({"origin": [29.284, 11.035, z], "x_dir": [-0.024488564676513228, 0.999700110133076, 0], "y_dir": [-0.999700110133076, -0.024488564676513228, 0]});
+    let waves = json!([
+        [0.0, -0.17941946215482293],
+        [11.0778, 0.028488801888907483],
+        [22.1556, 0.020829552651642075],
+        [33.2334, 0.04177653527269623],
+        [44.3112, -0.15063652961014837],
+        [55.388999999999996, 0.07366233611139869]
+    ]);
+    let steps = json!([
+        {"command": "sketch.create", "params": {"plane": plane(0.0), "name": "A"}},
+        {"command": "sketch.spline.control_point_5", "params": {"points": waves}},
+        {"command": "sketch.line", "params": {"points": [[55.388999999999996, 0.07366233611139869], [55.389, 6.268], [0, 6.268], [0.0, -0.17941946215482293]]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "A", "distance": 9.229, "operation": "new", "body_name": "P"}},
+        {"command": "sketch.create", "params": {"plane": plane(4.564), "name": "B"}},
+        {"command": "sketch.line", "params": {"points": [[-1.0, 0.0], [56.389, 0.0], [56.389, 7.768], [-1.0, 7.768]], "closed": true}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "B", "distance": 8.724, "operation": "new", "body_name": "T"}},
+        {"command": "solid.combine", "params": {"target": "P", "tools": ["T"], "operation": "intersect"}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
+    let v = volume(&s, &only.name);
+    assert!((v - 1618.809697).abs() < 1e-3, "{v}");
+}
+
+/// Half a rod joined to a post that reaches 0.0000001 mm over the rod's flat end. 0.72.0 builds the
+/// join, and the check for a face's side beside an open loop refused it (#35339); done once more
+/// without that check it builds. The two overlap by nothing that shows, so the volume is the sum of
+/// theirs: a post of radius 13.4213 and 39.364 high, and half a rod of radius 15.178 and 24.916 long.
+#[test]
+fn half_a_rod_joined_to_a_post_that_reaches_a_hair_over_its_end_builds() {
+    let mut s = crate::session();
+    let steps = json!([
+        {"command": "solid.cylinder", "params": {"base": [49.732, 0, 0], "axis": [0, 1, 0], "radius": 15.178, "height": 24.916, "operation": "new", "body_name": "P"}},
+        {"command": "solid.box", "params": {"corner": [-129.82, -129.82, -259.64], "length": 259.64, "width": 519.28, "height": 259.64, "operation": "cut", "targets": ["P"]}},
+        {"command": "solid.cylinder", "params": {"base": [64.8891888, -13.421299900000001, -12.012], "axis": [0, 0, 1], "radius": 13.4213, "height": 39.364000000000004, "operation": "new", "body_name": "T0"}},
+        {"command": "solid.combine", "params": {"target": "T0", "tools": ["P"], "operation": "join"}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
+    let (v, want) = (volume(&s, &only.name), std::f64::consts::PI * (13.4213 * 13.4213 * 39.364 + 15.178 * 15.178 / 2.0 * 24.916));
+    assert!((v - want).abs() < 1e-6 * want, "{v} against {want}");
+}
+
+/// #40512: a ring joined to an upright cylinder that touches its outermost circle from inside, to
+/// within 0.000002 mm. 0.72.0 builds it. The volume is integrated apart from the kernel: at the
+/// distance r from the ring's axis the cylinder holds the arc 2 r acos((r² + c² - R²) / 2 r c), and
+/// there the ring is as high as the two share.
+#[test]
+fn a_cylinder_that_touches_a_rings_outermost_circle_joins_it() {
+    let (x, z) = (3.5779993866982243, -4.224);
+    let mut s = crate::session();
+    let steps = json!([
+        {"command": "solid.torus", "params": {"center": [0, 0, 0], "major": 9.056, "minor": 3.407, "operation": "new", "body_name": "A"}},
+        {"command": "solid.cylinder", "params": {"base": [x, 0, z], "axis": [0, 0, 1], "radius": 8.885, "height": 7.098, "operation": "new", "body_name": "B"}},
+        {"command": "solid.move", "params": {"bodies": ["B"], "axis": [0, 0, 1], "angle": 314.92, "origin": [x, 0, z]}},
+        {"command": "solid.move", "params": {"bodies": ["B"], "axis": [0, 0, 1], "angle": 133.64, "origin": [0, 0, 0]}},
+        {"command": "solid.combine", "params": {"target": "A", "tools": ["B"], "operation": "join"}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let v = volume(&s, &only.name);
+    assert!((v - 3046.528777).abs() < 1e-5, "{v}");
+}
+
 /// #38841: a ball round a ring that touches it from inside all round, but for the ball's centre,
 /// 0.01 to 0.1 mm off the ring's axis. On the far side a sliver of the ring, 1 to 6 mm high and as
 /// thin as the offset, stands out of the ball. Its crossing was missed: a cut and an intersect gave
@@ -9556,6 +9691,45 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.len() == expected.len(), "{what}: {got:?} for {expected:?}");
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
+}
+
+/// A plate with a spline side that touches the bar's flat in one line and crosses it again only past
+/// the bar's end (#40067). The touching line's end leaves the intersection open; one of the bar's
+/// faces was then found on the wrong side and put in the plate, and the last of its faces fitted in
+/// no region ("no radial edge use is left after culling").
+///
+/// Up to the bar's end the side stays on or below the flat, 4.8e-10 mm at the touch, so the common
+/// part is a box: the bar's length on the plate by the plate's height above the flat by the plate's
+/// top above the bar's bottom, 10.447 x 5.08 x (8.91 - 3.303).
+#[test]
+fn a_bar_whose_flat_a_spline_side_touches_keeps_its_common_part() {
+    let mut s = crate::session();
+    let plane = |z: f64| json!({"origin": [11.694, 9.586, z], "x_dir": [-0.19980891886282257, 0.9798348819790352, 0], "y_dir": [-0.9798348819790352, -0.19980891886282257, 0]});
+    let side = [
+        [0.0, -0.16510474130887942],
+        [5.218, 0.12798620414369238],
+        [10.436, -0.07508165575248404],
+        [15.654, 0.044336444427480526],
+        [20.872, -0.1419318272950113],
+        [26.089999999999996, 0.6126656755798837],
+    ];
+    let steps = [
+        ("sketch.create", json!({"plane": plane(0.0), "name": "A"})),
+        ("sketch.spline.control_point_5", json!({"points": side})),
+        ("sketch.line", json!({"points": [side[5], [26.09, 5.08], [0, 5.08], side[0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "A", "distance": 8.91, "operation": "new", "body_name": "Plate"})),
+        ("sketch.create", json!({"plane": plane(3.303), "name": "B"})),
+        ("sketch.line", json!({"points": [[-1, 0], [10.447, 0], [10.447, 6.6], [-1, 6.6]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "B", "distance": 8.407, "operation": "new", "body_name": "Bar"})),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Bar"], "operation": "intersect"})),
+    ];
+    for (command, params) in steps {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let (made, expected) = (volume(&s, "Plate"), 10.447 * 5.08 * (8.91 - 3.303));
+    assert!((made - expected).abs() < 1e-5, "{made} for {expected}");
 }
 
 /// A Draft that 0.72.0 builds and that #39690 refused until #40736 took it out. Two L-shaped floors,

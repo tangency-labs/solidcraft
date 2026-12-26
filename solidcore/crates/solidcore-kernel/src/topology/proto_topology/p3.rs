@@ -166,7 +166,7 @@ use crate::intersect::point_class::{
     periodic_trim_witness, ClassGeometry, ClassObject, ClassObjectKind, PointClassType,
     PointClassification,
 };
-use crate::kernel::Kernel;
+use crate::kernel::{ClosedEdges, Kernel};
 use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -2344,7 +2344,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // this proto vertex is glued: the final vertex, where it is, and whether it is that
             // B-rep's own at the end of a seam edge. B-rep 1 is glued through before B-rep 2, so
             // by then what the rule for the vertex that stays asks of the other B-rep is gone.
-            let mut before: [Vec<Option<(O, Point3, bool)>>; 2] = [Vec::new(), Vec::new()];
+            let mut before: [Vec<Option<Unglued<O>>>; 2] = [Vec::new(), Vec::new()];
             for ((which, own), side) in [1, 2].into_iter().zip([&own1, &own2]).zip(&mut before) {
                 for slot in &vds {
                     let vertex = slot
@@ -2352,14 +2352,33 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         .and_then(|def| def.final_vertex(which));
                     side.push(match vertex {
                         Some(v) => {
-                            let on_seam = own.contains(&v) && ends_seam(&*brep, v)?;
-                            Some((v, brep.vertex_point(v)?, on_seam))
+                            let ends_seam = own.contains(&v) && ends_seam(&*brep, v)?;
+                            Some(Unglued {
+                                vertex: v,
+                                at: brep.vertex_point(v)?,
+                                ends_seam,
+                                on_closed_seam: ends_seam && on_closed_seam(k, &*brep, v)?,
+                            })
                         }
                         None => None,
                     });
                 }
             }
 
+            // What is added to the tolerance `xs` for two vertices at `p` and `q`: nothing, as two
+            // corners a ball's cut leaves just more than that apart are not one (#41206). A
+            // boolean refused so is done once more with an allowance for rounding.
+            let slack = |k: &Kernel, p: Point3, q: Point3, xs: f64| {
+                let rounding = EFF_ZERO * (1.0 + p.length().max(q.length()));
+                let dist = p.distance(q);
+                if dist > xs && dist <= xs + rounding {
+                    k.contact_readings().note_closed_edge();
+                }
+                match k.contact_readings().closed_edges() {
+                    ClosedEdges::Deleted => rounding,
+                    ClosedEdges::Kept => 0.0,
+                }
+            };
             // Not upstream (tangency-labs/solidcraft#37090): compute the connected component
             // of `vd1` under the pre-glue `dist <= xs` relation in each B-rep (capped at
             // `2 * xs` from `vd1`), and visit `vd1`'s closer hops first. Moving `vd1` during
@@ -2409,8 +2428,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                 continue;
                             };
                             let pair_xs = xsect_tol(brep, vc, vn)?;
-                            let round_slack = EFF_ZERO * (1.0 + pc.length().max(pn.length()));
-                            if pc.distance(pn) <= pair_xs + round_slack {
+                            if pc.distance(pn) <= pair_xs + slack(k, pc, pn, pair_xs) {
                                 let span_from_0 = p0.distance(pn);
                                 let root_xs = xsect_tol(brep, v0, vn)?;
                                 let root_slack = EFF_ZERO * (1.0 + p0.length().max(pn.length()));
@@ -2490,13 +2508,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     let xs = xsect_tol(brep, v1, v2)?;
                     let p1 = brep.vertex_point(v1)?;
                     let p2 = brep.vertex_point(v2)?;
-                    let dist_slack = EFF_ZERO * (1.0 + p1.length().max(p2.length()));
                     let chained_span = chain_span
                         .get(side_idx)
                         .and_then(|row| row.get(jj))
                         .copied()
                         .flatten();
-                    if chained_span.is_none() && dist > xs + dist_slack {
+                    if chained_span.is_none() && dist > xs + slack(k, p1, p2, xs) {
                         continue;
                     }
                     let edges = brep.vertex_common_edges(v1, v2)?;
@@ -2522,25 +2539,25 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     } else {
                         (&own2, before2, before1)
                     };
-                    let was = |v: O| here.iter().flatten().find(|b| b.0 == v).copied();
-                    let on_own_seam = |v: O| was(v).is_some_and(|(_, _, on_seam)| on_seam);
+                    let was = |v: O| here.iter().flatten().find(|b| b.vertex == v).copied();
+                    let ends_own_seam = |v: O| was(v).is_some_and(|b| b.ends_seam);
                     // the seam's vertex of the other B-rep that a definition with `v` has
                     let stands_for = |v: O| {
                         here.iter().zip(there).find_map(|(h, t)| match (h, t) {
-                            (Some(h), Some(t)) if h.0 == v && t.2 => Some(*t),
+                            (Some(h), Some(t)) if h.vertex == v && t.on_closed_seam => Some(*t),
                             _ => None,
                         })
                     };
-                    let keep_second = if on_own_seam(v1) || on_own_seam(v2) {
-                        !on_own_seam(v1)
+                    let keep_second = if ends_own_seam(v1) || ends_own_seam(v2) {
+                        !ends_own_seam(v1)
                     } else if own_vertices.contains(&v1) || own_vertices.contains(&v2) {
                         false
                     } else {
                         match (stands_for(v1), stands_for(v2)) {
                             (None, Some(_)) => true,
-                            (Some((seam, at, _)), Some((other_seam, _, _))) => {
-                                let off = |v: O| was(v).map(|(_, p, _)| p.distance(at));
-                                seam == other_seam
+                            (Some(seam), Some(other_seam)) => {
+                                let off = |v: O| was(v).map(|b| b.at.distance(seam.at));
+                                seam.vertex == other_seam.vertex
                                     && matches!((off(v1), off(v2)), (Some(a), Some(b)) if b < a)
                             }
                             _ => false,
@@ -2613,16 +2630,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                     .filter(|m| m.class_kind() == ClassObjectKind::Vertex);
                                 let other_vtx = brep.edge_other_vertex(edge, Some(keep))?;
                                 let squeezed_vertex = other_vtx != Some(keep);
-                                let closed_pinch = if squeezed_vertex {
-                                    false
-                                } else {
-                                    is_closed_pinch_edge(&*brep, edge)?
-                                };
-                                if !squeezed_vertex && !closed_pinch {
-                                    // Never delete a closed edge that separates two distinct
-                                    // multi-edge faces: `delete_edge` would merge one face's
-                                    // boundary onto the other face's surface.
-                                    if separates_multi_edge_faces(&*brep, edge)? {
+                                let mut closed_pinch =
+                                    !squeezed_vertex && is_closed_pinch_edge(&*brep, edge)?;
+                                // Never delete a closed edge that separates two distinct
+                                // multi-edge faces: `delete_edge` would merge one face's
+                                // boundary onto the other face's surface. A boolean refused
+                                // so is done once more with such edges deleted.
+                                let kept = !squeezed_vertex
+                                    && !closed_pinch
+                                    && separates_multi_edge_faces(&*brep, edge)?;
+                                if closed_pinch || kept {
+                                    k.contact_readings().note_closed_edge();
+                                    if k.contact_readings().closed_edges() == ClosedEdges::Deleted {
+                                        closed_pinch = false;
+                                    } else if kept {
                                         continue;
                                     }
                                 }
@@ -2783,6 +2804,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                     <= reach
                             });
                             if !enclosed {
+                                continue;
+                            }
+                            // (what upstream leaves stays where such edges are deleted as it does)
+                            k.contact_readings().note_closed_edge();
+                            if k.contact_readings().closed_edges() == ClosedEdges::Deleted {
                                 continue;
                             }
                             let edge_mate = mates
@@ -3645,6 +3671,34 @@ fn vertex_distance<O: Copy>(brep: &impl ProtoBrep<O>, v1: O, v2: O) -> Result<f6
 fn ends_seam<O: Copy>(brep: &impl ClassGeometry<O>, v: O) -> Result<bool> {
     match brep.topology_entity(v) {
         Some((b, EntityRef::Vertex(id))) => crate::topology::vertex::ends_seam_edge(b, id),
+        _ => Ok(false),
+    }
+}
+
+/// The final vertex of a definition in one B-rep, as it was before the vertices of its proto vertex
+/// are glued.
+#[derive(Clone, Copy)]
+struct Unglued<O> {
+    vertex: O,
+    at: Point3,
+    /// It is that B-rep's own, at the end of a seam edge.
+    ends_seam: bool,
+    /// And it is on the seam of a closed surface (#40580). The curves that the imprint drew into a
+    /// face from a corner look like seams until the face is split, and the other B-rep's corner is no
+    /// place for this one's vertex.
+    on_closed_seam: bool,
+}
+
+/// Whether vertex `v` is on the seam of a closed surface and ends an edge there
+/// ([`crate::topology::vertex::ends_edge_on_seam`]); `false` for a handle the adapter
+/// cannot resolve.
+///
+/// # Errors
+///
+/// Those of [`crate::topology::vertex::ends_edge_on_seam`].
+fn on_closed_seam<O: Copy>(k: &Kernel, brep: &impl ClassGeometry<O>, v: O) -> Result<bool> {
+    match brep.topology_entity(v) {
+        Some((b, EntityRef::Vertex(id))) => crate::topology::vertex::ends_edge_on_seam(k, b, id),
         _ => Ok(false),
     }
 }
