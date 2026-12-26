@@ -123,3 +123,23 @@ pub struct JointPlateCheck {
 pub struct JointPlateChecks {
     pub checks: Vec<JointPlateCheck>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JointPlateJointsParams {
+    /// A planar face of a frame member, on the side a plate would go.
+    pub face: FacePick,
+}
+
+/// A joint found in the picked face's plane.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FoundJoint {
+    /// The member bodies meeting there, as `frame.joint_plate`'s `members[].body` takes them.
+    pub members: Vec<String>,
+}
+
+/// What `frame.joint_plate.joints` returns: the joints nearest the picked point first.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct JointPlateJoints {
+    pub joints: Vec<FoundJoint>,
+}

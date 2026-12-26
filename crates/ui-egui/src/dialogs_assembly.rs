@@ -4464,6 +4464,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     let shown_after: Vec<_> = preview.after.sketches.iter().filter(|sketch| preview.shown_sketches.contains(&sketch.feature)).cloned().collect();
     // A Frame Member's tubes, for its dialog to pick (#15705).
     let centrelines = crate::dialogs_frame::centrelines(&preview);
+    let joint_plate_checks = crate::dialogs_frame::joint_plate_checks(&preview);
     // A moved component looks like itself (no new surface), with its old place as the ghost; Ghost
     // Frame Members' new tubes keep their see-through tint (`preview::colors`). A plugin can both
     // move and make bodies: the builder distinguishes them per body.
@@ -4523,6 +4524,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
             built.bounds = crate::preview::state_bounds(&before);
         }
         built.centrelines = centrelines;
+        built.joint_plate_checks = joint_plate_checks;
         built
     }))
 }

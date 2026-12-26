@@ -11331,6 +11331,39 @@ fn joint_plate_check_reports_packers() {
     assert!(s.execute("frame.joint_plate.check", &json!({"feature": "Chord"})).is_err());
 }
 
+/// The chord's top face of the K joint lists the K joint alone (the far ends meet nothing), by
+/// the member bodies `frame.joint_plate` takes, and changes nothing.
+#[test]
+fn joint_plate_joints_round_trip_into_the_command() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let face = gusset_pick(&s, &members[0], [-400., 0., 50.], [0., 0., 1.]);
+    let before = s.doc.to_json();
+    let r = run(&mut s, "frame.joint_plate.joints", json!({ "face": face }));
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(r["joints"], json!([{ "members": members }]), "{r}");
+    let names: Vec<String> = r["joints"][0]["members"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()).collect();
+    let p = joint_plate_args(&s, &names);
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+}
+
+#[test]
+fn joints_need_a_frame_member_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let face = gusset_pick(&s, "Block", [5., 5., 10.], [0., 0., 1.]);
+    let r = s.execute("frame.joint_plate.joints", &json!({ "face": face }));
+    assert!(matches!(&r, Err(crate::EngineError::BadParams { .. })) && format!("{r:?}").contains("pick a face of a frame member"), "{r:?}");
+}
+
+#[test]
+fn joint_plate_joints_refuses_unknown_keys() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let face = gusset_pick(&s, &members[0], [-400., 0., 50.], [0., 0., 1.]);
+    let r = s.execute("frame.joint_plate.joints", &json!({"face": face, "extra": 1}));
+    assert!(matches!(&r, Err(crate::EngineError::BadParams { .. })) && format!("{r:?}").contains("unknown parameter `extra`"), "{r:?}");
+}
+
 #[test]
 fn joint_plate_refuses_hostile_params() {
     let (mut s, members) = joint_plate_k("SHS 100x100x5");

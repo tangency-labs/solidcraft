@@ -3,7 +3,8 @@ use super::{CommandSpec, not_in_sketch};
 use crate::params::bad;
 use crate::schema::features::FeatureResult;
 use crate::schema::joint_plate::{
-    CheckLevel, Edges, JointPlateCheck, JointPlateCheckParams, JointPlateChecks, JointPlateParams, Lines, Pattern, Sides,
+    CheckLevel, Edges, FoundJoint, JointPlateCheck, JointPlateCheckParams, JointPlateChecks, JointPlateJoints, JointPlateJointsParams,
+    JointPlateParams, Lines, Pattern, Sides,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -11,11 +12,13 @@ use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, gusset, joint_plate};
 const CONTRACT: TypedContract<JointPlateParams> = TypedContract::new();
 const CHECK_CONTRACT: TypedContract<JointPlateCheckParams> = TypedContract::new();
+const JOINTS_CONTRACT: TypedContract<JointPlateJointsParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("frame.joint_plate", "Joint Plate", crate::checked!("frame.joint_plate", joint_plate_cmd))
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .icon("gusset")
+        .at("WELDMENTS", "CREATE")
+        .icon("joint_plate")
         .enabled(not_in_sketch)
         .params(concat!("joints: [{face: {face:[x,y,z],body,index,path?} a planar face of a member, on the plate's side; members: [{body, reach?}] the 2–6 frame member bodies meeting there}] (1–64); reach: length along each member from the joint; fit_holes?: 1–60, fit each member's reach to that many holes instead; edges?: straight|arc (default straight); thickness: length; sides?: one|both (default one); cutback?: corner cut-back (default 0 mm); setback?: edge set-back (default 0 mm); lines?: none|one|two hole lines along each member (default none); pattern?: opposite|staggered (default opposite); hole_diameter? (default 22 mm), edge_distance? (default 30 mm), pitch? (default 60 mm), gauge? (default 55 mm), end_clearance? (default 30 mm): lengths. Members must be rectangular hollow sections. Makes `Joint plate`, `Joint plate (2)`… and a `Joint plate packer N` under each member whose face stops short of a plate", feature_common_doc!())),
     CommandSpec::new("frame.joint_plate.check", "Joint Plate Checks", crate::checked!("frame.joint_plate.check", check))
@@ -25,6 +28,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHECK_CONTRACT)
         .output(output_schema_for::<JointPlateChecks>)
         .params("feature: a Joint Plate feature's id or name → checks: [{level: info|warn|error, text}]: what the layout changed or couldn't do, and the packers it adds. Changes nothing."),
+    CommandSpec::new("frame.joint_plate.joints", "Joint Plate Joints", crate::checked!("frame.joint_plate.joints", joints))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&JOINTS_CONTRACT)
+        .output(output_schema_for::<JointPlateJoints>)
+        .params("face: {face:[x,y,z],body,index,path?} a planar face of a frame member → joints: [{members: [body]}]: every joint of 2–6 members of the frame in that face's plane (members within the picked member's depth of it), nearest the picked point first, each member a body `frame.joint_plate` takes. Changes nothing."),
 ];
 
 fn joint_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -132,4 +142,30 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     serde_json::to_value(JointPlateChecks { checks }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The joints of the frame in a picked face's plane, as `frame.joint_plate`'s member bodies.
+fn joints(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "frame.joint_plate.joints";
+    let allowed = JOINTS_CONTRACT.allowed_keys();
+    if let Some(key) = p.as_object().and_then(|object| object.keys().find(|key| !allowed.contains(key.as_str()))) {
+        return Err(bad(cmd, format!("unknown parameter `{key}`")));
+    }
+    let args: JointPlateJointsParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let pick = args.face;
+    let mut value = json!({"face": pick.face.0, "body": pick.body, "index": pick.index});
+    if let Some(path) = pick.path {
+        value["path"] = json!(path);
+    }
+    let plane = super::sketch::face::capture(s, &value, cmd)?;
+    let st = s.model.state();
+    // A refusal is the pick's fault; kernel faults keep their kind.
+    let found = joint_plate::joints_in_plane(&s.doc, &s.doc.evaluation_values(), &st, s.active_component, &plane).map_err(|e| match e {
+        solidcraft_doc::DocError::Invalid(why) => bad(cmd, why),
+        e => e.into(),
+    })?;
+    // Each member by its body's name, which `frame.joint_plate` finds the member by.
+    let name = |m: &gusset::Member| joint_plate::line_body(&st, m.feature.0, &m.line).map(|b| b.name.clone());
+    let joints = found.iter().map(|j| FoundJoint { members: j.iter().filter_map(name).collect() }).collect();
+    serde_json::to_value(JointPlateJoints { joints }).map_err(|e| bad(cmd, e.to_string()))
 }

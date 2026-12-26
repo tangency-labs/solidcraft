@@ -357,7 +357,7 @@ fn member_of(app: &SolveApp, body: &str) -> Option<Member> {
 
 /// The design the command runs in: the session's or, for an edited step, the design as
 /// `timeline.redefine` runs it, with the step turned off and the marker just past it.
-fn design(app: &SolveApp, step: Option<u64>) -> Session {
+pub(crate) fn design(app: &SolveApp, step: Option<u64>) -> Session {
     let mut s = app.session.scratch();
     if let Some(id) = step
         && let Some(at) = s.doc.feature_index(id)

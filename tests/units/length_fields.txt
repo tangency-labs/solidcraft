@@ -552,6 +552,7 @@ frame.joint_plate .pitch LengthExpr
 frame.joint_plate .reach LengthExpr
 frame.joint_plate .setback LengthExpr
 frame.joint_plate .thickness LengthExpr
+frame.joint_plate.joints .face<FacePick>.face Point3
 frame.member .gap LengthExpr
 frame.member .pairs<MemberPairs>[]<MemberPairParam>.a<GeoRef>.edge Point3
 frame.member .pairs<MemberPairs>[]<MemberPairParam>.a<GeoRef>.face Point3

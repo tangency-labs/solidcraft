@@ -953,3 +953,12 @@ The members must be rectangular or square hollow sections, square to the plate (
 their axes), parallel to it and meeting at one point within 0.5 mm. For now a joint plate makes
 no holes in the members, no welds and follows no rule set: hole sizes and distances are what you
 enter.
+
+Joint Plate on the Weldments toolbar opens a dialog. Pick a face of a member on the plate's side:
+`frame.joint_plate.joints` `{face}` lists the joints of 2 to 6 members in that face's plane,
+nearest the picked point first, and the dialog ticks the nearest; tick the others to plate them
+too. Add Joint adds a joint of the members picked under it, on the picked face. Each ticked joint's
+members can have their own reach, and the Checks section shows what the preview's layout says.
+Editing a joint plate opens the dialog with each joint on its own face. A joint whose member was
+deleted stays ticked and says which line is gone: OK is refused until you untick or remove it, so
+no joint is dropped without you seeing it.

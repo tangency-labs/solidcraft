@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{self, Anchor, CornerType, MemberProfile, SectionView, TrimEnd, TrimMemberRef, TrimTarget};
 use solidcraft_engine::doc::frame_corners::CORNER_TOL;
-use solidcraft_engine::doc::{FeatureKind, PlaneRef, ProfileSel};
+use solidcraft_engine::doc::{FeatureKind, PlaneRef, ProfileSel, joint_plate};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::{Sel, Session};
@@ -264,6 +264,21 @@ const TUBE_PX: f32 = 8.0;
 /// replies name).
 pub(crate) fn centrelines(p: &solidcraft_engine::Preview) -> Vec<Centreline> {
     p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)).flat_map(|id| feature_centrelines(p, id)).collect()
+}
+
+/// The checks of the first Joint Plate a preview's replies name, read from the state before it
+/// as `frame.joint_plate.check` reads them; None when no reply names one.
+pub fn joint_plate_checks(p: &solidcraft_engine::Preview) -> Option<Vec<joint_plate::Check>> {
+    let f = p
+        .replies
+        .iter()
+        .filter_map(|r| r.get("feature").and_then(Value::as_u64))
+        .filter_map(|id| p.doc.feature(id))
+        .find(|f| matches!(f.kind, FeatureKind::FrameJointPlate { .. }))?;
+    Some(
+        joint_plate::checks(&p.doc, &p.doc.evaluation_values(), f, &p.model.state_before(f.id))
+            .unwrap_or_else(|e| vec![joint_plate::Check { level: joint_plate::Level::Error, text: e.to_string() }]),
+    )
 }
 
 /// The centrelines of Frame Member feature `id` among a preview's features, in member order:
