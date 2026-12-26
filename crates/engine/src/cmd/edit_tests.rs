@@ -2338,6 +2338,66 @@ fn suppressing_a_feature_keeps_later_counted_body_names() {
     assert!(works(&s));
 }
 
+/// #41001: a cut made while an earlier cut is suppressed must not reuse the name that earlier
+/// cut stored for its piece. Otherwise turning the earlier cut back on makes a later Move lift
+/// the wrong piece, with no message. The same holds for two joins that leave blocks touching
+/// along an edge.
+#[test]
+fn a_piece_made_while_a_cut_is_suppressed_keeps_its_move_when_that_cut_returns() {
+    let measure = |s: &Session, volume: f64| {
+        let body = s
+            .model
+            .state()
+            .bodies
+            .iter()
+            .find(|b| (solidcraft_kernel::measure(&b.body).unwrap().volume - volume).abs() < 1e-4)
+            .unwrap_or_else(|| panic!("no body of {volume} mm³"));
+        let m = solidcraft_kernel::measure(&body.body).unwrap();
+        (body.name.clone(), m.centroid.z)
+    };
+    let works = |s: &Session| s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none()));
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "name": "Bar", "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 30, "height": 30, "corner": [12, -10, -10], "operation": "cut", "name": "First", "targets": ["Body1"]}));
+    run(&mut s, "timeline.suppress", json!({"features": ["First"], "suppressed": true}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 30, "height": 30, "corner": [5, -10, -10], "operation": "cut", "name": "Second", "targets": ["Body1"]}));
+    let (piece, _) = measure(&s, 500.0);
+    run(&mut s, "solid.move", json!({"bodies": [piece], "translate": [0, 0, 50], "name": "Lift"}));
+    assert!((measure(&s, 500.0).1 - 55.0).abs() < 1e-6, "the second cut's piece starts lifted");
+    run(&mut s, "timeline.suppress", json!({"features": ["First"], "suppressed": false}));
+    assert!(works(&s));
+    assert_eq!(s.model.state().bodies.len(), 3);
+    // Bar 20×10×10, less the two 1×10×10 cuts: 2000 − 100 − 100.
+    let volume: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((volume - 1800.0).abs() < 1e-4, "both cuts stay, measured {volume}");
+    assert!((measure(&s, 700.0).1 - 5.0).abs() < 1e-6, "the first cut's piece stays put");
+    assert!((measure(&s, 500.0).1 - 55.0).abs() < 1e-6, "the Move still lifts the second cut's piece");
+    assert!((measure(&s, 600.0).1 - 5.0).abs() < 1e-6, "the middle piece stays put");
+
+    let mut joins = Session::default();
+    run(&mut joins, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "name": "Bar", "body_name": "Body1"}));
+    run(&mut joins, "solid.box", json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "name": "First", "targets": ["Body1"]}));
+    run(&mut joins, "timeline.suppress", json!({"features": ["First"], "suppressed": true}));
+    run(&mut joins, "solid.box", json!({"length": 8, "width": 10, "height": 10, "corner": [-8, -10, 0], "operation": "join", "name": "Second", "targets": ["Body1"]}));
+    let (block, _) = measure(&joins, 800.0);
+    run(&mut joins, "solid.move", json!({"bodies": [block], "translate": [0, 0, 50], "name": "Lift"}));
+    assert!((measure(&joins, 800.0).1 - 55.0).abs() < 1e-6, "the second join's block starts lifted");
+    run(&mut joins, "timeline.suppress", json!({"features": ["First"], "suppressed": false}));
+    assert!(works(&joins));
+    let lifted: Vec<f64> = joins
+        .model
+        .state()
+        .bodies
+        .iter()
+        .filter(|b| (solidcraft_kernel::measure(&b.body).unwrap().volume - 800.0).abs() < 1e-4)
+        .map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.z)
+        .collect();
+    assert_eq!(lifted.len(), 2, "both joined blocks are back");
+    assert!(lifted.iter().any(|z| (z - 55.0).abs() < 1e-6), "the Move still lifts the second join's block, centres {lifted:?}");
+    assert!(lifted.iter().any(|z| (z - 5.0).abs() < 1e-6), "the first join's block stays put, centres {lifted:?}");
+}
+
 /// Counted body names are pinned when the body is made, as if the user had renamed it: deleting,
 /// reordering or rolling back another feature leaves the other bodies' names alone, and a number
 /// a deleted feature held is not handed to the next body.
