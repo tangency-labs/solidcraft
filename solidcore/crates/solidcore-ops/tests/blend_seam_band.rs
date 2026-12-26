@@ -1469,3 +1469,189 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
         );
     }
 }
+
+/// solidcraft#40918: an oval blade joined to a hub of radius `hub` about +Z, its seam `seam`
+/// degrees from +X. The blade's outline is one closed spline through eight points, 18 across and
+/// 5 along the hub, drawn on the plane x = 6 and extruded 45 along +X; everything is `scale`
+/// times that.
+fn blade_on_hub(hub: f64, seam: f64, scale: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, join_profile_pieces, Curve, DraftCorner};
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    const OUTLINE: [[f64; 2]; 9] = [
+        [9.0, 0.0],
+        [6.364, 1.768],
+        [0.0, 2.5],
+        [-6.364, 1.768],
+        [-9.0, 0.0],
+        [-6.364, -1.768],
+        [0.0, -2.5],
+        [6.364, -1.768],
+        [9.0, 0.0],
+    ];
+    let points = OUTLINE.map(|[x, y]| Vec2::new(x * scale, y * scale));
+    let plane = Plane {
+        origin: Vec3::new(6.0 * scale, 0.0, 0.0),
+        x: Vec3::Y,
+        y: Vec3::Z,
+    };
+    let pieces: Vec<Curve> = solidcore_ops::fit_projection::fit_beziers(&points, true)
+        .unwrap()
+        .into_iter()
+        .map(|[p0, p1, p2, p3]| Curve::from_seg2(&Seg2::Cubic { p0, p1, p2, p3 }, &plane).unwrap())
+        .collect();
+    let blade = extrude(
+        &[join_profile_pieces(&pieces).unwrap()],
+        [1.0, 0.0, 0.0],
+        45.0 * scale,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let hub = seam_at(
+        make_cylinder([0.0, 0.0, -18.0 * scale], hub * scale, 36.0 * scale).unwrap(),
+        seam,
+    );
+    boolean(hub, blade, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The seam of the hub as SolidCraft makes a cylinder's, 0.6131 rad from +X, in degrees. On a hub
+/// of radius 15.6 to 16.25 it lies between the end of the blade's foot (9 from the middle) and
+/// the contact line of a round of 1.
+const HUB_SEAM: f64 = 35.128;
+
+/// solidcraft#40918: the foot of the blade rounded or chamfered where the contact line only just
+/// crosses the hub's seam and comes back: refused with status 1005 or as no solid, whichever step met the
+/// crossing first. The twin has the hub's seam on the blade's other side.
+#[test]
+fn a_blend_of_a_blade_s_foot_just_over_the_hub_s_seam_equals_its_twin() {
+    all_fixes();
+    for (hub, kind, size, scale) in [
+        (16.0, Blend::Round, 0.8, 1.0),
+        (16.0, Blend::Round, 1.0, 1.0),
+        (16.0, Blend::Round, 1.2, 1.0),
+        (16.0, Blend::Round, 1.5, 1.0),
+        (16.0, Blend::Round, 2.0, 1.0),
+        (16.0, Blend::Round, 3.0, 1.0),
+        (15.7, Blend::Round, 1.0, 1.0),
+        (16.45, Blend::Round, 1.0, 1.0),
+        (16.0, Blend::Round, 1.0, 0.01),
+        (16.0, Blend::Round, 1.0, 1000.0),
+        (15.8, Blend::Chamfer, 1.0, 1.0),
+        (16.0, Blend::Chamfer, 2.0, 1.0),
+    ] {
+        let row = format!("hub {hub}, {kind:?} {size}, times {scale}");
+        let at = [hub * scale, 0.0, 2.5 * scale];
+        let blade = |seam: f64| {
+            let b = blade_on_hub(hub, seam, scale);
+            let e = edge_within(&b, at, 1e-5);
+            let before = volume(&b);
+            let made = blended_edge(&b, kind, size * scale, e);
+            (b, before, made)
+        };
+        let (_, bare, twin) = blade(145.0);
+        let (volume, faces) = twin.unwrap_or_else(|e| panic!("{row}: the twin builds: {e}"));
+        assert!(volume > bare, "{row}: the blend fills the foot");
+        let (b, _, made) = blade(HUB_SEAM);
+        let got = made.unwrap_or_else(|e| panic!("{row}: {e}"));
+        assert!(
+            rel(got.0, volume) < 1e-9 && got.1 == faces,
+            "{row}: {got:?}, the twin {volume} with {faces} faces"
+        );
+        // the hub's seam is back where it was
+        let (k, mut brep) = kernel_copy(&b);
+        let mut on_hub = 0;
+        for e in brep.edge_list().to_vec() {
+            if !edge::is_seam(&k, &mut brep, e).unwrap() {
+                continue;
+            }
+            let on = edge::interval(&brep, e).unwrap();
+            let m = edge::curve(&brep, e)
+                .unwrap()
+                .unwrap()
+                .evaluate_point(&k, on.evaluate(0.5))
+                .unwrap();
+            if (m.x.hypot(m.y) / (hub * scale) - 1.0).abs() < 1e-9 {
+                assert!(
+                    (m.y.atan2(m.x).to_degrees() - HUB_SEAM).abs() < 1e-6,
+                    "{row}: a seam at {m:?}"
+                );
+                on_hub += 1;
+            }
+        }
+        assert!(on_hub > 0, "{row}: the hub has a seam");
+    }
+}
+
+/// solidcraft#40918: the middle of the gap the blade's foot leaves round the hub is opposite the
+/// blade's middle, where its outline has a knot, so a seam there puts a quarter line of the hub
+/// on that knot. [`seam_turns_off_chain_knots`] turns it on until each quarter line is well off
+/// every knot, and stays in the gap.
+#[test]
+fn a_seam_turned_off_a_chain_keeps_its_quarter_lines_off_the_chain_s_knots() {
+    use solidcore::blend::chain_seams::seam_turns_off_chain_knots;
+    use solidcore::surface::surface::SurfaceKind;
+    all_fixes();
+    let b = blade_on_hub(16.0, HUB_SEAM, 1.0);
+    let i = edge_within(&b, [16.0, 0.0, 2.5], 1e-5);
+    let (k, mut brep) = kernel_copy(&b);
+    let foot = brep.edge_list()[i];
+    let seam_of = |turns: Vec<(_, solidcore::blend::chain_seams::TurnedSeam)>| {
+        assert_eq!(turns.len(), 1, "the hub alone is turned");
+        let SurfaceKind::Cone(c) = turns[0].1.turned.kind() else {
+            panic!("the hub is a cylinder");
+        };
+        let x = c.rev().position().x_axis();
+        x.y.atan2(x.x).to_degrees()
+    };
+    // how far, in degrees, the nearest quarter line from `seam` is from the direction `at`
+    let off = |seam: f64, at: f64| {
+        let d = (at - seam).rem_euclid(90.0);
+        d.min(90.0 - d)
+    };
+    let middle = seam_of(seam_turns_off_chain(&k, &mut brep, &[foot]).unwrap());
+    assert!(off(middle, 0.0) < 1e-4, "the middle of the gap: {middle}");
+    let clear = seam_of(seam_turns_off_chain_knots(&k, &mut brep, &[foot]).unwrap());
+    // the outline's points, as angles round the hub
+    for y in [0.0_f64, 6.364, 9.0, -6.364, -9.0] {
+        let at = (y / 16.0).asin().to_degrees();
+        assert!(off(clear, at) > 1.0, "a quarter line of {clear} at {at}");
+    }
+    assert!(
+        clear.abs() > 45.0 + 34.3,
+        "the seam {clear} is off the foot"
+    );
+}
+
+/// solidcraft#40918: the seam is turned on from the gap's middle only where no other face lies on
+/// the cylinder as it would be turned, as the blend finds the turned faces again by that surface.
+#[test]
+fn a_seam_turned_off_a_chain_stays_in_the_middle_where_another_face_has_its_place() {
+    use solidcore::blend::chain_seams::seam_turns_off_chain_knots;
+    use solidcore::surface::surface::SurfaceKind;
+    all_fixes();
+    let b = blade_on_hub(16.0, HUB_SEAM, 1.0);
+    let i = edge_within(&b, [16.0, 0.0, 2.5], 1e-5);
+    let (k, mut brep) = kernel_copy(&b);
+    let foot = brep.edge_list()[i];
+    let place = |s: &solidcore::surface::surface::Surface| {
+        let SurfaceKind::Cone(c) = s.kind() else {
+            panic!("the hub is a cylinder");
+        };
+        *c.rev().position()
+    };
+    let middle = seam_turns_off_chain(&k, &mut brep, &[foot]).unwrap();
+    let on = seam_turns_off_chain_knots(&k, &mut brep, &[foot]).unwrap();
+    assert_ne!(place(&on[0].1.turned), place(&middle[0].1.turned));
+    // a face away from the foot, given the surface the hub would be turned onto
+    let beside = edge::faces(&brep, foot, None).unwrap();
+    let other = *brep
+        .face_list()
+        .iter()
+        .find(|f| !beside.contains(f))
+        .unwrap();
+    brep.face_mut(other).unwrap().surface = Some(on[0].1.turned.clone());
+    let kept = seam_turns_off_chain_knots(&k, &mut brep, &[foot]).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(place(&kept[0].1.turned), place(&middle[0].1.turned));
+}

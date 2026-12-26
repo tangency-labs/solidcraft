@@ -41,6 +41,7 @@
 //! |---------------------------|------------------------------------------------------------|
 //! | [`TurnedSeam`]            | a face's surface before and after its seam was turned     |
 //! | [`seam_turns_off_chain`]  | the turns the faces beside a chain take: which faces, to which surfaces |
+//! | [`seam_turns_off_chain_knots`] | the same turns, the surface's quarter lines kept off the chain's own knots too |
 //! | [`sphere_seam_turns_off_corners`] | a sphere whose seam ends at a corner of the chain, turned about its axis so the seam leaves it (T-7759) |
 //! | [`sphere_seam_turns_onto_pole_edges`] | a sphere with a seam at a pole the chain reaches, turned so its seam runs along an edge of the chain there |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
@@ -78,6 +79,17 @@
 //! The turned seam may pass close to another loop of the face (a hole's opening off the chain):
 //! the gap is the chain's alone, and the seam may cross or graze other loops as it may anywhere.
 //!
+//! **The gap's middle and the chain's knots.** (solidcraft#40918) A cylinder's net has a knot line
+//! at each quarter turn from its seam, and the blend puts a station where a rail crosses one, as
+//! it does at each knot of the other face. Opposite the middle of a symmetric chain (an oval
+//! blade's foot on a round hub) lies such a knot, the point its outline is drawn through there,
+//! so a seam in the middle of the gap puts a quarter line within its rounding of it: 4e-7 apart
+//! on a hub of radius 16. The rail then has a span of that length, and its trim coincident control
+//! points, which the body check refuses. [`seam_turns_off_chain_knots`] turns the seam on from
+//! the gap's middle, by an eighth of a turn at most, to where the quarter lines are as far from
+//! the chain's knots as they can be. It is for a blend refused without it: where the middle
+//! serves, the seam goes there as before.
+//!
 //! Deviations: none (not a port). No recursion.
 
 use crate::curve::curve::{Curve, CurveKind};
@@ -86,12 +98,12 @@ use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
-use crate::math::det;
+use crate::math::{det, PI};
 use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::seam_turn::{angle_about, turn_seam, turned_by, widest_gap};
+use crate::topology::brep::seam_turn::{angle_about, edges_arc, turn_seam, turned_by, widest_gap};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face4;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
@@ -127,6 +139,107 @@ pub fn seam_turns_off_chain(
     chain: &[EdgeId],
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
     chain_seam_turns(k, b, chain, false, false)
+}
+
+/// (solidcraft#40918) [`seam_turns_off_chain`] with each seam turned on from the middle of its gap
+/// to where the knot lines of the cylinder's net, a quarter turn apart from the seam on, are as
+/// far round the axis as they can be from the chain's knots and vertices on the face (module docs). The
+/// seam stays in the middle half of the gap: where it would leave it, or where the chain's arc is
+/// not enclosed or has no knot off the axis, it is left in the middle, and so where another face
+/// already lies on the cylinder as it would be turned.
+///
+/// # Errors
+/// As [`seam_turns_off_chain`], and those of the chain's curves.
+pub fn seam_turns_off_chain_knots(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut turns = seam_turns_off_chain(k, b, chain)?;
+    for i in 0..turns.len() {
+        let Some((f, t)) = turns.get(i) else {
+            continue;
+        };
+        let f = *f;
+        let SurfaceKind::Cone(cylinder) = t.turned.kind() else {
+            continue;
+        };
+        let position = *cylinder.rev().position();
+        let mut on: Vec<EdgeId> = Vec::new();
+        for &e in chain {
+            if edge::faces(b, e, None)?.contains(&f) {
+                on.push(e);
+            }
+        }
+        let Some((_, covered)) = edges_arc(k, b, &position, &on)? else {
+            continue;
+        };
+        // the knots' angles from the turned seam, four times over: the quarter lines are one
+        // direction there, and the widest gap the knots leave is the quarter lines' own
+        let mut knots: Vec<(f64, f64)> = Vec::new();
+        for &e in &on {
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let within = b.edge(e)?.interval;
+            let mut at = vec![within.min(), within.max()];
+            at.extend(
+                curve
+                    .knots(k, None)?
+                    .0
+                    .into_iter()
+                    .filter(|&t| t > within.min() && t < within.max()),
+            );
+            for t in at {
+                if let Some(a) = angle_about(&position, curve.evaluate_point(k, t)?) {
+                    knots.push(((4.0 * a).rem_euclid(2.0 * PI), 0.0));
+                }
+            }
+        }
+        let Some((gap, width)) = widest_gap(&mut knots) else {
+            continue;
+        };
+        let on_from = (gap + 0.5 * width).rem_euclid(2.0 * PI);
+        let by = 0.25
+            * if on_from > PI {
+                on_from - 2.0 * PI
+            } else {
+                on_from
+            };
+        if by.abs() > 0.25 * (2.0 * PI - covered) {
+            continue;
+        }
+        // the place the seam is turned on to has not been looked at for another face yet
+        let turned = turned_by(k, &t.turned, &position, by)?;
+        if placement_taken(b, f, &turned, &turns)? {
+            continue;
+        }
+        if let Some((_, t)) = turns.get_mut(i) {
+            t.turned = turned;
+        }
+    }
+    Ok(turns)
+}
+
+/// Whether a face other than `f` lies on the surface `turned` that `f` is to be turned onto, as
+/// it is in `b` or as `turns` turns it: [`seams_back`] could not tell the two apart.
+///
+/// # Errors
+/// Those of the face walk.
+fn placement_taken(
+    b: &Brep,
+    f: FaceId,
+    turned: &Surface,
+    turns: &[(FaceId, TurnedSeam)],
+) -> Result<bool> {
+    let key = turned_placed(turned);
+    let mut taken = turns
+        .iter()
+        .any(|(g, t)| *g != f && turned_placed(&t.turned) == key);
+    for &g in b.face_list() {
+        taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
+    }
+    Ok(taken)
 }
 
 /// (solidcraft#25576) The turns the spheres beside the chain `edges` take for a round that ends
@@ -513,12 +626,7 @@ fn chain_seam_turns(
         };
         // [`seams_back`] finds the turned faces by their turned surface: no other face, before
         // or turned, may already lie on it
-        let key = turned_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
-        for &g in b.face_list() {
-            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
-        }
-        if taken {
+        if placement_taken(b, f, &turned, &turns)? {
             continue;
         }
         turns.push((f, TurnedSeam { was, turned }));

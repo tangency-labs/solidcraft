@@ -1,0 +1,1 @@
+blend: a round or chamfer whose contact line only just crosses a cylinder's seam, as at the foot of an oval blade on a hub, is built with that seam moved clear where it was refused (#40918)

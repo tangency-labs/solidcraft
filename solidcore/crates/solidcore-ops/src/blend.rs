@@ -61,8 +61,9 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
-    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
+    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_knots, seams_back,
+    sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
+    turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
@@ -1686,6 +1687,9 @@ struct Made {
 /// pass is kept only where its result is as sound as the body it was given
 /// ([`pass_turning_seams_sound`]); else the first pass's refusal is given.
 ///
+/// In a blend's second try ([`or_with_chain_seams_turned`], #40918) those cylinders' seams are
+/// turned before any pass, and the pass is kept only where its result is sound.
+///
 /// Before all that (T-7759), a round whose chain has a corner on a sphere's seam (a box set
 /// into it on the seam's meridian) is built with the sphere turned about its axis so the seam
 /// leaves the corner ([`sphere_seam_turns_off_corners`], [`pass_turning_sphere_seams_first`]): on the
@@ -1791,6 +1795,15 @@ fn pass_from_seam(
         }
     }
     let turns = seam_turns_off_chain(k, b, p.edges)?;
+    if !turns.is_empty() {
+        if chain_seams() == ChainSeams::Turned {
+            let turns = seam_turns_off_chain_knots(k, b, p.edges)?;
+            return crate::attempts::run_nested("ops.pass.turning_chain_seams_first", || {
+                pass_turning_seams_sound(k, b, p, stopped, turns)
+            });
+        }
+        note_chain_seam();
+    }
     let spheres = sphere_seam_turns_off_chain(k, b, p.edges)?;
     if turns.is_empty() && spheres.is_empty() {
         return crate::attempts::run_nested("ops.pass", || pass_on(k, b, p, stopped, &[], None));
@@ -4088,11 +4101,13 @@ fn blend_impl(
     };
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
-    let made = or_with_trace_ends_closed(|| {
-        kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-        blend_impl_tried(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-        )
+    let made = or_with_chain_seams_turned(|| {
+        or_with_trace_ends_closed(|| {
+            kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+            blend_impl_tried(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+            )
+        })
     });
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
@@ -5207,6 +5222,105 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
         .try_with(|c| c.replace(was))
         .unwrap_or(SeamSplit::Off);
     (made, left)
+}
+
+/// Whether a blend's passes turn the seams of the cylinders beside its chain before anything is
+/// built ([`or_with_chain_seams_turned`]), per thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainSeams {
+    /// Outside [`or_with_chain_seams_turned`].
+    Off,
+    /// Turned only after a failure that names the seam ([`seam_crossing`]); `true` once a pass
+    /// had one to turn.
+    Watching(bool),
+    /// Turned first, clear of the chain's knots ([`seam_turns_off_chain_knots`]).
+    Turned,
+}
+
+thread_local! {
+    static CHAIN_SEAMS: std::cell::Cell<ChainSeams> =
+        const { std::cell::Cell::new(ChainSeams::Off) };
+}
+
+fn chain_seams() -> ChainSeams {
+    CHAIN_SEAMS
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(ChainSeams::Off)
+}
+
+/// Notes that a pass has a cylinder's seam to turn ([`ChainSeams::Watching`]).
+fn note_chain_seam() {
+    let _ = CHAIN_SEAMS.try_with(|c| {
+        if c.get() == ChainSeams::Watching(false) {
+            c.set(ChainSeams::Watching(true));
+        }
+    });
+}
+
+/// `run` with the chain seams' state `state`, put back as it was afterwards; the state `run`
+/// left.
+fn with_chain_seams<T>(state: ChainSeams, run: impl FnOnce() -> T) -> (T, ChainSeams) {
+    let was = CHAIN_SEAMS
+        .try_with(|c| c.replace(state))
+        .unwrap_or(ChainSeams::Off);
+    let made = run();
+    let left = CHAIN_SEAMS
+        .try_with(|c| c.replace(was))
+        .unwrap_or(ChainSeams::Off);
+    (made, left)
+}
+
+/// (solidcraft#40918) What `run`, a whole blend, makes, and where it fails without a reason of
+/// its own ([`unexplained`]) beside a cylinder whose seam no edge at the chain meets, what it
+/// makes with that seam turned out of the way first. Where that does not build either, the first
+/// refusal stands.
+///
+/// A rail that crosses such a seam fails in more ways than the two a pass knows by name
+/// ([`seam_crossing`]). Where a rail runs along the seam and only just over it, as round the end of
+/// an oval blade on a hub, the trace stops there with a status, or the pass builds and its body
+/// is no solid, which only the end of the blend finds. So the whole blend is run again, and
+/// whatever built before is what it was.
+fn or_with_chain_seams_turned<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    if chain_seams() != ChainSeams::Off {
+        return run();
+    }
+    let refused = match with_chain_seams(ChainSeams::Watching(false), &run) {
+        (Err(e), ChainSeams::Watching(true)) if unexplained(&e) => e,
+        (made, _) => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match with_chain_seams(ChainSeams::Turned, || {
+        crate::attempts::run("ops.blend.chain_seams_turned", &run)
+    })
+    .0
+    {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        made => made,
+    }
+}
+
+/// Whether `e` says that a step of the blend failed, or that what it built is no solid, and not
+/// what about the part or the size asked for is in the way.
+#[allow(deprecated)] // the bare statuses are such failures
+fn unexplained(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Status(_)
+            | Error::Unported(_)
+            | Error::BlendFailed { .. }
+            | Error::NotSolid
+            | Error::NotSolidBecause(_)
+            // no geometry found for the round's own end, a step failing under a size's name
+            | Error::TooLarge {
+                why: Some(RoomReason::CornerNotBuilt),
+                ..
+            }
+    )
 }
 
 /// Which try at a blend this thread is in ([`or_with_trace_ends_closed`]).
