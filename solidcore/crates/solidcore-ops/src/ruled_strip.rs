@@ -52,8 +52,8 @@ pub fn cut_away(step: [f64; 3], direction: [f64; 3], eps: f64) -> bool {
 
 /// The widest strip an edge takes before it folds, and the parameter where the edge bends that
 /// tightly ([`kernel::fold_limit`]): `spans` the edge's parameter spans, `along(t)` its tangent
-/// and `ruling(t)` its unit ruling. The width is infinite where the rulings close in nowhere; `None` where one
-/// cannot be evaluated.
+/// and `ruling(t)` its unit ruling. The width is infinite where the rulings close in nowhere;
+/// `None` where one cannot be evaluated.
 pub fn fold_limit(
     spans: &[(f64, f64)],
     mut along: impl FnMut(f64) -> Option<[f64; 3]>,
@@ -63,11 +63,18 @@ pub fn fold_limit(
 }
 
 /// Whether a flat strip runs into itself, `edge` and `far` the points of its edge and far edge at
-/// the same parameters and `normal` its plane's ([`kernel::flat_strip_crosses`]).
+/// the same parameters, `along` and `across` two directions its plane holds
+/// ([`kernel::flat_strip_crosses`]).
 #[must_use]
-pub fn flat_strip_crosses(edge: &[[f64; 3]], far: &[[f64; 3]], normal: [f64; 3], tol: f64) -> bool {
+pub fn flat_strip_crosses(
+    edge: &[[f64; 3]],
+    far: &[[f64; 3]],
+    along: [f64; 3],
+    across: [f64; 3],
+    tol: f64,
+) -> bool {
     let points = |p: &[[f64; 3]]| p.iter().copied().map(vec).collect::<Vec<_>>();
-    kernel::flat_strip_crosses(&points(edge), &points(far), vec(normal), tol)
+    kernel::flat_strip_crosses(&points(edge), &points(far), vec(along), vec(across), tol)
 }
 
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).

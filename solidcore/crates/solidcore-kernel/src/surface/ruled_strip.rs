@@ -166,23 +166,25 @@ pub fn fold_limit(
 }
 
 /// Whether a flat strip runs into itself: `edge` and `far` the points of its edge and of its far
-/// edge at the same parameters, `normal` its plane's. Its outline (the edge, the last ruling, the
-/// far edge back, the first ruling) crosses itself where two pieces pass more than `tol` through
-/// each other; pieces that only meet or touch do not count, so neither does a closed edge's strip
-/// along the ruling where it starts and ends.
+/// edge at the same parameters, `along` and `across` two directions its plane holds (the edge's
+/// and a ruling's). Its outline (the edge, the last ruling, the far edge back, the first ruling)
+/// crosses itself where two pieces pass more than `tol` through each other; pieces that only
+/// meet or touch do not count, so neither does a closed edge's strip along the ruling where it
+/// starts and ends.
 #[must_use]
-pub fn flat_strip_crosses(edge: &[Vec3], far: &[Vec3], normal: Vec3, tol: f64) -> bool {
-    let (Some(&o), Some(n)) = (edge.first(), normal.normalized()) else {
+pub fn flat_strip_crosses(
+    edge: &[Vec3],
+    far: &[Vec3],
+    along: Vec3,
+    across: Vec3,
+    tol: f64,
+) -> bool {
+    let (Some(&o), Some(x)) = (edge.first(), along.normalized()) else {
         return false;
     };
-    let mut across = Vec3::new(1.0, 0.0, 0.0).cross(n);
-    if across.length_squared() < 0.5 {
-        across = Vec3::new(0.0, 1.0, 0.0).cross(n);
-    }
-    let Some(x) = across.normalized() else {
+    let Some(y) = (across - x * across.dot(x)).normalized() else {
         return false;
     };
-    let y = n.cross(x);
     let mut outline: Vec<[f64; 2]> = edge
         .iter()
         .chain(far.iter().rev())
@@ -395,7 +397,7 @@ mod tests {
     /// circle's strip only touches itself along the ruling it starts and ends on.
     #[test]
     fn a_horseshoe_s_strip_crosses_itself_at_the_neck() {
-        let z = Vec3::new(0.0, 0.0, 1.0);
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
         let circle = |r: f64, open: f64| -> Vec<Vec3> {
             let turn = 2.0 * std::f64::consts::PI - 2.0 * open;
             (0..=200)
@@ -414,18 +416,19 @@ mod tests {
             p.push(leg(w - 4.0));
             p
         };
-        let crosses = |w: f64| flat_strip_crosses(&horseshoe(0.0), &horseshoe(w), z, 1e-6);
+        let crosses = |w: f64| flat_strip_crosses(&horseshoe(0.0), &horseshoe(w), x, y, 1e-6);
         assert!(!crosses(3.0));
         assert!(crosses(5.0));
         for w in [3.0, -3.0] {
             assert!(!flat_strip_crosses(
                 &circle(10.0, 0.0),
                 &circle(10.0 - w, 0.0),
-                z,
+                x,
+                y,
                 1e-6
             ));
         }
-        assert!(!flat_strip_crosses(&[], &[], z, 1e-6));
+        assert!(!flat_strip_crosses(&[], &[], x, y, 1e-6));
     }
 
     /// A far edge 1e-4 off its rulings' ends in the middle only (f = 1/2): it strays past 5e-5,

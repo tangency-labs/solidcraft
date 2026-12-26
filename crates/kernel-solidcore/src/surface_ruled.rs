@@ -660,8 +660,8 @@ impl Rulings<'_> {
         let params = spans.iter().flat_map(|&(a, z)| (0..per_span).map(move |i| a + (z - a) * i as f64 / per_span as f64)).chain([t1]);
         let (edge, far): (Vec<_>, Vec<_>) =
             params.map(|t| self.at(part(t)).map(|(p, _, _, r)| (a3(p), a3(p + r * d)))).collect::<Result<Vec<_>>>().ok()?.into_iter().unzip();
-        let normal = sampled.first.1.cross(sampled.first.3);
-        solidcore_ops::ruled_strip::flat_strip_crosses(&edge, &far, a3(normal), eps)
+        let (_, along, _, across) = sampled.first;
+        solidcore_ops::ruled_strip::flat_strip_crosses(&edge, &far, a3(along), a3(across), eps)
             .then(|| point(self.base, 0.5))
             .flatten()
             .map(|at| RuledNote::CrossesItself { at })
