@@ -721,11 +721,16 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // (no round is told of here: the kernel extended none)
-        Err(e) => return crate::swept_face::instead(NAME, b, &picked.input, distance)?.map(|moved| (moved, picked.input)).ok_or(e),
+        Err(e) => {
+            let moved = crate::swept_face::instead(NAME, b, &picked.input, distance)?.ok_or(e)?;
+            crate::swept_face::one_meant(NAME, b, &picked.input, at, distance, &moved)?;
+            return Ok((moved, picked.input));
+        }
     };
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+        crate::swept_face::one_meant(NAME, b, &picked.input, at, distance, &settled)?;
         moved = settled;
     }
     // (on the settled body too: the same faces moved, beside the same rounds)
