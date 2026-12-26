@@ -167,14 +167,49 @@ pub enum NodeEnds {
     Paired,
 }
 
-/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
-/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
+/// Whether a trace that stops just short of the boundary point it was to end on is closed onto
+/// it (not upstream, tangency-labs/solidcraft#36057), and whether one was left short that could
+/// be. A clone notes into the same record, so what an operation's worker threads trace is known
+/// to the caller that made it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TraceEnds {
+    /// Such a trace is closed onto its end point; else it is left as it is, and noted.
+    pub(crate) closed: bool,
+    left_short: Arc<AtomicBool>,
+}
+
+impl TraceEnds {
+    /// Notes that a trace was left short of the end point it could be closed onto.
+    pub(crate) fn note_left_short(&self) {
+        self.left_short.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Which ends of a cut crossing curve an intersection turns onto its branch where the curve was
+/// split at a point the two surfaces touch in, and how its UV curves follow (not upstream,
+/// tangency-labs/solidcraft#30928, #40041). Some joins of a torus and a cylinder that touches it
+/// need the one, and some shells whose offsets meet beside a loft's corner the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HookTurns {
+    /// An end whose curve moves by no more than the trace's tolerance; a UV curve whose end span
+    /// is not the 3D curve's gets its end leg from the turned 3D one.
+    #[default]
+    ByCurve,
+    /// An end whose control point moves by no more than that; every UV curve moves by the drop
+    /// of the 3D control point's move.
+    ByControlPoint,
+}
+
+/// The [`ContactReading`], [`NodeEnds`] and [`HookTurns`] an operation's intersections use, and
+/// what was in doubt: which readings [`ContactReading::Measured`] gave, whether
+/// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, and whether the
+/// two [`HookTurns`] differed. A clone notes into the same record, so
 /// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    hook_turns: HookTurns,
     given: Arc<AtomicU8>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
@@ -259,6 +294,7 @@ impl ContactReadings {
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
     const PAIR_TURNED: u8 = 8;
+    const HOOK_IN_DOUBT: u8 = 16;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -302,6 +338,31 @@ impl ContactReadings {
     #[must_use]
     pub const fn node_ends(&self) -> NodeEnds {
         self.node_ends
+    }
+
+    /// These readings with the ends of cut curves turned by `hook_turns`. They note into the same
+    /// record.
+    #[must_use]
+    pub fn turning(self, hook_turns: HookTurns) -> Self {
+        Self { hook_turns, ..self }
+    }
+
+    /// How the ends of cut curves are turned.
+    #[must_use]
+    pub const fn hook_turns(&self) -> HookTurns {
+        self.hook_turns
+    }
+
+    /// Notes that the two [`HookTurns`] turn an end differently.
+    pub(crate) fn note_hook_in_doubt(&self) {
+        self.given.fetch_or(Self::HOOK_IN_DOUBT, Ordering::Relaxed);
+    }
+
+    /// Whether the two [`HookTurns`] turned some end differently, so an operation that failed
+    /// with these may succeed with the other.
+    #[must_use]
+    pub fn hook_in_doubt(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::HOOK_IN_DOUBT != 0
     }
 
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
@@ -521,6 +582,10 @@ pub struct Caches {
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) no_rim_reach: Cell<bool>,
     pub(crate) took_rim_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#36057): whether a trace is closed onto the boundary
+    /// end point it stops just short of, and whether one was left short
+    /// ([`Kernel::with_trace_ends_closed`]). Crate-private: not a kernel option.
+    pub(crate) trace_ends: TraceEnds,
     /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
@@ -548,6 +613,7 @@ impl Default for Caches {
             touching_wall_rules: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
+            trace_ends: TraceEnds::default(),
             contacts: ContactReadings::default(),
         }
     }
@@ -572,14 +638,18 @@ impl Caches {
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
+            trace_ends: self.trace_ends.clone(),
             contacts: self.contacts.clone(),
             ..Self::default()
         };
     }
 }
 
-/// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 97;
+/// How many counters [`WorkCounters`] holds: its size over the 8 bytes of one, as it holds
+/// nothing but `Cell<u64>`s. A written count was raised to the same number by two changes that
+/// each added a counter, and the two merged without a conflict into code that did not compile.
+/// [`WorkCounters::cells`] lists every counter by name, so it compiles only where this is right.
+const COUNTERS: usize = size_of::<WorkCounters>() / 8;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -3211,6 +3281,8 @@ impl Kernel {
                 // (an offset's workers offset as the offset does)
                 touching_wall_rules: Cell::new(k.caches.touching_wall_rules.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
+                // (its workers' traces end as its own do, and note into its record)
+                trace_ends: k.caches.trace_ends.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
                 ..Caches::default()
@@ -3488,6 +3560,37 @@ impl Kernel {
     /// Notes that a round is run on so ([`Self::with_rim_reach`]).
     pub fn note_rim_reach(&self) {
         self.caches.took_rim_reach.set(true);
+    }
+
+    /// Runs `f` with every trace that stops just short of the boundary point it was to end on
+    /// closed onto it (`closed`) or left as it is, and gives with its result whether one was left
+    /// short; then restores the previous mode (tangency-labs/solidcraft#36057).
+    pub fn with_trace_ends_closed<T>(
+        &mut self,
+        closed: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let ends = TraceEnds {
+            closed,
+            left_short: Arc::default(),
+        };
+        let left_short = Arc::clone(&ends.left_short);
+        let held = std::mem::replace(&mut self.caches.trace_ends, ends);
+        let out = f(self);
+        self.caches.trace_ends = held;
+        (out, left_short.load(Ordering::Relaxed))
+    }
+
+    /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).
+    #[must_use]
+    pub fn trace_ends_closed(&self) -> bool {
+        self.caches.trace_ends.closed
+    }
+
+    /// Notes for [`Self::with_trace_ends_closed`]'s caller that something was left as traced
+    /// which the second try does: there, a round's corner whose tolerance was not grown.
+    pub fn note_left_short(&self) {
+        self.caches.trace_ends.note_left_short();
     }
 
     /// How this kernel's intersections read a contact that could be a touching line or a

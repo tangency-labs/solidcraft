@@ -1050,6 +1050,13 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
         if let Some((_, s, across)) = beside {
             return Some((s, across));
         }
+        // The panel's edge runs on along its anchor either side of the end: no side of the panel ends
+        // there. A cut-out that only touches the edge at the end (one drawn from the corner of a tear
+        // relief's slit) has sides through it, and bounds nothing of the bend (#36777).
+        let runs_on = |(p, q): ((f64, f64), (f64, f64))| on_anchor(p) && on_anchor(q) && p.0.min(q.0) < end - tol && p.0.max(q.0) > end + tol;
+        if lines.iter().flatten().flatten().any(|&l| runs_on(l)) {
+            return None;
+        }
         let mut found = None;
         for &(p, q) in lines.iter().flatten().flatten() {
             let (ds, dy) = (q.0 - p.0, q.1 - p.1);

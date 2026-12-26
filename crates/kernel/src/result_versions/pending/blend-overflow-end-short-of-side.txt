@@ -1,1 +1,0 @@
-blend: over a hole or past a wall, a round of a long arc that never reaches the straight sides beside it ends where they come nearest, instead of being refused (#36005)
