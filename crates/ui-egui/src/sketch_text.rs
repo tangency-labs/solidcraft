@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use serde_json::{Value, json};
 use solidcraft_engine::{
     Sel,
-    doc::expr::Kind as ValueKind,
+    doc::{Document, expr::Kind as ValueKind},
     sketch::{LinkKind, LinkSource, TextAlign, TextStyle, TextVerticalAlign},
 };
 
@@ -44,7 +44,7 @@ pub struct Tx {
     initial_text: String,
     /// The saved words follow an expression: an untouched Text field keeps it.
     initial_formula: bool,
-    /// The font as typed: an installed font's family name or a font file's path; empty is the built-in font.
+    /// A family, a file path or `=Name` for a text parameter. Empty selects the built-in font.
     pub(crate) font: String,
     initial_font: String,
     /// The text's custom RGB colour; None uses the theme colour.
@@ -156,6 +156,11 @@ pub(crate) fn is_counter(s: &solidcraft_engine::Session, sketch: u64, index: usi
     matches!(classify(s, sketch, index, false), Some(Part::Counter))
 }
 
+/// Whether a profile lies inside a letter, including pieces split by other curves.
+pub(crate) fn is_letter(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> bool {
+    matches!(classify(s, sketch, index, false), Some(Part::Letters(_)))
+}
+
 /// What a profile of a sketch is to the text that bounds it.
 enum Part {
     /// A letter: the profiles of all the text's letters, the picked one first.
@@ -215,6 +220,11 @@ fn classify(s: &solidcraft_engine::Session, sketch: u64, index: usize, list_lett
     (!letters.is_empty()).then_some(Part::Letters(letters))
 }
 
+/// Text outside the group being edited is read-only. Newly drawn text is inside.
+pub(crate) fn in_edit_scope(sk: &solidcraft_engine::sketch::Sketch, entity: &str) -> bool {
+    sk.open_group_now().and_then(|b| b.open.as_ref()).is_none_or(|open| !open.outside.iter().chain(&open.points).any(|id| id == entity))
+}
+
 /// Only a complete selection belonging to one text source can seed the editor.
 pub(crate) fn selected_entity(app: &SolveApp) -> Option<String> {
     let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
@@ -230,7 +240,7 @@ pub(crate) fn selected_entity(app: &SolveApp) -> Option<String> {
         link = Some(source.id.as_str());
         selected = Some(id.clone());
     }
-    selected
+    selected.filter(|id| in_edit_scope(sk, id))
 }
 
 /// The link of the one text the selection belongs to (see [`selected_entity`]).
@@ -270,9 +280,10 @@ fn source(app: &SolveApp, sketch: u64, link: &str) -> Option<Source> {
     let LinkSource::Text { text, at, height, angle, font, color, style, exprs } = &source.source else { return None };
     let values = [at.x, at.y, *height, *angle, style.letter_spacing, style.line_spacing];
     let text = exprs.text.as_ref().map_or_else(|| text.clone(), |e| format!("{FORMULA}{e}"));
+    let font = exprs.font.as_ref().map_or_else(|| font.clone().unwrap_or_default(), |name| format!("{FORMULA}{name}"));
     let exprs =
         [exprs.x.clone(), exprs.y.clone(), exprs.height.clone(), exprs.angle.clone(), exprs.letter_spacing.clone(), exprs.line_spacing.clone()];
-    Some((text, font.clone().unwrap_or_default(), *color, values, style.clone(), exprs))
+    Some((text, font, *color, values, style.clone(), exprs))
 }
 
 /// Whether the saved words of `link` follow an expression.
@@ -332,6 +343,9 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
     let sketch = app.session.active_sketch?;
     let sk = app.session.doc.sketch(sketch).ok()?;
     let link = sk.curves.iter().find(|curve| curve.id == entity).and_then(|curve| curve.link.clone())?;
+    if sk.is_closed_group_text_link(&link) || !in_edit_scope(sk, entity) {
+        return None;
+    }
     let (text, font, color, original, style, exprs) = source(app, sketch, &link)?;
     let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
     let values = fields(&original, &exprs, unit, scale);
@@ -552,7 +566,7 @@ fn font_has_bold_face(name: &str) -> bool {
 
 /// The dialog's rows; true when Enter was pressed in a value field or in the text (Shift+Enter
 /// starts a new line there). `inputs` and `active`: the dialog's Path input.
-pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput], active: &mut usize) -> bool {
+pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs: &mut [SelInput], active: &mut usize) -> bool {
     const VERTICAL: [TextVerticalAlign; 4] =
         [TextVerticalAlign::Baseline, TextVerticalAlign::Top, TextVerticalAlign::Middle, TextVerticalAlign::Bottom];
     const HORIZONTAL: [TextAlign; 3] = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
@@ -566,12 +580,20 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
     let current = if k.font.trim().is_empty() { &builtin } else { &k.font };
     let families = host.font_families();
     let mut fonts = vec![("", builtin.as_str(), Some("dialog:Font built-in"))];
+    // Keep the parameter distinct from an installed family of the same name.
+    let parameters: Vec<_> = doc.text_params.iter().map(|p| format!("{FORMULA}{}", p.name)).collect();
+    fonts.extend(parameters.iter().map(|name| (name.as_str(), name.as_str(), Some(name.as_str()))));
     if let Some(list) = &families {
         fonts.extend(list.iter().map(|name| (name.as_str(), name.as_str(), None)));
     }
-    let custom = is_font_file(&k.font_filter).then(|| tr!("sketch_text.use_font_file", path = k.font_filter.trim()));
+    let custom = (is_font_file(&k.font_filter) && Document::font_parameter(&k.font_filter).is_none())
+        .then(|| tr!("sketch_text.use_font_file", path = k.font_filter.trim()));
     let mut chosen_font = None;
-    let bold_enabled = font_has_bold_face(&k.font);
+    let parameter = Document::font_parameter(&k.font);
+    let resolved = parameter.and_then(|name| doc.text_font(name, &doc.param_values().0).ok());
+    let family = if parameter.is_some() { resolved.as_deref() } else { Some(k.font.trim()) };
+    // If the new family lacks bold, keep the style and let the user clear it after the command's refusal.
+    let bold_enabled = (parameter.is_some() && k.style.bold) || family.is_some_and(font_has_bold_face);
     if !bold_enabled {
         k.style.bold = false;
     }
@@ -582,10 +604,9 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
     });
     let mut color_activated = false;
 
-    let font_arg = (!k.font.trim().is_empty()).then_some(k.font.trim());
-    let font_note = (!k.text.trim_start().starts_with(FORMULA))
-        .then(|| solidcraft_engine::sketch::sketch_text_font_note(font_arg, &k.text, k.style.bold, k.style.italic))
-        .flatten();
+    let font_note = family
+        .filter(|_| !k.text.trim_start().starts_with(FORMULA))
+        .and_then(|name| solidcraft_engine::sketch::sketch_text_font_note((!name.is_empty()).then_some(name), &k.text, k.style.bold, k.style.italic));
     let font_status = font_note.as_ref().and_then(|note| {
         if !note.missing_scripts.is_empty() {
             let scripts = note.missing_scripts.join(", ");
@@ -620,10 +641,14 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
                 options: fonts,
                 custom: custom.as_deref(),
                 pending: families.is_none().then(|| tr!("sketch_text.loading_fonts")),
+                font_preview: Some(solidcraft_ui_intent::form::FontPreview::Sketch),
                 chosen: &mut chosen_font,
             },
         ),
     ];
+    if let Some(name) = &resolved {
+        fields.push(Field::status("font_family", name));
+    }
     if let Some((id, text)) = &font_status {
         fields.push(Field::status(id, text));
     }
@@ -720,30 +745,59 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
     enter
 }
 
-/// The installed font families, listed once in the background (none on the web).
-pub(crate) fn families(ctx: &egui::Context) -> Option<Arc<Vec<String>>> {
-    static FAMILIES: OnceLock<Arc<Vec<String>>> = OnceLock::new();
+/// Installed font families and each family's preferred upright regular face on disk.
+struct InstalledFontIndex {
+    names: Arc<Vec<String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    faces: std::collections::HashMap<String, (std::path::PathBuf, u32)>,
+}
+
+static INSTALLED_FONT_INDEX: OnceLock<InstalledFontIndex> = OnceLock::new();
+
+fn start_family_scan(ctx: &egui::Context) {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if let Some(list) = FAMILIES.get() {
-        return Some(list.clone());
+    if INSTALLED_FONT_INDEX.get().is_some() {
+        return;
     }
     if !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("font list".into()).spawn(move || {
-                let _ = FAMILIES.set(Arc::new(solidcraft_engine::sketch::installed_families()));
+                let entries = solidcraft_engine::sketch::installed_family_faces();
+                let mut names = Vec::with_capacity(entries.len());
+                let mut faces = std::collections::HashMap::with_capacity(entries.len());
+                for entry in entries {
+                    faces.insert(entry.name.clone(), (entry.path, entry.index));
+                    names.push(entry.name);
+                }
+                let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(names), faces });
                 ctx.request_repaint();
             });
             if spawned.is_err() {
-                let _ = FAMILIES.set(Arc::new(Vec::new()));
+                let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(Vec::new()), faces: std::collections::HashMap::new() });
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = FAMILIES.set(Arc::new(Vec::new()));
+        let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(Vec::new()) });
     }
+}
+
+/// The installed font families, listed once in the background (none on the web).
+pub(crate) fn families(ctx: &egui::Context) -> Option<Arc<Vec<String>>> {
+    if let Some(index) = INSTALLED_FONT_INDEX.get() {
+        return Some(index.names.clone());
+    }
+    start_family_scan(ctx);
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    FAMILIES.get().cloned()
+    INSTALLED_FONT_INDEX.get().map(|index| index.names.clone())
+}
+
+/// O(1) lookup of an installed family's preferred upright regular `(path, face_index)` captured
+/// during [`families`]'s single background scan.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn family_face(name: &str) -> Option<(std::path::PathBuf, u32)> {
+    INSTALLED_FONT_INDEX.get()?.faces.get(name).cloned()
 }
 
 /// Does the font search name a font file rather than filter the list?
@@ -802,7 +856,7 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
         TextVerticalAlign::Middle => "middle",
         TextVerticalAlign::Bottom => "bottom",
     };
-    let bold = k.style.bold && font_has_bold_face(&k.font);
+    let bold = k.style.bold && (Document::font_parameter(&k.font).is_some() || font_has_bold_face(&k.font));
     let mut params = json!({
         "link": k.link, "at": [sent_x, sent_y], "height": sent_height,
         "bold": bold, "italic": k.style.italic, "align": align,
@@ -821,10 +875,8 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
     if k.values.get(ANGLE) != k.initial.get(ANGLE) {
         params["angle"] = sent_angle;
     }
-    // An untouched font stays as saved; an emptied one is the built-in font.
-    if k.font.trim() != k.initial_font.trim() {
-        params["font"] = json!(k.font.trim());
-    }
+    // Each live edit replaces the previous one, even when returning to the original selection.
+    params["font"] = json!(k.font.trim());
 
     // Compare with the current design colour, which may have changed during live preview.
     let current_color = source(app, k.sketch, &k.link).map(|current| current.2).ok_or_else(|| "text source no longer exists".to_string())?;
@@ -835,7 +887,6 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
             None => Value::Null,
         };
     }
-
     Ok(params)
 }
 

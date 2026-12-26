@@ -343,6 +343,9 @@ pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u
             *hidden = moved;
         }
     }
+    for paths in s.visibility.hidden_sketch_copies.values_mut() {
+        *paths = std::mem::take(paths).into_iter().map(|path| rebased(&path, old_path, new_path).unwrap_or(path)).collect();
+    }
     let mut opacity = (*s.visibility.opacity).clone();
     opacity.move_placements(|path| rebased(path, old_path, new_path));
     if opacity != *s.visibility.opacity {
