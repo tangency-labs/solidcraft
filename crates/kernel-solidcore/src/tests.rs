@@ -7415,3 +7415,65 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
     }
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
+
+/// A round larger than a low wall ends on the wall's top edge, also where a hole cuts that edge
+/// (solidcraft#41110). With the hole there the round was built on a carried-on wall and left a
+/// ledge along the wall's top: 67 mm³ too much on the issue's part (the first below). Made after
+/// the holes it adds what it adds before them.
+#[test]
+fn a_round_over_a_low_wall_whose_top_a_hole_cuts_ends_on_the_wall_s_top() {
+    let bar = |plane: Plane, pts: &[[f64; 2]], from: f64, to: f64| {
+        let outer = Loop2::polygon(&pts.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+        extrude(&plane, &[Region2 { outer, holes: vec![] }], from, to).unwrap().remove(0)
+    };
+    // the part's outline in y and z, and a slot's in x and z
+    let side = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::Z };
+    let front = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::Z };
+    // a floor at z = 0 for y > 0 and a wall up to its top edge at (y, z) = `top`
+    let part = |top: [f64; 2], length: f64| bar(side, &[[-14.0, -45.0], [30.0, -45.0], [30.0, 0.0], [0.0, 0.0], top, [-14.0, top[1]]], 0.0, length);
+    let slot = |a: f64, b: f64, bottom: f64| bar(front, &[[a, bottom], [b, bottom], [b, 40.0], [a, 40.0]], -50.0, 50.0);
+    let along_y = |x: f64, y: f64, z: f64, r: f64| cylinder(Vec3::new(x, y, z), Vec3::new(0.0, 1.0, 0.0), r, 90.0).unwrap();
+    // the issue's part: two boxes joined, and a drill down behind the wall's top edge
+    let block = |y: f64, z: [f64; 2]| bar(side, &[[-14.0, z[0]], [y, z[0]], [y, z[1]], [-14.0, z[1]]], 0.0, 25.217_799_346_847_25);
+    let joined = boolean(&block(0.0, [-45.0, 13.376_245_728_104_68]), &block(3.843_069_382_509_917, [0.0, 13.376_245_728_104_68]), BoolOp::Union)
+        .unwrap()
+        .unwrap();
+    let drill = cylinder(
+        Vec3::new(19.315_306_188_571_2, 2.995_596_983_494_369, 18.376_245_728_104_678),
+        Vec3::new(0.0, 0.0, -1.0),
+        1.408_445_211_744_498_3,
+        48.376_245_728_104_68,
+    )
+    .unwrap();
+    let cases = [
+        ("the issue's part", joined, vec![drill], 6.95),
+        ("a slot", part([0.0, 3.84], 30.0), vec![slot(12.0, 16.0, 1.5)], 6.95),
+        ("a hole through", part([0.0, 3.84], 30.0), vec![along_y(14.0, -50.0, 3.3, 1.5)], 6.95),
+        ("a blind hole", part([0.0, 3.84], 30.0), vec![along_y(14.0, -3.0, 3.3, 1.5)], 6.95),
+        ("a slot in a wall leaning away", part([-1.17, 1.86], 34.0), vec![slot(17.4, 18.55, 1.36)], 5.68),
+        ("two holes in a wall leaning over", part([1.2, 4.5], 34.0), vec![along_y(9.0, -50.0, 4.2, 1.1), along_y(24.0, -50.0, 4.0, 1.4)], 6.5),
+    ];
+    let mut failed = Vec::new();
+    for (name, whole, tools, r) in cases {
+        let cut = |b: &Body| tools.iter().fold(b.clone(), |b, t| boolean(&b, t, BoolOp::Cut).unwrap().unwrap());
+        let foot = [Vec3::new(0.76, 0.0, 0.0)];
+        let round = |b: &Body| fillet_removing(b, &foot, r, FilletTurn::Mitre).map(|(b, _)| b);
+        let want = measure(&cut(&round(&whole).unwrap())).unwrap().volume;
+        match round(&cut(&whole)) {
+            Err(e) => failed.push(format!("{name}: refused: {e}")),
+            Ok(b) => {
+                let got = measure(&b).unwrap().volume;
+                if !b.validity().is_empty() {
+                    failed.push(format!("{name}: {:?}", b.validity()));
+                }
+                if rel(got, want) > 1e-8 {
+                    failed.push(format!("{name}: {got}, want {want}"));
+                }
+                if name == "the issue's part" && (got - 22_002.462).abs() > 1e-3 {
+                    failed.push(format!("{name}: {got}, want 22002.462"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

@@ -3225,6 +3225,10 @@ impl FilletBrep {
                     if !(eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f))) {
                         continue;
                     }
+                    // Not upstream (solidcraft#40901): nothing beyond a sharp edge is covered.
+                    if beyond_rolled_edge(fs, ii, orig_face) {
+                        continue;
+                    }
                     // Get OrigBrep->Edge->Binormal evaluation
                     let mut bin2 = evaluate_binormal(
                         k,
@@ -3658,6 +3662,29 @@ pub(crate) fn inside_piece(side: Vec3, pieces: &[(usize, Vec3)]) -> Option<usize
         }
     }
     inside
+}
+
+/// Whether rail `rail` of `solver` rolled onto a sharp edge and `face`, the face the rail is
+/// recorded on, is the one beyond that edge ([`FilletSolver::rolled_edges`],
+/// solidcraft#40901). The fillet covers no piece of such a face, so the trim deletes none.
+///
+/// Why: the ball, of radius `r`, touches the edge at `T`, its centre `T + r d` with `d` in the
+/// fan between the outward normals of the edge's two faces, so `d . t <= 0` for the direction
+/// `t` that runs from the edge into the face beyond. A point `T + s t` of that face then lies
+/// `sqrt(r^2 + s^2 - 2 r s (d . t)) >= r` from the centre: the ball reaches none of it. What the
+/// fillet covers is on the other side of the edge, on the face it rolled off, and the other
+/// rail's trim collects that.
+///
+/// [`chosen_piece`] can't say so. The chord to the other rail points into the face beyond where
+/// that face falls away steeply from the edge (a wall with a sharp peak), and the fillet face's
+/// binormal does where the section leaves the edge back under it (a wall that leans over the
+/// floor, higher than the radius). Either way the face beyond was deleted, and with it every
+/// face of the body reached from there.
+fn beyond_rolled_edge(solver: &FilletSolver, rail: usize, face: Option<FaceId>) -> bool {
+    !solver.reverse_trim
+        && face.is_some()
+        && solver.rolled_edges.get(rail).is_some_and(Option::is_some)
+        && solver.rolled_faces.get(rail).copied().flatten() == face
 }
 
 /// The piece the trim deletes along a rail, of `pieces` ([`inside_piece`]): the one on

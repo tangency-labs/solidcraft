@@ -10,6 +10,7 @@ pub mod apex_cone;
 pub mod ball_filled;
 pub mod band_islands;
 pub mod band_room;
+pub mod bitten_end;
 pub mod blend_corner;
 pub mod blend_refusal;
 pub mod bore_cone;
