@@ -1322,7 +1322,10 @@ handle's logical `index`, evaluated `world: [x, y, z]` in millimetres, and `scre
 The world and screen positions are captured together during the last viewport paint.
 `edits` is `surface`, or `cage` while the Form's control cage is edited (`ui.set`
 `formsCage: true`, the panel's Edit: Cage): `vertices` and `edges` then give the control
-points and cage lines, whether or not the Form hides them.
+points and cage lines, whether or not the Form hides them. `cage_only` is true while the
+Form is drawn as its cage's faces in place of the surface (`ui.set` `formsCageOnly: true`
+with `formsCage: true`, the panel's Display → Cage only; not while an insertion tool, a
+tool panel or an extrusion preview is on); `combination.ready` is then false.
 Commands can complete before that paint; poll until the released extrusion is inactive
 and the CAD display and context are settled before measuring a finished gesture. These
 positions describe the evaluated editing handles; CAD fitting has its own tolerance checks.
@@ -1674,7 +1677,7 @@ Other `ui.prefs` parameters:
 - `open` opens Preferences at General; Look: Appearance, Layout, Graphics; Work: Design, Sketch, Tools; Input: Navigation, 3D mouse, Shortcuts; or Extend: Assistant, Plugins, Privacy. Names are case-insensitive. Legacy aliases remain accepted: Interface → Appearance, Interface/navigation bar → Layout, Keyboard Shortcuts → Shortcuts, AI → Assistant, and Selection, Sketch & selection or Sketch and selection → Sketch. Replies use the canonical page name. The corresponding legacy `prefs:page:<name>` scenario handles also remain aliases of the canonical page rows.
 - `button`: `ok`, `cancel`, `apply`, `defaults`
 - Removed preferences a request may still send are accepted and ignored, and the rest of the request applies; the reply lists them in `ignored`. Removed this way: `cosmetic_threads` (cosmetic thread markings are always shown, 2026-12-14), `forms_compact_editor` (Form mode has one layout, the shared environment card, 2026-12-15). Other names this version doesn't have are refused.
-- `stand_up: true` stands up a just-opened Y-up file, `stand_up: false` leaves it as it is ("Leave it": the offer, dialog or note, closes and `offer_stand_up` stays on)
+- `stand_up: true` stands up a just-opened Y-up file, `stand_up: false` leaves it as it is ("Leave it": the offer, dialog or note, closes and `offer_stand_up` stays on). Both answer the offer of the active design. An offer belongs to the design its file opened in, and waits in that design's tab while another design is active. When the active design has no offer, `stand_up: true` is refused
 - the dialog's buttons are the handles `stand_up:stand`, `stand_up:leave` and `stand_up:never`
 
 `ui.workspace {workspace?: "design" | "render" | "drawing" | "plugin:<plugin-id>/<workspace-id>"}`

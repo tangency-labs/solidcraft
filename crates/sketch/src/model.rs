@@ -1107,9 +1107,19 @@ impl PartialEq for SketchFrame {
 
 /// A sketch array shared by unchanged document and undo snapshots.
 /// Mutable access detaches the array, preserving independent sketch edits.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(test), derive(Clone))]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+/// Counted in this crate's tests: a copy of a sketch is two of these (its points and its curves).
+#[cfg(test)]
+impl<T: Clone> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        crate::tests::count_array_copy();
+        Self(self.0.clone())
+    }
+}
 
 impl<T: PartialEq> PartialEq<SharedVec<T>> for [T] {
     fn eq(&self, other: &SharedVec<T>) -> bool {
