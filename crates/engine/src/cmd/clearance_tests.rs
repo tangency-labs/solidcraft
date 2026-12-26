@@ -3239,6 +3239,32 @@ fn reviewed_with(s: &mut Session, mut p: Value) -> Value {
     steady(run(s, "inspect.clearance", p))
 }
 
+/// Whatever settings a check takes, the design it is saved in opens again with them.
+#[test]
+fn the_limits_of_a_saved_check_open_again() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-clash-limits-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("limits.sc");
+    let mut s = clash_on_a_plate();
+    let kept = s.doc.to_json();
+    for too_much in [1e9, 2e9, 1e300] {
+        let e = s.execute("assembly.clash_review.save_check", &json!({"min_volume": too_much})).unwrap_err().to_string();
+        assert!(e.contains("below 1e9"), "{e}");
+    }
+    assert_eq!(s.doc.to_json(), kept);
+    for (min_volume, tolerance) in [(1e9_f64.next_down(), 1.0), (0.1 + 0.2, f64::MIN_POSITIVE), (0.0, 0.0), (5e-324, 5e-324)] {
+        run(&mut s, "assembly.clash_review.save_check", json!({"clearance": 0.5, "min_volume": min_volume, "tolerance": tolerance}));
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let check = opened.doc.assembly.clash_review.check.clone().unwrap();
+        assert_eq!((check.min_volume, check.tolerance), (min_volume, tolerance));
+        assert_eq!(opened.doc.assembly.clash_review, s.doc.assembly.clash_review);
+        reviewed(&mut opened);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two copies of one part keep separate decisions, also when the first is deleted and its name
 /// goes to the second. A decision for the two bodies counts over one for the whole part.
 #[test]
