@@ -111,11 +111,9 @@ fn a_chamfer_0_72_0_made_another_size_on_an_arched_bar_gets_its_size() {
     assert!(taken < want * 1.0001 && taken > want * 0.98, "{taken} against {want}");
 }
 
-/// #40078: a thin chamfer beside an arched top, 1 along it and 0.1 down the side, would come out a
-/// fifth under its size all along the bar. It is refused, and the refusal says so; 1 by 0.5 on the
-/// same bar is built.
-#[test]
-fn a_thin_chamfer_beside_an_arched_top_is_refused_as_smaller_than_asked() {
+/// A bar 16 wide with sides 8 high and an arched top, 9.496 at its middle (an arc of radius 22.1), its
+/// end turned `turn` degrees about the vertical through (0, 0), with a round of 2 on its top edge.
+fn arched_bar(turn: f64) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [-140, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S0"}));
     run(&mut s, "sketch.arc.three_point", json!({"start": [8, 8], "end": [-8, 8], "through": [0, 9.496]}));
@@ -123,17 +121,31 @@ fn a_thin_chamfer_beside_an_arched_top_is_refused_as_smaller_than_asked() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "S0", "distance": 280, "operation": "new", "body_name": "B"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "E"}));
-    let x = 6.376_696_850_100_663;
+    let x = 30.0 * turn.to_radians().det_tan();
     run(&mut s, "sketch.line", json!({"points": [[-x, -30], [500, -30], [500, 30], [x, 30], [-x, -30]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "E", "distance": 40, "operation": "cut"}));
     run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 9.496]], "radius": 2}));
-    let before = volume(&mut s);
-    let thin = json!({"edges": [[-100, -8, 8]], "distance": 1, "distance2": 0.1});
-    let why = s.execute("solid.chamfer", &thin).unwrap_err().to_string();
-    assert!(why.contains("the chamfer comes out smaller than asked here, by 2"), "{why}");
-    assert!(!why.contains("too large") && !why.contains("larger"), "{why}");
-    assert!(rel(volume(&mut s), before) < 1e-12, "the bar is as it was");
-    run(&mut s, "solid.chamfer", json!({"edges": [[-100, -8, 8]], "distance": 1, "distance2": 0.5}));
-    assert!(volume(&mut s) < before);
+    s
+}
+
+/// #40078: a thin chamfer beside an arched top, 1 along it and 0.1 or 0.2 down the side, would come
+/// out 22% or 11% under its size all along the bar. It is refused, and the refusal says so; 1 by 0.5
+/// on the same bar is built. So too where the end is turned so that its corner is within a tenth of
+/// a degree of the angle between the top and the side (111.18 degrees), where the chain's one offset
+/// was tried next: 1 by 0.2 came out 14% over its size there, with no message.
+#[test]
+fn a_thin_chamfer_beside_an_arched_top_is_refused_as_smaller_than_asked() {
+    for (turn, thin, under) in [(0.0, 0.1, "21."), (21.21, 0.2, "10."), (21.21, 0.1, "21.")] {
+        let mut s = arched_bar(turn);
+        let before = volume(&mut s);
+        let thin = json!({"edges": [[-100, -8, 8]], "distance": 1, "distance2": thin});
+        let why = s.execute("solid.chamfer", &thin).unwrap_err().to_string();
+        let says = format!("the chamfer comes out smaller than asked here, by {under}");
+        assert!(why.contains(&says), "{turn}, {thin}: {why}");
+        assert!(!why.contains("too large") && !why.contains("larger"), "{why}");
+        assert!(rel(volume(&mut s), before) < 1e-12, "the bar is as it was");
+        run(&mut s, "solid.chamfer", json!({"edges": [[-100, -8, 8]], "distance": 1, "distance2": 0.5}));
+        assert!(volume(&mut s) < before);
+    }
 }

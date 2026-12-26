@@ -574,6 +574,36 @@ fn taken(wedge: f64, kappa: [f64; 2], feet: [f64; 2]) -> f64 {
         + (k * s * s * s + l * t * t * t) / 12.0
 }
 
+/// The feet (arc lengths) of the offsets `r` on both faces.
+fn feet_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2]) -> Option<[f64; 2]> {
+    Some([
+        foot_of_offsets(wedge, kappa, r, 0)?,
+        foot_of_offsets(wedge, kappa, r, 1)?,
+    ])
+}
+
+/// The section of a chamfer with its feet at `feet`, as a part of that of the offsets `asked`.
+fn part_of(wedge: f64, kappa: [f64; 2], asked: [f64; 2], feet: [f64; 2]) -> Option<f64> {
+    let asked = feet_of_offsets(wedge, kappa, asked)?;
+    let part = taken(wedge, kappa, feet) / taken(wedge, kappa, asked);
+    part.is_finite().then_some(part)
+}
+
+/// The section a chamfer on the offsets `r` takes off, as a part of the section a chamfer of
+/// `size` is asked to ([`offsets`]), on faces that bend towards each other by `kappa`. `None`
+/// where either has no chamfer.
+pub(crate) fn offsets_part(
+    wedge: f64,
+    kappa: [f64; 2],
+    size: ChamferSize,
+    r: [f64; 2],
+) -> Option<f64> {
+    let Ok(Section::Fits(asked)) = offsets(wedge, kappa, size) else {
+        return None;
+    };
+    part_of(wedge, kappa, asked, feet_of_offsets(wedge, kappa, r)?)
+}
+
 /// The section a chamfer of `size` takes off where its sizes are held at every station
 /// ([`ChamferDefinition::at_every_station`], [`ChamferDefinition::angle_at_every_station`]), as a
 /// part of the section asked ([`offsets`]), on faces that bend towards each other by `kappa`. Such
@@ -585,25 +615,18 @@ pub(crate) fn held_part(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Optio
     /// `kappa` times the setbacks of the error.
     const ROUNDS: usize = 64;
     const SETTLED: f64 = 1e-10;
-    let feet = |r: [f64; 2]| {
-        Some([
-            foot_of_offsets(wedge, kappa, r, 0)?,
-            foot_of_offsets(wedge, kappa, r, 1)?,
-        ])
-    };
     let Ok(Section::Fits(asked)) = offsets(wedge, kappa, size) else {
         return None;
     };
-    let asked = feet(asked)?;
-    let mut held = asked;
+    let mut held = feet_of_offsets(wedge, kappa, asked)?;
     for _ in 0..ROUNDS {
         let there = wedge - kappa[0] * held[0] - kappa[1] * held[1];
-        let next = feet(ChamferDefinition::new(size, there).ok()?.offsets().ok()?)?;
+        let r = ChamferDefinition::new(size, there).ok()?.offsets().ok()?;
+        let next = feet_of_offsets(wedge, kappa, r)?;
         let moved = (next[0] - held[0]).abs() + (next[1] - held[1]).abs();
         held = next;
         if moved <= SETTLED * (held[0] + held[1]) {
-            let part = taken(wedge, kappa, held) / taken(wedge, kappa, asked);
-            return part.is_finite().then_some(part);
+            return part_of(wedge, kappa, asked, held);
         }
     }
     None
@@ -752,6 +775,14 @@ mod tests {
                 assert!((found - part).abs() < 1e-3, "{r}, {b}: {found} for {part}");
             }
         }
+        // one pair of offsets for a chain, read on the straight section, measured likewise
+        let wedge = 0.5 * crate::math::PI + det::asin(8.0 / 22.137);
+        let size = ChamferSize::Distances([1.0, 0.2]);
+        let r = ChamferDefinition::new(size, wedge)
+            .and_then(|c| c.offsets())
+            .unwrap();
+        let found = offsets_part(wedge, [1.0 / 22.137, 0.0], size, r).unwrap();
+        assert!((found - 1.1407).abs() < 1e-3, "{found}");
         let angle = ChamferSize::DistanceAngle {
             distance: 0.4,
             angle: 0.7,

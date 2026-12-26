@@ -965,8 +965,9 @@ fn wedge_samples(
 /// that has an offset of its own, where the chain is refused with it.
 const CHAIN_OFFSET_ROOM: f64 = 0.01;
 
-/// How far, as a part of the section asked, a chamfer held at every station may come out off it all
-/// along an edge beside a face that bends across it ([`chamfer_section::held_part`]).
+/// How far, as a part of the section asked, a chamfer held at every station, or on one offset read
+/// on the straight section, may come out off it all along an edge beside a face that bends across it
+/// ([`chamfer_section::held_part`], [`chamfer_section::offsets_part`]).
 const HELD_SIZE_ROOM: f64 = 0.05;
 
 /// The edges (indices into `edges`) not between planes that hold their size with one offset of
@@ -1075,22 +1076,24 @@ fn flat_across(k: &Kernel, b: &mut crate::Brep, id: EdgeId) -> Result<bool> {
     Ok(true)
 }
 
-/// The refusal of a chamfer of `size` held at every station along edge `id`, of one wedge
-/// `wedge` all along it, where its faces bend across it so much that the chamfer comes out off
-/// its size by more than [`HELD_SIZE_ROOM`], at the edge's ends or its middle: `None` where it
-/// does not, or where the section cannot say. `on_second`: the first size is along support 2.
+/// The refusal of a chamfer of `size` along edge `id`, of one wedge `wedge` all along it, where
+/// its faces bend across it so much that the chamfer comes out off its size by more than
+/// [`HELD_SIZE_ROOM`], at the edge's ends or its middle: `None` where it does not, or where the
+/// section cannot say. `one`: the one pair of offsets it is built on, the first size's face
+/// first, `None` for a chamfer held at every station. `on_second`: the first size is along
+/// support 2.
 ///
 /// # Errors
 ///
 /// Those of the topology reads and the evaluations.
-fn held_off_size(
+fn off_size(
     k: &Kernel,
     b: &mut crate::Brep,
     id: EdgeId,
     [u0, u1]: [EdgeuseId; 2],
-    size: ChamferSize,
+    (size, on_second): (ChamferSize, bool),
     wedge: f64,
-    on_second: bool,
+    one: Option<[f64; 2]>,
 ) -> Result<Option<BlendRefusal>> {
     let interval = b.edge(id)?.interval;
     for at in [0.0, 0.5, 1.0] {
@@ -1102,7 +1105,10 @@ fn held_off_size(
         } else {
             [first, second]
         };
-        let part = chamfer_section::held_part(wedge, bends, size);
+        let part = match one {
+            Some(r) => chamfer_section::offsets_part(wedge, bends, size, r),
+            None => chamfer_section::held_part(wedge, bends, size),
+        };
         if let Some(part) = part.filter(|part| (part - 1.0).abs() > HELD_SIZE_ROOM) {
             return Ok(Some(BlendRefusal::ChamferHeldOffSize {
                 edge: id,
@@ -1983,7 +1989,8 @@ impl FilletSession<'_> {
         // edge would be built the wrong size all along it, with no message (#40078). Only where
         // that offset is right for it to a hundredth of its size is it taken there.
         let mut keeps_own = vec![false; edges.len()];
-        // those of them beside a face that bends across the edge, held station by station
+        // those of them beside a face that bends across the edge, held station by station, or
+        // on the chain's one offset
         let mut bent = Vec::new();
         if !conic {
             let steady = steady_beside_planes(
@@ -1998,6 +2005,11 @@ impl FilletSession<'_> {
             for (index, close) in steady {
                 if close {
                     if super::open_chains_one_offset() {
+                        if let Some(&id) = edges.get(index) {
+                            if !flat_across(k, target, id)? {
+                                bent.push(index);
+                            }
+                        }
                         continue;
                     }
                     super::note_open_chain_stationwise();
@@ -2317,6 +2329,8 @@ impl FilletSession<'_> {
         let mut built: Vec<Option<Prepared>> = Vec::new();
         let mut knife_sizes: Vec<Option<[f64; 2]>> = Vec::new();
         let mut knives = Vec::new();
+        // the refusal of an edge that comes out off its size on its chain's one offset
+        let mut one_off_size: Vec<Option<BlendRefusal>> = vec![None; edges.len()];
         for (index, &id) in edges.iter().enumerate() {
             let u0 = self.blendable_edgeuse(k, id)?;
             let target: &crate::Brep = &*self.objects.target;
@@ -2421,14 +2435,26 @@ impl FilletSession<'_> {
                 asked
             };
             // held so beside a bent face, a long setback there shortens the other one all along
-            // the edge, with no message (#40078). An edge the chain's one offset is right for is
-            // tried again with that.
-            if stationwise && bent.contains(&index) {
+            // the edge, with no message (#40078). Tried again with the chain's one offset, which
+            // is read on the straight section, it comes out larger there.
+            if bent.contains(&index) {
                 let own = value(OP_ALONG, &wedges, index)?;
+                let one = if stationwise {
+                    None
+                } else {
+                    Some(asked.offsets().map_err(|_| size_invalid(id))?)
+                };
                 let target: &mut crate::Brep = &mut *self.objects.target;
-                if let Some(refusal) = held_off_size(k, target, id, [u0, u1], size, own, on_second)?
-                {
-                    return Err(refusal.error(OP_ALONG, crate::error::SM_ERR_INVALID_INPUT));
+                let off = off_size(k, target, id, [u0, u1], (size, on_second), own, one)?;
+                match off {
+                    Some(refusal) if stationwise => {
+                        return Err(refusal.error(OP_ALONG, crate::error::SM_ERR_INVALID_INPUT));
+                    }
+                    off => {
+                        if let Some(slot) = one_off_size.get_mut(index) {
+                            *slot = off;
+                        }
+                    }
                 }
             }
             let curved = {
@@ -2604,6 +2630,11 @@ impl FilletSession<'_> {
                 _ => (straight, false),
             };
             on_curves.push(on_curve);
+            if let Some(refusal) = one_off_size.get(index).copied().flatten() {
+                if !on_curve {
+                    return Err(refusal.error(OP_ALONG, crate::error::SM_ERR_INVALID_INPUT));
+                }
+            }
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
             // offsets' meeting point past one face; the conic takes it (`tangent_conic`
