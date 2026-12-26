@@ -8,6 +8,7 @@
 //! island can sit inside another island's hole, so the contours nest and alternate between
 //! material and hole.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use cad_values::Vec2;
@@ -119,6 +120,11 @@ impl Island {
 }
 
 impl Aperture {
+    /// A round aperture's diameter in file units, when the aperture is a circle.
+    pub(crate) fn round_diameter(&self) -> Option<f64> {
+        self.round.map(|r| r * 2.0)
+    }
+
     /// Vertices kept for its shape: outer contours and holes.
     pub(crate) fn vertex_count(&self) -> usize {
         self.islands
@@ -415,6 +421,39 @@ impl Area {
         }
     }
 
+    /// Erase a clear shape: what lies under its material goes, and what lies under its holes
+    /// stays, since a hole shows whatever is beneath it.
+    pub fn erase(&mut self, clear: &Island) {
+        let kept: Vec<Island> = clear.holes.iter().flat_map(|h| self.within(h)).collect();
+        self.cut(&clear.outer);
+        // (`add` joins them where a broken file's holes overlap)
+        for island in kept {
+            self.add(island);
+        }
+    }
+
+    /// The material inside a contour, less the islands' own holes.
+    fn within(&mut self, p: &Pline) -> Vec<Island> {
+        let Some(e) = p.extents() else { return Vec::new() };
+        let bounds = (Vec2::new(e.min_x, e.min_y), Vec2::new(e.max_x, e.max_y));
+        let mut out = Vec::new();
+        for k in self.overlapping(bounds) {
+            let Some(island) = self.islands.get(k) else { continue };
+            let both = island.outer.boolean(p, BooleanOp::And).pos_plines;
+            let mut pieces: Vec<Island> =
+                both.into_iter().map(|q| q.pline).filter(|q| q.area().abs() > MIN_AREA).filter_map(|q| Island::new(q, Vec::new())).collect();
+            for h in &island.holes {
+                let mut left = Vec::new();
+                for piece in pieces {
+                    cut_island(piece, h, &mut self.failed, &mut left);
+                }
+                pieces = left;
+            }
+            out.extend(pieces);
+        }
+        out
+    }
+
     /// The islands as closed contours: each outer contour, then its holes.
     pub fn loops(&self) -> Vec<Vec<Geom2>> {
         let mut out = Vec::new();
@@ -635,7 +674,7 @@ pub(crate) fn build(items: &[Item], apertures: &HashMap<i32, Aperture>, unit: f6
         };
         for island in islands {
             if item.clear {
-                area.cut(&island.outer);
+                area.erase(&island);
             } else {
                 area.add(island);
             }
@@ -688,7 +727,7 @@ fn polygon(points: &[Vec2]) -> Option<Pline> {
 
 /// A line drawn with a round aperture: a stadium.
 fn stadium(a: Vec2, b: Vec2, r: f64) -> Option<Pline> {
-    let len = (b.x - a.x).hypot(b.y - a.y);
+    let len = (b.x - a.x).det_hypot(b.y - a.y);
     if len <= 1e-12 {
         return circle(a, r);
     }
@@ -726,9 +765,9 @@ fn stroke_round(seg: &Seg, r: f64) -> Vec<Island> {
             // Arcs of at most half a turn each.
             let half = sweep > std::f64::consts::PI;
             let k = if half { 2.0 } else { 1.0 };
-            let bulge = (sweep / (4.0 * k)).tan();
-            let t = us.y.atan2(us.x) + sweep / 2.0;
-            let um = Vec2::new(t.cos(), t.sin());
+            let bulge = (sweep / (4.0 * k)).det_tan();
+            let t = us.y.det_atan2(us.x) + sweep / 2.0;
+            let um = Vec2::new(t.det_cos(), t.det_sin());
             let mut pts = vec![(on(us, radius + r), bulge)];
             if half {
                 pts.push((on(um, radius + r), bulge));
@@ -747,10 +786,10 @@ fn stroke_round(seg: &Seg, r: f64) -> Vec<Island> {
 /// An arc too tight for a band, as the union of stadia along chords.
 fn chords(c: Vec2, s: Vec2, sweep: f64, radius: f64, r: f64) -> Vec<Island> {
     let steps = ((sweep / TAU) * 64.0).ceil().clamp(4.0, 64.0) as usize;
-    let t0 = (s.y - c.y).atan2(s.x - c.x);
+    let t0 = (s.y - c.y).det_atan2(s.x - c.x);
     let at = |k: usize| {
         let t = t0 + sweep * k as f64 / steps as f64;
-        Vec2::new(c.x + t.cos() * radius, c.y + t.sin() * radius)
+        Vec2::new(c.x + t.det_cos() * radius, c.y + t.det_sin() * radius)
     };
     let mut area = Area::default();
     for k in 0..steps {
@@ -971,11 +1010,11 @@ fn contour(path: &[Seg]) -> Option<Pline> {
                 let n = if sweep > std::f64::consts::PI + 1e-9 { 2 } else { 1 };
                 let piece = sweep / n as f64;
                 let radius = from.dist(c);
-                let t0 = (from.y - c.y).atan2(from.x - c.x);
+                let t0 = (from.y - c.y).det_atan2(from.x - c.x);
                 for k in 0..n {
                     let t = t0 + sign * piece * k as f64;
-                    let p = if k == 0 { from } else { Vec2::new(c.x + t.cos() * radius, c.y + t.sin() * radius) };
-                    pts.push((p, sign * (piece / 4.0).tan()));
+                    let p = if k == 0 { from } else { Vec2::new(c.x + t.det_cos() * radius, c.y + t.det_sin() * radius) };
+                    pts.push((p, sign * (piece / 4.0).det_tan()));
                 }
             }
         }
@@ -991,7 +1030,7 @@ fn pline_geom(p: &Pline) -> Vec<Geom2> {
         if (a.bulge - b.bulge).abs() < 1e-9 && (a.bulge.abs() - 1.0).abs() < 1e-9 {
             let (pa, pb) = (a.pos(), b.pos());
             let c = Vec2::new((pa.x + pb.x) / 2.0, (pa.y + pb.y) / 2.0);
-            return vec![Geom2::Circle(c, (pa.x - c.x).hypot(pa.y - c.y))];
+            return vec![Geom2::Circle(c, (pa.x - c.x).det_hypot(pa.y - c.y))];
         }
     }
     let mut out = Vec::with_capacity(n);
@@ -1023,8 +1062,8 @@ fn bulge_centre(a: Vec2, b: Vec2, bulge: f64) -> Vec2 {
 
 /// Counter-clockwise angle from `a` to `b` around `c`, in `[0, 2π)`.
 fn ccw_sweep(c: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ta = (a.y - c.y).atan2(a.x - c.x);
-    let tb = (b.y - c.y).atan2(b.x - c.x);
+    let ta = (a.y - c.y).det_atan2(a.x - c.x);
+    let tb = (b.y - c.y).det_atan2(b.x - c.x);
     (tb - ta).rem_euclid(TAU)
 }
 
@@ -1125,7 +1164,7 @@ fn regular(c: Vec2, r: f64, n: usize, deg: f64) -> Option<Pline> {
     let pts: Vec<Vec2> = (0..n)
         .map(|k| {
             let t = deg.to_radians() + TAU * k as f64 / n as f64;
-            Vec2::new(c.x + r * t.cos(), c.y + r * t.sin())
+            Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
         })
         .collect();
     polygon(&pts)
@@ -1136,7 +1175,7 @@ fn turn(p: Vec2, deg: f64) -> Vec2 {
     if deg == 0.0 {
         return p;
     }
-    let (s, c) = deg.to_radians().sin_cos();
+    let (s, c) = deg.to_radians().det_sin_cos();
     Vec2::new(p.x * c - p.y * s, p.x * s + p.y * c)
 }
 
@@ -1170,7 +1209,7 @@ fn run_macro(body: &str, params: Vec<f64>) -> Result<Vec<Island>, String> {
             1 => circle(turn(Vec2::new(arg(3), arg(4)), arg(5)), arg(2).abs() / 2.0),
             20 => {
                 let (a, b, w) = (Vec2::new(arg(3), arg(4)), Vec2::new(arg(5), arg(6)), arg(2).abs());
-                let len = (b.x - a.x).hypot(b.y - a.y);
+                let len = (b.x - a.x).det_hypot(b.y - a.y);
                 if len <= 1e-12 {
                     None
                 } else {
@@ -1184,6 +1223,13 @@ fn run_macro(body: &str, params: Vec<f64>) -> Result<Vec<Island>, String> {
                 let count = arg(2).max(0.0) as usize;
                 if count > MAX_OUTLINE_POINTS {
                     return Err(format!("an aperture macro outline has more than {MAX_OUTLINE_POINTS} points"));
+                }
+                // An outline lists the point it starts at and then `count` more. One that lists
+                // fewer is broken, and building the points it leaves out would cost as much as
+                // the ones it claims.
+                let given = words.len().saturating_sub(3) / 2;
+                if given < count + 1 {
+                    return Err(format!("an aperture macro outline needs {} points and lists {given}", count + 1));
                 }
                 let deg = arg(5 + 2 * count);
                 let pts: Vec<Vec2> = (0..=count).map(|k| turn(Vec2::new(arg(3 + 2 * k), arg(4 + 2 * k)), deg)).collect();
@@ -1828,6 +1874,21 @@ mod scan_tests {
         let islands = region(&segs);
         assert_eq!(islands.len(), 1);
         assert_eq!(islands[0].holes.len(), 1);
+    }
+
+    #[test]
+    fn copper_under_two_overlapping_holes_comes_back_once() {
+        let mut area = Area::default();
+        area.add(island(rect_at(v(5.0, 5.0), 10.0, 10.0, 0.0)));
+        // Two holes of 4 by 4 that share 2 by 3.5.
+        let mut clear = island(rect_at(v(5.0, 5.0), 8.0, 8.0, 0.0));
+        clear.holes = [v(4.0, 5.0), v(6.0, 5.5)].into_iter().filter_map(|c| rect_at(c, 4.0, 4.0, 0.0)).collect();
+        area.erase(&clear);
+        let islands = area.islands();
+        assert_eq!(islands.len(), 2);
+        assert_eq!(islands[0].holes.len(), 1);
+        assert!((islands[0].holes[0].area().abs() - 64.0).abs() < 1e-9);
+        assert!((islands[1].outer.area().abs() - 25.0).abs() < 1e-9 && islands[1].holes.is_empty());
     }
 
     // ---- the work the scans do ----

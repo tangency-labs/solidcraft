@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use super::super::{Clip, Dashes, Group, Invalid, Item, ObjectKind, Scene};
@@ -438,7 +439,7 @@ fn shapes_at_the_clips_edge_keep_exactly_what_lies_inside() {
     for s in offsets {
         for step in steps {
             for degrees in [10.0_f64, 50.0, 80.0] {
-                let rise = step / degrees.to_radians().tan();
+                let rise = step / degrees.to_radians().det_tan();
                 // It leaves the clip at its end, so it isn't kept whole and its parts are joined.
                 let mut zigzag: Vec<Vec2> = (0..9).map(|k| p(20.0 + k as f64 * step, if k % 2 == 0 { 10.0 + rise } else { 10.0 + s })).collect();
                 zigzag.push(p(30.0, 5.0));
@@ -525,7 +526,7 @@ fn shapes_at_the_clips_edge_keep_exactly_what_lies_inside() {
 fn parts_kept_either_side_of_a_vertex_just_outside_are_two_strokes() {
     let clip = rect(10.0, 10.0, 60.0, 40.0);
     // 50° off the edge's normal, 0.05 mm across: each short part is 0.8 nm, 1.2 nm apart.
-    let rise = 0.05 / 50f64.to_radians().tan();
+    let rise = 0.05 / 50f64.to_radians().det_tan();
     let (v, left, right, out) = (p(20.0, 10.0 - crate::EPS / 2.0), p(19.95, 10.0 + rise), p(20.05, 10.0 + rise), p(30.0, 5.0));
     let open = vec![line(left, v), line(v, right), line(right, out)];
     let closed = vec![line(v, right), line(right, out), line(out, left), line(left, v)];
@@ -561,11 +562,27 @@ fn clips_are_part_of_the_scene() {
     assert!(scene.validate().is_err(), "validate checks them too");
 }
 
+/// A picture with its own clip stays while that window meets it, wherever its object's clip is:
+/// its own replaces the object's, as a detail view's window cuts its picture (#25425).
+#[test]
+fn a_picture_with_its_own_clip_stays_while_that_clip_meets_it() {
+    let own = rect(2.0, 2.0, 8.0, 8.0);
+    let picture = crate::paper::Picture { source: 1, rect: crate::Aabb2 { min: p(0.0, 0.0), max: p(10.0, 10.0) }, opacity: 1.0, clip: Some(own) };
+    let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![Item::Picture(picture)] }]);
+    // The object's clip misses the picture altogether.
+    let clipped = Scene { clips: vec![(1, rect(20.0, 0.0, 30.0, 10.0))], ..scene };
+    let on = clipped.prepare().unwrap().on_grid(crate::paper::grid::Grid::NANOMETRE).unwrap();
+    match on.groups.first().and_then(|g| g.items.first()) {
+        Some(crate::paper::grid::GridItem::Picture { clip: handed, .. }) => assert_eq!(*handed, Some(own)),
+        other => panic!("the picture, cut to its own clip: {other:?}"),
+    }
+}
+
 /// Pictures aren't cut here: one wholly outside its object's clip is dropped, and one meeting it is
 /// kept whole, with the clip handed on to its writer.
 #[test]
 fn a_picture_is_dropped_or_handed_on_with_the_clip_it_crosses() {
-    let picture = crate::paper::Picture { source: 1, rect: crate::Aabb2 { min: p(0.0, 0.0), max: p(10.0, 10.0) }, opacity: 1.0 };
+    let picture = crate::paper::Picture { source: 1, rect: crate::Aabb2 { min: p(0.0, 0.0), max: p(10.0, 10.0) }, opacity: 1.0, clip: None };
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![Item::Picture(picture)] }]);
     let circle = |x: f64, y: f64, radius: f64| Clip::Circle { center: p(x, y), radius };
     // The corners of the 10 mm square are 7.0711 mm from its middle; (13, 13) is 4.2426 mm from its

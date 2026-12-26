@@ -1549,6 +1549,17 @@ impl solidcore::topology::proto_topology::p3::BrepGlue<H> for Pool {
             "the pool has no B-rep arena to delete in",
         ))
     }
+    fn collapse_closed_edge(
+        &mut self,
+        _k: &mut Kernel,
+        _brep: H,
+        _edge: H,
+    ) -> solidcore::Result<()> {
+        Err(SolidError::invalid_input(
+            "difftest::topology_proto_topology_p1::Pool",
+            "the pool has no B-rep arena to collapse in",
+        ))
+    }
 }
 
 impl ClassGeometry<H> for Pool {
@@ -7860,9 +7871,9 @@ mod tests {
     #[test]
     fn every_case_meets_the_transform_certificate() {
         use super::super::topology_brep_p5::transform_certificate::{
-            replay_matches_golden, Fired,
+            replay_certified, Fired,
         };
-        let p1 = replay_matches_golden(&Runner);
+        let p1 = replay_certified(&Runner);
         let get = |m: &BTreeMap<String, Fired>, c: &str| {
             *m.get(c).unwrap_or_else(|| panic!("moved row {c} is not a case"))
         };

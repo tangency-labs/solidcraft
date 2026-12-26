@@ -1,5 +1,6 @@
 //! Snapping a field to the lattice: each straight edge moves onto the nearest lattice line of
 //! its direction on the solid side, so fields shrink and keep-outs grow, never the other way.
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec2;
@@ -20,7 +21,7 @@ struct Line {
 }
 
 fn direction(a: Vec2, b: Vec2) -> f64 {
-    (b.y - a.y).atan2(b.x - a.x)
+    (b.y - a.y).det_atan2(b.x - a.x)
 }
 
 /// Whether the shared vertex of two consecutive segments can go: the second runs on the same way
@@ -167,7 +168,7 @@ fn on_arc(arc: &Prim, x: Vec2) -> bool {
     match *arc {
         Prim::Arc { c, r, .. } => {
             let v = x - c;
-            v.length() > EPS && arc.contains_angle(v.y.atan2(v.x), EPS / r.max(EPS))
+            v.length() > EPS && arc.contains_angle(v.y.det_atan2(v.x), EPS / r.max(EPS))
         }
         Prim::Line { .. } => false,
     }
@@ -246,7 +247,7 @@ fn near_pairs(prims: &[Prim]) -> Option<Vec<(usize, usize)>> {
     }
     let span = boxes.iter().fold(0.0f64, |m, b| m.max(b.x0.abs()).max(b.y0.abs()).max(b.x1.abs()).max(b.y1.abs()));
     let tame = |p: &Prim| match *p {
-        Prim::Line { .. } => p.length() > 0.0 && p.length().powi(2) >= 1e-6 * span,
+        Prim::Line { .. } => p.length() > 0.0 && p.length().det_powi(2) >= 1e-6 * span,
         Prim::Arc { c, r, a0, sweep, .. } => {
             [c.x, c.y, r].into_iter().all(small) && a0.abs() <= 64.0 && sweep.abs() <= 64.0 && r <= 1e4 * span.max(1.0)
         }
@@ -404,7 +405,7 @@ fn refit(prim: &Prim, a: Vec2, b: Vec2) -> Option<Prim> {
             if a.distance(p0) <= EPS && b.distance(p1) <= EPS {
                 return Some(*prim);
             }
-            let (s, e) = (((a - c).y).atan2((a - c).x), ((b - c).y).atan2((b - c).x));
+            let (s, e) = (((a - c).y).det_atan2((a - c).x), ((b - c).y).det_atan2((b - c).x));
             let turn = if sweep >= 0.0 { (e - s).rem_euclid(TAU) } else { -(s - e).rem_euclid(TAU) };
             (turn.abs() > EPS && turn.abs() < TAU - EPS).then_some(Prim::Arc { c, r, a0: s, sweep: turn, p0: a, p1: b })
         }

@@ -37,8 +37,10 @@ const PLASTIC_ROWS: &[&str] = &[
 ];
 
 fn frame(app: &mut SolveApp, ctx: &egui::Context, kind: &mut Kind, labels: &[&str]) {
-    scenario::clear_handles();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        // Each pass, as the app does: a pass run again (the label column grew) publishes its
+        // rows anew.
+        scenario::clear_handles();
         crate::ui_kit::scope(ui, |ui| match kind {
             Kind::Sheet(k) => assert!(!crate::dialogs_sheet::rows(app, ui, k, &mut Vec::new(), &Default::default())),
             Kind::Plastic(k) => assert!(!crate::dialogs_plastic::rows(app, ui, k, &[])),

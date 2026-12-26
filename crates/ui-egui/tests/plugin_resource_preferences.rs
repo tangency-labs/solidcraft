@@ -28,7 +28,9 @@ fn declared_plugin_panel_uses_the_shared_host_and_renders_in_both_themes() {
                     nodes: vec![
                         Node { widget: Widget::Group(vec![1, 2, 3]) },
                         Node { widget: Widget::Text("Plate / Setup 1".into()) },
-                        Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Post setup".into(), icon: None, entry: "post".into() }]) },
+                        Node {
+                            widget: Widget::Toolbar(vec![ButtonSpec { label: "Post setup".into(), icon: None, entry: "post".into(), enabled: None }]),
+                        },
                         Node {
                             widget: Widget::Table(TableSpec {
                                 bind: "/jobs".into(),
@@ -124,6 +126,9 @@ fn declared_plugin_panel_uses_the_shared_host_and_renders_in_both_themes() {
 #[test]
 fn the_plugins_page_has_no_resource_ceiling_fields() {
     let mut h = Harness::new();
+    // An empty plugins folder: plugins installed on this computer would lengthen the page and push
+    // the limits below the visible part.
+    h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
     h.call("ui.resize", json!({"width":1100,"height":1500}));
     h.call("ui.prefs", json!({"language":"en","open":"Plugins"}));
     h.app.home.open = false;

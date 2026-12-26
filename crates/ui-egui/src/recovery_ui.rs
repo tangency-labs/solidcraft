@@ -38,6 +38,10 @@ pub struct Autosaves {
     record_writer: Option<RecordWriter>,
     /// The record last written here (no writer thread) failed.
     record_failed: bool,
+    /// Copies of designs no file dialog could save ([`Autosaves::keep_copy`]), by session. Each
+    /// holds its lock while the app runs, and its entry stays for the next launch. One is brought
+    /// up to date before its design closes or is discarded ([`settle_kept_copy`]).
+    kept: Vec<(u64, Autosaver)>,
 }
 
 /// The thread that writes the record of open designs ([`Autosaves::record`]), and removes it when
@@ -150,6 +154,35 @@ impl Autosaves {
 }
 
 impl Autosaves {
+    /// Keep a second copy of `session`, under an entry of its own that closing its tab or Don't
+    /// Save does not discard: for a design that no file dialog can be made to save.
+    pub(crate) fn keep_copy(&mut self, session: &Session) -> EngineResult<()> {
+        if let Some((_, copy)) = self.kept.iter_mut().find(|(uid, _)| *uid == session.uid) {
+            copy.save(session)?;
+            return Ok(());
+        }
+        let mut copy = Autosaver::new(&self.dir, SHARED_CADENCE)?;
+        copy.save(session)?;
+        self.kept.push((session.uid, copy));
+        Ok(())
+    }
+
+    /// `session`'s tab is closing, or its unsaved changes are about to be discarded. A design that
+    /// has been saved to a file of its own needs its copy no more; any other leaves the copy
+    /// holding the design as it is now.
+    fn settle_copy(&mut self, session: &Session) -> EngineResult<()> {
+        let Some(i) = self.kept.iter().position(|(uid, _)| *uid == session.uid) else { return Ok(()) };
+        if has_own_file(session) {
+            self.kept.remove(i).1.discard();
+        } else if session.is_dirty()
+            && let Some((_, copy)) = self.kept.get_mut(i)
+        {
+            // A clean design is not written: that would delete the copy.
+            copy.save(session)?;
+        }
+        Ok(())
+    }
+
     /// Save the active design immediately, including when taking over a recovered entry.
     pub fn save(&mut self, session: &Session) -> EngineResult<bool> {
         save_slot(&self.dir, &mut self.active, session, true, None)
@@ -190,10 +223,59 @@ fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: b
     }
 }
 
+/// Whether File > Save writes `session` with no dialog. A read-only design has a path, but its
+/// changes are not in that file.
+pub(crate) fn has_own_file(session: &Session) -> bool {
+    session.path.is_some() && !session.read_only
+}
+
+/// [`Autosaves::settle_copy`] for the open design `uid`. False, with why in the status bar, when
+/// the copy could not be written: the design must then stay open.
+pub(crate) fn settle_kept_copy(app: &mut SolveApp, uid: u64) -> bool {
+    if !app.autosave.as_ref().is_some_and(|a| a.kept.iter().any(|(kept, _)| *kept == uid)) {
+        return true;
+    }
+    // The copy has the part where a release still computing puts it.
+    if app.session.uid == uid {
+        crate::joint_drag::land(app);
+    } else if let Some(Err(e)) = app.docs.background_slot_mut(uid).map(crate::joint_drag::land_behind) {
+        log::warn!("a dragged part went back: {e}");
+    }
+    let Some(a) = app.autosave.as_mut() else { return true };
+    let Some(session) = app.docs.background().chain([&app.session]).find(|s| s.uid == uid) else { return true };
+    let Err(error) = a.settle_copy(session) else { return true };
+    let message = format!("{} {error}", tr!(app, "file.picker_keep_open"));
+    app.set_status(message, true);
+    false
+}
+
+/// The designs in the copies [`Autosaves::keep_copy`] made, as they would be offered back.
+#[cfg(test)]
+pub(crate) fn kept_copies(app: &SolveApp) -> Vec<solidcraft_engine::doc::Document> {
+    let Some(a) = app.autosave.as_ref() else { return Vec::new() };
+    a.kept.iter().filter_map(|(_, copy)| recovery::load(&a.dir, &copy.id).ok()).map(|(doc, _)| doc).collect()
+}
+
+/// A design saved to a file of its own since [`Autosaves::keep_copy`] needs its copy no more.
+fn drop_saved_copies(app: &mut SolveApp) {
+    let Some(a) = app.autosave.as_mut() else { return };
+    if a.kept.is_empty() {
+        return;
+    }
+    for session in app.docs.background().chain([&app.session]) {
+        if has_own_file(session)
+            && let Some(i) = a.kept.iter().position(|(uid, _)| *uid == session.uid)
+        {
+            a.kept.remove(i).1.discard();
+        }
+    }
+}
+
 /// Autosave every open design on the shared cadence, or a tab after its big operation.
 /// Returns the next cadence delay. In-flight writes wake the window when they finish.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) -> Option<Duration> {
     let big = std::mem::take(&mut app.big_operation);
+    drop_saved_copies(app);
     let a = app.autosave.as_mut()?;
     let now = Instant::now();
     let elapsed = now.duration_since(a.last_at);
@@ -286,6 +368,7 @@ pub fn start(app: &mut SolveApp, dir: &std::path::Path, interval: std::time::Dur
                 #[cfg(not(target_arch = "wasm32"))]
                 record_writer: None,
                 record_failed: false,
+                kept: Vec::new(),
             });
         }
         Err(e) => app.set_status(format!("autosave is off: {e}"), true),
@@ -302,6 +385,18 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         let name = if session.doc.name.trim().is_empty() { "Untitled" } else { session.doc.name.trim() };
         unkept.push(format!("{name}: {why}"));
     };
+    // A part let go whose move still computes is unsaved work too: the design takes it now.
+    for slot in app.docs.background_mut() {
+        if let Err(e) = crate::joint_drag::land_behind(slot) {
+            lost(&slot.session, e);
+        }
+    }
+    if let Some(released) = app.take_release()
+        && let Err(e) = released.run_on(&mut app.session)
+    {
+        lost(&app.session, e);
+    }
+    drop_saved_copies(app);
     let Some(mut a) = app.autosave.take() else {
         for session in app.docs.background().chain([&app.session]) {
             if session.is_dirty() {
@@ -310,7 +405,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         }
         return unkept;
     };
+    // A quit asks nothing about an import only looked at: its file holds it all, so no copy of it
+    // is kept, as when its tab is closed (#15111). A close the host forces keeps it.
+    let quit = app.docs.quit_chosen;
+    let looked_at = |session: &Session| quit && session.unchanged_import();
     for slot in app.docs.background_mut() {
+        if looked_at(&slot.session) {
+            if let Some(saver) = slot.autosave.take() {
+                saver.discard();
+            }
+            continue;
+        }
         if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, None) {
             lost(&slot.session, e.to_string());
         }
@@ -318,11 +423,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
             saver.close(&slot.session);
         }
     }
-    if let Err(e) = a.save(&app.session) {
-        lost(&app.session, e.to_string());
-    }
-    if let Some(saver) = a.active.take() {
-        saver.close(&app.session);
+    if looked_at(&app.session) {
+        if let Some(saver) = a.active.take() {
+            saver.discard();
+        }
+    } else {
+        if let Err(e) = a.save(&app.session) {
+            lost(&app.session, e.to_string());
+        }
+        if let Some(saver) = a.active.take() {
+            saver.close(&app.session);
+        }
     }
     if a.keep_current {
         // The writer removes the record after anything it still had to write, so nothing brings it
@@ -827,7 +938,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-recovery-after-crash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // Another run's entry, from long ago (its id names another process).
-        let mut other = Session::default();
+        let mut other = solidcraft_engine_app::session();
         other.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
         let mut theirs = Autosaver::new(&dir, Duration::ZERO).unwrap();
         theirs.save(&other).unwrap();
@@ -1154,6 +1265,39 @@ mod tests {
         }
     }
 
+    /// Don't Save and a noninteractive forced quit also discard what is not in the document yet:
+    /// a component move not captured, and an active Form.
+    #[test]
+    fn a_confirmed_discard_quit_keeps_no_recovery_of_uncaptured_moves_or_a_form() {
+        use crate::control::{ControlRequest, handle};
+
+        for forced in [false, true] {
+            let (mut app, dir) = app(if forced { "forced-pending" } else { "dont-save-pending" }, Duration::ZERO);
+            edit(&mut app);
+            app.run("component.from_bodies", json!({"bodies": [app.session.model.state().bodies[0].name.clone()]})).unwrap();
+            let occurrence = app.session.doc.occurrences[0].id;
+            app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [7, 0, 0], "capture": false, "move_grounded": true})).unwrap();
+            assert!(app.session.moved_uncaptured());
+            documents::new_tab(&mut app);
+            app.run("form.prototype.create", json!({"size": 10, "segments": [1, 1, 1], "levels": 1})).unwrap();
+            tick_and_wait(&mut app);
+            assert_eq!(entries(&dir).len(), 2);
+            if forced {
+                let (req, _rx) = ControlRequest::new("app.quit", json!({"ask": false, "force": true}));
+                handle(&mut app, &egui::Context::default(), &req);
+            } else {
+                documents::request_quit(&mut app);
+                documents::answer_prompt(&mut app, documents::Answer::DontSave);
+                documents::answer_prompt(&mut app, documents::Answer::DontSave);
+            }
+            assert!(app.quit_requested);
+            assert_eq!(close(&mut app), Vec::<String>::new());
+            let offered: Vec<_> = recovery::orphans(&dir).into_iter().map(|e| e.name).collect();
+            assert!(offered.is_empty(), "forced {forced}: offered again {offered:?}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn cadence_and_big_operations_follow_the_document_and_preferences() {
         let (mut app, dir) = app("cadence", Duration::from_secs(3600));
@@ -1177,6 +1321,41 @@ mod tests {
         assert_eq!(entries(&dir).len(), 2, "changed preferences apply to every tab");
         drop(app);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An opened STEP file only looked at: quit asks nothing about it, so no copy of it is left
+    /// to offer, as when its tab is closed. A shutdown without a quit keeps it, and a Form on it
+    /// is work to ask about.
+    #[test]
+    fn quitting_with_an_unchanged_import_open_leaves_nothing_to_recover() {
+        let step = std::env::temp_dir().join(format!("solidcraft-recovery-import-{}.step", std::process::id()));
+        let mut maker = solidcraft_engine_app::session();
+        maker.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        maker.execute("file.export", &json!({"path": step.to_string_lossy()})).unwrap();
+        for (tag, quit, forced) in [("import-shutdown", false, false), ("import-forced", false, true), ("import-quit", true, false)] {
+            let (mut app, dir) = app(tag, Duration::ZERO);
+            app.run("doc.open", json!({"path": step.to_string_lossy()})).unwrap();
+            tick_and_wait(&mut app);
+            assert_eq!(entries(&dir).len(), 1, "a crash now brings the import back");
+            // As a system shutdown or a lost GPU closes the app: nobody was asked.
+            app.quit_requested = forced;
+            if quit {
+                documents::request_quit(&mut app);
+                assert!(app.quit_requested, "nothing to ask about");
+            }
+            assert_eq!(close(&mut app), Vec::<String>::new());
+            assert_eq!(recovery::orphans(&dir).len(), usize::from(!quit));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        let (mut app, dir) = app("import-form", Duration::ZERO);
+        app.run("doc.open", json!({"path": step.to_string_lossy()})).unwrap();
+        app.run("form.prototype.create", json!({"size": 10, "segments": [1, 1, 1], "levels": 1})).unwrap();
+        documents::request_quit(&mut app);
+        assert!(!app.quit_requested && app.docs.closing == Some(0), "the Form is asked about");
+        close(&mut app);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_file(step).unwrap();
     }
 
     #[test]

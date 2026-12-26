@@ -27,12 +27,40 @@ const GRACE: Duration = Duration::from_millis(1200);
 
 // Disconnected chats no longer own their backend, but their process groups still belong to
 // the app until cleanup finishes. Keep the cleanup threads joinable across that disconnect.
-static CLEANUPS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+#[cfg(not(test))]
+static CLEANUPS: Cleanups = Cleanups::new(Vec::new());
+// The unit tests of one process run side by side, each on a thread of its own: each keeps its own
+// cleanups, so none takes another's while that one waits for them.
+#[cfg(test)]
+thread_local! {
+    static CLEANUPS: Cleanups = const { Cleanups::new(Vec::new()) };
+}
+
+type Cleanups = std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>;
+
+fn with_cleanups<R>(act: impl FnOnce(&mut Vec<std::thread::JoinHandle<()>>) -> R) -> R {
+    let act = |cleanups: &Cleanups| act(&mut cleanups.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    #[cfg(test)]
+    {
+        CLEANUPS.with(act)
+    }
+    #[cfg(not(test))]
+    {
+        act(&CLEANUPS)
+    }
+}
 
 /// The cleanups still running for chats that were already disconnected, for quit to wait on.
 pub(super) fn take_cleanups() -> Vec<std::thread::JoinHandle<()>> {
-    let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::mem::take(&mut *cleanups)
+    with_cleanups(std::mem::take)
+}
+
+/// Keep `cleanup` for quit to wait on.
+pub(super) fn keep_cleanup(cleanup: std::thread::JoinHandle<()>) {
+    with_cleanups(|cleanups| {
+        cleanups.retain(|cleanup| !cleanup.is_finished());
+        cleanups.push(cleanup);
+    });
 }
 
 /// Quitting must also finish cleanups started by chats that were already disconnected.
@@ -65,23 +93,32 @@ impl ProcessHandle {
     fn take_child(&self) -> Option<Child> {
         self.0.lock().ok().and_then(|mut c| c.take())
     }
+    /// Nobody can end the process until the guard is dropped.
+    #[cfg(all(test, unix))]
+    pub(super) fn hold(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
     /// End it and everything it started; `wait`: block until done.
     pub fn shutdown(&self, wait: bool) {
         let Some(child) = self.take_child() else { return };
         if wait {
             end_tree(child);
-        } else {
-            let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            cleanups.retain(|cleanup| !cleanup.is_finished());
-            cleanups.push(std::thread::spawn(move || end_tree(child)));
+        } else if let Some(cleanup) = end_tree_on_a_thread(child) {
+            keep_cleanup(cleanup);
         }
     }
     /// Begin ending the process tree on a worker thread and return its join handle when a child
-    /// was still running (#25422).
+    /// was still running (#25422) and a thread could be started for it.
     pub fn shutdown_async(&self) -> Option<std::thread::JoinHandle<()>> {
-        let child = self.take_child()?;
-        Some(std::thread::spawn(move || end_tree(child)))
+        end_tree_on_a_thread(self.take_child()?)
     }
+}
+
+/// [`end_tree`] on a thread of its own: the handle to wait for it on. When the operating system
+/// gives no thread (its thread limit is reached, #26214), the tree is ended here instead, before
+/// this returns: the app goes on, and no agent is left running without an owner.
+fn end_tree_on_a_thread(child: Child) -> Option<std::thread::JoinHandle<()>> {
+    crate::worker::spawn_or_run("agent cleanup", move || end_tree(child))
 }
 
 /// Start the agent in a process group of its own (Unix) or without a console window (Windows).
@@ -193,7 +230,7 @@ impl AgentProcess {
             return Err("the agent's pipes could not be opened".into());
         };
         let (to_agent, rx) = channel::<String>();
-        std::thread::spawn(move || {
+        let input = crate::worker::spawn("agent input", move || {
             for line in rx {
                 if stdin.write_all(line.as_bytes()).and_then(|()| stdin.write_all(b"\n")).and_then(|()| stdin.flush()).is_err() {
                     break;
@@ -203,7 +240,7 @@ impl AgentProcess {
         });
         let tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<String>::new()));
         let tail_w = tail.clone();
-        std::thread::spawn(move || {
+        let errors = crate::worker::spawn("agent errors", move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Ok(mut t) = tail_w.lock() {
                     if t.len() >= STDERR_LINES {
@@ -215,7 +252,7 @@ impl AgentProcess {
         });
         let (tx, from_agent) = channel::<FromAgent>();
         let wake = std::sync::Arc::new(wake);
-        std::thread::spawn(move || {
+        let output = crate::worker::spawn("agent output", move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut buf = Vec::new();
@@ -242,6 +279,14 @@ impl AgentProcess {
             let _ = tx.send(FromAgent::Exited(lines));
             wake();
         });
+        // A thread the operating system refuses (its thread limit is reached, #26214): an agent
+        // nobody can write to or read from is ended, and the start fails as when the program
+        // itself can't be started.
+        if let Err(e) = input.and(errors).and(output) {
+            drop(to_agent);
+            end_tree(child);
+            return Err(format!("{program}: {e}"));
+        }
         Ok(AgentProcess { child: ProcessHandle(std::sync::Arc::new(std::sync::Mutex::new(Some(child)))), to_agent: Some(to_agent), from_agent })
     }
 
@@ -278,19 +323,38 @@ impl Drop for AgentProcess {
     }
 }
 
+/// Tests check execution, not whether an exited process still has an entry in /proc.
+#[cfg(all(test, unix))]
+pub(super) fn alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        return stat_is_alive(&stat);
+    }
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    nix::sys::signal::kill(Pid::from_raw(pid), None).is_ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn stat_is_alive(stat: &str) -> bool {
+    !stat.rsplit(')').next().is_some_and(|s| matches!(s.trim_start().chars().next(), Some('Z' | 'X')))
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
     use super::*;
 
-    fn alive(pid: u32) -> bool {
-        // `kill -0` checks that the process exists without touching it. A zombie still counts
-        // on Linux, so /proc's state is checked there too.
-        #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return !stat.rsplit(')').next().is_some_and(|s| s.trim_start().starts_with('Z'));
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reaping_a_zombie_does_not_make_it_alive_again() {
+        // A zombie briefly reports X (dead) while it is reaped, before /proc removes it.
+        // The name may contain spaces and parentheses; the state follows the last ')'.
+        for state in ['Z', 'X'] {
+            assert!(!stat_is_alive(&format!("42 (fake (agent)) {state} 1 42 42 0 -1 0")), "{state} is an exited process");
         }
-        Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        for state in ['R', 'S', 'D', 'T', 't', 'I'] {
+            assert!(stat_is_alive(&format!("42 (fake (agent)) {state} 1 42 42 0 -1 0")), "{state} can still run");
+        }
     }
 
     /// Start a fake agent that leaves helpers behind, read the helpers' ids from it, end it.

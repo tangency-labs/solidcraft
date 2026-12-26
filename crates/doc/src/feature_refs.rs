@@ -1,18 +1,18 @@
 //! References from a feature to the rest of the design: the sketches it is built from (by id),
-//! the features it names (patterned and mirrored features and the construction plane a plane is
-//! built on, by id since #1134; construction axes and points, still by name) and the bodies it
+//! the features it names (patterned and mirrored features and construction planes by id since
+//! #1134, construction axes and points since #28953; frame corner members, still by name) and the bodies it
 //! works on (by name). The walk (`crate::walk`) is behind
 //! `input_sketches`, `remap_refs` and `remap_bodies`.
 
 use std::collections::BTreeMap;
 
 use crate::walk::Walk;
-use crate::{BodyName, FeatureId, FeatureKind, FeatureName, SketchId};
+use crate::{BodyName, Document, FeatureId, FeatureKind, FeatureName, PathEntry, PatternKind, SketchId, SweepRail};
 
 /// A reference a feature holds: `S` is `&SketchId` or `&mut SketchId`, and so on. `Feature`
-/// carries a feature id (pattern and mirror seeds, construction planes); `FeatureName` carries
-/// a feature name, for the references that are still keyed by name (construction axes and
-/// points).
+/// carries a feature id (pattern and mirror seeds, construction planes, axes and points);
+/// `FeatureName` carries a feature name, for the references that are still keyed by name (frame
+/// corner members).
 pub(crate) enum Ref<S, F, N, B> {
     Sketch(S),
     Feature(F),
@@ -20,7 +20,297 @@ pub(crate) enum Ref<S, F, N, B> {
     Body(B),
 }
 
+impl Document {
+    /// A Break or Trim cut curve `curve` of sketch `sketch` into `pieces`: every feature that
+    /// lists the curve now lists all of them.
+    pub fn follow_split_curve(&mut self, sketch: u64, curve: &str, pieces: &[String]) {
+        let changed: Vec<(u64, FeatureKind)> = self
+            .features
+            .iter()
+            .filter_map(|f| {
+                let mut kind = f.kind.clone();
+                kind.follow_split_curve(sketch, curve, pieces);
+                (kind != f.kind).then_some((f.id, kind))
+            })
+            .collect();
+        for (id, kind) in changed {
+            if let Some(f) = self.feature_mut(id) {
+                f.kind = kind;
+            }
+        }
+    }
+}
+
+/// A curve a Fillet or Chamfer drew across a corner: `sides` are the ids of the curves that end
+/// at its two ends, and `gone` the curves it used up whole (removed, or left as construction).
+struct Joined<'a> {
+    sides: [&'a [String]; 2],
+    gone: &'a [String],
+    new: &'a str,
+}
+
+impl Joined<'_> {
+    /// Where the new curve goes in a list whose curves of the edited sketch are `mine` (`None`
+    /// for another sketch's): the places to drop, and the place to put it, both counted in the
+    /// list as it is. `None` when the list does not run through the corner.
+    fn place(&self, mine: &[Option<&str>]) -> Option<(Vec<usize>, usize)> {
+        let side = |ids: &[String]| mine.iter().position(|c| c.is_some_and(|c| ids.iter().any(|i| i == c)));
+        let drop: Vec<usize> = mine.iter().enumerate().filter(|(_, c)| c.is_some_and(|c| self.gone.iter().any(|g| g == c))).map(|(i, _)| i).collect();
+        let [a, b] = self.sides.map(side);
+        let at = match (a, b) {
+            // The corner where a closed list's last curve meets its first: the new one goes last.
+            (Some(a), Some(b)) if a != b && self.wraps(mine, a.min(b), a.max(b)) => mine.len(),
+            (Some(a), Some(b)) if a != b => a.min(b) + 1,
+            (Some(_), _) | (_, Some(_)) => *drop.first()?,
+            // Both sides used up whole, so no curve meets the new one: the list named them both.
+            _ if drop.len() > 1 => *drop.first()?,
+            _ => return None,
+        };
+        Some((drop, at))
+    }
+
+    /// Whether the sides at `lo` and `hi` are the first and last curves the list keeps, and the
+    /// list closes there: a curve it keeps lies between them, or a used-up one outside them.
+    fn wraps(&self, mine: &[Option<&str>], lo: usize, hi: usize) -> bool {
+        let gone = |c: &Option<&str>| c.is_some_and(|c| self.gone.iter().any(|g| g == c));
+        let (mut between, mut outside) = ((false, false), false);
+        for (i, c) in mine.iter().enumerate() {
+            if i < lo || i > hi {
+                if !gone(c) {
+                    return false;
+                }
+                outside = true;
+            } else if i > lo && i < hi {
+                if gone(c) { between.0 = true } else { between.1 = true }
+            }
+        }
+        !between.0 && (between.1 || outside)
+    }
+
+    fn put<T>(list: &mut Vec<T>, (drop, at): (Vec<usize>, usize), new: T) {
+        let at = at.saturating_sub(drop.iter().filter(|&&i| i < at).count());
+        for i in drop.into_iter().rev() {
+            if i < list.len() {
+                list.remove(i);
+            }
+        }
+        list.insert(at.min(list.len()), new);
+    }
+
+    fn ids(&self, list: &mut Vec<String>) {
+        let mine: Vec<Option<&str>> = list.iter().map(|c| Some(c.as_str())).collect();
+        if list.iter().all(|c| c != self.new)
+            && let Some(place) = self.place(&mine)
+        {
+            Self::put(list, place, self.new.to_string());
+        }
+    }
+}
+
+impl Document {
+    /// A Fillet or Chamfer in sketch `sketch` drew curve `new` across a corner: every list of
+    /// curves that runs through the corner lists it too. `sides` are the curves ending at its two
+    /// ends and `gone` those the corner used up.
+    pub fn follow_joined_curve(&mut self, sketch: u64, sides: [&[String]; 2], gone: &[String], new: &str) {
+        let joined = Joined { sides, gone, new };
+        let changed: Vec<(u64, FeatureKind)> = self
+            .features
+            .iter()
+            .filter_map(|f| {
+                let mut kind = f.kind.clone();
+                kind.follow_joined_curve(sketch, &joined);
+                (kind != f.kind).then_some((f.id, kind))
+            })
+            .collect();
+        for (id, kind) in changed {
+            if let Some(f) = self.feature_mut(id) {
+                f.kind = kind;
+            }
+        }
+    }
+}
+
+/// A list of a feature's curves: the ids of one sketch's curves, or a path's entries, each with
+/// its sketch.
+enum CurveList<'a> {
+    Ids(SketchId, &'a mut Vec<String>),
+    Path(SketchId, &'a mut Vec<PathEntry>),
+}
+
 impl FeatureKind {
+    fn follow_joined_curve(&mut self, sketch: u64, joined: &Joined) {
+        match self {
+            // The line and the curves are one chain.
+            FeatureKind::Split { sketch: Some(s), line: Some(line), curves, .. } if s.0 == sketch => {
+                let mut all: Vec<String> = std::iter::once(line.clone()).chain(curves.iter().cloned()).collect();
+                joined.ids(&mut all);
+                if !all.is_empty() {
+                    *line = all.remove(0);
+                    *curves = all;
+                }
+            }
+            // A boundary has one side for each curve, at most four: it takes no more.
+            FeatureKind::SurfaceBoundary { .. } => {}
+            _ => self.curve_lists(&mut |list| match list {
+                CurveList::Ids(of, ids) if of.0 == sketch => joined.ids(ids),
+                CurveList::Ids(..) => {}
+                CurveList::Path(path_sketch, entries) => {
+                    let mine: Vec<Option<&str>> = entries
+                        .iter()
+                        .map(|e| {
+                            let (of, c) = e.split(path_sketch);
+                            (of.0 == sketch).then_some(c)
+                        })
+                        .collect();
+                    if mine.contains(&Some(joined.new)) {
+                        return;
+                    }
+                    let Some(place) = joined.place(&mine) else { return };
+                    // The new entry is saved as its neighbours are.
+                    let other_sketch = mine.iter().zip(entries.iter()).any(|(m, e)| m.is_some() && matches!(e, PathEntry::OfSketch { .. }));
+                    let new = if other_sketch {
+                        PathEntry::OfSketch { sketch: SketchId(sketch), curve: joined.new.to_string() }
+                    } else {
+                        PathEntry::OfPathSketch(joined.new.to_string())
+                    };
+                    Joined::put(entries, place, new);
+                }
+            }),
+        }
+    }
+
+    /// Every list of curves the feature runs along, is built from or is trimmed by.
+    fn curve_lists(&mut self, visit: &mut dyn FnMut(CurveList)) {
+        let rails = |rails: &mut Vec<SweepRail>, visit: &mut dyn FnMut(CurveList)| {
+            for r in rails {
+                visit(CurveList::Path(r.sketch, &mut r.curves));
+            }
+        };
+        match self {
+            FeatureKind::Extrude { sketch: s, thin: Some(thin), .. } => visit(CurveList::Ids(*s, &mut thin.curves)),
+            FeatureKind::Loft { rails: r, centerline, .. } => {
+                rails(r, visit);
+                if let Some(line) = centerline {
+                    visit(CurveList::Path(line.sketch, &mut line.curves));
+                }
+            }
+            FeatureKind::SurfaceFillet { hold: Some(line), .. } => visit(CurveList::Path(line.sketch, &mut line.curves)),
+            FeatureKind::Sweep { path_sketch, path, rails: r, .. } => {
+                visit(CurveList::Path(*path_sketch, path));
+                rails(r, visit);
+            }
+            FeatureKind::SurfaceSweep { sketch: s, curves, path_sketch, path, rails: r, .. } => {
+                visit(CurveList::Ids(*s, curves));
+                visit(CurveList::Ids(*path_sketch, path));
+                rails(r, visit);
+            }
+            FeatureKind::Pipe { path_sketch, path, .. } | FeatureKind::Pattern { pattern: PatternKind::Path { path_sketch, path, .. }, .. } => {
+                visit(CurveList::Ids(*path_sketch, path))
+            }
+            FeatureKind::SolidSweep { path_sketch: Some(path_sketch), path, .. } => visit(CurveList::Ids(*path_sketch, path)),
+            FeatureKind::Split { sketch: Some(s), curves, .. } => visit(CurveList::Ids(*s, curves)),
+            FeatureKind::Rib { sketch: s, curves, .. }
+            | FeatureKind::SheetContour { sketch: s, curves, .. }
+            | FeatureKind::SheetPath { sketch: s, curves, .. }
+            | FeatureKind::SheetBead { sketch: s, curves, .. }
+            | FeatureKind::SurfaceExtrude { sketch: s, curves, .. }
+            | FeatureKind::SurfaceRevolve { sketch: s, curves, .. }
+            | FeatureKind::SurfaceBoundary { sketch: s, curves, .. } => visit(CurveList::Ids(*s, curves)),
+            FeatureKind::SurfaceNetwork { u, v, .. } => {
+                for c in u.iter_mut().chain(v) {
+                    if let Some(s) = c.sketch {
+                        visit(CurveList::Ids(s, &mut c.curves));
+                    }
+                }
+            }
+            FeatureKind::SurfaceLoft { sections, rails: r, centerline, .. } => {
+                for section in sections {
+                    visit(CurveList::Ids(section.sketch, &mut section.curves));
+                }
+                rails(r, visit);
+                if let Some(line) = centerline {
+                    visit(CurveList::Path(line.sketch, &mut line.curves));
+                }
+            }
+            FeatureKind::SurfaceTrim { curves: Some(t), .. } => visit(CurveList::Ids(t.sketch, &mut t.curves)),
+            // Separate members would become more members; only a continuous chain stays one.
+            FeatureKind::FrameMember { path_sketch: Some(s), lines, continuous: true, .. } => visit(CurveList::Ids(*s, lines)),
+            _ => {}
+        }
+    }
+
+    /// A Break or Trim cut curve `curve` of sketch `sketch` into `pieces` (in order along it):
+    /// every list of curves that names it names all the pieces instead, so a path, a wall or a
+    /// sheet drawn along it keeps its whole run.
+    fn follow_split_curve(&mut self, sketch: u64, curve: &str, pieces: &[String]) {
+        let ids = |of: u64, list: &mut Vec<String>| {
+            if of == sketch
+                && let Some(i) = list.iter().position(|c| c == curve)
+            {
+                list.splice(i..=i, pieces.iter().cloned());
+            }
+        };
+        let entries = |path_sketch: SketchId, list: &mut Vec<PathEntry>| {
+            let found = list.iter().position(|e| {
+                let (of, c) = e.split(path_sketch);
+                of.0 == sketch && c == curve
+            });
+            if let Some(i) = found {
+                let new: Vec<PathEntry> = match list.get(i) {
+                    Some(PathEntry::OfSketch { sketch: of, .. }) => {
+                        pieces.iter().map(|c| PathEntry::OfSketch { sketch: *of, curve: c.clone() }).collect()
+                    }
+                    _ => pieces.iter().map(|c| PathEntry::OfPathSketch(c.clone())).collect(),
+                };
+                list.splice(i..=i, new);
+            }
+        };
+        match self {
+            FeatureKind::Split { sketch: Some(s), line, curves, .. } if s.0 == sketch && line.as_deref() == Some(curve) => {
+                // `line` stays one of the pieces; the others join its chain.
+                let mut rest = pieces.to_vec();
+                if let Some(i) = rest.iter().position(|p| p == curve) {
+                    rest.remove(i);
+                } else if !rest.is_empty() {
+                    *line = Some(rest.remove(0));
+                } else if !curves.is_empty() {
+                    *line = Some(curves.remove(0));
+                }
+                curves.extend(rest);
+            }
+            // A loop of three or four sides. A bridge between two curves can't take a side in
+            // pieces, so it is left as it is.
+            FeatureKind::SurfaceBoundary { sketch: s, curves, orders, .. } => {
+                if curves.len() >= 3 {
+                    if s.0 == sketch
+                        && orders.len() == curves.len()
+                        && let Some(i) = curves.iter().position(|c| c == curve)
+                        && let Some(order) = orders.get(i).copied()
+                    {
+                        orders.splice(i..=i, pieces.iter().map(|_| order));
+                    }
+                    ids(s.0, curves);
+                }
+            }
+            // A T-spline side along sketch curves keeps its whole run: the pieces take the cut
+            // curve's place, and the kernel puts them end to end.
+            FeatureKind::SurfaceTspline { attached, .. } => {
+                for a in attached {
+                    if let crate::tspline_surface::AttachTo::Curves { curves } = &mut a.to
+                        && let Some(i) = curves.iter().position(|c| c.sketch.0 == sketch && c.curve == curve)
+                    {
+                        let named = pieces.iter().map(|p| crate::tspline_surface::AttachedCurve { sketch: SketchId(sketch), curve: p.clone() });
+                        curves.splice(i..=i, named);
+                    }
+                }
+            }
+            _ => self.curve_lists(&mut |list| match list {
+                CurveList::Ids(of, list) => ids(of.0, list),
+                CurveList::Path(path_sketch, list) => entries(path_sketch, list),
+            }),
+        }
+    }
+
     /// Sketches the feature is built from (profiles, paths, points): deleting one of them
     /// deletes the feature.
     pub fn input_sketches(&self) -> Vec<u64> {
@@ -31,6 +321,17 @@ impl FeatureKind {
             }
         });
         v
+    }
+
+    /// The sketches whose deletion deletes the feature with them ([`crate::Document::delete_feature`]):
+    /// its [`FeatureKind::input_sketches`], but a T-spline Surface's. Its sides only run along
+    /// sketch curves: the sheet, and its hand-shaped cage, stay, and such a side asks for its curves
+    /// to be picked again ([`crate::tspline_surface`]).
+    pub fn deleted_with_sketches(&self) -> Vec<u64> {
+        match self {
+            FeatureKind::SurfaceTspline { .. } => Vec::new(),
+            _ => self.input_sketches(),
+        }
     }
 
     /// Whether the feature refers to the feature `id` (by id: a patterned or mirrored feature,
@@ -51,6 +352,28 @@ impl FeatureKind {
         let mut v = Vec::new();
         self.walk_refs(&mut |r| {
             if let Ref::Body(name) = r {
+                v.push(name.as_ref().to_string());
+            }
+        });
+        v
+    }
+
+    /// Sketches and features referenced by ID (`SketchId` / `FeatureId`).
+    pub fn referenced_features(&self) -> Vec<u64> {
+        let mut v = Vec::new();
+        self.walk_refs(&mut |r| match r {
+            Ref::Sketch(id) => v.push(id.0),
+            Ref::Feature(id) => v.push(id.0),
+            _ => {}
+        });
+        v
+    }
+
+    /// Feature names referenced by name (`FeatureName`).
+    pub fn referenced_feature_names(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        self.walk_refs(&mut |r| {
+            if let Ref::FeatureName(name) = r {
                 v.push(name.as_ref().to_string());
             }
         });
@@ -78,6 +401,11 @@ impl FeatureKind {
             }
             Ref::Body(_) => {}
         });
+        // The axis a revolve or coil turns about can be a line of another sketch. The feature is not
+        // built from that sketch (`input_sketches`), so the walk does not list it.
+        if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } | FeatureKind::Coil { axis_ref: Some(axis), .. } = self {
+            axis.remap_owner(ids);
+        }
     }
 
     /// Point references to bodies (by name) at their copies.
@@ -89,28 +417,5 @@ impl FeatureKind {
                 *name = BodyName(n.clone());
             }
         });
-    }
-}
-
-impl crate::Document {
-    /// Rename feature `old` to `new` where the design names it outside the features' own
-    /// references (`remap_refs`): sketch projections of a construction plane (#4353). The
-    /// features are the rename command's to change; feature references inside features are keyed
-    /// by id since #1134 and follow a rename on their own.
-    pub fn rename_feature_keys(&mut self, old: &str, new: &str) {
-        let names = BTreeMap::from([(old.to_string(), new.to_string())]);
-        let (ids, bodies) = (BTreeMap::new(), BTreeMap::new());
-        for f in &mut self.features {
-            if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
-                for link in &mut sketch.links {
-                    crate::clipboard::remap_link(&mut link.source, &ids, &names, &bodies, 0);
-                }
-                for constraint in &mut sketch.wire_constraints {
-                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut() {
-                        crate::clipboard::remap_link(&mut plane.source, &ids, &names, &bodies, 0);
-                    }
-                }
-            }
-        }
     }
 }

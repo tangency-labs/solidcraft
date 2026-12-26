@@ -11,7 +11,7 @@ Design notes: docs/python-api.md in the SolidCraft repository.
 """
 
 from ._encode import EncodeError
-from ._mcp import SolidCraftError
+from ._mcp import SolidCraftError, find_cli
 from ._session import Session, connect, find, headless, session
 
 try:
@@ -19,4 +19,4 @@ try:
 except ImportError:  # pragma: no cover
     __version__ = "0"
 
-__all__ = ["EncodeError", "Session", "SolidCraftError", "connect", "find", "headless", "session", "__version__"]
+__all__ = ["EncodeError", "Session", "SolidCraftError", "connect", "find", "find_cli", "headless", "session", "__version__"]

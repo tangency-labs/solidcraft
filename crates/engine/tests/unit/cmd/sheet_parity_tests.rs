@@ -4,6 +4,7 @@
 //! side a fold's `stays` keeps put, and corner reliefs left out with a note. Each expected number
 //! is worked by hand beside its assert.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use serde_json::Value;
@@ -139,7 +140,7 @@ fn chamfered_channel(s: &mut Session) {
 fn a_chamfers_edges_picked_as_bends_are_four_45_degree_bends() {
     let (t, k, r) = (2.0, 0.5, 3.0);
     let rule = json!({"name": "Test", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "3 mm", "gap": "0.5 mm", "active": true});
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", rule.clone());
     chamfered_channel(&mut s);
     let edges = json!([[0, 4, 50], [4, 0, 50], [36, 0, 50], [40, 4, 50]]);
@@ -149,7 +150,7 @@ fn a_chamfers_edges_picked_as_bends_are_four_45_degree_bends() {
     // down, as the flat is read from the sheet's surface.
     let rows = bend_rows(&mut s);
     assert!(rows.len() == 4 && rows.iter().all(|row| row.0 == 45 && row.1 == "down" && (row.2 - 100.0).abs() < 1e-6), "{rows:?}");
-    let s0 = (r + t) * (PI / 8.0).tan();
+    let s0 = (r + t) * (PI / 8.0).det_tan();
     assert!((s0 - 5.0 * (SQRT_2 - 1.0)).abs() < 1e-12);
     let ba = PI / 4.0 * (r + k * t);
     let strips = 2.0 * (26.0 - s0) + 2.0 * (4.0 * SQRT_2 - 2.0 * s0) + (32.0 - 2.0 * s0);
@@ -166,13 +167,13 @@ fn a_chamfers_edges_picked_as_bends_are_four_45_degree_bends() {
         assert!(at("min", i).abs() < 1e-6 && (at("max", i) - hi).abs() < 1e-6, "{b}");
     }
     // The design keeps the edges picked and reopens to the same sheet.
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(no_errors(&reopened), "{:?}", reopened.model.results);
     assert_eq!(bend_rows(&mut reopened).len(), 4);
     assert!(same_size(flat_size(&mut reopened), (across, 100.0), 1e-6), "{:?}", flat_size(&mut reopened));
     // A chamfer's middle picked with one of its edges is refused (on `main`: "not both"), naming
     // the middle: a chamfer is a face, and Convert bends edges.
-    let mut both = Session::default();
+    let mut both = crate::session();
     run(&mut both, "sheet.manage_rules", rule);
     chamfered_channel(&mut both);
     let e = both.execute("sheet.convert", &json!({"body": "Channel", "face": [20, 0, 50], "bends": [[2, 2, 50], [4, 0, 50]]}));
@@ -210,7 +211,7 @@ fn a_chamfers_edges_picked_as_bends_are_four_45_degree_bends() {
 #[test]
 fn edge_flanges_on_two_edges_of_one_cut_run_along_both() {
     for (position, setback, sides) in [("outside", 0.0, [82.0, 118.0]), ("inside", 3.0, [79.0, 121.0])] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
         base(&mut s, 200.0, 100.0);
         run(&mut s, "sheet.flange", json!({"edges": [[100, 0, 2]], "height": 40, "angle": 90, "position": "outside"}));
@@ -264,7 +265,7 @@ fn properties_refused(s: &mut Session) -> String {
 /// gives 17 along, (100 − 4) / 10 = 9.6 gives 10 across, every one on the roll.
 #[test]
 fn perforation_properties_of_a_hole_on_a_roll_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 1.5, "k_factor": 0.5, "bend_radius": 1.5, "active": true}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trough"}));
     run(&mut s, "sketch.arc.three_point", json!({"start": [56, 0], "end": [-56, 0], "through": [0, -56], "id": "a1"}));
@@ -288,7 +289,7 @@ fn perforation_properties_of_a_hole_on_a_roll_are_refused() {
 /// half on the leg: the bend's end runs through it.
 #[test]
 fn perforation_properties_of_a_hole_across_a_bends_end_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         "sheet.manage_rules",
@@ -318,7 +319,7 @@ fn perforation_properties_of_a_hole_across_a_bends_end_are_refused() {
 /// 20.905 and 26 ± BA/2 = 25.095 … 26.905, and the hole, x 19 … 27, reaches into both.
 #[test]
 fn perforation_properties_of_a_hole_two_bends_reach_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", json!({"name": "Panel 0.8", "thickness": "0.8", "active": true}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
@@ -345,14 +346,14 @@ fn perforation_properties_of_a_hole_two_bends_reach_are_refused() {
 #[test]
 fn a_saved_rule_with_a_bend_radius_of_0_is_refused_as_the_design_rebuilds() {
     let knife = "the bend radius must be more than 0: use your tooling's real inside radius, or a tiny one like 0.001 mm for a sharp look";
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
     base(&mut s, 100.0, 60.0);
     assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     assert_eq!(saved["sheet"]["rules"][0]["name"], "R");
     saved["sheet"]["rules"][0]["bend_radius"] = json!("0 mm");
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     let errors: Vec<String> = reopened.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(errors.len() == 1 && errors[0].contains(knife), "{errors:?}");
     assert!(reopened.model.state().surface_sheets.is_empty());
@@ -391,7 +392,7 @@ fn a_folds_stays_keeps_that_side_of_its_line_as_drawn_put() {
     let cases = [(up, "left", Left, true), (up, "right", Right, false), (down, "left", Left, false), (down, "right", Right, true)];
     for (points, stays, side, low_stays) in cases {
         let what = format!("drawn from y {} with {stays}", points[0][1]);
-        let mut s = Session::default();
+        let mut s = crate::session();
         base(&mut s, 100.0, 60.0);
         run(&mut s, "sheet.fold", json!({"points": points, "stays": stays}));
         assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
@@ -431,9 +432,9 @@ fn alu_tray(s: &mut Session, deg: f64, rule: Value) {
 /// here: see the report of #9245's parity review.)
 #[test]
 fn a_corner_relief_that_does_not_fit_or_is_too_small_is_left_out_with_a_note() {
-    let s0 = 3.0 * 36f64.to_radians().tan();
+    let s0 = 3.0 * 36f64.to_radians().det_tan();
     assert!((90.0 - 2.0 * s0 - 85.640745).abs() < 1e-6 && 200.0 / 2.0 > 90.0 - 2.0 * s0);
-    let mut notched = Session::default();
+    let mut notched = crate::session();
     alu_tray(&mut notched, 72.0, json!({}));
     assert!(no_errors_or_warnings(&notched), "{:?}", notched.model.results);
     let v0 = volume(&mut notched);
@@ -442,12 +443,109 @@ fn a_corner_relief_that_does_not_fit_or_is_too_small_is_left_out_with_a_note() {
         ("0 mm", "the relief size 0.0000 mm is below 0.01 mm"),
         ("-8 mm", "the relief size -8.0000 mm is below 0.01 mm"),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         alu_tray(&mut s, 72.0, json!({"corner_relief_shape": "round", "corner_relief": size}));
         assert!(no_errors(&s), "{size}: {:?}", s.model.results);
         let w = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
         assert_eq!(w.matches("no corner relief at (").count(), 4, "{size}: {w}");
         assert_eq!(w.matches(why).count(), 4, "{size}: {w}");
         assert!(rel(volume(&mut s), v0) < 1e-12, "{size}: {} vs {v0}", volume(&mut s));
+    }
+}
+
+/// What a route made: the body's volume and box, its flat's area and two sizes and its bends'
+/// lengths, the sizes and the lengths least first.
+fn made(s: &mut Session) -> Vec<f64> {
+    let (v, b, f, (x, y)) = (volume(s), bbox(s), flat(s), flat_size(s));
+    let mut bends: Vec<f64> = bend_rows(s).into_iter().map(|row| row.2).collect();
+    bends.sort_by(f64::total_cmp);
+    let corners = ["min", "max"].into_iter().flat_map(|end| (0..3).map(|k| b[end][k].as_f64().unwrap_or(f64::NAN)).collect::<Vec<_>>());
+    [v, flat_area(&f), x.min(y), x.max(y)].into_iter().chain(corners).chain(bends).collect()
+}
+
+/// The same part is the same metal, whichever tools made it and in whatever order (#34174): a 100
+/// x 60 floor in 2 mm sheet (R 2, K 0.44, a gap of 0.5) with a wall `front` high along its long
+/// edge and one `right` high along its short edge, the corner between them closed. The part made
+/// by each route, named.
+fn floor_and_two_walls(front: f64, right: f64) -> Vec<(&'static str, Vec<f64>)> {
+    let rule = json!({"name": "Same", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "gap": "0.5 mm", "active": true});
+    let (at_front, at_right) = (json!([50, 0, 2]), json!([100, 30, 2]));
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", rule.clone());
+        s
+    };
+    let floor = || {
+        let mut s = start();
+        base(&mut s, 100.0, 60.0);
+        s
+    };
+    let wall = |s: &mut Session, edge: &Value, height: f64| run(s, "sheet.flange", json!({"edges": [edge], "height": height}));
+
+    let mut one = floor();
+    let edges = json!([{"point": at_front, "height": front}, {"point": at_right, "height": right}]);
+    run(&mut one, "sheet.flange", json!({"edges": edges, "height": front}));
+    let mut front_first = floor();
+    wall(&mut front_first, &at_front, front);
+    wall(&mut front_first, &at_right, right);
+    let mut right_first = floor();
+    wall(&mut right_first, &at_right, right);
+    wall(&mut right_first, &at_front, front);
+    // The front wall and the floor drawn as an L and pushed out 100, then the right wall.
+    let mut contour = start();
+    run(&mut contour, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+    run(&mut contour, "sketch.line", json!({"points": [[0, front], [0, 0], [60, 0]]}));
+    run(&mut contour, "sketch.finish", json!({}));
+    let ell = json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "l2"], "distance": 100, "orientation": "side1", "flip": true});
+    run(&mut contour, "sheet.flange", ell);
+    wall(&mut contour, &at_right, right);
+    let mut routes =
+        vec![("one flange", one), ("the front wall first", front_first), ("the right wall first", right_first), ("a contour and a flange", contour)];
+    if front == right {
+        // A block's floor, front and right side, its two edges between them bent.
+        let mut converted = start();
+        run(&mut converted, "solid.box", json!({"length": 100, "width": 60, "height": front, "body_name": "Part"}));
+        let skip = json!([[50, 30, front], [50, 60, front / 2.0], [0, 30, front / 2.0]]);
+        run(&mut converted, "sheet.convert", json!({"body": "Part", "skip": skip, "bends": [[50, 0, 0], [100, 30, 0]]}));
+        // The first route's part, written to STEP and read back as a plain solid.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut source = floor();
+        run(&mut source, "sheet.flange", json!({"edges": [at_front, at_right], "height": front}));
+        run(&mut source, "file.export", json!({"path": path.to_string_lossy()}));
+        let mut recognized = start();
+        run(&mut recognized, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let body = recognized.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
+        // The middle of a bend's outside: 4 out from its axis, which lies 4 in from both faces.
+        let o = 4.0 - 4.0 / SQRT_2;
+        run(&mut recognized, "sheet.recognize", json!({"body": body, "face": [50, 30, 0], "bends": [[50, o, o], [100.0 - o, 30, o]]}));
+        routes.extend([("a block converted", converted), ("a solid recognized", recognized)]);
+    }
+    routes
+        .into_iter()
+        .map(|(route, mut s)| {
+            assert!(no_errors_or_warnings(&s), "{route}: {:?}", s.model.results);
+            (route, made(&mut s))
+        })
+        .collect()
+}
+
+/// Every route makes one part (#34174, step 51): the volume, the box, the flat and its bends come
+/// out the same from each. Two walls of one height, then two of different heights, which Convert
+/// and Recognize don't read from a block.
+#[test]
+fn the_same_part_is_the_same_metal_by_every_route() {
+    for (front, right, routes) in [(20.0, 20.0, 6), (20.0, 12.0, 4)] {
+        let parts = floor_and_two_walls(front, right);
+        assert_eq!(parts.len(), routes);
+        let (first, want) = &parts[0];
+        // By hand: each bend takes 2·4 − (π/2)(2 + 0.44·2) = 3.476107 off the sum of its two legs.
+        let bend = 8.0 - FRAC_PI_2 * 2.88;
+        assert!((want[2] - (60.0 + front - bend)).abs() < 1e-6 && (want[3] - (100.0 + right - bend)).abs() < 1e-6, "{first}: {want:?}");
+        assert!((want[0] - want[1] * 2.0).abs() < 0.01 * want[0], "{first} holds about its flat's material: {want:?}");
+        for (route, got) in &parts[1..] {
+            let same = got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6 * b.abs().max(1.0));
+            assert!(same, "{front} and {right} high, {route}: {got:?}\n{first}: {want:?}");
+        }
     }
 }

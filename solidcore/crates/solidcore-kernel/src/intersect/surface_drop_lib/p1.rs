@@ -205,6 +205,9 @@ pub struct DropPt {
     /// line across which the surface is smooth and only `C0` in its parameters
     /// (`surface_drop_lib::knot_lines`), set by [`DropPt::set_properties`].
     pub on_knot_line: [bool; 2],
+    /// Not upstream (#29854): the singularity test reads the drop point as singular, but it
+    /// lies off the pole (`DropOffset::on_pole`), set by [`DropPt::set_properties`].
+    pub beside_pole: bool,
 }
 
 /// What [`DropPt::test_span_accuracy`] measured (`TestSpanAccuracy`'s outputs).
@@ -297,6 +300,7 @@ impl DropPt {
             entering_domain: None,
             drop_deriv_rtn: BIG_ULONG,
             on_knot_line: [false; 2],
+            beside_pole: false,
         };
         s.set_uninitialized();
         s.t = t;
@@ -336,6 +340,7 @@ impl DropPt {
         self.entering_domain = None;
         self.drop_deriv_rtn = BIG_ULONG;
         self.on_knot_line = [false; 2];
+        self.beside_pole = false;
     }
 
     /// True when the curve tangent drops to the surface within 3 degrees and without
@@ -759,7 +764,17 @@ impl DropPt {
         // radius of curvature `along^2 / (6 * across)`. Keep the traced tangents whenever
         // `across` exceeds 1% of the boundary UV tolerance and flattening would induce a
         // curvature radius below `1e-4` of the along-axis domain extent (Test #13's cusp scale).
-        // Apply that radius estimate only when `along` exceeds the parameter zero for its axis.
+        // Apply that radius estimate only when `along` exceeds the parameter zero for its axis,
+        // or when both traced tangents cross the boundary at a slope over `CROSSES_CLEARLY`.
+        // The two limits keep out a step too short to show which way it runs; a tangent is a
+        // derivative and shows it at any length (#32271).
+        // Test #13 measures the radius on the surface: there it is `L_along^2 / L_across` times
+        // the (u, v) one and the cusp scale `L_along` times (`L` a parameter's speed), so where
+        // the surface is faster across the boundary than along it the (u, v) estimate
+        // overstates the radius by `L_across / L_along`. The UV tolerances give that ratio
+        // (`approx_tol_3d / (L + 1)` each): on a strongly uneven surface (that ratio at least
+        // `UNEVEN_SURFACE_RATIO`) the cusp scale is widened by `tol_along / tol_across`;
+        // elsewhere the (u, v) estimate stands.
         let h = end.t - start.t;
         let would_cusp_monotone_crossing =
             |c0: f64,
@@ -769,6 +784,7 @@ impl DropPt {
              lo: f64,
              hi: f64,
              tol: f64,
+             tol_along: f64,
              along: f64,
              along_dom: f64| {
                 if !(h.is_finite() && h > 0.0 && along_dom.is_finite() && along_dom > 0.0) {
@@ -783,9 +799,10 @@ impl DropPt {
                 }
                 let across = (c3 - c0).abs();
                 let along_zero = EFF_ZERO_PARAM * (1.0 + along_dom);
-                along > along_zero
-                    && across > 1e-2 * tol
-                    && along * along < 6.0 * across * (along_dom * 1e-4)
+                let widen = super::boundary_moves::uneven_widening(tol_along, tol).unwrap_or(1.0);
+                let tangents_cross = d0.abs().min(d3.abs()) * h > CROSSES_CLEARLY * along;
+                (tangents_cross || (along > along_zero && across > 1e-2 * tol))
+                    && along * along < 6.0 * across * (along_dom * 1e-4 * widen)
             };
         let mono_u = would_cusp_monotone_crossing(
             start.uv_pd[0].x,
@@ -795,6 +812,7 @@ impl DropPt {
             min.x,
             max.x,
             uv_tol_x,
+            uv_tol_y,
             v_step,
             max.y - min.y,
         );
@@ -806,6 +824,7 @@ impl DropPt {
             min.y,
             max.y,
             uv_tol_y,
+            uv_tol_x,
             u_step,
             max.x - min.x,
         );
@@ -1022,6 +1041,10 @@ pub fn stack_look(stack: &[f64]) -> Result<(f64, [Point2; 2])> {
 /// it. At 1 only a curve that passes mostly across the boundary (the cusp case) is
 /// kept; an oblique approach to the boundary is flattened as upstream does.
 const RUNS_ALONG: f64 = 1.0;
+
+/// The slope across a boundary, against the step along it, over which a span's traced end
+/// tangents show that it crosses the boundary, however short the span is.
+const CROSSES_CLEARLY: f64 = 1e-2;
 
 /// Keeps the piecewise cubic Bezier UV curve of `ctrl_poly` (knot points at every
 /// third point) inside `uv_domain` (`sm_FixBoundaryCurves`): knot points outside are
@@ -1302,7 +1325,7 @@ pub struct IsoDrop {
 }
 
 impl IsoDrop {
-    const fn none() -> Self {
+    pub(super) const fn none() -> Self {
         Self {
             successful: false,
             max_drop_to_surf: 0.0,
@@ -1931,6 +1954,68 @@ mod tests {
         assert!(!s_oblique.fix_boundary_tangents(&domain, &mut e_oblique, 1e-6, 1e-6, 1e-5));
         assert_eq!(s_oblique.uv_pd[1].x, -0.01);
         assert_eq!(e_oblique.uv_pd[1].x, -0.01);
+
+        // A span leaving a C0 knot line of a face whose surface is 24 times faster across its
+        // u max than along v (T-5017's shell, the drop's UV tolerances 2.6e-7 in u and 6.4e-6
+        // in v): it moves 8.5e-8 across over 1.15e-5 along, a radius of 2.6e-4 in (u, v)
+        // against a cusp scale of 2.2e-4 there (v range 2.16), so the (u, v) estimate alone
+        // flattens it. Measured on the surface the radius's ratio to the cusp scale is 24
+        // times smaller (1.2 / 24 = 0.05): the traced tangents stay. With equal UV tolerances
+        // (an isotropic surface) it is flattened as before, and so it is on a mildly uneven
+        // surface (ratio 3.9, below `UNEVEN_SURFACE_RATIO`), where widening would have kept it.
+        let leaving = || {
+            let dom = Extent2d::from_bounds(
+                1.903_438_645_633e-3,
+                49.417_920_425_33,
+                0.997_492_337_207_1,
+                51.582_055_205_03,
+            );
+            let mut s = DropPt::new(0.0, None);
+            let mut e = DropPt::new(1.404_719_4e-5, None);
+            s.uv_pd = [
+                Point2::new(0.997_492_285_485_9, 50.0),
+                Vec2::new(-6.095_279_6e-3, 0.824_578_66),
+            ];
+            e.uv_pd = [
+                Point2::new(0.997_492_200_156_2, 50.000_011_543_58),
+                Vec2::new(-6.095_057_7e-3, 0.824_565_59),
+            ];
+            (dom, s, e)
+        };
+        let (dom, mut s_leave, mut e_leave) = leaving();
+        assert!(!s_leave.fix_boundary_tangents(&dom, &mut e_leave, 2.611e-7, 6.353e-6, 1e-4));
+        assert_eq!(s_leave.uv_pd[1].x, -6.095_279_6e-3);
+        assert_eq!(e_leave.uv_pd[1].x, -6.095_057_7e-3);
+        let (dom, mut s_iso, mut e_iso) = leaving();
+        assert!(s_iso.fix_boundary_tangents(&dom, &mut e_iso, 2.611e-7, 2.611e-7, 1e-4));
+        assert_eq!(s_iso.uv_pd[1].x, 0.0);
+        assert_eq!(e_iso.uv_pd[1].x, 0.0);
+        let (dom, mut s_mild, mut e_mild) = leaving();
+        assert!(s_mild.fix_boundary_tangents(&dom, &mut e_mild, 2.611e-7, 3.9 * 2.611e-7, 1e-4));
+        assert_eq!(s_mild.uv_pd[1].x, 0.0);
+        assert_eq!(e_mild.uv_pd[1].x, 0.0);
+
+        // The first piece of a circle cut from a ball close beside its poles (#32271): it leaves
+        // the v maximum at a slope of 0.76 / 1.12 = 0.68, but is only 1.3e-8 long in u, under
+        // the parameter zero of 2.4e-8. Its tangents show that it crosses, so they stay.
+        let short = |dv: f64| {
+            let h = 1.115_873_5e-8;
+            let (u, v, du) = (0.780_731_775_5, 0.733_194_870_6, 1.124_209_6);
+            let mut s = DropPt::new(0.0, None);
+            let mut e = DropPt::new(h, None);
+            s.uv_pd = [Point2::new(u, v), Vec2::new(du, dv)];
+            e.uv_pd = [Point2::new(u + du * h, v + dv * h), Vec2::new(du, dv)];
+            (Extent2d::from_bounds(0.0, 0.0, 1.0, v), s, e)
+        };
+        let (dom, mut s_short, mut e_short) = short(-0.764_031_5);
+        assert!(!s_short.fix_boundary_tangents(&dom, &mut e_short, 2.265e-8, 3.091e-8, 1e-4));
+        assert_eq!(s_short.uv_pd[1].y, -0.764_031_5);
+        assert_eq!(e_short.uv_pd[1].y, -0.764_031_5);
+        // As short a piece that runs along the boundary (a slope of 0.001) is still flattened.
+        let (dom, mut s_along, mut e_along) = short(-1e-3);
+        assert!(s_along.fix_boundary_tangents(&dom, &mut e_along, 2.265e-8, 3.091e-8, 1e-4));
+        assert_eq!(s_along.uv_pd[1].y, 0.0);
+        assert_eq!(e_along.uv_pd[1].y, 0.0);
 
         // Likewise a two-span polygon whose interior knot is within tolerance of
         // the boundary but whose neighbours lie mostly across it stays as it is.

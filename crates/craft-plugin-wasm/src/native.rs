@@ -6,7 +6,7 @@ use craft_plugin::{CommandSchema, Effect, HostError, Limits, LossReport, MAX_MEM
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::path::{Component as PathComponent, Path, PathBuf};
+use std::path::{Component as PathComponent, Path, PathBuf, Prefix};
 use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -73,6 +73,7 @@ fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, grant
     Ok(())
 }
 include!(concat!(env!("OUT_DIR"), "/panels.rs"));
+include!(concat!(env!("OUT_DIR"), "/panels_v2.rs"));
 include!(concat!(env!("OUT_DIR"), "/exporter.rs"));
 
 /// The fuel every run starts with: all there is. Fuel is metered only to report what a run used;
@@ -157,6 +158,51 @@ struct Folder {
     read: bool,
     write: bool,
 }
+impl Folder {
+    /// The full path of `relative` when this folder is on a Windows network share, by its own name
+    /// or a drive letter; `None` for every other folder.
+    ///
+    /// cap-std renames, removes and makes entries by a full path it builds from the open folder,
+    /// without the leading `\\?\`. On a share that leaves `UNC\server\share\...`, a relative path that
+    /// is not there (#40445), so those steps take this path. Links are refused as for any access.
+    fn on_share(&self, relative: &Path) -> std::io::Result<Option<PathBuf>> {
+        if !cfg!(windows) {
+            return Ok(None);
+        }
+        let full = std::fs::canonicalize(&self.path)?;
+        let share =
+            matches!(full.components().next(), Some(PathComponent::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)));
+        if !share {
+            return Ok(None);
+        }
+        refuse_links(&self.dir, relative)?;
+        Ok(Some(full.join(relative)))
+    }
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        match self.on_share(path)? {
+            Some(full) => std::fs::create_dir(full),
+            None => self.dir.create_dir(path),
+        }
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        match self.on_share(path)? {
+            Some(full) => std::fs::remove_file(full),
+            None => self.dir.remove_file(path),
+        }
+    }
+    fn remove_dir(&self, path: &Path) -> std::io::Result<()> {
+        match self.on_share(path)? {
+            Some(full) => std::fs::remove_dir(full),
+            None => self.dir.remove_dir(path),
+        }
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        match (self.on_share(from)?, self.on_share(to)?) {
+            (Some(from), Some(to)) => std::fs::rename(from, to),
+            _ => self.dir.rename(from, &self.dir, to),
+        }
+    }
+}
 struct PendingWrite {
     temporary: PathBuf,
     order: u64,
@@ -180,6 +226,8 @@ struct State<H> {
     clock: bool,
     forms: bool,
     limits: MemoryLimits,
+    /// Snapshot of Wasmtime fuel at the latest guest-to-host boundary.
+    fuel_remaining: u64,
     failed: Option<HostError>,
     /// Host calls made, reported in the run's usage; there is no budget for them.
     calls: u64,
@@ -191,6 +239,8 @@ struct State<H> {
 struct ImportState {
     /// The folder of the file being imported, opened by the app's authority.
     dir: Dir,
+    /// Where `dir` is, for the host's check of hidden names.
+    folder: PathBuf,
     /// A read-only dialog hook: it reads the file as an import does, and writes no design.
     dialog: bool,
     name: String,
@@ -237,13 +287,13 @@ impl<H: PluginHost> State<H> {
     fn discard_writes(&mut self) {
         for ((grant, _), pending) in std::mem::take(&mut self.staged) {
             if let Some(folder) = self.folders.get(&grant) {
-                let _ = folder.dir.remove_file(pending.temporary);
+                let _ = folder.remove_file(&pending.temporary);
             }
         }
         // Newest first, so a folder's sub-folders go before it; a folder that now holds anything stays.
         for (grant, dir) in std::mem::take(&mut self.created_dirs).into_iter().rev() {
             if let Some(folder) = self.folders.get(&grant) {
-                let _ = folder.dir.remove_dir(dir);
+                let _ = folder.remove_dir(&dir);
             }
         }
     }
@@ -252,7 +302,7 @@ impl<H: PluginHost> State<H> {
         writes.sort_by_key(|(_, pending)| pending.order);
         for ((grant, path), pending) in writes {
             let folder = self.folders.get(grant).ok_or_else(|| trap("file grant disappeared before publication"))?;
-            folder.dir.rename(&pending.temporary, &folder.dir, path).map_err(|error| HostError::PermissionDenied {
+            folder.rename(&pending.temporary, path).map_err(|error| HostError::PermissionDenied {
                 permission: format!("files.write:{grant}: publication failed after app commit; files may have changed: {error}"),
             })?;
         }
@@ -286,7 +336,12 @@ impl<H: PluginHost> commands::Host for State<H> {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("edit command {command} from read entry") }));
         }
         let args = serde_json::from_str(&args).map_err(|e| self.fail(HostError::InvalidInput { field: command.clone(), reason: e.to_string() }))?;
-        let result = self.host.run_command(&command, &args).map_err(|e| self.fail(e))?;
+        // A command's own error is an answer the entry can act on, as from a script; the host
+        // left the design as it was (#25682). A refused permission, a limit or a cancel fails the run.
+        let result = self.host.run_command(&command, &args).map_err(|e| match e {
+            HostError::CommandFailed { .. } => wit_error(e),
+            e => self.fail(e),
+        })?;
         let text = serde_json::to_string(&result).map_err(|e| self.fail(trap(e.to_string())))?;
         Ok(text)
     }
@@ -363,6 +418,18 @@ impl<H: PluginHost> log::Host for State<H> {
     }
 }
 impl<H: PluginHost> control::Host for State<H> {
+    /// A run has no fuel, time or host-call budget: each limit is all there is (`u64::MAX`), as
+    /// `craft:host/limits` says.
+    fn usage(&mut self) -> control::RunUsage {
+        control::RunUsage {
+            fuel_used: FUEL.saturating_sub(self.fuel_remaining),
+            fuel_limit: FUEL,
+            host_calls_used: self.calls,
+            host_calls_limit: u64::MAX,
+            elapsed_ms: u64::try_from(self.clock_ran.ran(Instant::now()).as_millis()).unwrap_or(u64::MAX),
+            deadline_ms: u64::MAX,
+        }
+    }
     fn progress(&mut self, fraction: f32, message: String) {
         if self.check().is_err() {
             return;
@@ -484,7 +551,7 @@ impl<H: PluginHost> files::Host for State<H> {
                     Ok(metadata) if metadata.is_dir() => {}
                     Ok(_) => return Err(std::io::Error::other(format!("{} is a file, not a folder", prefix.display()))),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        folder.dir.create_dir(&prefix)?;
+                        folder.create_dir(&prefix)?;
                         created.push(prefix.clone());
                     }
                     Err(error) => return Err(error),
@@ -500,7 +567,7 @@ impl<H: PluginHost> files::Host for State<H> {
                 Ok(())
             })();
             if result.is_err() {
-                let _ = folder.dir.remove_file(&temp);
+                let _ = folder.remove_file(&temp);
             }
             result.map(|()| temp)
         })();
@@ -516,7 +583,7 @@ impl<H: PluginHost> files::Host for State<H> {
         if let Some(previous) = self.staged.insert((grant.clone(), path), PendingWrite { temporary, order: self.calls })
             && let Some(folder) = self.folders.get(&grant)
         {
-            let _ = folder.dir.remove_file(previous.temporary);
+            let _ = folder.remove_file(&previous.temporary);
         }
         Ok(())
     }
@@ -546,17 +613,22 @@ impl<H: PluginHost> State<H> {
             let permission = format!("input_folder: reading {path} beside the imported file needs the input_folder permission");
             return Err(self.fail(HostError::PermissionDenied { permission }));
         }
+        let not_plain = || HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") };
         let relative: PathBuf = Path::new(path).components().collect();
-        let plain = !relative.as_os_str().is_empty()
-            && relative.components().all(|c| matches!(c, PathComponent::Normal(name) if !name.to_string_lossy().starts_with('.')));
+        let plain = !relative.as_os_str().is_empty() && relative.components().all(|c| matches!(c, PathComponent::Normal(_)));
         if !plain {
-            return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {path} is not a plain path inside the folder") }));
+            return Err(self.fail(not_plain()));
         }
         let Some(import) = self.import.as_ref() else {
             return Err(self.fail(HostError::Cancelled));
         };
         if let Err(error) = refuse_links(&import.dir, &relative) {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("input_folder: {error}") }));
+        }
+        // Only now: the host may resolve the path, which follows links, and a link can lead to a
+        // network share.
+        if self.host.hidden_beside_import(&import.folder, &relative) {
+            return Err(self.fail(not_plain()));
         }
         Ok(relative)
     }
@@ -1018,6 +1090,7 @@ fn execute<H: PluginHost + 'static>(
         failed: None,
         calls: 0,
         clock_ran: GuestClock::default(),
+        fuel_remaining: FUEL,
         limits: store_limits(),
         import: None,
         panels: runtime.ui.clone(),
@@ -1042,7 +1115,11 @@ fn execute<H: PluginHost + 'static>(
                 } else if runtime.is_exporter() {
                     exporter_bindings::ExporterPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 } else if ui::enabled(runtime) {
-                    panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    if panel_v2(&engine, &component) {
+                        panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    } else {
+                        panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    }
                 } else {
                     // Command hooks may also import design-state or forms; the hook-only WIT world stays unchanged.
                     bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
@@ -1050,7 +1127,13 @@ fn execute<H: PluginHost + 'static>(
                 let guest = dialog_bindings::DialogPlugin::instantiate(&mut store, &component, &linker)?;
                 Ok(guest.craft_plugin_dialog_provider().call_update_fields(&mut store, &entry.name, &params)?.map_err(host_error))
             }
-            Wit::Current if ui::enabled(runtime) => ui::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event),
+            Wit::Current if ui::enabled(runtime) => {
+                if panel_v2(&engine, &component) {
+                    ui_v2::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                } else {
+                    ui::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                }
+            }
             Wit::Current => {
                 let mut linker = Linker::new(&engine);
                 link_host_query(&mut linker, &store.data().granted_capabilities)?;
@@ -1146,6 +1229,10 @@ fn prepare_store<H: PluginHost + 'static>(store: &mut Store<State<H>>) -> Result
     store.set_fuel(FUEL).map_err(|e| trap(e.to_string()))?;
     store.set_epoch_deadline(1);
     store.call_hook(|mut context, hook| {
+        if hook.entering_host() {
+            let remaining = context.get_fuel()?;
+            context.data_mut().fuel_remaining = remaining;
+        }
         context.data_mut().clock_ran.transition(hook, Instant::now());
         Ok(())
     });
@@ -1285,7 +1372,11 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         } else if ui::enabled(runtime)
             || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
         {
-            panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            if panel_v2(&engine, &component) {
+                panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            } else {
+                panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            }
         } else {
             bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         }
@@ -1307,8 +1398,16 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         exporter_bindings::ExporterPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else if ui::enabled(runtime) || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
     {
-        panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
-        panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        if panel_v2(&engine, &component) {
+            panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        } else {
+            panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        }
+        if panel_v2(&engine, &component) {
+            panel_v2_bindings::PanelPluginV2Pre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        } else {
+            panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        }
     } else {
         bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         bindings::CommandPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
@@ -1680,6 +1779,11 @@ fn engine_for(stack_bytes: usize, tier: Tier, parallel: bool, disk: Option<wasmt
     });
     // Wasmtime refuses a Wasm stack larger than its async stack, even for synchronous calls.
     config.async_stack_size(stack_bytes.saturating_add(1 << 20));
+    // No tables for the system unwinder outside Windows, whose ABI needs them (#29796). Only
+    // outside unwinders read them: Wasmtime walks Wasm frames itself, and a host function's panic
+    // is caught before it reaches them. Dropping code removes its tables from libgcc's list, and
+    // a drop on the background compile's thread while the process exits aborted it.
+    config.native_unwind_info(cfg!(windows));
     Engine::new(&config).map_err(|e| trap(e.to_string()))
 }
 
@@ -1806,6 +1910,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         let import = ImportState {
             dialog,
             dir,
+            folder,
             name: name.clone(),
             input_folder: !dialog && request.input_folder && runtime.permissions.input_folder,
             files: BTreeSet::new(),
@@ -1846,6 +1951,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         failed: None,
         calls: 0,
         clock_ran: GuestClock::default(),
+        fuel_remaining: FUEL,
         limits: store_limits(),
         import: Some(import),
         panels: None,
@@ -1976,6 +2082,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         failed: None,
         calls: 0,
         clock_ran: GuestClock::default(),
+        fuel_remaining: FUEL,
         limits: store_limits(),
         import: None,
         panels: None,
@@ -2011,4 +2118,36 @@ pub(crate) mod screen;
 #[cfg(test)]
 mod tests;
 pub(crate) mod ui;
+mod ui_v2 {
+    include!(concat!(env!("OUT_DIR"), "/ui_v2.rs"));
+}
+
+fn panel_v2(engine: &Engine, component: &Component) -> bool {
+    let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
+    component.component_type().exports(engine).any(|(name, _)| name.starts_with(&format!("{package}/ui-provider-v2@")))
+}
+
+pub(crate) fn ui_describe<H: PluginHost + 'static>(
+    host: H,
+    manifest: &Manifest,
+    bytes: &[u8],
+    options: RuntimeOptions,
+) -> (H, Result<craft_plugin::ui::Declarations>) {
+    let prepared = (|| {
+        let runtime = manifest.runtime.as_ref().ok_or_else(|| component_error("no executable runtime"))?;
+        runtime.validate()?;
+        ui::validate_manifest(manifest, runtime)?;
+        if host.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
+        let (engine, component) = compile(bytes, stack_bytes(&runtime.limits, options, false)?)?;
+        Ok(panel_v2(&engine, &component))
+    })();
+    let v2 = match prepared {
+        Ok(v2) => v2,
+        Err(error) => return (host, Err(error)),
+    };
+    if v2 { ui_v2::describe(host, manifest, bytes, options) } else { ui::describe(host, manifest, bytes, options) }
+}
+
 mod v0_1;

@@ -10,6 +10,7 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("plugin_error.failed_export", "{plugin} could not export {file}: {reason}"),
     ("plugin_error.failed_file", "{plugin} could not open {file}: {reason}"),
     ("plugin_error.folder_option_read_approval", "the option {option} needs read approval for its folder"),
+    ("plugin_error.last_log", "The last lines the plugin logged before it stopped:\n{lines}"),
     ("plugin_error.layout_file", "Could not read layout file {file}: {reason}"),
     (
         "plugin_error.out_of_memory",
@@ -39,6 +40,37 @@ pub struct PluginFailure {
     /// The file is being exported, rather than opened.
     pub exporting: bool,
     pub error: HostError,
+    /// What the plugin logged during the run before it failed, oldest first. A panic or trap
+    /// leaves nothing else, so these lines are what its author has to go on.
+    pub messages: Vec<crate::schema::plugin::PluginMessage>,
+}
+
+/// How many logged lines the message shows, and how long each may be.
+const LOG_LINES_SHOWN: usize = 3;
+const LOG_LINE_CHARS: usize = 200;
+
+/// `error` from a run that logged `messages` first. A run that logged nothing gives the plain
+/// error, and a cancel stays a cancel. The plugin's name is filled in by [`named`].
+pub(super) fn with_log(error: HostError, messages: Vec<crate::schema::plugin::PluginMessage>) -> crate::EngineError {
+    if messages.is_empty() || matches!(error, HostError::Cancelled) {
+        return crate::EngineError::Plugin(error);
+    }
+    crate::EngineError::PluginFailed(Box::new(PluginFailure { plugin: String::new(), file: None, exporting: false, error, messages }))
+}
+
+/// The last few logged lines, one `level: text` per line, each cut short when it is long.
+fn last_log_lines(messages: &[crate::schema::plugin::PluginMessage]) -> String {
+    let skip = messages.len().saturating_sub(LOG_LINES_SHOWN);
+    messages
+        .iter()
+        .skip(skip)
+        .map(|line| {
+            let text: String = line.message.chars().take(LOG_LINE_CHARS).collect();
+            let more = if line.message.chars().nth(LOG_LINE_CHARS).is_some() { "…" } else { "" };
+            format!("{}: {text}{more}", line.level)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `id`'s text in this thread's language, or its English when no catalog has it.
@@ -104,7 +136,7 @@ impl PluginFailure {
     pub fn text(&self) -> String {
         let reason = self.reason();
         let unsupported = matches!(self.error, HostError::Unsupported { .. });
-        match (&self.file, unsupported) {
+        let text = match (&self.file, unsupported) {
             (Some(file), true) => say("plugin_error.unsupported_file", &[("plugin", &self.plugin), ("file", file), ("reason", &reason)]),
             (Some(file), false) => say(
                 if self.exporting { "plugin_error.failed_export" } else { "plugin_error.failed_file" },
@@ -112,22 +144,33 @@ impl PluginFailure {
             ),
             (None, true) => say("plugin_error.unsupported", &[("plugin", &self.plugin), ("reason", &reason)]),
             (None, false) => say("plugin_error.failed", &[("plugin", &self.plugin), ("reason", &reason)]),
+        };
+        if self.messages.is_empty() {
+            return text;
         }
+        format!("{text}\n{}", say("plugin_error.last_log", &[("lines", &last_log_lines(&self.messages))]))
     }
 }
 
 /// Names the plugin, and the file it was opening or exporting, in a failure.
 pub(crate) fn named(plugin: &str, file: Option<&str>, exporting: bool) -> impl Fn(crate::EngineError) -> crate::EngineError {
-    named_for(plugin, file, exporting)
-}
-
-fn named_for(plugin: &str, file: Option<&str>, exporting: bool) -> impl Fn(crate::EngineError) -> crate::EngineError {
     move |error| match error {
         crate::EngineError::Plugin(HostError::Cancelled) => crate::EngineError::Plugin(HostError::Cancelled),
-        crate::EngineError::Plugin(error) => {
-            crate::EngineError::PluginFailed(Box::new(PluginFailure { plugin: plugin.into(), file: file.map(String::from), exporting, error }))
+        crate::EngineError::Plugin(error) => crate::EngineError::PluginFailed(Box::new(PluginFailure {
+            plugin: plugin.into(),
+            file: file.map(String::from),
+            exporting,
+            error,
+            messages: Vec::new(),
+        })),
+        // A failure that kept the plugin's log ([`with_log`]); it has no name yet.
+        crate::EngineError::PluginFailed(mut failure) if failure.plugin.is_empty() => {
+            failure.plugin = plugin.into();
+            failure.file = file.map(String::from);
+            failure.exporting = exporting;
+            crate::EngineError::PluginFailed(failure)
         }
-        e @ (crate::EngineError::Other(_) | crate::EngineError::Feature(_)) => {
+        e @ (crate::EngineError::Other(_) | crate::EngineError::Feature(_) | crate::EngineError::RefusedFaces(_)) => {
             let text = e.to_string();
             let text = text.strip_prefix("plugin: ").unwrap_or(&text);
             match file {

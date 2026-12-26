@@ -14,7 +14,8 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_plane};
 use solidcore::query::api_queries::{edge_closest_point, surface_closest_point};
 use solidcore::sweep::section_blend::{
-    open_section_turns, point_frames, section_frames, section_frames_outward, FrameOptions,
+    open_section_turns, point_frames, section_frames, section_frames_outward, section_positions,
+    FrameOptions,
 };
 use solidcore::topology::{Brep, EdgeId};
 use solidcore::{Kernel, SolidError};
@@ -547,6 +548,100 @@ fn malformed_point_chains_are_refused() {
     );
 }
 
+/// A section held by position alone takes the stations `section_frames` reads, point for point,
+/// leaves along the unit of `leave` and bends nowhere, and reads no face: along a sheet's normal,
+/// where `section_frames` has no plane to leave in, the stations are still returned.
+#[test]
+fn section_positions_take_the_frames_stations_and_read_no_face() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    let mut k = Kernel::default();
+    let b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+    let rim = pick(&k, &b, [0.0, 5.0, 10.0]);
+    let down = Vec3::new(0.0, 0.0, -1.0);
+    let frames = section_frames(&k, &b, &[rim], down, &opts(9)).unwrap();
+    let held = section_positions(&k, &b, &[rim], Vec3::new(0.0, 0.0, -5.0), 9).unwrap();
+    assert_eq!(held.len(), 9);
+    for (h, f) in held.iter().zip(&frames) {
+        assert_eq!(h.p, f.p);
+        assert_eq!(h.leave, down);
+        assert_eq!((h.bend, h.bend_change), (Vec3::ZERO, Vec3::ZERO));
+    }
+
+    // the sheet z = x^2 + x^3, as in the curvature test; its edge at x = 0, left along its normal
+    let rows = [
+        (-2.0, -4.0),
+        (-4.0 / 3.0, 4.0 / 3.0),
+        (-2.0 / 3.0, 0.0),
+        (0.0, 0.0),
+        (1.0 / 3.0, 0.0),
+        (2.0 / 3.0, 1.0 / 3.0),
+        (1.0, 2.0),
+    ]
+    .into_iter()
+    .map(|(x, z)| [-1.0, 1.0].map(|y| CPoint::new(x, y, z, NOW)).to_vec())
+    .collect();
+    let net = Net::new(
+        rows,
+        3,
+        1,
+        vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let (sheet, edge) = positive_u_sheet(&mut k, net);
+    assert!(section_frames(&k, &sheet, &[edge], Vec3::Z, &opts(5)).is_err());
+    let held = section_positions(&k, &sheet, &[edge], Vec3::Z, 5).unwrap();
+    assert_eq!(held.len(), 5);
+    for (i, h) in held.iter().enumerate() {
+        assert!(h.p.x.abs() < 1e-10 && h.p.z.abs() < 1e-10, "{:?}", h.p);
+        assert!((h.p.y - (-1.0 + 0.5 * i as f64)).abs() < 1e-9, "{:?}", h.p);
+        assert_eq!(h.leave, Vec3::Z);
+        assert_eq!((h.bend, h.bend_change), (Vec3::ZERO, Vec3::ZERO));
+    }
+}
+
+/// The refusals a section held by position names: its station count, a `leave` not finite or of
+/// no length, and a chain that is empty or does not join.
+#[test]
+fn malformed_position_queries_are_refused() {
+    let mut k = Kernel::default();
+    let b = create_box(&mut k, Point3::ZERO, 20.0, 10.0, 5.0).unwrap();
+    let top_front = pick(&k, &b, [10.0, 0.0, 5.0]);
+    let bottom_back = pick(&k, &b, [10.0, 10.0, 0.0]);
+    let invalid = |r: solidcore::Result<Vec<_>>, why: &str| match r {
+        Err(SolidError::InvalidInput { reason, .. }) => {
+            assert!(reason.starts_with(why), "{reason:?} is not {why:?}");
+        }
+        other => panic!("{other:?}: expected {why:?}"),
+    };
+    for count in [1, 258] {
+        invalid(
+            section_positions(&k, &b, &[top_front], Vec3::Y, count),
+            "a section's frames take 2 to 257 stations",
+        );
+    }
+    for bad in [
+        Vec3::new(f64::NAN, 0.0, 1.0),
+        Vec3::new(f64::INFINITY, 0.0, 0.0),
+    ] {
+        invalid(
+            section_positions(&k, &b, &[top_front], bad, 5),
+            "a leave direction that is not finite",
+        );
+    }
+    invalid(
+        section_positions(&k, &b, &[top_front], Vec3::ZERO, 5),
+        "a leave direction of no length",
+    );
+    invalid(section_positions(&k, &b, &[], Vec3::Y, 5), "an empty chain");
+    invalid(
+        section_positions(&k, &b, &[top_front, bottom_back], Vec3::Y, 5),
+        "a chain whose edges do not join end to start",
+    );
+}
+
 /// Four open sections up a ladder, the second and fourth drawn back: each of those is turned,
 /// the third (drawn as the first, so as the second once turned) is not. A section square to the
 /// one before, its ends as far from either end, is a tie and is kept.
@@ -605,5 +700,160 @@ fn closed_or_malformed_sections_are_not_turned() {
     assert_eq!(
         open_section_turns(&k, &[open, barely_open]).unwrap(),
         vec![false, false]
+    );
+}
+
+#[test]
+fn outward_frames_read_material_span_at_interior_knot_on_trimmed_face() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    // C1 join at u = 0 between a flat trimmed-away span u in [-1, 0] (z = 0)
+    // and the material span u in [0, 1] (z = x^2 + x^3).
+    let rows = [
+        (-1.0, 0.0),
+        (-2.0 / 3.0, 0.0),
+        (-1.0 / 3.0, 0.0),
+        (0.0, 0.0),
+        (1.0 / 3.0, 0.0),
+        (2.0 / 3.0, 1.0 / 3.0),
+        (1.0, 2.0),
+    ]
+    .into_iter()
+    .map(|(x, z)| [-1.0, 1.0].map(|y| CPoint::new(x, y, z, NOW)).to_vec())
+    .collect();
+    let net = Net::new(
+        rows,
+        3,
+        1,
+        vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let mut k = Kernel::default();
+    let (mut sheet, edge) = positive_u_sheet(&mut k, net);
+    let frames =
+        section_frames_outward(&k, &mut sheet, &[edge], Vec3::new(-1.0, 0.0, 0.0), 3).unwrap();
+    assert_eq!(frames.len(), 3);
+    for f in &frames {
+        assert!(
+            near(f.leave, Vec3::new(-1.0, 0.0, 0.0), 1e-12),
+            "{:?}",
+            f.leave
+        );
+        assert!((f.bend.z - 2.0).abs() < 1e-9, "{:?}", f.bend);
+        assert!(
+            (f.bend_change.z - (-6.0)).abs() < 1e-9,
+            "{:?}",
+            f.bend_change
+        );
+    }
+
+    // C0 fold z = |x| trimmed to u in [0, 1].
+    let fold_rows = [-1.0_f64, 0.0, 1.0]
+        .into_iter()
+        .map(|x| {
+            [-1.0, 1.0]
+                .map(|y| CPoint::new(x, y, x.abs(), NOW))
+                .to_vec()
+        })
+        .collect();
+    let fold_net = Net::new(
+        fold_rows,
+        1,
+        1,
+        vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let (mut fold_sheet, fold_edge) = positive_u_sheet(&mut k, fold_net);
+    let fold_frames = section_frames_outward(
+        &k,
+        &mut fold_sheet,
+        &[fold_edge],
+        Vec3::new(-1.0, 0.0, 0.0),
+        3,
+    )
+    .unwrap();
+    let expected_leave = Vec3::new(-1.0, 0.0, -1.0).unitize().unwrap();
+    assert_eq!(fold_frames.len(), 3);
+    for f in &fold_frames {
+        assert!(near(f.leave, expected_leave, 1e-12), "{:?}", f.leave);
+        assert!(f.bend.length() < 1e-9, "{:?}", f.bend);
+        assert!(f.bend_change.length() < 1e-9, "{:?}", f.bend_change);
+    }
+
+    // Sheared corner: S(u, v) = (u + v, v, f(v)) with f(v) = 0 for v < 0 and
+    // f(v) = v^2 + v^3 for v >= 0, trimmed to [0, 1]^2. At the lower endpoint
+    // (0, 0) of edge u = 0, outward leave = (-1, 1, 0) / sqrt(2) gives du < 0
+    // and dv > 0; endpoint selection must follow the edge's inward tangent
+    // (+v) so it reads the retained v >= 0 span instead of the discarded v < 0 span.
+    let v_pts = [
+        (-1.0, 0.0),
+        (-2.0 / 3.0, 0.0),
+        (-1.0 / 3.0, 0.0),
+        (0.0, 0.0),
+        (1.0 / 3.0, 0.0),
+        (2.0 / 3.0, 1.0 / 3.0),
+        (1.0, 2.0),
+    ];
+    let sheared_rows = [0.0, 1.0]
+        .into_iter()
+        .map(|u| {
+            v_pts
+                .into_iter()
+                .map(|(v, z)| CPoint::new(u + v, v, z, NOW))
+                .collect()
+        })
+        .collect();
+    let sheared_net = Net::new(
+        sheared_rows,
+        1,
+        3,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let (mut sheared_sheet, sheared_edge) = {
+        use solidcore::geom::extent2d::Extent2d;
+        use solidcore::geom::tol::USE_DEFAULT;
+        use solidcore::nurbs::b_spline_surface::BSplineSurface;
+        use solidcore::surface::surface::Surface;
+        use solidcore::topology::brep::{p3::new_brep, sheet::face_on};
+
+        let surface = Surface::from(BSplineSurface::from_nurb(sheared_net, false));
+        let mut sheet = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let trim = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
+        face_on(&mut k, &mut sheet, surface, &trim).unwrap();
+        let edge = pick(&k, &sheet, [0.5, 0.5, 0.375]);
+        (sheet, edge)
+    };
+    let sheared_frames = section_frames_outward(
+        &k,
+        &mut sheared_sheet,
+        &[sheared_edge],
+        Vec3::new(-1.0, 1.0, 0.0),
+        3,
+    )
+    .unwrap();
+    assert_eq!(sheared_frames.len(), 3);
+    let corner = sheared_frames
+        .iter()
+        .find(|f| f.p.distance(Point3::ZERO) < 1e-9)
+        .expect("sheared corner endpoint frame");
+    assert!(
+        near(
+            corner.leave,
+            Vec3::new(-1.0, 1.0, 0.0).unitize().unwrap(),
+            1e-12
+        ),
+        "{:?}",
+        corner.leave
+    );
+    assert!((corner.bend.z - 1.0).abs() < 1e-9, "{:?}", corner.bend);
+    assert!(
+        (corner.bend_change.z - 3.0 / 2.0_f64.sqrt()).abs() < 1e-9,
+        "{:?}",
+        corner.bend_change
     );
 }

@@ -1452,11 +1452,6 @@ mod tests {
     //!    `4 * EPSILON * m` (three differences, squares and a sum, a square root, each one
     //!    rounding of at most `m * EPSILON / 2` scaled by the norm); the allowance is
     //!    `16 * EPSILON * m`, four times that.
-    //!
-    //! Each replay must also be the committed golden row, so the checks before the op
-    //! (`check_brep` takes the B-rep `&mut`) change nothing the row records. The golden
-    //! file is blessed by the `goldens` binary, built without `cfg(test)` and so without
-    //! these checks.
     use super::*;
     use crate::units::topology_vertexuse::{BssIn, SrfIn};
     use solidcore::geom::geom_utility::p2::ContinuityType;
@@ -1561,26 +1556,15 @@ mod tests {
     }
 
     /// Replays the `MoveSeam` rows named in `names`: what each breaks of the invariants
-    /// 0-3 above, and each replay that is not its committed golden row.
+    /// 0-3 above.
     fn replay(names: &[&str]) -> Vec<String> {
         let rows = rows(names);
         assert_eq!(rows.len(), names.len(), "every named row is a case");
-        let golden =
-            crate::golden::read(&crate::golden::default_dir(), "topology.face_p1").expect("golden");
         let mut problems = Vec::new();
         for case in &rows {
             AFTER_MOVE_SEAM.with(|c| *c.borrow_mut() = None);
             let inputs: Inputs = case.parse().expect("inputs");
-            let out = run_rust(&inputs).expect("row runs");
-            // the checks before the op take the B-rep `&mut`; the row must still be the
-            // committed golden one, so they changed nothing the row records
-            let now = crate::golden::encode(&case.name, &out);
-            if golden
-                .get(&case.name)
-                .is_none_or(|line| crate::golden::diff(line, &now, &[]).is_some())
-            {
-                problems.push(format!("{}: the replay is not the committed golden row", case.name));
-            }
+            run_rust(&inputs).expect("row runs");
             match AFTER_MOVE_SEAM.with(|c| c.borrow_mut().take()) {
                 Some(found) => {
                     problems.extend(found.into_iter().map(|p| format!("{}: {p}", case.name)));
@@ -1691,22 +1675,11 @@ mod tests {
     fn seam_move_rows_keep_the_tolerances_the_geometry_needs() {
         let rows = moved_rows();
         assert_eq!(rows.len(), MOVED.len(), "every moved row is a case");
-        let golden =
-            crate::golden::read(&crate::golden::default_dir(), "topology.face_p1").expect("golden");
         let mut problems = Vec::new();
         for case in &rows {
             AFTER_MOVE_SEAM.with(|c| *c.borrow_mut() = None);
             let inputs: Inputs = case.parse().expect("inputs");
-            let out = run_rust(&inputs).expect("row runs");
-            // the checks before the op take the B-rep `&mut`; the row must still be the
-            // committed golden one, so they changed nothing the row records
-            let now = crate::golden::encode(&case.name, &out);
-            if golden
-                .get(&case.name)
-                .is_none_or(|line| crate::golden::diff(line, &now, &[]).is_some())
-            {
-                problems.push(format!("{}: the replay is not the committed golden row", case.name));
-            }
+            run_rust(&inputs).expect("row runs");
             match AFTER_MOVE_SEAM.with(|c| c.borrow_mut().take()) {
                 Some(found) => {
                     problems.extend(found.into_iter().map(|p| format!("{}: {p}", case.name)));

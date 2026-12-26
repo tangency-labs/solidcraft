@@ -82,9 +82,15 @@ pub(crate) fn pieces_of(operand: usize, edges: impl IntoIterator<Item = usize>) 
 /// kept or re-made ([`pieces_of`]). Every other edge separates two faces that met nowhere before,
 /// so it comes from their meeting ([`meeting`]); an operation with no operands (a body built
 /// from a sketch) makes every face and edge new, so its edges have no origins.
-pub(crate) fn of_faces(result: &Brep, operands: usize, mut faces: Vec<FaceProv>, edges: &[Vec<EdgeOrigin>]) -> History {
+pub(crate) fn of_faces(result: &Brep, operands: usize, faces: Vec<FaceProv>, edges: &[Vec<EdgeOrigin>]) -> History {
+    of_faces_between(edge_faces(result), operands, faces, edges)
+}
+
+/// [`of_faces`], given the faces each result edge separates (`between`, by result edge index)
+/// rather than the result's record.
+fn of_faces_between(between: Vec<Vec<usize>>, operands: usize, mut faces: Vec<FaceProv>, edges: &[Vec<EdgeOrigin>]) -> History {
     mark_shared_split(&mut faces);
-    let edges = edge_faces(result)
+    let edges = between
         .into_iter()
         .enumerate()
         .map(|(i, between)| {
@@ -101,9 +107,15 @@ pub(crate) fn of_faces(result: &Brep, operands: usize, mut faces: Vec<FaceProv>,
 
 /// `body`, made from operands with these face and edge `counts`, with the history [`of_faces`]
 /// gives (none where the faces could not be followed, `None`, or the history does not describe
-/// the body: an operation whose history could not be recorded still gives its result).
+/// the body: an operation whose history could not be recorded still gives its result). The faces
+/// each edge separates come from the body's topology ([`Body::topology`]): its record's, or for a
+/// body another kernel holds, what its kernel gives, so no record of it is made.
 pub(crate) fn attach(body: Body, counts: &[(usize, usize)], faces: Option<Vec<FaceProv>>, edges: &[Vec<EdgeOrigin>]) -> Body {
-    let history = faces.map(|faces| of_faces(body.kernel_record(), counts.len(), faces, edges));
+    let history = faces.map(|faces| {
+        let topology = body.topology();
+        let between = (0..topology.edge_count()).map(|e| topology.edge_faces(e)).collect();
+        of_faces_between(between, counts.len(), faces, edges)
+    });
     body.with_checked_history(history, counts)
 }
 

@@ -38,10 +38,10 @@ pub use solidcore_tess::ray;
 /// The record's geometry evaluated: curve and surface evaluation, exact NURBS forms, normal sections.
 pub use solidcraft_kernel_services::brep;
 pub use solidcraft_kernel_services::form_cage;
+pub use solidcraft_kernel_services::form_clearance;
 pub use solidcraft_kernel_services::form_curves;
 pub use solidcraft_kernel_services::form_fill;
 pub use solidcraft_kernel_services::form_match;
-pub use solidcraft_kernel_services::form_pipe;
 pub use solidcraft_kernel_services::form_subdivision;
 pub use solidcraft_kernel_services::forms_view_queries;
 pub use solidcraft_kernel_services::ordered_solve;
@@ -60,4 +60,7 @@ pub mod tess {
     pub use solidcore_tess::mesh;
     pub use solidcore_tess::plan;
     pub use solidcore_tess::simplify;
+    /// The plan evaluator's glue: a plan's mesh ([`EvaluateMesh`]) and the evaluator's partials
+    /// (the kernel services' `plan_glue`).
+    pub use solidcraft_kernel_services::plan_glue::{EvaluateMesh, partials};
 }

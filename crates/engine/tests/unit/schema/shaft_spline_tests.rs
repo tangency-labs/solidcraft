@@ -4,7 +4,6 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{ShaftSplineAdded, ShaftSplineParams};
-use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -145,7 +144,7 @@ fn the_reply_matches_its_schema() {
     let r = s.execute("shaft_spline.insert", &with(straight(), json!({"lenght": 3}))).unwrap();
     assert!(conforms(schema, schema, &r) && r.get("param_warnings").is_some(), "{r}");
     // A spline cut into a picked shaft: the shaft changes, nothing is made.
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.cylinder", &json!({"radius": 14, "height": 60, "body_name": "Shaft"})).unwrap();
     let r = s.execute("shaft_spline.insert", &with(straight(), json!({"shaft_face": [14, 0, 55]}))).unwrap();
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");

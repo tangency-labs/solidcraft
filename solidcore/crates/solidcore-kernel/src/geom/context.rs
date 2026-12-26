@@ -457,6 +457,14 @@ impl Drop for MetadataCheckpoint {
     }
 }
 
+/// The observer calls held back for one candidate edit ([`Context::open_candidate`]); a scope
+/// dropped without [`Context::close_candidate`] leaves its calls held in the context.
+#[must_use]
+pub(crate) struct CandidateScope {
+    outer: Option<Vec<CallbackEvent>>,
+    checkpoint: Option<MetadataCheckpoint>,
+}
+
 /// Restores only the optional relay after all inner notification leases restore.
 struct MetadataRelayScope<'a> {
     kernel: &'a mut Kernel,
@@ -837,6 +845,12 @@ impl Context {
         Self::with_lent_notifications(k, k.context.metadata_copy(), action)
     }
 
+    /// Whether a crate edit has the callbacks and identity domain on loan
+    /// ([`Context::lend_notify`]): another lend is refused until it ends.
+    pub(crate) const fn notify_is_lent(&self) -> bool {
+        self.identities.lent
+    }
+
     /// Lend the callbacks to the given stand-in, returning them on unwind as well.
     pub(crate) fn with_lent_notifications<T>(
         k: &mut Kernel,
@@ -1033,6 +1047,17 @@ impl Context {
         self.sys_notify_callback = callback;
     }
 
+    /// Whether any notify observer (`user_notify_callback`, `sys_notify_callback`,
+    /// `metadata_relay`, or a pending candidate notification buffer) would observe a call
+    /// to [`Context::notify_observers`].
+    #[must_use]
+    pub(crate) const fn has_notify_observers(&self) -> bool {
+        self.user_notify_callback.is_some()
+            || self.sys_notify_callback.is_some()
+            || self.metadata_relay.is_some()
+            || self.pending_notifications.is_some()
+    }
+
     pub(super) fn notify_observers(&mut self, event: CallbackEvent) {
         if let Some(relay) = &self.metadata_relay {
             relay.record(&event);
@@ -1051,6 +1076,33 @@ impl Context {
         }
         if let Some(system) = self.sys_notify_callback_mut() {
             event.send(system, 1);
+        }
+    }
+
+    /// Starts holding back this context's observer calls for one candidate edit that may still
+    /// be refused after it ran (a heal's trial edit, rolled back by a snapshot): the calls wait
+    /// until [`Context::close_candidate`] delivers them for a kept candidate or drops them for
+    /// a refused one ([`Context::with_committed_notifications`] for a caller that holds this
+    /// context only through the edit's notification environment).
+    pub(crate) fn open_candidate(&mut self) -> CandidateScope {
+        CandidateScope {
+            outer: self.pending_notifications.replace(Vec::new()),
+            checkpoint: self.metadata_relay.clone().map(MetadataCheckpoint::new),
+        }
+    }
+
+    /// Ends `scope` ([`Context::open_candidate`]): with `keep`, its observer calls are
+    /// delivered in order (or passed to the enclosing scope); without, they are dropped.
+    pub(crate) fn close_candidate(&mut self, scope: CandidateScope, keep: bool) {
+        let CandidateScope { outer, checkpoint } = scope;
+        let events = std::mem::replace(&mut self.pending_notifications, outer);
+        if keep {
+            for event in events.into_iter().flatten() {
+                self.deliver_observers(event);
+            }
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.commit();
+            }
         }
     }
 

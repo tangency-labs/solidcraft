@@ -24,6 +24,7 @@ fn schemas_and_the_key_check_agree() {
             "distance2",
             "exact_regions",
             "name",
+            "omit_construction",
             "participants",
             "profiles",
             "sketch",
@@ -48,6 +49,7 @@ fn schemas_and_the_key_check_agree() {
             "exact_regions",
             "faced",
             "name",
+            "omit_construction",
             "participants",
             "profiles",
             "sketch",
@@ -205,7 +207,7 @@ fn the_check_takes_what_the_schema_allows() {
 /// one profile), a line `side` from [12, 0] to [12, 6] beside it, and a line `spine` along the Y
 /// axis to revolve about.
 fn profile_sketch() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (id, p) in [
         ("sketch.create", json!({"plane": "XY", "name": "Profile"})),
         ("sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 6]})),

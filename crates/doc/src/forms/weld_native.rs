@@ -41,10 +41,7 @@ impl PreparedRefinedWeld {
     /// unchanged producers. This check binds the history indices to the
     /// actual native operands, including the canonical ordering.
     pub fn matches_operands(&self, operands: [&kernel::Body; 2]) -> bool {
-        self.operands
-            .iter()
-            .zip(operands)
-            .all(|(expected, actual)| !actual.is_mesh() && (expected.same(actual) || expected.record() == actual.record()))
+        self.operands.iter().zip(operands).all(|(expected, actual)| !actual.is_mesh() && expected.same_content(actual))
     }
 }
 
@@ -190,7 +187,7 @@ impl<'a> Rim<'a> {
             }
             let [a, b] = topology.edge_vertices(id).ok_or_else(|| invalid("missing native Weld edge"))?;
             let ends = [point(a)?, point(b)?];
-            let [forward, backward] = kernel::form_curves::endpoint_directions(ends, targets, MAP_TOLERANCE);
+            let [forward, backward] = kernel::form_maths::endpoint_directions(ends, targets, MAP_TOLERANCE);
             if !forward && !backward {
                 continue;
             }

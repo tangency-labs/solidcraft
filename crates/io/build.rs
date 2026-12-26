@@ -53,6 +53,7 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "derive",
     "doc",
     "format",
+    "image-orientation",
     "feature-cam",
     "feature-cell-grid",
     "feature-drawing",
@@ -62,9 +63,11 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "feature-holes",
     "feature-mesh-fit",
     "feature-plastic",
+    "feature-route",
     "feature-shaft-spline",
     "feature-sheet-metal",
     "feature-weld",
+    "weld-curved",
 ];
 /// The other files the saved model depends on, relative to the workspace root.
 pub(crate) const EVALUATION_FILES: &[&str] = &["crates/io/build.rs", "crates/io/src/design/native_cache.rs", ".cargo/config.toml"];

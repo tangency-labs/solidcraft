@@ -41,7 +41,7 @@ impl Drop for TempFolder {
 const BLOCK: f64 = 40.0 * 30.0 * 10.0;
 
 fn block() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
     s
 }
@@ -119,7 +119,7 @@ fn undo_takes_the_cut_away_and_a_saved_design_keeps_it() {
     let dir = TempFolder::new("solidcraft-vertex-chamfer");
     let path = dir.0.join("corners.sc");
     run(&mut s, "file.save_as", json!({"path": path}));
-    let mut back = Session::default();
+    let mut back = crate::session();
     run(&mut back, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut back), cut) < 1e-9);
     let kinds = |s: &Session| s.doc.features.iter().map(|f| f.kind.clone()).collect::<Vec<_>>();
@@ -134,9 +134,9 @@ fn what_cannot_be_cut_is_refused_and_leaves_the_block() {
     let refused = |s: &mut Session, p: Value| s.execute("solid.vertex_chamfer", &p).unwrap_err().to_string();
     for (p, why) in [
         (json!({"vertices": [[20, 15, 5]], "distance": 1}), "no vertex"),
-        (json!({"vertices": [[0, 0, 0]], "distance": 10}), "reaches the end"),
+        (json!({"vertices": [[0, 0, 0]], "distance": 11}), "longer than"),
         (json!({"vertices": [[0, 0, 0], [0, 0, 0]], "distance": 1}), "twice"),
-        (json!({"vertices": [[0, 0, 0], [40, 0, 0]], "distance": 20, "distance2": 1, "distance3": 1}), "meet on the edge"),
+        (json!({"vertices": [[0, 0, 0], [40, 0, 0]], "distance": 21, "distance2": 1, "distance3": 1}), "overlap on the edge"),
         // Refused by the contract or the handler, whichever reads it first.
         (json!({"vertices": [[0, 0, 0]], "distance": 0}), ""),
         (json!({"vertices": [[0, 0, 0]], "distance": -1}), ""),
@@ -164,4 +164,14 @@ fn non_string_body_is_refused_even_with_param_check_off() {
         assert!(err.contains("`body` must be a body name"), "{bad_body}: {err}");
     }
     assert!(rel(volume(&mut s), BLOCK) < 1e-12);
+}
+
+#[test]
+fn distance_equal_to_edge_length_cuts_to_far_vertex() {
+    // #32077: a 60 x 40 x 25 block with d = [6, 4, 25] at [60, 40, 25] removes 6 * 4 * 25 / 6 = 100.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "body_name": "A"}));
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[60, 40, 25]], "distance": 6, "distance2": 4, "distance3": 25, "body": "A"}));
+    assert!(rel(volume(&mut s), 60.0 * 40.0 * 25.0 - 100.0) < 1e-9, "{}", volume(&mut s));
+    assert_eq!(s.model.state().body("A").unwrap().body.face_count(), 7);
 }

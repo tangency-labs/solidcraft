@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.drawing_note.wrap": "Wrap width",
+    "ui.drawing_note.wrap_none": "None",
+    "ui.drawing_note.wrap_range": "A wrap width is a number of millimeters from 1 to 5000, or empty for no wrapping."
+  },
+  "ar": {
+    "ui.drawing_note.wrap": "عرض الالتفاف",
+    "ui.drawing_note.wrap_none": "بلا",
+    "ui.drawing_note.wrap_range": "عرض الالتفاف عدد من المليمترات من 1 إلى 5000، أو اتركه فارغًا لعدم الالتفاف."
+  },
+  "de": {
+    "ui.drawing_note.wrap": "Umbruchbreite",
+    "ui.drawing_note.wrap_none": "Keine",
+    "ui.drawing_note.wrap_range": "Die Umbruchbreite ist eine Zahl in Millimetern von 1 bis 5000, oder leer für keinen Umbruch."
+  },
+  "he": {
+    "ui.drawing_note.wrap": "רוחב גלישה",
+    "ui.drawing_note.wrap_none": "ללא",
+    "ui.drawing_note.wrap_range": "רוחב הגלישה הוא מספר מילימטרים בין 1 ל-5000, או ריק ללא גלישה."
+  },
+  "ja": {
+    "ui.drawing_note.wrap": "折り返し幅",
+    "ui.drawing_note.wrap_none": "なし",
+    "ui.drawing_note.wrap_range": "折り返し幅は 1～5000 mm の数値です。折り返さない場合は空欄にします。"
+  },
+  "ko": {
+    "ui.drawing_note.wrap": "줄 바꿈 너비",
+    "ui.drawing_note.wrap_none": "없음",
+    "ui.drawing_note.wrap_range": "줄 바꿈 너비는 1~5000 mm 사이의 숫자이며, 줄을 바꾸지 않으려면 비워 둡니다."
+  },
+  "vi": {
+    "ui.drawing_note.wrap": "Chiều rộng ngắt dòng",
+    "ui.drawing_note.wrap_none": "Không",
+    "ui.drawing_note.wrap_range": "Chiều rộng ngắt dòng là một số milimét từ 1 đến 5000, hoặc để trống để không ngắt dòng."
+  },
+  "zh": {
+    "ui.drawing_note.wrap": "换行宽度",
+    "ui.drawing_note.wrap_none": "无",
+    "ui.drawing_note.wrap_range": "换行宽度为 1 到 5000 毫米之间的数字，留空则不换行。"
+  }
+}

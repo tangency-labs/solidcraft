@@ -19,8 +19,9 @@
 //!   to the axis (a cylinder), any line (a cone), a circle (a torus).
 //!
 //! The first candidate, in that order, that holds every sample within the screening tolerance
-//! names the kind. Where the form has that kind's standard structure (rational quadratic
-//! circles), [`AnalyticSupport::derive`] reads the exact numbers and frame off its control
+//! with numbers within [`NUMBERS_REL`] of the form's size names the kind. Where the form has
+//! that kind's standard structure (rational quadratic circles), [`AnalyticSupport::derive`]
+//! reads the exact numbers and frame off its control
 //! points; otherwise the fitted numbers stand. Either is then proved on the form: [`lies_on`]
 //! (the form is the shape to the rounding of its stored points, `exact`), or, failing that,
 //! every point of a grid of at least four samples per control point and direction within the
@@ -32,6 +33,7 @@
 //! |----------------------|----------|
 //! | [`analytic_of`]      | (none)   |
 //! | [`analytic_of_form`] | (none)   |
+//! | [`revolved_arc_of`]  | (none)   |
 //! | [`Recognised`]       | (none)   |
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
@@ -108,6 +110,19 @@ const GRID: usize = 12;
 /// and the fitted numbers are that close, far inside this.
 const SCREEN_REL: f64 = 1e-9;
 
+/// The largest multiple of the form's size a fitted number may be (#30527). A number past it
+/// has an ulp of its own above the smallest screening tolerance (`SCREEN_REL * size`): the
+/// rounding of the number alone then exceeds what a candidate must hold every sample to, so
+/// it can hold them only through the cancellation of its equation, not geometry — a cubic
+/// Bezier profile extruded and turned about an axis came back an exact torus of major radius
+/// 1.4e17 and minor radius 6.1e18 on a 100 mm patch, and a loft wall a cylinder of radius
+/// 1.6e19. A least-squares fit of such numbers is ill-conditioned: the meridian or normal
+/// data is degenerate enough for the solution to run away, and the cancellation in the
+/// implicit equation (which grows with the fourth power of a torus's radii) swallows the
+/// residual. The limit is `2^52 * SCREEN_REL` (~4.5e6), rounded down to 1e6; a comparison
+/// with it is false for NaN and infinite, which a run-away fit also produces.
+const NUMBERS_REL: f64 = 1e6;
+
 /// The analytic surface `s` is within `tol`: its own kind and numbers when it is a plane,
 /// cylinder, cone, sphere or torus, else the one its NURBS form is ([`analytic_of_form`]).
 /// `None` for a surface of no such shape, or with no NURBS form.
@@ -168,6 +183,40 @@ pub fn analytic_of_form(k: &Kernel, form: &BSplineSurface, tol: f64) -> Result<O
         }));
     }
     Ok(None)
+}
+
+/// The circle arc revolved about an axis that the NURBS form of `s` is, every sample of a dense grid
+/// within `tol` (at least [`SCREEN_REL`] of its size), as the torus its tube is. `major` is signed: negative
+/// where the arc's centre is past the axis, as a barrel's is, whose wall is the inner part of a
+/// torus that runs through itself. [`analytic_of`] names no such torus, and only its caller knows
+/// that `major` may be negative here. `None` for any other surface, a sphere included (its axis
+/// can't be read off it).
+///
+/// # Errors
+///
+/// Those of making the form and of evaluating it.
+pub fn revolved_arc_of(k: &Kernel, s: &Surface, tol: f64) -> Result<Option<Implicit>> {
+    if let Some(a @ Implicit::Torus { .. }) = AnalyticSupport::of(s).map(|a| a.implicit()) {
+        return Ok(Some(a));
+    }
+    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
+        return Ok(None);
+    };
+    let Some(samples) = Samples::of(k, &form)? else {
+        return Ok(None);
+    };
+    let tol = tol.max(SCREEN_REL * samples.size);
+    let fits = |a: &Implicit| samples.sane(a) && samples.holds(a, tol);
+    if samples.sphere()?.is_some_and(|a| fits(&a)) {
+        return Ok(None);
+    }
+    let Some((origin, axis)) = samples.axis()? else {
+        return Ok(None);
+    };
+    let Some(arc) = samples.revolved_circle(origin, axis)?.filter(fits) else {
+        return Ok(None);
+    };
+    Ok(within(&form, &arc, tol)?.then_some(arc))
 }
 
 /// Whether every point of a grid of at least four samples per control point (and [`GRID`])
@@ -263,10 +312,29 @@ impl Samples {
         self.points.iter().all(|p| at_most(a.distance(*p), tol))
     }
 
+    /// Whether `a`'s numbers are within [`NUMBERS_REL`] of the samples' scale (see the
+    /// constant's derivation): a plane's origin is a sample point, the rest are a centre or
+    /// axis point measured from the samples' centroid, and the radii.
+    fn sane(&self, a: &Implicit) -> bool {
+        let d = NUMBERS_REL * self.size;
+        let near = |p: Vec3| (p - self.centroid).length() <= d;
+        match a {
+            Implicit::Plane { .. } => true,
+            Implicit::Sphere { centre, radius } => near(*centre) && *radius <= d,
+            Implicit::Cone { origin, radius, .. } => near(*origin) && *radius <= d,
+            Implicit::Torus {
+                centre,
+                major,
+                minor,
+                ..
+            } => near(*centre) && major.abs() <= d && *minor <= d,
+        }
+    }
+
     /// The first of a plane, sphere, cylinder, cone or torus that holds every sample within
-    /// `tol`.
+    /// `tol` and whose numbers are within [`NUMBERS_REL`] of the samples' scale.
     fn fit(&self, tol: f64) -> Result<Option<Implicit>> {
-        let fits = |a: Implicit| self.holds(&a, tol).then_some(a);
+        let fits = |a: Implicit| (self.sane(&a) && self.holds(&a, tol)).then_some(a);
         if let Some(a) = self.plane().and_then(fits) {
             return Ok(Some(a));
         }
@@ -397,12 +465,27 @@ impl Samples {
                 tan_angle: at(&x, 1),
             });
         }
-        // a torus: the meridian circle (h - h0)^2 + (rho - R)^2 = r^2, linear as
+        // a torus, its tube's centre on the meridian's own side of the axis
+        if let Some(torus) = self.revolved_circle(origin, axis)? {
+            if matches!(torus, Implicit::Torus { major, .. } if major > 0.0) {
+                out.push(torus);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The circle that fits the samples' meridian points about the axis through `origin` along the
+    /// unit `axis` best, as a torus: `major` negative where its centre is past the axis.
+    fn revolved_circle(&self, origin: Vec3, axis: Vec3) -> Result<Option<Implicit>> {
+        let s = 1.0 / self.size;
+        // the meridian circle (h - h0)^2 + (rho - R)^2 = r^2, linear as
         // h^2 + rho^2 = 2 h0 h + 2 R rho + c
         let mut m = [0.0_f64; 9];
         let mut rhs = [0.0_f64; 3];
-        for &(h, rho) in &meridian {
-            let (h, rho) = (h * s, rho * s);
+        for p in &self.points {
+            let d = *p - origin;
+            let h = d.dot(axis);
+            let (h, rho) = (h * s, (d - axis * h).length() * s);
             let row = [2.0 * h, 2.0 * rho, 1.0];
             for r in 0..3 {
                 for c in 0..3 {
@@ -415,19 +498,17 @@ impl Samples {
                 }
             }
         }
-        if let Some(x) = solve(3, &m, &rhs)? {
-            let (h0, major, c) = (at(&x, 0), at(&x, 1), at(&x, 2));
-            let minor = (c + h0 * h0 + major * major).sqrt();
-            if major > 0.0 && minor.is_finite() && minor > 0.0 {
-                out.push(Implicit::Torus {
-                    centre: origin + axis * (h0 * self.size),
-                    axis,
-                    major: major * self.size,
-                    minor: minor * self.size,
-                });
-            }
-        }
-        Ok(out)
+        let Some(x) = solve(3, &m, &rhs)? else {
+            return Ok(None);
+        };
+        let (h0, major, c) = (at(&x, 0), at(&x, 1), at(&x, 2));
+        let minor = (c + h0 * h0 + major * major).sqrt();
+        Ok((minor.is_finite() && minor > 0.0).then(|| Implicit::Torus {
+            centre: origin + axis * (h0 * self.size),
+            axis,
+            major: major * self.size,
+            minor: minor * self.size,
+        }))
     }
 }
 

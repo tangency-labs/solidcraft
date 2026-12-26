@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use serde_json::Value;
@@ -17,7 +18,7 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
 /// A circle `C` (radius 10, curve `c`), a square `Q` (side 10, curves `a`…`d`) on XY, and a
 /// path `P`: a line 40 up the Z axis (`up`).
 fn setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
     run(&mut s, "sketch.finish", json!({}));
@@ -72,7 +73,7 @@ fn scaled_sweep_is_a_frustum() {
     assert!((a - lateral).abs() < 2e-3 * lateral, "sheet {a} vs {lateral}");
     // The options are saved with the feature and evaluate the same when reopened.
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    let reopened = Session::new(doc);
+    let reopened = crate::session_new(doc);
     let again = measure(&reopened, "Frustum");
     assert!((again.volume - m.volume).abs() < 1e-9 * volume);
 }
@@ -93,7 +94,7 @@ fn sweep_path_across_sketches() {
     let m = measure(&s, "Across");
     assert!((m.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", m.volume);
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    let reopened = Session::new(doc);
+    let reopened = crate::session_new(doc);
     let again = measure(&reopened, "Across");
     assert!((again.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", again.volume);
 }
@@ -189,7 +190,7 @@ fn hostile_sweep_options_are_refused() {
 /// path: a 10 mm square face swept up a 40 mm line is a 10 x 10 x 40 column standing on it.
 #[test]
 fn a_sweep_from_a_body_face_sweeps_the_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
     // The XZ sketch's y runs down world Z: the line starts at the top face's centre.
@@ -219,7 +220,7 @@ fn a_sweep_from_a_body_face_sweeps_the_face() {
 /// design is left as it was.
 #[test]
 fn a_sweep_refuses_a_face_it_cannot_sweep() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
     run(&mut s, "sketch.line", json!({"points": [[0, -10], [0, -50]], "ids": ["up"]}));
@@ -245,7 +246,7 @@ fn a_sweep_refuses_a_face_it_cannot_sweep() {
 /// projects references as construction, or the sketch would have no profile to sweep.
 #[test]
 fn a_sweep_from_a_body_face_works_with_construction_projections() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.project_construction = true;
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
@@ -266,7 +267,7 @@ fn a_sweep_from_a_body_face_works_with_construction_projections() {
 /// sideways, instead of standing off it by the half line the path's start lies away.
 #[test]
 fn a_sweep_round_a_closed_path_starts_where_the_profile_is() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
     run(&mut s, "sketch.line", json!({"points": [[-22, -20], [22, -20]], "infer": false, "ids": ["l1"]}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [22, -12], "start": [22, -20], "end": [30, -12], "id": "a1"}));
@@ -298,7 +299,7 @@ fn a_sweep_round_a_closed_path_starts_where_the_profile_is() {
 /// 4 x 3 profile at the middle of one of them, square to it, swept round the whole loop.
 #[test]
 fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // A rounded rectangle 60 x 40, corners r8, extruded 10: its top face is a closed loop of
     // eight edges, smooth all round.
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Loop"}));
@@ -351,6 +352,7 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// tangency-labs/solidcore#3450: a closed edge path begun at a profile that stands where two of
 /// the edge's exact pieces meet is begun at that joint, not a hair beside it. An extruded circle's
 /// rim (r60 at z30) is four quarter turns from (60, 0); a 12 x 24 rectangle on its rim at 90°,
@@ -364,12 +366,12 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
 #[test]
 fn a_sweep_round_a_circle_edge_begun_at_a_joint_of_its_pieces_builds() {
     for scale in [1.0f64, 10.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 60.0 * scale}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Disc", "distance": 30.0 * scale, "operation": "new", "body_name": "Can"}));
-        let want = 2.0 * PI * 54.0 * 288.0 * scale.powi(3);
+        let want = 2.0 * PI * 54.0 * 288.0 * scale.det_powi(3);
         let near = 2.0 * PI * 60.0 * scale * 1e-6;
         // The issue's profile on YZ (at 90°, its side as the issue draws it), then the same
         // rectangle at 180° and 270°: the plane's direction from the axis, and whether its side
@@ -421,7 +423,7 @@ fn a_sweep_round_a_circle_edge_begun_at_a_joint_of_its_pieces_builds() {
 /// (20, 0), (10, 0), (0, 0) and on along the line to (-15, 0): a 35 long bar.
 #[test]
 fn a_path_turns_a_spline_of_several_pieces_round_whole() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 0], [20, 0]], "ids": ["s1"]}));
     run(&mut s, "sketch.line", json!({"points": [[-15, 0], [0, 0]], "infer": false, "ids": ["l1"]}));
@@ -441,7 +443,7 @@ fn a_path_turns_a_spline_of_several_pieces_round_whole() {
 /// sweep and what follows it keep working.
 #[test]
 fn renaming_the_path_body_keeps_a_sweep_along_its_edges() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
     run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [30, 20]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -463,11 +465,158 @@ fn renaming_the_path_body_keeps_a_sweep_along_its_edges() {
     assert!((measure(&s, "Rib").volume - before).abs() < 1e-6 * before);
 }
 
+/// Whether body `name` is a surface body, and whether it is a closed solid.
+fn kind(s: &Session, name: &str) -> (bool, bool) {
+    let st = s.world_state().unwrap();
+    let b = st.body(name).unwrap();
+    (b.is_surface(), b.is_closed())
+}
+
+/// #36288: a 2 mm square ring swept along a cylinder's top edge (radius 10) closes, and stays a
+/// surface body as it does along a sketch's circle: its walls are the cylinders of radius 11 and
+/// 9, 2 high, and two annuli between them, 2π·(11 + 9)·2 + 2·π(11² − 9²) = 160π mm². A cut with
+/// it asks for Stitch, which makes the solid, π(11² − 9²)·2 = 80π mm³. `stays_surface: false`
+/// makes that solid at once.
+#[test]
+fn a_closed_surface_sweep_along_an_edge_stays_a_surface() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "body_name": "Cyl"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Prof"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [9, -21], "p1": [11, -19]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ring = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    for (name, stays) in [("Default", None), ("Asked", Some(true)), ("Solid", Some(false))] {
+        let mut p = ring.clone();
+        p["body_name"] = json!(name);
+        if let Some(stays) = stays {
+            p["stays_surface"] = json!(stays);
+        }
+        run(&mut s, "surface.sweep", p);
+        let solid = stays == Some(false);
+        assert_eq!(kind(&s, name), (!solid, solid), "{name}");
+        let area = measure(&s, name).area;
+        assert!((area - 160.0 * PI).abs() < 160.0 * PI * 1e-6, "{name}: {area}");
+    }
+    // A design this build saves keeps what each sweep was asked for when it opens again. A sweep
+    // 0.69.0 adds to that design says `stays_surface` without `edge_path_stays` (the file keeps
+    // its newer format number), and is the solid 0.69.0 showed.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for (asked_as_0_69_0, asked) in [(false, (true, false)), (true, (false, true))] {
+        if asked_as_0_69_0 {
+            let of_asked = |f: &&mut Value| f["body_names"].as_array().is_some_and(|n| n.contains(&json!("Asked")));
+            let f = saved["features"].as_array_mut().unwrap().iter_mut().find(of_asked).unwrap();
+            assert_eq!(f.as_object_mut().unwrap().remove("edge_path_stays"), Some(json!(true)));
+            assert_eq!(f["stays_surface"], true);
+        }
+        let again = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        for (name, want) in [("Default", (true, false)), ("Asked", asked), ("Solid", (false, true))] {
+            assert_eq!(kind(&again, name), want, "{name} reopened, as 0.69.0 adds it: {asked_as_0_69_0}");
+        }
+    }
+    let volume = measure(&s, "Solid").volume;
+    assert!((volume - 80.0 * PI).abs() < 80.0 * PI * 1e-6, "{volume}");
+    let err = s.execute("solid.combine", &json!({"target": "Cyl", "tools": ["Default"], "operation": "cut"})).unwrap_err().to_string();
+    assert!(err.contains("Default is a surface body: Stitch it into a solid first."), "{err}");
+    run(&mut s, "surface.stitch", json!({"bodies": ["Default"]}));
+    assert_eq!(kind(&s, "Default"), (false, true));
+    let volume = measure(&s, "Default").volume;
+    assert!((volume - 80.0 * PI).abs() < 80.0 * PI * 1e-6, "{volume}");
+}
+
+/// `edge-path-closed-sweep-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the ring
+/// above, saved with `stays_surface: true` but built as a solid (#36288), then cut from the
+/// cylinder with the ring kept. It keeps that solid, 80π mm³, and the cut after it: the groove
+/// takes the part of the ring inside the cylinder (radius 9 to 10, 1 high), leaving
+/// π·10²·20 − π(10² − 9²)·1 = 1981π mm³. Nothing is said to have come out differently, a rebuild
+/// from the timeline alone gives the same, and a redefine keeps the solid. Asked to stay a
+/// surface, the sweep does, and the cut says what to do.
+#[test]
+fn a_closed_sweep_along_an_edge_saved_by_0_69_0_keeps_its_solid() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edge-path-closed-sweep-0.69.0.sc");
+    let check = |s: &Session, when: &str| {
+        assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_none_or(|r| r.error.is_none())), "{when}: a feature fails");
+        assert_eq!(kind(s, "Ring"), (false, true), "{when}");
+        for (name, want) in [("Ring", 80.0 * PI), ("Cyl", 1981.0 * PI)] {
+            let got = measure(s, name).volume;
+            assert!((got - want).abs() < want * 1e-6, "{when}: {name} {got} vs {want}");
+        }
+    };
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path}));
+    check(&s, "opened");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    check(&s, "rechecked");
+    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "rebuilt from the timeline");
+    let ring = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": ring}));
+    check(&s, "redefined");
+    let mut asked = ring;
+    asked["stays_surface"] = json!(true);
+    let answer = s.execute("timeline.redefine", &json!({"feature": "RingSweep", "command": "surface.sweep", "params": asked}));
+    let cut = s.doc.features.iter().find(|f| f.name == "Groove").unwrap().id;
+    let error = match answer {
+        Ok(_) => {
+            assert_eq!(kind(&s, "Ring"), (true, false), "asked to stay a surface");
+            s.model.result(cut).unwrap().error.clone().unwrap_or_default()
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(error.contains("Ring is a surface body: Stitch it into a solid first."), "{error}");
+}
+
+/// The same 0.69.0 design, its sweep moved onto a sketch's circle of radius 10 at the same
+/// height: along a sketch's curves the saved `stays_surface: true` was always followed, so the
+/// ring is a surface body, as 0.69.0 makes it, of the same 160π mm². Redefined along the edge
+/// first, with no setting or a null one, it keeps its solid and the setting it follows later.
+#[test]
+fn a_sweep_along_an_edge_saved_by_0_69_0_moved_onto_a_sketch_follows_its_setting() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edge-path-closed-sweep-0.69.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.delete", json!({"feature": "Groove"}));
+    run(&mut s, "timeline.delete", json!({"feature": "RingSweep"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The sweep again as 0.69.0 saved it, now after the sketch it moves onto.
+    let ring = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]], "name": "RingSweep", "body_name": "Ring"});
+    run(&mut s, "surface.sweep", ring);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let f = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    assert_eq!(f.as_object_mut().unwrap().remove("edge_path_stays"), Some(json!(true)));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert_eq!(kind(&s, "Ring"), (false, true));
+    let along = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    let mut null = along.clone();
+    null["stays_surface"] = Value::Null;
+    for params in [along, null] {
+        run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": params.clone()}));
+        assert_eq!(kind(&s, "Ring"), (false, true), "{params}");
+        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let sweep = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "RingSweep").unwrap();
+        assert_eq!((&sweep["stays_surface"], sweep.get("edge_path_stays")), (&json!(true), None), "{params}");
+    }
+    let onto = json!({"sketch": "Prof", "path_sketch": "Path", "path": ["c"]});
+    run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": onto}));
+    assert_eq!(kind(&s, "Ring"), (true, false));
+    let area = measure(&s, "Ring").area;
+    assert!((area - 160.0 * PI).abs() < 160.0 * PI * 1e-6, "{area}");
+    // A redefine keeps what the feature is now: moved back onto the edge, a surface body.
+    let back = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
+    run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": back}));
+    assert_eq!(kind(&s, "Ring"), (true, false));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let sweep = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "RingSweep").unwrap();
+    assert_eq!((&sweep["path_body"], sweep.get("edge_path_stays")), (&json!("Cyl"), Some(&json!(true))), "{sweep}");
+}
+
 /// A 40 x 30 x 10 block with an elliptical hole through it (half-axes 12 along X and 5 along Y,
 /// so the hole's rim bends with radius 5² / 12 ≈ 2.08 at the ends of its long axis) and a circle
 /// of `radius` square to the hole's top rim where it crosses the YZ plane, at (0, 5, 10).
 fn holed_block(radius: f64) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-20, -15, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
     run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [12, 0], "minor_radius": 5, "axes": false}));
@@ -500,7 +649,11 @@ fn a_circle_wider_than_a_rims_tightest_bend_cuts_round_it() {
         let mut s = holed_block(radius);
         assert!((measure(&s, "Block").volume - whole).abs() < 1e-6 * whole);
         rim_sweep(&mut s, "cut").unwrap_or_else(|e| panic!("radius {radius}: {e}"));
-        assert_eq!(solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Block").unwrap().body).unwrap(), None, "radius {radius}");
+        assert_eq!(
+            solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Block").unwrap().body).unwrap(),
+            solidcraft_kernel::Checked::Passed,
+            "radius {radius}"
+        );
         whole - measure(&s, "Block").volume
     };
     let inside = removed(2.0);
@@ -511,12 +664,104 @@ fn a_circle_wider_than_a_rims_tightest_bend_cuts_round_it() {
 }
 
 /// The same circle swept round the rim as a join keeps the fold, which lies in the hole outside
-/// the block. It is refused, saying that the swept body folds through itself and what to change.
+/// the block. It is refused, saying where the rim bends too tightly: its
+/// radius there is 5² / 12, and the circle reaches 2.5.
 #[test]
 fn a_join_that_keeps_a_swept_fold_is_refused_naming_the_fold() {
     let mut s = holed_block(2.5);
     let e = rim_sweep(&mut s, "join").unwrap_err();
-    assert!(e.contains("folds through itself"), "{e}");
+    assert!(e.contains("the path's radius is 2.083333 mm and the profile reaches 2.5 mm towards the inside of the bend"), "{e}");
+}
+
+/// A block below the plane z = 0, and the sketches of a sweep in that plane: a closed profile `P`
+/// on the plane through the origin along `x_dir` and z, drawn by `profile`, and the path `W`, a
+/// spline through the control points `path`.
+fn block_and_sketches(x_dir: [f64; 2], profile: (&str, Value), path: Value) -> Session {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-200, -200, -300], "length": 400, "width": 400, "height": 300, "operation": "new", "body_name": "Base"}),
+    );
+    let plane = json!({"origin": [0, 0, 0], "x_dir": [x_dir[0], x_dir[1], 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "P"}));
+    run(&mut s, profile.0, profile.1);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": path}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// Sweeps `P` along `W` as `operation`.
+fn sweep_as(s: &mut Session, operation: &str) -> Result<Value, String> {
+    s.execute("solid.sweep", &json!({"sketch": "P", "path_sketch": "W", "path": ["s1"], "operation": operation})).map_err(|e| e.to_string())
+}
+
+/// The reason in the refusal `e` of a sweep too wide for its path: the place, the radius there,
+/// how far the profile reaches, and what the sweep's own check says.
+fn reason(e: &str) -> &str {
+    let at = e.find("the profile reaches too far into a bend in the path").unwrap_or_else(|| panic!("no reason: {e}"));
+    &e[at..]
+}
+
+/// #38767. The quadratic with control points (0, 0), (10, -20), (20, 0) is the parabola
+/// y = (x - 10)² / 10 - 10: its tightest bend is at (10, -10), radius 1 / y'' = 5. A disc of
+/// radius 6 square to its start reaches 6 towards the inside: refused in the same words whether
+/// it makes a body of its own or works on the block.
+#[test]
+fn a_sweep_too_wide_for_its_path_says_so_whatever_its_operation() {
+    let across = [2.0 / 5f64.sqrt(), 1.0 / 5f64.sqrt()];
+    let disc = |r: f64| ("sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    let path = json!([[0, 0], [10, -20], [20, 0]]);
+    let of = |operation: &str| sweep_as(&mut block_and_sketches(across, disc(6.0), path.clone()), operation).unwrap_err();
+    let new = of("new");
+    assert!(new.contains("at (10, -10, 0) the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{new}");
+    for operation in ["join", "cut", "intersect"] {
+        let e = of(operation);
+        assert_eq!(reason(&e), reason(&new), "{operation}: {e}");
+    }
+    // A disc just inside the bend's radius is joined and cut as before. Its path lies in the
+    // block's top face, so half of the tube, pi r² L / 2 by symmetry, is outside the block and
+    // half inside; the path's length is 10 (sqrt 5 + asinh(2) / 2).
+    let half = PI * 4.99 * 4.99 * 29.578_857_151 / 2.0;
+    let block = 400.0 * 400.0 * 300.0;
+    for (operation, want) in [("join", half), ("cut", -half)] {
+        let mut s = block_and_sketches(across, disc(4.99), path.clone());
+        sweep_as(&mut s, operation).unwrap();
+        let got = measure(&s, "Base").volume - block;
+        assert!((got - want).abs() < 1e-3 * half, "{operation}: {got} for {want}");
+    }
+}
+
+/// #38767. Sweeps too wide for their path that the boolean takes, or that fail it, or whose result
+/// is refused by the check at the end of the feature: each gives the reason a new body gives. The
+/// first is the issue's disc.
+#[test]
+fn a_sweep_too_wide_gives_its_reason_wherever_the_operation_stops() {
+    let disc = |r: f64| ("sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    let strip = json!({"points": [[-4.960_221, -2], [4.305_341, -2], [4.305_341, 2], [-4.960_221, 2]], "closed": true});
+    let cases = [
+        (
+            [-0.352_769_836_667_152_5, 0.935_710_127_303_231_9],
+            disc(18.142_392_421_852_07),
+            json!([[0, 0], [23.66, 8.92], [10.02, -8.11], [34.03, -11.42]]),
+        ),
+        (
+            [0.165_074_931_220_060_12, -0.986_281_028_451_167_4],
+            disc(1.491_925_085_482_176_4),
+            json!([[0, 0], [-11.83, -1.98], [30.64, -10.68], [2.67, -27.4]]),
+        ),
+        ([0.507_197_616_901_908, 0.861_829_784_475_464_3], ("sketch.line", strip), json!([[0, 0], [33.95, -19.98], [20.65, -0.92], [28.71, 17.14]])),
+    ];
+    for (i, (x_dir, profile, path)) in cases.into_iter().enumerate() {
+        let of = |operation: &str| sweep_as(&mut block_and_sketches(x_dir, profile.clone(), path.clone()), operation).unwrap_err();
+        let new = of("new");
+        for operation in ["join", "cut"] {
+            let e = of(operation);
+            assert_eq!(reason(&e), reason(&new), "case {i}, {operation}: {e}");
+        }
+    }
 }
 
 /// #17828: a design saved by 0.43.0, a line swept along a closed 3D spline (eight fit points round
@@ -530,7 +775,7 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
     let fit: Vec<[f64; 3]> = (0..=8)
         .map(|i| {
             let t = PI + std::f64::consts::TAU * f64::from(i % 8) / 8.0;
-            [25.0 * t.cos(), 25.0 * t.sin(), if i % 2 == 0 { 10.0 } else { 6.0 }]
+            [25.0 * t.det_cos(), 25.0 * t.det_sin(), if i % 2 == 0 { 10.0 } else { 6.0 }]
         })
         .collect();
     let on_plane = json!({"feature": 1, "type": "construction"});
@@ -553,7 +798,7 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
                 "faces": [[-9.29397203630335, -26.191947234484033, 8.372395833333334]], "param_names": ["d2"]}
         ]
     });
-    let mut s = Session::new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
+    let mut s = crate::session_new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
     let check = |s: &Session| {
         let errors: Vec<(&str, &str)> = s.model.results.iter().filter_map(|r| Some((r.name.as_str(), r.error.as_deref()?))).collect();
         assert!(errors.is_empty(), "{errors:?}");
@@ -564,7 +809,7 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
         assert!(strip < measure(s, "Body1").area / 100.0, "offset {strip}");
     };
     check(&s);
-    check(&Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap()));
+    check(&crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap()));
     // A new sweep along the spline follows it: one face.
     run(&mut s, "surface.sweep", json!({"sketch": "Sketch2", "curves": ["l1"], "path_sketch": "Sketch1", "path": ["w1"], "body_name": "New"}));
     assert_eq!(s.model.state().body("New").unwrap().body.face_count(), 1);
@@ -589,15 +834,15 @@ fn an_older_sweep_along_a_3d_spline_keeps_its_faces_for_what_refers_to_them() {
 #[test]
 fn a_sweep_along_each_edge_of_a_coil_is_its_closed_form_or_refused() {
     let (r, big_r, p, n) = (0.5, 22.0, 8.0, 3.0);
-    let length = n * ((2.0 * PI * big_r).powi(2) + p * p).sqrt();
-    let mut s = Session::default();
+    let length = n * ((2.0 * PI * big_r).det_powi(2) + p * p).sqrt();
+    let mut s = crate::session();
     run(&mut s, "solid.coil", json!({"diameter": 40, "section_size": 4, "revolutions": 3, "pitch": 8, "body_name": "Spring"}));
     // A profile drawn on XZ.
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "OnXZ"}));
     run(&mut s, "sketch.circle.center", json!({"center": [22, 0], "radius": r}));
     run(&mut s, "sketch.finish", json!({}));
     // Square to the helix where it starts: its direction there is (0, 2 pi R, p).
-    let t = (2.0 * PI * big_r).hypot(p);
+    let t = (2.0 * PI * big_r).det_hypot(p);
     run(
         &mut s,
         "sketch.create",
@@ -666,7 +911,7 @@ fn only_volume(s: &Session) -> f64 {
 /// `4 (2 (40 - 4) + 2 (20 - 4) + 4 pi)` = 466.26548 mm³.
 #[test]
 fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     rounded_rectangle_and_profile(&mut s, 2.0);
     sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "S").unwrap();
     let want = 4.0 * (2.0 * (40.0 - 4.0) + 2.0 * (20.0 - 4.0) + 4.0 * PI);
@@ -680,7 +925,7 @@ fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
 /// centreline, `(2 w) (104 + 4 pi)`.
 #[test]
 fn a_closed_sweep_whose_inner_edge_lies_1e_6_inside_the_corner_centres_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let w = 2.0 - 1e-6;
     rounded_rectangle_and_profile(&mut s, w);
     let built = sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "S");
@@ -697,7 +942,7 @@ fn a_closed_sweep_whose_inner_edge_lies_1e_6_inside_the_corner_centres_builds() 
 fn a_closed_sweep_whose_inner_edge_lies_8e_6_to_1_2e_5_inside_the_corner_centres_builds() {
     let mut failed = String::new();
     for delta in [6e-6, 8e-6, 9e-6, 1e-5, 1.2e-5, 1.5e-5] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let w = 2.0 - delta;
         rounded_rectangle_and_profile(&mut s, w);
         match sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "S") {
@@ -718,7 +963,7 @@ fn a_closed_sweep_whose_inner_edge_lies_8e_6_to_1_2e_5_inside_the_corner_centres
 /// too) is still the exact piecewise sweep: `4 (36 + 16 + 36 + 2 pi)`.
 #[test]
 fn an_open_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     rounded_rectangle_and_profile(&mut s, 2.0);
     sweep_along(&mut s, &["l1", "a1", "l2", "a2", "l3"], "S").unwrap();
     let want = 4.0 * (36.0 + 16.0 + 36.0 + 2.0 * PI);
@@ -758,14 +1003,14 @@ fn an_open_sweep_whose_inner_edge_lies_on_the_corner_centres_builds() {
 #[test]
 fn hole_touches_the_floor_of_a_swept_groove() {
     let (big_r, radius, straight, height) = (4.0_f64, 3.1_f64, 6.0_f64, 20.0_f64);
-    let b = (radius / big_r).sqrt().asin();
-    let k = b / 8.0 - (4.0 * b).sin() / 32.0 - (2.0 * b).sin().powi(3) / 24.0;
-    let want = 32_000.0 - PI * big_r * big_r * straight - (2.0 / 3.0) * PI * big_r.powi(3) - PI * radius * radius * (height - straight)
-        + (32.0 / 3.0) * big_r.powi(3) * k;
+    let b = (radius / big_r).sqrt().det_asin();
+    let k = b / 8.0 - (4.0 * b).det_sin() / 32.0 - (2.0 * b).det_sin().det_powi(3) / 24.0;
+    let want = 32_000.0 - PI * big_r * big_r * straight - (2.0 / 3.0) * PI * big_r.det_powi(3) - PI * radius * radius * (height - straight)
+        + (32.0 / 3.0) * big_r.det_powi(3) * k;
     // The expression above, not a measured volume.
     assert!((want - 31_236.592_990_994).abs() < 1e-9, "closed form {want}");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Block"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20.0, 0.0], "p1": [20.0, 40.0]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -808,7 +1053,7 @@ fn hole_touches_the_floor_of_a_swept_groove() {
     assert!((m.volume - want).abs() < 1e-3, "volume {} vs {want}", m.volume);
     assert_eq!(m.shells, 1, "shells {}", m.shells);
     assert!(m.area.is_finite(), "area {}", m.area);
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let again = measure(&reopened, "B");
     assert!((again.volume - m.volume).abs() < 1e-9 * m.volume, "reopened volume {} vs {}", again.volume, m.volume);
     assert!(again.area.is_finite(), "reopened area {}", again.area);
@@ -820,7 +1065,7 @@ fn hole_touches_the_floor_of_a_swept_groove() {
 /// projected sketch) so later pocket extrudes and fillets stay fast.
 #[test]
 fn swept_lip_with_arc_keeps_exact_edges_and_fast_pocket_fillet() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = 4.0_f64;
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
     run(&mut s, "sketch.line", json!({"points": [[r, 0.0], [40.0 - r, 0.0]]}));
@@ -924,7 +1169,7 @@ fn a_sweep_makes_one_wall_over_a_spline_in_its_profile() {
             feature.as_object_mut().unwrap().remove("whole_curves");
         }
     }
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
     assert_eq!(faces(&reopened, "Whole"), 4 + 3 + 2, "a sweep saved before keeps its walls");
     run(
         &mut reopened,
@@ -932,7 +1177,7 @@ fn a_sweep_makes_one_wall_over_a_spline_in_its_profile() {
         json!({"feature": "WholeSweep", "command": "solid.sweep", "params": {"sketch": "SP", "path_sketch": "P", "path": ["up"], "operation": "new", "body_name": "Whole"}}),
     );
     assert_eq!(faces(&reopened, "Whole"), 4 + 3 + 2, "Edit Feature keeps the walls the sweep has");
-    let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let cold = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(faces(&cold, "Whole"), 1 + 3 + 2);
 }
 

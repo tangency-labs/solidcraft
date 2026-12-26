@@ -20,6 +20,8 @@ struct App {
     no_design: bool,
     fail_commit: bool,
     unchanged_at_commit: Option<PathBuf>,
+    /// Each path `hidden_beside_import` was asked about.
+    hidden_asked: std::cell::RefCell<Vec<PathBuf>>,
     /// The sensitive group `app.write` is in, and the groups the user granted.
     write_group: Option<String>,
     groups: BTreeSet<String>,
@@ -31,6 +33,8 @@ struct App {
     messages: Vec<(craft_plugin::LogLevel, String)>,
     /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
     cancel_at: Option<Instant>,
+    /// The error the next `app.write` returns instead of running.
+    refuse_next: Option<HostError>,
     /// Design token JSON of exactly this many bytes; 0 keeps the small token every other test uses.
     /// The host builds the token, so no plugin can make it too big: the size check is there for a
     /// host that does, and its refusal has to name the size it refused (#25891).
@@ -40,6 +44,10 @@ struct App {
     reply_bytes: usize,
 }
 impl PluginHost for App {
+    fn hidden_beside_import(&self, _: &Path, relative: &Path) -> bool {
+        self.hidden_asked.borrow_mut().push(relative.to_path_buf());
+        relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    }
     fn open_form(&mut self, entry: &str, params: &Value) -> Result<()> {
         if !self.interactive {
             return Err(HostError::InteractiveRequired { entry: entry.into() });
@@ -95,6 +103,9 @@ impl PluginHost for App {
         }
         if name == "document.inspect" {
             return Ok(json!({"name":"Bracket","bodies":1}));
+        }
+        if let Some(error) = self.refuse_next.take() {
+            return Err(error);
         }
         self.value += 1;
         Ok(json!({"value":self.value}))
@@ -871,6 +882,19 @@ fn dialog_hook_loops_traps_and_edit_attempts_stop_without_changing_the_host() {
     }
 }
 
+/// The dialog hook of an entry that is also a job has no budget either: it goes on until the
+/// dialog cancels it, whatever its manifest asks for.
+#[test]
+fn a_job_entrys_dialog_hook_stops_when_cancelled() {
+    let bytes = dialog_component("0.2.0", "(loop $forever br $forever)", "{}");
+    let mut manifest = hook_manifest();
+    manifest.runtime.as_mut().unwrap().entries[0].job = true;
+    manifest.runtime.as_mut().unwrap().limits.deadline_ms = Some(1);
+    manifest.runtime.as_mut().unwrap().limits.fuel = Some(1);
+    let (_, result) = crate::dialog_fields(cancel_soon(), &manifest, &bytes, "make", &json!({}));
+    assert_eq!(result.unwrap_err(), HostError::Cancelled);
+}
+
 #[test]
 fn a_dialog_hook_has_no_budget_but_stops_when_cancelled_or_out_of_memory() {
     // A runaway hook goes on until the dialog cancels it: a newer edit, or the dialog closing.
@@ -938,8 +962,14 @@ fn the_usage_clock_counts_guest_time_only() {
     clock.transition(CallHook::CallingWasm, at(0));
     clock.transition(CallHook::CallingHost, at(1000));
     assert_eq!(clock.ran(at(81000)), Duration::from_millis(1000), "80 seconds of native work is not guest time");
-    clock.transition(CallHook::ReturningFromHost, at(81000));
-    assert_eq!(clock.ran(at(82000)), Duration::from_millis(2000));
+    // A native host can invoke a guest callback; count that guest interval too.
+    clock.transition(CallHook::CallingWasm, at(81000));
+    clock.transition(CallHook::ReturningFromWasm, at(82000));
+    assert_eq!(clock.ran(at(162000)), Duration::from_millis(2000), "guest callbacks contribute to usage");
+    clock.transition(CallHook::ReturningFromHost, at(162000));
+    assert_eq!(clock.ran(at(165000)), Duration::from_millis(5000));
+    clock.transition(CallHook::ReturningFromWasm, at(165000));
+    assert_eq!(clock.ran(at(170000)), Duration::from_millis(5000));
 }
 
 /// No plugin run has a time limit. One that never ends, without ever calling the host, stops when
@@ -973,10 +1003,6 @@ fn cancel_soon() -> App {
     App { cancel_at: Some(Instant::now() + Duration::from_millis(200)), ..App::default() }
 }
 
-/// The time limit is the wall clock the guest holds the thread for, so a machine that gives the
-/// guest too little of a processor can stop a plugin that did little work. A test that is not
-/// about the time limit stops the clock and passes however busy the machine is.
-
 #[test]
 fn the_host_call_counter_saturates_without_wrapping() {
     let mut state = state(App::default());
@@ -1001,6 +1027,26 @@ fn traps_runaway_loops_memory_and_swallowed_failures_rollback() {
         let failure = run(&mut app, &manifest(), &component(code), "make", &json!({})).unwrap_err();
         assert!(failure.to_string().contains(diagnostic), "{code}: {failure}");
         assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (7, 1, 0, 1));
+    }
+}
+/// A command's own error comes back to the guest and its run goes on and commits (#25682);
+/// a refused permission, a limit or a cancel from the host still ends the run.
+#[test]
+fn a_commands_own_error_comes_back_and_only_host_refusals_end_the_run() {
+    let failed = HostError::CommandFailed { command: "app.write".into(), reason: "no body `Nope`".into() };
+    let mut app = App { value: 7, refuse_next: Some(failed), ..Default::default() };
+    let result = run(&mut app, &manifest(), &component("call $box call $box"), "make", &json!({})).unwrap();
+    assert_eq!(result, json!({"value":8}), "the second call ran after the first was refused");
+    assert_eq!((app.value, app.commits, app.rollbacks), (8, 1, 0));
+    for refusal in [
+        HostError::PermissionDenied { permission: "command app.write: outside the folders this agent may use".into() },
+        HostError::LimitExceeded { limit: "command JSON size".into() },
+        HostError::Cancelled,
+    ] {
+        let mut app = App { value: 7, refuse_next: Some(refusal.clone()), ..Default::default() };
+        let failure = run(&mut app, &manifest(), &component("call $box call $box"), "make", &json!({})).unwrap_err();
+        assert_eq!(failure, refusal);
+        assert_eq!((app.value, app.commits, app.rollbacks), (7, 0, 1), "{refusal}");
     }
 }
 #[test]
@@ -1262,6 +1308,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         created_dirs: Vec::new(),
         clock: false,
         forms: false,
+        fuel_remaining: FUEL,
         limits: MemoryLimits { inner: StoreLimitsBuilder::new().build(), peak_bytes: 0 },
         failed: None,
         calls: 0,
@@ -1798,6 +1845,55 @@ fn a_write_into_a_missing_sub_folder_makes_it_and_a_discarded_run_removes_it_aga
     assert_eq!(std::fs::read(root.join("plain")).unwrap(), b"file");
     drop(host);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #40445: a file written to a granted folder on a network share is put in place, in a new
+/// sub-folder and over an older file too, and a run that doesn't publish leaves nothing there.
+/// The share is this computer's own `\\localhost\C$`, which only an administrator can open: where
+/// it can't be opened there is nothing to test.
+#[test]
+#[cfg(windows)]
+fn a_file_written_to_a_network_share_is_published() {
+    use files::Host;
+    let local = std::env::temp_dir().join(format!("craft-plugin-share-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&local).unwrap();
+    let share = PathBuf::from(format!(r"\\localhost\{}", local.to_string_lossy().replacen(':', "$", 1)));
+    if !share.is_dir() {
+        std::fs::remove_dir_all(local).unwrap();
+        return;
+    }
+    let granted = || {
+        let mut host = state(App::default());
+        let dir = Dir::open_ambient_dir(&share, cap_std::ambient_authority()).unwrap();
+        host.folders.insert("exports".into(), Folder { dir, path: share.clone(), read: true, write: true });
+        host
+    };
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(&local).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    for text in [b"first".to_vec(), b"second".to_vec()] {
+        let mut host = granted();
+        for path in ["part.3mf", "New/Deeper/part.3mf"] {
+            host.write_file("exports".into(), path.into(), b"replaced before it is published".to_vec()).unwrap();
+            host.write_file("exports".into(), path.into(), text.clone()).unwrap();
+        }
+        host.publish_writes().unwrap();
+        host.discard_writes();
+        for path in ["part.3mf", "New/Deeper/part.3mf"] {
+            assert_eq!(std::fs::read(local.join(path)).unwrap(), text, "{path}");
+        }
+        assert_eq!(std::fs::read_dir(local.join("New/Deeper")).unwrap().count(), 1, "no temporary file is left");
+        assert_eq!(names(), ["New", "part.3mf"], "no temporary file is left");
+    }
+    let mut host = granted();
+    host.write_file("exports".into(), "Other/part.3mf".into(), b"dropped".to_vec()).unwrap();
+    assert_eq!(names(), ["New", "Other", "part.3mf"]);
+    host.discard_writes();
+    assert_eq!(names(), ["New", "part.3mf"]);
+    drop(host);
+    std::fs::remove_dir_all(local).unwrap();
 }
 
 #[test]
@@ -2576,6 +2672,7 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     let mut importing = make();
     importing.import = Some(ImportState {
         dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+        folder: root.clone(),
         dialog: false,
         name: "Part.BIN".into(),
         input_folder: true,
@@ -2604,6 +2701,17 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     {
         std::os::unix::fs::symlink(root.join("Part.BIN"), root.join("linked")).unwrap();
         assert!(make().read("library".into(), "linked".into(), 0, 1).is_err());
+        // A link beside the import is refused before the host, which may follow it, sees the path.
+        std::os::unix::fs::symlink(root.join("parts"), root.join("linked-parts")).unwrap();
+        source::Host::size(&mut importing, "parts/sub.bin".into()).unwrap();
+        assert_eq!(importing.host.hidden_asked.borrow().last().unwrap(), Path::new("parts/sub.bin"));
+        importing.host.hidden_asked.borrow_mut().clear();
+        for path in ["linked", "linked-parts/sub.bin"] {
+            importing.failed = None;
+            let refused = source::Host::size(&mut importing, path.into()).unwrap_err();
+            assert!(format!("{refused:?}").contains("links are not followed"), "{path}: {refused:?}");
+        }
+        assert!(importing.host.hidden_asked.borrow().is_empty());
     }
     // Each state keeps the folder open, and Windows refuses to delete an open folder (os error 32).
     drop((allowed, many, importing, cancelled));
@@ -2895,6 +3003,48 @@ fn cache_entries(root: &Path) -> Vec<PathBuf> {
 }
 fn compile_cached(bytes: &[u8], cache: &wasmtime::Cache) -> Result<(Engine, Component)> {
     compile_on(bytes, 512 * 1024, Tier::Optimized, true, Some(cache.clone()))
+}
+/// #29796: compiled plugin code gives the system unwinder no tables (`.eh_frame`) outside Windows,
+/// so dropping it never removes them from libgcc's list. The background compile drops the
+/// baseline code it replaces; at process exit, while that list is being torn down, removing
+/// them aborted `solidcraft-cli plugin test` after a passing report (3 runs in 10,000).
+#[test]
+fn compiled_plugin_code_registers_no_unwind_tables_outside_windows() {
+    let bytes = importer_component();
+    for tier in [Tier::Baseline, Tier::Optimized] {
+        let (_, component) = compile_on(&bytes, 512 * 1024, tier, false, None).unwrap();
+        let image = component.serialize().unwrap();
+        // Wasmtime's section for the tables: `.pdata` on Windows, `.eh_frame` elsewhere.
+        let has = |name: &[u8]| image.windows(name.len()).any(|w| w == name);
+        if cfg!(windows) {
+            assert!(has(b".pdata"), "{tier:?}");
+        } else {
+            assert!(!has(b".eh_frame"), "{tier:?}");
+        }
+    }
+}
+/// Without those tables, a host function's panic under a Wasm call still reaches the caller as a
+/// panic, with either compiler: Wasmtime catches it at the host boundary and resumes it outside Wasm.
+#[test]
+fn a_host_panic_under_wasm_reaches_the_caller_without_unwind_tables() {
+    let module = wat::parse_str(r#"(module (import "host" "boom" (func $boom)) (func (export "run") call $boom))"#).unwrap();
+    for tier in [Tier::Baseline, Tier::Optimized] {
+        let engine = engine_for(512 * 1024, tier, false, None).unwrap();
+        let module = wasmtime::Module::new(&engine, &module).unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        store.set_fuel(1_000_000).unwrap();
+        store.set_epoch_deadline(1);
+        let mut linker = wasmtime::Linker::new(&engine);
+        fn boom() {
+            panic!("host boom")
+        }
+        linker.func_wrap("host", "boom", boom).unwrap();
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        let run = instance.get_typed_func::<(), ()>(&mut store, "run").unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.call(&mut store, ())));
+        let message = caught.err().and_then(|p| p.downcast_ref::<&str>().copied());
+        assert_eq!(message, Some("host boom"), "{tier:?}");
+    }
 }
 #[test]
 fn a_compiled_component_is_read_back_from_the_disk_cache_by_a_new_engine() {
@@ -3230,4 +3380,119 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
     assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default(), Default::default()).is_err());
+}
+
+#[test]
+fn ui_v2_toolbar_enabled_binding_describes_and_runs() {
+    let mut manifest = panel_manifest();
+    manifest.runtime.as_mut().unwrap().ui.as_mut().unwrap().panels[0].layout = serde_json::from_value(json!({
+        "root": 0, "nodes": [{"widget": {"button": {"label": "Jobs", "entry": "make", "enabled": {"bind": "/picked"}}}}]
+    }))
+    .unwrap();
+    let (package, version) = API.split_once('@').unwrap();
+    let mut source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2")
+        .replace("/ui@", "/ui-v2@")
+        .replace("/ui-provider@", "/ui-provider-v2@");
+    source = source
+        .replace(
+            "(type $button-spec (record",
+            r#"(type $bindable-bool (variant (case "literal" bool) (case "bind" string)))
+(export "bindable-bool" (type $export-bindable-bool (eq $bindable-bool)))
+(type $button-spec (record"#,
+        )
+        .replace(r#"(field "entry" string)))"#, r#"(field "entry" string) (field "enabled" (option $export-bindable-bool))))"#);
+    // Canonical widget tag 4 is a button. Optional enabled contains variant 1, a binding.
+    let words: [u32; 12] = [4, 4010, 4, 0, 0, 0, 4040, 4, 1, 1, 4200, 7];
+    let bytes: String = words.into_iter().flat_map(u32::to_le_bytes).map(|b| format!("\\{b:02x}")).collect();
+    // The first core module is the guest, the only one with a memory; the shims after it have none.
+    source = source.replacen(
+        "    (@producers",
+        &format!("    (data (i32.const 3300) \"{bytes}\")\n    (data (i32.const 4200) \"/picked\")\n    (@producers"),
+        1,
+    );
+    let component = wat::parse_str(source).unwrap();
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let (_, described) = crate::describe_ui(App::default(), &manifest, &component);
+    assert_eq!(described.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    let (_, result) = crate::run(App::default(), &manifest, &component, "make", &json!({}));
+    result.unwrap();
+}
+
+// Extend the existing text fixture; wat::parse_str builds it in the test, with no
+// committed Wasm or separate guest toolchain (as for with_capability_query).
+fn with_control_probe(probe: &str) -> Vec<u8> {
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let end = source.rfind(')').unwrap();
+    wat::parse_str(format!("{}\n{probe}\n)", &source[..end])).unwrap()
+}
+
+#[test]
+fn control_usage_reports_no_limits_without_spending_host_calls() {
+    let bytes = with_control_probe(
+        r#"
+      (import "craft:plugin/control@0.2.0" (instance $control
+        (type $usage (record (field "fuel-used" u64) (field "fuel-limit" u64)
+          (field "host-calls-used" u64) (field "host-calls-limit" u64)
+          (field "elapsed-ms" u64) (field "deadline-ms" u64)))
+        (export "run-usage" (type $run-usage (eq $usage)))
+        (export "usage" (func (result $run-usage)))))
+      (alias export $control "usage" (func $usage))
+      (core func $usage-lowered (canon lower (func $usage) (memory $memory)))
+      (core module $probe
+        (import "probe" "usage" (func $usage (param i32)))
+        (import "probe" "memory" (memory 1))
+        (func $check (local $n i32)
+          i32.const 128 call $usage
+          i32.const 1000 local.set $n
+          (loop $work
+            local.get $n i32.const 1 i32.sub local.tee $n br_if $work)
+          i32.const 192 call $usage
+          ;; Fuel grows across guest work; every limit is all there is, whatever the manifest asks for.
+          i32.const 192 i64.load i32.const 128 i64.load i64.le_u if unreachable end
+          i32.const 136 i64.load i64.const -1 i64.ne if unreachable end
+          i32.const 200 i64.load i64.const -1 i64.ne if unreachable end
+          ;; Neither observation spends a host call.
+          i32.const 144 i64.load i64.const 0 i64.ne if unreachable end
+          i32.const 208 i64.load i64.const 0 i64.ne if unreachable end
+          i32.const 152 i64.load i64.const -1 i64.ne if unreachable end
+          i32.const 216 i64.load i64.const -1 i64.ne if unreachable end
+          i32.const 168 i64.load i64.const -1 i64.ne if unreachable end
+          i32.const 232 i64.load i64.const -1 i64.ne if unreachable end
+          i32.const 224 i64.load i32.const 160 i64.load i64.lt_u if unreachable end)
+        (start $check))
+      (core instance $probe-imports
+        (export "usage" (func $usage-lowered))
+        (export "memory" (memory $memory)))
+      (core instance $probe-instance (instantiate $probe (with "probe" (instance $probe-imports))))
+    "#,
+    );
+    let mut manifest = manifest();
+    manifest.runtime.as_mut().unwrap().limits.host_calls = Some(37);
+    // Validate the imported record type before exercising its live values. The
+    // function signature must use the exported type alias, as generated WIT does.
+    crate::check_component(&manifest, &bytes).unwrap();
+    let mut app = App::default();
+    run(&mut app, &manifest, &bytes, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (2, 1));
+}
+
+#[test]
+fn previous_control_interface_without_usage_still_loads_and_runs() {
+    let bytes = with_control_probe(
+        r#"
+      (import "craft:plugin/control@0.2.0" (instance $previous-control
+        (export "progress" (func (param "fraction" float32) (param "message" string)))
+        (export "cancelled" (func (result bool)))))
+    "#,
+    );
+    let mut app = App::default();
+    run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (2, 1));
 }

@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "parts.gallery.no_match": "لا توجد قطعة تطابق البحث.",
+    "parts.gallery.search": "ابحث عن القطع والمقاسات والمعايير"
+  },
+  "de": {
+    "parts.gallery.no_match": "Kein Bauteil passt zur Suche.",
+    "parts.gallery.search": "Bauteile, Größen und Normen suchen"
+  },
+  "en": {
+    "parts.gallery.no_match": "No part matches the search.",
+    "parts.gallery.search": "Search parts, sizes and standards"
+  },
+  "he": {
+    "parts.gallery.no_match": "אין חלק שמתאים לחיפוש.",
+    "parts.gallery.search": "חיפוש חלקים, מידות ותקנים"
+  },
+  "ja": {
+    "parts.gallery.no_match": "検索に一致する部品はありません。",
+    "parts.gallery.search": "部品・サイズ・規格を検索"
+  },
+  "ko": {
+    "parts.gallery.no_match": "검색과 일치하는 부품이 없습니다.",
+    "parts.gallery.search": "부품, 크기 및 규격 검색"
+  },
+  "vi": {
+    "parts.gallery.no_match": "Không có chi tiết nào khớp với tìm kiếm.",
+    "parts.gallery.search": "Tìm chi tiết, kích cỡ và tiêu chuẩn"
+  },
+  "zh": {
+    "parts.gallery.no_match": "没有匹配的零件。",
+    "parts.gallery.search": "搜索零件、尺寸和标准"
+  }
+}

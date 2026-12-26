@@ -13,6 +13,17 @@ pub(crate) fn predicate_domain(points: &[Vec3]) -> job::Result<()> {
     }
     Ok(())
 }
+// A triangle accepted by the hierarchy can reach an exact contact predicate.
+fn validate_contact_triangle(triangle: [Vec3; 3]) -> job::Result<()> {
+    predicate_domain(&triangle)?;
+    if (0..3).all(|drop| {
+        let [a, b, c] = triangle.map(|p| project(p, drop));
+        orient2d(a, b, c) == 0.0
+    }) {
+        return Err(invalid("degenerate optical contact triangle"));
+    }
+    Ok(())
+}
 pub(crate) fn point(p: Vec3) -> Coord3D<f64> {
     Coord3D { x: p.x, y: p.y, z: p.z }
 }
@@ -267,7 +278,7 @@ impl ContactIndex {
                     self.stage = Build::Keys(0);
                 } else {
                     let p = triangle(i).ok_or_else(|| invalid("missing optical contact triangle"))?;
-                    predicate_domain(&p)?;
+                    validate_contact_triangle(p)?;
                     self.bounds.add(Box3::triangle(p));
                     self.stage = Build::Bounds(i + 1);
                 }
@@ -354,10 +365,12 @@ impl ContactIndex {
         Ok(matches!(self.stage, Build::Ready))
     }
     /// A fresh traversal of all triangles whose exact bounds overlap the query.
+    /// An invalid triangle is refused before it can look disjoint.
     pub fn query(&self, triangle: [Vec3; 3]) -> job::Result<ContactQuery> {
         if !matches!(self.stage, Build::Ready) {
             return Err(invalid("optical contact index is incomplete"));
         }
+        validate_contact_triangle(triangle)?;
         Ok(ContactQuery { bounds: Box3::triangle(triangle), stack: [0; 32], length: 1 })
     }
     /// None means the traversal is complete. Some(None) consumed one branch;
@@ -389,4 +402,56 @@ pub struct ContactQuery {
     bounds: Box3,
     stack: [usize; 32],
     length: usize,
+}
+
+#[cfg(test)]
+mod contact_index_tests {
+    use super::*;
+
+    const VALID: [Vec3; 3] = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+
+    fn ready_index(cancel: &job::CancelToken) -> ContactIndex {
+        let mut index = ContactIndex::new(1).unwrap();
+        for _ in 0..16 {
+            if index.step(|_| Some(VALID), cancel).unwrap() {
+                return index;
+            }
+        }
+        panic!("one-triangle contact index did not finish");
+    }
+
+    #[test]
+    fn invalid_contact_query_is_refused_like_an_invalid_index_input() {
+        let cancel = job::CancelToken::default();
+        let healthy = ready_index(&cancel);
+        let invalid_triangles = [
+            VALID.map(|p| Vec3::new(f64::NAN, p.y, p.z)),
+            [Vec3::new(f64::INFINITY, 0.0, 0.0), VALID[1], VALID[2]],
+            [Vec3::new(1.0e13, 0.0, 0.0), VALID[1], VALID[2]],
+            [Vec3::new(f64::from_bits((1023 - 129) << 52), 0.0, 0.0), VALID[1], VALID[2]],
+            [VALID[0], VALID[1], Vec3::new(2.0, 0.0, 0.0)],
+        ];
+        for triangle in invalid_triangles {
+            let mut building = ContactIndex::new(1).unwrap();
+            let from_build = building.step(|_| Some(triangle), &cancel).unwrap_err();
+            let from_query = healthy.query(triangle).err().expect("invalid geometry must not look disjoint");
+            assert_eq!(from_query.code, job::ErrorCode::InvalidScene);
+            assert_eq!(from_build.code, from_query.code);
+            assert_eq!(from_build.message, from_query.message);
+        }
+    }
+
+    #[test]
+    fn valid_contact_query_keeps_touching_and_disjoint_bounds_distinct() {
+        let cancel = job::CancelToken::default();
+        let index = ready_index(&cancel);
+        let touching = VALID.map(|p| p + Vec3::new(1.0, 0.0, 0.0));
+        let disjoint = VALID.map(|p| p + Vec3::new(2.0, 0.0, 0.0));
+        let mut touching = index.query(touching).unwrap();
+        assert_eq!(index.query_step(&mut touching, &cancel).unwrap(), Some(Some(0)));
+        assert_eq!(index.query_step(&mut touching, &cancel).unwrap(), None);
+        let mut disjoint = index.query(disjoint).unwrap();
+        assert_eq!(index.query_step(&mut disjoint, &cancel).unwrap(), Some(None));
+        assert_eq!(index.query_step(&mut disjoint, &cancel).unwrap(), None);
+    }
 }

@@ -1,5 +1,6 @@
 //! Delete Face and shells/offsets on cones and spheres, through the engine.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -21,20 +22,20 @@ fn volume(s: &mut Session) -> f64 {
 #[test]
 fn shell_a_box_with_a_drilled_hole() {
     use std::f64::consts::PI;
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 8, "depth": 10, "type": "drilled", "tip_angle": 118}));
     let v_body = volume(&mut s);
     let (r, t) = (4.0, 2.0);
     let a = (59.0f64).to_radians();
     // Cylinder depth from the measured body: 24000 − π r² h − π r² (r / tan α) / 3.
-    let h = (24000.0 - v_body - PI * r * r * (r / a.tan()) / 3.0) / (PI * r * r);
+    let h = (24000.0 - v_body - PI * r * r * (r / a.det_tan()) / 3.0) / (PI * r * r);
     assert!(h > 9.0 && h < 11.0, "{h}");
     run(&mut s, "solid.shell", json!({"faces": [[5, 5, 20]], "thickness": t}));
     let v_shell = volume(&mut s);
-    let apex = 20.0 - h - r / a.tan() - t / a.sin();
+    let apex = 20.0 - h - r / a.det_tan() - t / a.det_sin();
     let big_r = r + t;
-    let joint = apex + big_r / a.tan();
+    let joint = apex + big_r / a.det_tan();
     let grown = PI * big_r * big_r * (20.0 - joint) + PI * big_r * big_r * (joint - apex) / 3.0;
     let cavity = 36.0 * 26.0 * 18.0 - grown;
     let want = v_body - cavity;
@@ -45,7 +46,7 @@ fn shell_a_box_with_a_drilled_hole() {
 #[test]
 fn offset_cone_and_sphere_faces() {
     use std::f64::consts::PI;
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10}));
     let r = run(&mut s, "solid.offset_face", json!({"faces": [[10, 0, 0]], "distance": 2}));
     let v = volume(&mut s);
@@ -56,7 +57,7 @@ fn offset_cone_and_sphere_faces() {
 #[test]
 fn offset_torus_face() {
     use std::f64::consts::PI;
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.torus", json!({"major": 20, "minor": 5}));
     let v0 = volume(&mut s);
     assert!((v0 - 2.0 * PI * PI * 20.0 * 25.0).abs() < 1e-3 * v0, "{v0}");
@@ -74,7 +75,7 @@ fn offset_torus_face() {
 /// 1571977505.58073713 mm³.
 #[test]
 fn a_split_sphere_notched_across_its_seam_shells_closed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"center": [0.0, 0.0, 0.0], "radius": 1200.0, "operation": "new", "body_name": "Part"}));
     run(
         &mut s,

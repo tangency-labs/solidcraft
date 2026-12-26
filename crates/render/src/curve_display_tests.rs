@@ -70,6 +70,24 @@ fn fit_circle_zoom_budget_and_closed_unclipped_fill() {
     assert!(limited.parts.iter().flatten().all(|p| [p.x, p.y, p.z].iter().all(|v| v.is_finite())));
 }
 
+/// A fill sampled to a coarser bound stays within it with fewer vertices. A bound below 0.5
+/// pixels, above 64 or not finite is held to that range (0.5 when not finite).
+#[test]
+fn a_coarser_fill_bound_holds_with_fewer_vertices() {
+    let s = Seg2::Arc { center: Vec2::ZERO, radius: 1.0, start: 0.0, sweep: std::f64::consts::TAU };
+    let v = view(219.0 / 700.0, 1.0);
+    let at = |pixel_error| sample_segment_unclipped_within(&s, &plane(), &v, &mut SamplingBudget::default(), pixel_error);
+    let fine = at(0.5);
+    assert_eq!(fine.parts, sample_segment_unclipped(&s, &plane(), &v, &mut SamplingBudget::default()).parts);
+    let coarse = at(4.0);
+    assert_eq!((coarse.quality, coarse.parts.len()), (SamplingQuality::Complete, 1));
+    assert!(coarse.vertex_count < fine.vertex_count, "{} of {}", coarse.vertex_count, fine.vertex_count);
+    assert!(dense_error(&s, &plane(), &v, &coarse) <= 4.001);
+    for (wild, held) in [(f64::NAN, 0.5), (0.0, 0.5), (-3.0, 0.5), (f64::INFINITY, 0.5), (1e9, 64.0)] {
+        assert_eq!(at(wild).parts, at(held).parts, "{wild}");
+    }
+}
+
 #[test]
 fn perspective_tilt_exact_s_curve_and_clipping_do_not_bridge_gaps() {
     let p = Plane::new(Vec3::new(0.0, 0.0, -2.0), Vec3::new(0.8, 0.0, 0.6), Vec3::Y).unwrap();
@@ -372,7 +390,7 @@ fn samples_the_same_points_bit_for_bit_as_the_reference() {
                 for clip in [true, false] {
                     for (vertices, nodes) in [(200_000, 400_000), (40, 1_000), (7, 9)] {
                         let (mut a, mut b) = (SamplingBudget::new(vertices, nodes), SamplingBudget::new(vertices, nodes));
-                        let new = sample(segment, plane, view, &mut a, clip);
+                        let new = sample(segment, plane, view, &mut a, clip, PIXEL_ERROR);
                         let old = reference_sample(segment, plane, view, &mut b, clip);
                         assert!(same_path(&new, &old), "{segment:?} on {plane:?} in {view:?}, clipped {clip}, budget {vertices}/{nodes}");
                         assert_eq!((a.remaining_vertices, a.remaining_nodes), (b.remaining_vertices, b.remaining_nodes));
@@ -412,12 +430,12 @@ fn sampler_cost_against_the_reference() {
     };
     for clip in [true, false] {
         let mut budget = SamplingBudget::new(1_000_000, 2_000_000);
-        let vertices: usize = segments.iter().map(|s| sample(s, &plane(), &v, &mut budget, clip).vertex_count).sum();
+        let vertices: usize = segments.iter().map(|s| sample(s, &plane(), &v, &mut budget, clip, PIXEL_ERROR).vertex_count).sum();
         println!("SAMPLER clip={clip} segments={} nodes={} vertices={vertices}", segments.len(), 2_000_000 - budget.remaining_nodes);
         let (mut old, mut new) = (Vec::new(), Vec::new());
         for _ in 0..9 {
             old.push(time(&|s, b| reference_sample(s, &plane(), &v, b, clip)));
-            new.push(time(&|s, b| sample(s, &plane(), &v, b, clip)));
+            new.push(time(&|s, b| sample(s, &plane(), &v, b, clip, PIXEL_ERROR)));
         }
         old.sort_by(f64::total_cmp);
         new.sort_by(f64::total_cmp);

@@ -50,13 +50,13 @@ const THUMB: u32 = 64;
 const PICTURE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
 /// Text sent in full; SVG goes as its source, which the agents read well.
 const TEXT_EXTS: &[&str] = &["svg", "txt", "md", "markdown", "json", "csv", "tsv", "yaml", "yml", "toml", "xml", "log", "ini", "cfg"];
-/// CAD files and meshes, imported into the design (the file picker's list; [`kind`] asks the
-/// importers themselves).
-const CAD_EXTS: &[&str] = &["step", "stp", "igs", "iges", "FCStd", "3dm", "stl", "3mf", "obj", "glb", "gltf", "usd", "usda", "usdc", "usdz"];
 
 /// Every extension the file picker lists first, pictures first (any other file can be chosen too).
+/// The CAD files and meshes, imported into the design, are the importers' own list.
 pub fn extensions() -> Vec<&'static str> {
-    PICTURE_EXTS.iter().chain(TEXT_EXTS).chain(CAD_EXTS).chain(&["pdf"]).copied().collect()
+    // FreeCAD's own spelling: the dialog matches case on Linux, and adds only all lower and all upper.
+    let cad = solidcraft_engine::io::formats::part_extensions(true).into_iter().map(|e| if e == "fcstd" { "FCStd" } else { e });
+    PICTURE_EXTS.iter().chain(TEXT_EXTS).copied().chain(cad).chain(["pdf"]).collect()
 }
 
 /// What a file is, by its extension.
@@ -326,7 +326,7 @@ fn picture_within(name: String, bytes: &[u8], limit: usize) -> Result<Attachment
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(1024 * 1024 * 1024);
     reader.limits(limits);
-    let (img, turned) = solidcraft_engine::upright_image::decode_upright(reader).map_err(|e| failed(&name, e))?;
+    let (img, turned) = solidcraft_engine::render::image_orientation::decode_upright(reader).map_err(|e| failed(&name, e))?;
     if img.width() == 0 || img.height() == 0 {
         return Err(refused("ui.agent_chat_file_empty_picture", &name, &[]));
     }
@@ -528,7 +528,7 @@ mod tests {
         let sent = image::load_from_memory(tagged_bytes).unwrap();
         assert_eq!((sent.width(), sent.height()), (40, 60));
         let thumb = tagged.thumb.as_ref().expect("a chip");
-        assert!(thumb.size[1] > thumb.size[0], "the chip is portrait: {:?}", thumb.size);
+        assert!(thumb.resolution()[1] > thumb.resolution()[0], "the chip is portrait: {:?}", thumb.resolution());
     }
 
     #[test]
@@ -540,7 +540,7 @@ mod tests {
         let Content::Picture { mime, size, bytes } = &a.content else { panic!("a picture") };
         assert_eq!((*mime, *size), ("image/png", [1600, 1120]));
         assert_eq!(bytes.as_slice(), std::fs::read(&small).unwrap().as_slice(), "small enough: sent as it came");
-        assert!(a.thumb.as_ref().is_some_and(|t| t.size[0] <= 64 && t.size[1] <= 64));
+        assert!(a.thumb.as_ref().is_some_and(|t| t.resolution()[0] <= 64 && t.resolution()[1] <= 64));
         let big = d.join("photo.JPG");
         image::RgbImage::from_pixel(4000, 1000, image::Rgb([10, 10, 10])).save_with_format(&big, image::ImageFormat::Jpeg).unwrap();
         let b = read(&big).unwrap();

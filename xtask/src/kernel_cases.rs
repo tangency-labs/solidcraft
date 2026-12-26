@@ -49,6 +49,10 @@ pub(crate) struct Options {
     /// `--accepted-base FILE`: the base's `SLOWDOWNS_ACCEPTED`, whose lines are history, not this
     /// change's acceptances (required with `--base-cli` or `--base-results`; a missing file has none).
     pub(crate) accepted_base: Option<String>,
+    /// `--versions-only` (with `--base-results`): compare only the features' results with main's
+    /// (the result-number check), no times and no repeated runs. Pull requests and merge groups run
+    /// this; the speed comparison runs nightly and locally (`cargo xtask perf`).
+    pub(crate) versions_only: bool,
     /// The run is the ladder's (`--ladder`), for the gate's report.
     pub(crate) ladder: bool,
     /// This tree's list of accepted slowdowns (`tests/kernel-cases/SLOWDOWNS_ACCEPTED`).
@@ -116,7 +120,11 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
     if base_cli.is_some() && base_results.is_some() {
         return Err("--base-cli and --base-results are two ways to give the base: give one".into());
     }
-    if base_results.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
+    let versions_only = rest.contains(&"--versions-only");
+    if versions_only && base_results.is_none() {
+        return Err("--versions-only compares the features' results with main's recorded run: give --base-results FILE".into());
+    }
+    if base_results.is_some() && !versions_only && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
         return Err("--base-results needs --cli (the build whose cases are compared) and --accepted-base FILE (the base's \
                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
             .into());
@@ -145,6 +153,7 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         base_cli,
         base_results,
         accepted_base,
+        versions_only,
         ladder: rest.contains(&"--ladder"),
         accepted: root().join(crate::kernel_perf::ACCEPTED),
         strict: rest.contains(&"--strict"),
@@ -251,6 +260,12 @@ fn wait_draining(mut child: std::process::Child, timeout: Duration) -> Result<Op
     Ok(Some(std::process::Output { status, stdout: join(stdout)?, stderr: join(stderr)? }))
 }
 
+/// Removes the `$OUT` folder of a case process that has ended. The CLI does it itself
+/// (`Scratch` in its `kernel_cases.rs`, which names the folder) unless it was killed or crashed.
+fn remove_scratch(pid: u32) {
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("solidcraft-kernel-cases-{pid}")));
+}
+
 fn run_case(o: &Options, case: &Path) -> Value {
     let rel = case.strip_prefix(root()).unwrap_or(case).to_path_buf();
     let mut cmd = match &o.cli {
@@ -302,7 +317,10 @@ fn run_case(o: &Options, case: &Path) -> Value {
     // A case may need longer than the run's timeout (`timeout_s`, at most 30 min).
     let timeout = read(&case.join("expected.json"))["timeout_s"].as_u64().map_or(o.timeout, |s| Duration::from_secs(s.min(1800)).max(o.timeout));
     let start = Instant::now();
-    let out = match wait_draining(child, timeout) {
+    let pid = child.id();
+    let waited = wait_draining(child, timeout);
+    remove_scratch(pid);
+    let out = match waited {
         Ok(Some(out)) => out,
         Ok(None) => return base("hang", format!("no result after {} s", timeout.as_secs())),
         Err(e) => return base("fail", e),

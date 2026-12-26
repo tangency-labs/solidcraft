@@ -149,6 +149,9 @@ pub(crate) fn exported(s: &Session, bodies: &[String]) -> Option<Vec<u8>> {
 /// picture that fails, even by a panic inside wgpu, only leaves the save
 /// without its picture (#24983).
 fn draw(mut scene: Scene, camera: &Camera, [width, height]: [usize; 2]) -> Option<Vec<u8>> {
+    // Not supersampled: every save draws one, and saving must not take longer for it. The GPU
+    // still multisamples it as every picture.
+    scene.supersample = Some(1);
     let rgba = match crate::capture::installed() {
         Some(renderer) => {
             let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
@@ -181,15 +184,16 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
     if bodies.len() > MAX_BODIES {
         return None;
     }
-    let mut scene = Scene::default();
+    // A picture of the design shows it as the view does; one of an export, as it is exported.
+    let bodies: Vec<_> = bodies.into_iter().map(|b| (b, if exported.is_some() { 1.0 } else { s.display_opacity(&b.name) as f32 })).collect();
     let began = Instant::now();
+    warm_meshes(&bodies, began);
+    let mut scene = Scene::default();
     let mut triangles = 0usize;
-    for body in bodies {
+    for (body, shown) in bodies {
         if began.elapsed() > MESHING {
             return None;
         }
-        // A picture of the design shows it as the view does; one of an export, as it is exported.
-        let shown = if exported.is_some() { 1.0 } else { s.display_opacity(&body.name) as f32 };
         if shown <= 0.0 {
             continue;
         }
@@ -242,9 +246,30 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
     Some((scene, camera))
 }
 
+/// Mesh the shown `bodies` that have no mesh yet on all cores, before [`scene`] takes them one
+/// by one: a design opened or put together without being drawn (an assembly file a STEP split
+/// writes) has none, and meshing its parts one after another held up its save (#29801). Each
+/// body's mesh is the one [`scene`] would make, kept as it keeps it, so the picture is the same.
+/// No body is started once meshing has run past [`MESHING`] or the meshes made hold more than
+/// [`MAX_TRIANGLES`]: [`scene`] gives the picture up then anyway.
+fn warm_meshes(bodies: &[(&solidcraft_doc::ModelBody, f32)], began: Instant) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cold: Vec<_> = bodies.iter().filter(|(body, shown)| *shown > 0.0 && !body.mesh_in_place_made()).map(|(body, _)| *body).collect();
+    // One body is meshed as soon here as on a thread started for it.
+    if cold.len() < 2 {
+        return;
+    }
+    let triangles = AtomicUsize::new(0);
+    solidcraft_kernel::for_each_on_threads(&cold, 16, |body| {
+        if began.elapsed() <= MESHING && triangles.load(Ordering::Relaxed) <= MAX_TRIANGLES {
+            triangles.fetch_add(body.mesh_in_place().0.triangle_count(), Ordering::Relaxed);
+        }
+    });
+}
+
 /// The shown sketches' curves, for a design with no body to show.
 fn sketch_lines(s: &Session) -> Option<Vec<SceneLine>> {
-    let guides = crate::view::Guides { grid: false, axes: false };
+    let guides = crate::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: crate::view::GridLadder::DEFAULT };
     let mut lines = crate::view::scene_with_guides(s, &Camera::default(), &[], guides).ok()?.lines;
     for line in &mut lines {
         line.width = SKETCH_WIDTH;
@@ -396,6 +421,45 @@ mod tests {
     }
 
     /// #9449: a selected-body export pictures only those bodies.
+    /// Bodies no view has drawn are meshed for the picture on all cores, and the picture is the
+    /// one drawn from bodies meshed one by one (#29801). A hidden body is not meshed for it.
+    #[test]
+    fn a_picture_meshes_its_bodies_at_once_and_draws_what_one_by_one_would() {
+        let design = || {
+            let mut session = Session::default();
+            for (i, size) in [8, 12, 20, 30].into_iter().enumerate() {
+                let corner = [i as f64 * 40.0, 0.0, 0.0];
+                session.execute("solid.box", &json!({"length":size,"width":size,"height":size,"corner":corner,"body_name":format!("B{i}")})).unwrap();
+            }
+            session.execute("solid.cylinder", &json!({"radius":6,"height":50,"body_name":"Hidden"})).unwrap();
+            session.execute("browser.visibility", &json!({"items":["Hidden"],"visible":false})).unwrap();
+            session
+        };
+        let made = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), b.mesh_in_place_made())).collect::<Vec<_>>();
+
+        let one_by_one = design();
+        for body in &one_by_one.world_state().unwrap().bodies {
+            if body.name != "Hidden" {
+                body.mesh_in_place();
+            }
+        }
+        let at_once = design();
+        assert!(made(&at_once).iter().all(|(_, made)| !made), "nothing is meshed before the picture");
+        assert_eq!(draw_cpu(&at_once), draw_cpu(&one_by_one));
+        for (name, made) in made(&at_once) {
+            assert_eq!(made, name != "Hidden", "{name}");
+        }
+
+        // Warming alone makes the shown bodies' meshes, and those of no body shown at 0.
+        let warmed = design();
+        let world = warmed.world_state().unwrap();
+        let bodies: Vec<_> = world.bodies.iter().map(|b| (b, if b.name == "B0" { 0.0 } else { 1.0 })).collect();
+        warm_meshes(&bodies, Instant::now());
+        for (body, shown) in bodies {
+            assert_eq!(body.mesh_in_place_made(), shown > 0.0, "{}", body.name);
+        }
+    }
+
     #[test]
     fn an_export_thumbnail_shows_only_the_exported_bodies() {
         let mut session = Session::default();

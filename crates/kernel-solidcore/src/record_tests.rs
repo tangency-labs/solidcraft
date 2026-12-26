@@ -1,6 +1,7 @@
 //! The creation builders' histories: every face's origin checked against the geometry the
 //! builder made it from.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -172,7 +173,7 @@ fn extrude_sides_follow_profile_segments_in_any_order() {
 /// A big arc sweeps one face, as every segment does.
 #[test]
 fn extrude_a_big_arc_gives_one_face_of_one_segment() {
-    let (a, b) = (Vec2::new(10.0 * (0.3f64).cos(), -10.0 * (0.3f64).sin()), Vec2::new(10.0 * (0.3f64).cos(), 10.0 * (0.3f64).sin()));
+    let (a, b) = (Vec2::new(10.0 * (0.3f64).det_cos(), -10.0 * (0.3f64).det_sin()), Vec2::new(10.0 * (0.3f64).det_cos(), 10.0 * (0.3f64).det_sin()));
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.3, sweep: TAU - 0.6 };
     let r = Region2 { outer: Loop2 { segs: vec![arc, Seg2::Line { a, b }] }, holes: vec![] };
     let body = crate::extrude(&Plane::XY, std::slice::from_ref(&r), 0.0, 5.0).unwrap().pop().unwrap();
@@ -220,7 +221,7 @@ fn expected_revolution(b: &Body, r: &Region2) -> Vec<Vec<FaceOrigin>> {
     expected_swept(
         b,
         r,
-        |p| Vec2::new(p.x.hypot(p.y), p.z),
+        |p| Vec2::new(p.x.det_hypot(p.y), p.z),
         1e-6,
         |pts| Some(if pts.iter().all(|p| p.y.abs() < 1e-9 && p.x > -1e-9) { START } else { END }),
     )
@@ -459,7 +460,7 @@ fn sweeps_along_paths() {
     let curve: Vec<Vec3> = (0..=40)
         .map(|i| {
             let t = i as f64 / 40.0 * FRAC_PI_2;
-            Vec3::new(30.0 * t.sin(), 30.0 * (1.0 - t.cos()), 10.0 * t)
+            Vec3::new(30.0 * t.det_sin(), 30.0 * (1.0 - t.det_cos()), 10.0 * t)
         })
         .collect();
     let plane = Plane::from_normal(curve[0], (curve[1] - curve[0]).normalized().unwrap()).unwrap();

@@ -25,6 +25,7 @@
 //! - `M30` ends the program. Anything else is a warning, not an error. A drill file with no
 //!   holes reads as empty with a warning; text with nothing of a drill file in it is refused.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -123,13 +124,13 @@ impl Drills {
 /// The outline of an arc slot of half width `r` along the counter-clockwise arc around `c`
 /// from `a` to `b`: outer arc, end cap at `b`, inner arc, end cap at `a`.
 fn arc_outline(c: Vec2, a: Vec2, b: Vec2, r: f64, out: &mut Vec<Geom2>) {
-    let radius = (a.x - c.x).hypot(a.y - c.y);
-    let rb = (b.x - c.x).hypot(b.y - c.y);
+    let radius = (a.x - c.x).det_hypot(a.y - c.y);
+    let rb = (b.x - c.x).det_hypot(b.y - c.y);
     if !(radius - r > 1e-9) || !(rb > 1e-9) {
         return;
     }
     let (inner, outer) = (radius - r, radius + r);
-    if (a.x - b.x).hypot(a.y - b.y) < 1e-9 {
+    if (a.x - b.x).det_hypot(a.y - b.y) < 1e-9 {
         out.push(Geom2::Circle(c, outer));
         out.push(Geom2::Circle(c, inner));
         return;
@@ -157,7 +158,7 @@ fn finite(p: Vec2) -> bool {
 /// points exactly, so they join into one loop.
 fn slot_outline(a: Vec2, b: Vec2, r: f64, out: &mut Vec<Geom2>) {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let len = dx.hypot(dy);
+    let len = dx.det_hypot(dy);
     if !(len > 1e-9) {
         out.push(Geom2::Circle(a, r));
         return;
@@ -695,8 +696,8 @@ impl Reader {
             self.bad_arcs = self.bad_arcs.saturating_add(1);
             return;
         };
-        let path_radius = (from.0 - c.0).hypot(from.1 - c.1);
-        if !(path_radius > 1e-9) || !((to.0 - c.0).hypot(to.1 - c.1) > 1e-9) {
+        let path_radius = (from.0 - c.0).det_hypot(from.1 - c.1);
+        if !(path_radius > 1e-9) || !((to.0 - c.0).det_hypot(to.1 - c.1) > 1e-9) {
             self.bad_arcs = self.bad_arcs.saturating_add(1);
             return;
         }
@@ -912,7 +913,7 @@ fn in_range(p: (f64, f64)) -> bool {
 /// radius reaches both ends.
 fn centre_from_radius(a: (f64, f64), b: (f64, f64), r: f64, ccw: bool) -> Option<(f64, f64)> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let d = dx.hypot(dy);
+    let d = dx.det_hypot(dy);
     let half = d / 2.0;
     if !(d > 1e-9) || !r.is_finite() || r.abs() < half - 1e-9 {
         return None;

@@ -15,6 +15,8 @@ pub const IMAGE_KEY: &str = "x-solidcraft-image";
 const SWATCH_KEPT_SIDE: u32 = 256;
 /// The same for an `x-solidcraft-image` picture.
 const IMAGE_KEPT_SIDE: u32 = 512;
+/// The same for a picture a plugin panel shows, which can be as wide as the panel.
+const PANEL_KEPT_SIDE: u32 = 1024;
 
 /// Decoded once at package load, independent of any UI or theme.
 #[derive(Clone, Debug)]
@@ -87,6 +89,11 @@ pub fn decode(path: &str, bytes: &[u8]) -> Result<Swatch, String> {
 /// The same decoding for an `x-solidcraft-image` picture, kept at most 512 pixels on a side.
 pub fn decode_image(path: &str, bytes: &[u8]) -> Result<Swatch, String> {
     decode_kept(path, bytes, IMAGE_KEPT_SIDE)
+}
+
+/// The same decoding for a picture in a plugin panel, kept at most 1024 pixels on a side.
+pub fn decode_panel_picture(path: &str, bytes: &[u8]) -> Result<Swatch, String> {
+    decode_kept(path, bytes, PANEL_KEPT_SIDE)
 }
 
 /// Decodes `bytes` whatever their size and the picture's. A picture whose pixels the computer

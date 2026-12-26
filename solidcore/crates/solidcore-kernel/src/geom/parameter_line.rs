@@ -1,6 +1,8 @@
 //! Exact straight parameter-line restriction of a positive rational tensor, moved to the neutral
-//! `cad-nurbs` with its knot-vector half and re-exported here.
-pub use cad_nurbs::parameter_line::{basis_bezier, extract, restrict_row, split_basis, Error};
+//! `solidcore-nurbs` with its knot-vector half and re-exported here.
+pub use solidcore_nurbs::parameter_line::{
+    basis_bezier, extract, restrict_row, split_basis, Error,
+};
 
 #[cfg(test)]
 mod tests {
@@ -131,8 +133,8 @@ mod tests {
         use crate::eval::pcurve::find_span;
         use crate::eval::vec::VecExt as _;
         use crate::Vec3;
-        use cad_nurbs::basis::{binomial, local_basis, Side};
-        use cad_nurbs::parameter_line::{basis_bezier, check_knots, Error};
+        use solidcore_nurbs::basis::{binomial, local_basis, Side};
+        use solidcore_nurbs::parameter_line::{basis_bezier, check_knots, Error};
 
         const MAX_SPLINE_DEGREE: usize = crate::eval::plan::MAX_SPLINE_DEGREE;
         const MAX_SURFACE_POINTS: usize = 1 << 20;

@@ -90,6 +90,35 @@ impl Default for RenderSetup {
     }
 }
 
+/// The largest size of exactly the shape `width` : `height`, no larger than it, that `accepts`
+/// takes (#28842): whole steps of the reduced ratio, so the shape stays exact. Every image limit
+/// takes a smaller size of a shape it takes, so the steps are searched by halving. `None` for a
+/// zero size or when no step is taken.
+pub fn largest_accepted_size(width: u32, height: u32, accepts: impl Fn(u32, u32) -> bool) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if accepts(width, height) {
+        return Some((width, height));
+    }
+    let (mut steps, mut rest) = (width, height);
+    while rest != 0 {
+        (steps, rest) = (rest, steps % rest);
+    }
+    let (step_w, step_h) = (width / steps, height / steps);
+    // `taken` steps are accepted (0: none known yet), `refused` steps are not.
+    let (mut taken, mut refused) = (0, steps);
+    while refused - taken > 1 {
+        let mid = taken + (refused - taken) / 2;
+        if accepts(step_w * mid, step_h * mid) {
+            taken = mid;
+        } else {
+            refused = mid;
+        }
+    }
+    (taken > 0).then(|| (step_w * taken, step_h * taken))
+}
+
 impl RenderSetup {
     pub fn validate(&self) -> Result<()> {
         let (limits, cpu) = match &self.job {
@@ -703,6 +732,45 @@ mod tests {
         let message = gpu(8193, 8193).validate().unwrap_err().to_string();
         assert!(message.contains("(8192 pixels per side, 33554432 pixels in all)"), "{message}");
         assert!(!message.contains("CPU resource profile"), "{message}");
+    }
+
+    /// #28842: under progressive CPU ray tracing on Compact (1,048,576 pixels), each frame
+    /// preset's largest size keeps its exact shape, is accepted, and one more step is refused.
+    #[test]
+    fn largest_accepted_size_keeps_the_exact_shape_within_the_job_limits() {
+        use solidcraft_render::job::{CpuBudget, CpuProgressiveOptions};
+        let job = |samples_per_pixel| {
+            let progressive = Some(CpuProgressiveOptions { samples_per_pixel, seed: 0 });
+            let options = Box::new(CpuJob { budget: CpuBudget::Compact, progressive, ..Default::default() });
+            Some(RenderJob::CpuRaytrace { transparent_background: false, options })
+        };
+        let setup = |samples, width, height| RenderSetup { width, height, job: job(samples), ..Default::default() };
+        let largest = |samples, width, height| largest_accepted_size(width, height, |w, h| setup(samples, w, h).validate().is_ok());
+        for ((width, height), fitted, next) in [
+            ((1920, 1080), (1360, 765), (1376, 774)),
+            ((1620, 1080), (1254, 836), (1257, 838)),
+            ((1080, 1080), (1024, 1024), (1025, 1025)),
+            ((864, 1080), (864, 1080), (864, 1080)),
+            ((1080, 1920), (765, 1360), (774, 1376)),
+        ] {
+            assert_eq!(largest(16, width, height), Some(fitted), "{width} × {height}");
+            setup(16, fitted.0, fitted.1).validate().unwrap();
+            if fitted != (width, height) {
+                assert!(setup(16, width, height).validate().is_err(), "{width} × {height}");
+                assert!(setup(16, next.0, next.1).validate().is_err(), "{next:?} is the next step past {fitted:?}");
+            }
+        }
+        // The job's camera samples bound the size too: 64 samples a pixel leave 262,144 pixels.
+        assert_eq!(largest(64, 1920, 1080), Some((672, 378)));
+        setup(64, 672, 378).validate().unwrap();
+        assert!(setup(64, 688, 387).validate().is_err());
+        // Sizes that fit come back unchanged; a zero size or a check that takes nothing gives none.
+        assert_eq!(
+            largest_accepted_size(1920, 1080, |w, h| RenderSetup { width: w, height: h, ..Default::default() }.validate().is_ok()),
+            Some((1920, 1080))
+        );
+        assert_eq!(largest(16, 0, 1080), None);
+        assert_eq!(largest_accepted_size(1920, 1080, |_, _| false), None);
     }
 
     #[test]

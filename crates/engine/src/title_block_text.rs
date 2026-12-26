@@ -6,8 +6,8 @@
 //!   with each field read ([`read`], [`Values::text`]). `drawing.inspect` lists it, and the sheet scene
 //!   sets it. A note's text reads its fields by the same [`read`].
 //! - [`lay`] measures each label as one line at its place, and each value's lines in its value box,
-//!   broken between words to the box's width when its fit wraps. What doesn't fit is shown whole
-//!   and noted ([`Warning`]). A text the drawing's font can't set is left off the sheet and noted
+//!   broken between words to the box's width when its fit wraps. A label or a line too wide is set
+//!   smaller, then clipped; what else doesn't fit is shown whole. Each is noted ([`Warning`]). A text the drawing's font can't set is left off the sheet and noted
 //!   with why, so one name in a script no font has never fails the sheet or its export. The window's
 //!   sheet doesn't wait for the search for fonts to fall back to: a text it is still looking for is
 //!   off the sheet until then ([`Laid::pending`]), never noted as refused.
@@ -256,7 +256,9 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
     for (cell, placed) in block.cells.iter().zip(&layout.cells) {
         let mut notes = Vec::new();
         let label = cell.label.as_ref().zip(placed.label_at);
-        let label = label.map(|(label, at)| fonts.lines(&label.text, label.cap_mm, None, &TextStyle::default()).map(|lines| (lines, at)));
+        // A label has the width its value has below it: both are padded in from the cell's sides.
+        let width = placed.value_box.size().x;
+        let label = label.map(|(label, at)| label_lines(&label.text, label.cap_mm, width, fonts, &mut notes).map(|lines| (lines, at)));
         let value = match (&cell.kind, shown.iter().find(|shown| shown.name == cell.name)) {
             (CellKind::Text(text), Some(value)) => Some(value_lines(text, placed.value_box, fonts, &value.text, &mut notes)),
             _ => None,
@@ -305,7 +307,6 @@ fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &st
     };
     let style = TextStyle { align, ..TextStyle::default() };
     let wrap = text.fit.wrap.then_some(width);
-    let widest = |lines: &PaperLines| lines.lines.iter().map(|(_, w)| *w).fold(0.0, f64::max);
     let mut cap = text.cap_mm;
     let mut lines = fonts.lines(value, cap, wrap, &style)?;
     notes.extend(text.fit.warn_chars(value).map(Note::Fit));
@@ -323,29 +324,7 @@ fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &st
         }
         notes.push(Note::Fit(Warning::Width));
         if widest(&lines) > width + EPS {
-            // Still too wide at the least size: keep the most characters that fit, with an ellipsis.
-            let chars: Vec<char> = value.chars().collect();
-            let with = |kept: usize| chars.iter().take(kept).chain(ELLIPSIS.chars().collect::<Vec<_>>().iter()).collect::<String>();
-            let (mut fits, mut over) = (None, chars.len());
-            let mut low = 0;
-            while low < over {
-                let mid = low + (over - low).div_ceil(2);
-                let tried = fonts.lines(&with(mid), cap, wrap, &style)?;
-                if widest(&tried) > width + EPS {
-                    over = mid - 1;
-                } else {
-                    low = mid;
-                    fits = Some(tried);
-                }
-            }
-            lines = match fits {
-                Some(lines) => lines,
-                None => fonts.lines(&with(0), cap, wrap, &style)?,
-            };
-            if widest(&lines) > width + EPS {
-                // Not even the ellipsis fits: the value draws nothing, and the notes say so.
-                lines = fonts.lines("", cap, wrap, &style)?;
-            }
+            lines = clipped(value, cap, wrap, width, fonts, &style)?;
             notes.push(Note::Fit(Warning::Clipped));
         }
     }
@@ -353,6 +332,58 @@ fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &st
         .map_err(|e| SketchError::Invalid(e.to_string()))?;
     notes.extend(height.map(Note::Fit));
     Ok((lines, at))
+}
+
+/// The widest of `lines`, in millimetres.
+fn widest(lines: &PaperLines) -> f64 {
+    lines.lines.iter().map(|(_, w)| *w).fold(0.0, f64::max)
+}
+
+/// `text` at `cap` with the most of its characters that fit `width`, then [`ELLIPSIS`]; nothing
+/// at all when not even the ellipsis fits.
+fn clipped(text: &str, cap: f64, wrap: Option<f64>, width: f64, fonts: &PaperFonts, style: &TextStyle) -> Result<PaperLines, SketchError> {
+    let chars: Vec<char> = text.chars().collect();
+    let with = |kept: usize| chars.iter().take(kept).chain(ELLIPSIS.chars().collect::<Vec<_>>().iter()).collect::<String>();
+    let (mut fits, mut over) = (None, chars.len());
+    let mut low = 0;
+    while low < over {
+        let mid = low + (over - low).div_ceil(2);
+        let tried = fonts.lines(&with(mid), cap, wrap, style)?;
+        if widest(&tried) > width + EPS {
+            over = mid - 1;
+        } else {
+            low = mid;
+            fits = Some(tried);
+        }
+    }
+    let lines = match fits {
+        Some(lines) => lines,
+        None => fonts.lines(&with(0), cap, wrap, style)?,
+    };
+    if widest(&lines) > width + EPS {
+        // Not even the ellipsis fits: the text draws nothing, and the notes say so.
+        return fonts.lines("", cap, wrap, style);
+    }
+    Ok(lines)
+}
+
+/// A label's one line at `cap_mm`, no wider than `width` (#24621), by the rule a value's line has:
+/// set smaller down to [`least_cap`], and past that clipped with [`ELLIPSIS`], so no ink reaches
+/// past the cell. Either is added to `notes` as [`Warning::Width`], a clipped one as
+/// [`Warning::Clipped`] too.
+fn label_lines(text: &str, cap_mm: f64, width: f64, fonts: &PaperFonts, notes: &mut Vec<Note>) -> Result<PaperLines, SketchError> {
+    let style = TextStyle::default();
+    let mut lines = fonts.lines(text, cap_mm, None, &style)?;
+    if widest(&lines) > width + EPS {
+        notes.push(Note::Fit(Warning::Width));
+        let cap = (cap_mm * width / widest(&lines) * (1.0 - 1e-9)).max(least_cap(cap_mm));
+        lines = fonts.lines(text, cap, None, &style)?;
+        if widest(&lines) > width + EPS {
+            lines = clipped(text, cap, None, width, fonts, &style)?;
+            notes.push(Note::Fit(Warning::Clipped));
+        }
+    }
+    Ok(lines)
 }
 
 /// The most sizes [`broken_to_fit`] tries between a cell's own cap height and its least.

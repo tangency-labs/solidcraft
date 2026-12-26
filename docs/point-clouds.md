@@ -128,21 +128,32 @@ colours).
 
 ## Deviation from a body
 
-`pointcloud.deviation` measures how far each point of a cloud lies from a body. It reads the
-cloud and the body where they are placed now and changes nothing: no placement, no colour, no undo
-step. It does not align the cloud, scale it or leave points out as outliers.
+`pointcloud.deviation` measures how far a scan lies from a CAD body. Give either a point cloud
+(`cloud`, by id or name) or a mesh body (`mesh`, by its placed body name). Both inputs keep their
+current placements. Measuring leaves the design and its undo history unchanged.
+
+For example, to check a partial STL or OBJ scan called Scan against a part called Housing, use
+
+```json
+{"command": "pointcloud.deviation", "params": {"mesh": "Scan", "body": "Housing", "tolerance": 0.1, "per_point": true}}
+```
+
+The command samples the mesh body's stored vertices in index order. A vertex shared by several
+triangles counts once. Indices in `worst` and `failures` refer to the placed mesh, whose vertex
+order can differ from the file's. The result gives `mesh` and `mesh_vertices` in place of
+`cloud` and `cloud_points`. The cloud's `point_precision_mm` field is absent for a mesh.
 
 - **Exact geometry.** Each distance is the kernel's closest-point solve on the body's faces as they
   are trimmed, with their edges and vertices. A point past a face's edge is measured to that edge,
   not to the face's unbounded surface. The display mesh plays no part, so a finer or coarser view
-  gives the same result. A mesh body is refused.
+  gives the same result. The reference `body` must have exact faces.
 - **Sign.** For a body that encloses a volume, measured on all its faces, each distance has a sign:
   positive outside the material, negative inside it, zero on the boundary within the body's own
   tolerance. The kernel's exact point classification decides the side. A face set (`faces`) or an
   open body has no inside, so its distances are unsigned and `signed: true` is refused.
-- **Sampling.** At most `max_samples` points are measured (100,000 unless asked). A larger cloud is
+- **Sampling.** At most `max_samples` points are measured (100,000 unless asked). A larger scan is
   sampled at every *n*-th point, from the first point, with *n* the smallest whole number that keeps
-  the count within the limit. The result gives `cloud_points`, `sample_step`, `sampled`, `measured`
+  the count within the limit. The result gives `sample_step`, `sampled`, `measured`
   and `failed`, and `sampled` = `measured` + `failed`. A point the kernel cannot measure is listed in
   `failures` and left out of the statistics; it never counts as 0.
 - **Statistics.** `mean_abs_mm`, `rms_mm`, `max_abs_mm`, `mean_signed_mm` (signed only) and
@@ -159,12 +170,56 @@ What the numbers do and do not say:
   `body_tolerance_mm` is the body's own tolerance. The cloud stores its coordinates as 32-bit floats,
   and `point_precision_mm` says how far a stored point may lie from the value in its file.
 - **Sampling error.** `max_abs_mm` is the largest distance among the measured points, not a
-  certified maximum. A point the cloud does not have, or that sampling skipped, may lie farther.
+  certified maximum. A point missing from the scan or skipped by sampling may lie farther.
 - **Coverage.** The distances go from the points to the body only. A part of the body with no
   points near it does not show up, so a missing feature or a gap in the scan can go unseen.
 - **Scanner uncertainty.** The scanner's own noise and errors are in the points, and the command
   cannot tell them apart from a real difference in shape. The result is a sampled geometric
   comparison, not a check of conformity to a specification.
+
+## Tracing a scan in a sketch
+
+A sketch can be drawn over a scan with the ordinary sketch tools (#14352). Turn on **Snap to
+point clouds** in the Sketch Palette, under Snap, while a sketch is open in a design with a point cloud (or `ui.prefs`
+`sketch_snap_to_point_clouds`). It is off by default and kept for the next sketch.
+
+While a sketch tool places a point, a shown sample of a cloud near the cursor takes the snap
+(**Scan**). The point goes where the sample projects straight onto the sketch plane, along the
+plane's normal. It does not go where the cursor's ray meets the plane, which depends on the
+view. The view shows the sample itself as a ring and a dashed line from it to the point. A label
+says how far the sample lies off the sketch plane: the point is a projection, not a measurement
+on the plane.
+
+- **What can snap.** Only samples the view shows: a hidden cloud, a sample a filter hides and a
+  sample a section cuts away take no snap. A sample behind a body is hidden by it. A sample takes
+  the snap within a few pixels of the cursor, as a point cloud is picked. Of several samples in one
+  cloud, those on the front surface count, a back wall behind them does not; of those, the nearest
+  to the cursor wins, then the nearest to the eye, then the lower point index. Between two clouds,
+  the sample nearer the cursor on screen wins, as when the cursor hovers a cloud. The same view and
+  cursor give the same sample every time.
+- **What comes first.** The sketch's own points, the model's vertices and the sketch's curve
+  crossings and line midpoints win over a sample, so a traced outline still closes on its own
+  points. A line end on a sample stays there: the Line tool's horizontal and vertical snap does not
+  move it off the sample. A typed length or angle still wins.
+- **Only while drawing.** Placing a dimension's text and pasting at the cursor take no sample.
+- **No link to the cloud.** The point keeps plain sketch coordinates, as a point typed in would.
+  Nothing records which sample it came from. Moving the cloud, changing its units or up axis,
+  reloading it or deleting it leaves the sketch as it is. Undo, redo, saving and opening keep the
+  point where it was placed. To follow a moved scan, trace it again.
+
+Scripts and agents get the projection without the UI: `view.pick` with `sketch` (a sketch id)
+gives each point-cloud hit `sketch_point`, where it projects onto that sketch in sketch
+coordinates (mm), and `off_plane`, its signed distance from the plane along the normal (mm),
+computed as the snap computes them for its sample. The sample can differ: between two clouds
+`view.pick` ranks hits by depth, nearest the eye first, while the snap takes the sample nearer the
+cursor on screen.
+
+## Align Scan
+
+In **Align Scan**, pick points for the primary plane, direction and **Origin**. Once the live
+preview moves the point cloud, click the points where the preview shows them to add or remove
+origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
+Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
 ## Commands
 
@@ -179,10 +234,13 @@ What the numbers do and do not say:
   `occurrence.move` takes it).
 - `pointcloud.reload` — `cloud`; reads its file again (see [Reloading](#reloading)).
 - `pointcloud.delete`.
-- `pointcloud.deviation` — `cloud`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
+- `pointcloud.deviation` — `cloud` or `mesh`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
   `max_samples?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
 - `pointcloud.list` — each cloud with its `source`, its segment and triangle counts, its properties (name, whole-numbered or not, span, named
   values), its filters and its ramp's range as drawn (`color_range`).
+- `view.pick` — with `clouds: true` (or `cloud_radius`, or `point_px` in the app) picks cloud
+  points; `sketch?` adds each hit's `sketch_point` and `off_plane` on that sketch (see
+  [Tracing a scan in a sketch](#tracing-a-scan-in-a-sketch)).
 - `doc.open` opens a point cloud file as a new design holding it; dropping one on the window
   adds it to the open design.
 

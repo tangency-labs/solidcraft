@@ -1,0 +1,24 @@
+{
+  "eu": {
+    "cmd.browser_expand_visible": "Zabaldu ikusgai guztiak",
+    "cmd.form.prototype.make_circular": "Egin Forma zirkularra",
+    "cmd.surface_edit_face": "Editatu aurpegia",
+    "cmd.weld.symbol.visibility": "Erakutsi edo ezkutatu soldadura-ikurrak",
+    "forms.circular.axis_required": "Gehitu eraikuntza-ardatz bat, edo aukeratu Formaren ardatzetako bat.",
+    "forms.circular.current": "Zirkularra ({sectors})",
+    "forms.circular.help": "Puntuak kaiolaren diseinuaren arabera parekatzen dira, sektore batetik hurrengora. Sektore bakoitza mantendutakoaren kopia birarazi bihurtzen da, ardatzeko puntuak ardatzera mugitzen dira, eta simetria zirkularrak aktibo jarraitzen du: puntu bat mugitzean, bere kopiak ere mugitzen dira, eta ardatzeko puntu bat ardatzean zehar bakarrik mugitzen da.",
+    "forms.circular.invalid_sectors": "Sektore kopuruak 2 eta 64 arteko zenbaki osoa izan behar du.",
+    "forms.circular.keep_average": "Sektore guztien batezbestekoa",
+    "forms.circular.keep_sector": "Hautatutako puntuaren sektorea",
+    "forms.circular.make_circular": "Egin zirkularra",
+    "forms.circular.make_circular_button": "Egin zirkularra…",
+    "forms.circular.point_picked": "Mantenduta: {point} puntuaren inguruko sektorea",
+    "forms.circular.point_required": "Hautatu ardatzetik kanpoko puntu bat Egin zirkularra ireki aurretik.",
+    "forms.circular.sectors": "Sektoreak",
+    "parts.dimension.crown_radius": "Koroaren erradioa",
+    "parts.dimension.recess": "Gurutze-zuloaren tamaina",
+    "parts.dimension.recess_depth": "Gurutze-zuloaren sakonera",
+    "parts.family.pan_head_screw": "Buru biribilduko torlojua, gurutze-zuloduna",
+    "ui.browser_expand_visible_below": "Zabaldu azpiko ikusgaiak"
+  }
+}

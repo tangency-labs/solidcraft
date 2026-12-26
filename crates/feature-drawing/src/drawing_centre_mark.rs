@@ -1,9 +1,10 @@
-//! Paper geometry for a centre mark on a face-on circle. The caller projects the circle into
-//! the view first; both the radius and overshoot given here are paper millimetres. Styling,
+//! Paper geometry for a centre mark. The caller projects the circle into the view first.
+//! Both the radii and overshoot given here are paper millimetres. Styling,
 //! reference resolution and gaps against other annotations belong to the scene builder.
 
 use std::cell::Cell;
 
+use cad_geom::circle_points::radial_through;
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_math::prelude::*;
@@ -21,16 +22,28 @@ pub struct Invalid(pub &'static str);
 /// not to the overshoot. Each returned segment is a complete path for the paper scene's line
 /// style; no dashes or interruption gaps are baked into the geometry.
 pub fn strokes(centre_mm: Vec2, radius_mm: f64, overshoot_mm: f64) -> Result<[Seg2; 2], Invalid> {
+    strokes_ends(centre_mm, radius_mm, [overshoot_mm; 4])
+}
+
+/// [`strokes`] with each arm its own overshoot past the circle, by +x, +y, -x and -y, as a drag on
+/// the sheet sets them. The first stroke runs from the -x end to the +x end, the second from the -y
+/// end to the +y end. With every overshoot the same, the strokes are [`strokes`]'s to the bit.
+pub fn strokes_ends(centre_mm: Vec2, radius_mm: f64, overshoot_mm: [f64; 4]) -> Result<[Seg2; 2], Invalid> {
+    projected_strokes(centre_mm, [radius_mm; 2], overshoot_mm)
+}
+
+/// As [`strokes_ends`], with the distance to the projected rim along each sheet axis.
+pub fn projected_strokes(centre_mm: Vec2, radii_mm: [f64; 2], overshoot_mm: [f64; 4]) -> Result<[Seg2; 2], Invalid> {
     if !centre_mm.is_finite() {
         return Err(Invalid("the centre must be finite"));
     }
-    if !radius_mm.is_finite() || radius_mm <= 0.0 {
+    if !radii_mm.iter().all(|r| r.is_finite() && *r > 0.0) {
         return Err(Invalid("the paper radius must be finite and above zero"));
     }
-    if !overshoot_mm.is_finite() || !(0.0..=MAX_SIDE_MM).contains(&overshoot_mm) {
+    if !overshoot_mm.iter().all(|o| o.is_finite() && (0.0..=MAX_SIDE_MM).contains(o)) {
         return Err(Invalid("the paper overshoot must be finite and between zero and the maximum sheet side"));
     }
-    crate::ops::paper_gaps::centre_cross([centre_mm.x, centre_mm.y], radius_mm, overshoot_mm)
+    paper_gaps::projected_centre_cross([centre_mm.x, centre_mm.y], radii_mm, overshoot_mm)
         .map(|strokes| strokes.map(|[a, b]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }))
         .ok_or(Invalid("the mark must have length and fit within the paper scene's coordinate limit"))
 }
@@ -39,18 +52,54 @@ pub fn strokes(centre_mm: Vec2, radius_mm: f64, overshoot_mm: f64) -> Result<[Se
 /// end. Selection and associativity are the caller's responsibility; this does not choose what
 /// model references establish the endpoints.
 pub fn centre_line(a: Vec2, b: Vec2, overshoot_mm: f64) -> Result<Seg2, Invalid> {
+    centre_line_ends(a, b, [overshoot_mm; 2])
+}
+
+/// [`centre_line`] with its own overshoot past each end, past `a` and then past `b`, as a drag on the
+/// sheet sets them. With both the same, the line is [`centre_line`]'s to the bit.
+pub fn centre_line_ends(a: Vec2, b: Vec2, overshoot_mm: [f64; 2]) -> Result<Seg2, Invalid> {
     if !a.is_finite() || !b.is_finite() {
         return Err(Invalid("the endpoints must be finite"));
     }
-    if !overshoot_mm.is_finite() || !(0.0..=MAX_SIDE_MM).contains(&overshoot_mm) {
+    if !overshoot_mm.iter().all(|o| o.is_finite() && (0.0..=MAX_SIDE_MM).contains(o)) {
         return Err(Invalid("the paper overshoot must be finite and between zero and the maximum sheet side"));
     }
-    let (start, end) = crate::ops::paper_gaps::extend([a.x, a.y], [b.x, b.y], overshoot_mm).map_err(|_| Invalid("the endpoints must be distinct"))?;
+    let (start, end) =
+        crate::ops::paper_gaps::extend_ends([a.x, a.y], [b.x, b.y], overshoot_mm).map_err(|_| Invalid("the endpoints must be distinct"))?;
     let (start, end) = (Vec2::new(start[0], start[1]), Vec2::new(end[0], end[1]));
     if !start.is_finite() || !end.is_finite() || [start.x, start.y, end.x, end.y].iter().any(|v| v.abs() > MAX_COORDINATE_MM) {
         return Err(Invalid("the line must fit within the paper scene's coordinate limit"));
     }
     Ok(Seg2::Line { a: start, b: end })
+}
+
+/// A pitch circle through hole centres, on paper: two half circles of `radius_mm` about
+/// `centre_mm`, split a quarter turn either side of the first hole, so a dash centred on each half
+/// sits on the first hole and opposite it. Also a radial centre line through each hole, running
+/// `overshoot_mm` past its rim. `holes` are each hole's projected centre and radius, in paper mm.
+pub fn pitch_circle(centre_mm: Vec2, radius_mm: f64, holes: &[(Vec2, f64)], overshoot_mm: f64) -> Result<([Seg2; 2], Vec<Seg2>), Invalid> {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    if !centre_mm.is_finite() {
+        return Err(Invalid("the centre must be finite"));
+    }
+    if !radius_mm.is_finite() || radius_mm <= 0.0 || [centre_mm.x, centre_mm.y].iter().any(|v| v.abs() + radius_mm > MAX_COORDINATE_MM) {
+        return Err(Invalid("the paper radius must be above zero and the circle within the paper scene's coordinate limit"));
+    }
+    // Each hole's diameter along the radius through it, and the first hole's angle about the centre.
+    let radial = |&(at, hole_mm): &(Vec2, f64)| {
+        if !hole_mm.is_finite() || hole_mm <= 0.0 {
+            return Err(Invalid("a hole's paper radius must be finite and above zero"));
+        }
+        radial_through(centre_mm, at, hole_mm).ok_or(Invalid("a hole must be finite and away from the circle's centre"))
+    };
+    let (_, at_first) = radial(holes.first().ok_or(Invalid("a pitch circle needs at least one hole"))?)?;
+    let halves = [at_first - FRAC_PI_2, at_first + FRAC_PI_2].map(|start| Seg2::Arc { center: centre_mm, radius: radius_mm, start, sweep: PI });
+    let mut lines = Vec::with_capacity(holes.len());
+    for hole in holes {
+        let ([a, b], _) = radial(hole)?;
+        lines.push(centre_line(a, b, overshoot_mm)?);
+    }
+    Ok((halves, lines))
 }
 
 #[cfg(test)]

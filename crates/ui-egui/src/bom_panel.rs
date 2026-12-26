@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use egui::RichText;
 use serde_json::{Map, Value, json};
+use solidcraft_engine::doc::bom::View;
 use solidcraft_engine::doc::metadata::{self, BOM_KEYS, FINISH, MATERIAL};
 
 use crate::SolveApp;
@@ -22,14 +23,14 @@ use solidcraft_theme::Tokens;
 pub struct BomPanel {
     document: String,
     focus_pending: bool,
-    /// Top level instead of flat.
-    pub top: bool,
+    /// Which levels to list: parts only, top level, or all levels (indented).
+    pub view: View,
     /// One row per definition instead of per part number.
     pub by_definition: bool,
     /// A part with a part number keeps its sub-parts (a bolt's washers and nut) in its row.
     pub group_children: bool,
-    /// The rows for (design revision, top, by_definition, group_children).
-    cache: Option<(u64, [bool; 3], Rc<Value>)>,
+    /// The rows for (design revision, view, by_definition, group_children).
+    cache: Option<(u64, (View, bool, bool), Rc<Value>)>,
     /// The picked row's index, its fields as edited (one for each of [`edit_keys`]), and what each of
     /// its components holds as far as Apply knows: the row's fields when it was picked, then what
     /// Apply last wrote to that component (by component id). A row grouped by part number shows the
@@ -63,7 +64,10 @@ impl BomPanel {
     }
 
     fn reconcile_pick(&mut self, rows: &[Value]) {
-        let matches_target = |row: &Value| self.target.as_ref().is_some_and(|(ids, names)| &row["components"] == ids && &row["definition"] == names);
+        let matches_target = |row: &Value| {
+            row["components"].as_array().is_some_and(|c| !c.is_empty())
+                && self.target.as_ref().is_some_and(|(ids, names)| &row["components"] == ids && &row["definition"] == names)
+        };
         if let Some(index) = self.picked
             && !rows.get(index).is_some_and(matches_target)
         {
@@ -81,14 +85,14 @@ impl BomPanel {
     }
 
     fn params(&self) -> Value {
-        json!({"levels": if self.top { "top" } else { "flat" }, "group_by": [if self.by_definition { "definition" } else { "part_number" }],
+        json!({"levels": self.view.as_str(), "group_by": [if self.by_definition { "definition" } else { "part_number" }],
             "group_children": self.group_children})
     }
 
     /// The bill of materials for the design as it is now (computed again only after a change).
     fn rows(&mut self, app: &mut SolveApp) -> Rc<Value> {
         let revision = app.session.revision;
-        let key = [self.top, self.by_definition, self.group_children];
+        let key = (self.view, self.by_definition, self.group_children);
         if let Some((r, k, v)) = &self.cache
             && (*r, *k) == (revision, key)
         {
@@ -293,38 +297,50 @@ fn actions(ui: &mut egui::Ui, selected: bool) -> Option<Action> {
 }
 
 fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
-    let was = (d.top, d.by_definition, d.group_children);
+    let was = (d.view, d.by_definition, d.group_children);
     let available = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
     ui.horizontal_wrapped(|ui| {
         let mut used = 0.0;
-        for (key, option, labels) in
-            [("bom:levels", &mut d.top, ["Parts only", "Top level"]), ("bom:group-by", &mut d.by_definition, ["By part number", "By definition"])]
-        {
-            let width = labels.iter().map(|label| ui_kit::ContentWidth::button(ui, label)).fold(0.0, f32::max) * 2.0;
-            let width = width.min(available);
-            if used > 0.0 && used + width + ui.spacing().item_spacing.x * 3.0 > available {
-                ui.end_row();
-                used = 0.0;
-            }
-            used += width + ui.spacing().item_spacing.x * 3.0;
-            let mut selected = usize::from(*option);
-            let response = ui
-                .push_id(key, |ui| {
-                    ui.allocate_ui(egui::vec2(width, ui_kit::row_height()), |ui| ui_kit::segmented(ui, &mut selected, &labels, Default::default()))
+        let level_labels = ["Parts only", "Top level", "All levels"];
+        let level_width = (level_labels.iter().map(|label| ui_kit::ContentWidth::button(ui, label)).fold(0.0, f32::max) * 3.0).min(available);
+        let mut level_selected = View::ALL.iter().position(|v| *v == d.view).unwrap_or(0);
+        let response = ui
+            .push_id("bom:levels", |ui| {
+                ui.allocate_ui(egui::vec2(level_width, ui_kit::row_height()), |ui| {
+                    ui_kit::segmented(ui, &mut level_selected, &level_labels, Default::default())
                 })
-                .inner
-                .response;
-            solidcraft_ui_registry::publish_target(key, response.rect);
-            *option = selected == 1;
-            ui.separator();
+            })
+            .inner
+            .response;
+        solidcraft_ui_registry::publish_target("bom:levels", response.rect);
+        d.view = View::ALL.get(level_selected).copied().unwrap_or(View::PartsOnly);
+        used += level_width + ui.spacing().item_spacing.x * 3.0;
+        ui.separator();
+
+        let group_labels = ["By part number", "By definition"];
+        let group_width = (group_labels.iter().map(|label| ui_kit::ContentWidth::button(ui, label)).fold(0.0, f32::max) * 2.0).min(available);
+        if used > 0.0 && used + group_width + ui.spacing().item_spacing.x * 3.0 > available {
+            ui.end_row();
         }
+        let mut group_selected = usize::from(d.by_definition);
+        let response = ui
+            .push_id("bom:group-by", |ui| {
+                ui.allocate_ui(egui::vec2(group_width, ui_kit::row_height()), |ui| {
+                    ui_kit::segmented(ui, &mut group_selected, &group_labels, Default::default())
+                })
+            })
+            .inner
+            .response;
+        solidcraft_ui_registry::publish_target("bom:group-by", response.rect);
+        d.by_definition = group_selected == 1;
+        ui.separator();
     });
     ui.push_id("bom-group-children", |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let response = crate::ui_kit::checkbox(ui, tr!("bom.group_children"), &mut d.group_children);
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
     });
-    if was != (d.top, d.by_definition, d.group_children) {
+    if was != (d.view, d.by_definition, d.group_children) {
         d.clear_pick();
     }
 }
@@ -335,19 +351,43 @@ fn report(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) -> Option<Val
     let rows = bom["rows"].as_array().map_or(&[][..], Vec::as_slice);
     d.reconcile_pick(rows);
     ui.separator();
+    for (index, warning) in bom["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
+        ui_kit::text(ui, &crate::i18n::tr_diagnostic(warning), ui_kit::Text::Note(&format!("bom-warning:{index}")));
+    }
     table(ui, d, rows);
     let summary = tr!("bom.summary", rows = &rows.len().to_string(), placed = &text(&bom, "total_occurrences"));
     ui_kit::text(ui, &summary, ui_kit::Text::Note("bom-summary"));
     d.picked.and_then(|i| rows.get(i)).cloned()
 }
 
+fn flattened_children<'a>(row: &'a Value, prefix: &str) -> Vec<(String, &'a Value)> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, &'a Value)> = row["children"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(idx, child)| (format!("{prefix}:child:{idx}"), child))
+        .collect();
+    while let Some((key, node)) = stack.pop() {
+        if let Some(children) = node["children"].as_array() {
+            for (idx, child) in children.iter().enumerate().rev() {
+                stack.push((format!("{key}:{idx}"), child));
+            }
+        }
+        out.push((key, node));
+    }
+    out
+}
+
 fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
     let t = Tokens::get();
     let available = ui.available_width();
     let (mut item_width, mut part_width, mut qty_width) = (0.0_f32, 0.0_f32, 0.0_f32);
-    for (row, picker) in
-        rows.iter().flat_map(|row| std::iter::once((row, true)).chain(row["children"].as_array().into_iter().flatten().map(|child| (child, false))))
-    {
+    let children_of: Vec<Vec<(String, &Value)>> = rows.iter().enumerate().map(|(i, row)| flattened_children(row, &i.to_string())).collect();
+    for (row, picker) in rows.iter().map(|row| (row, true)).chain(children_of.iter().flat_map(|list| list.iter().map(|(_, child)| (*child, false)))) {
         item_width =
             item_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "item")) + if picker { ui.spacing().button_padding.x * 2.0 } else { 0.0 });
         part_width = part_width.max(ui_kit::ContentWidth::label(ui, &text(row, "part_number")));
@@ -361,7 +401,7 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         ui_kit::Column::new(tr!("bom.column.revision"), 0.0),
         ui_kit::Column::new(tr!("bom.column.definition"), 0.0),
         ui_kit::Column::new("Material", 0.0),
-        ui_kit::Column::new("Finish", 0.0),
+        ui_kit::Column::new(tr!("ui.design_properties.finish"), 0.0),
     ];
     let keys = COLUMN_KEYS.to_vec();
     // Every column stays reachable: a narrow panel scrolls the table sideways.
@@ -384,10 +424,15 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         ui_kit::table_custom(ui, "bom", &columns, tr!("manage.empty"), |ui, table| {
             table.headers(ui, |_, _| false);
             for (i, row) in rows.iter().enumerate() {
-                let picked = d.picked == Some(i);
+                let editable = row["components"].as_array().is_some_and(|c| !c.is_empty());
+                let picked = editable && d.picked == Some(i);
                 table.row(ui, &i.to_string(), picked, |cells| {
                     cells.cell(|ui| {
                         let item = text(row, "item");
+                        if !editable {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui_kit::text(ui, &item, ui_kit::Text::MonoInline));
+                            return;
+                        }
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         let response = ui
                             .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -414,8 +459,8 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
                     });
                     rest(cells, row);
                 });
-                for (child, c) in row["children"].as_array().into_iter().flatten().enumerate() {
-                    table.row(ui, &format!("{i}:child:{child}"), false, |cells| {
+                for (child_key, c) in children_of.get(i).map(Vec::as_slice).unwrap_or(&[]) {
+                    table.row(ui, child_key, false, |cells| {
                         cells.cell(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui_kit::text(ui, &text(c, "item"), ui_kit::Text::MonoInline)
@@ -468,6 +513,69 @@ mod tests {
             )
             .unwrap();
         h.frames(4);
+    }
+
+    /// #39156: Escape closes Review and then Bill of Materials, one a press.
+    #[test]
+    fn escape_closes_review_and_then_the_report() {
+        let mut h = Harness::new();
+        open_report(&mut h);
+        h.app.run("view.review", json!({"visible": true})).unwrap();
+        h.frames(4);
+        // A pin being placed takes the first press and leaves both windows.
+        h.app.review.placing = true;
+        h.run(&json!([{"key":"Escape"}])).unwrap();
+        h.frames(2);
+        assert!(!h.app.review.placing && h.app.review.open && h.app.bom.is_some(), "only the placing ends");
+        h.run(&json!([{"key":"Escape"}])).unwrap();
+        h.frames(2);
+        assert!(!h.app.review.open && h.app.bom.is_some(), "Review closes first");
+        h.run(&json!([{"key":"Escape"}])).unwrap();
+        h.frames(2);
+        assert!(h.app.bom.is_none(), "then the report");
+    }
+
+    /// #32620: a parent saved before links recorded suppressions must warn in the report itself.
+    #[test]
+    fn an_old_link_shows_the_update_links_note_above_the_table_until_refreshed() {
+        use crate::i18n::LocaleNames as _;
+
+        let mut h = Harness::new();
+        let unit = h.dir.join("Mount.sc");
+        let parent = h.dir.join("old-linked-parent.json");
+        let mut source = solidcraft_engine_app::session();
+        source.execute("component.create", &json!({"name": "Plate"})).unwrap();
+        source.execute("solid.box", &json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        source.execute("component.activate", &json!({"component": 0})).unwrap();
+        source.execute("component.create", &json!({"name": "Pin"})).unwrap();
+        source.execute("solid.cylinder", &json!({"diameter": 4, "height": 12, "base": [10, 10, 3]})).unwrap();
+        let pin = source.doc.features.last().unwrap().id;
+        source.execute("component.activate", &json!({"component": 0})).unwrap();
+        source.execute("timeline.suppress", &json!({"feature": pin, "suppressed": true})).unwrap();
+        source.execute("file.save", &json!({"path": unit})).unwrap();
+        let mut host = solidcraft_engine_app::session();
+        let link = host.execute("component.insert_design", &json!({"path": unit, "structure": true})).unwrap();
+        let mut design = serde_json::to_value(&*host.doc).unwrap();
+        let tree = &mut design["links"][link["component"].to_string()]["tree"];
+        assert!(tree.as_object_mut().unwrap().remove("suppressing").is_some());
+        std::fs::write(&parent, serde_json::to_vec(&design).unwrap()).unwrap();
+
+        h.app.run("doc.open", json!({"path": parent})).unwrap();
+        open_report(&mut h);
+        let reply = h.app.session.execute("assembly.bom", &json!({})).unwrap();
+        let note = reply["warnings"][0].as_str().unwrap();
+        assert!(note.contains("Mount") && note.contains("Update Links") && h.widget(note).is_some(), "{note}");
+        let warning = solidcraft_ui_registry::rect_of("dialog:note:bom-warning:0").unwrap();
+        let table = solidcraft_ui_registry::rect_of("dialog:table:bom:viewport").unwrap();
+        assert!(warning.bottom() <= table.top(), "{warning:?} above {table:?}");
+        let de = solidcraft_ui_text::Locale::for_language("de");
+        let translated = de.diagnostic(note);
+        assert!(translated.contains("Mount") && translated.contains(de.text("cmd.component_update_links")), "{translated}");
+
+        h.app.run("component.update_links", json!({})).unwrap();
+        h.frames(4);
+        assert!(h.widget(note).is_none());
+        assert!(h.widget("1 rows, 1 placed").is_some());
     }
 
     #[test]
@@ -705,8 +813,8 @@ mod tests {
         let h = Harness::new();
         let ctx = h.ctx.clone();
         let rows = [
-            json!({"item": 1234, "part_number": "PL-100", "description": "Socket head cap screw ".repeat(20), "count": 12}),
-            json!({"item": 4321, "part_number": "HG-200", "description": "Bolt", "count": 34}),
+            json!({"item": 1234, "components": [1], "part_number": "PL-100", "description": "Socket head cap screw ".repeat(20), "count": 12}),
+            json!({"item": 4321, "components": [2], "part_number": "HG-200", "description": "Bolt", "count": 34}),
         ];
         for width in [720.0, 420.0, 280.0, 250.0, 240.0] {
             let mut painted = Vec::new();
@@ -779,12 +887,15 @@ mod tests {
         h.app.run("component.create", json!({"name":"Pin"})).unwrap();
         h.app.run("solid.box", json!({"length":2,"width":2,"height":8})).unwrap();
         h.app.run("component.activate", json!({"component":0})).unwrap();
-        h.call("ui.resize", json!({"width":1280,"height":720}));
+        // Test change: the right column starts below the view navigator, about 124 px lower than
+        // it used to, so the window is that much taller to keep the panel's height (and the
+        // report's share of it) where the widths below were judged.
+        h.call("ui.resize", json!({"width":1280,"height":850}));
         h.step(&json!({"start":"assembly.bom"})).unwrap();
         h.app.bom.as_mut().unwrap().group_children = true;
         for width in [280, 420, 560, 720, 900] {
             if width == 900 {
-                h.call("ui.resize", json!({"width":1600,"height":720}));
+                h.call("ui.resize", json!({"width":1600,"height":850}));
                 h.frames(2);
             }
             h.app
@@ -891,5 +1002,27 @@ mod tests {
         h.frames(2);
         assert!(h.widget("1 rows, 2 placed").is_some());
         assert!(h.widget("1.1").is_some(), "the nut under its bolt");
+    }
+
+    #[test]
+    fn all_levels_lists_subassemblies_and_nested_parts() {
+        let mut h = Harness::new();
+        let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap();
+        h.app.run("component.activate", json!({"component": outer["component"]})).unwrap();
+        let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap();
+        h.app.run("component.activate", json!({"component": inner["component"]})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        open_report(&mut h);
+        h.frames(2);
+        if h.widget("All levels").is_none() {
+            h.step(&json!({"widget": "Parts only"})).unwrap();
+            h.frames(2);
+        }
+        h.step(&json!({"widget": "All levels"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.bom.as_ref().unwrap().view, super::View::AllLevels);
+        assert!(h.widget("1").is_some(), "outer assembly row");
+        assert!(h.widget("1.1").is_some(), "inner subassembly/part row");
     }
 }

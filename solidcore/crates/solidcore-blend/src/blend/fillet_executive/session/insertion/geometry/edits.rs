@@ -172,6 +172,18 @@ impl BrepGlue<FilletObject> for InsertionGeometry<'_> {
             )
         })
     }
+    fn collapse_closed_edge(
+        &mut self,
+        k: &mut Kernel,
+        body: FilletObject,
+        object: FilletObject,
+    ) -> Result<()> {
+        let role = body_role(body)?;
+        let id = edge(role, object)?;
+        self.with_edit(role, |body, env| {
+            crate::topology::brep::p3::collapse_closed_edge(k, body, env, id)
+        })
+    }
 }
 
 impl crate::intersect::curve_class::p6::MergeIntervalBrep<FilletObject> for InsertionGeometry<'_> {
@@ -217,5 +229,12 @@ impl crate::intersect::curve_class::p6::MergeIntervalBrep<FilletObject> for Inse
                 ),
             },
         )
+    }
+    fn growth_is_bounded(&self) -> bool {
+        // The fillet surface is a new construction: its δ (its approximation to the exact
+        // rolling-ball surface) is not carried by the edge's or the face's tolerance, so
+        // their sum is not a certificate for the gap this merge measures. Keep the native
+        // growth until the blend carries its δ (validity §8).
+        false
     }
 }

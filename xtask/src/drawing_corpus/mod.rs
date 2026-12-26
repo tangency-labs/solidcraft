@@ -430,8 +430,12 @@ fn run_generator(root: &Path, out_dir: &Path, mode: GeneratorMode<'_>) -> Result
     if !script.is_file() {
         return Err(format!("synthetic STEP generator not found at {}", script.display()));
     }
-    let mut cmd = Command::new("python3");
-    cmd.arg(&script).arg(out_dir);
+    // `python3` is often missing or only the Store placeholder on Windows: use the same lookup as
+    // the icon tools.
+    let python = crate::icons::python()?;
+    let (program, prefix) = python.split_first().ok_or("no Python command")?;
+    let mut cmd = Command::new(program);
+    cmd.args(prefix).arg(&script).arg(out_dir);
     match mode {
         GeneratorMode::Count { count, seed } => {
             cmd.args(["--count", &count.to_string(), "--seed", &seed.to_string()]);
@@ -440,7 +444,7 @@ fn run_generator(root: &Path, out_dir: &Path, mode: GeneratorMode<'_>) -> Result
             cmd.arg("--tier").arg(tier_path);
         }
     }
-    let output = cmd.output().map_err(|e| format!("failed to run python3 {}: {e}", script.display()))?;
+    let output = cmd.output().map_err(|e| format!("failed to run {} {}: {e}", python.join(" "), script.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);

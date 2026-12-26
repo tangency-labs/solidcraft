@@ -25,7 +25,7 @@ fn pt(sk: &Sketch, r: &str) -> Vec2 {
 }
 
 fn new_sketch() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     s
 }

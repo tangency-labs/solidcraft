@@ -2,6 +2,7 @@
 //! plain numbers (pieces whose inner and outer radii run straight along the axis), whose probes
 //! are answered by hand, and hostile numbers (not finite, no frame, probes that cannot be read)
 //! refused or answered plainly, never a panic.
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 use super::common::{apply, plane_of};
@@ -367,7 +368,7 @@ fn a_band_is_whole_only_with_rims_and_seams() {
     let rim: Vec<Vec3> = (1..24)
         .map(|i| {
             let t = f64::from(i) / 24.0 * std::f64::consts::TAU;
-            Vec3::new(10.0 * t.cos(), 10.0 * t.sin(), 0.0)
+            Vec3::new(10.0 * t.det_cos(), 10.0 * t.det_sin(), 0.0)
         })
         .collect();
     let (a, b) = (Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 30.0));
@@ -382,13 +383,13 @@ fn a_band_is_whole_only_with_rims_and_seams() {
     let helix: Vec<Vec3> = (1..24)
         .map(|i| {
             let t = f64::from(i) / 24.0;
-            Vec3::new(10.0 * (t * 3.0).cos(), 10.0 * (t * 3.0).sin(), 30.0 * t)
+            Vec3::new(10.0 * (t * 3.0).det_cos(), 10.0 * (t * 3.0).det_sin(), 30.0 * t)
         })
         .collect();
     let mut edges = rims_and_seam();
     edges.push(BandEdge {
         index: 3,
-        ends: Some([a, Vec3::new(10.0 * 3.0_f64.cos(), 10.0 * 3.0_f64.sin(), 30.0)]),
+        ends: Some([a, Vec3::new(10.0 * 3.0_f64.det_cos(), 10.0 * 3.0_f64.det_sin(), 30.0)]),
         points: helix,
         ..BandEdge::default()
     });

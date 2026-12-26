@@ -5,7 +5,15 @@
 //! there and grows or shrinks about its middle (stretches across to the rail, with
 //! [`RailFit::Stretch`]), shifted along the loft as far as the rail leads or lags; with two it
 //! moves with the first rail, turns with the line between the rails and sizes with their distance
-//! (stretches along that line), leaning to follow the second. At the sections the move is none,
+//! (stretches along that line), leaning to follow the second. A side whose edge lies in one plane
+//! in every section (a half body's face on its symmetry plane) stays in it when a rail lies in
+//! that plane: the station is sized along and across the plane instead of turned, where the
+//! sizes the rails ask keep every such plane (decided from the geometry; else it turns:
+//! solidcore's `loft_side_planes` and `move_rail_station`, #7746). Between two sections in
+//! parallel planes, a closed loft's stations that one or two rails' turn would fold back through one another are
+//! turned about the planes' normal instead, so each stays parallel to the sections ([`unfolded`],
+//! #38029).
+//! At the sections the move is none,
 //! so the sections and the loft's caps stay exactly as drawn; the loft's smooth surfaces then run
 //! through the sections and the stations together. The stations are evenly spaced, twice as
 //! many in a span where the surface would stray from a rail between them ([`spaced`]).
@@ -17,6 +25,7 @@
 //! those of an arc or a spline against it (#12512); a station's control points then go straight
 //! between the sections' and its weights with them, so the weights need not agree either.
 
+use solidcore_ops::sweep::railed::LoftFold;
 use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::bspline::{CurveN, HPoint};
 use solidcraft_geom::prelude::*;
@@ -164,7 +173,7 @@ fn with(c: &CurveN<4>, pts: &[Vec3]) -> CurveN<4> {
 }
 
 /// The point `f` (0…1) of the way along a curve's parameter range.
-fn point_at(c: &CurveN<4>, f: f64) -> Option<Vec3> {
+pub(crate) fn point_at(c: &CurveN<4>, f: f64) -> Option<Vec3> {
     let (t0, t1) = (*c.knots.get(c.degree)?, *c.knots.get(c.ctrl.len())?);
     let ([x, y, z, w], _) = c.eval(t0 + (t1 - t0) * f.clamp(0.0, 1.0))?;
     (w.abs() > 1e-300).then(|| Vec3::new(x / w, y / w, z / w))
@@ -240,27 +249,15 @@ struct Rail {
     anchors: Vec<Anchor>,
 }
 
-/// An affine move: `x` goes to `to + m·(x − from)` (`m` by columns).
-pub(crate) struct Affine {
-    from: Vec3,
-    to: Vec3,
-    m: [Vec3; 3],
-}
-
-impl Affine {
-    pub(crate) fn apply(&self, x: Vec3) -> Vec3 {
-        let d = x - self.from;
-        self.to + self.m[0] * d.x + self.m[1] * d.y + self.m[2] * d.z
-    }
-}
-
 /// The loft's sections with stations added between them so that the loft follows `rails`
 /// (polylines; see the module notes), in loft order: each entry one section's (or station's)
 /// curves. `closed` says whether the sections close. Without rails the sections' own curves come
 /// back. With rails, the sections' k-th curves are first brought to one form ([`unified`]) so
-/// that their control points correspond.
-pub(crate) fn railed(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Vec<Vec<CurveN<4>>>> {
-    railed_ending(sections, closed, rails, fit, false).map(|(rows, _)| rows)
+/// that their control points correspond. `reversed` says that the sections run last given first
+/// (`crate::build::loft_reversed`), so that a rail that misses a section names it by its number as
+/// given (#36713).
+pub(crate) fn railed(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Vec<Vec<CurveN<4>>>> {
+    railed_ending(sections, closed, reversed, rails, fit, false).map(|(rows, _)| rows)
 }
 
 /// The rows of a loft to a point following rails ([`railed_to_point`]): the base and the
@@ -271,23 +268,35 @@ pub(crate) type ToPoint = (Vec<Vec<CurveN<4>>>, Vec<f64>);
 /// the stations, in loft order, without the apex, and where each lies along the loft (0 at the
 /// base, a station's that of the plain loft it was made from) with the apex's 1 after them. The
 /// apex is the base shrunk onto it, in the base's plane moved there; the rails end at it. One or
-/// two rails move each station as between sections ([`station_map`]); three or more warp it, as
+/// two rails move each station as between sections ([`moved`]); three or more warp it, as
 /// solidcore's loft along three or more rails warps its own.
 pub(crate) fn railed_to_point(base: &Section, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<ToPoint> {
+    railed_sections_to_point(std::slice::from_ref(base), apex, rails, fit)
+}
+
+/// [`railed_to_point`] through `sections` in loft order, the apex past the last (#15860): the
+/// sections and the stations between them and on to the apex, without the apex, and where each
+/// lies along the loft (0 at the first section) with the apex's 1 after them. The apex is the
+/// last section shrunk onto it, in its plane moved there; the rails run through every section
+/// and end at it. With one section, [`railed_to_point`].
+pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<ToPoint> {
     if rails.is_empty() || rails.len() > crate::MAX_LOFT_RAILS {
         return Err(KernelError::Invalid(format!("a loft to a point takes 1…{} guide rails", crate::MAX_LOFT_RAILS)));
     }
     if !apex.is_finite() {
         return Err(KernelError::Invalid("loft to a point: the apex".into()));
     }
+    let Some(last) = sections.last() else { return Err(KernelError::Invalid("loft to a point: no section".into())) };
     let tip = Section {
-        plane: base.plane.map(|p| Plane { origin: apex, ..p }),
-        curves: base.curves.iter().map(|c| with(c, &vec![apex; c.ctrl.len()])).collect(),
-        numbers: base.numbers.clone(),
+        plane: last.plane.map(|p| Plane { origin: apex, ..p }),
+        curves: last.curves.iter().map(|c| with(c, &vec![apex; c.ctrl.len()])).collect(),
+        numbers: last.numbers.clone(),
         segs: Vec::new(),
-        pieces: base.pieces.clone(),
+        pieces: last.pieces.clone(),
     };
-    let (mut rows, along) = railed_ending(&[base.clone(), tip], true, rails, fit, true)?;
+    let mut all = sections.to_vec();
+    all.push(tip);
+    let (mut rows, along) = railed_ending(&all, true, false, rails, fit, true)?;
     rows.pop();
     Ok((rows, along))
 }
@@ -295,7 +304,7 @@ pub(crate) fn railed_to_point(base: &Section, apex: Vec3, rails: &[Vec<Vec3>], f
 /// [`railed`]; `to_point` says that the last section is a point (every control point the same):
 /// the rails meet there, and the point each guides is the one it guided at the section before.
 /// With the rows, where each lies along the loft (0 to 1); none without rails.
-fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
+fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
     if rails.is_empty() {
         return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new()));
     }
@@ -422,7 +431,11 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
         let d = d.normalized().ok_or_else(|| KernelError::Invalid("two loft sections sit on top of each other".into()))?;
         Ok((middle_at(v)?, d))
     };
-    let mut rails: Vec<Rail> = rails.iter().map(|r| rail(r, sections, tol)).collect::<Result<_>>()?;
+    let planes = if many { Vec::new() } else { side_planes(sections, rails, size) };
+    // A section's number as given: the loft runs through them last given first when `reversed`.
+    let count = sections.len();
+    let given = |i: usize| if reversed { count - i } else { i + 1 };
+    let mut rails: Vec<Rail> = rails.iter().enumerate().map(|(k, r)| rail(r, sections, tol, k + 1, &given)).collect::<Result<_>>()?;
     if to_point {
         // Every point of the apex is the apex: the rail guides there the point it guided before.
         for r in &mut rails {
@@ -500,22 +513,74 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
             track.push(a1.on);
         }
         let mut cursors = start;
-        for s in spaced(&tracks, per, 0.5 * tol, at) {
-            let f = at(s);
-            let Guided { station, pairs, gs, normal } = guided(f, &mut cursors)?;
-            if many {
-                out.push(warped(&station, &gs, &pairs, normal, size)?);
-            } else {
-                let (mid, dir) = middle(v0 + f * (v1 - v0))?;
-                let map = station_map(&pairs, mid, dir, fit, size)?;
-                out.push(station.iter().map(|c| with(c, &points(c).0.iter().map(|p| map.apply(*p)).collect::<Vec<_>>())).collect());
+        let stations = spaced(&tracks, per, 0.5 * tol, at)
+            .into_iter()
+            .map(|s| -> Result<(f64, Guided)> {
+                let f = at(s);
+                Ok((v0 + f * (v1 - v0), guided(f, &mut cursors)?))
+            })
+            .collect::<Result<Vec<(f64, Guided)>>>()?;
+        if many {
+            for (_, g) in &stations {
+                out.push(warped(&g.station, &g.gs, &g.pairs, g.normal, size, fit)?);
             }
-            out_along.push(v0 + f * (v1 - v0));
+        } else {
+            // Each station turned about `about`, or about the loft's direction there.
+            let turned = |about: Option<Vec3>| -> Result<Vec<Vec<CurveN<4>>>> {
+                stations
+                    .iter()
+                    .map(|(v, g)| {
+                        let (mid, dir) = middle(*v)?;
+                        moved(&g.station, &g.pairs, (mid, about.unwrap_or(dir)), fit, size, &planes)
+                    })
+                    .collect()
+            };
+            let ends = sections.get(i).zip(sections.get(i + 1)).ok_or_else(|| fail("sections"))?;
+            // An open sheet keeps its stations as they come: turned about the planes' normal, the
+            // skin through them swings past a section (#38029).
+            out.extend(if closed { unfolded(ends, (n0, n1), tol, turned)? } else { turned(None)? });
         }
+        out_along.extend(stations.iter().map(|(v, _)| *v));
     }
     out.push(sections.last().map(|s| s.curves.clone()).ok_or_else(|| fail("sections"))?);
     out_along.push(along.last().copied().ok_or_else(|| fail("sections"))?);
     Ok((out, out_along))
+}
+
+/// The stations of the span between the sections `ends` (their normals `normals`), as `turned`
+/// gives them: turned about the loft's direction, which leans from the planes' normal where the
+/// sections' middles move sideways and then tips each station out of its plane. Between two
+/// parallel planes, where the stations so tipped fold back through one another or through a
+/// section, they are turned about the planes' normal instead, and each stays in the plane
+/// through its rails' points. Stations not proven to fold back are left as they are, as are those
+/// whose move about the normal is refused or is not proven to run on in order.
+fn unfolded(
+    ends: (&Section, &Section),
+    normals: (Vec3, Vec3),
+    tol: f64,
+    turned: impl Fn(Option<Vec3>) -> Result<Vec<Vec<CurveN<4>>>>,
+) -> Result<Vec<Vec<CurveN<4>>>> {
+    let stations = turned(None)?;
+    let (Some(a), Some(b)) = (ends.0.plane, ends.1.plane) else { return Ok(stations) };
+    let arr = |p: Vec3| [p.x, p.y, p.z];
+    let from = (arr(a.origin), arr(normals.0));
+    let to = (arr(b.origin), arr(normals.1));
+    let Some(normal) = solidcore_ops::sweep::railed::loft_span_normal(from, to, tol) else { return Ok(stations) };
+    let folds = |stations: &[Vec<CurveN<4>>]| -> Result<LoftFold> {
+        let rows: Vec<Vec<solidcore_ops::sweep::LoftCurve>> = std::iter::once(&ends.0.curves)
+            .chain(stations)
+            .chain(std::iter::once(&ends.1.curves))
+            .map(|row| row.iter().map(loft_curve).collect())
+            .collect();
+        solidcore_ops::sweep::railed::loft_stations_fold_back(&rows, normal, tol).map_err(|e| KernelError::Failed(format!("loft rails: {e}")))
+    };
+    if folds(&stations)? != LoftFold::Back {
+        return Ok(stations);
+    }
+    match turned(Some(Vec3::new(normal[0], normal[1], normal[2]))) {
+        Ok(kept) if folds(&kept)? == LoftFold::Nowhere => Ok(kept),
+        _ => Ok(stations),
+    }
 }
 
 /// A station of the plain loft before the rails move it: its curves, each guided point of it
@@ -549,11 +614,47 @@ fn refined_for_rails(sections: &[Section], rails: usize) -> Result<Vec<Section>>
 /// `station` warped so that its points guided by three or more rails (`pairs`, at wire
 /// parameters `gs`) land on the rails, by solidcore's warp (`warp_rail_station`), as its own
 /// loft along three or more rails warps its stations.
-fn warped(station: &[CurveN<4>], gs: &[f64], pairs: &[(Vec3, Vec3)], normal: Vec3, size: f64) -> Result<Vec<CurveN<4>>> {
+fn warped(station: &[CurveN<4>], gs: &[f64], pairs: &[(Vec3, Vec3)], normal: Vec3, size: f64, fit: RailFit) -> Result<Vec<CurveN<4>>> {
+    let leaning = fit == RailFit::LeaningWarp;
     let curves: Vec<solidcore_ops::sweep::LoftCurve> = station.iter().map(loft_curve).collect();
     let pairs: Vec<([f64; 3], [f64; 3])> = pairs.iter().map(|(p, q)| ([p.x, p.y, p.z], [q.x, q.y, q.z])).collect();
-    let moved = solidcore_ops::sweep::railed::warp_rail_station(&curves, gs, &pairs, [normal.x, normal.y, normal.z], size)
+    let moved = solidcore_ops::sweep::railed::warp_rail_station(&curves, gs, &pairs, [normal.x, normal.y, normal.z], size, leaning)
         .map_err(|e| KernelError::Invalid(format!("loft along guide rails: {e}")))?;
+    Ok(moved.into_iter().map(curve_n).collect())
+}
+
+/// The planes the loft's stations keep, by solidcore (`loft_side_planes`): a side whose edge lies
+/// in one plane in every section stays in it when one of the rails lies in that plane. Never a
+/// refusal: a column some section has no curve for keeps no plane.
+fn side_planes(sections: &[Section], rails: &[Vec<Vec3>], size: f64) -> Vec<solidcore_ops::sweep::railed::SidePlane> {
+    let n = sections.first().map_or(0, |s| s.curves.len());
+    let columns: Vec<Vec<solidcore_ops::sweep::LoftCurve>> =
+        (0..n).filter_map(|k| sections.iter().map(|s| s.curves.get(k).map(loft_curve)).collect::<Option<Vec<_>>>()).collect();
+    let rails: Vec<Vec<[f64; 3]>> = rails.iter().map(|r| r.iter().map(|p| [p.x, p.y, p.z]).collect()).collect();
+    solidcore_ops::sweep::railed::loft_side_planes(&columns, &rails, size)
+}
+
+/// `station` moved so that its points guided by one or two rails (`pairs`) land on the rails, by
+/// solidcore (`move_rail_station`), as its own loft along rails moves its stations: turned about
+/// the loft's direction `dir` and sized about the station's middle `middle`, or sized along and
+/// across the `planes` the loft keeps.
+fn moved(
+    station: &[CurveN<4>],
+    pairs: &[(Vec3, Vec3)],
+    (middle, dir): (Vec3, Vec3),
+    fit: RailFit,
+    size: f64,
+    planes: &[solidcore_ops::sweep::railed::SidePlane],
+) -> Result<Vec<CurveN<4>>> {
+    let curves: Vec<solidcore_ops::sweep::LoftCurve> = station.iter().map(loft_curve).collect();
+    let pairs: Vec<([f64; 3], [f64; 3])> = pairs.iter().map(|(p, q)| ([p.x, p.y, p.z], [q.x, q.y, q.z])).collect();
+    let fit = match fit {
+        RailFit::Scale | RailFit::LeaningWarp => solidcore_ops::sweep::railed::RailFit::Scale,
+        RailFit::Stretch => solidcore_ops::sweep::railed::RailFit::Stretch,
+    };
+    let moved =
+        solidcore_ops::sweep::railed::move_rail_station(&curves, &pairs, [middle.x, middle.y, middle.z], [dir.x, dir.y, dir.z], fit, size, planes)
+            .map_err(|e| KernelError::Invalid(format!("loft along guide rails: {e}")))?;
     Ok(moved.into_iter().map(curve_n).collect())
 }
 
@@ -646,11 +747,11 @@ pub(crate) fn section_normals(sections: &[Section], direction: impl Fn(f64) -> O
 /// a point of its curves ([`opened`]), and it meets every section, the last too, at the first
 /// crossing after the section before: the ring is followed the way it runs from there (the other
 /// way when that misses a section, as for any rail).
-fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
+fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn Fn(usize) -> usize) -> Result<Rail> {
     let not_reached = |i: usize| {
         KernelError::Invalid(format!(
-            "a guide rail does not reach section {}: a rail has to run from the first section to the last, through every one",
-            i + 1
+            "guide rail {which} does not reach section {}: a rail has to run from the first section to the last, through every one",
+            given(i)
         ))
     };
     let pts = crate::sweep_path::clean(pts).map_err(|_| KernelError::Invalid("a guide rail needs 2…100000 finite points along its length".into()))?;
@@ -687,8 +788,8 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
                     let (g, on, d) = nearest_on(&section.curves, hit).ok_or_else(|| KernelError::Failed("loft rails: section".into()))?;
                     if d > tol {
                         return Err(KernelError::Invalid(format!(
-                            "a guide rail crosses section {}'s plane {d:.3} mm from its curves: a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)",
-                            i + 1
+                            "guide rail {which} crosses section {}'s plane {d:.3} mm from its curves: a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)",
+                            given(i)
                         )));
                     }
                     anchors.push(Anchor { g, on, nudge: on - hit, at });
@@ -745,8 +846,9 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
     let planed = section_planes(&secs, &ctrl, tol);
     rails
         .iter()
-        .map(|r| {
-            let found = rail(r, &planed, tol)?;
+        .enumerate()
+        .map(|(k, r)| {
+            let found = rail(r, &planed, tol, k + 1, &|i| i + 1)?;
             found
                 .anchors
                 .iter()
@@ -1036,45 +1138,11 @@ fn centroid(section: &[CurveN<4>]) -> Option<Vec3> {
     section.first().and_then(|c| points(c).0.first().copied())
 }
 
-/// The move that puts a station's guided points onto the rails (`pairs`: each point with its
-/// rail's point), the station's middle `middle`, the loft's direction there `dir` (unit); `size`
-/// the loft's size. One rail: turned about `dir` and sized about the middle, shifted along `dir`;
-/// two: carried with the first, turned and sized with the line between them, leaning along `dir`.
-pub(crate) fn station_map(pairs: &[(Vec3, Vec3)], middle: Vec3, dir: Vec3, fit: RailFit, size: f64) -> Result<Affine> {
-    let (from, to, a, r, two) = match pairs {
-        [(p, q)] => (middle, middle, *p - middle, *q - middle, false),
-        [(p1, q1), (p2, q2)] => (*p1, *q1, *p2 - *p1, *q2 - *q1, true),
-        _ => return Err(KernelError::Invalid("a loft takes one or two guide rails".into())),
-    };
-    let flat = |v: Vec3| v - dir * v.dot(dir);
-    let (ap, rp) = (flat(a), flat(r));
-    let tiny = 1e-6 * size.max(1e-9);
-    let (Some(u0), Some(u1)) = (ap.normalized().filter(|_| ap.len() > tiny), rp.normalized().filter(|_| rp.len() > tiny)) else {
-        return Err(KernelError::Invalid(if two {
-            "the two guide rails come together between the sections: the loft would shrink to nothing".into()
-        } else {
-            "a guide rail runs through the middle of the loft: it has to guide a point of the sections away from their middle".into()
-        }));
-    };
-    // Turned about the loft's direction and sized as the sweep's rails size its profile.
-    let mut m = crate::sweep_path::rail_frame(dir, u0, dir, u1, rp.len() / ap.len(), fit);
-    // Whatever the rails ask along the loft: one rail shifts the station that far, two lean it,
-    // in step with the way across.
-    let lead = (r - a).dot(dir);
-    if two {
-        let lean = lead / ap.len();
-        for (col, e) in m.iter_mut().zip([Vec3::X, Vec3::Y, Vec3::Z]) {
-            *col += dir * (lean * e.dot(u0));
-        }
-    }
-    let shift = if two { Vec3::ZERO } else { dir * lead };
-    Ok(Affine { from, to: to + shift, m })
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod unify_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec2;
 
     fn plane(z: f64) -> Plane {
@@ -1096,7 +1164,7 @@ mod unify_tests {
         ];
         // Arc against line, line against line, quarter arc against third-of-a-turn arc.
         let pie = |sweep: f64| {
-            let end = Vec2::new(10.0 * sweep.cos(), 10.0 * sweep.sin());
+            let end = Vec2::new(10.0 * sweep.det_cos(), 10.0 * sweep.det_sin());
             [
                 Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep },
                 Seg2::Line { a: end, b: Vec2::ZERO },

@@ -17,7 +17,7 @@ use solidcore::Kernel;
 
 /// The `(field, value)` pairs the derived `Debug` prints, in its order: the struct's own
 /// field list.
-fn debug_fields(fixes: &UpstreamFixes) -> Vec<(String, bool)> {
+fn debug_fields(fixes: UpstreamFixes) -> Vec<(String, bool)> {
     let text = format!("{fixes:?}");
     let body = text
         .strip_prefix("UpstreamFixes { ")
@@ -32,7 +32,7 @@ fn debug_fields(fixes: &UpstreamFixes) -> Vec<(String, bool)> {
 }
 
 /// `fixes.flags()` as owned pairs, to compare with [`debug_fields`].
-fn listed(fixes: &UpstreamFixes) -> Vec<(String, bool)> {
+fn listed(fixes: UpstreamFixes) -> Vec<(String, bool)> {
     fixes
         .flags()
         .map(|(name, on)| (name.to_owned(), on))
@@ -40,7 +40,7 @@ fn listed(fixes: &UpstreamFixes) -> Vec<(String, bool)> {
 }
 
 /// The names of the flags that are on, in declaration order.
-fn turned_on(fixes: &UpstreamFixes) -> Vec<&'static str> {
+fn turned_on(fixes: UpstreamFixes) -> Vec<&'static str> {
     fixes
         .flags()
         .filter(|&(_, on)| on)
@@ -58,9 +58,9 @@ fn default_lists_every_field_off_in_declaration_order() {
     assert!(count > 0);
     assert_eq!(UpstreamFixes::NAMES.len(), count);
     assert_eq!(fixes.flags().count(), count);
-    assert!(turned_on(&fixes).is_empty());
+    assert!(turned_on(fixes).is_empty());
     // The same names in the same order as the struct's fields, each with its value.
-    assert_eq!(listed(&fixes), debug_fields(&fixes));
+    assert_eq!(listed(fixes), debug_fields(fixes));
     assert!(fixes
         .flags()
         .map(|(name, _)| name)
@@ -71,15 +71,15 @@ fn default_lists_every_field_off_in_declaration_order() {
 fn one_flag_on_is_exactly_that_entry() {
     let mut newest = UpstreamFixes::default();
     newest.linear_sweep_arc_is_cylinder = true;
-    assert_eq!(turned_on(&newest), ["linear_sweep_arc_is_cylinder"]);
-    assert_eq!(listed(&newest), debug_fields(&newest));
+    assert_eq!(turned_on(newest), ["linear_sweep_arc_is_cylinder"]);
+    assert_eq!(listed(newest), debug_fields(newest));
 
     // the first field by name, so retiring whichever flag is first needs no edit here
     let mut first = UpstreamFixes::default();
     let name = UpstreamFixes::NAMES[0];
     *first.flag_mut(name).expect("a field name") = true;
-    assert_eq!(turned_on(&first), [name]);
-    assert_eq!(listed(&first), debug_fields(&first));
+    assert_eq!(turned_on(first), [name]);
+    assert_eq!(listed(first), debug_fields(first));
 }
 
 /// `flag_mut` finds every field by its name, and only by it.
@@ -88,7 +88,7 @@ fn flag_mut_sets_exactly_the_named_field() {
     for &name in UpstreamFixes::NAMES {
         let mut fixes = UpstreamFixes::default();
         *fixes.flag_mut(name).expect("a field name") = true;
-        assert_eq!(turned_on(&fixes), [name]);
+        assert_eq!(turned_on(fixes), [name]);
         assert_eq!(fixes.flag_mut(name).copied(), Some(true));
     }
     let mut fixes = UpstreamFixes::default();

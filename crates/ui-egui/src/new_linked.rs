@@ -11,11 +11,15 @@ use serde_json::json;
 use crate::SolveApp;
 use crate::ui_kit;
 
-/// A new design in a new tab or the blank one, its first Save offering `extension`.
+/// A new design in a new tab or the blank one, its first Save offering `extension`, started
+/// where a file of that kind opens (`file_kind_start`).
 fn new_with_extension(app: &mut SolveApp, extension: &'static str) {
     crate::documents::new_design(app);
     if !app.home.open && crate::documents::active_is_blank(app) {
         app.session.save_extension = Some(extension);
+        if let Some(start) = crate::file_kind_start::start_of_extension(extension) {
+            crate::file_kind_start::begin(app, start);
+        }
     }
 }
 
@@ -171,6 +175,10 @@ mod tests {
             h.app.home.open = false;
             new(&mut h.app);
             assert_eq!(h.app.session.save_extension, Some(extension));
+            // A new assembly starts in Assemble mode, where geometry waits for Finish.
+            if h.app.session.assembling() {
+                h.app.run("assemble.finish", json!({})).unwrap();
+            }
             h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
             crate::toolbar::FileAction::Save.run(&mut h.app);
             h.frames(3);
@@ -181,6 +189,34 @@ mod tests {
             crate::documents::new_design(&mut h.app);
             assert_eq!(h.app.session.save_extension, None, "New Design is a Unified design again");
         }
+    }
+
+    /// New Assembly starts in Assemble mode and New Part on the MODEL tab, as their files open
+    /// (`file_kind_start`); New Design starts as before. Finish leaves the mode as usual.
+    #[test]
+    fn new_part_and_assembly_start_where_their_files_open() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.tab = "INSPECT".into();
+        new_assembly(&mut h.app);
+        h.frames(2);
+        assert!(h.app.session.assembling(), "New Assembly starts in Assemble mode");
+        assert_eq!(h.app.ui.tab, crate::workspace::ASSEMBLE_MODE_TAB);
+        h.app.run("assemble.finish", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.ui.tab, "ASSEMBLE");
+
+        h.app.ui.tab = "INSPECT".into();
+        new_part(&mut h.app);
+        h.frames(2);
+        assert!(!h.app.session.assembling());
+        assert_eq!(h.app.ui.tab, "MODEL", "New Part starts modelling");
+
+        h.app.ui.tab = "INSPECT".into();
+        crate::documents::new_design(&mut h.app);
+        h.frames(2);
+        assert!(!h.app.session.assembling());
+        assert_eq!(h.app.ui.tab, "INSPECT", "New Design starts as before");
     }
 
     /// New Drawing File of a saved part: its drawing is kept in `<part>.scdwg` beside it, open in

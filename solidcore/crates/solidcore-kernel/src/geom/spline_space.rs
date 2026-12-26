@@ -1,18 +1,19 @@
 //! Clamped spline operators and deterministic confluent interpolation, moved to
-//! [`cad_nurbs::spline_space`]. The kernel keeps its types as thin wrappers so that their errors
+//! [`solidcore_nurbs::spline_space`]. The kernel keeps its types as thin wrappers so that their errors
 //! stay the kernel's: each [`Refusal`] becomes the [`NurbsFailure`] of the same name under
 //! operation `geom::spline_space`, as before. `Debug` prints the moved type, so it reads as it
 //! did. Points ([`Vec3`]) are carried here.
 use crate::error::nurbs::NurbsFailure;
 use crate::math::Vec3;
 use crate::{Result, SolidError};
-use cad_nurbs::spline_space as moved;
+use solidcore_nurbs::spline_space as moved;
 
-pub use cad_nurbs::spline_space::{
+pub use solidcore_nurbs::spline_space::{
     contract, Cond, Linear, Refusal, MAX_END_FACTOR, MAX_SPACE_DIMENSION,
 };
 
-const OP: &str = "geom::spline_space";
+/// The operation its failures name.
+pub(crate) const OP: &str = "geom::spline_space";
 
 /// The kernel's error for a spline-space refusal.
 pub fn error(reason: Refusal) -> SolidError {
@@ -169,6 +170,13 @@ impl Interpolant {
     /// [`moved::Interpolant::lowest`].
     pub fn lowest(conds: Vec<Cond>, a: f64, b: f64) -> Result<Interpolant> {
         moved::Interpolant::lowest(conds, a, b)
+            .map(Interpolant::held)
+            .map_err(error)
+    }
+
+    /// [`moved::Interpolant::periodic`].
+    pub fn periodic(space: Space, nodes: Vec<f64>) -> Result<Interpolant> {
+        moved::Interpolant::periodic(space.0, nodes)
             .map(Interpolant::held)
             .map_err(error)
     }

@@ -47,7 +47,8 @@ pub fn validate(themes: &[ThemeDecl]) -> Result<()> {
 /// with a name. The host's reader checks the rest when it lists the theme.
 pub fn check_file(id: &str, bytes: &[u8]) -> Result<()> {
     let field = format!("themes.{id}");
-    let value: Value = serde_json::from_slice(bytes).map_err(|error| invalid(&field, format!("not JSON: {error}")))?;
+    let value: Value =
+        serde_json::from_slice(crate::without_byte_order_mark(bytes)).map_err(|error| invalid(&field, format!("not JSON: {error}")))?;
     if !value.is_object() || value.get("format").and_then(Value::as_str) != Some(FORMAT) {
         return Err(invalid(&field, format!("not a theme file: `format` must be \"{FORMAT}\"")));
     }

@@ -5,10 +5,15 @@
 //! kernel-stub` once they have that feature ([`STUB_FEATURE`]); until then their default build is
 //! read. The check asks `cargo tree` for each root's normal and build dependency graph and finds
 //! every edge from a crate outside solidcore into solidcore's side ([`is_solidcore_side`]): a
-//! crate under `solidcore/` but the neutral ones ([`NEUTRAL`]), or solidcore's adapter crates
+//! crate under `solidcore/` but the neutral ones ([`is_neutral`]), or solidcore's adapter crates
 //! ([`ADAPTERS`]). Each such edge is one thing a stub build cannot have, so the report lists them,
 //! each with the shortest chain from the root, and the command fails while any is left. With none
 //! left it runs `cargo check` of the root's stub build, which is then the acceptance test.
+//!
+//! The crates between the roots and the router ([`TESTED`]) are read the same way for their tests:
+//! each one's graph without its defaults, dev-dependencies included, so the stub build's `cargo
+//! check --no-default-features --tests` pass compiles no solidcore crate either (a dev-dependency
+//! that asks a feature needing solidcore, such as `mesh-convert` or `cadir`, turns it back on).
 //!
 //! Nothing runs this in CI (the owner's CI cost gate): run it by hand, or propose a job.
 
@@ -18,16 +23,28 @@ use std::path::Path;
 /// The composition roots: the app binaries, the only crates that name a kernel (§3).
 pub const ROOTS: &[&str] = &["solidcraft", "solidcraft-cli"];
 
+/// The crates between the roots and the router whose tests the stub build compiles (CI's stub
+/// step: `cargo check -p ... --no-default-features --tests`). Without their defaults, their test
+/// graph must reach no solidcore crate but the kept ones ([`test_blockers`]): a crate's own build
+/// and tests take its defaults, solidcore and the features that need it included, and a
+/// dev-dependency asks none of those itself.
+pub const TESTED: &[&str] =
+    &["solidcraft-kernel", "solidcraft-doc", "solidcraft-io", "solidcraft-exchange", "solidcraft-engine", "solidcraft-ui-egui"];
+
 /// The root feature that builds the app with the stub kernel and without solidcore.
 pub const STUB_FEATURE: &str = "kernel-stub";
 
-/// Crates in the solidcore subtree that belong to no kernel, which a stub build keeps.
-/// `cad-values` is the neutral value crate (§3, "The neutral crate"). `solidcore-record` is the
-/// exchange record, kept only until its schema moves to the neutral crate (§3, the neutral
-/// crate's steps 4 and 5); then it leaves this list. `cad-mesh` is the display mesh, `cad-nurbs`
-/// the B-spline basis and `cad-geom` the placement maths kernels and apps share;
-/// `cad-refusals` the typed refusals an application names without a kernel.
-pub const NEUTRAL: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs", "cad-geom", "cad-refusals", "solidcore-record"];
+/// Crates in the solidcore subtree that a stub build keeps beyond the open ones any crate may name
+/// ([`crate::layers::NEUTRAL_CRATES`]: `cad-values`, `cad-mesh`, `cad-refusals`, `solidcore-failure`
+/// and the open maths crates, which a build with no kernel still has, docs/design/kernel-layer.md §3).
+/// `solidcore-record` is the exchange record, kept only until its schema moves to the neutral crate
+/// (§3, the neutral crate's steps 4 and 5); then it leaves this list.
+pub const KEPT: &[&str] = &["solidcore-record"];
+
+/// Whether a stub build keeps this solidcore-subtree crate: an open crate or one of [`KEPT`].
+pub fn is_neutral(name: &str) -> bool {
+    crate::layers::NEUTRAL_CRATES.contains(&name) || KEPT.contains(&name)
+}
 
 /// SolidCraft crates on solidcore's side of the seam: its adapter and the crates that only wrap
 /// solidcore (§1, "End state: the crates"). The router reaches them behind its solidcore build.
@@ -102,7 +119,7 @@ fn package_path(rest: &str) -> Option<String> {
 /// Whether a package is on solidcore's side of the seam: a crate of the solidcore subtree (but
 /// the neutral ones) or one of solidcore's adapter crates.
 pub fn is_solidcore_side(p: &Package, repo: &str) -> bool {
-    if NEUTRAL.contains(&p.name.as_str()) {
+    if is_neutral(&p.name) {
         return false;
     }
     if ADAPTERS.contains(&p.name.as_str()) {
@@ -180,6 +197,27 @@ fn stub_args(stub: bool) -> Vec<&'static str> {
     if stub { vec!["--no-default-features", "--features", STUB_FEATURE] } else { Vec::new() }
 }
 
+/// The graph `cargo tree` gives for one package and these `cargo tree` arguments.
+fn tree(root: &Path, package: &str, edges: &str, args: &[&str]) -> Result<Graph, String> {
+    let out = crate::cargo()
+        .current_dir(root)
+        .args(["tree", "-p", package, "-e", edges, "--prefix", "depth", "--format", "{p}"])
+        .args(args)
+        .output()
+        .map_err(|e| format!("cargo tree -p {package}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo tree -p {package} failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(parse_tree(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// What keeps a [`TESTED`] crate's tests, built without its defaults, from leaving solidcore out:
+/// the edges into solidcore's side of its normal, build and dev graph.
+pub fn test_blockers(root: &Path, package: &str) -> Result<Vec<Blocker>, String> {
+    let repo = root.to_string_lossy().replace('\\', "/");
+    Ok(blockers(&tree(root, package, "normal,build,dev", &["--no-default-features"])?, &repo))
+}
+
 /// `cargo xtask kernel-stub`: report what keeps each root's stub build from leaving solidcore out;
 /// with nothing left, `cargo check` the stub build. Fails until the stub build compiles.
 pub fn run(root: &Path) -> Result<(), String> {
@@ -187,14 +225,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     let mut failures = Vec::new();
     for package in ROOTS {
         let stub = has_stub_feature(root, package)?;
-        let mut c = crate::cargo();
-        c.current_dir(root).args(["tree", "-p", package, "-e", "normal,build", "--prefix", "depth", "--format", "{p}"]).args(stub_args(stub));
-        let out = c.output().map_err(|e| format!("cargo tree -p {package}: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("cargo tree -p {package} failed: {}", String::from_utf8_lossy(&out.stderr)));
-        }
-        let g = parse_tree(&String::from_utf8_lossy(&out.stdout));
-        let found = blockers(&g, &repo);
+        let found = blockers(&tree(root, package, "normal,build", &stub_args(stub))?, &repo);
         if stub {
             println!("{package}, built with --no-default-features --features {STUB_FEATURE}:");
         } else {
@@ -202,7 +233,8 @@ pub fn run(root: &Path) -> Result<(), String> {
             failures.push(format!("{package}: no `{STUB_FEATURE}` feature (the router's stub build is not there yet)"));
         }
         if found.is_empty() {
-            println!("  reaches no solidcore crate but {}", NEUTRAL.join(" and "));
+            let kept: Vec<&str> = crate::layers::NEUTRAL_CRATES.iter().chain(KEPT).copied().collect();
+            println!("  reaches no solidcore crate but {}", kept.join(", "));
         } else {
             let edges: BTreeSet<(&str, &str)> = found.iter().map(|b| (b.from.as_str(), b.to.as_str())).collect();
             println!("  {} edges into solidcore's side, each a step of the stub build:", edges.len());
@@ -220,6 +252,18 @@ pub fn run(root: &Path) -> Result<(), String> {
             } else {
                 failures.push(format!("{package}: the stub build does not compile"));
             }
+        }
+    }
+    for package in TESTED {
+        let found = test_blockers(root, package)?;
+        if found.is_empty() {
+            println!("{package}'s tests, built with --no-default-features: reach no solidcore crate but the kept ones");
+        } else {
+            println!("{package}'s tests, built with --no-default-features, reach solidcore's side:");
+            for b in &found {
+                println!("  {} -> {}    ({})", b.from, b.to, b.chain.join(" -> "));
+            }
+            failures.push(format!("{package}'s tests: {} edges into solidcore's side", found.len()));
         }
     }
     if failures.is_empty() {
@@ -250,6 +294,33 @@ mod tests {
 2solidcraft-geom v0.57.0 (/w/crates/geom) (*)
 1solidcraft-derive v0.57.0 (/w/crates/derive) (proc-macro)
 ";
+
+    /// The stub build's `--tests` pass compiles the tested crates' tests with no solidcore crate:
+    /// read from this workspace's own graph (`cargo tree`, no build). Before the engine, io and
+    /// ui-egui took `mesh-convert` and `cadir` as defaults, their dev-dependencies asked them and
+    /// turned solidcraft-kernel's `solidcore` and solidcore-cadir on in those tests.
+    #[test]
+    fn the_tested_crates_tests_reach_no_solidcore_crate_without_their_defaults() {
+        let root = crate::root();
+        for package in TESTED {
+            let found = test_blockers(&root, package).unwrap();
+            let edges: Vec<String> = found.iter().map(|b| b.chain.join(" -> ")).collect();
+            assert!(edges.is_empty(), "{package}'s tests without its defaults reach solidcore:\n  {}", edges.join("\n  "));
+        }
+    }
+
+    /// #34335: a program that only runs commands, through engine-app or engine-cam, compiles no
+    /// plugin runtime. The workspace dependency on the engine leaves `plugins` off and the crates
+    /// that load plugins ask for it themselves; before that, these graphs reached wasmtime.
+    #[test]
+    fn the_headless_command_crates_reach_no_plugin_runtime() {
+        let root = crate::root();
+        for package in ["solidcraft-engine-app", "solidcraft-engine-cam"] {
+            let g = tree(&root, package, "normal,build", &[]).unwrap();
+            let runtime: Vec<&str> = ["craft-plugin-wasm", "wasmtime"].into_iter().filter(|name| g.packages.contains_key(*name)).collect();
+            assert!(runtime.is_empty(), "{package} reaches the plugin runtime: {runtime:?}");
+        }
+    }
 
     #[test]
     fn the_tree_is_read_with_every_edge() {
@@ -282,6 +353,14 @@ mod tests {
     #[test]
     fn a_graph_with_only_neutral_crates_has_no_blockers() {
         let tree = "0solidcraft v1 (/w/apps/solidcraft)\n1solidcraft-kernel-api v1 (/w/crates/kernel-api)\n2cad-values v1 (/w/solidcore/crates/cad-values)\n";
+        assert!(blockers(&parse_tree(tree), "/w").is_empty());
+    }
+
+    #[test]
+    fn the_open_maths_crates_are_kept_like_any_neutral_crate() {
+        // solidcore-nurbs' rim gap bound rounds with solidcore-numerics' next_up/next_down; any crate may
+        // name the open maths crates, so a stub build keeps them (kernel-layer.md §3)
+        let tree = "0solidcraft v1 (/w/apps/solidcraft)\n1solidcore-nurbs v1 (/w/solidcore/crates/solidcore-nurbs)\n2solidcore-numerics v1 (/w/solidcore/crates/solidcore-numerics)\n";
         assert!(blockers(&parse_tree(tree), "/w").is_empty());
     }
 }

@@ -14,6 +14,32 @@ use std::path::{Path, PathBuf};
 /// a disk that fills while unpacking is an error and the half-unpacked folder is removed.
 pub const LIMITS: safe_zip::Limits = safe_zip::Limits { max_entries: usize::MAX, max_entry_bytes: u64::MAX, max_total_bytes: u64::MAX };
 
+/// From this size on, a `.zip`'s list of entries is read before the whole file is. Not a limit: a
+/// plugin package of any size is read.
+pub const LOOK_FIRST_BYTES: u64 = 80 << 20;
+
+/// The `.zip` at `path`, of any size. The error is the sentence to show. A large file is first
+/// asked whether it is a plugin package at all, from the `.zip`'s list of entries alone, since a
+/// large app or data `.zip` picked by mistake is the likelier case (#29468).
+pub fn read_zip(path: &str) -> Result<Vec<u8>, String> {
+    if solidcraft_io::vfs::len(path).is_ok_and(|len| len > LOOK_FIRST_BYTES)
+        && let Some(why) = not_a_package(path)
+    {
+        return Err(why);
+    }
+    solidcraft_io::vfs::read(path, usize::MAX).map_err(|e| format!("could not read {path}: {e}"))
+}
+
+/// Why the file at `path` is no plugin package, when its list of entries shows that.
+fn not_a_package(path: &str) -> Option<String> {
+    let manifest = |name: &String| name == "plugin.json" || name.ends_with("/plugin.json");
+    match solidcraft_io::vfs::with_reader(path, safe_zip::entry_names) {
+        Ok(Err(safe_zip::Error::NotAZip(_))) => Some(format!("{path} is not a SolidCraft plugin package: it is not a .zip file")),
+        Ok(Ok(names)) if !names.iter().any(manifest) => Some(format!("{path} is not a SolidCraft plugin package: the .zip has no plugin.json")),
+        _ => None,
+    }
+}
+
 /// Whether this build installs plugins from an address (`plugin.install` with `url`): false in the
 /// Mac App Store build (the `mas` feature, issue #26091), where App Review guideline 2.5.2 bars
 /// downloading code that adds features. A `.zip` the user picks installs in every build.
@@ -126,7 +152,7 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
     let files: Vec<safe_zip::File> = files.into_iter().map(|f| safe_zip::File { path: f.path[prefix.len()..].to_string(), bytes: f.bytes }).collect();
     let text = files.iter().find(|f| f.path == "plugin.json").map(|f| f.bytes.as_slice()).ok_or(InstallError::MissingManifest)?;
     // The folder it installs to is its id: the parser checks the id itself.
-    let id = serde_json::from_slice::<serde_json::Value>(text)
+    let id = serde_json::from_slice::<serde_json::Value>(craft_plugin::without_byte_order_mark(text))
         .ok()
         .and_then(|v| v.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
         .unwrap_or_default();
@@ -202,7 +228,8 @@ pub fn with_repository(mut plugin: Unpacked, repository: &str) -> Result<Unpacke
         return Ok(plugin);
     }
     let file = plugin.files.iter_mut().find(|file| file.path == "plugin.json").ok_or(InstallError::MissingManifest)?;
-    let mut manifest: serde_json::Value = serde_json::from_slice(&file.bytes).map_err(|e| InstallError::Io(e.to_string()))?;
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(craft_plugin::without_byte_order_mark(&file.bytes)).map_err(|e| InstallError::Io(e.to_string()))?;
     let fields = manifest.as_object_mut().ok_or(InstallError::MissingManifest)?;
     fields.insert("updates".into(), serde_json::json!({"github": repository}));
     file.bytes = serde_json::to_vec(&manifest).map_err(|e| InstallError::Io(e.to_string()))?;

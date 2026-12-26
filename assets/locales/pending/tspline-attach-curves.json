@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.tspline.curves_touch_only": "A curve has no faces beside it: Tangent and Curvature need a body's edges.",
+    "ui.tspline.later_sketch": "{sketch} is after {feature} in the timeline, so its curves can't be attached. Tip: move {feature} after {sketch} in the timeline, then attach to its curves.",
+    "ui.tspline.not_before_sketch": "{sketch} isn't in the model before {feature} in the timeline, so its curves can't be attached. Tip: move {feature} after {sketch}, then attach to its curves.",
+    "ui.tspline.pick_edges_or_curves": "Pick the edges or curves to attach this side to, then press Enter. Esc goes back."
+  },
+  "ja": {
+    "ui.tspline.curves_touch_only": "カーブの横には面がありません。接線と曲率にはボディのエッジが必要です。",
+    "ui.tspline.later_sketch": "{sketch} はタイムラインで {feature} より後にあるため、そのカーブには接続できません。ヒント: タイムラインで {feature} を {sketch} の後に移動してから、そのカーブに接続してください。",
+    "ui.tspline.not_before_sketch": "{sketch} はタイムラインで {feature} より前のモデルにないため、そのカーブには接続できません。ヒント: {feature} を {sketch} の後に移動してから、そのカーブに接続してください。",
+    "ui.tspline.pick_edges_or_curves": "この辺を接続するエッジまたはカーブを選択し、Enter キーを押してください。Esc で戻ります。"
+  },
+  "zh": {
+    "ui.tspline.curves_touch_only": "曲线旁边没有面：相切和曲率需要实体的边。",
+    "ui.tspline.later_sketch": "{sketch} 在时间线中位于 {feature} 之后，因此无法连接到它的曲线。提示：在时间线中将 {feature} 移到 {sketch} 之后，然后再连接到它的曲线。",
+    "ui.tspline.not_before_sketch": "在时间线中 {feature} 之前的模型里没有 {sketch}，因此无法连接到它的曲线。提示：将 {feature} 移到 {sketch} 之后，然后再连接到它的曲线。",
+    "ui.tspline.pick_edges_or_curves": "选择要将此边界连接到的边或曲线，然后按 Enter。按 Esc 返回。"
+  },
+  "de": {
+    "ui.tspline.curves_touch_only": "Neben einer Kurve liegt keine Fläche: Tangential und Krümmung brauchen die Kanten eines Körpers.",
+    "ui.tspline.later_sketch": "{sketch} liegt im Verlauf nach {feature}, daher können seine Kurven nicht angebunden werden. Tipp: Verschieben Sie {feature} im Verlauf hinter {sketch} und binden Sie dann an seine Kurven an.",
+    "ui.tspline.not_before_sketch": "{sketch} ist im Verlauf vor {feature} nicht im Modell, daher können seine Kurven nicht angebunden werden. Tipp: Verschieben Sie {feature} hinter {sketch} und binden Sie dann an seine Kurven an.",
+    "ui.tspline.pick_edges_or_curves": "Wählen Sie die Kanten oder Kurven, an die diese Seite angebunden wird, und drücken Sie dann die Eingabetaste. Esc geht zurück."
+  },
+  "ko": {
+    "ui.tspline.curves_touch_only": "곡선 옆에는 면이 없습니다. 접선과 곡률에는 바디의 모서리가 필요합니다.",
+    "ui.tspline.later_sketch": "{sketch}은(는) 타임라인에서 {feature} 뒤에 있으므로 그 곡선에 연결할 수 없습니다. 팁: 타임라인에서 {feature}을(를) {sketch} 뒤로 이동한 다음 그 곡선에 연결하세요.",
+    "ui.tspline.not_before_sketch": "{sketch}은(는) 타임라인에서 {feature} 앞의 모델에 없으므로 그 곡선에 연결할 수 없습니다. 팁: {feature}을(를) {sketch} 뒤로 이동한 다음 그 곡선에 연결하세요.",
+    "ui.tspline.pick_edges_or_curves": "이 변을 연결할 모서리나 곡선을 선택한 다음 Enter 키를 누르세요. Esc를 누르면 돌아갑니다."
+  },
+  "ar": {
+    "ui.tspline.curves_touch_only": "لا توجد أوجه بجانب المنحنى: يحتاج المماس والانحناء إلى حواف جسم.",
+    "ui.tspline.later_sketch": "يأتي {sketch} بعد {feature} في الخط الزمني، لذا لا يمكن الربط بمنحنياته. تلميح: انقل {feature} إلى ما بعد {sketch} في الخط الزمني، ثم اربط بمنحنياته.",
+    "ui.tspline.not_before_sketch": "لا يوجد {sketch} في النموذج قبل {feature} في الخط الزمني، لذا لا يمكن الربط بمنحنياته. تلميح: انقل {feature} إلى ما بعد {sketch}، ثم اربط بمنحنياته.",
+    "ui.tspline.pick_edges_or_curves": "اختر الحواف أو المنحنيات التي يُربط بها هذا الجانب، ثم اضغط Enter. يعود Esc إلى الخلف."
+  },
+  "he": {
+    "ui.tspline.curves_touch_only": "אין פאות לצד עקומה: משיק ועקמומיות דורשים מקצועות של גוף.",
+    "ui.tspline.later_sketch": "{sketch} נמצא אחרי {feature} בציר הזמן, ולכן אי אפשר לחבר לעקומות שלו. טיפ: העבירו את {feature} אל אחרי {sketch} בציר הזמן, ואז חברו לעקומות שלו.",
+    "ui.tspline.not_before_sketch": "{sketch} אינו במודל לפני {feature} בציר הזמן, ולכן אי אפשר לחבר לעקומות שלו. טיפ: העבירו את {feature} אל אחרי {sketch}, ואז חברו לעקומות שלו.",
+    "ui.tspline.pick_edges_or_curves": "בחרו את המקצועות או העקומות שאליהם יחובר צד זה, ואז הקישו Enter. Esc חוזר אחורה."
+  },
+  "vi": {
+    "ui.tspline.curves_touch_only": "Bên cạnh một đường cong không có mặt nào: Tiếp tuyến và Độ cong cần các cạnh của một khối.",
+    "ui.tspline.later_sketch": "{sketch} nằm sau {feature} trong dòng thời gian nên không thể gắn vào các đường cong của nó. Mẹo: chuyển {feature} đến sau {sketch} trong dòng thời gian, rồi gắn vào các đường cong của nó.",
+    "ui.tspline.not_before_sketch": "{sketch} không có trong mô hình trước {feature} trong dòng thời gian nên không thể gắn vào các đường cong của nó. Mẹo: chuyển {feature} đến sau {sketch}, rồi gắn vào các đường cong của nó.",
+    "ui.tspline.pick_edges_or_curves": "Chọn các cạnh hoặc đường cong để gắn cạnh này vào, rồi nhấn Enter. Esc để quay lại."
+  }
+}

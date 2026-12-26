@@ -1,0 +1,1 @@
+| assets/locales/pending/es-servidor-1214-0424.json | Ehuntabi | Original Spanish (es-ES) translation of 25 messages, written with Claude Code from the meaning of each English string; not yet reviewed by a speaker with CAD vocabulary; no commercial CAD text used | MIT OR Apache-2.0 |

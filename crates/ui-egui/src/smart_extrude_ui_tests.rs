@@ -262,7 +262,11 @@ fn a_pull_keeps_following_the_pointer_over_a_floating_panel() {
         .filter(|r| r.min.x > a.x && r.min.y < a.y - 120.0)
         .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
         .expect("the Bill of Materials floats up and right of the face");
-    let b = egui::pos2(panel.center().x, panel.min.y + 60.0);
+    // Test change: aimed 200 px above the face, kept 20 to 60 px into the panel, not always 60 px
+    // into it. The panels below the view navigator put the panel's top at y 289 instead of 165, so
+    // the old aim gave only a 90 px pull that ended at 12 mm with and without the panel. A panel
+    // as high as before keeps the old aim.
+    let b = egui::pos2(panel.center().x, (a.y - 200.0).clamp(panel.min.y + 20.0, panel.min.y + 60.0));
     let mut tops = Vec::new();
     for open in [true, false] {
         let (mut h, a) = setup(open);
@@ -399,4 +403,35 @@ fn an_open_extrude_asks_for_its_operation_only_when_something_changes() {
     h.frames(2);
     assert!(crate::dialogs::auto_operation_asked() > after_drag, "a changed design is asked about");
     assert_eq!(state(&h), (0, CUT, true), "still into the box: Cut");
+}
+
+/// #9083: the Extrude window's Options show "Reverse Direction" and "Thin Extrude" whole at
+/// 1280 x 720: one line each, no ellipsis, inside the window's clip.
+#[test]
+fn the_extrude_options_show_their_labels_whole() {
+    let mut h = box_with_top_extrude(false);
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.frames(3);
+    for label in ["Thin Extrude", "Reverse Direction"] {
+        let mut painted = Vec::new();
+        for shape in &h.shapes {
+            let clip = shape.clip_rect;
+            crate::test_support::each_shape(&shape.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape
+                    && text.galley.job.text == label
+                {
+                    painted.push((
+                        text.galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                        clip,
+                    ));
+                }
+            });
+        }
+        assert!(!painted.is_empty(), "{label} is painted");
+        for (rows, rect, clip) in painted {
+            assert_eq!(rows, [label], "{label}: one line, no ellipsis");
+            assert!(rect.right() <= clip.right() + 0.5, "{label}: {rect:?} is not clipped by {clip:?}");
+        }
+    }
 }

@@ -68,6 +68,12 @@ pub struct BlendQuadric {
     pub side: f64,
     /// Not in the fork (solidcore #2403): torus, the tube's radius.
     pub tube: f64,
+    /// Not in the fork (solidcraft#39425): cone: the point of its axis level with the point it was
+    /// read at, and its radius there (below 0 past the apex, for an offset). A cone of half-angle
+    /// `a` has its apex `r / tan a` from where it is `r` wide: 2.3e10 mm for a rod of radius 25
+    /// leaning 1.1e-9, whose coordinates hold 4e-6 mm at best. Where the cone is read near a
+    /// station, it is read from here. `None` for the other kinds and a cone given by its apex.
+    pub level: Option<(Point3, f64)>,
 }
 
 impl Default for BlendQuadric {
@@ -80,6 +86,7 @@ impl Default for BlendQuadric {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         }
     }
 }
@@ -249,6 +256,9 @@ fn quadric_of_surface(k: &Kernel, surface: &Surface, uv: Point2, tol: f64) -> Re
             q.point = c.origin + z * (-r0 / tan_b);
             q.dir = if tan_b > 0.0 { z } else { -z };
             q.angle = det::atan(tan_b.abs());
+            // from the cone's own frame, not back from the apex
+            let up = (p - c.origin).dot(z);
+            q.level = Some((c.origin + z * up, (r0 + tan_b * up).abs()));
         }
         // the nappe the surface point is on
         if q.kind == QuadricKind::Cone && (p - q.point).dot(q.dir) < 0.0 {
@@ -271,6 +281,20 @@ fn quadric_of_surface(k: &Kernel, surface: &Surface, uv: Point2, tol: f64) -> Re
         q.dir = t.axis.unitize()?;
         q.radius = t.major;
         q.tube = t.minor;
+        // (solidcore #3650) a station past the face's edge (on the extension a trace makes)
+        // is judged at the face's own point nearest it in its domain: a B-spline evaluated
+        // past its domain leaves the torus, which holds only the face (its normal there was
+        // 73 degrees off the torus's)
+        let d = surface.natural_uv_domain_with_nurb(k)?;
+        let inside = Point2::new(
+            uv.x.max(d.min.x).min(d.max.x),
+            uv.y.max(d.min.y).min(d.max.y),
+        );
+        let (p, n) = if inside == uv {
+            (p, n)
+        } else {
+            point_and_normal(k, surface, inside)?
+        };
         q.side = if q.normal(p).dot(n) >= 0.0 { 1.0 } else { -1.0 };
         // a torus read off the surface that is not it is no torus: the torus is read only to
         // tell a round of the ball's radius, never an error of the kinds the fork reads
@@ -332,9 +356,9 @@ impl BlendQuadric {
 
         // the offset there, along the base's normal at its foot (SolidCraft #19679: past a
         // periodic seam, `uv` wrapped as the offset wraps it)
-        let (p, n) = point_and_normal(k, base, offset.evaluated_uv(k, uv)?)?;
-        let q = surface.evaluate_point(k, uv)?;
-        Ok(base_q.offset((q - p).dot(n), tol))
+        let (_, n) = point_and_normal(k, base, offset.evaluated_uv(k, uv)?)?;
+        let dist = offset.signed_offset_along(k, uv, n)?;
+        Ok(base_q.offset(dist, tol))
     }
 
     /// `SmBlendQuadric::Offset`: this quadric moved `dist` along its normal (a cylinder or
@@ -365,6 +389,10 @@ impl BlendQuadric {
                 // the normal away from the axis is cos(a) radial - sin(a) d: the apex moves
                 // back along d
                 o.point = self.point - self.dir * (self.side * dist / det::sin(self.angle));
+                // level with the same point of the axis, wider by the offset across the slope
+                o.level = self
+                    .level
+                    .map(|(at, r)| (at, r + self.side * dist / det::cos(self.angle)));
             }
             // (solidcore #2403) a torus moved in by its tube radius is its tube's circle
             QuadricKind::Torus => {
@@ -442,10 +470,11 @@ impl BlendQuadric {
                 Some(centre + tube * self.tube)
             }
             QuadricKind::Cone => {
-                let w = m - self.point;
-                let radial = across(w, self.dir).unitize().ok()?;
+                let (at, r) = self.level.unwrap_or((self.point, 0.0));
+                let radial = across(m - at, self.dir).unitize().ok()?;
                 let nappe = radial * det::sin(self.angle) + self.dir * det::cos(self.angle);
-                Some(self.point + nappe * w.dot(nappe))
+                let on = at + radial * r;
+                Some(on + nappe * (m - on).dot(nappe))
             }
             QuadricKind::Line => Some(self.point + self.dir * (m - self.point).dot(self.dir)),
             QuadricKind::Point => Some(self.point),
@@ -520,9 +549,13 @@ impl BlendQuadric {
             QuadricKind::Cylinder | QuadricKind::Line => {
                 (across(w, self.dir).length() - self.radius).abs()
             }
-            QuadricKind::Cone => (across(w, self.dir).length() * det::cos(self.angle)
-                - w.dot(self.dir) * det::sin(self.angle))
-            .abs(),
+            QuadricKind::Cone => {
+                let (at, r) = self.level.unwrap_or((self.point, 0.0));
+                let w = point - at;
+                ((across(w, self.dir).length() - r) * det::cos(self.angle)
+                    - w.dot(self.dir) * det::sin(self.angle))
+                .abs()
+            }
             QuadricKind::Torus => (self.circle_distance(point) - self.tube).abs(),
             QuadricKind::Circle => self.circle_distance(point),
             QuadricKind::None => BIG_DOUBLE,
@@ -599,6 +632,58 @@ impl BlendQuadric {
             }
         }
         (a, b, pap - k0)
+    }
+
+    /// Not the fork (#23148): the size of the terms [`Self::implicit`]'s linear part `b` (its
+    /// largest component's) and constant `c` are computed from, for a check of a curve on the
+    /// quadric to round them at ([`crate::surface::implicit::QuadricSizes`]): both cancel to
+    /// far below those terms where the quadric's point lies far from the world origin along a
+    /// plane or a cylinder's axis. A plane's `b` is its half normal (no terms) and `c` the
+    /// `|p_i d_i|` summed; a sphere's, cylinder's or line's `b_i` the `|A_ij p_j|` summed and
+    /// `c` the `|p_i A_ij p_j|` summed and `k0`; a cone's each of its terms; 0 for no quadric.
+    #[must_use]
+    pub fn implicit_term_sizes(&self) -> [f64; 2] {
+        let ap = [self.point.x, self.point.y, self.point.z];
+        let ad = [self.dir.x, self.dir.y, self.dir.z];
+        let (kd, k0) = match self.kind {
+            QuadricKind::Plane => {
+                return [0.0, ap.iter().zip(ad).map(|(p, d)| (p * d).abs()).sum()];
+            }
+            QuadricKind::Sphere | QuadricKind::Point => (0.0, self.radius * self.radius),
+            QuadricKind::Cylinder | QuadricKind::Line => (1.0, self.radius * self.radius),
+            QuadricKind::Cone => {
+                let (sin, cos) = det::sin_cos(self.angle);
+                let (ss, cc) = (sin * sin, cos * cos);
+                let cross = self.point.cross(self.dir);
+                let along = self.point.dot(self.dir).abs();
+                // b = -cc d x (p x d) + ss (d.p) d, of terms cc (|p_i| + |d_i| |d.p|) + ss |d_i| |d.p|
+                let linear = ap
+                    .iter()
+                    .zip(ad)
+                    .map(|(p, d)| cc * (p.abs() + d.abs() * along) + ss * d.abs() * along)
+                    .fold(0.0_f64, f64::max);
+                return [linear, cc * cross.length_squared() + ss * along * along];
+            }
+            QuadricKind::None | QuadricKind::Torus | QuadricKind::Circle => return [0.0; 2],
+        };
+        let (mut linear, mut constant) = (0.0_f64, k0);
+        for (i, (pi, di)) in ap.iter().zip(ad).enumerate() {
+            let mut row = 0.0;
+            for (j, (pj, dj)) in ap.iter().zip(ad).enumerate() {
+                let aij = (if i == j { 1.0 } else { 0.0 }) - kd * di * dj;
+                row += (aij * pj).abs();
+                constant += (pi * aij * pj).abs();
+            }
+            linear = linear.max(row);
+        }
+        [linear, constant]
+    }
+
+    /// Not in the fork (solidcraft#39425): a point of the axis of a quadric that has one: a cone's
+    /// level with where it was read ([`Self::level`]), else [`Self::point`].
+    #[must_use]
+    pub fn axis_point(&self) -> Point3 {
+        self.level.map_or(self.point, |(at, _)| at)
     }
 
     /// `SmBlendQuadric::IsRevolved`: a sphere, cylinder, cone or line.
@@ -786,6 +871,46 @@ pub fn lines_meet(p0: Point3, d0: Vec3, p1: Point3, d1: Vec3, tol: f64) -> Optio
     Some(q0 + (q1 - q0) * 0.5)
 }
 
+/// Not in the fork (solidcraft#39425): the sine two directions meant to be one can be read apart by,
+/// a few units in the last place of their components.
+const SAME_DIRECTION: f64 = 8.0 * f64::EPSILON;
+
+/// Not in the fork (solidcraft#39425): the reach [`coaxial`] decides the axis of a round between
+/// `a` and `b` over, a ball of radius `ball` rolling at `at`: how far `at` lies from the quadrics'
+/// points (at least the ball's radius), over which a lean of `tol / reach` moves a point by `tol`.
+///
+/// A plane and a cone so narrow that over the diameter of the circle the ball sweeps about its
+/// axis, `2 (rho + ball)`, its own wall leans by no more than `tol`: that diameter. A plane off
+/// square by a lean `s` crosses the circle's cylinder at heights at most `2 (rho + ball) s` apart,
+/// so within that reach every point of the round lies within `tol` of the circle's. How far off
+/// the cone's apex is has no part in it: that of a wall leaning 1e-9 is 2.5e10 mm away, `tol` over
+/// that is less than the rounding of two directions, and the plane that closes the wall was read
+/// as slanted by chance. A wider cone is judged from its apex, as before: there a plane off square
+/// gives a conic that is exact. But never over so far that `tol` leaves less lean than the rounding
+/// of two directions (`SAME_DIRECTION`): the apex of a disc 1 m in radius leaning 1.2e-8 is 8e10
+/// mm away, and its square end was read as slanted by chance as well.
+#[must_use]
+pub fn coaxial_reach(a: &BlendQuadric, b: &BlendQuadric, at: Point3, ball: f64, tol: f64) -> f64 {
+    use QuadricKind as Q;
+    let mut reach = tol.max(ball);
+    for q in [a, b] {
+        if q.kind != Q::Plane {
+            reach = reach.max(at.distance(q.point));
+        }
+    }
+    let cone = match (a.kind, b.kind) {
+        (Q::Plane, Q::Cone) => b,
+        (Q::Cone, Q::Plane) => a,
+        _ => return reach,
+    };
+    let circle = 2.0 * (across(at - cone.axis_point(), cone.dir).length() + ball);
+    if circle * det::sin(cone.angle) <= tol {
+        reach.min(circle.max(tol))
+    } else {
+        reach.min(circle.max(tol / SAME_DIRECTION))
+    }
+}
+
 /// `sm_Coaxial`: whether two quadrics of revolution (or a plane, or a sphere's centre)
 /// share their axis within `tol` at a distance `reach` from it; the axis.
 pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Option<(Point3, Vec3)> {
@@ -794,7 +919,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
     let point_b = matches!(b.kind, Q::Sphere | Q::Point);
     let axis_a = matches!(a.kind, Q::Cylinder | Q::Cone | Q::Line | Q::Torus);
     let axis_b = matches!(b.kind, Q::Cylinder | Q::Cone | Q::Line | Q::Torus);
-    let ang_tol = tol / reach.max(tol);
+    let ang_tol = crate::geom::tol::lean_sine(reach, tol);
 
     if point_a && point_b {
         let d = b.point - a.point;
@@ -809,7 +934,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
         if across(p.point - x.point, x.dir).length() > tol {
             return None;
         }
-        return Some((x.point, x.dir));
+        return Some((x.axis_point(), x.dir));
     }
     if axis_a && axis_b {
         if a.dir.cross(b.dir).length() > ang_tol {
@@ -818,7 +943,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
         if across(b.point - a.point, a.dir).length() > tol {
             return None;
         }
-        return Some((a.point, a.dir));
+        return Some((a.axis_point(), a.dir));
     }
     // a plane square to an axis, or through a sphere's centre's normal line
     let (pl, x) = if a.kind == Q::Plane { (a, b) } else { (b, a) };
@@ -832,7 +957,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
         if pl.dir.cross(x.dir).length() > ang_tol {
             return None;
         }
-        return Some((x.point, x.dir));
+        return Some((x.axis_point(), x.dir));
     }
     None
 }
@@ -1059,14 +1184,8 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
         return;
     }
 
-    // the reach: how far the spine lies from the quadrics' points (at least the ball's
-    // radius), over which an angle of tol / reach moves a point by tol
-    let mut reach = tol.max(blend.radius);
-    for q in [&a, &b] {
-        if q.kind != Q::Plane {
-            reach = reach.max(centre.distance(q.point));
-        }
-    }
+    // the reach over which an angle of tol / reach moves a point by tol
+    let reach = coaxial_reach(&a, &b, centre, blend.radius, tol);
 
     // a common axis: circles (a plane square to it, a sphere's centre on it, the same axis)
     if let Some((axis_point, axis_dir)) = coaxial(&a, &b, tol, reach) {
@@ -1076,8 +1195,8 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
         }
         if a.kind == Q::Torus || b.kind == Q::Torus {
             let (Some(ma), Some(mb)) = (
-                meridian(&a, axis_point, axis_dir),
-                meridian(&b, axis_point, axis_dir),
+                circle_offset_meridian(blend, 0, axis_point, axis_dir),
+                circle_offset_meridian(blend, 1, axis_point, axis_dir),
             ) else {
                 return;
             };
@@ -1106,7 +1225,7 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
         return;
     }
 
-    let ang_tol = tol / reach.max(tol);
+    let ang_tol = crate::geom::tol::lean_sine(reach, tol);
     let (ea, eb) = (a.kind, b.kind);
 
     // two planes: a line
@@ -1268,6 +1387,91 @@ pub fn curve_crosses_quadric(
     Some(near + x)
 }
 
+/// Not in the fork (solidcore #3650): the ends of the chord the line through `p` along the
+/// unit `d` cuts from `circle`, the line taken in the circle's plane (its distance from the
+/// centre measured in that plane): none where it misses the circle or touches it, its chord
+/// at most `tol` long (both ends one point within `tol`).
+fn chord_ends(p: Point3, d: Vec3, circle: &BlendQuadric, tol: f64) -> [Option<Point3>; 2] {
+    let foot = p + d * (circle.point - p).dot(d);
+    let h = across(foot - circle.point, circle.dir).length();
+    let r = circle.radius;
+    // (a NaN is neither less nor greater: none)
+    if h.partial_cmp(&r) != Some(std::cmp::Ordering::Less) {
+        return [None, None];
+    }
+    let half = ((r - h) * (r + h)).sqrt();
+    if (2.0 * half).partial_cmp(&tol) != Some(std::cmp::Ordering::Greater) {
+        return [None, None];
+    }
+    [Some(foot + d * half), Some(foot - d * half)]
+}
+
+/// Not in the fork (solidcore #3650): where the curves `a` and `b` (each a
+/// [`QuadricKind::Line`] or [`QuadricKind::Circle`]) cross, nearest `near`, in closed form.
+/// Two lines meet as [`lines_meet`] has it. A line crosses a circle where it crosses the
+/// circle's plane, or, lying in it, at the ends of the chord it cuts ([`chord_ends`]); a
+/// circle crosses a circle at the ends of the chord that the line their planes share (in
+/// one plane, their radical line) cuts from either, on the other. A crossing lies on both
+/// curves within `tol`; `None` where there is none, or the curves touch (a chord at most
+/// `tol` long) or are one circle (no radical line).
+pub fn curves_cross(a: &BlendQuadric, b: &BlendQuadric, near: Point3, tol: f64) -> Option<Point3> {
+    use QuadricKind as Q;
+    if a.kind == Q::Line && b.kind == Q::Line {
+        return lines_meet(a.point, a.dir, b.point, b.dir, tol);
+    }
+    let (c, circle) = if b.kind == Q::Circle { (a, b) } else { (b, a) };
+    if circle.kind != Q::Circle || !matches!(c.kind, Q::Line | Q::Circle) {
+        return None;
+    }
+    let n = circle.dir;
+    let mut points = [None; 7];
+    if c.kind == Q::Line {
+        // across the circle's plane: the one point there
+        let dn = c.dir.dot(n);
+        if dn != 0.0 {
+            points[0] = Some(c.point + c.dir * ((circle.point - c.point).dot(n) / dn));
+        }
+        // in it: the chord's ends
+        [points[1], points[2]] = chord_ends(c.point, c.dir, circle, tol);
+    } else {
+        let (m, w) = (c.dir, c.point - circle.point);
+        // the line the two planes share: x = O + ((n x m) x n) (m.w) / |n x m|^2, along
+        // n x m; (n x m) x n is m - n (n.m) for a unit n, but square to n for any n, and
+        // m.((n x m) x n) = |n x m|^2, so the point stays on both planes however far
+        // near-parallel planes scale it out
+        let shared = n.cross(m);
+        let len2 = shared.length_squared();
+        if len2 > 0.0 {
+            // the chord of each circle: the line may touch one where it cuts the other (an
+            // upright circle standing on the first), a crossing all the same
+            let on = circle.point + shared.cross(n) * (m.dot(w) / len2);
+            let along = shared * (1.0 / len2.sqrt());
+            [points[1], points[2]] = chord_ends(on, along, circle, tol);
+            [points[5], points[6]] = chord_ends(on, along, c, tol);
+        }
+        // one plane (each centre in the other's, and neither circle leaving the other's plane
+        // by more than tol): the radical line, square to the centres' line at a from O,
+        // a = (D^2 + R^2 - r^2) / 2D
+        let u = across(w, n);
+        let dist = u.length();
+        let one_plane = w.dot(n).abs() <= tol
+            && w.dot(m).abs() <= tol
+            && len2.sqrt() * circle.radius.max(c.radius) <= tol;
+        if one_plane && dist > 0.0 {
+            let unit = u * (1.0 / dist);
+            let a = 0.5 * (dist * dist + (circle.radius - c.radius) * (circle.radius + c.radius))
+                / dist;
+            [points[3], points[4]] =
+                chord_ends(circle.point + unit * a, n.cross(unit), circle, tol);
+        }
+    }
+    points
+        .into_iter()
+        .flatten()
+        .filter(|&p| c.distance(p) <= tol && circle.distance(p) <= tol)
+        .min_by(|x, y| x.distance(near).total_cmp(&y.distance(near)))
+}
+
 /// Not in the fork (solidcore #2403): a constant round one of
 /// whose faces is itself a round of the ball's radius on the ball's side (a cylinder or a
 /// torus as wide as the ball), whose offset `blend.offsets` is therefore collapsed onto that
@@ -1278,7 +1482,10 @@ pub fn curve_crosses_quadric(
 /// contact circle with the collapsed face. This is the round along an earlier round's end
 /// curve, run on by a tangent chain of the same radius: the corner ball of the faces the
 /// two rounds roll on. A curve that runs along the other offset (a line parallel to a
-/// plane, a circle in it) is not one point and stays traced.
+/// plane, a circle in it) is not one point and stays traced. (solidcore #3650) Where both
+/// faces are such rounds, both offsets are curves, and the spine is where they cross
+/// ([`curves_cross`]): the round along the crease between two earlier rounds of the ball's
+/// radius, a piece of the ball they both hold.
 pub fn classify_ball_on_collapsed_offset(centre: Point3, tol: f64, blend: &mut ExactBlend) {
     use QuadricKind as Q;
     let [a, b] = blend.offsets;
@@ -1289,6 +1496,15 @@ pub fn classify_ball_on_collapsed_offset(centre: Point3, tol: f64, blend: &mut E
     } else if curve(&b) && surface(&a) {
         (b, a)
     } else {
+        // (solidcore #3650) both faces rounds of the ball's radius: every ball touching
+        // both is the one about where their collapsed offsets cross
+        if curve(&a) && curve(&b) {
+            if let Some(p) = curves_cross(&a, &b, centre, tol).filter(|p| p.distance(centre) <= tol)
+            {
+                blend.spine = BlendSpine::Point;
+                blend.point = p;
+            }
+        }
         return;
     };
     // the reach, as `classify_blend_spine` takes it: an angle of tol / reach moves a point
@@ -1419,6 +1635,26 @@ pub fn classify_supports(
     Ok(classify_faces(faces, inputs))
 }
 
+/// Not the fork (solidcraft#39425): `blend`, a circle of a plane and a cone, as the conic it is
+/// too: a plane off square to the cone's axis within the tolerance meets the cone's offset in an
+/// ellipse all but a circle ([`coaxial_reach`]). A round built and saved as that conic keeps its
+/// definition, which is exact. Any other blend comes back as it is.
+#[must_use]
+pub fn circle_as_conic(mut blend: ExactBlend) -> ExactBlend {
+    let [a, b] = blend.offsets;
+    let plane = match (a.kind, b.kind) {
+        (QuadricKind::Plane, QuadricKind::Cone) => a,
+        (QuadricKind::Cone, QuadricKind::Plane) => b,
+        _ => return blend,
+    };
+    if blend.spine == BlendSpine::Circle {
+        blend.spine = BlendSpine::Conic;
+        blend.point = plane.point;
+        blend.dir = plane.dir;
+    }
+    blend
+}
+
 /// Not the fork (#2485): a quadric of revolution about the axis through `a` along the
 /// unit `d`, as its meridian in the half-plane `(rho, z)`, `rho` the distance from the
 /// axis and `z` the height along it from `a`: a line `p + t e` or a circle about `c` of
@@ -1471,13 +1707,65 @@ pub fn meridian(q: &BlendQuadric, a: Point3, d: Vec3) -> Option<Meridian> {
             c: Point2::new(q.radius, z(q.point)),
             r: q.tube,
         },
-        // a coaxial cone: the line from its apex at its half-angle into its nappe
+        // a coaxial cone: the line at its half-angle into its nappe, through its radius level
+        // with where it was read, else from its apex
         QuadricKind::Cone => Meridian::Line {
-            p: Point2::new(rho(q.point), z(q.point)),
+            p: q.level.map_or_else(
+                || Point2::new(rho(q.point), z(q.point)),
+                |(at, r)| Point2::new(r, z(at)),
+            ),
             e: Point2::new(det::sin(q.angle), det::cos(q.angle) * q.dir.dot(d).signum()),
         },
         _ => return None,
     })
+}
+
+/// The [`Meridian`] of offset `i` of a circle-class `blend` about the axis `(a, d)`.
+///
+/// Classification ([`BlendQuadric::offset`]) collapses a cylinder or sphere whose offset radius
+/// is within `inputs.tol` onto its axis or centre (`radius = 0`) so coaxial and collapsed-offset
+/// checks stay tolerance-stable. For the circle class's torus ([`class_surface`]), chord
+/// ([`circle_chord_feet`]) and station (`circle_spine_station`), collapsing a genuine positive
+/// remaining radius `R - r` (such as `1e-5` for an `r = 9.99999` fillet on an `R = 10`
+/// cylinder, #29930) to `0` shifts the class surface by `R - r`, up to the full tolerance,
+/// leaving near-full rim rounds without margin for rigid-motion rounding. When the face's
+/// uncollapsed offset still lies on the same side (`face.radius + face.side * off > 0`), keep
+/// that positive radius; otherwise keep the collapsed offset's meridian.
+pub fn circle_offset_meridian(
+    blend: &ExactBlend,
+    i: usize,
+    a: Point3,
+    d: Vec3,
+) -> Option<Meridian> {
+    let offset = blend.offsets.get(i)?;
+    if matches!(offset.kind, QuadricKind::Line | QuadricKind::Point) {
+        if let (Some(face), Some(inputs)) = (blend.faces.get(i), blend.inputs) {
+            if let Some(&off) = inputs.offsets.get(i) {
+                let rem = face.radius + face.side * off;
+                if rem > 0.0 {
+                    match (offset.kind, face.kind) {
+                        (QuadricKind::Line, QuadricKind::Cylinder) => {
+                            return Some(Meridian::Line {
+                                p: Point2::new(rem, 0.0),
+                                e: Point2::new(0.0, 1.0),
+                            });
+                        }
+                        (QuadricKind::Point, QuadricKind::Sphere) => {
+                            return Some(Meridian::Circle {
+                                c: Point2::new(
+                                    across(face.point - a, d).length(),
+                                    (face.point - a).dot(d),
+                                ),
+                                r: rem,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    meridian(offset, a, d)
 }
 
 /// The crossings of two meridians (at most two).
@@ -1557,8 +1845,8 @@ pub fn circle_chord_feet(blend: &ExactBlend) -> Option<(Point2, [Point2; 2])> {
     }
     let centre = blend.inputs?.centre;
     let (a, d) = (blend.point, blend.dir);
-    let ma = meridian(&blend.offsets[0], a, d)?;
-    let mb = meridian(&blend.offsets[1], a, d)?;
+    let ma = circle_offset_meridian(blend, 0, a, d)?;
+    let mb = circle_offset_meridian(blend, 1, a, d)?;
     let near = Point2::new(across(centre - a, d).length(), (centre - a).dot(d));
     let dist = |x: &Point2| det::hypot(x.x - near.x, x.y - near.y);
     // (a crossing on the axis may round a hair below rho = 0: it is the axis's point)
@@ -1589,6 +1877,36 @@ pub fn circle_chord_feet(blend: &ExactBlend) -> Option<(Point2, [Point2; 2])> {
         return None;
     }
     Some((spine, feet))
+}
+
+/// The wedge between the faces' tangents at a circle chamfer's feet ([`circle_chord_feet`]),
+/// each face's normal there turned towards the other foot. For a distance and an angle, whose
+/// spine may lie on or behind the face the angle is measured from (`HeldAngle`): the direction
+/// from a foot to the spine is then none or the outward one. `None` where the feet have none.
+#[must_use]
+pub fn circle_chord_wedge(blend: &ExactBlend) -> Option<f64> {
+    let (_, [f1, f2]) = circle_chord_feet(blend)?;
+    let (a, d) = (blend.point, blend.dir);
+    let mut inward = [Point2::new(0.0, 0.0); 2];
+    for (((n, face), foot), other) in inward
+        .iter_mut()
+        .zip(&blend.faces)
+        .zip([f1, f2])
+        .zip([f2, f1])
+    {
+        let (x, y) = match meridian(face, a, d)? {
+            Meridian::Line { e, .. } => (-e.y, e.x),
+            Meridian::Circle { c, .. } => (foot.x - c.x, foot.y - c.y),
+        };
+        let to = x * (other.x - foot.x) + y * (other.y - foot.y);
+        let l = det::hypot(x, y).copysign(to);
+        if !(l.is_finite() && l != 0.0) {
+            return None;
+        }
+        *n = Point2::new(x / l, y / l);
+    }
+    let [n1, n2] = inward;
+    Some(core::f64::consts::PI - det::acos((n1.x * n2.x + n1.y * n2.y).clamp(-1.0, 1.0)))
 }
 
 /// Not the fork (#17875): the surface a chamfer of the circle class lies on, from its
@@ -1688,8 +2006,8 @@ pub fn class_surface(
         BlendSpine::Circle => {
             let centre = blend.inputs?.centre;
             let (a, d) = (blend.point, blend.dir);
-            let ma = meridian(&blend.offsets[0], a, d)?;
-            let mb = meridian(&blend.offsets[1], a, d)?;
+            let ma = circle_offset_meridian(blend, 0, a, d)?;
+            let mb = circle_offset_meridian(blend, 1, a, d)?;
             let near = Point2::new(across(centre - a, d).length(), (centre - a).dot(d));
             let dist = |x: &Point2| det::hypot(x.x - near.x, x.y - near.y);
             let spine = meridians_cross(ma, mb)
@@ -1708,6 +2026,10 @@ pub fn class_surface(
                 spine: Box::new(leader?.clone()),
                 map: *map,
                 offsets: [blend.offsets[0].implicit(), blend.offsets[1].implicit()],
+                sizes: Box::new([
+                    blend.offsets[0].implicit_term_sizes(),
+                    blend.offsets[1].implicit_term_sizes(),
+                ]),
                 radius: r,
             });
         }

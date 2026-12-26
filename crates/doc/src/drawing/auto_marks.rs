@@ -218,8 +218,8 @@ pub struct LineCandidate {
 /// A line whose rims have no name is still drawn and cannot be excluded.
 pub fn axis_lines(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<Vec<LineCandidate>> {
     check_scan(body, path, basis)?;
-    let axes =
-        solidcraft_feature_drawing::round_axes::side_on_axes(body.body.record(), basis.normal()).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let axes = solidcraft_feature_drawing::round_axes::side_on_axes(body.body.try_record()?, basis.normal())
+        .map_err(|e| DocError::Invalid(e.to_string()))?;
     if axes.is_empty() {
         return Ok(Vec::new());
     }
