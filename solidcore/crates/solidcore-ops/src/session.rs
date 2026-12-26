@@ -49,8 +49,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, HookTurns,
-    KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, GapClosing,
+    HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
+    UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -687,6 +688,43 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     first
 }
 
+/// `attempt`, an operation that makes one shell, with the narrow gaps in its offset faces' loops
+/// left open ([`solidcore::kernel::NarrowGaps`], tangency-labs/solidcraft#37182). Where its answer
+/// does not stand (`stands`) and the kernel refused a shell at such a gap, it is made once more with
+/// them closed. Which answer is returned, and what `stands` is to be, are as for [`settling_by`].
+///
+/// Without it a refused shell closes them at once, before any other way `attempt` has to make it:
+/// a whole offset more for each.
+pub fn settling_narrow_gaps<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore(GapClosing, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GAPS.with(|g| g.set((self.0, self.1)));
+        }
+    }
+    let mut closing = |how| {
+        let (held, met) = GAPS.with(|g| g.replace((how, false)));
+        let _restore = Restore(held, met);
+        let answer = attempt();
+        (answer, GAPS.with(Cell::get).1)
+    };
+    let (first, met) = closing(GapClosing::Never);
+    if !met {
+        return first;
+    }
+    settling_by(first, || closing(GapClosing::First).0, stands)
+}
+
+/// When this thread's shells close the narrow gaps in their loops ([`settling_narrow_gaps`]).
+pub(crate) fn gap_closing() -> GapClosing {
+    GAPS.with(Cell::get).0
+}
+
+/// Notes that a shell of this thread was refused with its narrow gaps left open.
+pub(crate) fn note_narrow_gaps() {
+    GAPS.with(|g| g.set((g.get().0, true)));
+}
+
 /// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,
 /// the same operation made another way, where that one does. Where neither stands it is `first`,
 /// with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
@@ -1226,6 +1264,9 @@ thread_local! {
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// When this thread's shells close their narrow gaps, and whether one was refused with them
+    /// left open ([`settling_narrow_gaps`]).
+    static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());

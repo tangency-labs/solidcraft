@@ -2891,6 +2891,7 @@ mod shell_hollow_touching_pocket_saved;
 mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
+mod shell_off_centre_reducer;
 mod shell_post_with_a_side_boss;
 mod shell_round_past_corner_saved;
 mod shell_thin_rounds_saved;

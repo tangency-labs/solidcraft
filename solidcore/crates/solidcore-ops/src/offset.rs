@@ -892,11 +892,17 @@ pub fn shell_with_walls(
         // region more than the solid had: without one the offset's walls were lost
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
+        k.narrow_gaps.close(crate::session::gap_closing());
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
         } else {
             shell_brep_full_with_walls(k, b, thickness, &open)
         };
+        if k.narrow_gaps.met() {
+            crate::session::note_narrow_gaps();
+        }
+        k.narrow_gaps
+            .close(solidcore::kernel::GapClosing::default());
         match made {
             Ok(s) if closed_inset && s.made.regions().iter().count() <= regions => {
                 Ok(Err(Error::Internal(

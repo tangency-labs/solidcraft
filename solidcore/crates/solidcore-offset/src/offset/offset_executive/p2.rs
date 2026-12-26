@@ -100,7 +100,7 @@ use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
 use crate::heal::tolerance_defects::collapse_short_edge_onto_within;
-use crate::kernel::Kernel;
+use crate::kernel::{GapClosing, Kernel};
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
@@ -6680,6 +6680,8 @@ fn shell_cutting_necks(
 /// sharp inward shell of a solid whose offset faces do not merge, a corner needing a tolerance
 /// that reaches another one, is offset again with the narrow gaps in their loops closed too
 /// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
+/// When that is, the kernel says ([`GapClosing`]): a caller with other ways to make the shell has
+/// them come first, as each run is a whole offset.
 ///
 /// # Errors
 ///
@@ -6692,18 +6694,30 @@ fn run_shell_offset(
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
 ) -> Result<Brep> {
-    let refused = match run_shell_offset_closing(
-        kernel,
-        original,
-        options,
-        faces,
-        notifications,
-        splits,
-        LoopGaps::default(),
-    ) {
+    let mut run = |kernel: &mut Kernel, original: &mut Brep, gaps| {
+        run_shell_offset_closing(
+            kernel,
+            original,
+            options,
+            faces,
+            notifications,
+            splits,
+            gaps,
+        )
+    };
+    let sharp_inward = options.offset.distance < 0.0 && options.offset.extend_convex_edges;
+    let closing = kernel.narrow_gaps.closing();
+    if closing == GapClosing::First && sharp_inward && brep_is_manifold_solid(original)? {
+        let made = run(kernel, original, LoopGaps::PastTolerance)?;
+        if brep_is_manifold_solid(&made)? {
+            return Ok(made);
+        }
+        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+        return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
+    }
+    let refused = match run(kernel, original, LoopGaps::default()) {
         Err(e)
-            if options.offset.distance < 0.0
-                && options.offset.extend_convex_edges
+            if sharp_inward
                 && matches!(
                     e.boolean_failure(),
                     Some(BooleanFailure::MergedVertexReaches { .. })
@@ -6714,15 +6728,11 @@ fn run_shell_offset(
         }
         made => return made,
     };
-    match run_shell_offset_closing(
-        kernel,
-        original,
-        options,
-        faces,
-        notifications,
-        splits,
-        LoopGaps::PastTolerance,
-    ) {
+    if closing == GapClosing::Never {
+        kernel.narrow_gaps.note();
+        return Err(refused);
+    }
+    match run(kernel, original, LoopGaps::PastTolerance) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(made),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Err(refused),
