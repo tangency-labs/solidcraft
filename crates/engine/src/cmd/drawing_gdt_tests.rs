@@ -1670,6 +1670,94 @@ fn annotation_compare_sees_another_side_of_a_face_and_corners_that_moved() {
     assert_eq!((row["change"].as_str(), reasons(row)), (Some("changed"), vec![reason("scope", "changed"); 2]), "{row}");
 }
 
+/// A projection whose placement was deleted keeps its last geometry: the dimension on it, and the datum
+/// and frame on that dimension, measure nothing of the model and are open, never unchanged or tighter.
+#[test]
+fn annotation_compare_leaves_what_is_on_a_lost_projection_open() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].clone();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 12, "base": [10, 10, -1], "operation": "cut", "targets": ["Block"]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let holder = run(&mut s, "component.create", json!({"name": "Holder"}))["component"].clone();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": part, "parent": holder, "translate": [40, 0, 0]}));
+    let placed = |component: &Value, parent: &Value| {
+        s.doc.occurrences.iter().find(|o| json!(o.component) == *component && json!(o.parent) == *parent).unwrap().id
+    };
+    let path = [placed(&holder, &json!(0)), placed(&part, &holder)];
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    // The rim of the second block's ⌀8 hole, whose middle is at x 50, y 10.
+    let rim = json!([{"edge": [54, 10, 10], "body": "Block", "path": path}]);
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.05, "minus": 0.05}}),
+    );
+    let size = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let on = json!({"dimension": size});
+    let datum = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": on, "at": [60, 20]}))["id"].as_u64().unwrap();
+    let frame = json!({"plane": plane, "controls": on, "at": [60, 40], "characteristic": "straightness", "tolerance_mm": 0.1, "diameter": true});
+    let frame = run(&mut s, "annotation.frame.add", frame)["id"].as_u64().unwrap();
+    let saved = SavedVersion::of(&s, "lost");
+    run(&mut s, "annotation.frame.edit", json!({"frame": frame, "set": {"tolerance_mm": 0.05}}));
+    let rows = |s: &mut Session, path: &str| {
+        let reply = run(s, "annotation.compare", json!({"path": path}));
+        [compared(&reply, "dimension", size.as_str()), compared(&reply, "datum", datum), compared(&reply, "frame", frame)]
+    };
+    let words = |rows: &[Value; 3]| rows.each_ref().map(|r| r["change"].as_str().unwrap().to_owned());
+    assert_eq!(words(&rows(&mut s, &saved.path)), ["unchanged", "unchanged", "tighter"]);
+    // The part stays where it is placed first, so its body and the rim's name are still found.
+    run(&mut s, "component.delete", json!({"component": "Holder"}));
+    let lost = rows(&mut s, &saved.path);
+    assert_eq!(words(&lost), ["unresolved"; 3], "{lost:?}");
+    let gone = reason("reference", "unresolved");
+    let causes = [vec![gone.clone()], vec![gone.clone()], vec![gone, reason("tolerance", "changed")]];
+    assert_eq!(lost.each_ref().map(reasons), causes, "{lost:?}");
+    for row in &lost {
+        assert_eq!((row["before"]["status"].as_str(), row["after"]["status"].as_str()), (Some("ok"), Some("lost")), "{row}");
+    }
+    // Gone in both versions is no more known.
+    let without = SavedVersion::of(&s, "without");
+    assert_eq!(words(&rows(&mut s, &without.path)), ["unresolved"; 3]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(words(&rows(&mut s, &saved.path)), ["unchanged", "unchanged", "tighter"]);
+}
+
+/// A corner is found by its name however an older build spelled it (`F2:blend:A|B` for `F2:blend(A|B)`),
+/// and after a cut elsewhere renamed the faces that meet there.
+#[test]
+fn annotation_compare_finds_a_corner_by_an_older_spelling_of_its_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Pad", "name": "Pad"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 5]], "radius": 5, "body": "Pad"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    // On the top's front side, from where the 5 mm fillet ends to the corner at x 40: 35 mm.
+    let ends = json!([{"vertex": [5, 0, 10], "body": "Pad"}, {"vertex": [40, 0, 10], "body": "Pad"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "text_at": [20, -10]}));
+    // The same design with the fillet's name as builds before the parentheses wrote it.
+    let mut old = (*s.doc).clone();
+    let names = old.annotations.planes[0].sketch.links.iter_mut().filter_map(|l| l.vertex_name.as_mut());
+    let respelled: Vec<_> = names.filter(|n| n.contains(":blend(")).map(|n| *n = n.replace(":blend(", ":blend:").replace(')', "")).collect();
+    assert_eq!(respelled.len(), 1);
+    let mut old = Session::new(old);
+    let (before, today) = (SavedVersion::of(&old, "spelled"), SavedVersion::of(&s, "today"));
+    let row = |s: &mut Session, saved: &SavedVersion| run(s, "annotation.compare", json!({"path": saved.path}))["rows"][0].clone();
+    for row in [row(&mut s, &before), row(&mut old, &today), row(&mut old, &before)] {
+        assert_eq!((row["change"].as_str(), row["causes"].is_null()), (Some("unchanged"), true), "{row}");
+    }
+    // A groove from x 18 to 22 cuts the top in two and notches the front; neither corner is on it.
+    let groove = json!({"corner": [18, -1, 5], "length": 4, "width": 42, "height": 6, "operation": "cut", "name": "Groove"});
+    run(&mut s, "solid.box", groove);
+    let cut = row(&mut s, &before);
+    assert_eq!((cut["change"].as_str(), cut["causes"].is_null()), (Some("unchanged"), true), "{cut}");
+    run(&mut s, "edit.undo", json!({}));
+    // 15 high: both corners go up by 5 and stay 35 apart.
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"height": 15}}));
+    let up = row(&mut s, &before);
+    assert_eq!((up["change"].as_str(), reasons(&up)), (Some("changed"), vec![reason("scope", "changed"); 2]), "{up}");
+}
+
 /// Added, removed, on another face, and on a face that is gone.
 #[test]
 fn annotation_compare_lists_added_removed_moved_and_lost_requirements() {

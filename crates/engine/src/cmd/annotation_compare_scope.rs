@@ -219,7 +219,9 @@ impl<'a> Scopes<'a> {
     }
 
     fn compare_corner(&mut self, pair: Pair, name: &str) -> Scope {
-        let (Some(p), Some(q)) = (self.corner_named(0, pair.0, name), self.corner_named(1, pair.1, name)) else { return Scope::NotFound };
+        let (Some((_, p)), Some((_, q))) = (self.corner_named(0, pair.0, name), self.corner_named(1, pair.1, name)) else {
+            return if self.measured > MAX_MEASURED { Scope::Open(NOT_MEASURED.into()) } else { Scope::NotFound };
+        };
         if within(p, q, SAME_POINT) {
             return Scope::Same;
         }
@@ -288,16 +290,27 @@ impl<'a> Scopes<'a> {
                 }
                 match one_edge(a, e, b, f) {
                     Some(true) => Place::Same,
-                    Some(false) if self.edge_named(1, pair.1, old) == Some(f) => unknown(renamed),
-                    Some(false) => Place::Other,
+                    Some(false) => match self.edge_named(1, pair.1, old) {
+                        Some(same) if same == f => unknown(renamed),
+                        None if self.measured > MAX_MEASURED => unknown(NOT_MEASURED),
+                        _ => Place::Other,
+                    },
                     None => unknown("the edge is built another way now: it isn't proven to be the same"),
                 }
             }
-            "vertex" => match (self.corner_named(0, pair.0, old), self.corner_named(1, pair.1, new)) {
-                (Some(p), Some(q)) if within(p, q, SAME_POINT) => Place::Same,
-                (Some(_), Some(_)) => Place::Other,
-                _ => unknown(not_one),
-            },
+            "vertex" => {
+                let (Some((_, p)), Some((corner, q))) = (self.corner_named(0, pair.0, old), self.corner_named(1, pair.1, new)) else {
+                    return unknown(if self.measured > MAX_MEASURED { NOT_MEASURED } else { not_one });
+                };
+                if within(p, q, SAME_POINT) {
+                    return Place::Same;
+                }
+                match self.corner_named(1, pair.1, old) {
+                    Some((same, _)) if same == corner => unknown(renamed),
+                    None if self.measured > MAX_MEASURED => unknown(NOT_MEASURED),
+                    _ => Place::Other,
+                }
+            }
             _ => unknown("only faces, edges and corners are looked for by their place"),
         }
     }
@@ -327,10 +340,21 @@ impl<'a> Scopes<'a> {
         names
     }
 
-    /// Where the one corner with that name is.
-    fn corner_named(&mut self, side: usize, index: usize, name: &str) -> Option<Vec3> {
-        let corner = one_named(&self.names_of_corners(side, index), name)?;
-        self.body(side, index)?.body.vertex_point(corner)
+    /// The corner `name` finds on a body, and where it is: the one with that name, else the one it
+    /// leads to when it is spelled as an older build wrote it, or after a later change cut and renamed
+    /// a face ([`naming::locate_vertex`]). Only the second is looked up a limited number of times. The
+    /// saved point isn't given to it: a corner guessed from that isn't proven to be the same.
+    fn corner_named(&mut self, side: usize, index: usize, name: &str) -> Option<(usize, Vec3)> {
+        let names = self.names_of_corners(side, index);
+        if let Some(corner) = one_named(&names, name) {
+            return Some((corner, self.body(side, index)?.body.vertex_point(corner)?));
+        }
+        if names.iter().any(|n| n == name) || !self.room() {
+            return None;
+        }
+        let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+        let hit = naming::locate_vertex(self.body(side, index)?, name, nowhere).ok()?;
+        Some((hit.vertex, hit.point))
     }
 
     /// The edge `name` finds on a body: the one with that name, else the one its faces lead to

@@ -183,7 +183,7 @@ impl Ref {
                 let name = link.edge_name.as_ref().or_else(|| link.curve_edges.first());
                 ("edge", body.clone(), name.map(|n| edge_name(n)).unwrap_or_default())
             }
-            LinkSource::Vertex { body, .. } => ("vertex", body.clone(), text(&link.vertex_name)),
+            LinkSource::Vertex { body, .. } => ("vertex", body.clone(), edge_name(&text(&link.vertex_name))),
             LinkSource::Body { body } => ("body", body.clone(), "body".into()),
             LinkSource::Origin => ("origin", String::new(), "origin".into()),
             LinkSource::ConstructionPoint { feature } => ("point", String::new(), format!("F{feature}")),
@@ -250,7 +250,7 @@ impl Ref {
     }
 }
 
-/// An edge's name as it is written now.
+/// An edge's or corner's name as it is written now.
 fn edge_name(name: &str) -> String {
     if !persistent_name::in_old_form(name) {
         return name.to_owned();
@@ -539,7 +539,14 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
             (refs, parts(&now.sketch, c, &curves))
         };
         let value = |c: &Constraint| now.as_ref().and_then(|n| solidcraft_sketch::measure_dimension(&n.sketch, &c.kind));
-        let is_lost = |id: &str| now.as_ref().is_some_and(|n| n.is_lost(id));
+        // `PlaneNow::lost` has the projections whose face, edge or corner name finds nothing. One whose
+        // placement, plane or sketch was deleted is only marked lost: it keeps its last geometry too.
+        let lost_links: HashSet<&str> = now.iter().flat_map(|n| &n.sketch.links).filter(|l| l.lost).map(|l| l.id.as_str()).collect();
+        let is_lost = |id: &str| {
+            let Some(now) = now.as_ref() else { return false };
+            let on_lost = |c: &&Constraint| dimension_links(&now.sketch, c).iter().any(|l| lost_links.contains(l.id.as_str()));
+            now.is_lost(id) || (!lost_links.is_empty() && by_id.get(id).is_some_and(on_lost))
+        };
         // What is on a plane that isn't found reads as its plane does.
         let on_plane = words(s.doc.annotation_plane_status(&s.model, plane), "the plane it is on");
         let on = |controls: &ModelControls| match controls {
