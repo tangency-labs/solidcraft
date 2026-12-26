@@ -189,7 +189,7 @@ mod tests {
         // Radius 10 at the foot and 4 at the top, 15 up.
         let cone = crate::build::revolve_about_axis(Vec3::ZERO, -Vec3::Z, &[[0.0, 0.0], [10.0, 0.0], [4.0, 15.0], [0.0, 15.0]]).remove(0);
         // Cut through the axis at 20, so what one side is short of the other has over.
-        let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: Vec3::new(1.0, 0.0, 0.5).unit().unwrap(), y: Vec3::Y };
+        let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: *Vec3::new(1.0, 0.0, 0.5).unit().unwrap(), y: Vec3::Y };
         let slanted = crate::half_space_part(&rod, &slant, false).unwrap().unwrap();
         let bodies = [
             ("block", block, Some(60_000.0 - 625.0 * PI)),

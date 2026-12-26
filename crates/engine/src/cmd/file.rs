@@ -9342,7 +9342,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("part.step");
         let block = |s: &mut Session| {
-            s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 25, "body_name": "Block"})).unwrap();
+            s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
             s.execute("solid.cylinder", &json!({"center": [30, 20, 0], "diameter": 10, "height": 25, "operation": "cut"})).unwrap();
         };
         let mut flat = Session::default();
