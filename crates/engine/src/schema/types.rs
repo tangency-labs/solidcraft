@@ -1104,7 +1104,7 @@ keyword_param!(
     "overflow",
     &["keep_edges", "roll_past"],
     "keep_edges or roll_past",
-    "What a chamfer bigger than a face beside its edge does at that face's far edge: roll_past (the default) cuts on past the edge at the same angle, also into the floor beside a low step; keep_edges runs the chamfer from its distance on the wider face to that far edge, so the edge and the face beyond it stay where they are and the chamfer is flatter or steeper than an equal one. Applies to one straight edge chamfered by equal distances; other chamfers cut past. The edge is kept only at the foot of a step: where the narrow face ends at an outside edge, such as the bottom of a plate, or where both faces beside the edge are narrower than the chamfer, it cuts past without a message. Matching ignores case."
+    "What a chamfer bigger than a face beside its edge does at that face's far edge: roll_past (the default) cuts on past the edge at the same angle, also into the floor beside a low step; keep_edges runs the chamfer from its distance on the wider face to that far edge, so the edge and the face beyond it stay where they are and the chamfer is flatter or steeper than an equal one. Applies to one straight edge chamfered by equal distances; other chamfers cut past. The edge is kept only at the foot of a step: where the narrow face ends at an outside edge, such as the bottom of a plate, where both faces beside the edge are narrower than the chamfer, or where something stands on the step or is cut into it across the line the chamfer starts on, it cuts past with a warning. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `overflow`.

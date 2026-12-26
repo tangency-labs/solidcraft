@@ -209,6 +209,7 @@ fn solid_edges_have_an_outside_angle_at_their_corner() {
     assert!(close(&r["outside_angle"]["angle_deg"], 360.0 - (-0.6f64).det_acos().to_degrees(), 1e-8), "{r}");
     let vertex: Vec3 = serde_json::from_value(r["outside_angle"]["vertex"].clone()).unwrap();
     assert!(vertex.dist(Vec3::new(0.0, 0.0, 10.0)) < 1e-9, "{r}");
+    assert!(r.get("area_moments").is_none(), "two edges are no face: {r}");
 }
 
 /// Only a corner has an outside: lines apart, parallel, crossing or along one line, two faces, and a
@@ -237,10 +238,15 @@ fn items_without_a_corner_have_no_outside_angle() {
     }
     run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [100, 0, 0], "body_name": "Block"}));
     let (top, side) = (flat(&s, |p| (p.z - 10.0).abs() < 1e-9), flat(&s, |p| (p.x - 100.0).abs() < 1e-9));
-    for (items, want) in [([top.clone(), side], 90.0), ([top.clone(), json!({"type": "plane", "name": "XY"})], 0.0), ([top, line("l1")], 0.0)] {
+    for (items, want) in [([top.clone(), side], 90.0), ([top.clone(), json!({"type": "plane", "name": "XY"})], 0.0), ([top.clone(), line("l1")], 0.0)]
+    {
         let r = outside(&mut s, &items);
         assert!(close(&r["angle_deg"], want, 1e-9) && r.get("outside_angle").is_none(), "{r}");
     }
+    // A flat face and a line along it: the face's moments of area as without the parameter (#37691).
+    let r = outside(&mut s, &[top.clone(), line("l1")]);
+    assert!(r["area_moments"].is_object(), "{r}");
+    assert_eq!(r, measure(&mut s, vec![top, line("l1")]));
     // Long lines 0.0005 mm apart: read as a corner's angle, 126.87°, but there is a gap between them.
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));

@@ -239,7 +239,7 @@ impl RegionRows {
     /// The region as typed; none while a number doesn't read or the region isn't one
     /// ([`DetailBoundary::geometry`], the rule `drawing.view.edit` keeps).
     fn boundary(&self) -> Option<DetailBoundary> {
-        let number = |text: &str| text.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        let number = |text: &str| crate::ui_kit::parse_number(text);
         let [x, y, a, b] = [number(&self.centre[0])?, number(&self.centre[1])?, number(&self.size[0])?, number(&self.size[1])?];
         let typed = if self.circle {
             DetailBoundary::Circle { centre: [x, y], radius: a }
@@ -296,6 +296,21 @@ impl DetailEdit {
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+
+    /// The region's rows take a decimal comma, as the other number fields do (#1347).
+    #[test]
+    fn a_region_typed_with_decimal_commas_is_the_one_typed_with_points() {
+        let rows = |circle: bool, texts: [&str; 4]| {
+            let [x, y, a, b] = texts.map(str::to_owned);
+            RegionRows { circle, centre: [x, y], size: [a, b] }.boundary()
+        };
+        for circle in [true, false] {
+            let points = rows(circle, ["1.5", "-2.25", "10.5", "4.5"]);
+            assert!(points.is_some());
+            assert_eq!(rows(circle, ["1,5", "-2,25", "10,5", "4,5"]), points);
+            assert_eq!(rows(circle, ["1.234,5", "0", "10", "10"]), None, "a comma beside a point is not guessed at");
+        }
+    }
 
     /// Detail View on the ribbon opens its panel; a click inside the front view, a click 10 mm away
     /// and a click beside the sheet's views make a detail of the front view, a circle of 10 mm on
