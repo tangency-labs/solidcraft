@@ -1,0 +1,1 @@
+blend: a distance-and-angle chamfer too wide for its first face's curve checks that face, not the other one, for running past it (#35661)

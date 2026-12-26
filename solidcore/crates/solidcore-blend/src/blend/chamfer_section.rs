@@ -517,9 +517,12 @@ pub(crate) fn blocked_by(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Opti
             }
         }
         ChamferSize::DistanceAngle { distance, angle } => {
-            let fa = a.arc_at(distance);
-            let meets = |fa| ray_meets(b, a.point(fa), a.leaving(fa, angle)).is_some();
-            if fa.is_some_and(meets) {
+            // `distance` farther than across face a's circle: no line leaves a, so b is in the
+            // way of none, and only a itself can be (#35661)
+            let Some(fa) = a.arc_at(distance) else {
+                return bends_away(a).then_some(0);
+            };
+            if ray_meets(b, a.point(fa), a.leaving(fa, angle)).is_some() {
                 None
             } else if bends_away(b) {
                 Some(1)
@@ -651,6 +654,21 @@ mod tests {
             let size = distances([7.0, 7.0]);
             assert_eq!(blocked_by(wedge, kappa, size), None);
         }
+    }
+
+    /// A distance farther than across the first face's circle leaves no line from that face to
+    /// miss the second one: the first face is in the way where it bends away (a ball of
+    /// diameter 2 asked for 3), and no face is where it bends towards the other. The second
+    /// face, bending away gently, is never blamed for it (#35661).
+    #[test]
+    fn a_distance_past_the_first_faces_circle_never_blames_the_second_face() {
+        let wedge = 0.5 * crate::math::PI;
+        let size = ChamferSize::DistanceAngle {
+            distance: 3.0,
+            angle: 45.0_f64.to_radians(),
+        };
+        assert_eq!(blocked_by(wedge, [-1.0, -0.01], size), Some(0));
+        assert_eq!(blocked_by(wedge, [1.0, -0.01], size), None);
     }
 
     /// The feet of given offsets: those of the offsets an exact section gives are the asked
