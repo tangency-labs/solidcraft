@@ -2155,9 +2155,44 @@ fn segment_runs(
 /// One stretch an edge flange bends (see [`segment_runs`]): its span, `(from, to, height, angle,
 /// flip)` as `SurfaceSheet::flanges_on` takes it, and the relief its last segment asks for at the
 /// junction after it, with that segment's index.
+#[derive(PartialEq)]
 struct SegmentRun {
     span: (f64, f64, f64, f64, bool),
     relief: Option<(sheet::JunctionRelief, usize)>,
+}
+
+/// What a feature says whose picks number `j` and `k` (from 0), at the points beside them, are one
+/// edge of the sheet but ask for two different bends there: `how` they differ, `what` one edge
+/// takes one of, and what else to do than pick it once.
+fn picked_twice([how, what, or]: [&str; 3], (j, p): (usize, Vec3), (k, q): (usize, Vec3)) -> String {
+    format!(
+        "edges {} and {}, picked at ({:.3}, {:.3}, {:.3}) and ({:.3}, {:.3}, {:.3}), are one edge of the sheet, {how}: one edge takes one {what}, so pick it once{or}",
+        j + 1,
+        k + 1,
+        p.x,
+        p.y,
+        p.z,
+        q.x,
+        q.y,
+        q.z
+    )
+}
+
+/// Builds the sheet of a flange or hem, `twice` what it says of an edge its picks ask two
+/// different bends of (see [`picked_twice`]). The two lie over each other. Where that makes no
+/// solid, this is the reason, not the sewing's. Where it does (two flanges at different angles, as
+/// saved designs may hold), the part is built as before, with a warning.
+fn build_picked(front: SheetFront<'_>, st: &mut ModelState, twice: Option<String>, warning: &mut Option<String>) -> Result<()> {
+    let Some(twice) = twice else { return front.build(st) };
+    match front.build(st) {
+        Ok(()) => {
+            append_warning(warning, twice);
+            Ok(())
+        }
+        // A build that was stopped, or broke inside the kernel, says nothing of the part.
+        Err(e @ DocError::Kernel(kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_))) => Err(e),
+        Err(_) => Err(DocError::Invalid(twice)),
+    }
 }
 
 /// Why a relief has no junction after the segment that asks for one: the two stretches are one
@@ -2861,7 +2896,11 @@ pub(super) fn sheet_eval(
                 took.extend(sk.take_cuts_into_panel_at(named.map_or(e.point.0, |(mid, at)| mid.unwrap_or(at))));
             }
             let before = sk.clone();
-            let mut picks = Vec::with_capacity(edges.len());
+            let mut picks: Vec<(crate::sheet_surface_features::FreeEdge, Vec<SegmentRun>)> = Vec::with_capacity(edges.len());
+            // Each pick's place in `edges`, which a refusal names: an edge picked again with the
+            // same values is read once.
+            let mut place: Vec<usize> = Vec::with_capacity(edges.len());
+            let mut twice: Option<String> = None;
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
                 let edge = match surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0) {
                     Ok(edge) => edge,
@@ -2875,7 +2914,22 @@ pub(super) fn sheet_eval(
                     Err(_) if at_free.is_none() => return Err(no_free_edge(doc, st, body, edges.first().map(|e| e.point.0), f.component)),
                     Err(why) => return Err(why),
                 };
+                let again = || picks.iter().zip(&place).filter(|((other, _), _)| other.is_same_edge(&edge));
+                if again().any(|((other, had), _)| other.far_face == edge.far_face && *had == runs) {
+                    continue;
+                }
+                if let Some((_, &j)) = again().next() {
+                    let first = edges.get(j).map_or(e.point.0, |e| e.point.0);
+                    twice.get_or_insert_with(|| {
+                        picked_twice(
+                            ["with different values or on its two faces", "flange", ", or give its parts their own `segments`"],
+                            (j, first),
+                            (k, e.point.0),
+                        )
+                    });
+                }
                 picks.push((edge, runs));
+                place.push(k);
             }
             // The corner relief these flanges ask for in place of the rule's, at the corners
             // their bends make.
@@ -2907,6 +2961,7 @@ pub(super) fn sheet_eval(
             let several = picks.len() > 1;
             // Each edge's error names it, among several.
             let named = |k: usize| {
+                let k = place.get(k).copied().unwrap_or(k);
                 move |e: DocError| match e {
                     DocError::Invalid(m) if several => DocError::Invalid(format!("edge {}: {m}", k + 1)),
                     e => e,
@@ -3028,7 +3083,7 @@ pub(super) fn sheet_eval(
                 }
                 for (r, run) in runs.iter().enumerate() {
                     if let (Some((relief, j)), Some(&earlier), Some(&later)) = (run.relief, joints.get(r), joints.get(r + 1)) {
-                        asked.push(([later, earlier], relief, k, j));
+                        asked.push(([later, earlier], relief, place.get(k).copied().unwrap_or(k), j));
                     }
                 }
                 made.push(joints);
@@ -3118,7 +3173,7 @@ pub(super) fn sheet_eval(
                 sk.parts = prev;
             }
             front.warn_hem_overruns(warning);
-            front.build(st)?;
+            build_picked(front, st, twice, warning)?;
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
                 append_warning(warning, note);
             }
@@ -3237,14 +3292,23 @@ pub(super) fn sheet_eval(
             let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding hems"))?;
             let g = front.length_or(gap.as_ref(), |rule| rule.hem_gap)?;
             let before = &front.sheet;
-            let mut found = Vec::with_capacity(edges.len());
+            let mut found: Vec<(crate::sheet_surface_features::FreeEdge, [bool; 2], usize, crate::Position)> = Vec::with_capacity(edges.len());
+            // An edge picked again on the same face is read once, as for a flange.
+            let mut twice: Option<String> = None;
             for (k, p) in edges.iter().enumerate() {
                 let whole = surface_edge_pick(st, before, f.edge_names.get(k), p.0)?;
                 let edge = before.edge_left_by_cuts(whole, p.0)?;
-                found.push((edge, before.hole_corners(&whole, &edge)));
+                let again = || found.iter().filter(|(other, ..)| other.is_same_edge(&edge));
+                if again().any(|(other, ..)| other.far_face == edge.far_face) {
+                    continue;
+                }
+                if let Some((_, _, j, first)) = again().next() {
+                    twice.get_or_insert_with(|| picked_twice(["on its two faces", "hem", ""], (*j, first.0), (k, p.0)));
+                }
+                found.push((edge, before.hole_corners(&whole, &edge), k, *p));
             }
             front.keyed(PanelsBy::Bends(&[], 0.0), |sk| {
-                for ((edge, corners), p) in found.into_iter().zip(edges) {
+                for (edge, corners, _, p) in found {
                     // An end at a bend across the edge: the hem stops where the bend starts (#29606).
                     let back = sk.bend_setbacks_at_ends(&edge);
                     if back.iter().any(|&s| s > 1e-9) {
@@ -3265,7 +3329,7 @@ pub(super) fn sheet_eval(
                 Ok(())
             })?;
             front.warn_hem_overruns(warning);
-            front.build(st)
+            build_picked(front, st, twice, warning)
         }
         FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component)),
         FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, side_as_before, body }

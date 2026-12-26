@@ -322,6 +322,14 @@ pub struct FreeEdge {
     pub far_face: bool,
 }
 
+impl FreeEdge {
+    /// Whether `other` is this very edge of the sheet, whichever of its two faces each was picked
+    /// on. Two stretches a notch parts lie along one line and are two edges.
+    pub(crate) fn is_same_edge(&self, other: &FreeEdge) -> bool {
+        self.panel == other.panel && self.a.dist(other.a) <= AT_CORNER && self.b.dist(other.b) <= AT_CORNER
+    }
+}
+
 /// A straight free edge to bend from: its ends and its way along it.
 fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
     let d = (e.b - e.a).normalized().ok_or_else(|| DocError::Invalid("the edge has no length".into()))?;

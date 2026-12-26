@@ -13448,6 +13448,103 @@ fn flat_has(f: &Value, p: (f64, f64)) -> bool {
     loops.iter().filter(|l| inside(l)).count() % 2 == 1
 }
 
+/// An edge picked again, at another point on it or the same one, is read once by Edge Flange and
+/// Hem, whatever is picked between: the sheet laid the two bends over each other and the sew
+/// refused them ("sew: ambiguous edge contact"). A height or segments of a pick's own that say
+/// the same are the same pick. An edge flange on the 200 mm edge, by hand: the 200 x 100 plate
+/// loses 3 mm of depth to the bend (radius and thickness) and gains the bend's π and a 17 mm wall,
+/// the flat's area, times 2 mm of thickness.
+#[test]
+fn an_edge_picked_twice_takes_one_flange_and_one_hem() {
+    let build = |id: &str, p: Value| {
+        let mut s = Session::default();
+        al2_base(&mut s);
+        run(&mut s, id, p);
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        s
+    };
+    let flanges = |n: f64| 2.0 * (200.0 * 100.0 + n * 200.0 * (PI + 17.0 - 3.0));
+    let halves = json!([{"from": 0, "to": 0.5}, {"from": 0.5, "to": 1}]);
+    for (edges, n) in [
+        (json!([[60, 0, 2], [140, 0, 2]]), 1),
+        (json!([[60, 0, 2], [60, 0, 2]]), 1),
+        (json!([[60, 0, 2], {"point": [140, 0, 2], "height": "2 cm"}]), 1),
+        (json!([{"point": [60, 0, 2], "segments": halves}, {"point": [140, 0, 2], "segments": halves}]), 1),
+        (json!([[60, 0, 2], [100, 100, 2], [140, 0, 2]]), 2),
+    ] {
+        let mut s = build("sheet.flange", json!({"edges": edges, "height": "20 mm"}));
+        assert_eq!(bends_of(&flat(&mut s)).len(), n, "{edges}");
+        let (got, want) = (volume(&mut s), flanges(n as f64));
+        assert!(rel(got, want) < 1e-6, "{edges}: {got} vs {want}");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(&mut reopened), want) < 1e-6, "{edges}: reopened");
+    }
+    for (twice, once) in [
+        (json!([[60, 0, 2], [140, 0, 2]]), json!([[60, 0, 2]])),
+        (json!([[60, 0, 2], [100, 100, 2], [140, 0, 2]]), json!([[60, 0, 2], [100, 100, 2]])),
+    ] {
+        let (mut s, mut want) = (build("sheet.hem", json!({"edges": twice, "length": 8})), build("sheet.hem", json!({"edges": once, "length": 8})));
+        let (got, want) = (volume(&mut s), volume(&mut want));
+        assert!(rel(got, want) < 1e-9, "{twice}: {got} vs {want}");
+    }
+    // A pick left out still counts: a refusal names the third edge as the third.
+    let mut s = Session::default();
+    al2_base(&mut s);
+    let edges = json!([[60, 0, 2], [140, 0, 2], {"point": [100, 100, 2], "height": 1}]);
+    let refused = s.execute("sheet.flange", &json!({"edges": edges, "height": 20})).unwrap_err().to_string();
+    assert!(refused.contains("edge 3: the flange height"), "{refused}");
+}
+
+/// One edge asked for two different bends (two heights, or a pick on each of its faces, which bend
+/// opposite ways) is refused by its picks, in place of the sew's "ambiguous edge contact". Two
+/// angles make a solid, the flanges one over the other, which saved designs may hold: it still
+/// builds, and says so.
+#[test]
+fn an_edge_picked_twice_for_two_different_bends_says_so() {
+    for (id, edges) in [
+        ("sheet.flange", json!([[60, 0, 2], [100, 100, 2], {"point": [140, 0, 2], "height": 10}])),
+        ("sheet.flange", json!([[60, 0, 2], [100, 100, 2], [140, 0, 0]])),
+        ("sheet.hem", json!([[60, 0, 2], [100, 100, 2], [140, 0, 0]])),
+    ] {
+        let mut s = Session::default();
+        al2_base(&mut s);
+        let before = s.doc.to_json();
+        let p = if id == "sheet.hem" { json!({"edges": edges, "length": 8}) } else { json!({"edges": edges, "height": 20}) };
+        let refused = s.execute(id, &p).unwrap_err().to_string();
+        let z = if edges[2].is_array() { "0.000" } else { "2.000" };
+        let said = format!("edges 1 and 3, picked at (60.000, 0.000, 2.000) and (140.000, 0.000, {z}), are one edge of the sheet");
+        assert!(refused.contains(&said), "{id} {edges}: {refused}");
+        assert_eq!(s.doc.to_json(), before, "a refusal changes nothing");
+    }
+    let mut s = Session::default();
+    al2_base(&mut s);
+    run(&mut s, "sheet.flange", json!({"edges": [[60, 0, 2], {"point": [140, 0, 2], "angle": "45 deg"}], "height": 20}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(said.contains("edges 1 and 2") && said.contains("are one edge of the sheet"), "{said}");
+    assert_eq!(s.model.state().surface_sheets.first().unwrap().sheet.panels.len(), 3, "both flanges are still built");
+}
+
+/// The two stretches a notch leaves of an edge lie on one line and are two edges: one feature
+/// flanges or hems both.
+#[test]
+fn both_stretches_beside_a_notch_take_a_flange_or_a_hem_each() {
+    for (id, p) in [
+        ("sheet.flange", json!({"edges": [[40, 0, 2], [160, 0, 2]], "height": 20})),
+        ("sheet.hem", json!({"edges": [[40, 0, 2], [160, 0, 2]], "length": 8})),
+    ] {
+        let mut s = Session::default();
+        al2_base(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Notch"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [90, -5], "p1": [110, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Notch", "distance": 10, "operation": "cut", "direction": "symmetric"}));
+        run(&mut s, id, p);
+        assert!(no_errors_or_warnings(&s), "{id}: {:?}", s.model.results);
+        assert_eq!(s.model.state().surface_sheets.first().unwrap().sheet.panels.len(), 3, "{id}: the plate and one on each stretch");
+    }
+}
+
 /// Segments that all match are one bend, as a flange without segments is (#5927, #5928).
 #[test]
 fn flange_segments_that_all_match_make_one_bend_like_a_whole_edge_flange() {
