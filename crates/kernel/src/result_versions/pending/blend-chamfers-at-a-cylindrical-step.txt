@@ -1,0 +1,1 @@
+blend: three chamfers meet at the concave foot of a cylindrical step (#35976)

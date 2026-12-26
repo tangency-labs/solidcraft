@@ -410,7 +410,7 @@ fn any_auto(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
     }
 }
 
-/// How chamfers close a corner where every edge at a vertex is chamfered between planes (the
+/// How chamfers close a corner where every edge at a vertex is chamfered (the
 /// kernel's blend corner, `solidcore::blend::blend_corner::chamfer`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChamferCorner {
@@ -423,6 +423,7 @@ pub enum ChamferCorner {
     /// The corner is cut off by the plane through the points where the chamfers' rails cross:
     /// a flat facet, a triangle where three chamfers meet. Four or more whose crossings are not
     /// in one plane close as the kernel's corner patch.
+    /// At a cylindrical step, a facet side on the arc's chamfer is curved.
     Facet,
 }
 

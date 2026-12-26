@@ -68,8 +68,9 @@
 //! rail of a chamfer on that face lies on the far side of its edge from the face's other
 //! edge. The mitre is the same three lines `X_i`-`M`, with other signs in its tests, and `M`
 //! lies past the pair's rails on the odd chamfer's faces ([`MitreForms`]); the pair's
-//! surfaces are continued to hold it ([`continue_chamfer_surfaces`]). A Facet asked there is
-//! refused.
+//! surfaces are continued to hold it ([`continue_chamfer_surfaces`]). With two convex
+//! chamfers and a concave one, their facet joins the same crossings and fills the
+//! tetrahedron between them and the mitre point. Its outward normal points towards V.
 //!
 //! The chamfers' own surfaces are the solvers': [`chamfer_corner_edge_geom`] requires
 //! them to hold the exact lines to the corner's tolerance, as [`place_chamfer_vertices`]
@@ -115,7 +116,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::extend::Continuity;
 use crate::surface::plane::Plane;
 use crate::surface::side::BoxSide;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face2;
@@ -854,6 +855,72 @@ fn ring_faces(b: &Brep, all_eus: &[EdgeuseId]) -> Result<Vec<Option<FaceId>>> {
     Ok(out)
 }
 
+/// Three chamfered edges meeting between a cylinder and two planes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CylindricalChamferCorner {
+    /// Three convex edges, as at the top of a step.
+    Convex,
+    /// Two convex edges on the cylinder and a concave edge between the planes.
+    Mixed,
+}
+
+/// Classify the cylindrical ring that can close with a plane through its rail
+/// crossings. The side of that facet on the curved chamfer is a curved trim.
+pub(crate) fn cylindrical_chamfer_corner(
+    k: &Kernel,
+    b: &mut Brep,
+    corner: &FilletCorner,
+) -> Result<Option<CylindricalChamferCorner>> {
+    use crate::blend::fillet_solver::p5::is_concave_edge_at;
+
+    if !corner.chamfer
+        || corner.chamfer_corner.is_some()
+        || corner.kind != crate::blend::ids::FilletCornerKind::ConvexNByN
+    {
+        return Ok(None);
+    }
+    let (Some(vertex), Some([first, second, third])) =
+        (corner.filleted_vertex(), corner.all_eus.as_deref())
+    else {
+        return Ok(None);
+    };
+    let faces = ring_faces(b, &[*first, *second, *third])?;
+    let [Some(f0), Some(f1), Some(f2)] = faces.as_slice() else {
+        return Ok(None);
+    };
+    let cylindrical = |face| -> Result<Option<bool>> {
+        Ok(match face2::surface(b, face)?.map(Surface::kind) {
+            Some(SurfaceKind::Plane(_)) => Some(false),
+            Some(SurfaceKind::Cone(cone)) if cone.cylinder => Some(true),
+            _ => None,
+        })
+    };
+    let [Some(c0), Some(c1), Some(c2)] = [cylindrical(*f0)?, cylindrical(*f1)?, cylindrical(*f2)?]
+    else {
+        return Ok(None);
+    };
+    if [c0, c1, c2].into_iter().filter(|&c| c).count() != 1 {
+        return Ok(None);
+    }
+    let mut kind = CylindricalChamferCorner::Convex;
+    for (&eu, on_cylinder) in [(first, c0 || c1), (second, c1 || c2), (third, c2 || c0)] {
+        let edge = eu1::edge(b, eu)?.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, eu))?;
+        let span = edge::interval(b, edge)?;
+        let at_vertex = if edge::vertex(b, edge)? == Some(vertex) {
+            span.min()
+        } else {
+            span.max()
+        };
+        if is_concave_edge_at(k, b, edge, at_vertex)? {
+            if on_cylinder {
+                return Ok(None);
+            }
+            kind = CylindricalChamferCorner::Mixed;
+        }
+    }
+    Ok(Some(kind))
+}
+
 /// The fit `size` where it is above `lower`, the lower end of the sizes that build (in the
 /// size's own unit): `None` where the fit margin took it to that end or below, so it names
 /// no size that builds.
@@ -935,7 +1002,7 @@ fn unsupported(why: String) -> ChamferClass {
 /// ([`MitreForms`]: one face's angle at V reflex), each of constant width
 /// (a constant ball or a constant chord), and at three chamfers the faces' normals
 /// independent; else it declines, naming why, and the corner is the pinned one. Three
-/// chamfers of both convexities are a Mitre (a Facet asked there is refused), and where
+/// chamfers of both convexities are a Mitre, or a Facet with two convex chamfers, and where
 /// their mitre point is outside the corner they are refused with the fit whether a type was
 /// asked or not: the pinned corner builds nothing there. The event
 /// is refused where its type does not exist: a mitre point outside the corner (with the
@@ -1117,8 +1184,7 @@ pub fn classify_chamfer(
                 "chamfers of both convexities meet at a vertex whose faces' angles are not one reflex and two below a half turn",
             ));
         }
-        // a Facet of both convexities is not designed: the mitre closes the corner
-        if asked == Some(BlendChamferCorner::Facet) {
+        if asked == Some(BlendChamferCorner::Facet) && concave.iter().filter(|&&c| c).count() != 1 {
             return Ok(unsupported(
                 "Fillet Error: a facet of chamfers of convex and of concave edges is not built; the mitre (the default corner) closes them"
                     .to_owned(),
@@ -1216,10 +1282,19 @@ pub fn classify_chamfer(
         let fails = match facet_plane(&xs, gate) {
             None => Some("cuts"),
             Some(plane) => {
-                let fails = facet_fails(&mu, &planes, &xs, plane, gate);
+                let fails = if mixed {
+                    // This facet fills the tetrahedron up to the mitre, on the side
+                    // away from the original vertex. The mixed-mitre tests above
+                    // already prove the three crossings against the other chamfers.
+                    let closes = mitre_point(&planes, &ones)
+                        .is_some_and(|m| plane.0.dot(m) - plane.1 > gate);
+                    (!closes).then_some("cuts")
+                } else {
+                    facet_fails(&mu, &planes, &xs, plane, gate)
+                };
                 // out of the material: towards V at a convex corner (the chamfers remove
                 // material), away from it at a concave one (they add it)
-                facet_normal = Some(if concave0 == Some(true) {
+                facet_normal = Some(if !mixed && concave0 == Some(true) {
                     plane.0
                 } else {
                     -plane.0
@@ -1530,6 +1605,8 @@ fn reaching(k: &Kernel, surface: &Surface, point: Point3, tol: f64) -> Result<Op
 /// ([`FilletCorner::chamfer_reach`], noted by [`chamfer_corner_edge_geom`]) so that each holds
 /// its point ([`reaching`]): after the rails are trimmed, before the faces are made. A surface
 /// two corners continue is continued by each in turn, on the same parameters.
+/// Curved mitres keep the exact continuations from their crease calculation,
+/// which use the original rails' parameters as well.
 ///
 /// # Errors
 ///
@@ -1540,6 +1617,18 @@ pub fn continue_chamfer_surfaces(
     corner: &mut FilletCorner,
 ) -> Result<()> {
     let tol = corner.approx_tol_3d;
+    if corner.chamfer && corner.kind == crate::blend::ids::FilletCornerKind::ConvexNByN {
+        for &fv in &corner.vertices {
+            for g in pseudo.vertex_fillet_geoms(fv)? {
+                let geom = pseudo.geom_mut(g)?;
+                if let Some(continued) = geom.curved_mitre_surface.take() {
+                    if let Some(slot) = geom.fillet_surface_mut(None)? {
+                        *slot = continued.1;
+                    }
+                }
+            }
+        }
+    }
     for (g, point) in std::mem::take(&mut corner.chamfer_reach) {
         let Some(surface) = pseudo.geom(g)?.fillet_surface(None)?.cloned() else {
             continue;
