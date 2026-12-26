@@ -40,25 +40,43 @@ pub(crate) fn picked_face<'a>(among: &[&'a crate::ModelBody], at: Vec3) -> crate
     for &b in among {
         // Each body by its own triangles: a large one elsewhere says nothing about this one's.
         let reach = b.display_tol();
-        // A body the kernel can't measure in one pass is measured face by face, so another body's
-        // hit doesn't hide it.
-        let near = match b.body.faces_within(at, reach) {
-            Ok(near) => near,
-            Err(_) => exact_face_distances(b, at)?.into_iter().filter(|(_, distance)| *distance <= reach).collect(),
-        };
-        for (face, distance) in near {
+        for (face, distance) in faces_near(b, at, reach)? {
             let rank = if distance <= b.body.tolerance() { 0 } else { 1 + u8::from(b.body.planar_face(face).is_some()) };
             hits.push((rank, distance, b, face));
         }
     }
-    // The pass over a body does not see a stop, and one stopped may have measured only some faces.
+    // A pass over a body does not see a stop, and one stopped may have measured only some faces.
     not_stopped()?;
     if hits.is_empty() {
         for &b in among {
-            hits.extend(nearest_exact_face(b, at)?.map(|(distance, face)| (0, distance, b, face)));
+            let near = match nearest_in_one_pass(b, at) {
+                None => nearest_exact_face(b, at)?,
+                near => near,
+            };
+            hits.extend(near.map(|(distance, face)| (0, distance, b, face)));
         }
     }
     Ok(hits.into_iter().min_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1))).map(|(_, _, b, face)| (b, face)))
+}
+
+/// The faces of `b` within `reach` of `at`, with their distances. A body the kernel can't measure in
+/// one pass is measured face by face, so another body's hit doesn't hide it, unless its nearest
+/// face is known to be further away.
+fn faces_near(b: &crate::ModelBody, at: Vec3, reach: f64) -> crate::Result<Vec<(usize, f64)>> {
+    if let Ok(near) = b.body.faces_within(at, reach) {
+        return Ok(near);
+    }
+    if nearest_in_one_pass(b, at).is_some_and(|(distance, _)| distance > reach) {
+        return Ok(Vec::new());
+    }
+    Ok(exact_face_distances(b, at)?.into_iter().filter(|(_, distance)| *distance <= reach).collect())
+}
+
+/// The face of `b` nearest `at` and its distance, all faces measured in one pass, where a call for
+/// each face takes far longer on a body of many. None where the kernel gives none, or one further
+/// than 100 times the body's size: past that it does not look at every face.
+fn nearest_in_one_pass(b: &crate::ModelBody, at: Vec3) -> Option<(f64, usize)> {
+    b.body.nearest_face(at).filter(|(distance, _)| *distance <= 100. * b.body.size())
 }
 
 /// The faces one freeform surface with `face` makes, sorted: `face` and the spline faces joined to
