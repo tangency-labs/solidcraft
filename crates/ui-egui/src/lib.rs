@@ -5920,6 +5920,21 @@ impl SolveApp {
         self.open_path_async(path);
     }
 
+    /// Open the files the system hands over (at launch, from a second launch or a macOS open), each
+    /// with whether it opens read-only. An importer's form that already holds a file keeps it: a
+    /// later file of its kind opens without the form, as in File > Open of several files.
+    pub fn open_handed_files(&mut self, files: impl IntoIterator<Item = (String, bool)>) {
+        self.plugin_menu.keeps_form_file = true;
+        for (path, read_only) in files {
+            if read_only {
+                self.open_chosen_file_read_only(&path);
+            } else {
+                self.open_chosen_file(&path);
+            }
+        }
+        self.plugin_menu.keeps_form_file = false;
+    }
+
     /// Open a chosen file read-only (`solidcraft --read-only`): a design's Save then asks for a new
     /// file. A file the format registry imports (STEP, mesh, KiCad, DXF, ...) opens as
     /// [`Self::open_chosen_file`] opens it: it becomes a new, unsaved design, with no file of its own
@@ -6019,9 +6034,12 @@ impl SolveApp {
             return;
         }
         let alone = paths.len() == 1;
+        // Dropped together, a second file for one importer's form would replace the first.
+        self.plugin_menu.keeps_form_file = !alone;
         for path in &paths {
             self.drop_one(path, alone);
         }
+        self.plugin_menu.keeps_form_file = false;
         // The Canvas tool holds one picture: of several, the last stays and the others are named.
         let pictures: Vec<String> = paths
             .iter()
